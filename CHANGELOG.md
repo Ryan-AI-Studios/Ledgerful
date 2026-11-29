@@ -20,6 +20,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Bare `mcp` and `mcp serve` defer repository setup until an existing tool first needs state. Discovery, ping, and proposal calls leave legacy state and server-level timing and usage untouched.
 - **Timing retention guidance (0594, #671):** Clarified that the suggested 90-day prune removes only older outer timing rows. Recent rows or inner spans can remain, so pruning does not necessarily clear a size warning. Added regression coverage without changing the prune policy.
+- **Hosted Windows review latency ceilings (#700):** Raised the advisory `ci-windows-latest` `review-warm` p50/p95 latency ceilings from 8,550/8,640 ms to 13,000/13,200 ms. The wider limits are an explicit policy for that one host row: validation rejects arbitrary caps, the policy may only widen (never lower) the baseline-derived ceilings, and the recorded baseline is not rewritten. The local Windows row, every peak-RSS limit, the 10,000 ms interactive target, the timeouts, the workflows, and the advisory (non-required) status of the performance job are unchanged, so a measured p95 above 10,000 ms still reports `not-met`. `docs/performance-budgets.md` documents the exception and retains the earlier red receipts.
 
 ### Fixed
 
