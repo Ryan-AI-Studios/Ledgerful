@@ -173,7 +173,9 @@ impl<'a> ScopeRoot<'a> {
     ) -> Result<(), &'static str> {
         // Each of the three retained names has at most 4096 bytes on either side.
         work.charge(6 * 4096 + 1)?;
-        let matches = match (self, other) {
+        // The explicit type keeps this compiling on platforms where every
+        // non-wildcard arm is cfg'd out and the wildcard diverges.
+        let matches: bool = match (self, other) {
             #[cfg(windows)]
             (Self::Windows(first), Self::Windows(second)) => {
                 first.get().names.names() == second.get().names.names()

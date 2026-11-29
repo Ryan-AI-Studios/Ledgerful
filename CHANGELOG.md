@@ -29,6 +29,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Doctor now reports when it cannot check for the timing table or count its rows. The warning marks the table size as unknown.
 - **Embedded dashboard routes (#689):** Resolve exported directory indexes such as `/changes` and `/changes/` while keeping exact static assets and the fallback for unknown routes.
 - **Linux dependency proposals (#693):** CLI and MCP report `AMBIENT_GIT_CONFIG_OVERRIDE` when inherited Git or XDG configuration prevents passive discovery. The existing refusal remains in place, and the diagnostic does not expose paths or values.
+- **macOS build (#705):** Scope-owner comparison now names its boolean type, so the crate compiles on platforms where every non-wildcard match arm is cfg'd out. Behaviour is unchanged: those platforms still refuse with `scope-owner-unavailable`.
 
 ### Security
 
