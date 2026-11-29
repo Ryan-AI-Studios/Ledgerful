@@ -33,6 +33,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Markdown parser (#672):** Updated the locked `pulldown-cmark` to 0.13.5 for RUSTSEC-2026-0414.
 - **SQLite, ZIP, and QUIC dependencies (#680):** Updated `rusqlite` and `rusqlite_migration` to pick up a patched `libsqlite3-sys` (RUSTSEC-2026-0459), and updated the locked ZIP and QUIC dependencies for RUSTSEC-2026-0548 and RUSTSEC-2026-0538. The separate unmaintained `chrono` family advisories are acknowledged in `audit` and `deny`; they were not fixed by these updates.
 - **URL parsing (0610, #683):** Pinned `url` to 2.5.9 for RUSTSEC-2026-0592 and updated `form_urlencoded` to 1.2.3.
+- **Curve25519 arithmetic (RUSTSEC-2026-0620, #703):** Updated the locked `curve25519-dalek` to 5.1.0. The 5.0.0 AVX-512 backend could produce incorrect scalar-multiplication results on an attacker-chosen Edwards or Ristretto point, which in the worst case made a valid `ed25519-dalek` signature appear invalid. No other backend was affected, and no policy, budget, or audit setting changed.
 
 ## [0.2.18] - 2026-10-27
 
