@@ -68,6 +68,7 @@ Gate B is scheduled, not a PR gate — a short red window between a merged relea
 - A **missed Gate B weekday** or **missed Thursday cut** is harmless: the next run sees the same half-executed state if still untagged, or (for the cutter) a larger `[Unreleased]`.
 - On a **public** repo, scheduled workflows **auto-disable after ~60 days of repository inactivity**. Re-enable with a `workflow_dispatch` run or any push.
 - Parser unit matrix: `bash scripts/test-release-changelog.sh` (also run as the first step of `release-state.yml`).
+- Gate A tag-placement matrix: `bash scripts/test-check-release-tag.sh` (cut tag passes; post-cut merge is rejected; merge-commit cut passes).
 
 `ci.yml` frontend `ref:` drift is **reported only** by Gate B (warnings do not fail the job). Do not refresh that pin without resolving the Node 24 + Linux CSP gap (see track 0098 / `deferred.md`). `smoke.yml` does not check out the frontend.
 
@@ -85,10 +86,14 @@ Gate A runs on `push: tags`. Any Gate A failure leaves a tag on the remote with 
 
 ```bash
 git push --delete origin vX.Y.Z
-# fix the tree, then re-tag and push
-git tag vX.Y.Z
+# fix the tree, then re-tag and push AT THE CUT COMMIT (never main's tip)
+git tag vX.Y.Z <release-cut-sha>
 git push origin vX.Y.Z
 ```
+
+Gate A also requires that the tag **ship the release-cut tree** (step (e) in `scripts/check-release-tag.sh`): between the commit that set `Cargo.toml` to the release version and the tagged commit, nothing may have been merged. A tag planted at `main`'s tip after the cut satisfies every version assertion while shipping work the dated changelog section never described — that is how v0.2.19 came to carry four post-cut merges, including #707. When (e) fires it prints the cut commit, the tagged commit, the commits in between and the differing files: delete the tag and re-tag the cut commit, or re-cut so the notes cover what the tag ships.
+
+The cut tag job (`release-cut.yml`) already tags `pull_request.merge_commit_sha` for this reason. Hand-tagging must use the same commit, not `main`.
 
 ### Post-publish smoke
 

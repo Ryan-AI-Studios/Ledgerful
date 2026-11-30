@@ -6,10 +6,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Fixed
-
-- **Restricted MCP build:** `cargo build --no-default-features --features mcp,export` compiles again. `change_evidence` is installed unconditionally, so its HTTP worker's `tokio` dependency is now mandatory rather than optional. CI now builds the restricted MCP feature set and type-checks on macOS, the two configurations that reached a release unbuilt.
-
 ## [0.2.19] - 2026-11-29
 
 ### Added
@@ -30,6 +26,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Restricted MCP build (#707):** `cargo build --no-default-features --features mcp,export` compiles again. `change_evidence` is installed unconditionally, so its HTTP worker's `tokio` dependency is now mandatory rather than optional. CI now builds the restricted MCP feature set and type-checks on macOS, the two configurations that reached a release unbuilt.
 - Doctor now reports when it cannot check for the timing table or count its rows. The warning marks the table size as unknown.
 - **Embedded dashboard routes (#689):** Resolve exported directory indexes such as `/changes` and `/changes/` while keeping exact static assets and the fallback for unknown routes.
 - **Linux dependency proposals (#693):** CLI and MCP report `AMBIENT_GIT_CONFIG_OVERRIDE` when inherited Git or XDG configuration prevents passive discovery. The existing refusal remains in place, and the diagnostic does not expose paths or values.
