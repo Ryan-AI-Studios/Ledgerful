@@ -6,6 +6,9 @@ const path = require("node:path");
 const { createFrameReader, encodeMessage } = require("./mcp-frame");
 
 const EXPECTED_TOOLS = [
+  // architecture_propose landed after v0.2.18 and is advertised in the v0.2.19
+  // notes; the wrapper's tools/list must stay in lockstep with the engine.
+  "architecture_propose",
   "change_context",
   "scan",
   "search",
