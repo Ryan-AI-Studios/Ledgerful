@@ -172,7 +172,7 @@ jobs:
             archive: tar
             binary: ledgerful
             target: x86_64-apple-darwin
-          - os: macos-14
+          - os: macos-15
             asset: ledgerful-aarch64-apple-darwin
             archive: tar
             binary: ledgerful
