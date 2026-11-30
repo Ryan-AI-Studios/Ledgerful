@@ -149,6 +149,37 @@ jobs:
           components: rustfmt
       - run: cargo fmt --check
 
+  # The release builds the MCP package with a restricted feature set. Nothing
+  # else builds that combination, which is how the tokio/change_evidence break
+  # reached a release. Keep this required.
+  feature-builds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Build the restricted MCP package feature set
+        run: cargo build --locked --no-default-features --features mcp,export
+      - name: Build export without mcp
+        run: cargo build --locked --no-default-features --features export
+
+  # macOS is a release target but has no compile gate. A macOS-only scope-owner
+  # break reached a release this way. Keep this required.
+  macos-check:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Type-check macOS with all features
+        run: cargo check --locked --all-features
+
   clippy:
     needs: changes
     runs-on: ${{ matrix.os }}

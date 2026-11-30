@@ -95,7 +95,11 @@ ctrlc = "3.4"
 sysinfo = "0.39.6"
 
 # Daemon dependencies
-tokio = { version = "1.53", features = ["rt-multi-thread", "io-std", "macros", "sync", "time", "signal"], optional = true }
+# Not optional: change_evidence is installed unconditionally from lib.rs, and its
+# HTTP worker uses tokio, so every feature combination that compiles the library
+# needs it. The restricted MCP build (--no-default-features --features mcp,export)
+# does not enable web/viz-server/daemon.
+tokio = { version = "1.53", features = ["rt-multi-thread", "io-std", "macros", "sync", "time", "signal"] }
 tokio-tungstenite = { version = "0.30", optional = true }
 futures-util = { version = "0.3", optional = true }
 webbrowser = { version = "1.0", optional = true }
@@ -158,9 +162,9 @@ windows-sys = { version = "0.61", features = ["Win32_System_Pipes", "Win32_Found
 [features]
 default = ["viz-server", "mcp", "web", "export", "self-timing", "sync"]
 export = ["dep:zip"]
-daemon = ["dep:tower-lsp-server", "dep:tokio"]
-viz-server = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:webbrowser"]
-web = ["dep:axum", "dep:tower", "dep:tower-http", "dep:webbrowser", "dep:serde_urlencoded", "dep:zip", "dep:tokio", "dep:utoipa", "dep:futures-util", "export"]
+daemon = ["dep:tower-lsp-server"]
+viz-server = ["dep:tokio-tungstenite", "dep:futures-util", "dep:webbrowser"]
+web = ["dep:axum", "dep:tower", "dep:tower-http", "dep:webbrowser", "dep:serde_urlencoded", "dep:zip", "dep:utoipa", "dep:futures-util", "export"]
 # Off by default so a source install does not need ../ledgerful-frontend/out.
 # Release CI turns it on with --all-features.
 embed-spa = ["web", "dep:rust-embed", "dep:mime_guess"]

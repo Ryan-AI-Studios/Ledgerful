@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Restricted MCP build:** `cargo build --no-default-features --features mcp,export` compiles again. `change_evidence` is installed unconditionally, so its HTTP worker's `tokio` dependency is now mandatory rather than optional. CI now builds the restricted MCP feature set and type-checks on macOS, the two configurations that reached a release unbuilt.
+
 ## [0.2.19] - 2026-11-29
 
 ### Added
