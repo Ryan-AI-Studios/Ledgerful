@@ -393,16 +393,36 @@ mod tests {
     /// so readiness is not racing `wait_timeout` that starts after `spawn()`.
     /// `grouped_timeout_on_shell_with_child` still covers the production
     /// helper's timeout branch.
+    ///
+    /// Readiness and cleanup are separate assertions. Windows CI caught this
+    /// test reporting "grandchild never wrote …" after the full bound, which
+    /// said nothing about the group kill: the helper never started, yet the
+    /// failure was raised after killing it and the cleanup assertion was never
+    /// reached. Readiness now fails first, on its own message, with the
+    /// helper's own startup record; the 60s bound tolerates a cold
+    /// `powershell.exe` on a loaded runner (a healthy start takes ~11s).
     #[test]
     fn grouped_timeout_stops_grandchild_heartbeat() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("heartbeat.txt");
         let marker_arg = marker.display().to_string();
+        let started = dir.path().join("heartbeat.started");
+        let helper_err = dir.path().join("heartbeat.err");
         let cmd = if cfg!(windows) {
             let script = dir.path().join("heartbeat.ps1");
+            // Record that PowerShell itself started, and capture the error if
+            // the loop cannot run. Without this a failed start is
+            // indistinguishable from a cleanup regression.
             std::fs::write(
                 &script,
-                "$path = $args[0]\nwhile ($true) { Add-Content -Path $path -Value 'x'; Start-Sleep -Milliseconds 100 }\n",
+                "$path = $args[0]\n\
+                 try {\n\
+                 Set-Content -LiteralPath \"$path.started\" -Value 'started'\n\
+                 while ($true) { Add-Content -LiteralPath $path -Value 'x'; Start-Sleep -Milliseconds 100 }\n\
+                 } catch {\n\
+                 $_ | Out-File -LiteralPath \"$path.err\" -Encoding utf8\n\
+                 exit 1\n\
+                 }\n",
             )
             .unwrap();
             let mut c = Command::new("cmd");
@@ -411,6 +431,7 @@ mod tests {
                 "/C",
                 "powershell",
                 "-NoProfile",
+                "-NonInteractive",
                 "-File",
                 &script_s,
                 &marker_arg,
@@ -436,10 +457,21 @@ mod tests {
         }
 
         let mut child = wrapped.spawn().expect("spawn heartbeat");
-        let ready = poll_until(Duration::from_secs(30), || marker_len(&marker) > 0);
+        let ready = poll_until(Duration::from_secs(60), || marker_len(&marker) > 0);
+        if !ready {
+            let helper_started = std::fs::read_to_string(&started).ok();
+            let helper_error = std::fs::read_to_string(&helper_err).ok();
+            let _ = child.start_kill();
+            let _ = child.wait();
+            panic!(
+                "grandchild never wrote {marker_arg} within 60s — this is a \
+                 readiness failure, not a cleanup result (helper_started={helper_started:?}, \
+                 helper_error={helper_error:?})"
+            );
+        }
+
         child.start_kill().expect("start_kill");
         child.wait().expect("wait");
-        assert!(ready, "grandchild never wrote {marker_arg}");
 
         let (size_after, stable) = poll_size_stable(&marker, Duration::from_secs(8));
         assert!(
