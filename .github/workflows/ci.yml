@@ -165,6 +165,13 @@ jobs:
         run: cargo build --locked --no-default-features --features mcp,export
       - name: Build export without mcp
         run: cargo build --locked --no-default-features --features export
+      # The release runs this wrapper's smoke test against the restricted
+      # binary; a stale tool list there only surfaced at tag time.
+      - name: Smoke-test the MCP wrapper against the restricted binary
+        working-directory: mcp-server
+        run: |
+          npm ci
+          npm test
 
   # macOS is a release target but has no compile gate. A macOS-only scope-owner
   # break reached a release this way. Keep this required.
