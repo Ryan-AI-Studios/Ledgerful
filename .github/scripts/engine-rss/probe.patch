@@ -1,0 +1,673 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 2ba4110..4ba2417 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -153,7 +153,7 @@ nix = { version = "0.31.3", features = ["signal", "process", "fs"] }
+
+ [target.'cfg(target_os = "windows")'.dependencies]
+ windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Com"] }
+-windows-sys = { version = "0.61", features = ["Win32_System_Pipes", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console"] }
++windows-sys = { version = "0.61", features = ["Win32_System_Pipes", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_ProcessStatus"] }
+
+ [features]
+ default = ["viz-server", "mcp", "web", "export", "self-timing", "sync"]
+diff --git a/src/commands/bench.rs b/src/commands/bench.rs
+index 608f9fc..9d503fb 100644
+--- a/src/commands/bench.rs
++++ b/src/commands/bench.rs
+@@ -21,6 +21,10 @@ use std::sync::mpsc;
+ use std::time::{Duration, Instant};
+ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
++#[cfg(windows)]
++#[path = "bench_memory_witness.rs"]
++mod witness;
++
+ /// Child wall budget per sample (spec §5.3).
+ const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
+ const CHILD_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+@@ -55,6 +59,10 @@ pub fn execute_bench(args: BenchCliArgs) -> Result<()> {
+     if !args.check.is_empty() {
+         return execute_check(&args);
+     }
++    #[cfg(windows)]
++    if let Some(mode) = std::env::var_os(witness::CANARY) {
++        return witness::canary(&mode);
++    }
+     let fixture = args
+         .fixture
+         .as_ref()
+@@ -119,19 +127,34 @@ fn execute_run(args: &BenchCliArgs, fixture: &Path) -> Result<()> {
+     let mut rss_measured_samples: u64 = 0;
+     let mut sampler_wall_us: u64 = 0;
+
+-    for _ in 0..args.runs {
++    #[cfg(windows)]
++    let witness_ceiling = witness::enabled_ceiling(args.workload.as_str());
++    for sample_number in 1..=args.runs {
++        let _ = sample_number;
+         if !args.workload.expects_setup() {
+             prepare_cold_fixture(&fixture_canon, &engine_canon)?;
+         }
+         let cmd = child_command(&exe, &fixture_canon, &config_home, args.workload);
+         // Sampled only for timed samples: an untimed setup index would become a
+         // fast command's peak.
+-        let sampler = MemorySampler::start(std::process::id());
+-        let started = Instant::now();
+-        let outcome = spawn_wait_grouped_captured(cmd, CHILD_TIMEOUT, CHILD_MAX_OUTPUT_BYTES);
+-        // Capture the sample clock the instant the child wait returns, before
+-        // the sampler is stopped/joined, so a join sleep cannot inflate it.
+-        let (ms, sample) = finish_sample(started, sampler)?;
++        #[cfg(windows)]
++        let mut observation = None;
++        #[cfg(windows)]
++        let (outcome, ms, mut sample) = if let Some(ceiling) = witness_ceiling {
++            let (outcome, ms, sample, child) = witness::measure(cmd, ceiling)?;
++            observation = Some(child);
++            (outcome, ms, sample)
++        } else {
++            measure_sample(cmd)?
++        };
++        #[cfg(not(windows))]
++        let (outcome, ms, sample) = measure_sample(cmd)?;
++        #[cfg(windows)]
++        if let Some(child) = observation {
++            if let Some(episode) = sample.witness.take() {
++                witness::emit(sample_number as u64, ms, &sample, episode, child);
++            }
++        }
+         match outcome {
+             Ok(captured) => {
+                 if captured.truncated {
+@@ -255,6 +278,10 @@ fn child_command(
+         .env_remove(LEDGERFUL_STATE_DIR_ENV)
+         .env("LEDGERFUL_NO_NETWORK", "1")
+         .env("LEDGERFUL_CONFIG_HOME", config_home);
++    #[cfg(windows)]
++    {
++        cmd.env_remove(witness::FLAG).env_remove(witness::CANARY);
++    }
+     for name in CHILD_ENV_BUDGET_OVERRIDES {
+         cmd.env_remove(name);
+     }
+@@ -384,28 +411,38 @@ struct MemorySampler {
+     stop_delay: Duration,
+ }
+
+-#[derive(Debug, Default, Clone, Copy)]
++#[derive(Debug, Default)]
+ struct SamplerSample {
+     peak_bytes: Option<u64>,
+     ticks: u64,
+     /// Wall time inside refreshes, in microseconds. Accumulated in micros so a
+     /// sub-millisecond refresh is not truncated to zero per tick.
+     wall_us: u64,
++    #[cfg(windows)]
++    witness: Option<witness::Episode>,
+ }
+
+ impl MemorySampler {
+     fn start(root_pid: u32) -> Self {
+-        Self::start_with_delay(root_pid, Duration::ZERO)
++        Self::start_inner(root_pid, Duration::ZERO, None)
+     }
+
+     /// `stop_delay` is a test seam: production always passes zero. It simulates
+     /// a slow sampler stop so a test can prove the join wait is excluded from
+     /// the sample clock.
++    #[cfg(test)]
+     fn start_with_delay(root_pid: u32, stop_delay: Duration) -> Self {
++        Self::start_inner(root_pid, stop_delay, None)
++    }
++
++    fn start_inner(root_pid: u32, stop_delay: Duration, ceiling: Option<u64>) -> Self {
++        let _ = ceiling;
+         let (stop_tx, stop_rx) = mpsc::channel::<()>();
+         let handle = std::thread::spawn(move || {
+             let mut system = System::new();
+             let mut sample = SamplerSample::default();
++            #[cfg(windows)]
++            let mut probe = ceiling.map(|ceiling| witness::Probe::new(root_pid, ceiling));
+             loop {
+                 match stop_rx.recv_timeout(SAMPLER_TICK) {
+                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+@@ -432,6 +469,10 @@ impl MemorySampler {
+                     })
+                     .collect::<Vec<_>>();
+                 let bytes = tree_rss(&rows, root_pid);
++                #[cfg(windows)]
++                if let Some(probe) = &mut probe {
++                    probe.observe(&system, &rows, bytes, sample.ticks, sample.peak_bytes);
++                }
+                 // A tick that observed no descendant is not coverage: counting it
+                 // would break the receipt's `rssTicks == 0 iff rssMeasuredSamples == 0`
+                 // invariant when a child exits between spawn and the first tick.
+@@ -441,6 +482,10 @@ impl MemorySampler {
+                         Some(sample.peak_bytes.map_or(bytes, |seen| seen.max(bytes)));
+                 }
+             }
++            #[cfg(windows)]
++            {
++                sample.witness = probe.map(|probe| probe.episode);
++            }
+             sample
+         });
+         Self {
+@@ -464,6 +509,20 @@ impl MemorySampler {
+     }
+ }
+
++fn measure_sample(
++    cmd: Command,
++) -> Result<(
++    std::result::Result<crate::exec::grouped::CapturedGrouped, GroupedProcessError>,
++    i64,
++    SamplerSample,
++)> {
++    let sampler = MemorySampler::start(std::process::id());
++    let started = Instant::now();
++    let outcome = spawn_wait_grouped_captured(cmd, CHILD_TIMEOUT, CHILD_MAX_OUTPUT_BYTES);
++    let (ms, sample) = finish_sample(started, sampler)?;
++    Ok((outcome, ms, sample))
++}
++
+ /// Capture the sample clock before joining the sampler. The join wait must
+ /// never enter the recorded sample duration; a delayed stop is covered by
+ /// `sample_clock__delayed_sampler_stop__excludes_join_wait`.
+@@ -475,6 +534,14 @@ fn finish_sample(started: Instant, sampler: MemorySampler) -> Result<(i64, Sampl
+
+ /// Sum working set for strict descendants of `root`; the runner itself is excluded.
+ fn tree_rss(rows: &[(u32, Option<u32>, u64)], root: u32) -> u64 {
++    let mut total = 0_u64;
++    visit_tree(rows, root, |_, _, memory| {
++        total = total.saturating_add(memory)
++    });
++    total
++}
++
++fn visit_tree(rows: &[(u32, Option<u32>, u64)], root: u32, mut visit: impl FnMut(u32, u32, u64)) {
+     let mut children: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+     for (pid, parent, _) in rows {
+         if let Some(parent) = parent {
+@@ -484,7 +551,6 @@ fn tree_rss(rows: &[(u32, Option<u32>, u64)], root: u32) -> u64 {
+     let mut seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+     seen.insert(root);
+     let mut stack = vec![(root, 0_usize)];
+-    let mut total = 0_u64;
+     while let Some((pid, depth)) = stack.pop() {
+         // Bound the walk: a synthetic or corrupted tree must not traverse
+         // without limit. Depth 1 is a direct child; depth 32 is still counted.
+@@ -497,14 +563,13 @@ fn tree_rss(rows: &[(u32, Option<u32>, u64)], root: u32) -> u64 {
+                 // not loop forever.
+                 if seen.insert(*kid) {
+                     if let Some((_, _, memory)) = rows.iter().find(|(id, _, _)| id == kid) {
+-                        total = total.saturating_add(*memory);
++                        visit(*kid, pid, *memory);
+                     }
+                     stack.push((*kid, depth + 1));
+                 }
+             }
+         }
+     }
+-    total
+ }
+
+ /// Fixture identity: file count is part of the id (`"<count>:<hash>"`).
+diff --git a/src/commands/bench_memory_witness.rs b/src/commands/bench_memory_witness.rs
+new file mode 100644
+index 0000000..48c4159
+--- /dev/null
++++ b/src/commands/bench_memory_witness.rs
+@@ -0,0 +1,400 @@
++use super::{
++    CHILD_MAX_OUTPUT_BYTES, CHILD_TIMEOUT, MemorySampler, SamplerSample, finish_sample, visit_tree,
++};
++use crate::exec::grouped::{CapturedGrouped, GroupedProcessError, spawn_wait_grouped_observed};
++use serde::Serialize;
++use std::ffi::OsStr;
++use std::mem::size_of_val;
++use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
++use std::process::{Command, Stdio};
++use std::time::{Duration, Instant};
++use sysinfo::{Pid, System};
++use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
++use windows_sys::Win32::System::JobObjects::IsProcessInJob;
++use windows_sys::Win32::System::ProcessStatus::{
++    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
++};
++use windows_sys::Win32::System::Threading::{
++    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
++};
++
++pub(super) const FLAG: &str = "LEDGERFUL_BENCH_RSS_WITNESS";
++pub(super) const CANARY: &str = "LEDGERFUL_BENCH_RSS_CANARY";
++const PREFIX: &str = "LEDGERFUL_RSS_WITNESS_V3";
++const FILETIME_EPOCH: u64 = 116_444_736_000_000_000;
++const ROW_LIMIT: usize = 64;
++
++pub(super) fn enabled_ceiling(workload: &str) -> Option<u64> {
++    if std::env::var(FLAG).as_deref() != Ok("1") {
++        return None;
++    }
++    // Diagnostic capture triggers only. The original budget check is authoritative.
++    match workload {
++        "context-warm" | "impact-warm" => Some(67_108_864),
++        "review-warm" => Some(218_103_808),
++        _ => None,
++    }
++}
++
++#[derive(Debug, Default, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub(super) struct Episode {
++    ceiling: u64,
++    root_pid: u32,
++    root_creation: Option<u64>,
++    polls: u64,
++    over_ceiling_ticks: u64,
++    acquisition_us: u64,
++    first_over: Option<Frame>,
++    highest: Option<Frame>,
++}
++
++#[derive(Clone, Debug, Serialize)]
++#[serde(rename_all = "camelCase")]
++struct Frame {
++    tick: u64,
++    poll: u64,
++    offset_us: u64,
++    sampled_bytes: u64,
++    held_out_bytes: u64,
++    held_out_rows: u64,
++    rows: Vec<Row>,
++}
++
++#[derive(Clone, Debug, Serialize)]
++#[serde(rename_all = "camelCase")]
++struct Row {
++    pid: u32,
++    parent: u32,
++    start_sec: Option<u64>,
++    sampled_bytes: u64,
++    reading: Reading,
++}
++
++#[derive(Clone, Debug, Default, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub(super) struct Reading {
++    creation: Option<u64>,
++    exit: Option<u64>,
++    any_job: Option<bool>,
++    counters: Option<Counters>,
++}
++
++#[derive(Clone, Debug, Serialize)]
++#[serde(rename_all = "camelCase")]
++struct Counters {
++    working_set_bytes: u64,
++    peak_working_set_bytes: u64,
++    private_commit_bytes: u64,
++    peak_pagefile_usage_bytes: u64,
++}
++
++pub(super) struct Probe {
++    ceiling: u64,
++    started: Instant,
++    pub(super) episode: Episode,
++}
++
++impl Probe {
++    pub(super) fn new(root_pid: u32, ceiling: u64) -> Self {
++        // SAFETY: the current process pseudohandle remains valid in this thread.
++        let root_creation = times(unsafe { GetCurrentProcess() }).map(|(creation, _)| creation);
++        Self {
++            ceiling,
++            started: Instant::now(),
++            episode: Episode {
++                ceiling,
++                root_pid,
++                root_creation,
++                ..Episode::default()
++            },
++        }
++    }
++
++    pub(super) fn observe(
++        &mut self,
++        system: &System,
++        rows: &[(u32, Option<u32>, u64)],
++        bytes: u64,
++        previous_ticks: u64,
++        previous_peak: Option<u64>,
++    ) {
++        self.episode.polls += 1;
++        let new_peak = bytes > previous_peak.unwrap_or(0);
++        let over = bytes > self.ceiling;
++        let first_over = over && self.episode.over_ceiling_ticks == 0;
++        self.episode.over_ceiling_ticks += u64::from(over);
++        if !new_peak && !first_over {
++            return;
++        }
++        let started = Instant::now();
++        let frame = capture(
++            rows,
++            self.episode.root_pid,
++            Frame {
++                tick: previous_ticks + 1,
++                poll: self.episode.polls,
++                offset_us: self.started.elapsed().as_micros() as u64,
++                sampled_bytes: bytes,
++                held_out_bytes: 0,
++                held_out_rows: 0,
++                rows: Vec::new(),
++            },
++            |pid| {
++                system
++                    .process(Pid::from_u32(pid))
++                    .map(|p| p.start_time())
++                    .filter(|&sec| sec != 0)
++            },
++            read_pid,
++        );
++        if first_over {
++            self.episode.first_over = Some(frame.clone());
++        }
++        if new_peak {
++            self.episode.highest = Some(frame);
++        }
++        self.episode.acquisition_us += started.elapsed().as_micros() as u64;
++    }
++}
++
++fn capture(
++    rows: &[(u32, Option<u32>, u64)],
++    root_pid: u32,
++    mut frame: Frame,
++    start_sec: impl Fn(u32) -> Option<u64>,
++    read: impl Fn(u32) -> Reading,
++) -> Frame {
++    visit_tree(rows, root_pid, |pid, parent, sampled_bytes| {
++        if frame.rows.len() == ROW_LIMIT {
++            frame.held_out_bytes = frame.held_out_bytes.saturating_add(sampled_bytes);
++            frame.held_out_rows += 1;
++        } else {
++            frame.rows.push(Row {
++                pid,
++                parent,
++                start_sec: start_sec(pid),
++                sampled_bytes,
++                reading: read(pid),
++            });
++        }
++    });
++    frame
++}
++
++fn times(handle: HANDLE) -> Option<(u64, Option<u64>)> {
++    let mut creation = FILETIME::default();
++    let mut exit = FILETIME::default();
++    let mut kernel = FILETIME::default();
++    let mut user = FILETIME::default();
++    // SAFETY: callers hold a live handle or the current-process pseudohandle.
++    if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
++        return None;
++    }
++    let ticks =
++        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
++    let exit = ticks(exit);
++    Some((ticks(creation), (exit != 0).then_some(exit)))
++}
++
++fn read_pid(pid: u32) -> Reading {
++    // SAFETY: a non-null handle transfers to OwnedHandle and remains held during the reads.
++    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
++    if handle.is_null() {
++        return Reading::default();
++    }
++    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
++    read_handle(handle.as_raw_handle())
++}
++
++fn read_handle(handle: HANDLE) -> Reading {
++    let (creation, exit) = times(handle).unwrap_or_default();
++    let mut native = PROCESS_MEMORY_COUNTERS_EX::default();
++    let length = size_of_val(&native) as u32;
++    native.cb = length;
++    let mut in_job = 0;
++    // SAFETY: buffers have the documented sizes and the process handle is held.
++    let counters = unsafe {
++        K32GetProcessMemoryInfo(
++            handle,
++            (&mut native as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
++            length,
++        )
++    };
++    // A null job handle queries membership in any Job Object. process-wrap does
++    // not expose its particular job handle or its job-wide counters.
++    let membership = unsafe { IsProcessInJob(handle, std::ptr::null_mut(), &mut in_job) };
++    Reading {
++        creation: (creation >= FILETIME_EPOCH).then_some(creation),
++        exit,
++        any_job: (membership != 0).then_some(in_job != 0),
++        counters: (counters != 0).then_some(Counters {
++            working_set_bytes: native.WorkingSetSize as u64,
++            peak_working_set_bytes: native.PeakWorkingSetSize as u64,
++            private_commit_bytes: native.PrivateUsage as u64,
++            peak_pagefile_usage_bytes: native.PeakPagefileUsage as u64,
++        }),
++    }
++}
++
++#[derive(Debug, Default, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub(super) struct ChildReading {
++    pid: Option<u32>,
++    reading: Reading,
++}
++
++pub(super) fn measure(
++    cmd: Command,
++    ceiling: u64,
++) -> miette::Result<(
++    Result<CapturedGrouped, GroupedProcessError>,
++    i64,
++    SamplerSample,
++    ChildReading,
++)> {
++    let sampler = MemorySampler::start_inner(std::process::id(), Duration::ZERO, Some(ceiling));
++    let mut direct = ChildReading::default();
++    let started = Instant::now();
++    let outcome =
++        spawn_wait_grouped_observed(cmd, CHILD_TIMEOUT, CHILD_MAX_OUTPUT_BYTES, |handle| {
++            if let Some(handle) = handle {
++                direct = read_child(handle);
++            }
++        });
++    let (ms, sample) = finish_sample(started, sampler)?;
++    Ok((outcome, ms, sample, direct))
++}
++
++fn read_child(handle: BorrowedHandle<'_>) -> ChildReading {
++    // SAFETY: BorrowedHandle keeps the native Child alive until the read returns.
++    let pid =
++        unsafe { windows_sys::Win32::System::Threading::GetProcessId(handle.as_raw_handle()) };
++    ChildReading {
++        pid: (pid != 0).then_some(pid),
++        reading: read_handle(handle.as_raw_handle()),
++    }
++}
++
++pub(super) fn emit(
++    sample: u64,
++    ms: i64,
++    summary: &SamplerSample,
++    episode: Episode,
++    direct: ChildReading,
++) {
++    let envelope = serde_json::json!({
++        "sample": sample, "sampleMs": ms, "ticks": summary.ticks, "refreshUs": summary.wall_us,
++        "episode": episode, "direct": direct,
++    });
++    eprintln!("{PREFIX} {envelope}");
++}
++
++pub(super) fn canary(mode: &OsStr) -> miette::Result<()> {
++    use miette::{IntoDiagnostic, ensure};
++    const MIB: usize = 1024 * 1024;
++    fn touch(bytes: usize) {
++        let allocation = vec![0xa5_u8; bytes];
++        std::hint::black_box(&allocation);
++    }
++    let exe = || std::env::current_exe().into_diagnostic();
++    match mode.to_str() {
++        Some("direct") => touch(48 * MIB),
++        Some("leaf") => {
++            touch(96 * MIB);
++            println!("touched");
++        }
++        Some("parent") => {
++            let output = Command::new(exe()?)
++                .args(["bench", "--fixture", "."])
++                .env(CANARY, "leaf")
++                .output()
++                .into_diagnostic()?;
++            ensure!(
++                output.status.success() && output.stdout.starts_with(b"touched"),
++                "descendant did not complete"
++            );
++            std::thread::sleep(Duration::from_millis(600));
++        }
++        Some("driver") => {
++            for mode in ["direct", "parent"] {
++                let mut cmd = Command::new(exe()?);
++                cmd.args(["bench", "--fixture", "."])
++                    .stdin(Stdio::null())
++                    .env(CANARY, mode);
++                let (result, ms, mut summary, direct) = measure(cmd, 1)?;
++                ensure!(
++                    result.into_diagnostic()?.status.success(),
++                    "canary child failed"
++                );
++                ensure!(
++                    direct.pid.is_some()
++                        && direct.reading.creation.is_some()
++                        && direct.reading.exit.is_some(),
++                    "held child identity missing"
++                );
++                let counters = direct
++                    .reading
++                    .counters
++                    .as_ref()
++                    .ok_or_else(|| miette::miette!("after-wait counters unavailable"))?;
++                if mode == "direct" {
++                    ensure!(
++                        counters.peak_working_set_bytes >= 48 * MIB as u64,
++                        "known working set missing"
++                    );
++                } else {
++                    ensure!(
++                        counters.peak_working_set_bytes < 96 * MIB as u64,
++                        "descendant allocation appears in the direct peak"
++                    );
++                    ensure!(summary.ticks > 0, "parent was not sampled");
++                }
++                let episode = summary.witness.take().unwrap();
++                emit(
++                    if mode == "direct" { 1 } else { 2 },
++                    ms,
++                    &summary,
++                    episode,
++                    direct,
++                );
++            }
++            let rows = (2..=67)
++                .map(|pid| (pid, Some(1), u64::from(pid)))
++                .collect::<Vec<_>>();
++            let frame = capture(
++                &rows,
++                1,
++                Frame {
++                    tick: 1,
++                    poll: 1,
++                    offset_us: 0,
++                    sampled_bytes: super::tree_rss(&rows, 1),
++                    held_out_bytes: 0,
++                    held_out_rows: 0,
++                    rows: Vec::new(),
++                },
++                |_| None,
++                |_| Reading::default(),
++            );
++            ensure!(
++                frame.rows.len() == 64
++                    && frame.held_out_rows == 2
++                    && frame.held_out_bytes == 133
++                    && frame.rows.iter().map(|row| row.sampled_bytes).sum::<u64>()
++                        + frame.held_out_bytes
++                        == frame.sampled_bytes,
++                "capped original bytes do not reconcile"
++            );
++            ensure!(
++                read_pid(0).creation.is_none() && read_pid(0).counters.is_none(),
++                "unexpected PID zero reading"
++            );
++            println!(
++                "canary passed: 2 held-child episodes, descendant completion, 64-row cap, unreadable PID"
++            );
++        }
++        _ => return Err(miette::miette!("invalid RSS canary mode")),
++    }
++    Ok(())
++}
+diff --git a/src/exec/grouped.rs b/src/exec/grouped.rs
+index 1021763..92e957b 100644
+--- a/src/exec/grouped.rs
++++ b/src/exec/grouped.rs
+@@ -115,9 +115,30 @@ pub fn spawn_wait_grouped(
+ /// and return exit status plus captured output. Used by verify boundary and
+ /// validators so timeout kills the whole process tree.
+ pub fn spawn_wait_grouped_captured(
++    command: Command,
++    timeout: Duration,
++    max_output_bytes: usize,
++) -> Result<CapturedGrouped, GroupedProcessError> {
++    spawn_captured(command, timeout, max_output_bytes, |_| {})
++}
++
++#[cfg(windows)]
++pub(crate) fn spawn_wait_grouped_observed(
++    command: Command,
++    timeout: Duration,
++    max_output_bytes: usize,
++    observe: impl FnOnce(Option<std::os::windows::io::BorrowedHandle<'_>>),
++) -> Result<CapturedGrouped, GroupedProcessError> {
++    spawn_captured(command, timeout, max_output_bytes, |child| {
++        observe(child.process_handle());
++    })
++}
++
++fn spawn_captured(
+     mut command: Command,
+     timeout: Duration,
+     max_output_bytes: usize,
++    observe: impl FnOnce(&dyn ChildWrapper),
+ ) -> Result<CapturedGrouped, GroupedProcessError> {
+     use std::thread;
+
+@@ -201,12 +222,14 @@ pub fn spawn_wait_grouped_captured(
+     let stderr = join_reader(stderr_handle);
+     let truncated = stdout.truncated || stderr.truncated;
+
+-    Ok(CapturedGrouped {
++    let captured = CapturedGrouped {
+         status,
+         stdout: stdout.output,
+         stderr: stderr.output,
+         truncated,
+-    })
++    };
++    observe(child.as_ref());
++    Ok(captured)
+ }
+
+ #[derive(Debug)]
