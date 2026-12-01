@@ -1,8 +1,11 @@
-use crate::git::{ChangeType, FileChange};
+use crate::git::{ChangeType, FileChange, GitError};
 use gix::Repository;
 use gix::bstr::ByteSlice;
 
-pub fn classify_status(_repo: &Repository, item: &gix::status::Item) -> Option<Vec<FileChange>> {
+pub fn classify_status(
+    _repo: &Repository,
+    item: &gix::status::Item,
+) -> Result<Option<Vec<FileChange>>, GitError> {
     let mut results = Vec::new();
 
     match item {
@@ -14,20 +17,33 @@ pub fn classify_status(_repo: &Repository, item: &gix::status::Item) -> Option<V
                     copy,
                     ..
                 } => {
-                    let path =
-                        gix::path::from_bstr(dirwalk_entry.rela_path.as_bstr()).to_path_buf();
+                    let path = gix::path::from_bstr(dirwalk_entry.rela_path.as_bstr())
+                        .map_err(|source| GitError::PathConversionFailed {
+                            source: Box::new(source),
+                        })?
+                        .to_path_buf();
                     let change_type = if *copy {
                         ChangeType::Added
                     } else {
                         ChangeType::Renamed {
-                            old_path: gix::path::from_bstr(source.rela_path()).to_path_buf(),
+                            old_path: gix::path::from_bstr(source.rela_path())
+                                .map_err(|source| GitError::PathConversionFailed {
+                                    source: Box::new(source),
+                                })?
+                                .to_path_buf(),
                         }
                     };
                     (path, change_type)
                 }
                 _ => {
-                    let summary = change.summary()?;
-                    let path = gix::path::from_bstr(change.rela_path()).to_path_buf();
+                    let Some(summary) = change.summary() else {
+                        return Ok(None);
+                    };
+                    let path = gix::path::from_bstr(change.rela_path())
+                        .map_err(|source| GitError::PathConversionFailed {
+                            source: Box::new(source),
+                        })?
+                        .to_path_buf();
                     let change_type = match summary {
                         gix::status::index_worktree::iter::Summary::Added => ChangeType::Added,
                         gix::status::index_worktree::iter::Summary::Modified => {
@@ -63,15 +79,27 @@ pub fn classify_status(_repo: &Repository, item: &gix::status::Item) -> Option<V
             let (change_type, path) = match change {
                 Change::Addition { location, .. } => (
                     ChangeType::Added,
-                    gix::path::from_bstr(location.as_ref()).to_path_buf(),
+                    gix::path::from_bstr(location.as_ref())
+                        .map_err(|source| GitError::PathConversionFailed {
+                            source: Box::new(source),
+                        })?
+                        .to_path_buf(),
                 ),
                 Change::Deletion { location, .. } => (
                     ChangeType::Deleted,
-                    gix::path::from_bstr(location.as_ref()).to_path_buf(),
+                    gix::path::from_bstr(location.as_ref())
+                        .map_err(|source| GitError::PathConversionFailed {
+                            source: Box::new(source),
+                        })?
+                        .to_path_buf(),
                 ),
                 Change::Modification { location, .. } => (
                     ChangeType::Modified,
-                    gix::path::from_bstr(location.as_ref()).to_path_buf(),
+                    gix::path::from_bstr(location.as_ref())
+                        .map_err(|source| GitError::PathConversionFailed {
+                            source: Box::new(source),
+                        })?
+                        .to_path_buf(),
                 ),
                 Change::Rewrite {
                     source_location,
@@ -80,9 +108,17 @@ pub fn classify_status(_repo: &Repository, item: &gix::status::Item) -> Option<V
                     ..
                 } => (
                     ChangeType::Renamed {
-                        old_path: gix::path::from_bstr(source_location.as_ref()).to_path_buf(),
+                        old_path: gix::path::from_bstr(source_location.as_ref())
+                            .map_err(|source| GitError::PathConversionFailed {
+                                source: Box::new(source),
+                            })?
+                            .to_path_buf(),
                     },
-                    gix::path::from_bstr(location.as_ref()).to_path_buf(),
+                    gix::path::from_bstr(location.as_ref())
+                        .map_err(|source| GitError::PathConversionFailed {
+                            source: Box::new(source),
+                        })?
+                        .to_path_buf(),
                 ),
                 Change::Rewrite {
                     location,
@@ -90,7 +126,11 @@ pub fn classify_status(_repo: &Repository, item: &gix::status::Item) -> Option<V
                     ..
                 } => (
                     ChangeType::Added,
-                    gix::path::from_bstr(location.as_ref()).to_path_buf(),
+                    gix::path::from_bstr(location.as_ref())
+                        .map_err(|source| GitError::PathConversionFailed {
+                            source: Box::new(source),
+                        })?
+                        .to_path_buf(),
                 ),
             };
 
@@ -103,8 +143,8 @@ pub fn classify_status(_repo: &Repository, item: &gix::status::Item) -> Option<V
     }
 
     if results.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(results)
+        Ok(Some(results))
     }
 }

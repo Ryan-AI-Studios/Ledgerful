@@ -4,9 +4,9 @@ use super::contained::{ContainedRoot, ReadBudget, ReadError};
 use super::pack::{Work, verify_hash};
 use gix::ObjectId;
 use gix::bstr::ByteSlice;
-use gix::features::zlib::{Decompress, FlushDecompress, Status};
 use gix::hash::Kind::Sha1;
 use gix::objs::{CommitRefIter, Kind, TreeRefIter, commit::ref_iter::Token, tree::EntryRef};
+use gix::zlib::{Decompress, FlushDecompress, Status};
 
 type GitResult<T> = Result<T, &'static str>;
 pub(super) const MAX_COMMIT_BYTES: usize = 16 * 1024;

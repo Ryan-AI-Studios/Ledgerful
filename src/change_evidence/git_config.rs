@@ -68,7 +68,6 @@ pub(super) fn admit_local_git_config_with(
 
     let format_version = config
         .integer("core.repositoryformatversion")
-        .transpose()
         .map_err(|_| LocalGitConfigError::Invalid)?;
     if !matches!(format_version, Some(0 | 1)) || boolean(&config, "core.bare")? != Some(false) {
         return Err(LocalGitConfigError::Unsupported);
@@ -78,7 +77,7 @@ pub(super) fn admit_local_git_config_with(
         ("extensions.refstorage", "files"),
     ] {
         if let Some(value) = config.string(key)
-            && (format_version != Some(1) || value.as_ref() != supported)
+            && (format_version != Some(1) || value.as_bstr().to_str().ok() != Some(supported))
         {
             return Err(LocalGitConfigError::Unsupported);
         }
@@ -162,10 +161,7 @@ pub(super) fn admit_discovery_home_config(bytes: &[u8]) -> bool {
             return false;
         };
         for key in section.body().value_names() {
-            if !keys
-                .iter()
-                .any(|allowed| key.as_ref().eq_ignore_ascii_case(allowed))
-            {
+            if !keys.iter().any(|allowed| key.eq_ignore_ascii_case(allowed)) {
                 return false;
             }
         }
@@ -173,7 +169,7 @@ pub(super) fn admit_discovery_home_config(bytes: &[u8]) -> bool {
     true
 }
 
-fn check_fields(config: &config::File<'_>, proposal: bool) -> Result<(), LocalGitConfigError> {
+fn check_fields(config: &config::File, proposal: bool) -> Result<(), LocalGitConfigError> {
     let mut seen_core = [false; CORE.len()];
     let mut seen_extensions = [false; EXTENSIONS.len()];
     for section in config.sections() {
@@ -200,7 +196,7 @@ fn check_fields(config: &config::File<'_>, proposal: bool) -> Result<(), LocalGi
         for value_name in section.body().value_names() {
             let slot = allowed
                 .iter()
-                .position(|key| value_name.as_ref().eq_ignore_ascii_case(key))
+                .position(|key| value_name.eq_ignore_ascii_case(key))
                 .ok_or(LocalGitConfigError::Unsupported)?;
             if let Some(seen) = seen.as_deref_mut() {
                 if std::mem::replace(&mut seen[slot], true) {
@@ -215,9 +211,8 @@ fn check_fields(config: &config::File<'_>, proposal: bool) -> Result<(), LocalGi
     Ok(())
 }
 
-fn boolean(config: &config::File<'_>, key: &str) -> Result<Option<bool>, LocalGitConfigError> {
+fn boolean(config: &config::File, key: &str) -> Result<Option<bool>, LocalGitConfigError> {
     config
         .boolean(key)
-        .transpose()
         .map_err(|_| LocalGitConfigError::Invalid)
 }
