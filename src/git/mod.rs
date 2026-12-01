@@ -37,14 +37,14 @@ pub enum GitError {
     RepoDiscoveryFailed {
         path: String,
         #[source]
-        source: Box<gix::discover::Error>,
+        source: Box<gix::Error>,
     },
 
     #[error("Failed to open git repository at {path}")]
     RepoOpenFailed {
         path: String,
         #[source]
-        source: Box<gix::open::Error>,
+        source: Box<gix::Error>,
     },
 
     #[error("Process policy denied git command")]
@@ -68,43 +68,43 @@ pub enum GitError {
     #[error("Failed to read git HEAD")]
     HeadFailed {
         #[source]
-        source: Box<gix::reference::find::existing::Error>,
+        source: Box<gix::Error>,
     },
 
     #[error("Failed to start git status")]
     StatusPlatform {
         #[source]
-        source: Box<gix::status::Error>,
+        source: Box<gix::Error>,
     },
 
     #[error("Failed to iterate git status")]
     StatusIter {
         #[source]
-        source: Box<gix::status::into_iter::Error>,
+        source: Box<gix::Error>,
     },
 
     #[error("Failed to read git status item")]
     StatusItem {
         #[source]
-        source: Box<gix::status::iter::Error>,
+        source: Box<gix::Error>,
     },
 
     #[error("Failed to read HEAD commit")]
     HeadCommitFailed {
         #[source]
-        source: Box<gix::reference::head_commit::Error>,
+        source: Box<gix::Error>,
     },
 
     #[error("Failed to walk git history")]
     HistoryWalkFailed {
         #[source]
-        source: Box<gix::revision::walk::Error>,
+        source: Box<gix::Error>,
     },
 
     #[error("Failed to read commit time")]
     CommitTimeFailed {
         #[source]
-        source: Box<gix::object::commit::Error>,
+        source: Box<gix::Error>,
     },
 
     #[error("Shallow clone detected")]
@@ -112,6 +112,18 @@ pub enum GitError {
         "Temporal analysis requires full history. Run `git fetch --unshallow` to fix."
     ))]
     ShallowClone,
+
+    #[error("Failed to determine whether the repository is shallow")]
+    ShallowCheckFailed {
+        #[source]
+        source: Box<gix::Error>,
+    },
+
+    #[error("Failed to convert a Git path to a platform path")]
+    PathConversionFailed {
+        #[source]
+        source: Box<gix::Error>,
+    },
 
     #[error(
         "Insufficient history for temporal analysis (found {found} commits, need at least {required})"

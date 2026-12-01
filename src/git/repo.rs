@@ -90,8 +90,8 @@ pub fn commit_ancestry(repo: &Repository, running_sha: &str, head_sha: &str) -> 
         return CommitAncestry::SameCommit;
     }
     let base = match repo.merge_base(running, head) {
-        Ok(id) => id.detach(),
-        Err(_) => return CommitAncestry::Unknown,
+        Ok(Some(id)) => id.detach(),
+        _ => return CommitAncestry::Unknown,
     };
     if base == running {
         CommitAncestry::RunningIsAncestor

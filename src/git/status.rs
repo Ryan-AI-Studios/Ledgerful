@@ -28,7 +28,7 @@ pub fn get_repo_status(repo: &Repository) -> Result<Vec<FileChange>, GitError> {
         let item = item.map_err(|e| GitError::StatusItem {
             source: Box::new(e),
         })?;
-        if let Some(changes) = classify_status(repo, &item) {
+        if let Some(changes) = classify_status(repo, &item)? {
             file_changes.extend(changes);
         }
     }

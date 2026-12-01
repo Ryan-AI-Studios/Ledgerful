@@ -709,7 +709,7 @@ impl QualifiedCaptureStorage<'_> {
     }
 
     fn confirm_for_write(&mut self, attempt: &AttemptIdentity) -> Result<(), CaptureUnavailable> {
-        if &attempt.scope_guard != self.guard.as_bytes() || attempt.head != self.head.to_string() {
+        if &attempt.scope_guard != self.guard.as_bytes() || attempt.head != self.head {
             return Err(CaptureUnavailable::ScopeUnavailable);
         }
         // Sample companion names once more immediately before SQLite work.

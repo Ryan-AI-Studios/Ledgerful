@@ -1,13 +1,21 @@
 //! Bounded decoding of verified objects from retained Git pack bytes.
 use super::buffer::{MemoryBudget, Reservation, ReservedBytes};
 use gix::ObjectId;
-use gix::features::hash::crc32_update;
-use gix::features::zlib::{Decompress, FlushDecompress, Status};
-use gix::hash::Kind::Sha1;
+
 use gix::objs::Kind;
 use gix::odb::pack::data::{Entry, entry::Header};
+use gix::zlib::{Decompress, FlushDecompress, Status};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+/// CRC32 continuation over one chunk. gix 0.90 no longer re-exports the old
+/// `gix::features::hash::crc32_update`, so this keeps the same contract:
+/// `previous_value` is 0 for the first chunk and the prior return value after.
+fn crc32_update(previous_value: u32, bytes: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new_with_initial(previous_value);
+    hasher.update(bytes);
+    hasher.finalize()
+}
 
 type PackResult<T> = Result<T, &'static str>;
 pub(crate) const MAX_PACK_BYTES: usize = 16 * 1024 * 1024;
@@ -153,7 +161,7 @@ pub(crate) fn verify_hash(
     expected: ObjectId,
     work: &mut Work<'_>,
 ) -> PackResult<()> {
-    let mut hash = gix::hash::hasher(Sha1);
+    let mut hash = gix::hash::hasher(gix::hash::Kind::Sha1);
     work.charge(prefix.len())?;
     hash.update(prefix);
     for chunk in bytes.chunks(CHUNK) {
@@ -325,8 +333,8 @@ impl<'a> Pack<'a> {
                 _ => return Err("entry-type"),
             };
         let header = span.get(..header_len).ok_or("entry-header")?;
-        let entry =
-            Entry::from_bytes(header, row.offset as u64, HASH_BYTES).map_err(|_| "entry-header")?;
+        let entry = Entry::from_bytes(header, row.offset as u64, gix::hash::Kind::Sha1)
+            .map_err(|_| "entry-header")?;
         if entry.decompressed_size > MAX_OBJECT as u64 || entry.data_offset as usize >= row.end {
             return Err("entry-size");
         }
@@ -598,7 +606,7 @@ mod tests {
     #[test]
     fn admitted_pack_tables_remain_charged_to_another_work_until_drop() {
         fn hash(bytes: &[u8]) -> ObjectId {
-            let mut hasher = gix::hash::hasher(Sha1);
+            let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
             hasher.update(bytes);
             hasher.try_finalize().unwrap()
         }

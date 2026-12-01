@@ -114,7 +114,13 @@ impl<'repo> HistoryProvider for GixHistoryProvider<'repo> {
         #[cfg(test)]
         crate::impact::budget::test_hooks::incr_walk_count();
 
-        if self.repo.is_shallow() {
+        if self
+            .repo
+            .is_shallow()
+            .map_err(|source| GitError::ShallowCheckFailed {
+                source: Box::new(source),
+            })?
+        {
             return Err(GitError::ShallowClone);
         }
 
