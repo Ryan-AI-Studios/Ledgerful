@@ -182,7 +182,7 @@ pub fn parse_python_decorators(content: &str) -> HashMap<String, Vec<String>> {
         let mut func_name = String::new();
         let mut decorator = String::new();
 
-        for capture in m.captures {
+        for capture in m.captures() {
             let name = query.capture_names()[capture.index as usize];
             match name {
                 "func_name" => {

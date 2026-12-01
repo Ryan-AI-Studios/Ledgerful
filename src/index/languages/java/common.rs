@@ -80,12 +80,14 @@ fn has_literal_modifier(node: Node, kind: &str) -> bool {
 pub fn nearest_enclosing_type_kind(node: Node) -> Option<&'static str> {
     let mut current = node.parent();
     while let Some(parent) = current {
+        // tree-sitter 0.27 ties `Node::kind()` to the node borrow, so the
+        // matched literal is returned instead of the borrowed node kind.
         match parent.kind() {
-            "class_declaration"
-            | "record_declaration"
-            | "interface_declaration"
-            | "enum_declaration"
-            | "annotation_type_declaration" => return Some(parent.kind()),
+            "class_declaration" => return Some("class_declaration"),
+            "record_declaration" => return Some("record_declaration"),
+            "interface_declaration" => return Some("interface_declaration"),
+            "enum_declaration" => return Some("enum_declaration"),
+            "annotation_type_declaration" => return Some("annotation_type_declaration"),
             _ => current = parent.parent(),
         }
     }

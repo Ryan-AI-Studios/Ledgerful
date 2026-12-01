@@ -297,7 +297,7 @@ impl AstChunker {
             let mut kind = SymbolKind::Function;
             let mut symbol_node = None;
 
-            for capture in m.captures {
+            for capture in m.captures() {
                 let capture_name = query.capture_names()[capture.index as usize];
                 match capture_name {
                     "name" => {
@@ -393,7 +393,7 @@ impl AstChunker {
             let mut kind = SymbolKind::Function;
             let mut symbol_node = None;
 
-            for capture in m.captures {
+            for capture in m.captures() {
                 let capture_name = query.capture_names()[capture.index as usize];
                 match capture_name {
                     "name" => {
