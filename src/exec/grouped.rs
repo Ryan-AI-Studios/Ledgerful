@@ -387,6 +387,126 @@ mod tests {
         (last, quiet_since.elapsed() >= Duration::from_millis(400))
     }
 
+    /// Paths and script for the PowerShell heartbeat helper shared by the
+    /// readiness test and the startup-failure test.
+    #[cfg(windows)]
+    struct HeartbeatHelper {
+        script: std::path::PathBuf,
+        marker: std::path::PathBuf,
+        started: std::path::PathBuf,
+        error: std::path::PathBuf,
+    }
+
+    /// Write the PowerShell helper that records readiness and a terminating
+    /// write error. The paths are passed explicitly: the previous script derived
+    /// them with `"$path.started"`, which wrote `heartbeat.txt.started` while
+    /// Rust read `heartbeat.started`, so a real startup failure produced no
+    /// diagnostic. `-ErrorAction Stop` makes a failed `Set-Content`/`Add-Content`
+    /// reach the `catch` block instead of continuing as a non-terminating error.
+    #[cfg(windows)]
+    fn write_heartbeat_helper(
+        dir: &std::path::Path,
+        marker: std::path::PathBuf,
+    ) -> HeartbeatHelper {
+        let script = dir.join("heartbeat.ps1");
+        let started = dir.join("heartbeat.started");
+        let error = dir.join("heartbeat.err");
+        std::fs::write(
+            &script,
+            "$path = $args[0]\n\
+             $started = $args[1]\n\
+             $errPath = $args[2]\n\
+             try {\n\
+             Set-Content -LiteralPath $started -Value 'started' -ErrorAction Stop\n\
+             while ($true) { Add-Content -LiteralPath $path -Value 'x' -ErrorAction Stop; Start-Sleep -Milliseconds 100 }\n\
+             } catch {\n\
+             try { $_ | Out-File -LiteralPath $errPath -Encoding utf8 } catch {}\n\
+             exit 1\n\
+             }\n",
+        )
+        .unwrap();
+        HeartbeatHelper {
+            script,
+            marker,
+            started,
+            error,
+        }
+    }
+
+    /// Run the helper under a bounded grouped wait so a regression fails fast
+    /// instead of hanging, and with an explicit error path.
+    #[cfg(windows)]
+    fn run_heartbeat_helper(
+        helper: &HeartbeatHelper,
+        error_path: &std::path::Path,
+    ) -> CapturedGrouped {
+        let mut c = Command::new("cmd");
+        c.args([
+            "/C",
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&helper.script)
+        .arg(&helper.marker)
+        .arg(&helper.started)
+        .arg(error_path);
+        spawn_wait_grouped_captured(c, Duration::from_secs(30), 64 * 1024)
+            .expect("run heartbeat helper")
+    }
+
+    /// The helper's own diagnostics must land on the paths Rust reads. A missing
+    /// parent for the marker makes the loop fail after `heartbeat.started` is
+    /// written, so this exercises the exact failure path that used to be silent.
+    /// A second run makes the error path itself unwritable: the helper must still
+    /// exit non-zero instead of falling off the end of `catch` with status 0.
+    #[cfg(windows)]
+    #[test]
+    fn heartbeat_helper_reports_a_startup_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper =
+            write_heartbeat_helper(dir.path(), dir.path().join("missing").join("heartbeat.txt"));
+
+        let output = run_heartbeat_helper(&helper, &helper.error);
+
+        assert!(
+            !output.status.success(),
+            "helper must exit non-zero after the first write fails"
+        );
+        assert!(
+            helper.started.is_file(),
+            "helper must record that PowerShell started"
+        );
+        let captured = std::fs::read_to_string(&helper.error)
+            .expect("helper must capture the write error at the path Rust reads");
+        let captured = captured.trim_start_matches('\u{feff}');
+        assert!(
+            captured.contains("Add-Content"),
+            "captured error must name the failed command, got {captured:?}"
+        );
+
+        let unwritable_dir = tempfile::tempdir().unwrap();
+        let unwritable = write_heartbeat_helper(
+            unwritable_dir.path(),
+            unwritable_dir.path().join("missing").join("heartbeat.txt"),
+        );
+        let output = run_heartbeat_helper(
+            &unwritable,
+            &unwritable_dir.path().join("missing").join("heartbeat.err"),
+        );
+        assert!(
+            !output.status.success(),
+            "helper must exit non-zero even when the error file cannot be written"
+        );
+        assert!(
+            unwritable.started.is_file(),
+            "helper must record startup before the failing diagnostics write"
+        );
+    }
+
     /// 0414 / 0079 F-005: a grandchild heartbeat must stop after the group kill.
     ///
     /// Manual `CommandWrap` + `start_kill` (not `spawn_wait_grouped(..., 2s)`)
@@ -406,43 +526,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("heartbeat.txt");
         let marker_arg = marker.display().to_string();
-        let started = dir.path().join("heartbeat.started");
-        let helper_err = dir.path().join("heartbeat.err");
-        let cmd = if cfg!(windows) {
-            let script = dir.path().join("heartbeat.ps1");
-            // Record that PowerShell itself started, and capture the error if
-            // the loop cannot run. Without this a failed start is
-            // indistinguishable from a cleanup regression.
-            std::fs::write(
-                &script,
-                "$path = $args[0]\n\
-                 try {\n\
-                 Set-Content -LiteralPath \"$path.started\" -Value 'started'\n\
-                 while ($true) { Add-Content -LiteralPath $path -Value 'x'; Start-Sleep -Milliseconds 100 }\n\
-                 } catch {\n\
-                 $_ | Out-File -LiteralPath \"$path.err\" -Encoding utf8\n\
-                 exit 1\n\
-                 }\n",
-            )
-            .unwrap();
+
+        #[cfg(windows)]
+        let helper = write_heartbeat_helper(dir.path(), marker.clone());
+
+        #[cfg(windows)]
+        let cmd = {
             let mut c = Command::new("cmd");
-            let script_s = script.display().to_string();
             c.args([
                 "/C",
                 "powershell",
                 "-NoProfile",
                 "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
                 "-File",
-                &script_s,
-                &marker_arg,
-            ]);
+            ])
+            .arg(&helper.script)
+            .arg(&helper.marker)
+            .arg(&helper.started)
+            .arg(&helper.error);
             c
-        } else {
+        };
+
+        #[cfg(not(windows))]
+        let cmd = {
             let mut c = Command::new("sh");
             c.arg("-c");
             c.arg("while true; do echo x >> \"$1\"; sleep 0.1; done & wait");
             c.arg("sh");
-            c.arg(&marker_arg);
+            c.arg(&marker);
             c
         };
 
@@ -459,8 +572,15 @@ mod tests {
         let mut child = wrapped.spawn().expect("spawn heartbeat");
         let ready = poll_until(Duration::from_secs(60), || marker_len(&marker) > 0);
         if !ready {
-            let helper_started = std::fs::read_to_string(&started).ok();
-            let helper_error = std::fs::read_to_string(&helper_err).ok();
+            // Read the same paths the helper wrote; a compile-time cfg keeps the
+            // Windows-only helper out of the Unix build.
+            #[cfg(windows)]
+            let (helper_started, helper_error) = (
+                std::fs::read_to_string(&helper.started).ok(),
+                std::fs::read_to_string(&helper.error).ok(),
+            );
+            #[cfg(not(windows))]
+            let (helper_started, helper_error) = (None::<String>, None::<String>);
             let _ = child.start_kill();
             let _ = child.wait();
             panic!(
