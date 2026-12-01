@@ -48,7 +48,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
         let mut symbol_node: Option<Node<'_>> = None;
         let mut is_arrow = false;
 
-        for capture in m.captures {
+        for capture in m.captures() {
             let capture_name = query.capture_names()[capture.index as usize];
             if capture_name == "name" {
                 name = capture

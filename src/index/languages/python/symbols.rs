@@ -30,7 +30,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         let mut kind = SymbolKind::Function;
         let mut symbol_node: Option<Node<'_>> = None;
 
-        for capture in m.captures {
+        for capture in m.captures() {
             let capture_name = query.capture_names()[capture.index as usize];
             if capture_name == "name" {
                 name = capture

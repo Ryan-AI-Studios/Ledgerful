@@ -237,7 +237,7 @@ pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
         let mut pending_attrs: Vec<String> = Vec::new();
 
         for i in 0..node.child_count() {
-            let child = node.child(i as u32).unwrap();
+            let child = node.child(i).unwrap();
             match child.kind() {
                 "attribute_item" => {
                     if let Ok(attr_text) = child.utf8_text(content.as_bytes()) {
@@ -252,7 +252,7 @@ pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
                 "function_item" => {
                     // Get function name
                     for j in 0..child.child_count() {
-                        let fc = child.child(j as u32).unwrap();
+                        let fc = child.child(j).unwrap();
                         if fc.kind() == "identifier"
                             && let Ok(name) = fc.utf8_text(content.as_bytes())
                         {

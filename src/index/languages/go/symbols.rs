@@ -86,7 +86,7 @@ fn extract_via_query(
     let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
 
     while let Some(m) = matches.next() {
-        for capture in m.captures {
+        for capture in m.captures() {
             let capture_name = query.capture_names()[capture.index as usize];
             if capture_name != "name" {
                 continue;
@@ -177,7 +177,7 @@ fn extract_methods(
     let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
 
     while let Some(m) = matches.next() {
-        for capture in m.captures {
+        for capture in m.captures() {
             let capture_name = query.capture_names()[capture.index as usize];
             if capture_name != "name" {
                 continue;
@@ -241,7 +241,7 @@ fn extract_type_specs(
         let mut name = String::new();
         let mut spec_node: Option<tree_sitter::Node> = None;
 
-        for capture in m.captures {
+        for capture in m.captures() {
             let capture_name = query.capture_names()[capture.index as usize];
             match capture_name {
                 "name" => name = node_text(capture.node, content),

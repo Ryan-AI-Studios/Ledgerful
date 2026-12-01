@@ -294,7 +294,7 @@ fn capture_texts(
     let mut values = Vec::new();
 
     while let Some(m) = matches.next() {
-        for capture in m.captures {
+        for capture in m.captures() {
             if capture.index as usize == capture_index {
                 values.push(
                     capture

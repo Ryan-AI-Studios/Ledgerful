@@ -147,7 +147,7 @@ pub fn parse_typescript_handlers(content: &str) -> HashMap<String, String> {
         let mut method_name = String::new();
         let mut route = String::new();
 
-        for capture in m.captures {
+        for capture in m.captures() {
             let name = query.capture_names()[capture.index as usize];
             match name {
                 "obj" => {
@@ -219,7 +219,7 @@ pub fn parse_typescript_tests(content: &str) -> Vec<String> {
     let test_funcs = ["describe", "it", "test"];
 
     while let Some(m) = matches.next() {
-        for capture in m.captures {
+        for capture in m.captures() {
             let name = query.capture_names()[capture.index as usize];
             if name == "func_name" {
                 let func_name = capture.node.utf8_text(content.as_bytes()).unwrap_or("");

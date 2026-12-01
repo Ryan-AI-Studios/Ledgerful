@@ -44,7 +44,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         let mut exact_test_stored = false;
         let mut symbol_node: Option<tree_sitter::Node> = None;
         let mut skip = false;
-        for capture in m.captures {
+        for capture in m.captures() {
             let capture_name = query.capture_names()[capture.index as usize];
             match capture_name {
                 "name" => {
