@@ -15,12 +15,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// Child wall budget per sample (spec §5.3).
 const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -94,6 +94,31 @@ fn execute_run(args: &BenchCliArgs, fixture: &Path) -> Result<()> {
     let provenance = fixture_provenance(&fixture_canon)?;
     let config_home = prepare_child_config_home(&engine_canon)?;
 
+    // Resolve and validate both output paths before the untimed warm setup, so a
+    // bad `--rss-trace` path fails fast instead of after a 120 s index. Relative
+    // paths follow `--output`: they resolve against the engine root, not the CWD.
+    let output_path = resolve_output_path(
+        args.output.as_deref(),
+        layout.root.as_std_path(),
+        embed,
+        args.workload.as_str(),
+    );
+    let rss_trace_path = args.rss_trace.as_deref().map(|requested| {
+        if requested.is_absolute() {
+            requested.to_path_buf()
+        } else {
+            layout.root.as_std_path().join(requested)
+        }
+    });
+    if let Some(trace) = rss_trace_path.as_deref() {
+        if trace == output_path.as_path() {
+            return Err(miette!(
+                "--rss-trace and --output must differ; writing both would overwrite the trace with the receipt"
+            ));
+        }
+        RssTraceWriter::create(trace, std::process::id())?;
+    }
+
     // Warm runs separate setup, first process and steady state.
     let mut setup_ms: Option<i64> = None;
     let mut warmup_ms: Option<i64> = None;
@@ -120,12 +145,9 @@ fn execute_run(args: &BenchCliArgs, fixture: &Path) -> Result<()> {
     let mut rss_measured_samples: u64 = 0;
     let mut sampler_wall_us: u64 = 0;
 
-    // Opt-in diagnostic: write the header once, then append one row per counted
-    // descendant per tick. Nothing here reaches the receipt.
-    let rss_trace = args.rss_trace.as_deref();
-    if let Some(path) = rss_trace {
-        RssTraceWriter::create(path, std::process::id())?;
-    }
+    // Opt-in diagnostic: the header was written before warm setup; each timed
+    // sample appends its rows. Nothing here reaches the receipt.
+    let rss_trace = rss_trace_path.as_deref();
 
     for sample_index in 0..args.runs {
         if !args.workload.expects_setup() {
@@ -230,12 +252,6 @@ fn execute_run(args: &BenchCliArgs, fixture: &Path) -> Result<()> {
         comparable,
     };
 
-    let output_path = resolve_output_path(
-        args.output.as_deref(),
-        layout.root.as_std_path(),
-        embed,
-        args.workload.as_str(),
-    );
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).into_diagnostic()?;
     }
@@ -433,24 +449,34 @@ struct RssTraceHeader {
 }
 
 /// Append-only JSONL sink for `RssTraceRow`.
+///
+/// Deliberately unbuffered: a trace exists to explain a peak that may OOM or
+/// SIGKILL the process, so a row buffered in userspace is a row lost at exactly
+/// the wrong moment. Each row is serialized to one buffer and written with a
+/// single `write_all`, which also means a half-written JSON object can never be
+/// flushed as a partial line.
 struct RssTraceWriter {
-    file: BufWriter<fs::File>,
+    file: fs::File,
 }
 
 impl RssTraceWriter {
     /// Create `path`, truncating any previous trace, and write the header.
     fn create(path: &Path, root_pid: u32) -> Result<()> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).into_diagnostic()?;
+        }
         let file = fs::File::create(path).into_diagnostic()?;
-        let mut writer = BufWriter::new(file);
+        let mut writer = Self { file };
         let header = RssTraceHeader {
             kind: "rssTrace",
             schema_version: 1,
             root_pid,
             tick_ms: u64::try_from(SAMPLER_TICK.as_millis()).unwrap_or(u64::MAX),
         };
-        serde_json::to_writer(&mut writer, &header).into_diagnostic()?;
-        writer.write_all(b"\n").into_diagnostic()?;
-        writer.flush().into_diagnostic()
+        writer.write_json_line(&header)
     }
 
     /// Open `path` for appending one sample's rows.
@@ -460,16 +486,29 @@ impl RssTraceWriter {
             .append(true)
             .open(path)
             .into_diagnostic()?;
-        Ok(Self {
-            file: BufWriter::new(file),
-        })
+        Ok(Self { file })
+    }
+
+    /// Test seam: wrap an arbitrary handle (e.g. a read-only file) so the
+    /// error path can be exercised without a full disk.
+    #[cfg(test)]
+    fn from_file(file: fs::File) -> Self {
+        Self { file }
     }
 
     fn write_row(&mut self, row: &RssTraceRow) -> Result<()> {
-        serde_json::to_writer(&mut self.file, row).into_diagnostic()?;
-        self.file.write_all(b"\n").into_diagnostic()
+        self.write_json_line(row)
     }
 
+    fn write_json_line<T: Serialize>(&mut self, value: &T) -> Result<()> {
+        let mut line = serde_json::to_vec(value).into_diagnostic()?;
+        line.push(b'\n');
+        self.file.write_all(&line).into_diagnostic()
+    }
+
+    /// Production never needs a flush (writes go straight to the OS), but the
+    /// sampler still calls it so a future buffering change cannot lose rows
+    /// silently.
     fn flush(&mut self) -> Result<()> {
         self.file.flush().into_diagnostic()
     }
@@ -542,23 +581,19 @@ impl MemorySampler {
                         )
                     })
                     .collect::<Vec<_>>();
-                // Names are only needed to attribute a traced peak, and building
-                // them costs a second pass, so do it only when tracing.
-                let names = if trace.is_some() {
+                // Names are resolved lazily and only for counted pids, so an
+                // untraced run does no extra work and a traced run does not
+                // allocate a name for every process on the host.
+                let name_of = |pid: u32| {
                     system
-                        .processes()
-                        .iter()
-                        .map(|(pid, process)| {
-                            (pid.as_u32(), process.name().to_string_lossy().into_owned())
-                        })
-                        .collect::<BTreeMap<u32, String>>()
-                } else {
-                    BTreeMap::new()
+                        .process(Pid::from_u32(pid))
+                        .map(|process| process.name().to_string_lossy().into_owned())
+                        .unwrap_or_default()
                 };
                 observe_tick(
                     &rows,
-                    &names,
                     root_pid,
+                    &name_of,
                     sample_index,
                     tick,
                     &mut sample,
@@ -603,14 +638,17 @@ impl MemorySampler {
 /// rows through both and compares the resulting `SamplerSample`.
 fn observe_tick(
     rows: &[(u32, Option<u32>, u64)],
-    names: &BTreeMap<u32, String>,
     root: u32,
+    name_of: &dyn Fn(u32) -> String,
     sample_index: u32,
     tick: u64,
     sample: &mut SamplerSample,
     mut trace: Option<&mut RssTraceWriter>,
 ) -> Result<()> {
-    let bytes = tree_rss(rows, root);
+    let counted = walk_descendants(rows, root);
+    let bytes = counted
+        .iter()
+        .fold(0_u64, |total, (_, _, memory)| total.saturating_add(*memory));
     // A tick that observed no descendant is not coverage: counting it
     // would break the receipt's `rssTicks == 0 iff rssMeasuredSamples == 0`
     // invariant when a child exits between spawn and the first tick.
@@ -619,13 +657,15 @@ fn observe_tick(
         sample.peak_bytes = Some(sample.peak_bytes.map_or(bytes, |seen| seen.max(bytes)));
     }
     if let Some(writer) = trace.as_mut() {
-        for (pid, ppid, rss_bytes) in walk_descendants(rows, root) {
+        for (pid, ppid, rss_bytes) in counted {
+            // Resolved lazily, for counted pids only: a traced run must not pay
+            // a name lookup for every unrelated process on the host.
             writer.write_row(&RssTraceRow {
                 sample: sample_index,
                 tick,
                 pid,
                 ppid,
-                name: names.get(&pid).cloned().unwrap_or_default(),
+                name: name_of(pid),
                 rss_bytes,
             })?;
         }
@@ -642,7 +682,11 @@ fn finish_sample(started: Instant, sampler: MemorySampler) -> Result<(i64, Sampl
     Ok((ms, sample))
 }
 
-/// Sum working set for strict descendants of `root`; the runner itself is excluded.
+/// Reference metric: sum working set for strict descendants of `root`.
+///
+/// Production folds the same rows in `observe_tick`; tests use this to prove the
+/// traced rows and the metric count the same processes.
+#[cfg(test)]
 fn tree_rss(rows: &[(u32, Option<u32>, u64)], root: u32) -> u64 {
     walk_descendants(rows, root)
         .iter()
@@ -1956,18 +2000,24 @@ mod tests {
             (12, Some(11), 4_000),
             (20, None, 8_000),
         ];
-        let mut names = BTreeMap::new();
-        names.insert(11_u32, "ledgerful".to_string());
+        let name_of = |pid: u32| {
+            if pid == 11 {
+                "ledgerful".to_string()
+            } else {
+                String::new()
+            }
+        };
 
         let mut untraced = SamplerSample::default();
-        observe_tick(&rows, &names, 10, 0, 1, &mut untraced, None).expect("untraced tick");
+        observe_tick(&rows, 10, &name_of, 0, 1, &mut untraced, None).expect("untraced tick");
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("rss-trace.jsonl");
         RssTraceWriter::create(&path, 10).expect("create trace");
         let mut writer = RssTraceWriter::open_append(&path).expect("append trace");
         let mut traced = SamplerSample::default();
-        observe_tick(&rows, &names, 10, 0, 1, &mut traced, Some(&mut writer)).expect("traced tick");
+        observe_tick(&rows, 10, &name_of, 0, 1, &mut traced, Some(&mut writer))
+            .expect("traced tick");
         writer.flush().expect("flush trace");
 
         assert_eq!(
@@ -1996,6 +2046,149 @@ mod tests {
         assert_eq!(first["rssBytes"], 2_000);
         assert_eq!(first["sample"], 0);
         assert_eq!(first["tick"], 1);
+    }
+
+    #[test]
+    fn rss_trace_writer__create__truncates_a_previous_trace_and_creates_parents() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("nested").join("trace.jsonl");
+        fs::create_dir_all(path.parent().expect("parent")).expect("parent dir");
+        fs::write(&path, "stale line that must not survive\n").expect("seed stale trace");
+
+        RssTraceWriter::create(&path, 42).expect("create trace");
+
+        let text = fs::read_to_string(&path).expect("read trace");
+        assert!(
+            !text.contains("stale"),
+            "create must truncate a previous trace: {text}"
+        );
+        assert!(
+            text.starts_with("{\"kind\":\"rssTrace\","),
+            "header must be the first line: {text}"
+        );
+        assert!(text.contains("\"rootPid\":42"), "{text}");
+    }
+
+    #[test]
+    fn rss_trace_writer__two_appended_samples__keep_both() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("trace.jsonl");
+        RssTraceWriter::create(&path, 7).expect("create trace");
+
+        let rows = [(11_u32, Some(7_u32), 1_000_u64)];
+        for sample in 0..2_u32 {
+            let mut writer = RssTraceWriter::open_append(&path).expect("append trace");
+            let mut folded = SamplerSample::default();
+            observe_tick(
+                &rows,
+                7,
+                &|_| "child".to_string(),
+                sample,
+                1,
+                &mut folded,
+                Some(&mut writer),
+            )
+            .expect("traced tick");
+            writer.flush().expect("flush");
+        }
+
+        let text = fs::read_to_string(&path).expect("read trace");
+        let samples = text
+            .lines()
+            .skip(1)
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("trace row")["sample"]
+                    .as_u64()
+                    .expect("sample field")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(samples, vec![0, 1], "both samples must be retained: {text}");
+    }
+
+    /// Spawn a child that outlives several sampler ticks, portably.
+    fn spawn_slow_child() -> std::process::Child {
+        if cfg!(windows) {
+            Command::new("cmd")
+                .args(["/C", "ping", "-n", "3", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn child")
+        } else {
+            Command::new("sleep")
+                .arg("1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn child")
+        }
+    }
+
+    #[test]
+    fn memory_sampler__traced__writes_named_rows_for_a_live_child() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("trace.jsonl");
+        RssTraceWriter::create(&path, std::process::id()).expect("trace header");
+
+        let mut child = spawn_slow_child();
+        let sampler = MemorySampler::start_traced(std::process::id(), 0, &path)
+            .expect("start traced sampler");
+        std::thread::sleep(SAMPLER_TICK * 4);
+        let sample = sampler.stop_and_join().expect("traced sampler");
+        let _ = child.wait();
+
+        assert!(
+            sample.ticks >= 1,
+            "a live child must be observed at least once"
+        );
+        let text = fs::read_to_string(&path).expect("read trace");
+        let rows = text
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("trace row"))
+            .collect::<Vec<_>>();
+        assert!(
+            !rows.is_empty(),
+            "a traced live run must write rows, got: {text}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row["rssBytes"].as_u64().unwrap_or(0) > 0),
+            "traced rows must carry a working set: {text}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| !row["name"].as_str().unwrap_or_default().is_empty()),
+            "traced rows must name the process, or the peak is not attributable: {text}"
+        );
+        assert!(
+            rows.iter().all(|row| row["sample"] == 0),
+            "one sample must be tagged sample 0: {text}"
+        );
+    }
+
+    #[test]
+    fn memory_sampler__trace_write_error__surfaces_from_stop_and_join() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("trace.jsonl");
+        fs::write(&path, "{}\n").expect("seed");
+
+        // A read-only handle: every row write fails, so the sampler thread must
+        // return Err rather than dropping rows silently.
+        let readonly = fs::File::open(&path).expect("open read-only");
+        let writer = RssTraceWriter::from_file(readonly);
+
+        let mut child = spawn_slow_child();
+        let sampler =
+            MemorySampler::start_with_trace(std::process::id(), Duration::ZERO, Some((0, writer)));
+        std::thread::sleep(SAMPLER_TICK * 4);
+        let outcome = sampler.stop_and_join();
+        let _ = child.wait();
+
+        assert!(
+            outcome.is_err(),
+            "a trace write failure must fail the run instead of losing rows"
+        );
     }
 
     #[test]

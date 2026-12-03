@@ -451,6 +451,23 @@ fn bench_compare_conflicts_with_host_class() {
 }
 
 #[test]
+fn bench_compare_conflicts_with_rss_trace() {
+    let err = Cli::try_parse_from([
+        "ledgerful",
+        "bench",
+        "--compare",
+        "a.json",
+        "b.json",
+        "--rss-trace",
+        "trace.jsonl",
+    ]);
+    assert!(
+        err.is_err(),
+        "expected --compare / --rss-trace conflict, got {err:?}"
+    );
+}
+
+#[test]
 fn graph_compact_json_refused() {
     let err = Cli::try_parse_from(["ledgerful", "ledger", "graph", "abc", "--compact", "--json"]);
     assert!(
