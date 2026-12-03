@@ -936,6 +936,48 @@ mod snapshot_tests {
     }
 
     #[test]
+    fn baseline_extract_entry_point_excludes_uncommitted_writer_rows() {
+        // m3: the earlier snapshot test drove `read_edges`/`read_coverage`
+        // helpers. This one drives the extraction entry point itself, against a
+        // WAL read-only connection, while a second connection holds an
+        // uncommitted edge. An uncommitted row must never appear in the set the
+        // entry point returns.
+        let (tmp, storage, db_path) = file_backed_storage();
+        let a = seed_file(&storage, "src/a.rs");
+        let b = seed_file(&storage, "src/b.rs");
+        let c = seed_file(&storage, "src/c.rs");
+        seed_edge(&storage, a, b);
+        let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let config = crate::config::model::Config::default();
+
+        let reader =
+            StorageManager::open_read_only_sqlite_only(&crate::state::layout::Layout::new(root))
+                .unwrap();
+        let mode: String = reader
+            .get_connection()
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+
+        let writer = StorageManager::init_from_conn(Connection::open(&db_path).unwrap());
+        writer.get_connection().execute_batch("BEGIN").unwrap();
+        seed_edge(&writer, a, c);
+
+        let set = extract_file_edge_set_at(&reader, &config, root, Utc::now()).unwrap();
+        writer.get_connection().execute_batch("ROLLBACK").unwrap();
+
+        assert_eq!(
+            set.edges.len(),
+            1,
+            "the extraction entry point must not see an uncommitted writer row"
+        );
+        assert_eq!(
+            set.coverage.edges_resolved_cross_file, 1,
+            "coverage must describe the same snapshot as the edges"
+        );
+    }
+
+    #[test]
     fn baseline_extract_uses_one_read_snapshot() {
         let (tmp, storage, db_path) = file_backed_storage();
         let a = seed_file(&storage, "src/a.rs");
