@@ -133,8 +133,11 @@ for image in "${images[@]}"; do
       pulled=1
       break
     fi
-    echo "docker pull ${image} failed (attempt ${attempt}/3); retrying" >&2
-    sleep 5
+    echo "docker pull ${image} failed (attempt ${attempt}/3)" >&2
+    if [[ "$attempt" -lt 3 ]]; then
+      echo "retrying" >&2
+      sleep 5
+    fi
   done
   if [[ "$pulled" -ne 1 ]]; then
     echo "::endgroup::"
@@ -152,13 +155,13 @@ for image in "${images[@]}"; do
   fi
 done
 
-if [[ "$infra" -ne 0 ]]; then
-  echo "error: could not evaluate every stratum (infrastructure failure); see the pull errors above" >&2
-  exit 2
-fi
-
 if [[ "$failed" -ne 0 ]]; then
   echo "error: the Linux archive does not launch on at least one supported stratum" >&2
   exit 1
+fi
+
+if [[ "$infra" -ne 0 ]]; then
+  echo "error: could not evaluate every stratum (infrastructure failure); see the pull errors above" >&2
+  exit 2
 fi
 echo "launch smoke passed on all supported strata"
