@@ -105,6 +105,15 @@ pub(crate) struct EdgeKey {
     pub dst_path: String,
 }
 
+/// One key from the union of the two edge sets. Every variant carries at least
+/// one weight, so a key present in neither set cannot be represented.
+#[derive(Clone, Copy)]
+enum UnionEntry {
+    OnlyBaseline(u32),
+    OnlyCurrent(u32),
+    Both(u32, u32),
+}
+
 /// One changed (or, with `--all`, unchanged) edge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "web", derive(utoipa::ToSchema))]
@@ -192,24 +201,64 @@ pub(crate) fn compare_edge_sets_with(
         })
         .collect();
 
+    // One entry per key, and every entry is non-empty by type: a key that is in
+    // neither map cannot exist here, so the union-count invariant holds by
+    // construction rather than by assertion.
+    let mut merged: BTreeMap<EdgeKey, UnionEntry> = baseline_map
+        .iter()
+        .map(|(key, weight)| (key.clone(), UnionEntry::OnlyBaseline(*weight)))
+        .collect();
+    for (key, current_weight) in current_map {
+        let entry = merged.remove(&key);
+        let next = match entry {
+            None => UnionEntry::OnlyCurrent(current_weight),
+            Some(UnionEntry::OnlyBaseline(baseline_weight)) => {
+                UnionEntry::Both(baseline_weight, current_weight)
+            }
+            // A key that already carries a current weight can only appear if a
+            // caller feeds duplicate current keys. Keep the later weight and stay
+            // `Both`; never demote it to `OnlyCurrent`.
+            Some(UnionEntry::Both(baseline_weight, _)) => {
+                UnionEntry::Both(baseline_weight, current_weight)
+            }
+            Some(UnionEntry::OnlyCurrent(_)) => UnionEntry::OnlyCurrent(current_weight),
+        };
+        merged.insert(key, next);
+    }
+
     let mut counts = DeltaCounts::default();
     let mut items = Vec::new();
-    let mut union: Vec<&EdgeKey> = baseline_map.keys().chain(current_map.keys()).collect();
-    union.sort();
-    union.dedup();
-    let union_len = union.len();
-
-    for key in &union {
-        let key = *key;
-        let before = baseline_map.get(key).copied();
-        let after = current_map.get(key).copied();
-        let class = match (before, after) {
-            (None, Some(_)) => DeltaClass::Added,
-            (Some(_), None) => DeltaClass::Removed,
-            (Some(b), Some(c)) if c > b => DeltaClass::Worsened,
-            (Some(b), Some(c)) if c < b => DeltaClass::Improved,
-            (Some(_), Some(_)) => DeltaClass::Unchanged,
-            (None, None) => continue,
+    for (key, entry) in &merged {
+        let (class, before, after) = match *entry {
+            UnionEntry::OnlyBaseline(baseline_weight) => {
+                (DeltaClass::Removed, Some(baseline_weight), None)
+            }
+            UnionEntry::OnlyCurrent(current_weight) => {
+                (DeltaClass::Added, None, Some(current_weight))
+            }
+            UnionEntry::Both(baseline_weight, current_weight)
+                if current_weight > baseline_weight =>
+            {
+                (
+                    DeltaClass::Worsened,
+                    Some(baseline_weight),
+                    Some(current_weight),
+                )
+            }
+            UnionEntry::Both(baseline_weight, current_weight)
+                if current_weight < baseline_weight =>
+            {
+                (
+                    DeltaClass::Improved,
+                    Some(baseline_weight),
+                    Some(current_weight),
+                )
+            }
+            UnionEntry::Both(baseline_weight, current_weight) => (
+                DeltaClass::Unchanged,
+                Some(baseline_weight),
+                Some(current_weight),
+            ),
         };
         match class {
             DeltaClass::Added => counts.added += 1,
@@ -220,21 +269,13 @@ pub(crate) fn compare_edge_sets_with(
         }
         if include_unchanged || class != DeltaClass::Unchanged {
             items.push(DeltaItem {
-                edge_key: (*key).clone(),
+                edge_key: key.clone(),
                 class,
                 baseline_weight: before,
                 current_weight: after,
             });
         }
     }
-
-    let classified =
-        counts.added + counts.removed + counts.worsened + counts.improved + counts.unchanged;
-    debug_assert_eq!(
-        u64::try_from(union_len).unwrap_or(u64::MAX),
-        classified,
-        "every edge in the union must be classified exactly once"
-    );
 
     let (regression, regression_reasons) =
         regression_for(&counts, &baseline.coverage, &current.coverage);
