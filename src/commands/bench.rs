@@ -439,8 +439,9 @@ struct RssTraceRow {
     pid: u32,
     ppid: Option<u32>,
     name: String,
-    /// Command line (or executable path), which identifies a process even when
-    /// `sysinfo`'s cached name belongs to a recycled pid.
+    /// Command line, or the executable path when the command line is not
+    /// readable (empty when neither is). Best-effort identification only:
+    /// `sysinfo` caches per pid, so a recycled pid can still show a stale value.
     cmd: String,
     rss_bytes: u64,
     /// Process start time (epoch seconds) as the platform reports it. Recorded so
@@ -574,16 +575,13 @@ impl MemorySampler {
                 }
                 tick = tick.saturating_add(1);
                 let refresh_started = Instant::now();
-                // Command lines are only needed to identify traced rows; an
-                // untraced run keeps the cheaper memory-only refresh.
-                let refresh = if trace.is_some() {
-                    ProcessRefreshKind::nothing()
-                        .with_memory()
-                        .with_cmd(UpdateKind::OnlyIfNotSet)
-                } else {
-                    ProcessRefreshKind::nothing().with_memory()
-                };
-                system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+                // The measured refresh stays memory-only: command lines are
+                // diagnostic and must not inflate `samplerWallMs`.
+                system.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    ProcessRefreshKind::nothing().with_memory(),
+                );
                 sample.wall_us = sample.wall_us.saturating_add(
                     u64::try_from(refresh_started.elapsed().as_micros()).unwrap_or(u64::MAX),
                 );
@@ -600,6 +598,35 @@ impl MemorySampler {
                         process.memory(),
                     ));
                     starts.insert(id, process.start_time());
+                }
+                #[cfg(windows)]
+                let start_of = |pid: u32| match precise_start_time(pid) {
+                    Some(ticks) => StartTime::Precise(ticks),
+                    None => match starts.get(&pid).copied().unwrap_or(0) {
+                        0 => StartTime::Unknown,
+                        secs => StartTime::CoarseSec(secs),
+                    },
+                };
+                #[cfg(not(windows))]
+                let start_of = |pid: u32| match starts.get(&pid).copied().unwrap_or(0) {
+                    0 => StartTime::Unknown,
+                    secs => StartTime::CoarseSec(secs),
+                };
+                let counted = walk_descendants(&rows, &start_of, root_pid);
+                // Labels are resolved for the counted pids only, after the timed
+                // refresh, so tracing cannot move `samplerWallMs`.
+                if trace.is_some() && !counted.is_empty() {
+                    let pids = counted
+                        .iter()
+                        .map(|(pid, _, _)| Pid::from_u32(*pid))
+                        .collect::<Vec<_>>();
+                    system.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&pids),
+                        false,
+                        ProcessRefreshKind::nothing()
+                            .with_cmd(UpdateKind::OnlyIfNotSet)
+                            .with_exe(UpdateKind::OnlyIfNotSet),
+                    );
                 }
                 // Names are resolved lazily and only for counted pids, so an
                 // untraced run does no extra work and a traced run does not
@@ -628,20 +655,6 @@ impl MemorySampler {
                             .join(" ")
                     }
                 };
-                #[cfg(windows)]
-                let start_of = |pid: u32| match precise_start_time(pid) {
-                    Some(ticks) => StartTime::Precise(ticks),
-                    None => match starts.get(&pid).copied().unwrap_or(0) {
-                        0 => StartTime::Unknown,
-                        secs => StartTime::CoarseSec(secs),
-                    },
-                };
-                #[cfg(not(windows))]
-                let start_of = |pid: u32| match starts.get(&pid).copied().unwrap_or(0) {
-                    0 => StartTime::Unknown,
-                    secs => StartTime::CoarseSec(secs),
-                };
-                let counted = walk_descendants(&rows, &start_of, root_pid);
                 observe_tick(
                     TickObservation {
                         counted: &counted,
@@ -2528,6 +2541,7 @@ mod tests {
         assert_eq!(first["pid"], 11);
         assert_eq!(first["ppid"], 10);
         assert_eq!(first["name"], "ledgerful");
+        assert_eq!(first["cmd"], "ledgerful doctor");
         assert_eq!(first["rssBytes"], 2_000);
         assert_eq!(first["sample"], 0);
         assert_eq!(first["tick"], 1);
@@ -2658,6 +2672,11 @@ mod tests {
         assert!(
             rows.iter().all(|row| row["sample"] == 0),
             "one sample must be tagged sample 0: {text}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| !row["cmd"].as_str().unwrap_or_default().is_empty()),
+            "traced rows must carry a command line or exe path: {text}"
         );
         assert!(
             rows.iter()

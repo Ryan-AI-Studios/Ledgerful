@@ -449,20 +449,28 @@ pub fn is_capable(binary: &str) -> bool {
 /// Cached after the first `--version` probe so `rustup which` / `probe_version_at`
 /// run at most once per binary per process.
 pub(crate) fn resolve_scip_binary(binary: &str) -> Option<PathBuf> {
-    let Ok(mut guard) = capability_cache().lock() else {
-        // A poisoned cache must not make capability detection fail; resolve
-        // without caching rather than panicking.
-        return resolve_scip_binary_uncached(binary);
-    };
+    resolve_scip_binary_with(capability_cache(), binary, resolve_scip_binary_uncached)
+}
+
+/// Cache-then-probe with the lock held, factored so a test can supply a probe.
+fn resolve_scip_binary_with(
+    cache: &std::sync::Mutex<std::collections::HashMap<String, Option<PathBuf>>>,
+    binary: &str,
+    probe: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    // A poisoned cache is recovered rather than disabling caching for the rest
+    // of the process; the map itself is never left half-written.
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(cached) = guard.get(binary) {
         return cached.clone();
     }
-    // Resolve while holding the lock. Doctor evaluates its checks concurrently,
-    // and a check-then-act cache let every thread run its own `--version` probe
-    // before any of them filled the cache: the hosted RSS trace showed ten
-    // concurrent `rust-analyzer.exe --version` processes (about 10 MB each)
-    // inside a single `doctor` run.
-    let resolved = resolve_scip_binary_uncached(binary);
+    // Resolve while holding the lock. A check-then-act cache lets every
+    // concurrent caller run its own `--version` probe before any of them fills
+    // the cache. `doctor` currently probes serially, so this is defensive for
+    // parallel callers rather than the cause of any observed probe count.
+    let resolved = probe(binary);
     guard.insert(binary.to_string(), resolved.clone());
     resolved
 }
@@ -866,5 +874,46 @@ mod tests {
         );
         assert_eq!(result, Err(SelectionStatus::PolicyDenied));
         assert_eq!(probes, [root.join("rust-analyzer")]);
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // project test naming: feature__condition__expected
+    fn resolve_scip_binary_with__concurrent_callers__probe_once() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let cache: Arc<Mutex<HashMap<String, Option<PathBuf>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let handles = (0..2)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    resolve_scip_binary_with(&cache, "rust-analyzer", |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        // Long enough that a check-then-act caller reaches the
+                        // probe while the first one is still inside it.
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        Some(PathBuf::from("rust-analyzer"))
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            assert!(handle.join().expect("thread").is_some());
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent callers must share a single probe"
+        );
     }
 }
