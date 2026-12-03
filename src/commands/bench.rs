@@ -743,6 +743,9 @@ fn tree_rss(
 /// a real child that started later in the same second, so a coarse value is
 /// treated as the interval it actually represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// `Precise` is only constructed on Windows (the 100 ns source); the variant is
+// still part of the shared interval model the walk and tests use.
+#[cfg_attr(not(windows), allow(dead_code))]
 enum StartTime {
     /// Not reported (or zero): no ordering constraint.
     Unknown,
@@ -2192,6 +2195,35 @@ mod tests {
             summed,
             tree_rss(&rows, &|_| StartTime::Unknown, 10),
             "the trace and the metric must count the same rows"
+        );
+    }
+
+    #[test]
+    fn walk_descendants__newer_intermediate__tightens_the_bound_for_its_children() {
+        // root S.4 -> 11 CoarseSec(S+1) -> 12 Precise(S.5). 12 started before its
+        // own parent, so it must be rejected; losing the `max` would keep the
+        // root's bound and admit it.
+        let s: u64 = 100;
+        let rows = [
+            (10_u32, None, 1_000_u64),
+            (11, Some(10), 2_000),
+            (12, Some(11), 3_000),
+        ];
+        let start_of = |pid: u32| match pid {
+            10 => StartTime::Precise(s * 10_000_000 + 4_000_000),
+            11 => StartTime::CoarseSec(s + 1),
+            12 => StartTime::Precise(s * 10_000_000 + 5_000_000),
+            _ => StartTime::Unknown,
+        };
+
+        let pids = walk_descendants(&rows, &start_of, 10)
+            .iter()
+            .map(|(pid, _, _)| *pid)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pids,
+            vec![11_u32],
+            "the newer intermediate must tighten the bound for its children"
         );
     }
 
