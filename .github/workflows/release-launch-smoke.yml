@@ -1,0 +1,61 @@
+name: Release launch smoke
+
+# Witness/dispatch gate for an already-published tag.
+#
+# `release.yml` runs `linux-launch-smoke` before `publish`, so future releases
+# cannot ship an archive that fails to launch. This workflow exists to audit a
+# release that has already shipped, and to re-check one without retagging:
+#
+#   gh workflow run release-launch-smoke.yml --ref main -f tag=v0.2.19
+#
+# Background: v0.2.19's linux-x86_64 archive requires GLIBC 2.43 and fails on
+# Debian 12 (2.36) and Ubuntu 24.04 (2.39). See
+# conductor/0546-StaticCrtWindowsRelease/evidence.gate-b-2026-12-03.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to audit (e.g. v0.2.19)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  launch-smoke:
+    name: Launch smoke ${{ inputs.tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the published Linux archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Inputs reach the shell only through env (never ${{ }} interpolation),
+          # so a hostile tag string cannot become shell syntax. Reject anything
+          # that is not a plain release tag before it is used.
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
+            echo "error: refusing tag '${RELEASE_TAG}' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          mkdir -p release-assets
+          gh release download "$RELEASE_TAG" \
+            --repo "$RELEASE_REPO" \
+            --dir release-assets \
+            --clobber \
+            --pattern 'ledgerful-x86_64-unknown-linux-gnu.tar.gz*'
+          ls -la release-assets
+      - name: Launch + first init on supported strata
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/linux-launch-smoke.sh \
+            release-assets/ledgerful-x86_64-unknown-linux-gnu.tar.gz \
+            release-assets/ledgerful-x86_64-unknown-linux-gnu.tar.gz.sha256

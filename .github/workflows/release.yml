@@ -531,6 +531,35 @@ jobs:
             dist/*.pem
             dist/*.bundle
 
+  # Gate B (0546): the Linux archive must launch on the distro strata users
+  # actually run, not just on `ubuntu-latest`. v0.2.19 shipped an archive that
+  # needs GLIBC 2.43 and dies on Debian 12 / Ubuntu 24.04; `verify-assets` only
+  # ran `--version` on the runner, so nothing caught it. This runs before
+  # `publish`, so a non-launchable archive never reaches a Release.
+  linux-launch-smoke:
+    name: Linux launch smoke (Debian 12 + Ubuntu 24.04)
+    needs:
+      - build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ledgerful-x86_64-unknown-linux-gnu
+          path: dist
+      - name: Launch + first init on supported strata
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(find dist -maxdepth 2 -name 'ledgerful-x86_64-unknown-linux-gnu.tar.gz' -print -quit)"
+          checksum="${archive}.sha256"
+          # The packaged .sha256 names dist/<asset>.tar.gz; the script compares
+          # only the digest field, so a path reshape is harmless.
+          bash scripts/linux-launch-smoke.sh "$archive" "$checksum"
+
   publish:
     name: Publish GitHub Release
     needs:
@@ -539,6 +568,7 @@ jobs:
       - mcp-package
       - sbom
       - sign
+      - linux-launch-smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
