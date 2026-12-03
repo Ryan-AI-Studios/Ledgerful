@@ -34,11 +34,20 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # Inputs reach the shell only through env (never ${{ }} interpolation),
+          # so a hostile tag string cannot become shell syntax. Reject anything
+          # that is not a plain release tag before it is used.
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
+            echo "error: refusing tag '${RELEASE_TAG}' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
           mkdir -p release-assets
-          gh release download "${{ inputs.tag }}" \
-            --repo "${{ github.repository }}" \
+          gh release download "$RELEASE_TAG" \
+            --repo "$RELEASE_REPO" \
             --dir release-assets \
             --clobber \
             --pattern 'ledgerful-x86_64-unknown-linux-gnu.tar.gz*'
