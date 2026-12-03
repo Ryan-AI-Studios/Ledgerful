@@ -59,8 +59,15 @@ pub(crate) fn build_daemon_event(layout: &Layout) -> DaemonEvent {
 /// clean result, and must not be reported as zeros.
 fn drift_counts(layout: &Layout) -> Option<(usize, usize)> {
     let db_path = layout.state_subdir().join("ledger.db");
-    if !db_path.exists() {
-        return Some((0, 0));
+    match db_path.try_exists() {
+        // Nothing to count yet: zeros are a real answer.
+        Ok(false) => return Some((0, 0)),
+        Ok(true) => {}
+        // A stat failure (permissions on the state dir, I/O) is not "missing".
+        Err(error) => {
+            tracing::debug!("build_daemon_event: ledger stat failed: {error}");
+            return None;
+        }
     }
     match open_ledger_connection(db_path.as_std_path()) {
         Ok(conn) => {
@@ -377,6 +384,25 @@ mod tests {
         );
         assert!(!event.index_ready);
         assert!(!event.graph_ready);
+    }
+
+    #[test]
+    fn build_daemon_event_count_failure_is_unknown_not_zero() {
+        let dir = tempdir().unwrap();
+        let layout = Layout::new(camino::Utf8Path::from_path(dir.path()).unwrap());
+        std::fs::create_dir_all(layout.state_subdir()).unwrap();
+        // A real SQLite file with no schema: it opens, so the open path succeeds,
+        // but the drift count query fails on the missing tables.
+        rusqlite::Connection::open(layout.state_subdir().join("ledger.db")).unwrap();
+
+        let event = build_daemon_event(&layout);
+
+        assert!(
+            !event.counts_known,
+            "a failing count query must not be reported as a known zero"
+        );
+        assert_eq!(event.pending_transactions, 0);
+        assert_eq!(event.unaudited_drift, 0);
     }
 
     #[test]
