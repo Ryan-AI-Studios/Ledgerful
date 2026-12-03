@@ -2098,6 +2098,7 @@ mod tests {
             (21, Some(20), 100_000_000),
             (30, Some(11), 0),
             (31, Some(30), 50_000_000),
+            (32, Some(30), 24_000_000),
         ];
         let mut starts = BTreeMap::new();
         starts.insert(10_u32, 100_u64);
@@ -2107,6 +2108,7 @@ mod tests {
         starts.insert(21, 5);
         starts.insert(30, 0);
         starts.insert(31, 5);
+        starts.insert(32, 105);
 
         let counted = walk_descendants(&rows, &starts, 10);
         let pids = counted.iter().map(|(pid, _, _)| *pid).collect::<Vec<_>>();
@@ -2114,6 +2116,17 @@ mod tests {
         assert!(
             pids.contains(&12),
             "a child spawned after its parent must count: {pids:?}"
+        );
+        // An unknown-start node is still a real process: keep it, and keep a real
+        // child of it that started after the ancestor bound. Dropping the
+        // `child_start > 0` guard would reject both and still pass the rest.
+        assert!(
+            pids.contains(&30),
+            "an unknown-start intermediate must not be dropped: {pids:?}"
+        );
+        assert!(
+            pids.contains(&32),
+            "a real child of an unknown-start node must count: {pids:?}"
         );
         for rejected in [20_u32, 21, 31] {
             assert!(
@@ -2123,13 +2136,13 @@ mod tests {
         }
         assert_eq!(
             tree_rss(&rows, &starts, 10),
-            45_000_000,
+            69_000_000,
             "the peak must be the bench children, not the boot-time services"
         );
 
         // Without start times nothing is rejected: the old behaviour, kept as the
         // fallback when the platform cannot report start times.
-        assert_eq!(tree_rss(&rows, &BTreeMap::new(), 10), 325_000_000);
+        assert_eq!(tree_rss(&rows, &BTreeMap::new(), 10), 349_000_000);
     }
 
     #[test]
