@@ -372,16 +372,39 @@ fn bench_host_class_is_recorded_in_argv_shape() {
     );
 }
 
+#[test]
+fn bench_rss_trace_is_recorded_in_argv_shape_only_when_set() {
+    let cmd = parse(&[
+        "bench",
+        "--fixture",
+        ".",
+        "--rss-trace",
+        "output/bench/trace.jsonl",
+    ]);
+    assert!(
+        cmd.argv_shape().contains("rss_trace"),
+        "argv_shape must record rss_trace: {}",
+        cmd.argv_shape()
+    );
+    let default = parse(&["bench", "--fixture", "."]);
+    assert!(
+        !default.argv_shape().contains("rss_trace"),
+        "an untraced run must not record rss_trace: {}",
+        default.argv_shape()
+    );
+}
+
 #[rstest::rstest]
 #[case("--fixture")]
 #[case("--workload")]
 #[case("--runs")]
 #[case("--output")]
 #[case("--host-class")]
+#[case("--rss-trace")]
 fn bench_check_conflicts_with_run_flags(#[case] flag: &str) {
     let mut argv = vec!["ledgerful", "bench", "--check", "receipt.json", flag];
     match flag {
-        "--fixture" | "--output" | "--host-class" => argv.push("x"),
+        "--fixture" | "--output" | "--host-class" | "--rss-trace" => argv.push("x"),
         "--workload" => argv.push("index-cold"),
         "--runs" => argv.push("3"),
         other => panic!("unhandled flag {other}"),
@@ -424,6 +447,23 @@ fn bench_compare_conflicts_with_host_class() {
     assert!(
         err.is_err(),
         "expected --compare / --host-class conflict, got {err:?}"
+    );
+}
+
+#[test]
+fn bench_compare_conflicts_with_rss_trace() {
+    let err = Cli::try_parse_from([
+        "ledgerful",
+        "bench",
+        "--compare",
+        "a.json",
+        "b.json",
+        "--rss-trace",
+        "trace.jsonl",
+    ]);
+    assert!(
+        err.is_err(),
+        "expected --compare / --rss-trace conflict, got {err:?}"
     );
 }
 
