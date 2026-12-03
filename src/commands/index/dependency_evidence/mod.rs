@@ -326,3 +326,37 @@ fn write_human(out: &mut dyn Write, report: &Report) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_artifact_path_keeps_unknown_state_and_spelling_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.scip");
+
+        let artifact = assess_artifact(None, Some(&missing), None);
+
+        assert_eq!(
+            artifact.state, "unknown",
+            "a missing artifact path must not be reported as a stronger state"
+        );
+        assert_eq!(
+            artifact.reasons.iter().copied().collect::<Vec<_>>(),
+            vec!["artifactSpellingUnverified"],
+            "the reason may be refined, but the spelling-unknown reason must survive"
+        );
+        assert_eq!(artifact.source_freshness, "unknown");
+    }
+
+    #[test]
+    fn relative_artifact_path_is_unknown_with_spelling_reason() {
+        let artifact = assess_artifact(None, Some(std::path::Path::new("relative.scip")), None);
+        assert_eq!(artifact.state, "unknown");
+        assert_eq!(
+            artifact.reasons.iter().copied().collect::<Vec<_>>(),
+            vec!["artifactSpellingUnverified"]
+        );
+    }
+}

@@ -962,7 +962,7 @@ mod platform {
     }
 
     #[derive(Clone, Copy)]
-    enum ChildSpelling {
+    pub(super) enum ChildSpelling {
         Exact,
         CurrentDirectoryAsciiAlias,
     }
@@ -977,7 +977,7 @@ mod platform {
         }
     }
 
-    fn verify_child_name(
+    pub(super) fn verify_child_name(
         file: &File,
         expected: &[u16],
         spelling: ChildSpelling,
@@ -3160,5 +3160,72 @@ mod tests {
             root.read("fifo", 32, &mut budget),
             Err(ReadError::Kind)
         ));
+    }
+
+    /// Qualifies the by-handle exact-name claim against a **per-directory
+    /// case-sensitive** Windows directory, where `case.rs` and `Case.rs` are two
+    /// distinct files. `FileNormalizedNameInfo` must keep them apart, and the
+    /// ASCII-alias fold must not be usable to conflate them.
+    ///
+    /// The runner may not be able to set the NTFS per-directory flag; when it
+    /// cannot, this test records that it did not qualify anything rather than
+    /// passing silently.
+    #[cfg(windows)]
+    #[test]
+    fn by_handle_exact_names_distinguish_case_only_siblings() {
+        use super::platform::{ChildSpelling, verify_child_name};
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        let enabled = std::process::Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(dir)
+            .arg("enable")
+            .status()
+            .is_ok_and(|status| status.success());
+        if !enabled {
+            eprintln!(
+                "by_handle_exact_names_distinguish_case_only_siblings: skipped, this runner \
+                 cannot enable NTFS per-directory case sensitivity"
+            );
+            return;
+        }
+
+        std::fs::write(dir.join("case.rs"), "lower").unwrap();
+        std::fs::write(dir.join("Case.rs"), "upper").unwrap();
+
+        let lower = File::open(dir.join("case.rs")).unwrap();
+        let upper = File::open(dir.join("Case.rs")).unwrap();
+        let lower_name: Vec<u16> = "case.rs".encode_utf16().collect();
+        let upper_name: Vec<u16> = "Case.rs".encode_utf16().collect();
+
+        // Exact spelling accepts its own file and rejects the sibling's case.
+        verify_child_name(&lower, &lower_name, ChildSpelling::Exact)
+            .expect("exact lower-case name must verify against the handle");
+        verify_child_name(&upper, &upper_name, ChildSpelling::Exact)
+            .expect("exact mixed-case name must verify against the handle");
+        assert!(
+            verify_child_name(&lower, &upper_name, ChildSpelling::Exact).is_err(),
+            "Case.rs must not verify against the case.rs handle"
+        );
+        assert!(
+            verify_child_name(&upper, &lower_name, ChildSpelling::Exact).is_err(),
+            "case.rs must not verify against the Case.rs handle"
+        );
+
+        // The ASCII-alias fold lowercases **both** the stored name and the
+        // expected name (see `spelling.unit` on each side of the comparison), so
+        // it makes the comparison case-insensitive over ASCII. That is precisely
+        // the conflation this qualification exists to bound: it must never be
+        // used for a case-sensitive directory.
+        let folded: Vec<u16> = "CASE.RS".encode_utf16().collect();
+        assert!(
+            verify_child_name(&lower, &folded, ChildSpelling::CurrentDirectoryAsciiAlias).is_ok(),
+            "alias spelling matches the lower-case sibling"
+        );
+        assert!(
+            verify_child_name(&upper, &folded, ChildSpelling::CurrentDirectoryAsciiAlias).is_ok(),
+            "alias spelling also matches the mixed-case sibling: it is case-insensitive, \
+             so it must not be used where `Case.rs` and `case.rs` can coexist"
+        );
     }
 }
