@@ -449,17 +449,21 @@ pub fn is_capable(binary: &str) -> bool {
 /// Cached after the first `--version` probe so `rustup which` / `probe_version_at`
 /// run at most once per binary per process.
 pub(crate) fn resolve_scip_binary(binary: &str) -> Option<PathBuf> {
-    if let Ok(guard) = capability_cache().lock()
-        && let Some(cached) = guard.get(binary)
-    {
+    let Ok(mut guard) = capability_cache().lock() else {
+        // A poisoned cache must not make capability detection fail; resolve
+        // without caching rather than panicking.
+        return resolve_scip_binary_uncached(binary);
+    };
+    if let Some(cached) = guard.get(binary) {
         return cached.clone();
     }
-
+    // Resolve while holding the lock. Doctor evaluates its checks concurrently,
+    // and a check-then-act cache let every thread run its own `--version` probe
+    // before any of them filled the cache: the hosted RSS trace showed ten
+    // concurrent `rust-analyzer.exe --version` processes (about 10 MB each)
+    // inside a single `doctor` run.
     let resolved = resolve_scip_binary_uncached(binary);
-
-    if let Ok(mut guard) = capability_cache().lock() {
-        guard.insert(binary.to_string(), resolved.clone());
-    }
+    guard.insert(binary.to_string(), resolved.clone());
     resolved
 }
 
