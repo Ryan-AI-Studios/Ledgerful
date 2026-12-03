@@ -111,7 +111,12 @@ fn execute_run(args: &BenchCliArgs, fixture: &Path) -> Result<()> {
         }
     });
     if let Some(trace) = rss_trace_path.as_deref() {
-        if trace == output_path.as_path() {
+        if reject_drive_relative(trace) || reject_drive_relative(&output_path) {
+            return Err(miette!(
+                "path resolution is ambiguous for a Windows drive-relative path (e.g. `C:out.json`); use an absolute or engine-relative path"
+            ));
+        }
+        if same_path(trace, output_path.as_path()) {
             return Err(miette!(
                 "--rss-trace and --output must differ; writing both would overwrite the trace with the receipt"
             ));
@@ -476,7 +481,8 @@ impl RssTraceWriter {
             root_pid,
             tick_ms: u64::try_from(SAMPLER_TICK.as_millis()).unwrap_or(u64::MAX),
         };
-        writer.write_json_line(&header)
+        writer.write_json_line(&header)?;
+        writer.flush()
     }
 
     /// Open `path` for appending one sample's rows.
@@ -656,7 +662,10 @@ fn observe_tick(
         sample.ticks += 1;
         sample.peak_bytes = Some(sample.peak_bytes.map_or(bytes, |seen| seen.max(bytes)));
     }
-    if let Some(writer) = trace.as_mut() {
+    // Rows are written only for ticks the metric counted, so the trace can never
+    // claim coverage that `rssTicks` did not record (a tick whose descendants all
+    // report 0 bytes is not coverage).
+    if let (true, Some(writer)) = (bytes > 0, trace.as_mut()) {
         for (pid, ppid, rss_bytes) in counted {
             // Resolved lazily, for counted pids only: a traced run must not pay
             // a name lookup for every unrelated process on the host.
@@ -1091,6 +1100,38 @@ fn collect_relative_paths(root: &Path, dir: &Path, out: &mut Vec<String>) -> Res
         }
     }
     Ok(())
+}
+
+/// True for a Windows path that is rooted in a drive but not absolute
+/// (`C:out.json`). `Path::join` silently drops the engine root for these, so the
+/// resolved path would depend on the process CWD.
+fn reject_drive_relative(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut components = path.components();
+        if let Some(Component::Prefix(_)) = components.next() {
+            return !matches!(components.next(), Some(Component::RootDir));
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Compare two output paths after cleaning `..`/`.` segments. Windows paths are
+/// case-insensitive, so they are compared case-folded.
+fn same_path(a: &Path, b: &Path) -> bool {
+    use path_clean::PathClean;
+    let (a, b) = (a.clean(), b.clean());
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
 }
 
 fn resolve_output_path(
@@ -2051,11 +2092,13 @@ mod tests {
     #[test]
     fn rss_trace_writer__create__truncates_a_previous_trace_and_creates_parents() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().join("nested").join("trace.jsonl");
-        fs::create_dir_all(path.parent().expect("parent")).expect("parent dir");
+        // Fresh nested path: `create` itself must build the parents.
+        let path = tmp.path().join("a").join("b").join("trace.jsonl");
+        RssTraceWriter::create(&path, 42).expect("create trace");
+        assert!(path.exists(), "create must make missing parent dirs");
         fs::write(&path, "stale line that must not survive\n").expect("seed stale trace");
 
-        RssTraceWriter::create(&path, 42).expect("create trace");
+        RssTraceWriter::create(&path, 42).expect("recreate trace");
 
         let text = fs::read_to_string(&path).expect("read trace");
         assert!(
@@ -2189,6 +2232,28 @@ mod tests {
             outcome.is_err(),
             "a trace write failure must fail the run instead of losing rows"
         );
+    }
+
+    #[test]
+    fn same_path__cleans_dot_segments__and_drive_relative_is_rejected() {
+        assert!(same_path(Path::new("a/b.json"), Path::new("a/./b.json")));
+        assert!(same_path(Path::new("a/x/../b.json"), Path::new("a/b.json")));
+        assert!(!same_path(Path::new("a/b.json"), Path::new("a/c.json")));
+        #[cfg(windows)]
+        {
+            assert!(
+                reject_drive_relative(Path::new("C:out.json")),
+                "a drive-relative path resolves against the CWD, not the engine root"
+            );
+            assert!(!reject_drive_relative(Path::new("C:\\out.json")));
+            assert!(!reject_drive_relative(Path::new("out.json")));
+            assert!(
+                same_path(Path::new("C:\\Tmp\\A.json"), Path::new("c:\\tmp\\a.json")),
+                "Windows paths are case-insensitive"
+            );
+        }
+        #[cfg(not(windows))]
+        assert!(!reject_drive_relative(Path::new("C:out.json")));
     }
 
     #[test]
