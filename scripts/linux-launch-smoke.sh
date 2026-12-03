@@ -93,7 +93,7 @@ fi
 
 mkdir -p /tmp/x
 tar -xzf /w/archive.tar.gz -C /tmp/x
-bin="$(find /tmp/x -maxdepth 2 -type f -name ledgerful | head -1)"
+bin="$(find /tmp/x -maxdepth 2 -type f -name ledgerful -print -quit)"
 chmod +x "$bin"
 # A failed --version must abort here, not fall through to a confusing
 # empty "binary:" line.

@@ -554,7 +554,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          archive="$(find dist -maxdepth 2 -name 'ledgerful-x86_64-unknown-linux-gnu.tar.gz' | head -1)"
+          archive="$(find dist -maxdepth 2 -name 'ledgerful-x86_64-unknown-linux-gnu.tar.gz' -print -quit)"
           checksum="${archive}.sha256"
           # The packaged .sha256 names dist/<asset>.tar.gz; the script compares
           # only the digest field, so a path reshape is harmless.
