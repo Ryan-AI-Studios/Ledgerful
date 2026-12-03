@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// Child wall budget per sample (spec §5.3).
 const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -439,6 +439,10 @@ struct RssTraceRow {
     pid: u32,
     ppid: Option<u32>,
     name: String,
+    /// Command line, or the executable path when the command line is not
+    /// readable (empty when neither is). Best-effort identification only:
+    /// `sysinfo` caches per pid, so a recycled pid can still show a stale value.
+    cmd: String,
     rss_bytes: u64,
     /// Process start time (epoch seconds) as the platform reports it. Recorded so
     /// a reader can audit an accepted parent edge; 0 means "not reported".
@@ -571,6 +575,8 @@ impl MemorySampler {
                 }
                 tick = tick.saturating_add(1);
                 let refresh_started = Instant::now();
+                // The measured refresh stays memory-only: command lines are
+                // diagnostic and must not inflate `samplerWallMs`.
                 system.refresh_processes_specifics(
                     ProcessesToUpdate::All,
                     true,
@@ -593,15 +599,6 @@ impl MemorySampler {
                     ));
                     starts.insert(id, process.start_time());
                 }
-                // Names are resolved lazily and only for counted pids, so an
-                // untraced run does no extra work and a traced run does not
-                // allocate a name for every process on the host.
-                let name_of = |pid: u32| {
-                    system
-                        .process(Pid::from_u32(pid))
-                        .map(|process| process.name().to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                };
                 #[cfg(windows)]
                 let start_of = |pid: u32| match precise_start_time(pid) {
                     Some(ticks) => StartTime::Precise(ticks),
@@ -616,6 +613,48 @@ impl MemorySampler {
                     secs => StartTime::CoarseSec(secs),
                 };
                 let counted = walk_descendants(&rows, &start_of, root_pid);
+                // Labels are resolved for the counted pids only, after the timed
+                // refresh, so tracing cannot move `samplerWallMs`.
+                if trace.is_some() && !counted.is_empty() {
+                    let pids = counted
+                        .iter()
+                        .map(|(pid, _, _)| Pid::from_u32(*pid))
+                        .collect::<Vec<_>>();
+                    system.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&pids),
+                        false,
+                        ProcessRefreshKind::nothing()
+                            .with_cmd(UpdateKind::OnlyIfNotSet)
+                            .with_exe(UpdateKind::OnlyIfNotSet),
+                    );
+                }
+                // Names are resolved lazily and only for counted pids, so an
+                // untraced run does no extra work and a traced run does not
+                // allocate a name for every process on the host.
+                let name_of = |pid: u32| {
+                    system
+                        .process(Pid::from_u32(pid))
+                        .map(|process| process.name().to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                let cmd_of = |pid: u32| {
+                    let Some(process) = system.process(Pid::from_u32(pid)) else {
+                        return String::new();
+                    };
+                    if process.cmd().is_empty() {
+                        process
+                            .exe()
+                            .map(|exe| exe.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        process
+                            .cmd()
+                            .iter()
+                            .map(|arg| arg.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
+                };
                 observe_tick(
                     TickObservation {
                         counted: &counted,
@@ -624,6 +663,7 @@ impl MemorySampler {
                         tick,
                     },
                     &name_of,
+                    &cmd_of,
                     &mut sample,
                     trace.as_mut(),
                 )?;
@@ -677,6 +717,7 @@ struct TickObservation<'a> {
 fn observe_tick(
     observed: TickObservation<'_>,
     name_of: &dyn Fn(u32) -> String,
+    cmd_of: &dyn Fn(u32) -> String,
     sample: &mut SamplerSample,
     mut trace: Option<&mut RssTraceWriter>,
 ) -> Result<()> {
@@ -704,6 +745,7 @@ fn observe_tick(
                 pid,
                 ppid,
                 name: name_of(pid),
+                cmd: cmd_of(pid),
                 rss_bytes,
                 start_time: observed.starts.get(&pid).copied().unwrap_or(0),
             })?;
@@ -2450,6 +2492,7 @@ mod tests {
                 tick: 1,
             },
             &name_of,
+            &|_| "ledgerful doctor".to_string(),
             &mut untraced,
             None,
         )
@@ -2468,6 +2511,7 @@ mod tests {
                 tick: 1,
             },
             &name_of,
+            &|_| "ledgerful doctor".to_string(),
             &mut traced,
             Some(&mut writer),
         )
@@ -2497,6 +2541,7 @@ mod tests {
         assert_eq!(first["pid"], 11);
         assert_eq!(first["ppid"], 10);
         assert_eq!(first["name"], "ledgerful");
+        assert_eq!(first["cmd"], "ledgerful doctor");
         assert_eq!(first["rssBytes"], 2_000);
         assert_eq!(first["sample"], 0);
         assert_eq!(first["tick"], 1);
@@ -2547,6 +2592,7 @@ mod tests {
                     tick: 1,
                 },
                 &|_| "child".to_string(),
+                &|_| "git status".to_string(),
                 &mut folded,
                 Some(&mut writer),
             )
@@ -2626,6 +2672,11 @@ mod tests {
         assert!(
             rows.iter().all(|row| row["sample"] == 0),
             "one sample must be tagged sample 0: {text}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| !row["cmd"].as_str().unwrap_or_default().is_empty()),
+            "traced rows must carry a command line or exe path: {text}"
         );
         assert!(
             rows.iter()
