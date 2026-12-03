@@ -332,7 +332,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_artifact_path_keeps_unknown_state_and_spelling_reason() {
+    fn missing_artifact_path_keeps_unknown_state_and_a_reason() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("absent.scip");
 
