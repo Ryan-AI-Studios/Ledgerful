@@ -2188,7 +2188,7 @@ mod tests {
 
         // Resolution: a seconds-only source always lands on a whole second.
         assert!(
-            first_start % 10_000_000 != 0 || second_start % 10_000_000 != 0,
+            !first_start.is_multiple_of(10_000_000) || !second_start.is_multiple_of(10_000_000),
             "start times must carry sub-second precision: {first_start}, {second_start}"
         );
         assert!(
