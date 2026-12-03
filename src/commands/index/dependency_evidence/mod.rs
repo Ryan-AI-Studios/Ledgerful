@@ -326,3 +326,41 @@ fn write_human(out: &mut dyn Write, report: &Report) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_artifact_path_keeps_unknown_state_and_a_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.scip");
+
+        let artifact = assess_artifact(None, Some(&missing), None);
+
+        // The contract is the state, not the exact wording: a missing path must
+        // stay `unknown` and keep carrying a reason, even if the reason is later
+        // refined from `artifactSpellingUnverified`.
+        assert_eq!(
+            artifact.state, "unknown",
+            "a missing artifact path must not be reported as a stronger state"
+        );
+        assert!(
+            !artifact.reasons.is_empty(),
+            "a missing artifact path must still explain itself"
+        );
+        assert_eq!(artifact.source_freshness, "unknown");
+    }
+
+    #[test]
+    fn relative_artifact_path_is_unknown_with_spelling_reason() {
+        let artifact = assess_artifact(None, Some(std::path::Path::new("relative.scip")), None);
+        assert_eq!(artifact.state, "unknown");
+        assert_eq!(artifact.source_freshness, "unknown");
+        assert_eq!(
+            artifact.reasons.iter().copied().collect::<Vec<_>>(),
+            vec!["artifactSpellingUnverified"],
+            "a non-absolute path is unverifiable by construction, not by a refineable lookup"
+        );
+    }
+}
