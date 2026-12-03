@@ -440,6 +440,9 @@ struct RssTraceRow {
     ppid: Option<u32>,
     name: String,
     rss_bytes: u64,
+    /// Process start time (epoch seconds) as the platform reports it. Recorded so
+    /// a reader can audit a rejected parent edge; 0 means "not reported".
+    start_time: u64,
 }
 
 /// Header written once when a trace file is created, so a reader can tell a
@@ -576,17 +579,20 @@ impl MemorySampler {
                 sample.wall_us = sample.wall_us.saturating_add(
                     u64::try_from(refresh_started.elapsed().as_micros()).unwrap_or(u64::MAX),
                 );
-                let rows = system
-                    .processes()
-                    .iter()
-                    .map(|(pid, process)| {
-                        (
-                            pid.as_u32(),
-                            process.parent().map(|parent| parent.as_u32()),
-                            process.memory(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                // One pass: the tree rows and the start times that validate
+                // their parent edges. Windows recycles pids and keeps the
+                // inherited parent id, so `ppid` alone can invent a descendant.
+                let mut rows = Vec::with_capacity(system.processes().len());
+                let mut starts = BTreeMap::new();
+                for (pid, process) in system.processes() {
+                    let id = pid.as_u32();
+                    rows.push((
+                        id,
+                        process.parent().map(|parent| parent.as_u32()),
+                        process.memory(),
+                    ));
+                    starts.insert(id, process.start_time());
+                }
                 // Names are resolved lazily and only for counted pids, so an
                 // untraced run does no extra work and a traced run does not
                 // allocate a name for every process on the host.
@@ -597,11 +603,14 @@ impl MemorySampler {
                         .unwrap_or_default()
                 };
                 observe_tick(
-                    &rows,
-                    root_pid,
+                    TickObservation {
+                        rows: &rows,
+                        starts: &starts,
+                        root: root_pid,
+                        sample_index,
+                        tick,
+                    },
                     &name_of,
-                    sample_index,
-                    tick,
                     &mut sample,
                     trace.as_mut(),
                 )?;
@@ -642,16 +651,22 @@ impl MemorySampler {
 /// through, which is what makes "the flag cannot change a measured field"
 /// testable: `observe_tick__tracing__changes_no_measured_field` runs the same
 /// rows through both and compares the resulting `SamplerSample`.
-fn observe_tick(
-    rows: &[(u32, Option<u32>, u64)],
+/// One sampler tick's raw observation, so the fold below stays readable.
+struct TickObservation<'a> {
+    rows: &'a [(u32, Option<u32>, u64)],
+    starts: &'a BTreeMap<u32, u64>,
     root: u32,
-    name_of: &dyn Fn(u32) -> String,
     sample_index: u32,
     tick: u64,
+}
+
+fn observe_tick(
+    observed: TickObservation<'_>,
+    name_of: &dyn Fn(u32) -> String,
     sample: &mut SamplerSample,
     mut trace: Option<&mut RssTraceWriter>,
 ) -> Result<()> {
-    let counted = walk_descendants(rows, root);
+    let counted = walk_descendants(observed.rows, observed.starts, observed.root);
     let bytes = counted
         .iter()
         .fold(0_u64, |total, (_, _, memory)| total.saturating_add(*memory));
@@ -670,12 +685,13 @@ fn observe_tick(
             // Resolved lazily, for counted pids only: a traced run must not pay
             // a name lookup for every unrelated process on the host.
             writer.write_row(&RssTraceRow {
-                sample: sample_index,
-                tick,
+                sample: observed.sample_index,
+                tick: observed.tick,
                 pid,
                 ppid,
                 name: name_of(pid),
                 rss_bytes,
+                start_time: observed.starts.get(&pid).copied().unwrap_or(0),
             })?;
         }
     }
@@ -696,10 +712,22 @@ fn finish_sample(started: Instant, sampler: MemorySampler) -> Result<(i64, Sampl
 /// Production folds the same rows in `observe_tick`; tests use this to prove the
 /// traced rows and the metric count the same processes.
 #[cfg(test)]
-fn tree_rss(rows: &[(u32, Option<u32>, u64)], root: u32) -> u64 {
-    walk_descendants(rows, root)
+fn tree_rss(rows: &[(u32, Option<u32>, u64)], starts: &BTreeMap<u32, u64>, root: u32) -> u64 {
+    walk_descendants(rows, starts, root)
         .iter()
         .fold(0_u64, |total, (_, _, memory)| total.saturating_add(*memory))
+}
+
+/// Whether `parent_start` -> `child_start` is a physically possible edge.
+///
+/// A child cannot predate its parent. A pid recycled after the real child exited
+/// leaves the inherited parent id on an unrelated, older process, which is what
+/// made the hosted `doctor-warm` peak ~2.6 GB: the sum had picked up
+/// `StartMenuExperienceHost`, `MsMpEng` and other boot-time services. Either
+/// start time being unknown (0) disables the check rather than dropping a real
+/// descendant.
+fn edge_is_possible(parent_start: u64, child_start: u64) -> bool {
+    !(parent_start > 0 && child_start > 0 && child_start < parent_start)
 }
 
 /// The rows `tree_rss` counts, in walk order.
@@ -707,7 +735,11 @@ fn tree_rss(rows: &[(u32, Option<u32>, u64)], root: u32) -> u64 {
 /// Kept as one traversal so the sum and the trace can never disagree about
 /// which processes were counted: the depth cap (`MAX_TREE_DEPTH`) and the cycle
 /// guard live here and the sum is a fold over the result.
-fn walk_descendants(rows: &[(u32, Option<u32>, u64)], root: u32) -> Vec<(u32, Option<u32>, u64)> {
+fn walk_descendants(
+    rows: &[(u32, Option<u32>, u64)],
+    starts: &BTreeMap<u32, u64>,
+    root: u32,
+) -> Vec<(u32, Option<u32>, u64)> {
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (pid, parent, _) in rows {
         if let Some(parent) = parent {
@@ -729,6 +761,14 @@ fn walk_descendants(rows: &[(u32, Option<u32>, u64)], root: u32) -> Vec<(u32, Op
                 // A cycle (impossible for real pids, possible for bad data) must
                 // not loop forever.
                 if seen.insert(*kid) {
+                    // A recycled pid leaves the inherited parent id pointing at a
+                    // process that started *after* the child. Such an edge cannot
+                    // be real, so the subtree behind it is not this run's memory.
+                    let parent_start = starts.get(&pid).copied().unwrap_or(0);
+                    let kid_start = starts.get(kid).copied().unwrap_or(0);
+                    if !edge_is_possible(parent_start, kid_start) {
+                        continue;
+                    }
                     if let Some(row) = rows.iter().find(|(id, _, _)| id == kid) {
                         counted.push(*row);
                     }
@@ -1982,14 +2022,14 @@ mod tests {
             (12, Some(11), 4_000),
             (20, None, 8_000),
         ];
-        assert_eq!(tree_rss(&rows, 10), 6_000);
+        assert_eq!(tree_rss(&rows, &BTreeMap::new(), 10), 6_000);
         let cyclic = [
             (10_u32, Some(12), 1_000_u64),
             (11, Some(10), 2_000),
             (12, Some(11), 4_000),
         ];
         assert_eq!(
-            tree_rss(&cyclic, 10),
+            tree_rss(&cyclic, &BTreeMap::new(), 10),
             6_000,
             "a cycle must not double-count or hang"
         );
@@ -2004,7 +2044,7 @@ mod tests {
             rows.push((pid, Some(pid - 1), 1_000));
         }
         assert_eq!(
-            tree_rss(&rows, 0),
+            tree_rss(&rows, &BTreeMap::new(), 0),
             32_000,
             "only depths 1..=32 contribute; the walk must terminate at the cap"
         );
@@ -2019,16 +2059,51 @@ mod tests {
             (12, Some(11), 4_000),
             (20, None, 8_000),
         ];
-        let walked = walk_descendants(&rows, 10);
+        let walked = walk_descendants(&rows, &BTreeMap::new(), 10);
         assert_eq!(walked.len(), 2, "the root and unrelated 20 are excluded");
         let summed = walked
             .iter()
             .fold(0_u64, |total, (_, _, memory)| total.saturating_add(*memory));
         assert_eq!(
             summed,
-            tree_rss(&rows, 10),
+            tree_rss(&rows, &BTreeMap::new(), 10),
             "the trace and the metric must count the same rows"
         );
+    }
+
+    #[test]
+    fn walk_descendants__recycled_parent_pid__rejects_the_false_subtree() {
+        // The hosted doctor-warm shape: a bench child (11) exits, its pid is
+        // recycled, and a boot-time service still points at it as its parent.
+        // Boot-time processes started long before the bench, so the edge is
+        // impossible and the service subtree must not be summed.
+        let rows = [
+            (10_u32, None, 1_000_u64),
+            (11, Some(10), 22_000_000),
+            (20, Some(11), 130_000_000),
+            (21, Some(20), 100_000_000),
+        ];
+        let mut starts = BTreeMap::new();
+        starts.insert(10_u32, 100_u64);
+        starts.insert(11, 100);
+        starts.insert(20, 5);
+        starts.insert(21, 5);
+
+        let counted = walk_descendants(&rows, &starts, 10);
+        assert_eq!(
+            counted,
+            vec![(11_u32, Some(10_u32), 22_000_000_u64)],
+            "the recycled-pid subtree must be rejected"
+        );
+        assert_eq!(
+            tree_rss(&rows, &starts, 10),
+            22_000_000,
+            "the peak must be the bench child, not the boot-time services"
+        );
+
+        // Without start times nothing is rejected: the old behaviour, kept as the
+        // fallback when the platform cannot report start times.
+        assert_eq!(tree_rss(&rows, &BTreeMap::new(), 10), 252_000_000);
     }
 
     #[test]
@@ -2050,15 +2125,38 @@ mod tests {
         };
 
         let mut untraced = SamplerSample::default();
-        observe_tick(&rows, 10, &name_of, 0, 1, &mut untraced, None).expect("untraced tick");
+        observe_tick(
+            TickObservation {
+                rows: &rows,
+                starts: &BTreeMap::new(),
+                root: 10,
+                sample_index: 0,
+                tick: 1,
+            },
+            &name_of,
+            &mut untraced,
+            None,
+        )
+        .expect("untraced tick");
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("rss-trace.jsonl");
         RssTraceWriter::create(&path, 10).expect("create trace");
         let mut writer = RssTraceWriter::open_append(&path).expect("append trace");
         let mut traced = SamplerSample::default();
-        observe_tick(&rows, 10, &name_of, 0, 1, &mut traced, Some(&mut writer))
-            .expect("traced tick");
+        observe_tick(
+            TickObservation {
+                rows: &rows,
+                starts: &BTreeMap::new(),
+                root: 10,
+                sample_index: 0,
+                tick: 1,
+            },
+            &name_of,
+            &mut traced,
+            Some(&mut writer),
+        )
+        .expect("traced tick");
         writer.flush().expect("flush trace");
 
         assert_eq!(
@@ -2123,11 +2221,14 @@ mod tests {
             let mut writer = RssTraceWriter::open_append(&path).expect("append trace");
             let mut folded = SamplerSample::default();
             observe_tick(
-                &rows,
-                7,
+                TickObservation {
+                    rows: &rows,
+                    starts: &BTreeMap::new(),
+                    root: 7,
+                    sample_index: sample,
+                    tick: 1,
+                },
                 &|_| "child".to_string(),
-                sample,
-                1,
                 &mut folded,
                 Some(&mut writer),
             )
