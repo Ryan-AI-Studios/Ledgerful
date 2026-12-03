@@ -772,7 +772,8 @@ impl StartTime {
     }
 }
 
-/// Whether `parent_start` -> `child_start` is a physically possible edge.
+/// Whether an ancestor that cannot have started before `parent_lower` can
+/// really be the parent of a process described by `child`.
 ///
 /// A child cannot predate its parent. A pid recycled after the real child exited
 /// leaves the inherited parent id on an unrelated, older process, which is what
@@ -2191,6 +2192,56 @@ mod tests {
             summed,
             tree_rss(&rows, &|_| StartTime::Unknown, 10),
             "the trace and the metric must count the same rows"
+        );
+    }
+
+    #[test]
+    fn walk_descendants__mixed_precision__keeps_the_tightest_ancestor_bound() {
+        // root S.4 -> 11 CoarseSec(S) -> 12 Precise(S.6) must count, 13 Precise(S.2)
+        // must not: the coarse node must neither relax nor inflate the bound.
+        let s: u64 = 100;
+        let rows = [
+            (10_u32, None, 1_000_u64),
+            (11, Some(10), 2_000),
+            (12, Some(11), 3_000),
+            (13, Some(11), 4_000),
+        ];
+        let start_of = |pid: u32| match pid {
+            10 => StartTime::Precise(s * 10_000_000 + 4_000_000),
+            11 => StartTime::CoarseSec(s),
+            12 => StartTime::Precise(s * 10_000_000 + 6_000_000),
+            13 => StartTime::Precise(s * 10_000_000 + 2_000_000),
+            _ => StartTime::Unknown,
+        };
+
+        let pids = walk_descendants(&rows, &start_of, 10)
+            .iter()
+            .map(|(pid, _, _)| *pid)
+            .collect::<Vec<_>>();
+        assert!(pids.contains(&11), "the coarse child counts: {pids:?}");
+        assert!(
+            pids.contains(&12),
+            "a precise child after the coarse node must count: {pids:?}"
+        );
+        assert!(
+            !pids.contains(&13),
+            "a child older than the root bound must be rejected: {pids:?}"
+        );
+    }
+
+    #[test]
+    fn walk_descendants__coarse_root__accepts_a_later_precise_child() {
+        let s: u64 = 100;
+        let rows = [(10_u32, None, 1_000_u64), (11, Some(10), 2_000)];
+        let start_of = |pid: u32| match pid {
+            10 => StartTime::CoarseSec(s),
+            11 => StartTime::Precise(s * 10_000_000 + 5_000_000),
+            _ => StartTime::Unknown,
+        };
+        assert_eq!(
+            walk_descendants(&rows, &start_of, 10).len(),
+            1,
+            "a coarse root must not reject a real child that started inside its second"
         );
     }
 
