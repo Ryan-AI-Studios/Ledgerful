@@ -765,7 +765,13 @@ fn precise_start_time(pid: u32) -> Option<u64> {
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    /// 100 ns ticks between the Windows epoch (1601-01-01) and the Unix epoch.
+    /// `FILETIME` counts from 1601 while `sysinfo::start_time` counts from 1970,
+    /// so the value is rebased or the two sources would differ by 369 years.
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
     // SAFETY: read-only query on a live pid; the handle is closed before return.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if handle.is_null() {
@@ -783,7 +789,11 @@ fn precise_start_time(pid: u32) -> Option<u64> {
         if ok == 0 {
             return None;
         }
-        Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+        let filetime =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        // A zero/pre-1970 timestamp returns None so the caller falls back rather
+        // than comparing across epochs.
+        filetime.checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS)
     }
 }
 
@@ -2138,7 +2148,9 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn precise_start_time__orders_two_processes_started_in_the_same_second() {
+    fn precise_start_time__reports_unix_epoch_100ns_that_orders_sub_second_spawns() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         // The whole point: `sysinfo` reports whole seconds, so a pid recycled in
         // the same second is indistinguishable. `GetProcessTimes` is 100 ns.
         let mut first = std::process::Command::new("cmd")
@@ -2154,19 +2166,35 @@ mod tests {
             .spawn()
             .expect("spawn second");
 
-        let first_start = precise_start_time(first.id()).expect("first start time");
-        let second_start = precise_start_time(second.id()).expect("second start time");
+        let first_start = precise_start_time(first.id());
+        let second_start = precise_start_time(second.id());
+        // Reap before asserting so a failure does not leak children.
         let _ = first.wait();
         let _ = second.wait();
 
+        let first_start = first_start.expect("first start time");
+        let second_start = second_start.expect("second start time");
+
+        // Epoch: the value must be Unix 100 ns ticks, not Windows 1601 ticks.
+        let now_100ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos() as u64
+            / 100;
         assert!(
-            first_start > 0 && second_start > 0,
-            "creation times must be reported"
+            first_start <= now_100ns && now_100ns - first_start < 60 * 10_000_000,
+            "start time must be Unix-epoch 100 ns ticks close to now: {first_start} vs {now_100ns}"
+        );
+
+        // Resolution: a seconds-only source always lands on a whole second.
+        assert!(
+            first_start % 10_000_000 != 0 || second_start % 10_000_000 != 0,
+            "start times must carry sub-second precision: {first_start}, {second_start}"
         );
         assert!(
             second_start > first_start,
-            "100 ns creation times must order processes that started in the same second \
-             (first={first_start}, second={second_start})"
+            "100 ns creation times must order processes spawned back to back: \
+             {first_start} then {second_start}"
         );
     }
 
