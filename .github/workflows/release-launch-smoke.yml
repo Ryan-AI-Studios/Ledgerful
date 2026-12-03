@@ -38,7 +38,7 @@ jobs:
           RELEASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Inputs reach the shell only through env (never ${{ }} interpolation),
+          # Inputs reach the shell only through env (never template interpolation),
           # so a hostile tag string cannot become shell syntax. Reject anything
           # that is not a plain release tag before it is used.
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
