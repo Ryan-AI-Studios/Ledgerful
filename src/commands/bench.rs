@@ -602,11 +602,24 @@ impl MemorySampler {
                         .map(|process| process.name().to_string_lossy().into_owned())
                         .unwrap_or_default()
                 };
+                #[cfg(windows)]
+                let start_of = |pid: u32| match precise_start_time(pid) {
+                    Some(ticks) => StartTime::Precise(ticks),
+                    None => match starts.get(&pid).copied().unwrap_or(0) {
+                        0 => StartTime::Unknown,
+                        secs => StartTime::CoarseSec(secs),
+                    },
+                };
+                #[cfg(not(windows))]
+                let start_of = |pid: u32| match starts.get(&pid).copied().unwrap_or(0) {
+                    0 => StartTime::Unknown,
+                    secs => StartTime::CoarseSec(secs),
+                };
+                let counted = walk_descendants(&rows, &start_of, root_pid);
                 observe_tick(
                     TickObservation {
-                        rows: &rows,
+                        counted: &counted,
                         starts: &starts,
-                        root: root_pid,
                         sample_index,
                         tick,
                     },
@@ -646,9 +659,10 @@ impl MemorySampler {
 
 /// One sampler tick's raw observation, so the fold below stays readable.
 struct TickObservation<'a> {
-    rows: &'a [(u32, Option<u32>, u64)],
+    /// The processes this tick counts, decided by the caller (which owns the
+    /// platform-specific creation-time source).
+    counted: &'a [(u32, Option<u32>, u64)],
     starts: &'a BTreeMap<u32, u64>,
-    root: u32,
     sample_index: u32,
     tick: u64,
 }
@@ -666,7 +680,7 @@ fn observe_tick(
     sample: &mut SamplerSample,
     mut trace: Option<&mut RssTraceWriter>,
 ) -> Result<()> {
-    let counted = walk_descendants(observed.rows, observed.starts, observed.root);
+    let counted = observed.counted;
     let bytes = counted
         .iter()
         .fold(0_u64, |total, (_, _, memory)| total.saturating_add(*memory));
@@ -681,7 +695,7 @@ fn observe_tick(
     // claim coverage that `rssTicks` did not record (a tick whose descendants all
     // report 0 bytes is not coverage).
     if let (true, Some(writer)) = (bytes > 0, trace.as_mut()) {
-        for (pid, ppid, rss_bytes) in counted {
+        for &(pid, ppid, rss_bytes) in counted {
             // Resolved lazily, for counted pids only: a traced run must not pay
             // a name lookup for every unrelated process on the host.
             writer.write_row(&RssTraceRow {
@@ -712,13 +726,57 @@ fn finish_sample(started: Instant, sampler: MemorySampler) -> Result<(i64, Sampl
 /// Production folds the same rows in `observe_tick`; tests use this to prove the
 /// traced rows and the metric count the same processes.
 #[cfg(test)]
-fn tree_rss(rows: &[(u32, Option<u32>, u64)], starts: &BTreeMap<u32, u64>, root: u32) -> u64 {
-    walk_descendants(rows, starts, root)
+fn tree_rss(
+    rows: &[(u32, Option<u32>, u64)],
+    start_of: &dyn Fn(u32) -> StartTime,
+    root: u32,
+) -> u64 {
+    walk_descendants(rows, start_of, root)
         .iter()
         .fold(0_u64, |total, (_, _, memory)| total.saturating_add(*memory))
 }
 
-/// Whether `parent_start` -> `child_start` is a physically possible edge.
+/// What is known about when a process started.
+///
+/// `sysinfo` reports whole seconds, `GetProcessTimes` reports 100 ns, and either
+/// can be unavailable. Comparing a point against a truncated second would fail
+/// a real child that started later in the same second, so a coarse value is
+/// treated as the interval it actually represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// `Precise` is only constructed on Windows (the 100 ns source); the variant is
+// still part of the shared interval model the walk and tests use.
+#[cfg_attr(not(windows), allow(dead_code))]
+enum StartTime {
+    /// Not reported (or zero): no ordering constraint.
+    Unknown,
+    /// Whole epoch seconds, i.e. `[s, s + 1s)`.
+    CoarseSec(u64),
+    /// Unix-epoch 100 ns ticks, exact.
+    Precise(u64),
+}
+
+impl StartTime {
+    /// Earliest instant this value can represent, in 100 ns ticks.
+    fn lower(self) -> u64 {
+        match self {
+            Self::Unknown => 0,
+            Self::CoarseSec(secs) => secs.saturating_mul(10_000_000),
+            Self::Precise(ticks) => ticks,
+        }
+    }
+
+    /// Latest instant this value can represent, in 100 ns ticks.
+    fn upper(self) -> u64 {
+        match self {
+            Self::Unknown => 0,
+            Self::CoarseSec(secs) => secs.saturating_mul(10_000_000).saturating_add(9_999_999),
+            Self::Precise(ticks) => ticks,
+        }
+    }
+}
+
+/// Whether an ancestor that cannot have started before `parent_lower` can
+/// really be the parent of a process described by `child`.
 ///
 /// A child cannot predate its parent. A pid recycled after the real child exited
 /// leaves the inherited parent id on an unrelated, older process, which is what
@@ -735,8 +793,57 @@ fn tree_rss(rows: &[(u32, Option<u32>, u64)], starts: &BTreeMap<u32, u64>, root:
 /// second between two samples could therefore reject a real child there; that is
 /// accepted rather than adding slack, because slack would re-admit recently
 /// recycled pids.
-fn edge_is_possible(parent_start: u64, child_start: u64) -> bool {
-    !(parent_start > 0 && child_start > 0 && child_start < parent_start)
+fn edge_is_possible(parent_lower: u64, child: StartTime) -> bool {
+    let child_upper = child.upper();
+    // A coarse child is accepted anywhere inside its second, so a real child that
+    // started after its parent in the same second is not dropped; a coarse child
+    // from an earlier second is still rejected.
+    !(parent_lower > 0 && child_upper > 0 && child_upper < parent_lower)
+}
+
+/// Creation time used to validate parent edges.
+///
+/// Windows keeps the inherited parent id, so a pid recycled within the same
+/// second looks like a real child when times are compared at 1-second
+/// granularity. `GetProcessTimes` reports 100 ns resolution, which separates
+/// them; `sysinfo` truncates to seconds.
+#[cfg(windows)]
+fn precise_start_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// 100 ns ticks between the Windows epoch (1601-01-01) and the Unix epoch.
+    /// `FILETIME` counts from 1601 while `sysinfo::start_time` counts from 1970,
+    /// so the value is rebased or the two sources would differ by 369 years.
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
+    // SAFETY: read-only query on a live pid; the handle is closed before return.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = creation;
+        let mut kernel = creation;
+        let mut user = creation;
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        let filetime =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        // A zero/pre-1970 timestamp returns None so the caller falls back rather
+        // than comparing across epochs.
+        filetime.checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS)
+    }
 }
 
 /// The rows `tree_rss` counts, in walk order.
@@ -746,7 +853,7 @@ fn edge_is_possible(parent_start: u64, child_start: u64) -> bool {
 /// guard live here and the sum is a fold over the result.
 fn walk_descendants(
     rows: &[(u32, Option<u32>, u64)],
-    starts: &BTreeMap<u32, u64>,
+    start_of: &dyn Fn(u32) -> StartTime,
     root: u32,
 ) -> Vec<(u32, Option<u32>, u64)> {
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -761,7 +868,7 @@ fn walk_descendants(
     // unknown-start intermediate cannot reset the bound for its children (a
     // protected Windows process reports 0 and would otherwise re-admit a
     // boot-time subtree behind it).
-    let mut stack = vec![(root, 0_usize, starts.get(&root).copied().unwrap_or(0))];
+    let mut stack = vec![(root, 0_usize, start_of(root).lower())];
     let mut counted = Vec::new();
     while let Some((pid, depth, min_start)) = stack.pop() {
         // Bound the walk: a synthetic or corrupted tree must not traverse
@@ -777,14 +884,14 @@ fn walk_descendants(
                     // A recycled pid leaves the inherited parent id pointing at a
                     // process that started *after* the child. Such an edge cannot
                     // be real, so the subtree behind it is not this run's memory.
-                    let kid_start = starts.get(kid).copied().unwrap_or(0);
+                    let kid_start = start_of(*kid);
                     if !edge_is_possible(min_start, kid_start) {
                         continue;
                     }
                     if let Some(row) = rows.iter().find(|(id, _, _)| id == kid) {
                         counted.push(*row);
                     }
-                    stack.push((*kid, depth + 1, min_start.max(kid_start)));
+                    stack.push((*kid, depth + 1, min_start.max(kid_start.lower())));
                 }
             }
         }
@@ -1403,6 +1510,14 @@ pub(crate) struct StoredBench {
 mod tests {
     use super::*;
     use crate::cli::args::{BenchWorkload, DEFAULT_BENCH_RUNS};
+
+    /// Start-time lookup for tests that supply an explicit map.
+    fn from_map(starts: &BTreeMap<u32, u64>) -> impl Fn(u32) -> StartTime + '_ {
+        move |pid| match starts.get(&pid).copied().unwrap_or(0) {
+            0 => StartTime::Unknown,
+            secs => StartTime::CoarseSec(secs),
+        }
+    }
 
     #[test]
     fn sha_matches_equal_12hex_true() {
@@ -2034,14 +2149,14 @@ mod tests {
             (12, Some(11), 4_000),
             (20, None, 8_000),
         ];
-        assert_eq!(tree_rss(&rows, &BTreeMap::new(), 10), 6_000);
+        assert_eq!(tree_rss(&rows, &|_| StartTime::Unknown, 10), 6_000);
         let cyclic = [
             (10_u32, Some(12), 1_000_u64),
             (11, Some(10), 2_000),
             (12, Some(11), 4_000),
         ];
         assert_eq!(
-            tree_rss(&cyclic, &BTreeMap::new(), 10),
+            tree_rss(&cyclic, &|_| StartTime::Unknown, 10),
             6_000,
             "a cycle must not double-count or hang"
         );
@@ -2056,7 +2171,7 @@ mod tests {
             rows.push((pid, Some(pid - 1), 1_000));
         }
         assert_eq!(
-            tree_rss(&rows, &BTreeMap::new(), 0),
+            tree_rss(&rows, &|_| StartTime::Unknown, 0),
             32_000,
             "only depths 1..=32 contribute; the walk must terminate at the cap"
         );
@@ -2071,15 +2186,175 @@ mod tests {
             (12, Some(11), 4_000),
             (20, None, 8_000),
         ];
-        let walked = walk_descendants(&rows, &BTreeMap::new(), 10);
+        let walked = walk_descendants(&rows, &|_| StartTime::Unknown, 10);
         assert_eq!(walked.len(), 2, "the root and unrelated 20 are excluded");
         let summed = walked
             .iter()
             .fold(0_u64, |total, (_, _, memory)| total.saturating_add(*memory));
         assert_eq!(
             summed,
-            tree_rss(&rows, &BTreeMap::new(), 10),
+            tree_rss(&rows, &|_| StartTime::Unknown, 10),
             "the trace and the metric must count the same rows"
+        );
+    }
+
+    #[test]
+    fn walk_descendants__newer_intermediate__tightens_the_bound_for_its_children() {
+        // root S.4 -> 11 CoarseSec(S+1) -> 12 Precise(S.5). 12 started before its
+        // own parent, so it must be rejected; losing the `max` would keep the
+        // root's bound and admit it.
+        let s: u64 = 100;
+        let rows = [
+            (10_u32, None, 1_000_u64),
+            (11, Some(10), 2_000),
+            (12, Some(11), 3_000),
+        ];
+        let start_of = |pid: u32| match pid {
+            10 => StartTime::Precise(s * 10_000_000 + 4_000_000),
+            11 => StartTime::CoarseSec(s + 1),
+            12 => StartTime::Precise(s * 10_000_000 + 5_000_000),
+            _ => StartTime::Unknown,
+        };
+
+        let pids = walk_descendants(&rows, &start_of, 10)
+            .iter()
+            .map(|(pid, _, _)| *pid)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pids,
+            vec![11_u32],
+            "the newer intermediate must tighten the bound for its children"
+        );
+    }
+
+    #[test]
+    fn walk_descendants__mixed_precision__keeps_the_tightest_ancestor_bound() {
+        // root S.4 -> 11 CoarseSec(S) -> 12 Precise(S.6) must count, 13 Precise(S.2)
+        // must not: the coarse node must neither relax nor inflate the bound.
+        let s: u64 = 100;
+        let rows = [
+            (10_u32, None, 1_000_u64),
+            (11, Some(10), 2_000),
+            (12, Some(11), 3_000),
+            (13, Some(11), 4_000),
+        ];
+        let start_of = |pid: u32| match pid {
+            10 => StartTime::Precise(s * 10_000_000 + 4_000_000),
+            11 => StartTime::CoarseSec(s),
+            12 => StartTime::Precise(s * 10_000_000 + 6_000_000),
+            13 => StartTime::Precise(s * 10_000_000 + 2_000_000),
+            _ => StartTime::Unknown,
+        };
+
+        let pids = walk_descendants(&rows, &start_of, 10)
+            .iter()
+            .map(|(pid, _, _)| *pid)
+            .collect::<Vec<_>>();
+        assert!(pids.contains(&11), "the coarse child counts: {pids:?}");
+        assert!(
+            pids.contains(&12),
+            "a precise child after the coarse node must count: {pids:?}"
+        );
+        assert!(
+            !pids.contains(&13),
+            "a child older than the root bound must be rejected: {pids:?}"
+        );
+    }
+
+    #[test]
+    fn walk_descendants__coarse_root__accepts_a_later_precise_child() {
+        let s: u64 = 100;
+        let rows = [(10_u32, None, 1_000_u64), (11, Some(10), 2_000)];
+        let start_of = |pid: u32| match pid {
+            10 => StartTime::CoarseSec(s),
+            11 => StartTime::Precise(s * 10_000_000 + 5_000_000),
+            _ => StartTime::Unknown,
+        };
+        assert_eq!(
+            walk_descendants(&rows, &start_of, 10).len(),
+            1,
+            "a coarse root must not reject a real child that started inside its second"
+        );
+    }
+
+    #[test]
+    fn edge_is_possible__coarse_child__accepted_within_its_second_only() {
+        // Parent started at S.4 (100 ns precise).
+        let parent = StartTime::Precise(100 * 10_000_000 + 4_000_000);
+        // A real child that fell back to whole-second `sysinfo` time still counts:
+        // its second contains the parent's instant.
+        assert!(
+            edge_is_possible(parent.lower(), StartTime::CoarseSec(100)),
+            "a same-second coarse child must not be dropped"
+        );
+        // A coarse child from an earlier second is impossible.
+        assert!(
+            !edge_is_possible(parent.lower(), StartTime::CoarseSec(99)),
+            "a coarse child from the previous second must be rejected"
+        );
+        // Precise values compare exactly.
+        assert!(
+            !edge_is_possible(parent.lower(), StartTime::Precise(100 * 10_000_000)),
+            "a precise child that predates its parent must be rejected"
+        );
+        assert!(edge_is_possible(
+            parent.lower(),
+            StartTime::Precise(100 * 10_000_000 + 5_000_000)
+        ));
+        // Unknown imposes no constraint in either direction.
+        assert!(edge_is_possible(parent.lower(), StartTime::Unknown));
+        assert!(edge_is_possible(0, StartTime::CoarseSec(1)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn precise_start_time__reports_unix_epoch_100ns_that_orders_sub_second_spawns() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // The whole point: `sysinfo` reports whole seconds, so a pid recycled in
+        // the same second is indistinguishable. `GetProcessTimes` is 100 ns.
+        let mut first = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "2", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn first");
+        let mut second = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "2", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn second");
+
+        let first_start = precise_start_time(first.id());
+        let second_start = precise_start_time(second.id());
+        // Reap before asserting so a failure does not leak children.
+        let _ = first.wait();
+        let _ = second.wait();
+
+        let first_start = first_start.expect("first start time");
+        let second_start = second_start.expect("second start time");
+
+        // Epoch: the value must be Unix 100 ns ticks, not Windows 1601 ticks.
+        let now_100ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos() as u64
+            / 100;
+        assert!(
+            first_start <= now_100ns && now_100ns - first_start < 60 * 10_000_000,
+            "start time must be Unix-epoch 100 ns ticks close to now: {first_start} vs {now_100ns}"
+        );
+
+        // Resolution: a seconds-only source always lands on a whole second.
+        assert!(
+            !first_start.is_multiple_of(10_000_000) || !second_start.is_multiple_of(10_000_000),
+            "start times must carry sub-second precision: {first_start}, {second_start}"
+        );
+        assert!(
+            second_start > first_start,
+            "100 ns creation times must order processes spawned back to back: \
+             {first_start} then {second_start}"
         );
     }
 
@@ -2110,7 +2385,7 @@ mod tests {
         starts.insert(31, 5);
         starts.insert(32, 105);
 
-        let counted = walk_descendants(&rows, &starts, 10);
+        let counted = walk_descendants(&rows, &from_map(&starts), 10);
         let pids = counted.iter().map(|(pid, _, _)| *pid).collect::<Vec<_>>();
         assert!(pids.contains(&11), "the bench child must count: {pids:?}");
         assert!(
@@ -2135,14 +2410,14 @@ mod tests {
             );
         }
         assert_eq!(
-            tree_rss(&rows, &starts, 10),
+            tree_rss(&rows, &from_map(&starts), 10),
             69_000_000,
             "the peak must be the bench children, not the boot-time services"
         );
 
         // Without start times nothing is rejected: the old behaviour, kept as the
         // fallback when the platform cannot report start times.
-        assert_eq!(tree_rss(&rows, &BTreeMap::new(), 10), 349_000_000);
+        assert_eq!(tree_rss(&rows, &|_| StartTime::Unknown, 10), 349_000_000);
     }
 
     #[test]
@@ -2163,12 +2438,14 @@ mod tests {
             }
         };
 
+        // `observe_tick` folds the membership it is given; the walk that decides
+        // membership is tested separately.
+        let counted = walk_descendants(&rows, &|_| StartTime::Unknown, 10);
         let mut untraced = SamplerSample::default();
         observe_tick(
             TickObservation {
-                rows: &rows,
+                counted: &counted,
                 starts: &BTreeMap::new(),
-                root: 10,
                 sample_index: 0,
                 tick: 1,
             },
@@ -2185,9 +2462,8 @@ mod tests {
         let mut traced = SamplerSample::default();
         observe_tick(
             TickObservation {
-                rows: &rows,
+                counted: &counted,
                 starts: &BTreeMap::new(),
-                root: 10,
                 sample_index: 0,
                 tick: 1,
             },
@@ -2265,9 +2541,8 @@ mod tests {
             let mut folded = SamplerSample::default();
             observe_tick(
                 TickObservation {
-                    rows: &rows,
+                    counted: &rows,
                     starts: &BTreeMap::new(),
-                    root: 7,
                     sample_index: sample,
                     tick: 1,
                 },
