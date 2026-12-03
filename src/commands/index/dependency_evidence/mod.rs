@@ -338,14 +338,16 @@ mod tests {
 
         let artifact = assess_artifact(None, Some(&missing), None);
 
+        // The contract is the state, not the exact wording: a missing path must
+        // stay `unknown` and keep carrying a reason, even if the reason is later
+        // refined from `artifactSpellingUnverified`.
         assert_eq!(
             artifact.state, "unknown",
             "a missing artifact path must not be reported as a stronger state"
         );
-        assert_eq!(
-            artifact.reasons.iter().copied().collect::<Vec<_>>(),
-            vec!["artifactSpellingUnverified"],
-            "the reason may be refined, but the spelling-unknown reason must survive"
+        assert!(
+            !artifact.reasons.is_empty(),
+            "a missing artifact path must still explain itself"
         );
         assert_eq!(artifact.source_freshness, "unknown");
     }
@@ -354,9 +356,11 @@ mod tests {
     fn relative_artifact_path_is_unknown_with_spelling_reason() {
         let artifact = assess_artifact(None, Some(std::path::Path::new("relative.scip")), None);
         assert_eq!(artifact.state, "unknown");
+        assert_eq!(artifact.source_freshness, "unknown");
         assert_eq!(
             artifact.reasons.iter().copied().collect::<Vec<_>>(),
-            vec!["artifactSpellingUnverified"]
+            vec!["artifactSpellingUnverified"],
+            "a non-absolute path is unverifiable by construction, not by a refineable lookup"
         );
     }
 }

@@ -3164,12 +3164,13 @@ mod tests {
 
     /// Qualifies the by-handle exact-name claim against a **per-directory
     /// case-sensitive** Windows directory, where `case.rs` and `Case.rs` are two
-    /// distinct files. `FileNormalizedNameInfo` must keep them apart, and the
-    /// ASCII-alias fold must not be usable to conflate them.
+    /// distinct files. `FileNormalizedNameInfo` must keep them apart under exact
+    /// spelling, while the ASCII-alias fold - which lowercases both sides of the
+    /// comparison - must be shown to conflate them, so it can never be mistaken
+    /// for exact matching where case-only siblings can coexist.
     ///
-    /// The runner may not be able to set the NTFS per-directory flag; when it
-    /// cannot, this test records that it did not qualify anything rather than
-    /// passing silently.
+    /// On a runner that cannot set the NTFS flag this test fails under CI rather
+    /// than skipping silently; locally it skips with a message.
     #[cfg(windows)]
     #[test]
     fn by_handle_exact_names_distinguish_case_only_siblings() {
@@ -3180,9 +3181,14 @@ mod tests {
             .args(["file", "setCaseSensitiveInfo"])
             .arg(dir)
             .arg("enable")
-            .status()
-            .is_ok_and(|status| status.success());
+            .output()
+            .is_ok_and(|output| output.status.success());
         if !enabled {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "this runner cannot enable NTFS per-directory case sensitivity; the \
+                 qualification would pass without running, so CI must fail here instead"
+            );
             eprintln!(
                 "by_handle_exact_names_distinguish_case_only_siblings: skipped, this runner \
                  cannot enable NTFS per-directory case sensitivity"
@@ -3192,6 +3198,16 @@ mod tests {
 
         std::fs::write(dir.join("case.rs"), "lower").unwrap();
         std::fs::write(dir.join("Case.rs"), "upper").unwrap();
+        // Guard the precondition: had the flag not taken effect, the second write
+        // would have overwritten the first and later assertions would test one file.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("case.rs")).unwrap(),
+            "lower"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Case.rs")).unwrap(),
+            "upper"
+        );
 
         let lower = File::open(dir.join("case.rs")).unwrap();
         let upper = File::open(dir.join("Case.rs")).unwrap();
