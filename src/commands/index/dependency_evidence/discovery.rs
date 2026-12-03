@@ -245,16 +245,22 @@ impl Walk<'_> {
         };
         let mut builder = GitignoreBuilder::new(directory);
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        for (number, line) in text.lines().enumerate() {
+        let mut admitted = 0usize;
+        for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if number >= MAX_RULES_PER_INPUT || self.rules_left == 0 || line.len() > MAX_RULE_BYTES
+            // Bound admitted rules, not physical lines: a comment-heavy ignore file
+            // must not consume the per-input allowance.
+            if admitted >= MAX_RULES_PER_INPUT
+                || self.rules_left == 0
+                || line.len() > MAX_RULE_BYTES
             {
                 self.result.reasons.insert("ignoreInputError");
                 self.result.reasons.insert("ignoreRuleLimit");
                 return None;
             }
+            admitted += 1;
             self.rules_left -= 1;
             if builder.add_line(None, line).is_err() {
                 self.result.reasons.insert("ignoreInputError");
@@ -446,5 +452,58 @@ mod tests {
         assert!(result.sources.is_empty());
         assert!(!result.other);
         assert!(result.stamps.is_empty());
+    }
+
+    #[test]
+    fn comment_heavy_ignore_input_bounds_rules_not_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("main.rs"), "fn a() {}").unwrap();
+        std::fs::write(root.join("ignored.rs"), "fn b() {}").unwrap();
+        let mut ignore = String::new();
+        for _ in 0..(MAX_RULES_PER_INPUT + 10) {
+            ignore.push_str("# a padding comment line\n");
+        }
+        ignore.push_str("ignored.rs\n");
+        std::fs::write(root.join(".ignore"), ignore).unwrap();
+
+        let mut bytes_left = 256 * 1024 * 1024;
+        let found = discover(root, None, 50_000, 8 * 1024 * 1024, &mut bytes_left);
+
+        assert!(
+            !found.reasons.contains("ignoreRuleLimit"),
+            "a comment-heavy ignore file must not consume the per-input rule allowance: {:?}",
+            found.reasons
+        );
+        assert!(
+            !found
+                .sources
+                .values()
+                .any(|path| path.file_name().is_some_and(|name| name == "ignored.rs")),
+            "the admitted rule must still exclude ignored.rs: {:?}",
+            found.sources
+        );
+        assert!(found.sources.keys().any(|key| key.ends_with("main.rs")));
+    }
+
+    #[test]
+    fn per_input_rule_limit_still_trips_on_admitted_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("main.rs"), "fn a() {}").unwrap();
+        let mut ignore = String::new();
+        for index in 0..(MAX_RULES_PER_INPUT + 1) {
+            ignore.push_str(&format!("generated_{index}.rs\n"));
+        }
+        std::fs::write(root.join(".ignore"), ignore).unwrap();
+
+        let mut bytes_left = 256 * 1024 * 1024;
+        let found = discover(root, None, 50_000, 8 * 1024 * 1024, &mut bytes_left);
+
+        assert!(
+            found.reasons.contains("ignoreRuleLimit"),
+            "the per-input bound must still fail closed on admitted rules: {:?}",
+            found.reasons
+        );
     }
 }
