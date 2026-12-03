@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// Child wall budget per sample (spec §5.3).
 const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -439,6 +439,9 @@ struct RssTraceRow {
     pid: u32,
     ppid: Option<u32>,
     name: String,
+    /// Command line (or executable path), which identifies a process even when
+    /// `sysinfo`'s cached name belongs to a recycled pid.
+    cmd: String,
     rss_bytes: u64,
     /// Process start time (epoch seconds) as the platform reports it. Recorded so
     /// a reader can audit an accepted parent edge; 0 means "not reported".
@@ -571,11 +574,16 @@ impl MemorySampler {
                 }
                 tick = tick.saturating_add(1);
                 let refresh_started = Instant::now();
-                system.refresh_processes_specifics(
-                    ProcessesToUpdate::All,
-                    true,
-                    ProcessRefreshKind::nothing().with_memory(),
-                );
+                // Command lines are only needed to identify traced rows; an
+                // untraced run keeps the cheaper memory-only refresh.
+                let refresh = if trace.is_some() {
+                    ProcessRefreshKind::nothing()
+                        .with_memory()
+                        .with_cmd(UpdateKind::OnlyIfNotSet)
+                } else {
+                    ProcessRefreshKind::nothing().with_memory()
+                };
+                system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
                 sample.wall_us = sample.wall_us.saturating_add(
                     u64::try_from(refresh_started.elapsed().as_micros()).unwrap_or(u64::MAX),
                 );
@@ -602,6 +610,24 @@ impl MemorySampler {
                         .map(|process| process.name().to_string_lossy().into_owned())
                         .unwrap_or_default()
                 };
+                let cmd_of = |pid: u32| {
+                    let Some(process) = system.process(Pid::from_u32(pid)) else {
+                        return String::new();
+                    };
+                    if process.cmd().is_empty() {
+                        process
+                            .exe()
+                            .map(|exe| exe.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        process
+                            .cmd()
+                            .iter()
+                            .map(|arg| arg.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
+                };
                 #[cfg(windows)]
                 let start_of = |pid: u32| match precise_start_time(pid) {
                     Some(ticks) => StartTime::Precise(ticks),
@@ -624,6 +650,7 @@ impl MemorySampler {
                         tick,
                     },
                     &name_of,
+                    &cmd_of,
                     &mut sample,
                     trace.as_mut(),
                 )?;
@@ -677,6 +704,7 @@ struct TickObservation<'a> {
 fn observe_tick(
     observed: TickObservation<'_>,
     name_of: &dyn Fn(u32) -> String,
+    cmd_of: &dyn Fn(u32) -> String,
     sample: &mut SamplerSample,
     mut trace: Option<&mut RssTraceWriter>,
 ) -> Result<()> {
@@ -704,6 +732,7 @@ fn observe_tick(
                 pid,
                 ppid,
                 name: name_of(pid),
+                cmd: cmd_of(pid),
                 rss_bytes,
                 start_time: observed.starts.get(&pid).copied().unwrap_or(0),
             })?;
@@ -2450,6 +2479,7 @@ mod tests {
                 tick: 1,
             },
             &name_of,
+            &|_| "ledgerful doctor".to_string(),
             &mut untraced,
             None,
         )
@@ -2468,6 +2498,7 @@ mod tests {
                 tick: 1,
             },
             &name_of,
+            &|_| "ledgerful doctor".to_string(),
             &mut traced,
             Some(&mut writer),
         )
@@ -2547,6 +2578,7 @@ mod tests {
                     tick: 1,
                 },
                 &|_| "child".to_string(),
+                &|_| "git status".to_string(),
                 &mut folded,
                 Some(&mut writer),
             )
