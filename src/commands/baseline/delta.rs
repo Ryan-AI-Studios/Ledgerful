@@ -210,17 +210,20 @@ pub(crate) fn compare_edge_sets_with(
         .collect();
     for (key, current_weight) in current_map {
         let entry = merged.remove(&key);
-        merged.insert(
-            key,
-            match entry {
-                Some(UnionEntry::OnlyBaseline(baseline_weight)) => {
-                    UnionEntry::Both(baseline_weight, current_weight)
-                }
-                // Unreachable: baseline keys are inserted exactly once and a key
-                // already merged is no longer in the map.
-                _ => UnionEntry::OnlyCurrent(current_weight),
-            },
-        );
+        let next = match entry {
+            None => UnionEntry::OnlyCurrent(current_weight),
+            Some(UnionEntry::OnlyBaseline(baseline_weight)) => {
+                UnionEntry::Both(baseline_weight, current_weight)
+            }
+            // A key that already carries a current weight can only appear if a
+            // caller feeds duplicate current keys. Keep the later weight and stay
+            // `Both`; never demote it to `OnlyCurrent`.
+            Some(UnionEntry::Both(baseline_weight, _)) => {
+                UnionEntry::Both(baseline_weight, current_weight)
+            }
+            Some(UnionEntry::OnlyCurrent(_)) => UnionEntry::OnlyCurrent(current_weight),
+        };
+        merged.insert(key, next);
     }
 
     let mut counts = DeltaCounts::default();
