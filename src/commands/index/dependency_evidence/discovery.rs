@@ -476,6 +476,11 @@ mod tests {
             found.reasons
         );
         assert!(
+            found.reasons.is_empty(),
+            "the comment-heavy input must be accepted cleanly: {:?}",
+            found.reasons
+        );
+        assert!(
             !found
                 .sources
                 .values()
@@ -505,5 +510,32 @@ mod tests {
             "the per-input bound must still fail closed on admitted rules: {:?}",
             found.reasons
         );
+        assert!(
+            found.sources.is_empty(),
+            "a limit-tripped input must not leave a partial inventory: {:?}",
+            found.sources
+        );
+    }
+
+    #[test]
+    fn per_input_rule_limit_accepts_exactly_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("main.rs"), "fn a() {}").unwrap();
+        let mut ignore = String::new();
+        for index in 0..MAX_RULES_PER_INPUT {
+            ignore.push_str(&format!("generated_{index}.rs\n"));
+        }
+        std::fs::write(root.join(".ignore"), ignore).unwrap();
+
+        let mut bytes_left = 256 * 1024 * 1024;
+        let found = discover(root, None, 50_000, 8 * 1024 * 1024, &mut bytes_left);
+
+        assert!(
+            !found.reasons.contains("ignoreRuleLimit"),
+            "exactly MAX_RULES_PER_INPUT admitted rules must be accepted: {:?}",
+            found.reasons
+        );
+        assert!(found.sources.keys().any(|key| key.ends_with("main.rs")));
     }
 }
