@@ -72,6 +72,12 @@ if command -v wslpath >/dev/null 2>&1; then
 fi
 
 read -r -a images <<< "${SMOKE_IMAGES:-debian:12 ubuntu:24.04}"
+# A whitespace-only override satisfies `:-` but yields no strata; that must not
+# read as "passed on all supported strata".
+if [[ "${#images[@]}" -eq 0 ]]; then
+  echo "error: SMOKE_IMAGES resolved to no strata" >&2
+  exit 1
+fi
 
 # The inner script runs inside each stratum. It is a heredoc rather than a
 # `bash -c '...'` string so it can use quotes freely, and it detects the package
@@ -80,13 +86,15 @@ cat > "${workdir}/smoke-inside.sh" <<'EOS'
 set -euo pipefail
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq >/dev/null 2>&1
-  apt-get install -y -qq ca-certificates git >/dev/null 2>&1
+  # Mirrors flake; retry rather than turning a 502 into an opaque
+  # "does not launch" verdict. stderr stays visible so the log says why.
+  apt-get update -qq -o Acquire::Retries=3
+  apt-get install -y -qq -o Acquire::Retries=3 ca-certificates git
 elif command -v dnf >/dev/null 2>&1; then
-  dnf -q -y install git >/dev/null 2>&1
-elif command -v apk >/dev/null 2>&1; then
-  apk add --no-cache git >/dev/null 2>&1
+  dnf -q -y install git
 else
+  # The artifact is x86_64-unknown-linux-gnu; a musl stratum would need a
+  # different archive and `bash` is absent from alpine images anyway.
   echo "error: no known package manager in this stratum" >&2
   exit 1
 fi
@@ -114,8 +122,26 @@ echo "first init ok"
 EOS
 
 failed=0
+infra=0
 for image in "${images[@]}"; do
   echo "::group::launch smoke on ${image}"
+  # Pull with retries: an unauthenticated Docker Hub 429 from a shared runner
+  # would otherwise block every release with a misleading verdict.
+  pulled=0
+  for attempt in 1 2 3; do
+    if docker pull -q "$image" >/dev/null; then
+      pulled=1
+      break
+    fi
+    echo "docker pull ${image} failed (attempt ${attempt}/3); retrying" >&2
+    sleep 5
+  done
+  if [[ "$pulled" -ne 1 ]]; then
+    echo "::endgroup::"
+    echo "::error::could not pull ${image}; this is an infrastructure failure, not a verdict on the archive" >&2
+    infra=1
+    continue
+  fi
   if docker run --rm -v "${mount_src}:/w" -w /w "$image" bash /w/smoke-inside.sh; then
     echo "::endgroup::"
     echo "PASS ${image}"
@@ -125,6 +151,11 @@ for image in "${images[@]}"; do
     failed=1
   fi
 done
+
+if [[ "$infra" -ne 0 ]]; then
+  echo "error: could not evaluate every stratum (infrastructure failure); see the pull errors above" >&2
+  exit 2
+fi
 
 if [[ "$failed" -ne 0 ]]; then
   echo "error: the Linux archive does not launch on at least one supported stratum" >&2
