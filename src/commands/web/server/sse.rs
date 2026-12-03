@@ -35,7 +35,8 @@ pub const DAEMON_EVENT_NAME: &str = "daemon";
 /// Mirrors the readiness bits of `handlers::compute_status` but **never**
 /// probes model reachability or `is_demo`.
 pub(crate) fn build_daemon_event(layout: &Layout) -> DaemonEvent {
-    let (pending_transactions, unaudited_drift) = drift_counts(layout);
+    let counts = drift_counts(layout);
+    let (pending_transactions, unaudited_drift) = counts.unwrap_or((0, 0));
     let index_ready = layout
         .search_index_dir()
         .read_dir()
@@ -45,24 +46,36 @@ pub(crate) fn build_daemon_event(layout: &Layout) -> DaemonEvent {
     DaemonEvent {
         pending_transactions,
         unaudited_drift,
+        counts_known: counts.is_some(),
         index_ready,
         graph_ready,
     }
 }
 
-fn drift_counts(layout: &Layout) -> (usize, usize) {
+/// Drift counts, or `None` when they are genuinely unknown.
+///
+/// A missing `ledger.db` means there is nothing to count, so `Some((0, 0))` is a
+/// real answer. A database that exists but cannot be opened or counted is not a
+/// clean result, and must not be reported as zeros.
+fn drift_counts(layout: &Layout) -> Option<(usize, usize)> {
     let db_path = layout.state_subdir().join("ledger.db");
     if !db_path.exists() {
-        return (0, 0);
+        return Some((0, 0));
     }
     match open_ledger_connection(db_path.as_std_path()) {
         Ok(conn) => {
             let db = LedgerDb::new(&conn);
-            db.drift_status_counts().unwrap_or((0, 0))
+            match db.drift_status_counts() {
+                Ok(counts) => Some(counts),
+                Err(error) => {
+                    tracing::debug!("build_daemon_event: ledger count failed: {error}");
+                    None
+                }
+            }
         }
-        Err(e) => {
-            tracing::debug!("build_daemon_event: ledger open failed: {e}");
-            (0, 0)
+        Err(error) => {
+            tracing::debug!("build_daemon_event: ledger open failed: {error}");
+            None
         }
     }
 }
@@ -358,8 +371,31 @@ mod tests {
         let event = build_daemon_event(&layout);
         assert_eq!(event.pending_transactions, 0);
         assert_eq!(event.unaudited_drift, 0);
+        assert!(
+            event.counts_known,
+            "a missing ledger is a real zero, not an unknown"
+        );
         assert!(!event.index_ready);
         assert!(!event.graph_ready);
+    }
+
+    #[test]
+    fn build_daemon_event_unreadable_ledger_is_unknown_not_zero() {
+        let dir = tempdir().unwrap();
+        let layout = Layout::new(camino::Utf8Path::from_path(dir.path()).unwrap());
+        // `ledger.db` exists but cannot be opened as a database, so the counts
+        // are unknown. Reporting (0, 0) here would read as "clean".
+        std::fs::create_dir_all(layout.state_subdir()).unwrap();
+        std::fs::create_dir(layout.state_subdir().join("ledger.db")).unwrap();
+
+        let event = build_daemon_event(&layout);
+
+        assert!(
+            !event.counts_known,
+            "an unopenable ledger must be distinguishable from a clean result"
+        );
+        assert_eq!(event.pending_transactions, 0);
+        assert_eq!(event.unaudited_drift, 0);
     }
 
     #[test]
@@ -367,6 +403,7 @@ mod tests {
         let event = DaemonEvent {
             pending_transactions: 2,
             unaudited_drift: 1,
+            counts_known: true,
             index_ready: true,
             graph_ready: false,
         };
@@ -375,6 +412,7 @@ mod tests {
         assert!(json.contains("unauditedDrift"));
         assert!(json.contains("indexReady"));
         assert!(json.contains("graphReady"));
+        assert!(json.contains("countsKnown"));
         assert!(!json.contains("model"));
         assert!(!json.contains("isDemo"));
         assert!(!json.contains("is_demo"));
