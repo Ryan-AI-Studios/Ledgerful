@@ -1786,10 +1786,15 @@
         "required": [
           "pendingTransactions",
           "unauditedDrift",
+          "countsKnown",
           "indexReady",
           "graphReady"
         ],
         "properties": {
+          "countsKnown": {
+            "type": "boolean",
+            "description": "False when `ledger.db` exists but could not be opened or counted, so the\ntwo counts above are placeholders rather than a clean result."
+          },
           "graphReady": {
             "type": "boolean"
           },

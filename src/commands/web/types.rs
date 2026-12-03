@@ -88,6 +88,9 @@ fn is_false(v: &bool) -> bool {
 pub struct DaemonEvent {
     pub pending_transactions: usize,
     pub unaudited_drift: usize,
+    /// False when `ledger.db` exists but could not be opened or counted, so the
+    /// two counts above are placeholders rather than a clean result.
+    pub counts_known: bool,
     pub index_ready: bool,
     pub graph_ready: bool,
 }
