@@ -13,8 +13,9 @@ use camino::Utf8Path;
 use miette::{IntoDiagnostic, Result, miette};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -119,14 +120,24 @@ fn execute_run(args: &BenchCliArgs, fixture: &Path) -> Result<()> {
     let mut rss_measured_samples: u64 = 0;
     let mut sampler_wall_us: u64 = 0;
 
-    for _ in 0..args.runs {
+    // Opt-in diagnostic: write the header once, then append one row per counted
+    // descendant per tick. Nothing here reaches the receipt.
+    let rss_trace = args.rss_trace.as_deref();
+    if let Some(path) = rss_trace {
+        RssTraceWriter::create(path, std::process::id())?;
+    }
+
+    for sample_index in 0..args.runs {
         if !args.workload.expects_setup() {
             prepare_cold_fixture(&fixture_canon, &engine_canon)?;
         }
         let cmd = child_command(&exe, &fixture_canon, &config_home, args.workload);
         // Sampled only for timed samples: an untimed setup index would become a
         // fast command's peak.
-        let sampler = MemorySampler::start(std::process::id());
+        let sampler = match rss_trace {
+            Some(path) => MemorySampler::start_traced(std::process::id(), sample_index, path)?,
+            None => MemorySampler::start(std::process::id()),
+        };
         let started = Instant::now();
         let outcome = spawn_wait_grouped_captured(cmd, CHILD_TIMEOUT, CHILD_MAX_OUTPUT_BYTES);
         // Capture the sample clock the instant the child wait returns, before
@@ -380,11 +391,11 @@ fn completeness_stop(completeness: Option<&serde_json::Value>) -> Option<&'stati
 /// Per-timed-sample process-tree working-set sampler (100 ms ticks, mem only).
 struct MemorySampler {
     stop_tx: mpsc::Sender<()>,
-    handle: Option<std::thread::JoinHandle<SamplerSample>>,
+    handle: Option<std::thread::JoinHandle<Result<SamplerSample>>>,
     stop_delay: Duration,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SamplerSample {
     peak_bytes: Option<u64>,
     ticks: u64,
@@ -393,24 +404,124 @@ struct SamplerSample {
     wall_us: u64,
 }
 
+/// One traced descendant observation.
+///
+/// Diagnostic only: rows are written to the `--rss-trace` file and never reach
+/// the `workloadBench` JSON, so enabling tracing cannot move a budget or a
+/// receipt field. `name` is the OS process name (empty when the platform does
+/// not expose one), which is what makes a 2.5 GB peak attributable to a binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RssTraceRow {
+    sample: u32,
+    tick: u64,
+    pid: u32,
+    ppid: Option<u32>,
+    name: String,
+    rss_bytes: u64,
+}
+
+/// Header written once when a trace file is created, so a reader can tell a
+/// truncated trace from a run that never sampled.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RssTraceHeader {
+    kind: &'static str,
+    schema_version: u32,
+    root_pid: u32,
+    tick_ms: u64,
+}
+
+/// Append-only JSONL sink for `RssTraceRow`.
+struct RssTraceWriter {
+    file: BufWriter<fs::File>,
+}
+
+impl RssTraceWriter {
+    /// Create `path`, truncating any previous trace, and write the header.
+    fn create(path: &Path, root_pid: u32) -> Result<()> {
+        let file = fs::File::create(path).into_diagnostic()?;
+        let mut writer = BufWriter::new(file);
+        let header = RssTraceHeader {
+            kind: "rssTrace",
+            schema_version: 1,
+            root_pid,
+            tick_ms: u64::try_from(SAMPLER_TICK.as_millis()).unwrap_or(u64::MAX),
+        };
+        serde_json::to_writer(&mut writer, &header).into_diagnostic()?;
+        writer.write_all(b"\n").into_diagnostic()?;
+        writer.flush().into_diagnostic()
+    }
+
+    /// Open `path` for appending one sample's rows.
+    fn open_append(path: &Path) -> Result<Self> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .into_diagnostic()?;
+        Ok(Self {
+            file: BufWriter::new(file),
+        })
+    }
+
+    fn write_row(&mut self, row: &RssTraceRow) -> Result<()> {
+        serde_json::to_writer(&mut self.file, row).into_diagnostic()?;
+        self.file.write_all(b"\n").into_diagnostic()
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.file.flush().into_diagnostic()
+    }
+}
+
 impl MemorySampler {
     fn start(root_pid: u32) -> Self {
         Self::start_with_delay(root_pid, Duration::ZERO)
+    }
+
+    /// Start sampling and append this sample's rows to an existing trace file.
+    ///
+    /// Only used when the caller passed `--rss-trace`; the measured
+    /// `SamplerSample` is produced by the same `observe_tick` path as an
+    /// untraced sample, so the trace cannot change `peakRssBytes`, `rssTicks`
+    /// or `samplerWallMs`.
+    fn start_traced(root_pid: u32, sample_index: u32, path: &Path) -> Result<Self> {
+        let writer = RssTraceWriter::open_append(path)?;
+        Ok(Self::start_with_trace(
+            root_pid,
+            Duration::ZERO,
+            Some((sample_index, writer)),
+        ))
     }
 
     /// `stop_delay` is a test seam: production always passes zero. It simulates
     /// a slow sampler stop so a test can prove the join wait is excluded from
     /// the sample clock.
     fn start_with_delay(root_pid: u32, stop_delay: Duration) -> Self {
+        Self::start_with_trace(root_pid, stop_delay, None)
+    }
+
+    fn start_with_trace(
+        root_pid: u32,
+        stop_delay: Duration,
+        trace: Option<(u32, RssTraceWriter)>,
+    ) -> Self {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let handle = std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || -> Result<SamplerSample> {
+            let (sample_index, mut trace) = match trace {
+                Some((index, writer)) => (index, Some(writer)),
+                None => (0, None),
+            };
             let mut system = System::new();
             let mut sample = SamplerSample::default();
+            let mut tick: u64 = 0;
             loop {
                 match stop_rx.recv_timeout(SAMPLER_TICK) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
+                tick = tick.saturating_add(1);
                 let refresh_started = Instant::now();
                 system.refresh_processes_specifics(
                     ProcessesToUpdate::All,
@@ -431,17 +542,33 @@ impl MemorySampler {
                         )
                     })
                     .collect::<Vec<_>>();
-                let bytes = tree_rss(&rows, root_pid);
-                // A tick that observed no descendant is not coverage: counting it
-                // would break the receipt's `rssTicks == 0 iff rssMeasuredSamples == 0`
-                // invariant when a child exits between spawn and the first tick.
-                if bytes > 0 {
-                    sample.ticks += 1;
-                    sample.peak_bytes =
-                        Some(sample.peak_bytes.map_or(bytes, |seen| seen.max(bytes)));
-                }
+                // Names are only needed to attribute a traced peak, and building
+                // them costs a second pass, so do it only when tracing.
+                let names = if trace.is_some() {
+                    system
+                        .processes()
+                        .iter()
+                        .map(|(pid, process)| {
+                            (pid.as_u32(), process.name().to_string_lossy().into_owned())
+                        })
+                        .collect::<BTreeMap<u32, String>>()
+                } else {
+                    BTreeMap::new()
+                };
+                observe_tick(
+                    &rows,
+                    &names,
+                    root_pid,
+                    sample_index,
+                    tick,
+                    &mut sample,
+                    trace.as_mut(),
+                )?;
             }
-            sample
+            if let Some(writer) = trace.as_mut() {
+                writer.flush()?;
+            }
+            Ok(sample)
         });
         Self {
             stop_tx,
@@ -456,12 +583,54 @@ impl MemorySampler {
         }
         let _ = self.stop_tx.send(());
         match self.handle.take() {
-            Some(handle) => handle.join().map_err(|_| {
-                miette!("bench memory sampler thread panicked; no workloadBench JSON written")
-            }),
+            Some(handle) => match handle.join() {
+                Ok(sample) => sample,
+                Err(_) => Err(miette!(
+                    "bench memory sampler thread panicked; no workloadBench JSON written"
+                )),
+            },
             None => Ok(SamplerSample::default()),
         }
     }
+}
+
+/// Fold one tick's process rows into the measured sample and, when tracing,
+/// append one row per counted descendant.
+///
+/// This is the single place that both the traced and untraced paths go
+/// through, which is what makes "the flag cannot change a measured field"
+/// testable: `observe_tick__tracing__changes_no_measured_field` runs the same
+/// rows through both and compares the resulting `SamplerSample`.
+fn observe_tick(
+    rows: &[(u32, Option<u32>, u64)],
+    names: &BTreeMap<u32, String>,
+    root: u32,
+    sample_index: u32,
+    tick: u64,
+    sample: &mut SamplerSample,
+    mut trace: Option<&mut RssTraceWriter>,
+) -> Result<()> {
+    let bytes = tree_rss(rows, root);
+    // A tick that observed no descendant is not coverage: counting it
+    // would break the receipt's `rssTicks == 0 iff rssMeasuredSamples == 0`
+    // invariant when a child exits between spawn and the first tick.
+    if bytes > 0 {
+        sample.ticks += 1;
+        sample.peak_bytes = Some(sample.peak_bytes.map_or(bytes, |seen| seen.max(bytes)));
+    }
+    if let Some(writer) = trace.as_mut() {
+        for (pid, ppid, rss_bytes) in walk_descendants(rows, root) {
+            writer.write_row(&RssTraceRow {
+                sample: sample_index,
+                tick,
+                pid,
+                ppid,
+                name: names.get(&pid).cloned().unwrap_or_default(),
+                rss_bytes,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Capture the sample clock before joining the sampler. The join wait must
@@ -475,16 +644,27 @@ fn finish_sample(started: Instant, sampler: MemorySampler) -> Result<(i64, Sampl
 
 /// Sum working set for strict descendants of `root`; the runner itself is excluded.
 fn tree_rss(rows: &[(u32, Option<u32>, u64)], root: u32) -> u64 {
-    let mut children: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    walk_descendants(rows, root)
+        .iter()
+        .fold(0_u64, |total, (_, _, memory)| total.saturating_add(*memory))
+}
+
+/// The rows `tree_rss` counts, in walk order.
+///
+/// Kept as one traversal so the sum and the trace can never disagree about
+/// which processes were counted: the depth cap (`MAX_TREE_DEPTH`) and the cycle
+/// guard live here and the sum is a fold over the result.
+fn walk_descendants(rows: &[(u32, Option<u32>, u64)], root: u32) -> Vec<(u32, Option<u32>, u64)> {
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (pid, parent, _) in rows {
         if let Some(parent) = parent {
             children.entry(*parent).or_default().push(*pid);
         }
     }
-    let mut seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
     seen.insert(root);
     let mut stack = vec![(root, 0_usize)];
-    let mut total = 0_u64;
+    let mut counted = Vec::new();
     while let Some((pid, depth)) = stack.pop() {
         // Bound the walk: a synthetic or corrupted tree must not traverse
         // without limit. Depth 1 is a direct child; depth 32 is still counted.
@@ -496,15 +676,15 @@ fn tree_rss(rows: &[(u32, Option<u32>, u64)], root: u32) -> u64 {
                 // A cycle (impossible for real pids, possible for bad data) must
                 // not loop forever.
                 if seen.insert(*kid) {
-                    if let Some((_, _, memory)) = rows.iter().find(|(id, _, _)| id == kid) {
-                        total = total.saturating_add(*memory);
+                    if let Some(row) = rows.iter().find(|(id, _, _)| id == kid) {
+                        counted.push(*row);
                     }
                     stack.push((*kid, depth + 1));
                 }
             }
         }
     }
-    total
+    counted
 }
 
 /// Fixture identity: file count is part of the id (`"<count>:<hash>"`).
@@ -1743,6 +1923,154 @@ mod tests {
             32_000,
             "only depths 1..=32 contribute; the walk must terminate at the cap"
         );
+    }
+
+    #[test]
+    fn walk_descendants__matches_tree_rss__and_excludes_root_and_unrelated() {
+        // root 10 -> 11 -> 12; 20 is unrelated.
+        let rows = [
+            (10_u32, None, 1_000_u64),
+            (11, Some(10), 2_000),
+            (12, Some(11), 4_000),
+            (20, None, 8_000),
+        ];
+        let walked = walk_descendants(&rows, 10);
+        assert_eq!(walked.len(), 2, "the root and unrelated 20 are excluded");
+        let summed = walked
+            .iter()
+            .fold(0_u64, |total, (_, _, memory)| total.saturating_add(*memory));
+        assert_eq!(
+            summed,
+            tree_rss(&rows, 10),
+            "the trace and the metric must count the same rows"
+        );
+    }
+
+    #[test]
+    fn observe_tick__tracing__changes_no_measured_field() {
+        // The traced and untraced paths are the same fold; a traced receipt must
+        // stay comparable with an untraced one.
+        let rows = [
+            (10_u32, None, 1_000_u64),
+            (11, Some(10), 2_000),
+            (12, Some(11), 4_000),
+            (20, None, 8_000),
+        ];
+        let mut names = BTreeMap::new();
+        names.insert(11_u32, "ledgerful".to_string());
+
+        let mut untraced = SamplerSample::default();
+        observe_tick(&rows, &names, 10, 0, 1, &mut untraced, None).expect("untraced tick");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("rss-trace.jsonl");
+        RssTraceWriter::create(&path, 10).expect("create trace");
+        let mut writer = RssTraceWriter::open_append(&path).expect("append trace");
+        let mut traced = SamplerSample::default();
+        observe_tick(&rows, &names, 10, 0, 1, &mut traced, Some(&mut writer)).expect("traced tick");
+        writer.flush().expect("flush trace");
+
+        assert_eq!(
+            traced, untraced,
+            "tracing must not change ticks, peak or sampler wall time"
+        );
+        assert_eq!(traced.ticks, 1);
+        assert_eq!(traced.peak_bytes, Some(6_000));
+
+        let text = fs::read_to_string(&path).expect("read trace");
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines.len(),
+            3,
+            "header plus the two counted descendants; unrelated 20 is not traced"
+        );
+        assert!(
+            lines[0].contains("\"kind\":\"rssTrace\""),
+            "trace must open with its header: {}",
+            lines[0]
+        );
+        let first: serde_json::Value = serde_json::from_str(lines[1]).expect("trace row json");
+        assert_eq!(first["pid"], 11);
+        assert_eq!(first["ppid"], 10);
+        assert_eq!(first["name"], "ledgerful");
+        assert_eq!(first["rssBytes"], 2_000);
+        assert_eq!(first["sample"], 0);
+        assert_eq!(first["tick"], 1);
+    }
+
+    #[test]
+    fn workload_bench_report__rss_trace__adds_no_receipt_field() {
+        // The trace is diagnostic only. Pin the receipt's key set so a future
+        // trace field cannot silently change a budgeted document.
+        let report = WorkloadBenchReport {
+            schema_version: SCHEMA_VERSION,
+            kind: KIND_WORKLOAD_BENCH,
+            workload: "doctor-warm",
+            build_sha: "sha",
+            git_head: "head",
+            n: 1,
+            samples_ms: &[1],
+            observed_ms: &[1],
+            p50_ms: 1,
+            p95_ms: 1,
+            start_state: "warm",
+            fixture_id: "1:abc",
+            fixture_files: 1,
+            fixture_commits: 0,
+            fixture_root_commit: None,
+            child_args: &["doctor"],
+            host_class: "unspecified",
+            peak_rss_bytes: Some(1),
+            rss_ticks: 1,
+            rss_measured_samples: 1,
+            sampler_wall_ms: 0,
+            setup_ms: None,
+            warmup_ms: None,
+            os: "windows",
+            target_triple: "x86_64-pc-windows-msvc",
+            comparable: true,
+        };
+        let value = serde_json::to_value(&report).expect("serialize report");
+        let mut keys = value
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "buildSha",
+                "childArgs",
+                "comparable",
+                "fixtureCommits",
+                "fixtureFiles",
+                "fixtureId",
+                "fixtureRootCommit",
+                "gitHead",
+                "hostClass",
+                "kind",
+                "n",
+                "observedMs",
+                "os",
+                "p50Ms",
+                "p95Ms",
+                "peakRssBytes",
+                "rssMeasuredSamples",
+                "rssTicks",
+                "samplerWallMs",
+                "samplesMs",
+                "schemaVersion",
+                "setupMs",
+                "startState",
+                "targetTriple",
+                "warmupMs",
+                "workload",
+            ],
+            "rssTrace must never appear on the receipt"
+        );
+        assert!(!value.as_object().expect("object").contains_key("rssTrace"));
     }
 
     #[test]

@@ -427,6 +427,7 @@ impl Commands {
                 output,
                 json,
                 host_class,
+                rss_trace,
                 compare,
                 check,
             }) => {
@@ -447,6 +448,9 @@ impl Commands {
                 }
                 if host_class != "unspecified" {
                     f.push("host_class");
+                }
+                if rss_trace.is_some() {
+                    f.push("rss_trace");
                 }
                 if !compare.is_empty() {
                     f.push("compare");

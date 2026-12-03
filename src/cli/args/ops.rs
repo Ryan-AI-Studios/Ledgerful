@@ -463,12 +463,19 @@ pub struct BenchCliArgs {
     /// Declared host class slug recorded on the receipt (`unspecified` cannot be checked).
     #[arg(long, value_name = "SLUG", default_value = "unspecified")]
     pub host_class: String,
+    /// Append a per-sample process-tree RSS trace (JSONL: pid, ppid, name, rssBytes) here.
+    ///
+    /// Diagnostic only: the trace is written beside the run and never adds a
+    /// field to `workloadBench` or changes a budget, so a traced receipt stays
+    /// comparable with an untraced one.
+    #[arg(long, value_name = "PATH")]
+    pub rss_trace: Option<PathBuf>,
     /// Compare two `workloadBench` JSON files (`delta = b - a`).
     #[arg(
         long,
         num_args = 2,
         value_names = ["PATH_A", "PATH_B"],
-        conflicts_with_all = ["fixture", "workload", "runs", "output", "host_class", "check"]
+        conflicts_with_all = ["fixture", "workload", "runs", "output", "host_class", "check", "rss_trace"]
     )]
     pub compare: Vec<PathBuf>,
     /// Check `workloadBench` receipts against the compiled budget table.
@@ -476,7 +483,7 @@ pub struct BenchCliArgs {
         long,
         num_args = 1..,
         value_name = "RECEIPT",
-        conflicts_with_all = ["fixture", "workload", "runs", "output", "compare", "host_class"]
+        conflicts_with_all = ["fixture", "workload", "runs", "output", "compare", "host_class", "rss_trace"]
     )]
     pub check: Vec<PathBuf>,
 }
