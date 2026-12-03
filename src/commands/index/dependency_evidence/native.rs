@@ -360,6 +360,58 @@ mod tests {
     }
 
     #[test]
+    fn dependency_evidence_reports_head_change_across_the_assessment_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        gix::init(root.path()).unwrap();
+        let first = "0123456789012345678901234567890123456789";
+        let second = "9876543210987654321098765432109876543210";
+        std::fs::write(root.path().join(".git/HEAD"), format!("{first}\n")).unwrap();
+        let source = root.path().join("a.rs");
+        let original = b"fn a() {}";
+        std::fs::write(&source, original).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::state::migrations::get_migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO index_metadata(key,value) VALUES ('head_hash',?1)",
+            [first],
+        )
+        .unwrap();
+        let digest = blake3::hash(original).to_hex().to_string();
+        conn.execute(
+            "INSERT INTO project_files (file_path, content_hash, last_indexed_at)
+             VALUES ('a.rs', ?1, '')",
+            [digest],
+        )
+        .unwrap();
+
+        let (before, _) = assess(root.path(), Some(&conn), None);
+        assert_eq!(before.state, "indexInputsMatch", "{:?}", before.reasons);
+
+        // Move HEAD between the assessment's opening sample and its closing one
+        // without touching any inventory input, so the only source of the
+        // reported reason is the revision change itself.
+        let (after, _) =
+            assess_with_content_budget(root.path(), Some(&conn), None, CONTENT_LIMIT, || {
+                std::fs::write(root.path().join(".git/HEAD"), format!("{second}\n")).unwrap();
+            });
+
+        assert_eq!(after.assessed_head.as_deref(), Some(first));
+        assert!(
+            after.reasons.contains("headChangedDuringAssessment"),
+            "a mid-assessment HEAD change must be reported: {:?}",
+            after.reasons
+        );
+        assert_eq!(
+            after.reasons,
+            BTreeSet::from(["headChangedDuringAssessment", "headMismatch"]),
+            "the revision change must not also masquerade as an inventory or scan failure"
+        );
+        assert_eq!(after.state, "stale");
+    }
+
+    #[test]
     fn dependency_evidence_stored_inventory_discards_overflow_and_oversized_paths() {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::state::migrations::get_migrations()
