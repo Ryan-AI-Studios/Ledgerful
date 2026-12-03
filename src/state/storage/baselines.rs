@@ -352,7 +352,17 @@ mod tests {
     #[test]
     fn baseline_store_invalid_names_are_refused_before_any_write() {
         let long = "x".repeat(65);
-        for bad in ["", "Upper", "_lead", "has space", "a/b", long.as_str()] {
+        for bad in [
+            "",
+            "Upper",
+            "_lead",
+            "has space",
+            "a/b",
+            long.as_str(),
+            "-x",
+            ".x",
+            "café",
+        ] {
             assert!(
                 validate_baseline_name(bad).is_err(),
                 "expected `{bad}` to be refused"

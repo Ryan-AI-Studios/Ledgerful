@@ -50,11 +50,25 @@ pub(crate) fn extract_file_edge_set_at(
     repo_root: &Utf8Path,
     now: DateTime<Utc>,
 ) -> Result<FileEdgeSet> {
+    extract_file_edge_set_at_with(storage, config, repo_root, now, || {})
+}
+
+/// `_with` form: `after_edges` runs **inside** the snapshot transaction, after
+/// the edge read and before the coverage / metadata reads. Production passes a
+/// no-op; tests use it to commit from another connection and prove that every
+/// later read still describes the same snapshot.
+pub(crate) fn extract_file_edge_set_at_with(
+    storage: &StorageManager,
+    config: &Config,
+    repo_root: &Utf8Path,
+    now: DateTime<Utc>,
+    after_edges: impl FnOnce(),
+) -> Result<FileEdgeSet> {
     let guard = storage
         .get_connection()
         .unchecked_transaction()
         .into_diagnostic()?;
-    let extracted = extract_in_snapshot(storage, config, repo_root, now);
+    let extracted = extract_in_snapshot_with(storage, config, repo_root, now, after_edges);
     // Read-only transaction: commit releases the snapshot; rollback would do
     // the same. Commit keeps the intent explicit and surfaces a broken guard.
     match extracted {
@@ -67,13 +81,14 @@ pub(crate) fn extract_file_edge_set_at(
 }
 
 /// The baseline command keeps its original read path.
-fn extract_in_snapshot(
+fn extract_in_snapshot_with(
     storage: &StorageManager,
     config: &Config,
     repo_root: &Utf8Path,
     now: DateTime<Utc>,
+    after_edges: impl FnOnce(),
 ) -> Result<FileEdgeSet> {
-    let facts = read_edge_facts(storage)?;
+    let facts = read_edge_facts_with(storage, after_edges)?;
     let completeness = evaluate_completeness_for(
         storage,
         config,
@@ -145,8 +160,13 @@ impl EdgeFacts {
 }
 
 fn read_edge_facts(storage: &StorageManager) -> Result<EdgeFacts> {
+    read_edge_facts_with(storage, || {})
+}
+
+fn read_edge_facts_with(storage: &StorageManager, after_edges: impl FnOnce()) -> Result<EdgeFacts> {
     let conn = storage.get_connection();
     let edges = read_edges(conn)?;
+    after_edges();
     let coverage = read_coverage(conn, &edges)?;
     let parser_version = read_metadata_value(conn, "parser_version")?;
     let index_head_hash = read_metadata_value(conn, "head_hash")?;
@@ -933,6 +953,67 @@ mod snapshot_tests {
                 params![caller, caller_file, callee, callee_file],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn baseline_extract_entry_point_pins_one_snapshot_across_its_reads() {
+        // m3: the entry point must read edges, coverage, metadata and digests
+        // from ONE snapshot. `after_edges` runs inside its transaction right
+        // after the edge read, so a writer that commits there must be invisible
+        // to every later read - which is exactly what a dropped or split
+        // transaction would break.
+        let (tmp, storage, db_path) = file_backed_storage();
+        let a = seed_file(&storage, "src/a.rs");
+        let b = seed_file(&storage, "src/b.rs");
+        seed_edge(&storage, a, b);
+        let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let config = crate::config::model::Config::default();
+
+        let reader =
+            StorageManager::open_read_only_sqlite_only(&crate::state::layout::Layout::new(root))
+                .unwrap();
+        let mode: String = reader
+            .get_connection()
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let writer = StorageManager::init_from_conn(Connection::open(&db_path).unwrap());
+
+        let pinned = extract_file_edge_set_at_with(&reader, &config, root, Utc::now(), || {
+            let c = seed_file(&writer, "src/c.rs");
+            seed_edge(&writer, a, c);
+            writer
+                .get_connection()
+                .execute(
+                    "INSERT INTO index_metadata (key,value) VALUES ('head_hash','new-head')",
+                    [],
+                )
+                .unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(
+            pinned.edges.len(),
+            1,
+            "the edge read pinned the snapshot before the writer committed"
+        );
+        assert_eq!(
+            pinned.coverage.files_indexed, 2,
+            "coverage must come from the same snapshot as the edges"
+        );
+        assert_eq!(
+            pinned.identity.index_head_hash, None,
+            "the metadata read must not see the committed head"
+        );
+
+        // A fresh call starts a new snapshot and therefore does see the rows.
+        let fresh = extract_file_edge_set_at(&reader, &config, root, Utc::now()).unwrap();
+        assert_eq!(fresh.edges.len(), 2);
+        assert_eq!(fresh.identity.index_head_hash.as_deref(), Some("new-head"));
+        assert_ne!(
+            fresh.identity.input_digest, pinned.identity.input_digest,
+            "the digest must move with the committed rows"
+        );
     }
 
     #[test]
