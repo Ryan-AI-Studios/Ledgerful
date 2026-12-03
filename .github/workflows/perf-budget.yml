@@ -101,8 +101,13 @@ jobs:
           git clone --no-hardlinks . $fixture
           if ($LASTEXITCODE -ne 0) { throw "fixture clone failed" }
           New-Item -ItemType Directory -Force perf-out | Out-Null
+          # Diagnostics beside the receipts: one JSONL row per counted descendant
+          # per tick, so a peak can be attributed to a pid/name instead of only a
+          # sum. Written to its own directory so the `perf-out/*.json` receipt
+          # glob and the 7-receipt assertion cannot see it.
+          New-Item -ItemType Directory -Force perf-trace | Out-Null
           foreach ($s in 'status-warm','search-warm','context-warm','doctor-warm','hotspots-warm','impact-warm','review-warm') {
-            .\target\release\ledgerful bench --fixture $fixture --workload $s --runs 20 --host-class ci-windows-latest --output "perf-out/$s.json" --json
+            .\target\release\ledgerful bench --fixture $fixture --workload $s --runs 20 --host-class ci-windows-latest --output "perf-out/$s.json" --rss-trace "perf-trace/$s.jsonl" --json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $childSeconds = [int]((Get-Date) - $batteryStarted).TotalSeconds
@@ -139,6 +144,14 @@ jobs:
         with:
           name: perf-out
           path: perf-out/
+          if-no-files-found: warn
+
+      - name: Upload RSS traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-trace
+          path: perf-trace/
           if-no-files-found: warn
 
       - name: Upload verdict
