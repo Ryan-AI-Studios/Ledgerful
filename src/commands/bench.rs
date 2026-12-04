@@ -41,6 +41,14 @@ const SAMPLER_TICK: Duration = Duration::from_millis(250);
 /// `peakRssBytes: null`, i.e. no coverage). A 25 ms first look catches those
 /// children; every later interval keeps the wider, cheaper tick.
 const FIRST_SAMPLER_TICK: Duration = Duration::from_millis(25);
+/// How many short looks to try before falling back to `SAMPLER_TICK`.
+///
+/// A single short look is not enough: if the child is not visible yet at 25 ms
+/// (process creation, Job Object assignment, AV jitter), the next wait would jump
+/// straight to 250 ms and a ~192 ms workload could finish unobserved. Four looks
+/// cover 25/50/75/100 ms; after a process has been seen, or after the cap, the
+/// steady tick applies, so a long workload pays at most one extra refresh.
+const MAX_FIRST_LOOKS: u64 = 4;
 /// Maximum descendant depth the process-tree walk traverses (root is depth 0).
 const MAX_TREE_DEPTH: usize = 32;
 /// Throwaway child config home, relative to the engine root.
@@ -576,7 +584,7 @@ impl MemorySampler {
             let mut sample = SamplerSample::default();
             let mut tick: u64 = 0;
             loop {
-                let interval = sampler_interval(tick);
+                let interval = sampler_interval(tick, sample.ticks);
                 match stop_rx.recv_timeout(interval) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -716,8 +724,8 @@ struct TickObservation<'a> {
 }
 
 /// Wait before the next observation: a short first look, then the steady tick.
-fn sampler_interval(completed_ticks: u64) -> Duration {
-    if completed_ticks == 0 {
+fn sampler_interval(completed_ticks: u64, observed_ticks: u64) -> Duration {
+    if observed_ticks == 0 && completed_ticks < MAX_FIRST_LOOKS {
         FIRST_SAMPLER_TICK
     } else {
         SAMPLER_TICK
@@ -2204,9 +2212,14 @@ mod tests {
         // A workload that finishes inside one steady tick must still be observed:
         // the sampler starts before the child is spawned, so the first wait is
         // short. Every later wait keeps the wider tick.
-        assert_eq!(sampler_interval(0), FIRST_SAMPLER_TICK);
-        assert_eq!(sampler_interval(1), SAMPLER_TICK);
-        assert_eq!(sampler_interval(99), SAMPLER_TICK);
+        // Nothing observed yet: keep looking quickly, up to the cap.
+        assert_eq!(sampler_interval(0, 0), FIRST_SAMPLER_TICK);
+        assert_eq!(sampler_interval(1, 0), FIRST_SAMPLER_TICK);
+        assert_eq!(sampler_interval(MAX_FIRST_LOOKS - 1, 0), FIRST_SAMPLER_TICK);
+        // Cap reached, or a process already seen: steady tick.
+        assert_eq!(sampler_interval(MAX_FIRST_LOOKS, 0), SAMPLER_TICK);
+        assert_eq!(sampler_interval(0, 1), SAMPLER_TICK);
+        assert_eq!(sampler_interval(99, 3), SAMPLER_TICK);
         assert!(
             FIRST_SAMPLER_TICK < SAMPLER_TICK,
             "the first look must be shorter than the steady tick"
