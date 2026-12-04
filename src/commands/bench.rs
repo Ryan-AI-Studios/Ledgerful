@@ -34,6 +34,13 @@ const SCHEMA_VERSION: u32 = 1;
 /// 100 ms tick consumed 5-6 % of a long sample's wall time and failed the
 /// plan's per-sample refresh-cost acceptance (5 % of p50).
 const SAMPLER_TICK: Duration = Duration::from_millis(250);
+/// First sampling interval, shorter than `SAMPLER_TICK`.
+///
+/// The sampler starts before the child is spawned, so a fast workload can start
+/// and finish inside one 250 ms interval and never be observed (it then reports
+/// `peakRssBytes: null`, i.e. no coverage). A 25 ms first look catches those
+/// children; every later interval keeps the wider, cheaper tick.
+const FIRST_SAMPLER_TICK: Duration = Duration::from_millis(25);
 /// Maximum descendant depth the process-tree walk traverses (root is depth 0).
 const MAX_TREE_DEPTH: usize = 32;
 /// Throwaway child config home, relative to the engine root.
@@ -569,7 +576,8 @@ impl MemorySampler {
             let mut sample = SamplerSample::default();
             let mut tick: u64 = 0;
             loop {
-                match stop_rx.recv_timeout(SAMPLER_TICK) {
+                let interval = sampler_interval(tick);
+                match stop_rx.recv_timeout(interval) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
@@ -705,6 +713,15 @@ struct TickObservation<'a> {
     starts: &'a BTreeMap<u32, u64>,
     sample_index: u32,
     tick: u64,
+}
+
+/// Wait before the next observation: a short first look, then the steady tick.
+fn sampler_interval(completed_ticks: u64) -> Duration {
+    if completed_ticks == 0 {
+        FIRST_SAMPLER_TICK
+    } else {
+        SAMPLER_TICK
+    }
 }
 
 /// Fold one tick's process rows into the measured sample and, when tracing,
@@ -2180,6 +2197,20 @@ mod tests {
         let marker = partial_marker(BenchWorkload::StatusWarm, "not json at all", "")
             .expect("text workload does not parse stdout");
         assert_eq!(marker, None);
+    }
+
+    #[test]
+    fn sampler_interval__first_look_is_short__then_the_steady_tick() {
+        // A workload that finishes inside one steady tick must still be observed:
+        // the sampler starts before the child is spawned, so the first wait is
+        // short. Every later wait keeps the wider tick.
+        assert_eq!(sampler_interval(0), FIRST_SAMPLER_TICK);
+        assert_eq!(sampler_interval(1), SAMPLER_TICK);
+        assert_eq!(sampler_interval(99), SAMPLER_TICK);
+        assert!(
+            FIRST_SAMPLER_TICK < SAMPLER_TICK,
+            "the first look must be shorter than the steady tick"
+        );
     }
 
     #[test]
