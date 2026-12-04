@@ -480,22 +480,58 @@ fn resolve_scip_binary_with(
 }
 
 fn resolve_scip_binary_uncached(binary: &str) -> Option<PathBuf> {
-    if let Some(p) = crate::util::which::which(binary)
-        && probe_version_at(&p)
-    {
-        return Some(p);
-    }
+    resolve_scip_binary_uncached_with(
+        binary,
+        crate::util::which::which,
+        rustup_which,
+        probe_version_at,
+    )
+}
+
+/// Resolution policy, with the lookups injected so the ordering is testable.
+fn resolve_scip_binary_uncached_with(
+    binary: &str,
+    which: impl Fn(&str) -> Option<PathBuf>,
+    rustup: impl Fn(&str) -> Option<PathBuf>,
+    probe: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let base = binary
         .strip_suffix(".exe")
         .or_else(|| binary.strip_suffix(".EXE"))
         .unwrap_or(binary);
+
     if base.eq_ignore_ascii_case("rust-analyzer") {
-        let p = rustup_which("rust-analyzer").filter(|p| p.is_file())?;
-        if probe_version_at(&p) {
-            return Some(p);
+        // Ask rustup for the real tool first. The PATH entry for rust-analyzer is
+        // usually the rustup shim, and on some runners invoking that shim fans
+        // out into a dozen-plus chained shim processes (each ~10 MB), which the
+        // RSS sampler then counts. Probing the real binary avoids invoking it.
+        if let Some(resolved) = rustup("rust-analyzer") {
+            if !resolved.is_file() {
+                return None;
+            }
+            return probe(&resolved).then_some(resolved);
         }
+        // No rustup answer. If this is a rustup install, the PATH entry is the
+        // shim and must not be invoked; report unavailable instead.
+        let candidate = which(binary)?;
+        if has_sibling_rustup(&candidate) {
+            return None;
+        }
+        return probe(&candidate).then_some(candidate);
     }
-    None
+
+    let candidate = which(binary)?;
+    probe(&candidate).then_some(candidate)
+}
+
+/// Whether `exe` sits next to a `rustup` binary, i.e. is a rustup shim.
+///
+/// rustup installs place a `rustup` executable beside its shims; a plain toolchain
+/// install does not. This is used only to decide whether invoking the PATH entry
+/// would hit the shim.
+fn has_sibling_rustup(exe: &Path) -> bool {
+    exe.parent()
+        .is_some_and(|dir| dir.join("rustup").is_file() || dir.join("rustup.exe").is_file())
 }
 
 /// Parse `rustup which <component>` stdout (first non-empty trimmed line).
@@ -1075,5 +1111,75 @@ mod tests {
             "a fast probe must not wait for a reap grace: {:?}",
             started.elapsed()
         );
+    }
+
+    fn touch(path: &std::path::Path) {
+        std::fs::write(path, b"").expect("touch");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn resolve_rust_analyzer__rustup_answers__never_consults_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("rust-analyzer");
+        touch(&real);
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "rust-analyzer",
+            |_| panic!("PATH must not be consulted when rustup answers"),
+            |_| Some(real.clone()),
+            |_| true,
+        );
+        assert_eq!(resolved, Some(real));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn resolve_rust_analyzer__no_rustup_and_shim_in_path__reports_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shim = dir.path().join("rust-analyzer.exe");
+        touch(&shim);
+        touch(&dir.path().join("rustup.exe"));
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "rust-analyzer",
+            |_| Some(shim.clone()),
+            |_| None,
+            |_| panic!("the rustup shim must never be probed"),
+        );
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn resolve_rust_analyzer__no_rustup_and_no_sibling__probes_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = dir.path().join("rust-analyzer");
+        touch(&tool);
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "rust-analyzer",
+            |_| Some(tool.clone()),
+            |_| None,
+            |_| true,
+        );
+        assert_eq!(resolved, Some(tool));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn resolve_other_toolchain__probes_path_and_ignores_rustup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = dir.path().join("scip-typescript");
+        touch(&tool);
+        touch(&dir.path().join("rustup"));
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "scip-typescript",
+            |_| Some(tool.clone()),
+            |_| panic!("rustup is only consulted for rust-analyzer"),
+            |_| true,
+        );
+        assert_eq!(resolved, Some(tool));
     }
 }
