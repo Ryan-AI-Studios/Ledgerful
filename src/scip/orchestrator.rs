@@ -32,9 +32,10 @@ pub fn clear_capability_cache_for_test() {
     if let Ok(mut guard) = capability_cache().lock() {
         guard.clear();
     }
-    if let Ok(mut guard) = probe_cache().lock() {
-        guard.clear();
-    }
+    probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     RUSTUP_WHICH_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -595,16 +596,56 @@ fn probe_version_once(
 /// left behind and then counted by the RSS sampler. The grouped spawn kills the
 /// whole tree.
 fn run_version_probe(exe: &Path) -> bool {
+    use process_wrap::std::CommandWrap;
+
     let mut cmd = Command::new(exe);
-    cmd.arg("--version");
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    matches!(
-        crate::exec::grouped::spawn_wait_grouped(
-            cmd,
-            Duration::from_secs(SCIP_PROBE_TIMEOUT_SECS)
-        ),
-        Ok(status) if status.success()
-    )
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut wrapped = CommandWrap::from(cmd);
+    #[cfg(unix)]
+    {
+        use process_wrap::std::ProcessGroup;
+        wrapped.wrap(ProcessGroup::leader());
+    }
+    #[cfg(windows)]
+    {
+        use process_wrap::std::JobObject;
+        wrapped.wrap(JobObject);
+    }
+
+    let mut child = match wrapped.spawn() {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+
+    // Wait on the native child only. This deliberately does not go through
+    // `spawn_wait_grouped`: that path spends its full reap grace (~2 s) after a
+    // fast success on Unix, which would stall every probe while holding the
+    // cache lock.
+    let timeout = Duration::from_secs(SCIP_PROBE_TIMEOUT_SECS);
+    let waited = {
+        // SAFETY: just spawned and not consumed; the borrow ends with this block.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        match unsafe { child.try_inner_child_mut() } {
+            Some(native) => wait_timeout::ChildExt::wait_timeout(native, timeout)
+                .ok()
+                .flatten(),
+            None => None,
+        }
+    };
+    match waited {
+        Some(status) => status.success(),
+        None => {
+            // Kill the whole group/job so a rustup shim cannot leave the real
+            // tool running, then reap it.
+            let _ = child.start_kill();
+            let _ = child.wait();
+            false
+        }
+    }
 }
 
 /// Inject a capability result for tests (bypasses real spawn).
@@ -997,13 +1038,41 @@ mod tests {
         use std::collections::HashMap;
         use std::path::PathBuf;
         use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let cache = Mutex::new(HashMap::new());
-        let exe = PathBuf::from("scip-tool");
-        assert!(probe_version_once(&cache, &exe, |_| true));
-        // A second call must not run the probe again, even if it would differ.
-        assert!(probe_version_once(&cache, &exe, |_| {
+        let runs = AtomicUsize::new(0);
+
+        let capable = PathBuf::from("scip-tool");
+        assert!(probe_version_once(&cache, &capable, |_| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        assert!(probe_version_once(&cache, &capable, |_| {
             panic!("probe must not run twice")
         }));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "exactly one probe");
+
+        // Negative results are cached too, so a broken shim is not re-probed.
+        let broken = PathBuf::from("broken-scip-tool");
+        assert!(!probe_version_once(&cache, &broken, |_| false));
+        assert!(!probe_version_once(&cache, &broken, |_| {
+            panic!("a failed probe must be cached as well")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(non_snake_case)]
+    fn run_version_probe__fast_tool__returns_without_the_reap_grace() {
+        // `/bin/true --version` exits immediately. The probe must not sit in a
+        // post-success reap loop (that was a ~2 s stall per probe on Unix).
+        let started = std::time::Instant::now();
+        assert!(run_version_probe(std::path::Path::new("/bin/true")));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "a fast probe must not wait for a reap grace: {:?}",
+            started.elapsed()
+        );
     }
 }
