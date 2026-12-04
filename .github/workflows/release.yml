@@ -186,6 +186,11 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
       # Job level so Swatinem/rust-cache keys on it; empty on the non-Windows legs.
       RUSTFLAGS: ${{ matrix.rustflags }}
+      # 0546: the Linux artifact's glibc floor. Debian 12 toolchain image, pinned by
+      # digest so the floor cannot drift with a tag. Ubuntu-latest built v0.2.19 on
+      # a newer userland and it required GLIBC_2.43, which cannot launch on Debian
+      # 12 (2.36) or Ubuntu 24.04 (2.39).
+      BASELINE_IMAGE: rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -201,7 +206,49 @@ jobs:
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-auditable,cargo-audit
+      - name: Build Linux on the pinned glibc baseline
+        if: matrix.asset == 'ledgerful-x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          # Build inside the pinned Debian 12 image instead of the runner userland.
+          # The binary is copied out; the container's own glibc becomes the floor.
+          docker run --rm \
+            -v "$PWD:/w" \
+            -v "$PWD/../ledgerful-frontend:/ledgerful-frontend" \
+            -v "$PWD/target/release:/out" \
+            -w /w \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e CARGO_HOME=/usr/local/cargo \
+            -e RUSTUP_HOME=/usr/local/rustup \
+            -e PATH="/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            "$BASELINE_IMAGE" bash -c '
+              set -euo pipefail
+              apt-get update -qq
+              apt-get install -y -qq cmake binutils >/dev/null
+              cargo install cargo-auditable --locked
+              cargo auditable build --release --locked --all-features
+              max_glibc="$(readelf --version-info /tmp/target/release/ledgerful | grep -oE "GLIBC_[0-9]+\.[0-9]+" | sort -Vu | tail -1)"
+              echo "baseline build requires at most ${max_glibc}"
+              cp /tmp/target/release/ledgerful /out/ledgerful
+            '
+      - name: Assert the Linux binary is at or below the glibc baseline
+        if: matrix.asset == 'ledgerful-x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          max_glibc="$(readelf --version-info target/release/ledgerful | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -1)"
+          version="${max_glibc#GLIBC_}"
+          major="${version%%.*}"
+          minor="${version#*.}"
+          echo "max required version: ${max_glibc}"
+          if [ "${major}" -gt 2 ] || { [ "${major}" -eq 2 ] && [ "${minor}" -gt 36 ]; }; then
+            echo "::error::Linux binary requires ${max_glibc}, above the GLIBC 2.36 baseline (0546)"
+            exit 1
+          fi
       - shell: bash
+        if: matrix.asset != 'ledgerful-x86_64-unknown-linux-gnu'
         run: |
           # embed-spa is off by default. --all-features is what includes it, after the SPA artifact is downloaded.
           if [ -n "${{ matrix.target }}" ]; then
