@@ -575,8 +575,15 @@ fn is_test_opener(trimmed: &str) -> bool {
         || has_call_opener(trimmed)
 }
 
+/// JS/TS call-style test openers.
+///
+/// Only a `test(...)` / `it(...)` callback body confers test-local status. An
+/// enclosing `describe(...)` is a scope, not a test: a declaration after the
+/// test closes - or directly in the describe body - is production code. Keeping
+/// `describe` here made every declaration in a describe block look test-local and
+/// pushed the witness seat onto the wrong candidate.
 fn has_call_opener(text: &str) -> bool {
-    ["it", "test", "describe"]
+    ["it", "test"]
         .into_iter()
         .any(|name| call_name_opens(text, name))
 }
@@ -682,6 +689,56 @@ test(\"opens\", () => {
         assert!(!chosen.test_local);
         assert!(chosen.has_body);
         assert!(chosen.line < nested.line);
+    }
+
+    #[test]
+    fn definition_line__declaration_after_a_test_in_a_describe__is_not_test_local() {
+        let text = "\
+describe(\"widget\", () => {
+    it(\"opens the panel\", () => {
+        widget_open(source) {
+            return source;
+        }
+    });
+
+    widget_open(source) {
+        return source;
+    }
+});
+";
+        let scanned = scan_file("pkg/widget.js", text, "widget_open");
+        assert_eq!(scanned.len(), 2, "two declarations of widget_open");
+        assert!(
+            scanned[0].test_local,
+            "a declaration inside the it() body is test-local"
+        );
+        assert!(
+            !scanned[1].test_local,
+            "a declaration after the test closes, in the same describe block, is production code"
+        );
+
+        let chosen = choose_witness(&scanned).expect("witness");
+        assert_eq!(
+            chosen.line, scanned[1].line,
+            "the production declaration takes the witness seat"
+        );
+    }
+
+    #[test]
+    fn definition_line__declaration_in_a_describe_body__is_not_test_local() {
+        let text = "\
+describe(\"widget\", () => {
+    widget_open(source) {
+        return source;
+    }
+});
+";
+        let scanned = scan_file("pkg/widget.js", text, "widget_open");
+        assert_eq!(scanned.len(), 1);
+        assert!(
+            !scanned[0].test_local,
+            "describe is a scope, not a test, so its body is production code"
+        );
     }
 
     #[test]
