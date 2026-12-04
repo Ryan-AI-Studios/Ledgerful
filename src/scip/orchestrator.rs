@@ -1068,7 +1068,8 @@ mod tests {
         // `/bin/true --version` exits immediately. The probe must not sit in a
         // post-success reap loop (that was a ~2 s stall per probe on Unix).
         let started = std::time::Instant::now();
-        assert!(run_version_probe(std::path::Path::new("/bin/true")));
+        // `true` from PATH: `/bin/true` does not exist on macOS.
+        assert!(run_version_probe(std::path::Path::new("true")));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "a fast probe must not wait for a reap grace: {:?}",
