@@ -560,11 +560,11 @@ fn is_rustup_shim(exe: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let (Ok(candidate), Ok(rustup)) = (std::fs::metadata(exe), std::fs::metadata(&rustup))
+        let (Ok(candidate), Ok(rustup_meta)) = (std::fs::metadata(exe), std::fs::metadata(&rustup))
         else {
             return false;
         };
-        if candidate.dev() != rustup.dev() || candidate.ino() != rustup.ino() {
+        if candidate.dev() != rustup_meta.dev() || candidate.ino() != rustup_meta.ino() {
             return false;
         }
         // A multiplexer (mise) symlinks several tools at one binary; only rustup
@@ -603,16 +603,22 @@ fn same_file_bytes(a: &Path, b: &Path) -> bool {
     let mut left_buf = [0_u8; 8192];
     let mut right_buf = [0_u8; 8192];
     loop {
-        let (Ok(left_read), Ok(right_read)) =
-            (left.read(&mut left_buf), right.read(&mut right_buf))
-        else {
-            return false;
+        let left_read = match left.read(&mut left_buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
         };
-        if left_read != right_read || left_buf[..left_read] != right_buf[..right_read] {
+        if left_read == 0 {
+            // Same length was checked, but a share can still return short reads,
+            // so confirm EOF on the other side rather than assume it.
+            let mut probe = [0_u8; 1];
+            return matches!(right.read(&mut probe), Ok(0));
+        }
+        if right.read_exact(&mut right_buf[..left_read]).is_err() {
             return false;
         }
-        if left_read == 0 {
-            return true;
+        if left_buf[..left_read] != right_buf[..left_read] {
+            return false;
         }
     }
 }
@@ -678,14 +684,17 @@ fn rustup_which_at(executable: &Path, component: &str) -> Option<PathBuf> {
     };
     let Some(status) = waited else {
         // Kill the whole group/job (a rustup descendant may hold the stdout pipe)
-        // and reap it, so the reader thread cannot block forever.
+        // and reap it, then join the reader: with the group dead the pipe closes.
         let _ = child.start_kill();
         let _ = child.wait();
+        let _ = reader.join();
         return None;
     };
     if !status.success() {
-        // The output is discarded, so do not block on a reader that a surviving
-        // wrapper could keep open.
+        // The output is discarded; kill any surviving group/job first so the
+        // reader's pipe cannot stay open, then join it.
+        let _ = child.start_kill();
+        let _ = child.wait();
         let _ = reader.join();
         return None;
     }
