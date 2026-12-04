@@ -32,6 +32,10 @@ pub fn clear_capability_cache_for_test() {
     if let Ok(mut guard) = capability_cache().lock() {
         guard.clear();
     }
+    probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     RUSTUP_WHICH_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -549,25 +553,96 @@ fn rustup_which_at(executable: &Path, component: &str) -> Option<PathBuf> {
     parse_rustup_which_stdout(&text).filter(|p| p.is_file())
 }
 
-fn probe_version_at(exe: &Path) -> bool {
-    let mut cmd = Command::new(exe);
-    cmd.arg("--version");
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+/// Process-wide cache of `--version` probe results, keyed by executable path.
+///
+/// `capability_cache` memoizes the *resolved* binary by name, but a caller that
+/// reaches the probe with a concrete path would otherwise spawn it again. On the
+/// hosted runner `doctor` was observed starting a dozen-plus
+/// `rust-analyzer --version` probes inside one run (~10 MB each, all counted as
+/// resident memory). This makes "one probe per executable per process" explicit.
+fn probe_cache() -> &'static Mutex<HashMap<PathBuf, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+fn probe_version_at(exe: &Path) -> bool {
+    probe_version_once(probe_cache(), exe, run_version_probe)
+}
+
+/// Probe `exe` at most once per process.
+///
+/// The probe runs while the lock is held: concurrent callers wait for the first
+/// result instead of each spawning their own `--version`.
+fn probe_version_once(
+    cache: &Mutex<HashMap<PathBuf, bool>>,
+    exe: &Path,
+    run: impl FnOnce(&Path) -> bool,
+) -> bool {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = guard.get(exe) {
+        return *cached;
+    }
+    let available = run(exe);
+    guard.insert(exe.to_path_buf(), available);
+    available
+}
+
+/// Run `<exe> --version` inside a process group / Job Object.
+///
+/// A rustup shim starts the real tool as its child; the previous implementation
+/// killed only the shim on timeout, which is how ~10 MB probe processes could be
+/// left behind and then counted by the RSS sampler. The grouped spawn kills the
+/// whole tree.
+fn run_version_probe(exe: &Path) -> bool {
+    use process_wrap::std::CommandWrap;
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut wrapped = CommandWrap::from(cmd);
+    #[cfg(unix)]
+    {
+        use process_wrap::std::ProcessGroup;
+        wrapped.wrap(ProcessGroup::leader());
+    }
+    #[cfg(windows)]
+    {
+        use process_wrap::std::JobObject;
+        wrapped.wrap(JobObject);
+    }
+
+    let mut child = match wrapped.spawn() {
+        Ok(child) => child,
         Err(_) => return false,
     };
 
+    // Wait on the native child only. This deliberately does not go through
+    // `spawn_wait_grouped`: that path spends its full reap grace (~2 s) after a
+    // fast success on Unix, which would stall every probe while holding the
+    // cache lock.
     let timeout = Duration::from_secs(SCIP_PROBE_TIMEOUT_SECS);
-    match wait_timeout::ChildExt::wait_timeout(&mut child, timeout) {
-        Ok(Some(status)) => status.success(),
-        Ok(None) => {
-            let _ = child.kill();
-            false
+    let waited = {
+        // SAFETY: just spawned and not consumed; the borrow ends with this block.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        match unsafe { child.try_inner_child_mut() } {
+            Some(native) => wait_timeout::ChildExt::wait_timeout(native, timeout)
+                .ok()
+                .flatten(),
+            None => None,
         }
-        Err(_) => {
-            let _ = child.kill();
+    };
+    match waited {
+        Some(status) => status.success(),
+        None => {
+            // Kill the whole group/job so a rustup shim cannot leave the real
+            // tool running, then reap it.
+            let _ = child.start_kill();
+            let _ = child.wait();
             false
         }
     }
@@ -914,6 +989,91 @@ mod tests {
             calls.load(Ordering::SeqCst),
             1,
             "concurrent callers must share a single probe"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn probe_version_once__concurrent_callers__probe_once() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let cache: Arc<Mutex<HashMap<PathBuf, bool>>> = Arc::new(Mutex::new(HashMap::new()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let exe = PathBuf::from("rust-analyzer");
+
+        let handles = (0..2)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let runs = Arc::clone(&runs);
+                let barrier = Arc::clone(&barrier);
+                let exe = exe.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    probe_version_once(&cache, &exe, |_| {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        true
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            assert!(handle.join().expect("thread"));
+        }
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "a probe must run once per executable per process"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn probe_version_once__repeat_call__uses_the_cached_result() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Mutex::new(HashMap::new());
+        let runs = AtomicUsize::new(0);
+
+        let capable = PathBuf::from("scip-tool");
+        assert!(probe_version_once(&cache, &capable, |_| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        assert!(probe_version_once(&cache, &capable, |_| {
+            panic!("probe must not run twice")
+        }));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "exactly one probe");
+
+        // Negative results are cached too, so a broken shim is not re-probed.
+        let broken = PathBuf::from("broken-scip-tool");
+        assert!(!probe_version_once(&cache, &broken, |_| false));
+        assert!(!probe_version_once(&cache, &broken, |_| {
+            panic!("a failed probe must be cached as well")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(non_snake_case)]
+    fn run_version_probe__fast_tool__returns_without_the_reap_grace() {
+        // `/bin/true --version` exits immediately. The probe must not sit in a
+        // post-success reap loop (that was a ~2 s stall per probe on Unix).
+        let started = std::time::Instant::now();
+        // `true` from PATH: `/bin/true` does not exist on macOS.
+        assert!(run_version_probe(std::path::Path::new("true")));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "a fast probe must not wait for a reap grace: {:?}",
+            started.elapsed()
         );
     }
 }
