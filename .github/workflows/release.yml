@@ -186,6 +186,11 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
       # Job level so Swatinem/rust-cache keys on it; empty on the non-Windows legs.
       RUSTFLAGS: ${{ matrix.rustflags }}
+      # 0546: the Linux artifact's glibc floor. Debian 12 toolchain image, pinned by
+      # digest so the floor cannot drift with a tag. Ubuntu-latest built v0.2.19 on
+      # a newer userland and it required GLIBC_2.43, which cannot launch on Debian
+      # 12 (2.36) or Ubuntu 24.04 (2.39).
+      BASELINE_IMAGE: rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -197,11 +202,85 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        # The Linux leg builds in a container with its own CARGO_HOME/target, so the
+        # host cache would be pure I/O.
+        if: matrix.asset != 'ledgerful-x86_64-unknown-linux-gnu'
       - name: Install cargo-auditable + cargo-audit
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-auditable,cargo-audit
+      - name: Build Linux on the pinned glibc baseline
+        if: matrix.asset == 'ledgerful-x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          # Pinned like the rest of the release tooling: an unpinned minor could
+          # raise its MSRV above the image's rustc and break a tag cut.
+          AUDITABLE_VERSION: "0.7.8"
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          # Docker Hub can 429 a shared runner; retry the pull rather than fail a
+          # release on a registry hiccup.
+          pulled=0
+          for attempt in 1 2 3; do
+            if docker pull -q "$BASELINE_IMAGE"; then pulled=1; break; fi
+            echo "docker pull attempt ${attempt} failed" >&2
+            [ "${attempt}" -eq 3 ] || sleep 10
+          done
+          [ "${pulled}" -eq 1 ] || { echo "::error::could not pull ${BASELINE_IMAGE}"; exit 1; }
+          # Build inside the pinned Debian 12 image instead of the runner userland.
+          # The binary is copied out; the container's own glibc becomes the floor.
+          docker run --rm \
+            -v "$PWD:/w" \
+            -v "$(dirname "$PWD")/ledgerful-frontend:/ledgerful-frontend:ro" \
+            -v "$PWD/target/release:/out" \
+            -w /w \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e CARGO_HOME=/usr/local/cargo \
+            -e RUSTUP_HOME=/usr/local/rustup \
+            -e AUDITABLE_VERSION \
+            -e PATH="/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            "$BASELINE_IMAGE" bash -c '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq -o Acquire::Retries=3
+              apt-get install -y -qq -o Acquire::Retries=3 cmake binutils >/dev/null
+              cargo install cargo-auditable --version "$AUDITABLE_VERSION" --locked
+              # /w is runner-owned; without this git refuses it, build.rs fails soft
+              # and the release would embed LEDGERFUL_GIT_SHA=unknown.
+              git config --global --add safe.directory /w
+              cargo auditable build --release --locked --all-features
+              cp /tmp/target/release/ledgerful /out/ledgerful
+              chown --reference=/out /out/ledgerful
+            '
+      - name: Assert the Linux binary is at or below the glibc baseline
+        if: matrix.asset == 'ledgerful-x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v readelf >/dev/null || { echo "::error::readelf not found on PATH"; exit 1; }
+          test -f target/release/ledgerful || { echo "::error::target/release/ledgerful is missing"; exit 1; }
+          # Full version components: GLIBC_2.36.1 must not be read as GLIBC_2.36.
+          max_glibc="$(
+            readelf --version-info target/release/ledgerful \
+              | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' \
+              | LC_ALL=C sort -Vu \
+              | tail -1
+          )"
+          # This leg builds a dynamically linked GNU binary. No parsed versions means
+          # readelf, grep or the file itself failed - fail closed, never vacuously pass.
+          if [[ ! "${max_glibc}" =~ ^GLIBC_[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error::no valid GLIBC version requirement parsed (got '${max_glibc}'); refusing to pass"
+            exit 1
+          fi
+          echo "max required version: ${max_glibc}"
+          # Version-aware comparison, so 2.9 < 2.36 and 2.36.1 > 2.36 sort correctly.
+          if ! printf '%s\n%s\n' "${max_glibc}" "GLIBC_2.36" | LC_ALL=C sort -VC; then
+            echo "::error::Linux binary requires ${max_glibc}, above the GLIBC 2.36 baseline (0546)"
+            exit 1
+          fi
       - shell: bash
+        if: matrix.asset != 'ledgerful-x86_64-unknown-linux-gnu'
         run: |
           # embed-spa is off by default. --all-features is what includes it, after the SPA artifact is downloaded.
           if [ -n "${{ matrix.target }}" ]; then
