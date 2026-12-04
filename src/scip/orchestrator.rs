@@ -445,10 +445,12 @@ pub fn is_capable(binary: &str) -> bool {
     resolve_scip_binary(binary).is_some()
 }
 
-/// Resolve a SCIP indexer executable: PATH first, then `rustup which` for
-/// rust-analyzer (component lives in the toolchain bin, which is often not on
-/// PATH on Windows). A PATH hit that fails `--version` (broken shim / missing
-/// DLLs) is ignored so rustup can still succeed.
+/// Resolve a SCIP indexer executable.
+///
+/// `rust-analyzer` is resolved through `rustup which` first, so the rustup shim
+/// on PATH is never invoked (invoking it can fan out into a chain of ~10 MB shim
+/// processes). Other toolchains, and rust-analyzer on a non-rustup install, fall
+/// back to PATH plus the `--version` probe.
 ///
 /// Cached after the first `--version` probe so `rustup which` / `probe_version_at`
 /// run at most once per binary per process.
@@ -480,22 +482,145 @@ fn resolve_scip_binary_with(
 }
 
 fn resolve_scip_binary_uncached(binary: &str) -> Option<PathBuf> {
-    if let Some(p) = crate::util::which::which(binary)
-        && probe_version_at(&p)
-    {
-        return Some(p);
-    }
+    resolve_scip_binary_uncached_with(
+        binary,
+        crate::util::which::which,
+        rustup_which,
+        probe_version_at,
+    )
+}
+
+/// Resolution policy, with the lookups injected so the ordering is testable.
+fn resolve_scip_binary_uncached_with(
+    binary: &str,
+    which: impl Fn(&str) -> Option<PathBuf>,
+    rustup: impl Fn(&str) -> Option<PathBuf>,
+    probe: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let base = binary
         .strip_suffix(".exe")
         .or_else(|| binary.strip_suffix(".EXE"))
         .unwrap_or(binary);
+
     if base.eq_ignore_ascii_case("rust-analyzer") {
-        let p = rustup_which("rust-analyzer").filter(|p| p.is_file())?;
-        if probe_version_at(&p) {
-            return Some(p);
+        // Ask rustup for the real tool first. The PATH entry for rust-analyzer is
+        // usually the rustup shim, and on some runners invoking that shim fans
+        // out into a dozen-plus chained shim processes (each ~10 MB), which the
+        // RSS sampler then counts. Probing the real binary avoids invoking it.
+        if let Some(resolved) = rustup("rust-analyzer") {
+            if !resolved.is_file() {
+                return None;
+            }
+            return probe(&resolved).then_some(resolved);
+        }
+        // No rustup answer. If this is a rustup install, the PATH entry is the
+        // shim and must not be invoked; report unavailable instead.
+        let candidate = which(binary)?;
+        if is_rustup_shim(&candidate) {
+            return None;
+        }
+        return probe(&candidate).then_some(candidate);
+    }
+
+    let candidate = which(binary)?;
+    probe(&candidate).then_some(candidate)
+}
+
+/// Whether `exe` *is* a rustup shim rather than a standalone tool that merely
+/// shares a directory with `rustup`.
+///
+/// Co-location is not enough: Nix, Arch, Scoop, asdf and shared `bin/`
+/// directories install a real `rust-analyzer` next to `rustup`, and skipping
+/// those would regress setups that work today. A shim is the same file as
+/// `rustup` (hardlink/symlink: same device+inode on Unix, byte-identical copy of
+/// `rustup.exe` on Windows), so identity is compared instead.
+fn is_rustup_shim(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    // Scoop (and mise on Windows) place a `<tool>.shim` descriptor beside every
+    // launcher, and all those launchers are copies of one generic shim binary.
+    // They are not rustup shims, so never treat them as such.
+    if exe.with_extension("shim").is_file() {
+        return false;
+    }
+
+    #[cfg(windows)]
+    let names = ["rustup.exe", "rustup"];
+    #[cfg(not(windows))]
+    let names = ["rustup", "rustup.exe"];
+    let Some(rustup) = names
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|candidate| candidate.is_file())
+    else {
+        return false;
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(candidate), Ok(rustup_meta)) = (std::fs::metadata(exe), std::fs::metadata(&rustup))
+        else {
+            return false;
+        };
+        if candidate.dev() != rustup_meta.dev() || candidate.ino() != rustup_meta.ino() {
+            return false;
+        }
+        // A multiplexer (mise) symlinks several tools at one binary; only rustup
+        // itself counts as the shim source.
+        std::fs::canonicalize(&rustup)
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("rustup"))
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        // rustup ships its Windows shims as byte copies of rustup.exe; compare
+        // contents, not just length, so an equal-sized unrelated binary is not
+        // mistaken for a shim.
+        same_file_bytes(exe, &rustup)
+    }
+}
+
+/// Byte-for-byte comparison, used only on platforms without inode identity.
+#[cfg(not(unix))]
+fn same_file_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+
+    let (Ok(mut left), Ok(mut right)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let (Ok(left_meta), Ok(right_meta)) = (left.metadata(), right.metadata()) else {
+        return false;
+    };
+    if left_meta.len() != right_meta.len() {
+        return false;
+    }
+    let mut left_buf = [0_u8; 8192];
+    let mut right_buf = [0_u8; 8192];
+    loop {
+        let left_read = match left.read(&mut left_buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        if left_read == 0 {
+            // Same length was checked, but a share can still return short reads,
+            // so confirm EOF on the other side rather than assume it.
+            let mut probe = [0_u8; 1];
+            return matches!(right.read(&mut probe), Ok(0));
+        }
+        if right.read_exact(&mut right_buf[..left_read]).is_err() {
+            return false;
+        }
+        if left_buf[..left_read] != right_buf[..left_read] {
+            return false;
         }
     }
-    None
 }
 
 /// Parse `rustup which <component>` stdout (first non-empty trimmed line).
@@ -513,15 +638,30 @@ fn rustup_which(component: &str) -> Option<PathBuf> {
 }
 
 fn rustup_which_at(executable: &Path, component: &str) -> Option<PathBuf> {
-    let mut cmd = Command::new(executable);
-    cmd.args(["which", component]);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    use process_wrap::std::CommandWrap;
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let mut cmd = Command::new(executable);
+    cmd.args(["which", component])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut wrapped = CommandWrap::from(cmd);
+    #[cfg(unix)]
+    {
+        use process_wrap::std::ProcessGroup;
+        wrapped.wrap(ProcessGroup::leader());
+    }
+    #[cfg(windows)]
+    {
+        use process_wrap::std::JobObject;
+        wrapped.wrap(JobObject);
+    }
+    let mut child = match wrapped.spawn() {
+        Ok(child) => child,
         Err(_) => return None,
     };
-    let stdout_handle = child.stdout.take();
+    let stdout_handle = child.stdout().take();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = stdout_handle {
@@ -532,23 +672,33 @@ fn rustup_which_at(executable: &Path, component: &str) -> Option<PathBuf> {
     });
 
     let timeout = Duration::from_secs(SCIP_PROBE_TIMEOUT_SECS);
-    let status = match wait_timeout::ChildExt::wait_timeout(&mut child, timeout) {
-        Ok(Some(status)) => status,
-        Ok(None) => {
-            let _ = child.kill();
-            let _ = reader.join();
-            return None;
-        }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = reader.join();
-            return None;
+    let waited = {
+        // SAFETY: just spawned and not consumed; the borrow ends with this block.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        match unsafe { child.try_inner_child_mut() } {
+            Some(native) => wait_timeout::ChildExt::wait_timeout(native, timeout)
+                .ok()
+                .flatten(),
+            None => None,
         }
     };
-    let stdout = reader.join().unwrap_or_default();
+    let Some(status) = waited else {
+        // Kill the whole group/job (a rustup descendant may hold the stdout pipe)
+        // and reap it, then join the reader: with the group dead the pipe closes.
+        let _ = child.start_kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        return None;
+    };
     if !status.success() {
+        // The output is discarded; kill any surviving group/job first so the
+        // reader's pipe cannot stay open, then join it.
+        let _ = child.start_kill();
+        let _ = child.wait();
+        let _ = reader.join();
         return None;
     }
+    let stdout = reader.join().unwrap_or_default();
     let text = String::from_utf8_lossy(&stdout);
     parse_rustup_which_stdout(&text).filter(|p| p.is_file())
 }
@@ -1075,5 +1225,124 @@ mod tests {
             "a fast probe must not wait for a reap grace: {:?}",
             started.elapsed()
         );
+    }
+
+    fn touch(path: &std::path::Path) {
+        std::fs::write(path, b"").expect("touch");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn resolve_rust_analyzer__rustup_answers__never_consults_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("rust-analyzer");
+        touch(&real);
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "rust-analyzer",
+            |_| panic!("PATH must not be consulted when rustup answers"),
+            |_| Some(real.clone()),
+            |_| true,
+        );
+        assert_eq!(resolved, Some(real));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn resolve_rust_analyzer__no_rustup_and_shim_in_path__reports_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rustup = dir.path().join("rustup.exe");
+        std::fs::write(&rustup, b"rustup-binary").expect("rustup");
+        // A shim is the same file as rustup: hardlink it, which works on NTFS
+        // and Unix and makes the identity check (inode / size) true.
+        let shim = dir.path().join("rust-analyzer.exe");
+        std::fs::hard_link(&rustup, &shim).expect("hardlink shim");
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "rust-analyzer",
+            |_| Some(shim.clone()),
+            |_| None,
+            |_| panic!("the rustup shim must never be probed"),
+        );
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn is_rustup_shim__scoop_style_launcher__is_not_a_rustup_shim() {
+        // Scoop installs a `<tool>.shim` beside a generic launcher binary that is
+        // identical for every tool; that must not be read as a rustup shim.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let launcher = b"generic-shim-launcher";
+        std::fs::write(dir.path().join("rustup.exe"), launcher).expect("rustup.exe");
+        let tool = dir.path().join("rust-analyzer.exe");
+        std::fs::write(&tool, launcher).expect("rust-analyzer.exe");
+        std::fs::write(dir.path().join("rust-analyzer.shim"), b"path = true\n").expect("shim");
+
+        assert!(
+            !is_rustup_shim(&tool),
+            "a Scoop shim launcher must not be treated as a rustup shim"
+        );
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "rust-analyzer",
+            |_| Some(tool.clone()),
+            |_| None,
+            |_| true,
+        );
+        assert_eq!(resolved, Some(tool));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn resolve_rust_analyzer__standalone_beside_rustup__still_probed() {
+        // Nix / Arch / Scoop / asdf install a real rust-analyzer next to rustup;
+        // co-location alone must not make it look like a shim.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("rustup"), b"rustup-binary").expect("rustup");
+        let tool = dir.path().join("rust-analyzer");
+        std::fs::write(&tool, b"a much larger standalone rust-analyzer binary")
+            .expect("standalone tool");
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "rust-analyzer",
+            |_| Some(tool.clone()),
+            |_| None,
+            |_| true,
+        );
+        assert_eq!(resolved, Some(tool));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn resolve_rust_analyzer__no_rustup_and_no_sibling__probes_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = dir.path().join("rust-analyzer");
+        touch(&tool);
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "rust-analyzer",
+            |_| Some(tool.clone()),
+            |_| None,
+            |_| true,
+        );
+        assert_eq!(resolved, Some(tool));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn resolve_other_toolchain__probes_path_and_ignores_rustup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = dir.path().join("scip-typescript");
+        touch(&tool);
+        touch(&dir.path().join("rustup"));
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "scip-typescript",
+            |_| Some(tool.clone()),
+            |_| panic!("rustup is only consulted for rust-analyzer"),
+            |_| true,
+        );
+        assert_eq!(resolved, Some(tool));
     }
 }
