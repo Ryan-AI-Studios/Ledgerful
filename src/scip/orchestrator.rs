@@ -538,25 +538,82 @@ fn is_rustup_shim(exe: &Path) -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
-    let Some(rustup) = ["rustup", "rustup.exe"]
+    // Scoop (and mise on Windows) place a `<tool>.shim` descriptor beside every
+    // launcher, and all those launchers are copies of one generic shim binary.
+    // They are not rustup shims, so never treat them as such.
+    if exe.with_extension("shim").is_file() {
+        return false;
+    }
+
+    #[cfg(windows)]
+    let names = ["rustup.exe", "rustup"];
+    #[cfg(not(windows))]
+    let names = ["rustup", "rustup.exe"];
+    let Some(rustup) = names
         .iter()
         .map(|name| dir.join(name))
         .find(|candidate| candidate.is_file())
     else {
         return false;
     };
-    let (Ok(candidate), Ok(rustup)) = (std::fs::metadata(exe), std::fs::metadata(&rustup)) else {
-        return false;
-    };
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        candidate.dev() == rustup.dev() && candidate.ino() == rustup.ino()
+        let (Ok(candidate), Ok(rustup)) = (std::fs::metadata(exe), std::fs::metadata(&rustup))
+        else {
+            return false;
+        };
+        if candidate.dev() != rustup.dev() || candidate.ino() != rustup.ino() {
+            return false;
+        }
+        // A multiplexer (mise) symlinks several tools at one binary; only rustup
+        // itself counts as the shim source.
+        std::fs::canonicalize(&rustup)
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("rustup"))
+            })
+            .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
-        // rustup ships its Windows shims as byte copies of rustup.exe.
-        candidate.len() == rustup.len()
+        // rustup ships its Windows shims as byte copies of rustup.exe; compare
+        // contents, not just length, so an equal-sized unrelated binary is not
+        // mistaken for a shim.
+        same_file_bytes(exe, &rustup)
+    }
+}
+
+/// Byte-for-byte comparison, used only on platforms without inode identity.
+#[cfg(not(unix))]
+fn same_file_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+
+    let (Ok(mut left), Ok(mut right)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let (Ok(left_meta), Ok(right_meta)) = (left.metadata(), right.metadata()) else {
+        return false;
+    };
+    if left_meta.len() != right_meta.len() {
+        return false;
+    }
+    let mut left_buf = [0_u8; 8192];
+    let mut right_buf = [0_u8; 8192];
+    loop {
+        let (Ok(left_read), Ok(right_read)) =
+            (left.read(&mut left_buf), right.read(&mut right_buf))
+        else {
+            return false;
+        };
+        if left_read != right_read || left_buf[..left_read] != right_buf[..right_read] {
+            return false;
+        }
+        if left_read == 0 {
+            return true;
+        }
     }
 }
 
@@ -626,10 +683,13 @@ fn rustup_which_at(executable: &Path, component: &str) -> Option<PathBuf> {
         let _ = child.wait();
         return None;
     };
-    let stdout = reader.join().unwrap_or_default();
     if !status.success() {
+        // The output is discarded, so do not block on a reader that a surviving
+        // wrapper could keep open.
+        let _ = reader.join();
         return None;
     }
+    let stdout = reader.join().unwrap_or_default();
     let text = String::from_utf8_lossy(&stdout);
     parse_rustup_which_stdout(&text).filter(|p| p.is_file())
 }
@@ -1196,6 +1256,32 @@ mod tests {
             |_| panic!("the rustup shim must never be probed"),
         );
         assert_eq!(resolved, None);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn is_rustup_shim__scoop_style_launcher__is_not_a_rustup_shim() {
+        // Scoop installs a `<tool>.shim` beside a generic launcher binary that is
+        // identical for every tool; that must not be read as a rustup shim.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let launcher = b"generic-shim-launcher";
+        std::fs::write(dir.path().join("rustup.exe"), launcher).expect("rustup.exe");
+        let tool = dir.path().join("rust-analyzer.exe");
+        std::fs::write(&tool, launcher).expect("rust-analyzer.exe");
+        std::fs::write(dir.path().join("rust-analyzer.shim"), b"path = true\n").expect("shim");
+
+        assert!(
+            !is_rustup_shim(&tool),
+            "a Scoop shim launcher must not be treated as a rustup shim"
+        );
+
+        let resolved = resolve_scip_binary_uncached_with(
+            "rust-analyzer",
+            |_| Some(tool.clone()),
+            |_| None,
+            |_| true,
+        );
+        assert_eq!(resolved, Some(tool));
     }
 
     #[test]
