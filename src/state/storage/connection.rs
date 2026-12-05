@@ -61,6 +61,36 @@ impl StorageManager {
         (storage.conn, result)
     }
 
+    /// Adopt a read-only SQLite handle (no Cozo) for a repair preview (0613).
+    pub(crate) fn from_read_only_connection(conn: Connection, layout: &Layout) -> Self {
+        Self {
+            conn,
+            cozo: None,
+            is_read_only: true,
+            root_path: layout.root.clone(),
+        }
+    }
+
+    /// Create a private staging database for `index --repair-metadata` (0613).
+    ///
+    /// Creates and migrates `db_path` to the latest schema without the
+    /// interactive migration prompt and without opening any Cozo store, so the
+    /// staged rebuild never touches the live `ledger.cozo`.
+    pub(crate) fn init_staging(db_path: &Path, root: Utf8PathBuf) -> Result<Self> {
+        let mut conn = Connection::open(db_path).into_diagnostic()?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;",
+        )
+        .into_diagnostic()?;
+        get_migrations().to_latest(&mut conn).into_diagnostic()?;
+        Ok(Self {
+            conn,
+            cozo: None,
+            is_read_only: false,
+            root_path: root,
+        })
+    }
+
     /// Open write-mode storage for a path-shaped `ledger.db`.
     ///
     /// `root_path` is derived as parent of `.ledgerful` from the DB path

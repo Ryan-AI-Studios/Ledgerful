@@ -52,6 +52,9 @@ pub struct ProjectIndexer {
     /// Run-scoped source text from the WorkerPool parse. Keyed by normalized
     /// relative path (`/` slashes), never `file_id`. Cleared after extract.
     content_cache: HashMap<String, Arc<str>>,
+    /// 0613: `graph_refresh_required` generation observed before graph inputs
+    /// were read. `None` = not captured yet (graph analysis reads it itself).
+    graph_marker_snapshot: Option<Option<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +80,41 @@ impl ProjectIndexer {
             repo_path,
             config,
             content_cache: HashMap::new(),
+            graph_marker_snapshot: None,
         }
+    }
+
+    /// Capture the repair marker generation before graph inputs are read (0613).
+    pub(crate) fn capture_graph_marker(&mut self) {
+        let value = self.read_graph_marker();
+        self.graph_marker_snapshot = Some(value);
+    }
+
+    /// Current `graph_refresh_required` generation; unreadable counts as absent
+    /// (the build then never clears a marker).
+    fn read_graph_marker(&self) -> Option<String> {
+        self.storage
+            .get_connection()
+            .query_row(
+                "SELECT value FROM index_metadata WHERE key = 'graph_refresh_required'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+    }
+
+    /// The generation captured before graph inputs were read, or the current
+    /// one when none was captured. Consumes the capture.
+    pub(crate) fn take_graph_marker_snapshot(&mut self) -> Option<String> {
+        match self.graph_marker_snapshot.take() {
+            Some(observed) => observed,
+            None => self.read_graph_marker(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_graph_marker_snapshot(&mut self, value: Option<String>) {
+        self.graph_marker_snapshot = Some(value);
     }
 
     pub(crate) fn content_cache(&self) -> &HashMap<String, Arc<str>> {
@@ -122,6 +159,7 @@ impl ProjectIndexer {
             repo_path,
             config: Config::default(),
             content_cache: HashMap::new(),
+            graph_marker_snapshot: None,
         }
     }
 

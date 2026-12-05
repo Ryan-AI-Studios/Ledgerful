@@ -385,26 +385,30 @@ pub fn collect_results(
     })
 }
 
+/// Tables `full_index` clears, children first (0613: the repair publish uses
+/// the same order and `repair_tables` asserts the classification matches).
+pub(crate) const CLEARED_BY_FULL_INDEX: [&str; 15] = [
+    "symbol_centrality",
+    "structural_edges",
+    "api_routes",
+    "data_models",
+    "observability_patterns",
+    "test_mapping",
+    "ci_gates",
+    "env_references",
+    "env_declarations",
+    "project_docs",
+    "project_topology",
+    "file_bindings",
+    "project_symbols",
+    "project_files",
+    // 0095 DoD-10: scip_indices must not outlive the rows it describes
+    "scip_indices",
+];
+
 pub fn clear_project_data(storage: &mut StorageManager) -> Result<()> {
     let conn = storage.get_connection_mut();
-    for table in [
-        "symbol_centrality",
-        "structural_edges",
-        "api_routes",
-        "data_models",
-        "observability_patterns",
-        "test_mapping",
-        "ci_gates",
-        "env_references",
-        "env_declarations",
-        "project_docs",
-        "project_topology",
-        "file_bindings",
-        "project_symbols",
-        "project_files",
-        // 0095 DoD-10: scip_indices must not outlive the rows it describes
-        "scip_indices",
-    ] {
+    for table in CLEARED_BY_FULL_INDEX {
         conn.execute(&format!("DELETE FROM {}", table), [])
             .into_diagnostic()?;
     }

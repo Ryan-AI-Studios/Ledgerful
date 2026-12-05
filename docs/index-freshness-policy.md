@@ -40,6 +40,7 @@ the age path is non-stale (not never-indexed / not time-stale):
 |---|---|---|
 | Some (never-indexed / age-stale) | **not run** (STOP) | `graph-empty` \| `graph-stale` findings only |
 | None (age-fresh) | dirty (`changed_or_unindexed > 0`) | `graph-content-stale` warn + content-stale health line (**never** success `Current`) |
+| None | clean, repair marker set (0613) | `graph-refresh-required` warn until the graph is rebuilt from the repaired index by `ledgerful index --incremental --analyze-graph` (**never** `Current`; a full `ledgerful index` (with or without `--analyze-graph`) currently fails while CI history exists, a pre-existing limitation tracked separately). `--analyze-graph` adds and updates graph records but does not remove records for deleted files or symbols (pre-existing behaviour, not specific to repair). |
 | None | clean | `Graph state: Current` (or empty-Cozo analyze-graph hint) |
 | None | Err | `graph-drift-check-failed` warn (**never** `Current`) |
 

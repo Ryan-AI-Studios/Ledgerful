@@ -3,7 +3,7 @@
 //! Public path stays `crate::commands::ledger_re_sign`. Dry-run must not
 //! create a key store or mutate the ledger.
 
-mod backup;
+pub(crate) mod backup;
 mod mutate;
 mod preflight;
 mod preview;

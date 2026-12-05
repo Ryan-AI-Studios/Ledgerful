@@ -337,6 +337,10 @@ check_index_staleness → None (age-fresh):
                                        → graph-content-stale    (warn / index)
                                          + non-Current health line with N
   count_content_hash_drift (MetadataFirst) clean
+    + index_metadata.graph_refresh_required present (0613)
+                                       → graph-refresh-required (warn / index)
+                                         + non-Current health line
+  count_content_hash_drift (MetadataFirst) clean
                                        → human only: Graph state: Current
                                          (or empty-Cozo analyze-graph Current hint)
   count_content_hash_drift Err         → graph-drift-check-failed (warn / index)
@@ -349,6 +353,7 @@ check_index_staleness → None (age-fresh):
 | `graph-stale` | warn | index | Time-stale vs `stale_threshold_days` | Age path; no content walk; message includes file count |
 | `graph-content-stale` | warn | index | Age-fresh + content-hash drift | Message includes **N** = `changed_or_unindexed`; greppable content/drift/stale; remediation: `index --incremental` then `index --check --json`. Doctor walk is metadata-first (0232); identical size+mtime with different bytes (`cp -p`) is a documented non-firing residual — `--check` is byte SoT. |
 | `graph-drift-check-failed` | warn | index | Age-fresh + drift walk error | Display error truncated to 80 chars; full at `tracing::debug!`; never claim Current |
+| `graph-refresh-required` | warn | index | Age-fresh + content-clean, after `index --repair-metadata` (0613) | The repair rebuilds the SQLite index but never writes the Cozo graph, so it sets `index_metadata.graph_refresh_required`; the marker value is a per-repair generation, and only a successful `index --analyze-graph` with a Cozo store clears it (prescribed as `ledgerful index --incremental --analyze-graph`: a full `ledgerful index` (with or without `--analyze-graph`) currently fails while CI history exists, a pre-existing limitation tracked separately), and only when it still holds the generation that build observed before reading its inputs (plain `ledgerful index` and watch do not clear it; a repair that commits during a graph build keeps its marker). The marker means "graph not rebuilt from the repaired index since the repair"; clearing it does not mean obsolete graph records were removed: `--analyze-graph` adds and updates graph records but does not remove records for deleted files or symbols (pre-existing behaviour, not specific to repair). Remediation: `ledgerful index --incremental --analyze-graph`. Age and content findings still win. Never claim Current. |
 
 **Human Index Health (content-stale example — must not contain bare success `Current`):**
 

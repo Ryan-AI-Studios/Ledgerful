@@ -4,7 +4,7 @@ mod export_docs;
 use super::IndexArgs;
 use super::graph::{execute_contracts_index, execute_docs_index};
 use super::output::{IndexOutputStats, print_human_output, print_json_output};
-use super::repair::execute_repair_metadata;
+use super::repair::{RepairRequest, run_repair_metadata_in};
 use super::semantic::{execute_semantic_dry_run, execute_semantic_index};
 use crate::commands::helpers::get_layout;
 use crate::config::load::load_config;
@@ -51,20 +51,24 @@ pub fn execute_index(args: IndexArgs) -> Result<()> {
         return execute_semantic_dry_run(&layout, &config, args.concurrency, dry_run_opt);
     }
 
+    // ── Mode: Repair Metadata (0613) ───────────────────────────────────────
+    // Before any write-mode storage open: the repair opens SQLite read-only for
+    // the preview and writes only after a verified backup.
+    if args.repair_metadata {
+        return run_repair_metadata_in(
+            &layout,
+            &config,
+            RepairRequest {
+                dry_run: args.dry_run,
+                yes: args.yes,
+                json: args.json,
+            },
+        );
+    }
+
     let db_path = layout.state_subdir().join("ledger.db");
     let storage = StorageManager::init_with_layout(&layout)?;
     let repo_path = layout.root.clone();
-    // ── Mode: Repair Metadata ──────────────────────────────────────────────
-    if args.repair_metadata {
-        return execute_repair_metadata(
-            &layout,
-            storage,
-            &config,
-            args.dry_run,
-            args.yes,
-            args.json,
-        );
-    }
 
     // ── SCIP is no longer an early-return mode (0095) ─────────────────────
     // `--auto-scip` and `--scip PATH` are handled inside execute_main_mode
@@ -120,6 +124,10 @@ fn execute_main_mode(
 
     // ── Sub-mode: incremental or full index ──────────────────────────────
     // Graph path still collapses: only explicit `-i` without `--full` is incremental.
+    if args.analyze_graph {
+        // 0613: record the repair generation before any graph input is read.
+        indexer.capture_graph_marker();
+    }
     let stats = if args.incremental && !args.full {
         indexer.incremental_index()?
     } else {
