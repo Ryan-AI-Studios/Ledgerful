@@ -22,6 +22,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Licence wording:** the telemetry module documentation no longer calls the CLI "open-source"; Ledgerful is source-available. A CI guard test now fails on that phrase in first-party source and docs.
 - **Proposal discovery on hosted Linux runners (#734):** `XDG_CONFIG_HOME` set to the documented default `$HOME/.config` no longer refuses every proposal. The default is admitted only when both `$HOME/.config/git/config` and `$HOME/.config/git/ignore` are proven absent; `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and every other value, including aliased spellings and an empty value, still refuse with `AMBIENT_GIT_CONFIG_OVERRIDE` and `DISCOVERY_FAILED`, while a present leaf or a symlinked `.config` refuses with `DISCOVERY_FAILED`.
 - **Ledger entities (#733):** `ledger atomic`, `ledger start` and `ledger note` refuse an absolute entity before opening storage, including with `--force`. An absolute entity was signed but could never verify, so the entry was permanently reported as an invalid signature; `dead-code --prune` now stores the repo-relative dot instead of the absolute root.
 - **Test-local definitions (#731):** a `describe` scope no longer confers test-local status, so a closed `test()` inside `describe()` cannot mark a later declaration as test-local.
