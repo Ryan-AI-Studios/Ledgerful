@@ -139,9 +139,26 @@ pub(super) fn observe_environment<'a>(
     // Reserve for the bounded process-start environment and native path snapshots.
     const ENVIRONMENT_SCRATCH: usize = 512 * 1024;
     let _environment = reserve(work, ENVIRONMENT_SCRATCH)?;
-    for name in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"] {
+    // `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` name a file the caller can
+    // point anywhere, so they stay refused unconditionally.
+    for name in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
         charge(io, work, 1)?;
         if std::env::var_os(name).is_some() {
+            return Err(ReadError::InheritedGitConfig);
+        }
+    }
+    // `XDG_CONFIG_HOME` selects the directory the pinned ignore crate reads
+    // `<dir>/git/config` and `<dir>/git/ignore` from. Hosted Linux runners set
+    // it to the documented default, so that exact value is admitted - and only
+    // that value, compared raw with no normalisation or symlink resolution.
+    // The absence proof further down already establishes that both leaves are
+    // absent under `$HOME/.config`, which is the same directory.
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        #[allow(deprecated, reason = "Exact pinned default ignore home selection")]
+        let home = std::env::home_dir().ok_or(ReadError::Unavailable)?;
+        let default = home.join(".config");
+        charge(io, work, xdg.len() + default.as_os_str().len() + 2)?;
+        if Path::new(xdg.as_os_str()) != default {
             return Err(ReadError::InheritedGitConfig);
         }
     }

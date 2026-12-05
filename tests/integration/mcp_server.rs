@@ -411,7 +411,6 @@ to = "ui"
             let sentinel = "/dummy-ambient-config-value";
             let before = snapshot(&fixture);
             for (name, value) in [
-                ("XDG_CONFIG_HOME", stock),
                 ("XDG_CONFIG_HOME", sentinel),
                 ("XDG_CONFIG_HOME", ""),
                 ("GIT_CONFIG_GLOBAL", sentinel),
@@ -446,6 +445,48 @@ to = "ui"
                 assert!(!session.finish().contains(sentinel));
                 assert_snapshot_unchanged(&fixture, &before, "inherited configuration refused");
             }
+            // The documented default is admitted and must be indistinguishable
+            // from the unset control for a proposal.
+            let admitted = fixture
+                .cli(&args)
+                .env("XDG_CONFIG_HOME", stock)
+                .output()
+                .unwrap();
+            assert!(admitted.status.success());
+            let admitted: Value = serde_json::from_slice(&admitted.stdout).unwrap();
+            assert_eq!(admitted["reasonCodes"], json!(["CONTEXT_REQUIRED"]));
+            assert_eq!(admitted["status"], prepared["status"]);
+            assert_eq!(admitted["permission"], prepared["permission"]);
+            assert!(admitted["observedContext"]["token"].is_string());
+
+            let mut admitted_cmd = fixture.cli(FORM[0]);
+            admitted_cmd.env("XDG_CONFIG_HOME", stock);
+            let mut admitted_session = McpSession::spawn_command(&mut admitted_cmd, Arc::default());
+            admitted_session.initialize();
+            let admitted_prepare = request(&head);
+            let admitted_reply = admitted_session.call_tool(TOOL, admitted_prepare.clone());
+            let admitted_value = assert_structured_success(&admitted_reply);
+            assert_eq!(admitted_value["reasonCodes"], json!(["CONTEXT_REQUIRED"]));
+            let admitted_token = admitted_value["observedContext"]["token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let mut admitted_evaluate = admitted_prepare;
+            admitted_evaluate["context"] = json!(admitted_token);
+            let admitted_reply = admitted_session.call_tool(TOOL, admitted_evaluate);
+            let admitted_value = assert_structured_success(&admitted_reply);
+            assert!(
+                !admitted_value["reasonCodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|code| code == "DISCOVERY_FAILED"),
+                "the admitted default must not fail discovery: {admitted_value}"
+            );
+            admitted_session.finish();
+
+            assert_snapshot_unchanged(&fixture, &before, "admitted default and refusals");
+
             let mut args = args;
             args[7] = "unsupported";
             let unrelated = fixture.cli_ok(&args);
@@ -454,6 +495,79 @@ to = "ui"
                 json!(["UNSUPPORTED_KIND"])
             );
             assert_snapshot_unchanged(&fixture, &before, "unrelated refusal");
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        #[test]
+        fn architecture_propose_admits_only_the_default_xdg_directory() {
+            // A separate fixture: these cases create and remove files under the
+            // home directory, and the snapshot check in the test above covers it.
+            let fixture = Fixture::new();
+            fixture.git_fixture();
+            fixture.init();
+            fixture.cli_ok(&["index", "--full"]);
+            let head = fixture.head();
+            let args = prepare_args(&head);
+            let admitted = fixture.cli_ok(&args);
+            let admitted: Value = serde_json::from_slice(&admitted.stdout).unwrap();
+            assert_eq!(admitted["reasonCodes"], json!(["CONTEXT_REQUIRED"]));
+
+            let stock_path = fixture.home.join(".config");
+            let stock = stock_path.to_str().unwrap();
+            let control = fixture
+                .cli(&args)
+                .env("XDG_CONFIG_HOME", stock)
+                .output()
+                .unwrap();
+            assert!(control.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&control.stdout).unwrap()["reasonCodes"],
+                json!(["CONTEXT_REQUIRED"]),
+                "the default with no leaves must be admitted"
+            );
+
+            // Either leaf present keeps the refusal.
+            let git_dir = stock_path.join("git");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            for leaf in ["config", "ignore"] {
+                let leaf_path = git_dir.join(leaf);
+                std::fs::write(&leaf_path, "[core]\n\tautocrlf = false\n").unwrap();
+                let cli = fixture
+                    .cli(&args)
+                    .env("XDG_CONFIG_HOME", stock)
+                    .output()
+                    .unwrap();
+                assert!(cli.status.success());
+                let value: Value = serde_json::from_slice(&cli.stdout).unwrap();
+                assert_ne!(
+                    value["reasonCodes"],
+                    json!(["CONTEXT_REQUIRED"]),
+                    "a present {} must refuse: {value}",
+                    leaf
+                );
+                std::fs::remove_file(&leaf_path).unwrap();
+            }
+            std::fs::remove_dir_all(&stock_path).unwrap();
+
+            // A symlinked `.config` is refused even though the string is the default.
+            std::fs::create_dir_all(fixture.home.join("real-config")).unwrap();
+            std::os::unix::fs::symlink(
+                fixture.home.join("real-config"),
+                fixture.home.join(".config"),
+            )
+            .unwrap();
+            let cli = fixture
+                .cli(&args)
+                .env("XDG_CONFIG_HOME", stock)
+                .output()
+                .unwrap();
+            assert!(cli.status.success());
+            let value: Value = serde_json::from_slice(&cli.stdout).unwrap();
+            assert_ne!(
+                value["reasonCodes"],
+                json!(["CONTEXT_REQUIRED"]),
+                "a symlinked .config must refuse: {value}"
+            );
         }
 
         #[test]
