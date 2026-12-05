@@ -28,6 +28,9 @@ $all_frames = "$framed1$framed2$framed3"
 # doing a substring check across the whole text, so join into a single string
 # first to get correct scalar match semantics.
 $output = ($all_frames | ledgerful mcp) -join "`n"
+if ($LASTEXITCODE -ne 0) {
+    throw "Smoke test failed: ledgerful mcp (Content-Length pass) exited $LASTEXITCODE. Output: $output"
+}
 
 if ($output -notmatch "protocolVersion") {
     throw "Smoke test failed: missing initialize response. Output: $output"
@@ -44,10 +47,31 @@ if ($frameCount -lt 3) {
     throw "Smoke test failed: expected at least 3 Content-Length frames, found $frameCount"
 }
 
+# Newline-delimited pass (MCP 2025-06-18 stdio framing): the same three requests,
+# one JSON-RPC message per line. Replies must come back one per line, unframed.
+$nlInput = "$payload1`n$payload2`n$payload3`n"
+$nlLines = @($nlInput | ledgerful mcp)
+if ($LASTEXITCODE -ne 0) {
+    throw "Smoke test failed: ledgerful mcp (newline pass) exited $LASTEXITCODE. Output: $($nlLines -join "`n")"
+}
+$nlLines = @($nlLines | Where-Object { $_.Trim() -ne '' })
+if ($nlLines.Count -ne 3) {
+    throw "Smoke test failed: expected 3 newline replies, found $($nlLines.Count). Output: $($nlLines -join "`n")"
+}
+for ($i = 0; $i -lt 3; $i++) {
+    $replyLine = $nlLines[$i]
+    if ($replyLine -match 'Content-Length') {
+        throw "Smoke test failed: newline request got a Content-Length reply: $replyLine"
+    }
+    $reply = $replyLine | ConvertFrom-Json
+    if ($reply.id -ne ($i + 1)) {
+        throw "Smoke test failed: newline reply $($i + 1) has id $($reply.id): $replyLine"
+    }
+}
+
 Write-Host "`nMCP Smoke Test Passed"
 
-# ledgerful mcp exits non-zero on EOF after the last frame (no further input to
-# read), which leaves a stale non-zero $LASTEXITCODE even though the checks above
-# passed. GitHub Actions' pwsh runner uses $LASTEXITCODE as the step's exit code,
-# so reset it explicitly to avoid failing a step that actually succeeded.
+# ledgerful mcp exits 0 at EOF between messages; each invocation's exit code is
+# checked above. Exit explicitly so the step's result does not depend on the last
+# native command run.
 exit 0
