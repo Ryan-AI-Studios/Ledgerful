@@ -136,3 +136,6 @@ fn published_fields_are_expected() {
         "PublicEntry allowlist does not match the documented published fields"
     );
 }
+
+#[path = "licence_wording.rs"]
+mod licence_wording;

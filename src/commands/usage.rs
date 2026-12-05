@@ -41,7 +41,8 @@
 //! ## Ingest credential (track 0077)
 //!
 //! Every flush POST sets `X-Ledgerful-Telemetry-Token` to a **bar-raising**
-//! static token (not strong auth — the CLI is open-source). Default value
+//! static token (not strong auth — the CLI is source-available and the token
+//! ships in the binary, so it is not a secret). Default value
 //! is [`DEFAULT_INGEST_TOKEN`]; override with `LEDGERFUL_USAGE_TOKEN` for
 //! tests or self-hosted rotation. The edge function enforces fail-closed
 //! global quotas as the real control; see conductor
