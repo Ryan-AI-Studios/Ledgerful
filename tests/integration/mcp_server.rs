@@ -611,7 +611,7 @@ to = "ui"
             let value: Value = serde_json::from_slice(&cli.stdout).unwrap();
             // A symlinked `.config` fails in the no-follow walk (ELOOP ->
             // redirect), which the proposal path reports as the same
-            // DISCOVERY_FAILED class as an absent leaf.
+            // DISCOVERY_FAILED class as a present leaf.
             assert_refused(&value, "a symlinked .config");
         }
 
