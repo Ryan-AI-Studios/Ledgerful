@@ -609,15 +609,10 @@ to = "ui"
                 .unwrap();
             assert!(cli.status.success());
             let value: Value = serde_json::from_slice(&cli.stdout).unwrap();
-            // A symlinked `.config` fails at the no-follow walk rather than at
-            // the absence proof, so it refuses with its own class; the point is
-            // that it is not admitted on the strength of the string.
-            assert_eq!(value["status"], "unknown", "{value}");
-            assert!(
-                !value["reasonCodes"].as_array().unwrap().is_empty(),
-                "a symlinked .config must refuse with a reason: {value}"
-            );
-            assert_ne!(value["reasonCodes"], json!(["CONTEXT_REQUIRED"]), "{value}");
+            // A symlinked `.config` fails in the no-follow walk (ELOOP ->
+            // redirect), which the proposal path reports as the same
+            // DISCOVERY_FAILED class as an absent leaf.
+            assert_refused(&value, "a symlinked .config");
         }
 
         #[test]
