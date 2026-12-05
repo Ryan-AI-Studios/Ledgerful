@@ -38,6 +38,15 @@ pub enum LedgerError {
     )]
     VerificationRequired(String),
 
+    #[error("Entity must be repo-relative, not absolute: '{0}'")]
+    #[diagnostic(
+        code(ledger::absolute_entity),
+        help(
+            "Use a repository-relative path, or '.' for the whole checkout. An absolute entity is signed but can never be verified."
+        )
+    )]
+    AbsoluteEntity(String),
+
     #[error("Empty entity path is not allowed")]
     #[diagnostic(
         code(ledger::empty_entity),

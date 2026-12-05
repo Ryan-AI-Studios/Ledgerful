@@ -204,3 +204,178 @@ fn test_fuzzy_matching() {
     let matched = tx_mgr.resolve_tx_id(prefix).expect("Should resolve prefix");
     assert_eq!(matched, real_id);
 }
+
+// ---------------------------------------------------------------------------
+// Absolute entities are refused before signing (0608)
+// ---------------------------------------------------------------------------
+
+fn cli_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_ledgerful"))
+        .current_dir(dir)
+        .args(args)
+        .env("LEDGERFUL_NON_INTERACTIVE", "1")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .output()
+        .expect("spawn ledgerful")
+}
+
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn cli_repo() -> TempDir {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    git_in(root, &["init", "-q"]);
+    git_in(root, &["config", "user.email", "fixture@example.test"]);
+    git_in(root, &["config", "user.name", "Fixture"]);
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-qm", "base"]);
+    let init = cli_in(root, &["init"]);
+    assert!(
+        init.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    dir
+}
+
+fn status_counts(dir: &std::path::Path) -> (u64, u64) {
+    let out = cli_in(dir, &["ledger", "status", "--all", "--json"]);
+    assert!(
+        out.status.success(),
+        "status --all: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    let num = |key: &str| -> u64 {
+        s.split(&format!("\"{key}\":"))
+            .nth(1)
+            .and_then(|rest| {
+                rest.trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(0)
+    };
+    (num("pendingCount"), num("historyCount"))
+}
+
+#[test]
+fn absolute_entity_is_refused_by_every_writer() {
+    let dir = cli_repo();
+    let root = dir.path().canonicalize().unwrap();
+    let verbatim = root.to_string_lossy().to_string();
+    let plain = verbatim.trim_start_matches(r"\\?\").to_string();
+    let before = status_counts(root.as_path());
+
+    let mut cases: Vec<String> = vec![
+        verbatim.clone(),
+        plain.clone(),
+        "/repo".to_string(),
+        "/repo/a.txt".to_string(),
+        r"C:\does\not\exist".to_string(),
+        "C:foo".to_string(),
+    ];
+    if plain.len() > 2 {
+        cases.push(plain[..2].to_string()); // drive-relative `C:`
+    }
+
+    for case in &cases {
+        for args in [
+            vec![
+                "ledger",
+                "atomic",
+                case.as_str(),
+                "-c",
+                "FEATURE",
+                "-s",
+                "s",
+                "-r",
+                "r",
+            ],
+            vec![
+                "ledger",
+                "atomic",
+                case.as_str(),
+                "-c",
+                "FEATURE",
+                "-s",
+                "s",
+                "-r",
+                "r",
+                "--force",
+            ],
+            vec!["ledger", "start", case.as_str(), "-c", "FEATURE", "-m", "m"],
+            vec![
+                "ledger",
+                "start",
+                case.as_str(),
+                "-c",
+                "FEATURE",
+                "-m",
+                "m",
+                "--force",
+            ],
+            vec!["ledger", "note", case.as_str(), "-m", "n"],
+        ] {
+            let out = cli_in(root.as_path(), &args);
+            assert!(
+                !out.status.success(),
+                "{args:?} must refuse an absolute entity; stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("repo-relative"),
+                "{args:?} refusal must be actionable: {stderr}"
+            );
+        }
+    }
+
+    let after = status_counts(root.as_path());
+    assert_eq!(
+        before, after,
+        "a refused entity must not change pending or committed history"
+    );
+}
+
+#[test]
+fn relative_dot_entity_is_accepted_and_keeps_the_signature_chain() {
+    let dir = cli_repo();
+    let root = dir.path();
+
+    let atomic = cli_in(
+        root,
+        &[
+            "ledger", "atomic", ".", "-c", "FEATURE", "-s", "s", "-r", "r",
+        ],
+    );
+    assert!(
+        atomic.status.success(),
+        "relative entity must be accepted: {}",
+        String::from_utf8_lossy(&atomic.stderr)
+    );
+
+    let verify = cli_in(root, &["verify", "--chain", "--signatures"]);
+    assert!(
+        verify.status.success(),
+        "signature chain must stay valid after a relative entity: {} {}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}

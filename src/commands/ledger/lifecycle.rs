@@ -29,6 +29,20 @@ pub(crate) fn resolve_start_category(input: &str) -> Result<Category> {
     Err(miette::miette!("{}", Category::format_parse_error(input)))
 }
 
+/// Reject an absolute entity before any ledger storage is opened.
+///
+/// A transaction signs a repository-relative entity: commit normalizes the
+/// entity against the real repository root, while verification re-derives it
+/// against a synthetic root (`crypto::derive_entity_normalized`). An absolute
+/// entity can be normalized at commit but cannot be re-derived at verify, so
+/// the entry is signed and then permanently reported as an invalid signature.
+/// The documented form is a repository-relative path, with `.` for the
+/// complete checkout.
+fn reject_absolute_entity(entity: &str) -> Result<()> {
+    ledgerful_ledger::path::ensure_repo_relative_entity(entity)
+        .map_err(|offending| miette::miette!("{}", LedgerError::AbsoluteEntity(offending)))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LedgerCommitGitOptions {
     pub with_git: bool,
@@ -43,6 +57,7 @@ pub fn execute_ledger_start(
     message: &str,
     force: bool,
 ) -> Result<()> {
+    reject_absolute_entity(&entity)?;
     let category = resolve_start_category(category)?;
     let layout = get_layout()?;
     let mut storage = StorageManager::init_with_layout(&layout)?;
@@ -480,6 +495,7 @@ pub fn execute_ledger_atomic(
     reason: &str,
     force: bool,
 ) -> Result<()> {
+    reject_absolute_entity(entity)?;
     let category = resolve_start_category(category)?;
     let layout = get_layout()?;
     let mut storage = StorageManager::init_with_layout(&layout)?;
@@ -554,6 +570,7 @@ pub fn execute_ledger_note(
     note: Option<String>,
     message: Option<String>,
 ) -> Result<()> {
+    reject_absolute_entity(entity)?;
     let final_message = resolve_note_message(note, message)?;
 
     let layout = get_layout()?;
