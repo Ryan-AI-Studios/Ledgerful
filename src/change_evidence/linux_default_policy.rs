@@ -153,14 +153,21 @@ pub(super) fn observe_environment<'a>(
     // that value, compared raw with no normalisation or symlink resolution.
     // The absence proof further down already establishes that both leaves are
     // absent under `$HOME/.config`, which is the same directory.
+    charge(io, work, 1)?;
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         #[allow(deprecated, reason = "Exact pinned default ignore home selection")]
-        let home = std::env::home_dir().ok_or(ReadError::Unavailable)?;
+        let Some(home) = std::env::home_dir().filter(|home| home.is_absolute()) else {
+            return Err(ReadError::InheritedGitConfig);
+        };
         let default = home.join(".config");
-        charge(io, work, xdg.len() + default.as_os_str().len() + 2)?;
-        if Path::new(xdg.as_os_str()) != default {
+        // Raw bytes, not `Path` equality: the latter normalises `.`, repeated
+        // separators and a trailing slash, which would admit spellings that are
+        // not the documented default.
+        let expected = default.as_os_str().as_encoded_bytes();
+        if xdg.as_encoded_bytes() != expected {
             return Err(ReadError::InheritedGitConfig);
         }
+        charge(io, work, xdg.len() + expected.len() + 2)?;
     }
     let cwd = std::env::current_dir()?;
     let trusted_bytes = trusted_worktree.as_os_str().as_encoded_bytes();
