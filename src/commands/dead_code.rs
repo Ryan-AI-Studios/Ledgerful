@@ -436,7 +436,7 @@ fn start_prune_transaction(
         provenance_lines.join("; ")
     );
 
-    let entity = root.as_str().to_string();
+    let entity = ".".to_string();
     let tx_id = tx_mgr
         .start_change(TransactionRequest {
             category: Category::Refactor,

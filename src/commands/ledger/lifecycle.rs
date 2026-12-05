@@ -39,16 +39,8 @@ pub(crate) fn resolve_start_category(input: &str) -> Result<Category> {
 /// The documented form is a repository-relative path, with `.` for the
 /// complete checkout.
 fn reject_absolute_entity(entity: &str) -> Result<()> {
-    let windows_drive = entity.len() >= 2
-        && entity.as_bytes()[0].is_ascii_alphabetic()
-        && entity.as_bytes()[1] == b':';
-    if std::path::Path::new(entity).is_absolute() || windows_drive || entity.starts_with('\\') {
-        return Err(miette::miette!(
-            "entity must be repo-relative, not absolute: '{entity}'. \
-             Use a repository-relative path, or `.` for the whole checkout."
-        ));
-    }
-    Ok(())
+    ledgerful_ledger::path::ensure_repo_relative_entity(entity)
+        .map_err(|offending| miette::miette!("{}", LedgerError::AbsoluteEntity(offending)))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -578,6 +570,7 @@ pub fn execute_ledger_note(
     note: Option<String>,
     message: Option<String>,
 ) -> Result<()> {
+    reject_absolute_entity(entity)?;
     let final_message = resolve_note_message(note, message)?;
 
     let layout = get_layout()?;

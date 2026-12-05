@@ -252,63 +252,110 @@ fn cli_repo() -> TempDir {
     dir
 }
 
+fn status_counts(dir: &std::path::Path) -> (u64, u64) {
+    let out = cli_in(dir, &["ledger", "status", "--all", "--json"]);
+    assert!(
+        out.status.success(),
+        "status --all: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    let num = |key: &str| -> u64 {
+        s.split(&format!("\"{key}\":"))
+            .nth(1)
+            .and_then(|rest| {
+                rest.trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(0)
+    };
+    (num("pendingCount"), num("historyCount"))
+}
+
 #[test]
-fn absolute_entity_is_refused_by_atomic_and_start() {
+fn absolute_entity_is_refused_by_every_writer() {
     let dir = cli_repo();
     let root = dir.path().canonicalize().unwrap();
-    let absolute = root.to_string_lossy().to_string();
+    let verbatim = root.to_string_lossy().to_string();
+    let plain = verbatim.trim_start_matches(r"\\?\").to_string();
+    let before = status_counts(root.as_path());
 
-    for args in [
-        vec![
-            "ledger",
-            "atomic",
-            absolute.as_str(),
-            "-c",
-            "FEATURE",
-            "-s",
-            "s",
-            "-r",
-            "r",
-        ],
-        vec![
-            "ledger",
-            "start",
-            absolute.as_str(),
-            "-c",
-            "FEATURE",
-            "-m",
-            "m",
-        ],
-    ] {
-        let out = cli_in(root.as_path(), &args);
-        assert!(
-            !out.status.success(),
-            "absolute entity must be refused: {args:?} stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("repo-relative"),
-            "refusal must be actionable: {stderr}"
-        );
+    let mut cases: Vec<String> = vec![
+        verbatim.clone(),
+        plain.clone(),
+        "/repo".to_string(),
+        "/repo/a.txt".to_string(),
+        r"C:\does\not\exist".to_string(),
+        "C:foo".to_string(),
+    ];
+    if plain.len() > 2 {
+        cases.push(plain[..2].to_string()); // drive-relative `C:`
     }
 
-    let status = cli_in(root.as_path(), &["ledger", "status", "--json"]);
-    let stdout = String::from_utf8_lossy(&status.stdout);
-    assert!(
-        status.status.success(),
-        "status after refusals: {stdout} {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    assert!(
-        stdout.contains("\"pendingCount\": 0") || stdout.contains("\"pendingCount\":0"),
-        "a refused entity must not create a pending transaction: {stdout}"
+    for case in &cases {
+        for args in [
+            vec![
+                "ledger",
+                "atomic",
+                case.as_str(),
+                "-c",
+                "FEATURE",
+                "-s",
+                "s",
+                "-r",
+                "r",
+            ],
+            vec![
+                "ledger",
+                "atomic",
+                case.as_str(),
+                "-c",
+                "FEATURE",
+                "-s",
+                "s",
+                "-r",
+                "r",
+                "--force",
+            ],
+            vec!["ledger", "start", case.as_str(), "-c", "FEATURE", "-m", "m"],
+            vec![
+                "ledger",
+                "start",
+                case.as_str(),
+                "-c",
+                "FEATURE",
+                "-m",
+                "m",
+                "--force",
+            ],
+            vec!["ledger", "note", case.as_str(), "-m", "n"],
+        ] {
+            let out = cli_in(root.as_path(), &args);
+            assert!(
+                !out.status.success(),
+                "{args:?} must refuse an absolute entity; stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("repo-relative"),
+                "{args:?} refusal must be actionable: {stderr}"
+            );
+        }
+    }
+
+    let after = status_counts(root.as_path());
+    assert_eq!(
+        before, after,
+        "a refused entity must not change pending or committed history"
     );
 }
 
 #[test]
-fn relative_dot_entity_is_accepted_and_keeps_the_chain() {
+fn relative_dot_entity_is_accepted_and_keeps_the_signature_chain() {
     let dir = cli_repo();
     let root = dir.path();
 
@@ -324,10 +371,10 @@ fn relative_dot_entity_is_accepted_and_keeps_the_chain() {
         String::from_utf8_lossy(&atomic.stderr)
     );
 
-    let verify = cli_in(root, &["verify", "--chain"]);
+    let verify = cli_in(root, &["verify", "--chain", "--signatures"]);
     assert!(
         verify.status.success(),
-        "chain must stay valid after a relative entity: {} {}",
+        "signature chain must stay valid after a relative entity: {} {}",
         String::from_utf8_lossy(&verify.stdout),
         String::from_utf8_lossy(&verify.stderr)
     );

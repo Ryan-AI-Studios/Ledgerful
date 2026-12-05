@@ -93,6 +93,28 @@ pub fn normalize_relative_path(repo_root: &Path, input: &str) -> Result<String, 
     // Normalize to forward slashes for internal storage
     Ok(relative_str.replace('\\', "/"))
 }
+/// Reject an entity that cannot be signed as a repository-relative path.
+///
+/// Commit normalizes the entity against the real repository root, while
+/// verification re-derives it against a synthetic root. An absolute entity
+/// normalizes at commit but cannot be re-derived at verify, so the entry is
+/// signed and then permanently reported as an invalid signature. Reject it
+/// before it is stored.
+///
+/// Returns the offending input on rejection.
+pub fn ensure_repo_relative_entity(entity: &str) -> Result<(), String> {
+    let windows_drive = entity.len() >= 2
+        && entity.as_bytes()[0].is_ascii_alphabetic()
+        && entity.as_bytes()[1] == b':';
+    // `Path::is_absolute` is false for a Windows root-relative path (`/repo`)
+    // because it carries no drive, so reject a leading separator explicitly.
+    let root_relative = entity.starts_with('/') || entity.starts_with('\\');
+    if std::path::Path::new(entity).is_absolute() || windows_drive || root_relative {
+        return Err(entity.to_string());
+    }
+    Ok(())
+}
+
 /// Filesystem-level containment check for a resolved path against a root.
 /// Canonicalizes both `resolved` and `repo_root`, then verifies `resolved`
 /// starts with `repo_root`. Skips symlinks to prevent symlink escapes.

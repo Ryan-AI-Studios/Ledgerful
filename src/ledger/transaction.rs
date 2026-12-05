@@ -51,6 +51,8 @@ impl<'a> TransactionManager<'a> {
     }
 
     pub fn start_change(&mut self, req: TransactionRequest) -> Result<String, LedgerError> {
+        ledgerful_ledger::path::ensure_repo_relative_entity(&req.entity)
+            .map_err(LedgerError::AbsoluteEntity)?;
         let normalized = self.entity_normalized(&req.entity)?;
 
         let db = LedgerDb::new(self.storage.get_connection());
@@ -612,6 +614,7 @@ impl<'a> TransactionManager<'a> {
         commit_req: CommitRequest,
         force: bool,
     ) -> Result<String, LedgerError> {
+        // `start_change` enforces the repo-relative entity invariant.
         let tx_id = self.start_change(tx_req)?;
         if let Err(commit_err) = self.commit_change(tx_id.clone(), commit_req, force) {
             // Attempt cleanup rollback; prefer returning the original error
