@@ -409,9 +409,15 @@ to = "ui"
             let stock = fixture.home.join(".config");
             let stock = stock.to_str().unwrap();
             let sentinel = "/dummy-ambient-config-value";
+            let aliased = [
+                format!("{stock}/"),
+                format!("{stock}/."),
+                format!("{}/./.config", fixture.home.display()),
+                format!("{}//.config", fixture.home.display()),
+                ".config".to_string(),
+            ];
             let before = snapshot(&fixture);
             for (name, value) in [
-                ("XDG_CONFIG_HOME", stock),
                 ("XDG_CONFIG_HOME", sentinel),
                 ("XDG_CONFIG_HOME", ""),
                 ("GIT_CONFIG_GLOBAL", sentinel),
@@ -446,6 +452,82 @@ to = "ui"
                 assert!(!session.finish().contains(sentinel));
                 assert_snapshot_unchanged(&fixture, &before, "inherited configuration refused");
             }
+            for value in &aliased {
+                let cli = fixture
+                    .cli(&args)
+                    .env("XDG_CONFIG_HOME", value)
+                    .output()
+                    .unwrap();
+                assert!(cli.status.success());
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+                    expected,
+                    "an aliased spelling of the default must refuse: {value}"
+                );
+            }
+            // Unset control replay, so "admitted" can be compared against a real
+            // evaluated packet rather than against the absence of an error code.
+            let control_replay = fixture.cli_ok(&[args.as_slice(), &["--context", token]].concat());
+            let evaluated: Value = serde_json::from_slice(&control_replay.stdout).unwrap();
+            assert_eq!(evaluated["status"], "evaluated", "{evaluated}");
+
+            // The documented default is admitted and must be indistinguishable
+            // from the unset control on prepare and replay, CLI and MCP.
+            let admitted = fixture
+                .cli(&args)
+                .env("XDG_CONFIG_HOME", stock)
+                .output()
+                .unwrap();
+            assert!(admitted.status.success());
+            let admitted: Value = serde_json::from_slice(&admitted.stdout).unwrap();
+            assert_eq!(
+                admitted, prepared,
+                "admitted CLI prepare must match the control"
+            );
+            let admitted_token = admitted["observedContext"]["token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let admitted_replay = fixture
+                .cli(&[args.as_slice(), &["--context", &admitted_token]].concat())
+                .env("XDG_CONFIG_HOME", stock)
+                .output()
+                .unwrap();
+            assert!(admitted_replay.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&admitted_replay.stdout).unwrap(),
+                evaluated,
+                "admitted CLI replay must match the control"
+            );
+
+            let mut admitted_cmd = fixture.cli(FORM[0]);
+            admitted_cmd.env("XDG_CONFIG_HOME", stock);
+            let mut admitted_session = McpSession::spawn_command(&mut admitted_cmd, Arc::default());
+            admitted_session.initialize();
+            let admitted_prepare = request(&head);
+            let admitted_reply = admitted_session.call_tool(TOOL, admitted_prepare.clone());
+            let admitted_value = assert_structured_success(&admitted_reply);
+            assert_eq!(
+                admitted_value, prepared,
+                "admitted MCP prepare must match the control"
+            );
+            let admitted_token = admitted_value["observedContext"]["token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let mut admitted_evaluate = admitted_prepare;
+            admitted_evaluate["context"] = json!(admitted_token);
+            let admitted_reply = admitted_session.call_tool(TOOL, admitted_evaluate);
+            let admitted_value = assert_structured_success(&admitted_reply);
+            assert_eq!(
+                admitted_value, evaluated,
+                "admitted MCP replay must match the control"
+            );
+            admitted_session.finish();
+
+            assert_snapshot_unchanged(&fixture, &before, "admitted default and refusals");
+
             let mut args = args;
             args[7] = "unsupported";
             let unrelated = fixture.cli_ok(&args);
@@ -454,6 +536,83 @@ to = "ui"
                 json!(["UNSUPPORTED_KIND"])
             );
             assert_snapshot_unchanged(&fixture, &before, "unrelated refusal");
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        #[test]
+        fn architecture_propose_admits_only_the_default_xdg_directory() {
+            // A separate fixture: these cases create and remove files under the
+            // home directory, and the snapshot check in the test above covers it.
+            let fixture = Fixture::new();
+            fixture.git_fixture();
+            fixture.init();
+            fixture.cli_ok(&["index", "--full"]);
+            let head = fixture.head();
+            let args = prepare_args(&head);
+            let admitted = fixture.cli_ok(&args);
+            let admitted: Value = serde_json::from_slice(&admitted.stdout).unwrap();
+            assert_eq!(admitted["reasonCodes"], json!(["CONTEXT_REQUIRED"]));
+
+            let assert_refused = |value: &Value, what: &str| {
+                let codes = value["reasonCodes"].clone();
+                assert!(
+                    codes == json!(["DISCOVERY_FAILED"])
+                        || codes == json!(["AMBIENT_GIT_CONFIG_OVERRIDE", "DISCOVERY_FAILED"]),
+                    "{what} must refuse with a discovery code, got {value}"
+                );
+                assert_eq!(value["status"], "unknown", "{what}: {value}");
+            };
+
+            let stock_path = fixture.home.join(".config");
+            let stock = stock_path.to_str().unwrap();
+            let control = fixture
+                .cli(&args)
+                .env("XDG_CONFIG_HOME", stock)
+                .output()
+                .unwrap();
+            assert!(control.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&control.stdout).unwrap()["reasonCodes"],
+                json!(["CONTEXT_REQUIRED"]),
+                "the default with no leaves must be admitted"
+            );
+
+            // Either leaf present keeps the refusal.
+            let git_dir = stock_path.join("git");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            for leaf in ["config", "ignore"] {
+                let leaf_path = git_dir.join(leaf);
+                std::fs::write(&leaf_path, "[core]\n\tautocrlf = false\n").unwrap();
+                let cli = fixture
+                    .cli(&args)
+                    .env("XDG_CONFIG_HOME", stock)
+                    .output()
+                    .unwrap();
+                assert!(cli.status.success());
+                let value: Value = serde_json::from_slice(&cli.stdout).unwrap();
+                assert_refused(&value, &format!("a present {leaf}"));
+                std::fs::remove_file(&leaf_path).unwrap();
+            }
+            std::fs::remove_dir_all(&stock_path).unwrap();
+
+            // A symlinked `.config` is refused even though the string is the default.
+            std::fs::create_dir_all(fixture.home.join("real-config")).unwrap();
+            std::os::unix::fs::symlink(
+                fixture.home.join("real-config"),
+                fixture.home.join(".config"),
+            )
+            .unwrap();
+            let cli = fixture
+                .cli(&args)
+                .env("XDG_CONFIG_HOME", stock)
+                .output()
+                .unwrap();
+            assert!(cli.status.success());
+            let value: Value = serde_json::from_slice(&cli.stdout).unwrap();
+            // A symlinked `.config` fails in the no-follow walk (ELOOP ->
+            // redirect), which the proposal path reports as the same
+            // DISCOVERY_FAILED class as a present leaf.
+            assert_refused(&value, "a symlinked .config");
         }
 
         #[test]

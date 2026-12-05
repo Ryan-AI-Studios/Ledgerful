@@ -139,11 +139,35 @@ pub(super) fn observe_environment<'a>(
     // Reserve for the bounded process-start environment and native path snapshots.
     const ENVIRONMENT_SCRATCH: usize = 512 * 1024;
     let _environment = reserve(work, ENVIRONMENT_SCRATCH)?;
-    for name in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"] {
+    // `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` name a file the caller can
+    // point anywhere, so they stay refused unconditionally.
+    for name in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
         charge(io, work, 1)?;
         if std::env::var_os(name).is_some() {
             return Err(ReadError::InheritedGitConfig);
         }
+    }
+    // `XDG_CONFIG_HOME` selects the directory the pinned ignore crate reads
+    // `<dir>/git/config` and `<dir>/git/ignore` from. Hosted Linux runners set
+    // it to the documented default, so that exact value is admitted - and only
+    // that value, compared raw with no normalisation or symlink resolution.
+    // The absence proof further down already establishes that both leaves are
+    // absent under `$HOME/.config`, which is the same directory.
+    charge(io, work, 1)?;
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        #[allow(deprecated, reason = "Exact pinned default ignore home selection")]
+        let Some(home) = std::env::home_dir().filter(|home| home.is_absolute()) else {
+            return Err(ReadError::InheritedGitConfig);
+        };
+        let default = home.join(".config");
+        // Raw bytes, not `Path` equality: the latter normalises `.`, repeated
+        // separators and a trailing slash, which would admit spellings that are
+        // not the documented default.
+        let expected = default.as_os_str().as_encoded_bytes();
+        if xdg.as_encoded_bytes() != expected {
+            return Err(ReadError::InheritedGitConfig);
+        }
+        charge(io, work, xdg.len() + expected.len() + 2)?;
     }
     let cwd = std::env::current_dir()?;
     let trusted_bytes = trusted_worktree.as_os_str().as_encoded_bytes();
