@@ -226,7 +226,7 @@ npx when both exist — published npm may lag the engine.
 still require trust/approve prompts (Codex project trust, Claude Code approve,
 VS Code MCP trust). Reload the host after install.
 
-Bare `ledgerful mcp` / `ledgerful mcp serve` still start the stdio server.
+Bare `ledgerful mcp` / `ledgerful mcp serve` still start the stdio server. It accepts newline-delimited JSON-RPC (the MCP stdio transport used by Claude Code and Codex CLI) and legacy `Content-Length` frames, and replies in the framing of each request; see [MCP wire framing](docs/Ledgerful/references/mcp.md#wire-framing).
 
 Manual / npm wrapper (optional):
 

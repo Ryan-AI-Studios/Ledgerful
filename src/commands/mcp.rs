@@ -1,4 +1,6 @@
 #[cfg(feature = "mcp")]
+mod framing;
+#[cfg(feature = "mcp")]
 pub mod install;
 #[cfg(feature = "mcp")]
 pub mod launcher;

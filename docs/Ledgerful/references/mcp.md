@@ -42,6 +42,50 @@ server. Status reports config-file presence only.
 
 Both `ledgerful mcp` and `ledgerful mcp serve` start the same stdio server. Pass the global `-C` option to select the worktree. Initialization, listing tools, and ping need no repository setup. When an existing tool first needs state, it performs the usual legacy migration if applicable. Trusted CLI child tools still follow normal CLI startup.
 
+### Wire framing
+
+The server reads JSON-RPC 2.0 over stdin and writes replies to stdout; stdout carries
+only MCP messages and diagnostics go to stderr. Two framings are accepted, chosen per
+message, and **each reply uses the framing of its request**:
+
+- **Newline-delimited JSON** (the MCP 2025-06-18 stdio transport, used by Claude Code
+  and Codex CLI): one UTF-8 JSON-RPC message per line, terminated by LF or CRLF. Replies
+  are one compact JSON object followed by a single LF.
+- **`Content-Length` frames** (legacy, LSP-style): a header block, a blank line, then
+  exactly the declared number of body bytes. A message is read in this mode when its
+  first line starts with `Content-Length:` or `Content-Type:` (ASCII case-insensitive,
+  optional leading spaces or tabs). Replies are `Content-Length: <bytes>
+
+<json>`
+  with no trailing newline. Any other header after the first line is ignored.
+
+A client may mix both framings in one session. Blank or whitespace-only lines between
+messages are skipped, and end of input between messages ends the server with exit 0.
+
+Limits and errors:
+
+- A JSON line or `Content-Length` body may hold at most 16 MiB; a header block at most
+  16 KiB. Both limits apply while bytes arrive.
+- A complete message that is not valid UTF-8 or not a JSON-RPC request gets a `-32700`
+  "Parse error" reply with `"id": null`, in that message's framing, and the server keeps
+  reading.
+- A message whose boundary cannot be trusted ends the server with exit 1 and an
+  `MCP framing: ...` diagnostic on stderr, without writing to stdout: a line or header
+  block over its limit, a `Content-Length` over 16 MiB, a missing, duplicate or
+  non-numeric `Content-Length` (digits only, no sign), or end of input inside a header
+  block, a body or an unterminated JSON line.
+- A client that sends an extension header (for example `X-Foo:`) **before**
+  `Content-Length` now has that line read as a newline message: it gets a `-32700`
+  reply and the following frame is then read on its own. Put `Content-Length` or
+  `Content-Type` first.
+- A UTF-8 byte-order mark at the start of input is not stripped; the first message then
+  gets `-32700`.
+- Compared with earlier versions: the `Content-Length` value may follow the colon with
+  any spaces or tabs (or none); header lines are never decoded, so a non-UTF-8 extension
+  header is ignored; only spaces, tabs and CR count as blank between messages (a line
+  holding a form feed or other whitespace is read as a message and gets `-32700`); and a
+  line starting with CR before `Content-Length:` is read as a newline message.
+
 ### Manual / npm (optional)
 
 ```bash
@@ -92,7 +136,8 @@ MCP tools). Prefer the CLI for those; use MCP when the host only exposes MCP.
 ```bash
 ledgerful mcp --help
 ledgerful mcp install --help
-# MCP itself is stdio JSON-RPC; list tools via your host's tool-list UI after connect
+# MCP itself is stdio JSON-RPC (newline-delimited or Content-Length framed; see "Wire framing");
+# list tools via your host's tool-list UI after connect
 ```
 
 Default builds include the `mcp` feature. Source builds without `--features mcp` (or without
