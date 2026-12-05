@@ -981,10 +981,17 @@ fn tree_hashes(dir: &Path) -> std::collections::BTreeMap<String, String> {
                 out.insert(rel, "<dir>".to_string());
                 walk(base, &path, out);
             } else if rel.ends_with("-shm") {
-                // The WAL index holds no stored data; any reader (including
-                // the primed reader) may update its read marks. Record only
-                // its presence so creating one is still detected.
-                out.insert(rel, "<shm present>".to_string());
+                // WAL-index header: bytes 100..120 are the five read-mark
+                // slots (aReadMark) and 120..128 the lock bytes (aLock) of
+                // WalCkptInfo. Any reader that opens while another connection
+                // is live may move a read mark; that records no stored data.
+                // Every other byte (both header copies, nBackfill, the hash
+                // tables) must stay identical.
+                let mut bytes = fs::read(&path).unwrap_or_default();
+                if bytes.len() >= 128 {
+                    bytes[100..128].fill(0);
+                }
+                out.insert(rel, blake3::hash(&bytes).to_hex().to_string());
             } else {
                 let bytes = fs::read(&path).unwrap_or_default();
                 out.insert(rel, blake3::hash(&bytes).to_hex().to_string());
