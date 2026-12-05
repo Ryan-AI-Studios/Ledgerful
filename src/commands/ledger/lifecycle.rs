@@ -29,6 +29,28 @@ pub(crate) fn resolve_start_category(input: &str) -> Result<Category> {
     Err(miette::miette!("{}", Category::format_parse_error(input)))
 }
 
+/// Reject an absolute entity before any ledger storage is opened.
+///
+/// A transaction signs a repository-relative entity: commit normalizes the
+/// entity against the real repository root, while verification re-derives it
+/// against a synthetic root (`crypto::derive_entity_normalized`). An absolute
+/// entity can be normalized at commit but cannot be re-derived at verify, so
+/// the entry is signed and then permanently reported as an invalid signature.
+/// The documented form is a repository-relative path, with `.` for the
+/// complete checkout.
+fn reject_absolute_entity(entity: &str) -> Result<()> {
+    let windows_drive = entity.len() >= 2
+        && entity.as_bytes()[0].is_ascii_alphabetic()
+        && entity.as_bytes()[1] == b':';
+    if std::path::Path::new(entity).is_absolute() || windows_drive || entity.starts_with('\\') {
+        return Err(miette::miette!(
+            "entity must be repo-relative, not absolute: '{entity}'. \
+             Use a repository-relative path, or `.` for the whole checkout."
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LedgerCommitGitOptions {
     pub with_git: bool,
@@ -43,6 +65,7 @@ pub fn execute_ledger_start(
     message: &str,
     force: bool,
 ) -> Result<()> {
+    reject_absolute_entity(&entity)?;
     let category = resolve_start_category(category)?;
     let layout = get_layout()?;
     let mut storage = StorageManager::init_with_layout(&layout)?;
@@ -480,6 +503,7 @@ pub fn execute_ledger_atomic(
     reason: &str,
     force: bool,
 ) -> Result<()> {
+    reject_absolute_entity(entity)?;
     let category = resolve_start_category(category)?;
     let layout = get_layout()?;
     let mut storage = StorageManager::init_with_layout(&layout)?;
