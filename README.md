@@ -285,7 +285,7 @@ ledgerful ledger adr --output-dir docs/adr
 Ledgerful stores repo-local state in `.ledgerful/`.
 
 - `.ledgerful/config.toml`: runtime configuration, watch debounce, Ask timeout/context, temporal traversal, hotspot defaults, and ledger settings (enforcement, auto-reconcile, verification gating).
-- `.ledgerful/rules.toml`: policy rules, protected paths, and required verification commands.
+- `.ledgerful/rules.toml`: policy rules, protected paths, and required verification commands. Put `protected_paths` above the first `[section]` header; a list placed under `[global]` or inside the last `[[overrides]]` entry is still honoured, with a warning to move it.
 
 Examples live in [docs/examples/config.toml](docs/examples/config.toml), [docs/examples/rules.toml](docs/examples/rules.toml), and [docs/examples/LEDGERFUL.md](docs/examples/LEDGERFUL.md).
 

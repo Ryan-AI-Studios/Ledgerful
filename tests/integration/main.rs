@@ -151,6 +151,7 @@ mod platform_wsl;
 mod policy_check;
 mod policy_integration;
 mod predictor;
+mod protected_paths_defaults;
 mod qualify_packets;
 mod recovery_boundaries;
 mod repro_w2_extraction;
