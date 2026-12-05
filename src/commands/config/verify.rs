@@ -32,10 +32,16 @@ pub fn execute_config_verify(json: bool, section: Option<&str>, verbose: bool) -
     };
 
     // Verify rules.toml
-    match policy_load::load_rules(&layout) {
-        Ok(_) => {
-            if !json {
+    match policy_load::load_rules_with_warnings(&layout) {
+        Ok((_, warnings)) => {
+            if json {
+                // JSON stdout stays unchanged; warnings go to stderr.
+                policy_load::emit_rules_warnings(layout.rules_file(), &warnings);
+            } else {
                 println!("  ✅ rules.toml is valid");
+                for warning in &warnings {
+                    println!("  ⚠️  {warning}");
+                }
             }
         }
         Err(e) => {

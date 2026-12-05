@@ -4905,3 +4905,64 @@ fn polyglot_python_read__no_rust_consumer__refuses() {
     assert!(!miss.refused, "{:?}", miss.fallback_reason);
     assert_not_embed_refused(&miss);
 }
+
+/// 0615 DoD-4: rules as `load_rules_with_warnings` returns them for a file text.
+fn rules_from_text_0615(text: &str) -> Rules {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+    let layout = crate::state::layout::Layout::new(root);
+    layout.ensure_state_dir().unwrap();
+    fs::write(layout.rules_file(), text).unwrap();
+    crate::policy::load::load_rules_with_warnings(&layout)
+        .unwrap()
+        .0
+}
+
+fn lib_rs_plan_0615(rules: &Rules) -> VerificationPlan {
+    let packet = ImpactPacket {
+        changes: vec![ChangedFile {
+            path: PathBuf::from("src/lib.rs"),
+            status: "Modified".to_string(),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let config = VerifyConfig {
+        prefer_nextest: Some(false),
+        ..Default::default()
+    };
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    build_plan(&packet, rules, &[], &config, &profile, Path::new("."))
+}
+
+#[test]
+fn legacy_default_rules_plan_historical_without_override_commands() {
+    let rules = rules_from_text_0615(crate::policy::defaults::LEGACY_DEFAULT_RULES);
+    let plan = lib_rs_plan_0615(&rules);
+    assert_eq!(plan.source, Some(PlanSource::HistoricalRulesFallback));
+    for bare in ["build", "lint", "test"] {
+        assert!(
+            !plan.steps.iter().any(|s| s.command == bare),
+            "{bare} must not be planned: {:?}",
+            plan.steps
+        );
+    }
+}
+
+#[test]
+fn customized_legacy_override_keeps_its_command() {
+    let custom = format!(
+        "{}\n[[overrides]]\npattern = \"src/**/*.rs\"\nrequired_verifications = [\"cargo check --workspace\"]\n",
+        crate::policy::defaults::LEGACY_DEFAULT_RULES
+    );
+    let rules = rules_from_text_0615(&custom);
+    let plan = lib_rs_plan_0615(&rules);
+    assert_ne!(plan.source, Some(PlanSource::HistoricalRulesFallback));
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.command == "cargo check --workspace"),
+        "custom override command must be planned: {:?}",
+        plan.steps
+    );
+}
