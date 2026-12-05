@@ -6,6 +6,29 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Benchmark RSS tracing (#722, #723, #726):** `bench --rss-trace <path>` appends one JSONL row per counted descendant process per tick (pid, parent, name, RSS, command line), so a peak-RSS reading can be attributed after the run. The flag is diagnostic only, cannot be combined with `--check` or `--compare`, and its path must differ from `--output`; the advisory performance workflow uploads one trace per workload.
+- **Release launch gate (#721):** a Linux archive that cannot start is no longer published. The release workflow runs the launch smoke against the archive intended for publication on Debian 12 and Ubuntu 24.04, and blocks publishing when either stratum fails; an empty stratum or an infrastructure flake is reported rather than silently passing.
+
+### Changed
+
+- **Linux release baseline (#732):** the Linux x86_64 GNU artifact is built inside a digest-pinned Debian 12 image instead of the runner userland, with a pinned `cargo-auditable` and a fail-closed assertion that the binary requires no glibc newer than 2.36. The archive intended for publication must still pass the existing launch and first-init smoke on Debian 12 and Ubuntu 24.04 before publishing (#721).
+- **Release cut preflight (#711):** Gate A used to compare only the version, so a tag placed later on `main` could ship merges that the dated changelog section never described. It now also requires the tagged commit to ship the same tree as the commit that set that version, and prints the commits in between and the differing files.
+- **Packaging floors (#709):** templates are pinned to v0.2.19 and the winget floors are refreshed.
+- **Doctor tool resolution (#726, #728, #729):** a SCIP tool is probed once per process and the probe tree is reaped, and rust-analyzer is resolved through rustup instead of by probing a shim.
+- **Dependencies:** gix 0.84.0 -> 0.90.0 (#619), tree-sitter 0.26.12 -> 0.27.1 (#618), zip 9.7.0 (#698) then 9.8.2 (#713), webbrowser 1.2.7 (#697), the reviewed minor-and-patch group (#713), reviewed Rust maintenance updates (#699), and refreshed workflow action pins (#696).
+- **Internal test and refactor work:** the baseline union-count invariant (#719), extraction entry-point tests (#718), a mid-assessment HEAD-change witness (#717), by-handle case-sensitivity tests (#716), heartbeat diagnostics (#714, #712), and the smoke-workflow comment fix (#727).
+
+### Fixed
+
+- **Proposal discovery on hosted Linux runners (#734):** `XDG_CONFIG_HOME` set to the documented default `$HOME/.config` no longer refuses every proposal. The default is admitted only when both `$HOME/.config/git/config` and `$HOME/.config/git/ignore` are proven absent; `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and every other value, including aliased spellings and an empty value, still refuse with `AMBIENT_GIT_CONFIG_OVERRIDE` and `DISCOVERY_FAILED`, while a present leaf or a symlinked `.config` refuses with `DISCOVERY_FAILED`.
+- **Ledger entities (#733):** `ledger atomic`, `ledger start` and `ledger note` refuse an absolute entity before opening storage, including with `--force`. An absolute entity was signed but could never verify, so the entry was permanently reported as an invalid signature; `dead-code --prune` now stores the repo-relative dot instead of the absolute root.
+- **Test-local definitions (#731):** a `describe` scope no longer confers test-local status, so a closed `test()` inside `describe()` cannot mark a later declaration as test-local.
+- **Web ledger counts (#720):** an unreadable or uncountable ledger reports unknown counts instead of zero, and the daemon SSE payload and its OpenAPI schema carry a `countsKnown` boolean so a consumer can tell an unknown count from a real zero.
+- **Index ignore rules (#715):** the admitted ignore-rule bound counts rules rather than physical lines.
+- **Benchmark RSS attribution (#724, #725, #730):** the per-sample process-tree walk rejects recycled-pid parent edges, compares creation times at 100 ns precision on Windows (other platforms keep the coarser resolution) so a same-second reuse is not merged, and takes a short first sample so a fast workload still records coverage.
+
 ## [0.2.19] - 2026-11-29
 
 ### Added
