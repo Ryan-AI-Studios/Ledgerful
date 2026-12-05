@@ -31,3 +31,15 @@ pub(super) fn dispatch_dependency_evidence(args: &IndexArgs) -> Result<()> {
         args.dependency_scip_file.as_deref(),
     )
 }
+
+/// `index --repair-metadata`: isolated from startup migration, self-timing,
+/// usage metrics and the schema-mismatch prompt (0613).
+pub(super) fn dispatch_repair_metadata(args: &IndexArgs) -> Result<()> {
+    crate::commands::index::repair::run_repair_metadata(
+        crate::commands::index::repair::RepairRequest {
+            dry_run: args.dry_run,
+            yes: args.yes,
+            json: args.json,
+        },
+    )
+}

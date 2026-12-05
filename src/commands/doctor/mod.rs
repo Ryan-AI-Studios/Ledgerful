@@ -28,10 +28,11 @@ pub(crate) use fix::{
 pub use remediation::{
     ContentHashDriftInputs, GraphAgeInputs, GraphIndexHealth, SearchDocsClassification,
     build_graph_content_stale_finding, build_graph_drift_check_failed_finding,
-    build_search_empty_finding, build_sig_pin_finding, build_sig_version_finding,
-    build_surfaces_gated_finding, classify_graph_index_health, classify_search_document_count,
-    graph_content_stale_index_health_line, graph_current_empty_cozo_index_health_line,
-    graph_current_populated_index_health_line, graph_drift_check_failed_index_health_line,
+    build_graph_refresh_required_finding, build_search_empty_finding, build_sig_pin_finding,
+    build_sig_version_finding, build_surfaces_gated_finding, classify_graph_index_health,
+    classify_search_document_count, graph_content_stale_index_health_line,
+    graph_current_empty_cozo_index_health_line, graph_current_populated_index_health_line,
+    graph_drift_check_failed_index_health_line, graph_refresh_required_index_health_line,
     search_empty_index_health_line, search_ok_index_health_line,
 };
 

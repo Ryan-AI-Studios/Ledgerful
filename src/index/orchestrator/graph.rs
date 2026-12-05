@@ -50,6 +50,9 @@ pub fn run_graph_analysis(
     Option<crate::scip::ScipIndexJson>,
 )> {
     let scip_requested = auto_scip || scip_path.is_some();
+    // 0613: the repair generation this build may retire, read before any
+    // graph input (callers that extract first capture it earlier).
+    let observed_marker = indexer.take_graph_marker_snapshot();
     if indexer.cozo().is_none() {
         info!("CozoDB not available, skipping graph analysis (KG/centrality)");
         // SCIP edges live in SQLite only. When main mode deferred SCIP to this
@@ -140,6 +143,19 @@ pub fn run_graph_analysis(
         fast,
     )?;
     let cent_stats = indexer.compute_centrality()?;
+
+    // 0613: a completed Cozo graph build retires the staleness marker left by
+    // `index --repair-metadata` (the no-Cozo early return above keeps it), but
+    // only the generation it observed before reading its inputs: a repair
+    // that committed meanwhile keeps its newer marker.
+    if let Some(generation) = observed_marker
+        && let Err(e) = indexer.storage().get_connection().execute(
+            "DELETE FROM index_metadata WHERE key = 'graph_refresh_required' AND value = ?1",
+            [generation],
+        )
+    {
+        warn!("Could not clear the graph refresh marker: {e}");
+    }
 
     Ok((cent_stats, scip_json))
 }
@@ -235,6 +251,7 @@ pub fn build_kg_native(
 }
 
 #[cfg(test)]
+#[allow(non_snake_case)]
 mod tests {
     use super::*;
     use crate::config::model::Config;
@@ -292,6 +309,140 @@ mod tests {
             "missing SCIP file should report failed; got {:?} msg={:?}",
             scip.status,
             scip.message
+        );
+    }
+
+    fn graph_marker(indexer: &ProjectIndexer) -> Option<String> {
+        indexer
+            .storage()
+            .get_connection()
+            .query_row(
+                "SELECT value FROM index_metadata WHERE key = 'graph_refresh_required'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    fn set_graph_marker(indexer: &ProjectIndexer) {
+        indexer
+            .storage()
+            .get_connection()
+            .execute(
+                "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('graph_refresh_required', '2026-12-05T00:00:00Z')",
+                [],
+            )
+            .expect("set marker");
+    }
+
+    /// 0613 DoD-9: a successful Cozo graph build clears the repair marker;
+    /// without Cozo it stays.
+    #[rstest::rstest]
+    #[case::with_cozo(true)]
+    #[case::without_cozo(false)]
+    fn run_graph_analysis__repair_marker__cleared_only_by_cozo_build(#[case] cozo: bool) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root =
+            camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8 temp path");
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        std::fs::write(
+            root.join("src").join("lib.rs"),
+            "pub fn a() {}
+",
+        )
+        .expect("lib.rs");
+        let layout = Layout::new(&root);
+        let storage = if cozo {
+            layout.ensure_state_dir().expect("state");
+            StorageManager::init_with_layout(&layout).expect("storage")
+        } else {
+            in_memory_storage()
+        };
+        let mut indexer = ProjectIndexer::new(storage, root, Config::default());
+        indexer.full_index().expect("index");
+        set_graph_marker(&indexer);
+
+        run_graph_analysis(
+            &mut indexer,
+            SqliteExtractPolicy::AlreadyRan,
+            false,
+            false,
+            false,
+            None,
+            Some(&layout),
+        )
+        .expect("graph analysis");
+
+        assert_eq!(graph_marker(&indexer).is_none(), cozo);
+        if cozo {
+            indexer.shutdown_storage().expect("shutdown");
+        }
+    }
+
+    /// Round 2 P2: a graph build clears only the marker generation it
+    /// observed before reading its inputs; a newer repair's marker stays.
+    #[test]
+    fn run_graph_analysis__newer_repair_marker__not_cleared() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root =
+            camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8 temp path");
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        std::fs::write(root.join("src").join("lib.rs"), "pub fn a() {}\n").expect("lib.rs");
+        let layout = Layout::new(&root);
+        layout.ensure_state_dir().expect("state");
+        let storage = StorageManager::init_with_layout(&layout).expect("storage");
+        let mut indexer = ProjectIndexer::new(storage, root, Config::default());
+        indexer.full_index().expect("index");
+        // The build observed generation A; a repair then committed generation B.
+        indexer.set_graph_marker_snapshot(Some("2026-12-05T00:00:00Z".to_string()));
+        indexer
+            .storage()
+            .get_connection()
+            .execute(
+                "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('graph_refresh_required', '2026-12-05T09:00:00Z')",
+                [],
+            )
+            .expect("newer marker");
+
+        run_graph_analysis(
+            &mut indexer,
+            SqliteExtractPolicy::AlreadyRan,
+            false,
+            false,
+            false,
+            None,
+            Some(&layout),
+        )
+        .expect("graph analysis");
+
+        assert_eq!(
+            graph_marker(&indexer).as_deref(),
+            Some("2026-12-05T09:00:00Z"),
+            "the newer repair marker must survive"
+        );
+        indexer.shutdown_storage().expect("shutdown");
+    }
+
+    /// 0613 DoD-9: plain indexing (`store_index_metadata`) keeps the marker.
+    #[test]
+    fn store_index_metadata__repair_marker__survives() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root =
+            camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8 temp path");
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        std::fs::write(
+            root.join("src").join("lib.rs"),
+            "pub fn a() {}
+",
+        )
+        .expect("lib.rs");
+        let mut indexer = ProjectIndexer::new(in_memory_storage(), root, Config::default());
+        set_graph_marker(&indexer);
+        indexer.full_index().expect("full index");
+        indexer.incremental_index().expect("incremental index");
+        assert_eq!(
+            graph_marker(&indexer).as_deref(),
+            Some("2026-12-05T00:00:00Z")
         );
     }
 

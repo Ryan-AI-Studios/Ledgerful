@@ -96,6 +96,15 @@ pub fn run_with(cli: Cli) -> Result<()> {
     {
         return index::dispatch_dependency_evidence(args);
     }
+    // Repair must not write before its verified backup (or at all in a
+    // preview): bypass startup migration, telemetry and the schema prompt.
+    // `--semantic-dry-run` keeps its documented precedence over every mode.
+    if let Commands::Index(args) = &cli.command
+        && args.repair_metadata
+        && args.semantic_dry_run.is_none()
+    {
+        return index::dispatch_repair_metadata(args);
+    }
     // Architecture reads existing state even when ordinary startup would migrate it.
     if let Commands::Architecture { command } = cli.command {
         return dispatch_architecture(command, false, proposal_cwd);

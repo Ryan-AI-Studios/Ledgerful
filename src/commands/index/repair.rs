@@ -1,13 +1,18 @@
+use super::repair_publish::{PublishOptions, open_no_write_reader, run_repair_pipeline};
 use crate::config::model::Config;
-use crate::index::ProjectIndexer;
 use crate::index::staleness::{
     EmptyIndexReason, FreshnessSource, IndexFreshnessAssessment, IndexFreshnessState,
     assess_index_freshness, is_non_interactive,
 };
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
-use miette::{IntoDiagnostic, Result};
+use miette::{IntoDiagnostic, Result, miette};
 use serde::Serialize;
+use std::path::Path;
+
+/// Confirmation text (decision D7, verbatim). Printed before a `--yes` or
+/// non-interactive human run so the promise is visible either way.
+pub(crate) const REPAIR_CONFIRM_PROMPT: &str = "Rebuild the repository index and save a verified backup of the current database? Ledger entries, history, and baselines will be preserved.";
 
 const PREVIEW_KIND: &str = "indexRepairPreview";
 const PROPOSED_FORCE_FULL_INDEX: &str = "force full index";
@@ -84,16 +89,99 @@ fn repair_preview_json(assessment: &IndexFreshnessAssessment) -> IndexRepairPrev
     }
 }
 
-pub(crate) fn execute_repair_metadata(
+/// What the repair rebuilds, clears, and preserves, with the command that
+/// restores each cleared surface (human executed path only).
+pub(crate) fn repair_scope_notice() -> String {
+    [
+        "Rebuilt now: project files, symbols, file bindings, index metadata.",
+        "Cleared until restored (use the incremental commands below: a full `ledgerful index` currently fails while CI history exists):",
+        "  - docs, topology, call edges, routes, data models, observability patterns, test mapping, CI gates, env, centrality (cleared) and the knowledge graph (not rebuilt; it still reflects the index before the repair): run `ledgerful index --incremental --analyze-graph`",
+        "  - SCIP records: run `ledgerful index --incremental --auto-scip` or `ledgerful index --incremental --scip <PATH>`",
+        "Preserved: ledger transactions and entries, signatures and chain head, snapshots, verification history, baselines, change evidence, config and registration, usage and timing data, embeddings, doc chunks, contract endpoints, deploy manifests, CI history and the file records it references.",
+    ]
+    .join("
+")
+}
+
+/// Flags of one `index --repair-metadata` invocation.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RepairRequest {
+    pub dry_run: bool,
+    pub yes: bool,
+    pub json: bool,
+}
+
+/// Isolated CLI entry: resolves layout and config (both read-only) and runs
+/// the repair without any startup migration, telemetry, or write-mode open.
+pub(crate) fn run_repair_metadata(request: RepairRequest) -> Result<()> {
+    let layout = crate::commands::helpers::get_layout()?;
+    let config = crate::config::load::load_config(&layout).unwrap_or_else(|err| {
+        tracing::warn!("Failed to load config: {err}. Using defaults.");
+        Config::default()
+    });
+    run_repair_metadata_in(&layout, &config, request)
+}
+
+/// Repair against an already resolved layout (library callers, tests).
+pub(crate) fn run_repair_metadata_in(
     layout: &Layout,
-    storage: StorageManager,
     config: &Config,
-    dry_run: bool,
-    yes: bool,
-    json: bool,
+    request: RepairRequest,
 ) -> Result<()> {
-    let threshold = config.index.stale_threshold_days;
-    let assessment = assess_index_freshness(&storage, threshold);
+    run_repair_with_options(layout, config, request, &PublishOptions::default())
+}
+
+fn missing_db_error(db: &camino::Utf8Path) -> miette::Report {
+    miette!(
+        "No Ledgerful database at {db}; nothing to repair. Run `ledgerful index` to create the index."
+    )
+}
+
+/// Exact schema check: older and newer databases both refuse, no prompt.
+fn check_schema_version(conn: &rusqlite::Connection) -> Result<()> {
+    let found: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| miette!("Could not read the database schema version: {e}"))?;
+    let expected = crate::state::migrations::get_migrations_count();
+    let expected_i64 = i64::try_from(expected).into_diagnostic()?;
+    if found < expected_i64 {
+        return Err(miette!(
+            "Database schema v{found} is older than this binary (v{expected}). Run `ledgerful update --migrate`, then retry."
+        ));
+    }
+    if found > expected_i64 {
+        return Err(miette!(
+            "Database schema v{found} is newer than this binary (v{expected}); upgrade ledgerful."
+        ));
+    }
+    Ok(())
+}
+
+/// Open the live database for the preview and the refusal checks without
+/// writing anything (see [`open_no_write_reader`]).
+fn open_preview_reader(db: &Path) -> Result<rusqlite::Connection> {
+    open_no_write_reader(db, std::time::Duration::from_millis(5000)).map(|reader| reader.conn)
+}
+
+fn run_repair_with_options(
+    layout: &Layout,
+    config: &Config,
+    request: RepairRequest,
+    opts: &PublishOptions,
+) -> Result<()> {
+    let RepairRequest { dry_run, yes, json } = request;
+    let db_path = layout.state_subdir().join("ledger.db");
+    if !db_path.as_std_path().is_file() {
+        return Err(missing_db_error(&db_path));
+    }
+
+    // No-write, SQLite-only assessment; dropped before any write.
+    let assessment = {
+        let conn = open_preview_reader(db_path.as_std_path())?;
+        check_schema_version(&conn)?;
+        let storage = StorageManager::from_read_only_connection(conn, layout);
+        assess_index_freshness(&storage, config.index.stale_threshold_days)
+    };
 
     if json && dry_run {
         let preview = repair_preview_json(&assessment);
@@ -128,73 +216,68 @@ pub(crate) fn execute_repair_metadata(
     }
 
     if !yes && !is_non_interactive() {
-        let ans = inquire::Confirm::new(
-            "Are you sure you want to repair metadata and rebuild the index?",
-        )
-        .with_default(false)
-        .prompt()
-        .unwrap_or(false);
+        if !json {
+            println!("{}", repair_scope_notice());
+        }
+        let ans = inquire::Confirm::new(REPAIR_CONFIRM_PROMPT)
+            .with_default(false)
+            .prompt()
+            .unwrap_or(false);
         if !ans {
             if !json {
                 println!("Aborted.");
             }
             return Ok(());
         }
+    } else if !json {
+        println!("{REPAIR_CONFIRM_PROMPT}");
+        println!("{}", repair_scope_notice());
     }
 
     if !json {
-        println!("Repairing metadata (forcing full index pass)...");
+        println!("Repairing metadata (staged full index pass)...");
     }
 
-    let db_path = layout.state_subdir().join("ledger.db");
-    let cozo_path = layout.state_subdir().join("ledger.cozo");
-    let shadow_db_path = layout.state_subdir().join("ledger_shadow.db");
-    let shadow_cozo_path = layout.state_subdir().join("ledger_shadow.cozo");
-
-    // Ensure clean shadow state
-    let _ = std::fs::remove_file(&shadow_db_path);
-    let _ = std::fs::remove_dir_all(&shadow_cozo_path);
-    let _ = std::fs::remove_file(&shadow_cozo_path);
-
-    let shadow_storage = StorageManager::init(shadow_db_path.as_std_path())?;
-    let mut indexer = ProjectIndexer::new(shadow_storage, layout.root.clone(), config.clone());
-
-    match indexer.full_index() {
-        Ok(_) => {
-            // Drop indexer to release file locks before renaming
-            drop(indexer);
-            drop(storage);
-
-            // Promote shadow DB
-            std::fs::rename(&shadow_db_path, &db_path).into_diagnostic()?;
-            if shadow_cozo_path.exists() {
-                let _ = std::fs::remove_dir_all(&cozo_path);
-                let _ = std::fs::remove_file(&cozo_path);
-                std::fs::rename(&shadow_cozo_path, &cozo_path).into_diagnostic()?;
-            }
-
-            if !json {
-                println!("Repair successful.");
-            }
-            Ok(())
-        }
-        Err(e) => {
-            drop(indexer);
-            let _ = std::fs::remove_file(&shadow_db_path);
-            let _ = std::fs::remove_dir_all(&shadow_cozo_path);
-            let _ = std::fs::remove_file(&shadow_cozo_path);
-            if !json {
-                eprintln!("Repair failed: {}. Rollback successful.", e);
-            }
-            Err(e)
-        }
+    let outcome = run_repair_pipeline(layout, config, opts)?;
+    for warning in &outcome.warnings {
+        eprintln!("warning: {warning}");
     }
+    if !json {
+        let r = &outcome.report;
+        println!(
+            "Rebuilt {} files, {} symbols, {} file bindings; kept {} historical file records ({} marked deleted).",
+            r.files,
+            r.symbols,
+            r.bindings,
+            r.kept_referenced + r.tombstoned,
+            r.tombstoned
+        );
+        println!("Repair successful. Backup: {}", outcome.backup.display());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
+    use super::super::repair_publish::sqlite_file_uri;
     use super::*;
+
+    #[rstest::rstest]
+    #[case::drive(
+        r"C:\dev\repo\.ledgerful\state\ledger.db",
+        "file:///C:/dev/repo/.ledgerful/state/ledger.db"
+    )]
+    #[case::verbatim_prefix(r"\\?\C:\dev\ledger.db", "file:///C:/dev/ledger.db")]
+    #[case::space_and_percent(
+        r"C:\my repo\100%\ledger.db",
+        "file:///C:/my%20repo/100%25/ledger.db"
+    )]
+    #[case::posix("/home/u/repo/ledger.db", "file:///home/u/repo/ledger.db")]
+    #[case::query_chars("/tmp/a?b#c&d/ledger.db", "file:///tmp/a%3Fb%23c%26d/ledger.db")]
+    fn sqlite_file_uri__encodes_paths(#[case] path: &str, #[case] expected: &str) {
+        assert_eq!(sqlite_file_uri(Path::new(path)).expect("uri"), expected);
+    }
 
     fn sample_assessment() -> IndexFreshnessAssessment {
         IndexFreshnessAssessment {
@@ -210,6 +293,49 @@ mod tests {
             source: FreshnessSource::RepositoryMetadata,
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn repair_confirm_prompt__is_d7_sentence() {
+        assert_eq!(
+            REPAIR_CONFIRM_PROMPT,
+            "Rebuild the repository index and save a verified backup of the current database? Ledger entries, history, and baselines will be preserved."
+        );
+    }
+
+    /// Full-mode index commands fail while CI history exists (pre-existing);
+    /// the notice must not prescribe them.
+    #[rstest::rstest]
+    #[case::plain_index("run `ledgerful index`")]
+    #[case::full_analyze_graph("`ledgerful index --analyze-graph`")]
+    #[case::full_auto_scip("`ledgerful index --auto-scip`")]
+    #[case::full_scip("`ledgerful index --scip <PATH>`")]
+    fn repair_scope_notice__never_prescribes_full_mode(#[case] full_mode: &str) {
+        let notice = repair_scope_notice();
+        assert!(!notice.contains(full_mode), "{notice}");
+    }
+
+    #[test]
+    fn repair_scope_notice__names_only_history_safe_restore_commands() {
+        let notice = repair_scope_notice();
+        assert!(
+            notice.contains("run `ledgerful index --incremental --analyze-graph`"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("`ledgerful index --incremental --auto-scip`")
+                && notice.contains("`ledgerful index --incremental --scip <PATH>`"),
+            "{notice}"
+        );
+
+        assert!(
+            notice.contains("Preserved: ledger transactions"),
+            "{notice}"
+        );
+        assert!(
+            !notice.to_ascii_lowercase().contains("re-enrich"),
+            "must not claim full re-enrichment: {notice}"
+        );
     }
 
     #[test]

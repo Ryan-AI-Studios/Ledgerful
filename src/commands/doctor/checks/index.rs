@@ -2,9 +2,10 @@ use crate::commands::doctor::finding::{DoctorCategory, DoctorFinding};
 use crate::commands::doctor::remediation::{
     ContentHashDriftInputs, GraphAgeInputs, GraphIndexHealth, SearchDocsClassification,
     build_graph_content_stale_finding, build_graph_drift_check_failed_finding,
-    build_search_empty_finding, classify_graph_index_health, classify_search_document_count,
-    graph_content_stale_index_health_line, graph_current_empty_cozo_index_health_line,
-    graph_current_populated_index_health_line, graph_drift_check_failed_index_health_line,
+    build_graph_refresh_required_finding, build_search_empty_finding, classify_graph_index_health,
+    classify_search_document_count, graph_content_stale_index_health_line,
+    graph_current_empty_cozo_index_health_line, graph_current_populated_index_health_line,
+    graph_drift_check_failed_index_health_line, graph_refresh_required_index_health_line,
     search_empty_index_health_line, search_ok_index_health_line,
 };
 use crate::output::human::DoctorReport;
@@ -158,11 +159,21 @@ pub(crate) fn collect_index_findings(
     } else {
         None
     };
+    // 0613: `index --repair-metadata` leaves this marker until a Cozo graph build.
+    let graph_refresh_required: Option<String> = storage
+        .get_connection()
+        .query_row(
+            "SELECT value FROM index_metadata WHERE key = 'graph_refresh_required'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
     let graph_health = classify_graph_index_health(
         age_inputs.as_ref(),
         drift_for_classify,
         total_nodes,
         total_edges,
+        graph_refresh_required.as_deref(),
     );
     match graph_health {
         GraphIndexHealth::AgeEmpty => {
@@ -197,6 +208,12 @@ pub(crate) fn collect_index_findings(
             report
                 .index_health
                 .push(graph_current_populated_index_health_line().to_string());
+        }
+        GraphIndexHealth::RefreshRequiredAfterRepair { repaired_at } => {
+            findings.push(build_graph_refresh_required_finding(&repaired_at));
+            report
+                .index_health
+                .push(graph_refresh_required_index_health_line().to_string());
         }
         GraphIndexHealth::CurrentEmptyCozo => {
             report

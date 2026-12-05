@@ -196,6 +196,9 @@ pub enum GraphIndexHealth {
     CurrentPopulated,
     /// Age-fresh + content-clean + Cozo empty/None counts → analyze-graph Current hint.
     CurrentEmptyCozo,
+    /// Age-fresh + content-clean, but `index --repair-metadata` rebuilt the
+    /// SQLite index after the last graph build → `graph-refresh-required` (0613).
+    RefreshRequiredAfterRepair { repaired_at: String },
 }
 
 /// Classify doctor Graph Index Health from pure inputs (0126-style).
@@ -208,11 +211,16 @@ pub enum GraphIndexHealth {
 /// - `Ok(dirty)` → ContentStale
 /// - `Ok(clean)` → CurrentPopulated / CurrentEmptyCozo by `total_nodes`/`total_edges`
 /// - `Err` → DriftCheckFailed with display truncated to 80 chars
+///
+/// When age and content are clean and `graph_refresh_required` (the
+/// `index_metadata` marker written by `index --repair-metadata`) is present,
+/// return RefreshRequiredAfterRepair instead of a Current variant.
 pub fn classify_graph_index_health(
     age: Option<&GraphAgeInputs>,
     drift: Option<Result<ContentHashDriftInputs, String>>,
     total_nodes: i64,
     total_edges: i64,
+    graph_refresh_required: Option<&str>,
 ) -> GraphIndexHealth {
     if let Some(age) = age {
         if age.is_missing {
@@ -231,6 +239,11 @@ pub fn classify_graph_index_health(
             truncated_err: e.chars().take(80).collect(),
         },
         Some(Ok(_)) | None => {
+            if let Some(repaired_at) = graph_refresh_required {
+                return GraphIndexHealth::RefreshRequiredAfterRepair {
+                    repaired_at: repaired_at.to_string(),
+                };
+            }
             if total_nodes == 0 && total_edges == 0 {
                 GraphIndexHealth::CurrentEmptyCozo
             } else {
@@ -266,6 +279,31 @@ ledgerful doctor --json"
 /// Human Index Health line for content-hash drift. Must **not** contain bare success `Current`.
 pub fn graph_content_stale_index_health_line(n: usize) -> String {
     format!("Graph state: Content-stale ({n} files) - run 'ledgerful index --incremental'")
+}
+
+/// Build `graph-refresh-required` after `index --repair-metadata` (0613).
+///
+/// The repair rebuilds the SQLite index but never writes the Cozo graph. The
+/// marker means "the graph has not been rebuilt from the repaired index since
+/// the repair"; `index --incremental --analyze-graph` rebuilds it (upserts
+/// only: records for removed files are not pruned, pre-existing behaviour).
+/// The full-mode `index --analyze-graph` is not prescribed: its full clear
+/// fails while CI history references file records (pre-existing).
+/// Severity Warn / Index — does **not** flip `readyForPublish`.
+pub fn build_graph_refresh_required_finding(repaired_at: &str) -> DoctorFinding {
+    DoctorFinding::warn(
+        "graph-refresh-required",
+        DoctorCategory::Index,
+        format!(
+            "Graph state: not rebuilt since the index repair at {repaired_at}; run `ledgerful index --incremental --analyze-graph`"
+        ),
+    )
+    .with_remediation("ledgerful index --incremental --analyze-graph".to_string())
+}
+
+/// Human Index Health line after a repair. Must **not** claim `Current`.
+pub fn graph_refresh_required_index_health_line() -> &'static str {
+    "Graph state: Refresh required after repair - run 'ledgerful index --incremental --analyze-graph'"
 }
 
 /// Build `graph-drift-check-failed` when the content-hash walk errors.
@@ -555,7 +593,7 @@ mod tests {
 
     #[test]
     fn classify_graph_dirty_is_content_stale_health_no_current() {
-        let h = classify_graph_index_health(None, Some(Ok(dirty_drift(7))), 100, 200);
+        let h = classify_graph_index_health(None, Some(Ok(dirty_drift(7))), 100, 200, None);
         assert_eq!(h, GraphIndexHealth::ContentStale { n: 7 });
         let f = build_graph_content_stale_finding(7);
         assert_eq!(f.code, "graph-content-stale");
@@ -582,7 +620,7 @@ mod tests {
 
     #[test]
     fn classify_graph_clean_populated_is_current_no_content_stale() {
-        let h = classify_graph_index_health(None, Some(Ok(clean_drift())), 10, 20);
+        let h = classify_graph_index_health(None, Some(Ok(clean_drift())), 10, 20, None);
         assert_eq!(h, GraphIndexHealth::CurrentPopulated);
         assert!(
             !matches!(h, GraphIndexHealth::ContentStale { .. }),
@@ -594,7 +632,7 @@ mod tests {
 
     #[test]
     fn classify_graph_clean_zero_nodes_edges_is_analyze_graph_current() {
-        let h = classify_graph_index_health(None, Some(Ok(clean_drift())), 0, 0);
+        let h = classify_graph_index_health(None, Some(Ok(clean_drift())), 0, 0, None);
         assert_eq!(h, GraphIndexHealth::CurrentEmptyCozo);
         let line = graph_current_empty_cozo_index_health_line();
         assert!(line.contains("Current"));
@@ -605,10 +643,63 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
+    fn classify_graph__repair_marker_with_populated_cozo__refresh_required() {
+        let h = classify_graph_index_health(
+            None,
+            Some(Ok(clean_drift())),
+            10,
+            20,
+            Some("2026-12-05T00:00:00Z"),
+        );
+        assert_eq!(
+            h,
+            GraphIndexHealth::RefreshRequiredAfterRepair {
+                repaired_at: "2026-12-05T00:00:00Z".to_string()
+            }
+        );
+        let f = build_graph_refresh_required_finding("2026-12-05T00:00:00Z");
+        assert_eq!(f.code, "graph-refresh-required");
+        assert_eq!(f.severity, DoctorSeverity::Warn);
+        assert_eq!(f.category, DoctorCategory::Index);
+        assert!(
+            f.message
+                .contains("ledgerful index --incremental --analyze-graph"),
+            "{}",
+            f.message
+        );
+        assert!(f.message.contains("2026-12-05T00:00:00Z"), "{}", f.message);
+        assert!(!graph_refresh_required_index_health_line().contains("Current"));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn classify_graph__repair_marker__age_and_content_variants_still_win() {
+        let marker = Some("2026-12-05T00:00:00Z");
+        let age = age_stale(4);
+        assert_eq!(
+            classify_graph_index_health(Some(&age), None, 10, 20, marker),
+            GraphIndexHealth::AgeStale { stale_files: 4 }
+        );
+        assert_eq!(
+            classify_graph_index_health(Some(&age_missing()), None, 0, 0, marker),
+            GraphIndexHealth::AgeEmpty
+        );
+        assert_eq!(
+            classify_graph_index_health(None, Some(Ok(dirty_drift(2))), 10, 20, marker),
+            GraphIndexHealth::ContentStale { n: 2 }
+        );
+        assert!(matches!(
+            classify_graph_index_health(None, Some(Err("boom".into())), 10, 20, marker),
+            GraphIndexHealth::DriftCheckFailed { .. }
+        ));
+    }
+
+    #[test]
     fn classify_graph_age_stale_ignores_would_be_dirty_drift() {
         // Age Some → STOP; even if drift would be dirty, only AgeStale.
         let age = age_stale(42);
-        let h = classify_graph_index_health(Some(&age), Some(Ok(dirty_drift(99))), 0, 0);
+        let h = classify_graph_index_health(Some(&age), Some(Ok(dirty_drift(99))), 0, 0, None);
         assert_eq!(h, GraphIndexHealth::AgeStale { stale_files: 42 });
         assert!(
             !matches!(h, GraphIndexHealth::ContentStale { .. }),
@@ -619,7 +710,7 @@ mod tests {
     #[test]
     fn classify_graph_never_indexed_is_age_empty_only() {
         let age = age_missing();
-        let h = classify_graph_index_health(Some(&age), Some(Ok(dirty_drift(5))), 0, 0);
+        let h = classify_graph_index_health(Some(&age), Some(Ok(dirty_drift(5))), 0, 0, None);
         assert_eq!(h, GraphIndexHealth::AgeEmpty);
         assert!(
             !matches!(h, GraphIndexHealth::ContentStale { .. }),
@@ -631,7 +722,8 @@ mod tests {
     fn classify_graph_age_stop_unchanged_when_drift_would_fail() {
         // DoD-3: age STOP still wins; drift Err is not evaluated.
         let age = age_stale(3);
-        let h = classify_graph_index_health(Some(&age), Some(Err("io exploded".into())), 0, 0);
+        let h =
+            classify_graph_index_health(Some(&age), Some(Err("io exploded".into())), 0, 0, None);
         assert_eq!(h, GraphIndexHealth::AgeStale { stale_files: 3 });
         assert!(
             !matches!(h, GraphIndexHealth::DriftCheckFailed { .. }),
@@ -649,7 +741,7 @@ mod tests {
     #[test]
     fn classify_graph_drift_err_truncates_to_80_chars() {
         let long = "x".repeat(200);
-        let h = classify_graph_index_health(None, Some(Err(long.clone())), 1, 1);
+        let h = classify_graph_index_health(None, Some(Err(long.clone())), 1, 1, None);
         match h {
             GraphIndexHealth::DriftCheckFailed { truncated_err } => {
                 assert!(
@@ -740,7 +832,7 @@ mod tests {
     #[test]
     fn content_stale_wins_over_empty_cozo_counts() {
         // Dirty drift must not fall through to analyze-graph Current even when Cozo empty.
-        let h = classify_graph_index_health(None, Some(Ok(dirty_drift(1))), 0, 0);
+        let h = classify_graph_index_health(None, Some(Ok(dirty_drift(1))), 0, 0, None);
         assert_eq!(h, GraphIndexHealth::ContentStale { n: 1 });
         let line = graph_content_stale_index_health_line(1);
         assert!(!line.contains("Current"));
