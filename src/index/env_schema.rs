@@ -786,55 +786,68 @@ struct EnvReferenceRow {
     line_start: Option<i64>,
 }
 
+/// `.env.example` declarations parsed outside the write lock (0620, D22);
+/// `None` when the file does not exist.
+pub(crate) struct EnvSchemaInputs {
+    example: Option<Vec<EnvDeclaration>>,
+}
+
 impl<'a> EnvSchemaIndexer<'a> {
     pub fn new(storage: &'a StorageManager, repo_path: std::path::PathBuf) -> Self {
         Self { storage, repo_path }
     }
 
     pub fn extract(&self) -> Result<EnvSchemaStats> {
+        let inputs = self.read_inputs()?;
+        self.write(inputs)
+    }
+
+    /// Reads and parses `.env.example` before any lock is taken (0620, D22).
+    pub(crate) fn read_inputs(&self) -> Result<EnvSchemaInputs> {
+        let example_path = self.repo_path.join(".env.example");
+        let example = if example_path.exists() {
+            let content =
+                crate::util::fs::read_to_string_with_encoding(&example_path).into_diagnostic()?;
+            Some(EnvSchemaExtractor::extract_from_dotenv(&content))
+        } else {
+            None
+        };
+        Ok(EnvSchemaInputs { example })
+    }
+
+    /// One `IMMEDIATE` transaction (0620, D22): resolves or creates the exact
+    /// `.env.example` record (a new one takes an allocator id, so it can never
+    /// reuse an id CI history references), replaces its declarations, then
+    /// runs the reference loop.
+    pub(crate) fn write(&self, inputs: EnvSchemaInputs) -> Result<EnvSchemaStats> {
         let now = chrono::Utc::now().to_rfc3339();
         let conn = self.storage.get_connection();
 
         // Use a transaction for atomic replacement (Phase 3)
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| miette::miette!("Failed to start transaction: {}", e))?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| miette::miette!("Failed to start transaction: {}", e))?;
 
-        // 1. Resolve .env.example file ID if it exists
-        let example_file_id: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM project_files WHERE file_path = '.env.example' OR file_path = '.env.dist'",
-                [],
-                |row| row.get(0),
-            )
-            .ok();
-
-        // 2. Extract declarations from .env.example
+        // 1-2. Declarations from .env.example, under its exact record.
         let mut decls = Vec::new();
         let mut dotenv_count = 0;
-        let example_path = self.repo_path.join(".env.example");
-        if example_path.exists() {
-            let content =
-                crate::util::fs::read_to_string_with_encoding(&example_path).into_diagnostic()?;
-            let file_decls = EnvSchemaExtractor::extract_from_dotenv(&content);
+        if let Some(file_decls) = inputs.example {
             dotenv_count = file_decls.len();
 
-            let file_id = if let Some(id) = example_file_id {
-                id
-            } else {
-                // Ensure .env.example is in project_files to satisfy FK constraints
-                tx.execute(
-                    "INSERT OR IGNORE INTO project_files (file_path, language, last_indexed_at) \
-                     VALUES (?1, ?2, ?3)",
-                    rusqlite::params![".env.example", "Dotenv", now],
-                )
-                .into_diagnostic()?;
-                tx.query_row(
-                    "SELECT id FROM project_files WHERE file_path = '.env.example'",
-                    [],
-                    |row| row.get(0),
-                )
-                .into_diagnostic()?
+            let file_id = match crate::index::rows::find_file_id_by_exact_path(&tx, ".env.example")?
+            {
+                Some(id) => id,
+                None => {
+                    // Ensure .env.example is in project_files to satisfy FK constraints
+                    let id = crate::index::rows::FileIdAllocator::begin(&tx)?.allocate()?;
+                    tx.execute(
+                        "INSERT INTO project_files (id, file_path, language, last_indexed_at) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![id, ".env.example", "Dotenv", now],
+                    )
+                    .into_diagnostic()?;
+                    id
+                }
             };
 
             // Clear existing declarations for this file ID to ensure idempotency

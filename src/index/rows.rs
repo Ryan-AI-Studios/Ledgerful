@@ -1,8 +1,301 @@
 use crate::index::bindings::{FileBinding, sort_bindings};
 use crate::index::types::{ProjectFile, ProjectSymbol};
-use miette::{IntoDiagnostic, Result};
-use rusqlite::Connection;
+use miette::{IntoDiagnostic, Result, miette};
+use rusqlite::{Connection, OptionalExtension};
 
+/// The one source of new `project_files` ids for every production writer
+/// (0620, decision D7).
+///
+/// SQLite's implicit `max(rowid) + 1` could hand a file id that CI outcome
+/// history still references (even one whose record is already gone) to an
+/// unrelated file. The allocator instead starts above
+/// `max(MAX(project_files.id), MAX(ci_outcome_history.ci_file_id))`, read
+/// once inside the caller's transaction. The caller must hold a write
+/// transaction (`BEGIN IMMEDIATE`) so no other writer can commit between the
+/// floor read and its inserts; [`FileIdAllocator::begin`] can only check that
+/// *a* transaction is open.
+#[derive(Debug)]
+pub struct FileIdAllocator {
+    /// Highest id in use or referenced when the allocator began.
+    floor: i64,
+    /// Next id to hand out; `None` once the id space is exhausted.
+    next: Option<i64>,
+}
+
+impl FileIdAllocator {
+    /// Reads the id floor on `conn`, which must be inside a transaction.
+    pub fn begin(conn: &Connection) -> Result<Self> {
+        if conn.is_autocommit() {
+            return Err(miette!(
+                "project_files ids can only be allocated inside a write transaction"
+            ));
+        }
+        let floor = file_id_floor(conn)?;
+        Ok(Self {
+            floor,
+            next: floor.checked_add(1),
+        })
+    }
+
+    /// The next id. Fails cleanly (nothing written) when none is left.
+    pub fn allocate(&mut self) -> Result<i64> {
+        let id = self.next.ok_or_else(|| {
+            miette!(
+                "project_files id space is exhausted (highest id in use or referenced by CI history: {}). \
+                 No file record was written.",
+                self.floor
+            )
+        })?;
+        self.next = id.checked_add(1);
+        Ok(id)
+    }
+}
+
+/// `max(MAX(project_files.id), MAX(ci_outcome_history.ci_file_id))`; the
+/// history term only when that table exists (hand-made test schemas).
+fn file_id_floor(conn: &Connection) -> Result<i64> {
+    let files: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM main.project_files",
+            [],
+            |r| r.get(0),
+        )
+        .into_diagnostic()?;
+    let has_history: bool = conn
+        .query_row(
+            // Identifiers match case-insensitively, as SQLite resolves them
+            // (a `CI_OUTCOME_HISTORY` table is the history table).
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master \
+             WHERE type = 'table' AND name = 'ci_outcome_history' COLLATE NOCASE)",
+            [],
+            |r| r.get(0),
+        )
+        .into_diagnostic()?;
+    let history: i64 = if has_history {
+        conn.query_row(
+            "SELECT COALESCE(MAX(ci_file_id), 0) FROM main.ci_outcome_history",
+            [],
+            |r| r.get(0),
+        )
+        .into_diagnostic()?
+    } else {
+        0
+    };
+    Ok(files.max(history))
+}
+
+/// Insert a new file record with an explicit (allocated) id.
+pub fn insert_file_row_with_id(conn: &Connection, id: i64, pf: &ProjectFile) -> Result<()> {
+    conn.execute(
+        "INSERT INTO project_files (id, file_path, language, content_hash, git_blob_oid, file_size, mtime_ns, parser_version, parse_status, last_indexed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        rusqlite::params![
+            id,
+            pf.file_path,
+            pf.language,
+            pf.content_hash,
+            pf.git_blob_oid,
+            pf.file_size,
+            pf.mtime_ns,
+            pf.parser_version,
+            pf.parse_status,
+            pf.last_indexed_at
+        ],
+    )
+    .into_diagnostic()?;
+    Ok(())
+}
+
+/// Full-index adoption (0620 §3.2): rewrite the existing record `id` with the
+/// fresh values, the `/`-normalized path, and the three enrichment columns
+/// reset, so it equals a freshly inserted record. Exactly one row must change.
+pub fn adopt_file_row(conn: &Connection, id: i64, pf: &ProjectFile) -> Result<()> {
+    let changed = conn
+        .execute(
+            "UPDATE project_files SET file_path = ?2, language = ?3, content_hash = ?4, git_blob_oid = ?5, \
+             file_size = ?6, mtime_ns = ?7, parser_version = ?8, parse_status = ?9, last_indexed_at = ?10, \
+             service_name = NULL, last_touched_at = NULL, last_contributor = NULL WHERE id = ?1",
+            rusqlite::params![
+                id,
+                pf.file_path.replace('\\', "/"),
+                pf.language,
+                pf.content_hash,
+                pf.git_blob_oid,
+                pf.file_size,
+                pf.mtime_ns,
+                pf.parser_version,
+                pf.parse_status,
+                pf.last_indexed_at
+            ],
+        )
+        .into_diagnostic()?;
+    if changed != 1 {
+        return Err(miette!(
+            "Could not adopt file record {id} for {}: {changed} rows matched",
+            pf.file_path
+        ));
+    }
+    Ok(())
+}
+
+/// Incremental and watch write of one file record (0620 §3.2a): the existing
+/// record for `pf.file_path` is updated with exactly the column set of the old
+/// `ON CONFLICT(file_path) DO UPDATE` (the enrichment columns are kept);
+/// otherwise a new record takes the allocator's id. Returns the record's id.
+pub fn upsert_file_row_allocated(
+    conn: &Connection,
+    alloc: &mut FileIdAllocator,
+    pf: &ProjectFile,
+) -> Result<i64> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM project_files WHERE file_path = ?1",
+            [&pf.file_path],
+            |row| row.get(0),
+        )
+        .optional()
+        .into_diagnostic()?;
+    match existing {
+        Some(id) => {
+            conn.execute(
+                "UPDATE project_files SET language = ?2, content_hash = ?3, git_blob_oid = ?4, file_size = ?5, \
+                 mtime_ns = ?6, parser_version = ?7, parse_status = ?8, last_indexed_at = ?9 WHERE id = ?1",
+                rusqlite::params![
+                    id,
+                    pf.language,
+                    pf.content_hash,
+                    pf.git_blob_oid,
+                    pf.file_size,
+                    pf.mtime_ns,
+                    pf.parser_version,
+                    pf.parse_status,
+                    pf.last_indexed_at
+                ],
+            )
+            .into_diagnostic()?;
+            Ok(id)
+        }
+        None => {
+            let id = alloc.allocate()?;
+            insert_file_row_with_id(conn, id, pf)?;
+            Ok(id)
+        }
+    }
+}
+
+/// The id of the record stored under exactly `file_path`, if any.
+pub fn find_file_id_by_exact_path(conn: &Connection, file_path: &str) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM project_files WHERE file_path = ?1",
+        [file_path],
+        |row| row.get(0),
+    )
+    .optional()
+    .into_diagnostic()
+}
+
+/// Enrichment lookup across slash variants (0620, D15): the raw path, the
+/// path with `\` replaced by `/`, and with `/` replaced by `\` (exact point
+/// lookups, no scan). One match → its id (the record is not rewritten);
+/// none → `None`; two or more → `Err` naming them. Mixed-separator paths
+/// (`a/b\c`) are not matched.
+pub fn find_file_id_by_path_variants(conn: &Connection, path: &str) -> Result<Option<i64>> {
+    let mut candidates = vec![
+        path.to_string(),
+        path.replace('\\', "/"),
+        path.replace('/', "\\"),
+    ];
+    candidates.sort();
+    candidates.dedup();
+    let mut found: Vec<(i64, String)> = Vec::new();
+    for candidate in candidates {
+        if let Some(id) = find_file_id_by_exact_path(conn, &candidate)? {
+            found.push((id, candidate));
+        }
+    }
+    match found.as_slice() {
+        [] => Ok(None),
+        [(id, _)] => Ok(Some(*id)),
+        many => Err(miette!(
+            "File records {} all name `{path}`; refusing to pick one",
+            many.iter()
+                .map(|(id, p)| format!("{id} ({p})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only seam (0620 review P2): run once by an enrichment writer
+    /// (docs, CI gates) after it has read its file and before it writes its
+    /// dependent rows, so a test can interleave a concurrent clear and id reuse.
+    pub(crate) static ENRICHMENT_WRITE_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs and clears the [`ENRICHMENT_WRITE_GAP`] hook, if one is set.
+#[cfg(test)]
+pub(crate) fn enrichment_write_gap() {
+    let hook = ENRICHMENT_WRITE_GAP.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook();
+    }
+}
+
+/// Test harness (0620, D7): another connection holds the write lock (with an
+/// uncommitted write) until `conn`'s busy handler first fires, then commits.
+/// A writer that begins `IMMEDIATE` waits and succeeds; one that reads in a
+/// deferred transaction first fails on the upgrade without calling the busy
+/// handler. Returns the committer (`true` = the wait was observed) and the
+/// handler's call count.
+#[cfg(test)]
+pub(crate) fn hold_write_lock_until_busy(
+    db_path: &std::path::Path,
+    conn: &mut Connection,
+) -> (
+    std::thread::JoinHandle<bool>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let blocker = Connection::open(db_path).expect("blocker");
+    blocker
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    blocker
+        .execute_batch(
+            "BEGIN IMMEDIATE; \
+             INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('competing_writer', '1');",
+        )
+        .expect("hold the write lock");
+    let (signal, wait) = std::sync::mpsc::channel::<()>();
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let calls_in = calls.clone();
+    let start = Instant::now();
+    conn.busy_handler(Some(move |_count: i32| {
+        if calls_in.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = signal.send(());
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        true
+    }))
+    .expect("busy handler");
+    let committer = std::thread::spawn(move || {
+        let seen = wait.recv_timeout(Duration::from_secs(10)).is_ok();
+        blocker
+            .execute_batch("COMMIT;")
+            .expect("commit the blocker");
+        seen
+    });
+    (committer, calls)
+}
+
+/// Test-only since 0620: production writers take ids from [`FileIdAllocator`].
+#[cfg(test)]
 pub fn insert_file_row(conn: &Connection, pf: &ProjectFile) -> Result<()> {
     conn.execute(
         "INSERT INTO project_files (file_path, language, content_hash, git_blob_oid, file_size, mtime_ns, parser_version, parse_status, last_indexed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -22,6 +315,8 @@ pub fn insert_file_row(conn: &Connection, pf: &ProjectFile) -> Result<()> {
     Ok(())
 }
 
+/// Test-only since 0620: production writers use [`upsert_file_row_allocated`].
+#[cfg(test)]
 pub fn upsert_file_row(conn: &Connection, pf: &ProjectFile) -> Result<()> {
     conn.execute(
         "INSERT INTO project_files (file_path, language, content_hash, git_blob_oid, file_size, mtime_ns, parser_version, parse_status, last_indexed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(file_path) DO UPDATE SET language=excluded.language, content_hash=excluded.content_hash, git_blob_oid=excluded.git_blob_oid, file_size=excluded.file_size, mtime_ns=excluded.mtime_ns, parser_version=excluded.parser_version, parse_status=excluded.parse_status, last_indexed_at=excluded.last_indexed_at",
