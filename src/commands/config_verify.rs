@@ -155,8 +155,9 @@ mod redaction_r2_tests {
         .iter()
         .map(|k| (*k, std::env::var(k).ok()))
         .collect();
-        // SAFETY-free: tests in this module are serial(env).
         for (k, _) in &saved {
+            // SAFETY: this test is serial(env), so no other thread reads or writes the environment meanwhile.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { std::env::remove_var(k) };
         }
         let mut config = crate::config::model::Config::default();
@@ -166,6 +167,8 @@ mod redaction_r2_tests {
         let out = super::render_verify_report(&config, true, Some("backend"), false);
         for (k, v) in saved {
             if let Some(v) = v {
+                // SAFETY: this test is serial(env), so no other thread reads or writes the environment meanwhile.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe { std::env::set_var(k, v) };
             }
         }

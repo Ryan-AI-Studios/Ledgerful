@@ -662,6 +662,7 @@ pub(crate) fn handle_final_path(file: &std::fs::File) -> Option<Option<PathBuf>>
         let capacity = u32::try_from(buffer.len()).ok()?;
         // SAFETY: the handle is owned by `file` and open for this call; the
         // buffer is valid for `capacity` UTF-16 units.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let written = unsafe {
             GetFinalPathNameByHandleW(
                 file.as_raw_handle() as _,
