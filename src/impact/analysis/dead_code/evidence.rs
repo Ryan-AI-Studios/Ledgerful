@@ -296,52 +296,74 @@ impl<'a> ConfidenceScorer<'a> {
                 symbol.name.clone(),
                 symbol.kind.as_str().to_string(),
             );
-            return Ok(cache.get(&key).copied());
+            return Ok(cache
+                .get(&key)
+                .and_then(|candidates| resolve_symbol_id(candidates, symbol)));
         }
 
         let conn = self.storage.get_connection();
         let mut stmt = conn
             .prepare(
-                "SELECT ps.id FROM project_symbols ps\n                 JOIN project_files pf ON ps.file_id = pf.id\n                 WHERE pf.file_path = ?1 AND ps.symbol_name = ?2 AND ps.symbol_kind = ?3",
+                "SELECT ps.qualified_name, ps.line_start, ps.byte_start, ps.id FROM project_symbols ps\n                 JOIN project_files pf ON ps.file_id = pf.id\n                 WHERE pf.file_path = ?1 AND ps.symbol_name = ?2 AND ps.symbol_kind = ?3",
             )
             .into_diagnostic()?;
-        let mut rows = stmt
-            .query([
-                file_path.to_string_lossy().as_ref(),
-                symbol.name.as_str(),
-                symbol.kind.as_str(),
-            ])
+        let rows = stmt
+            .query_map(
+                [
+                    file_path.to_string_lossy().as_ref(),
+                    symbol.name.as_str(),
+                    symbol.kind.as_str(),
+                ],
+                |row| {
+                    Ok(SymbolIdCandidate {
+                        qualified_name: row.get(0)?,
+                        line_start: row.get(1)?,
+                        byte_start: row.get(2)?,
+                        id: row.get(3)?,
+                    })
+                },
+            )
             .into_diagnostic()?;
-        if let Some(row) = rows.next().into_diagnostic()? {
-            let id: i64 = row.get(0).into_diagnostic()?;
-            Ok(Some(id))
-        } else {
-            Ok(None)
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row.into_diagnostic()?);
         }
+        Ok(resolve_symbol_id(&candidates, symbol))
     }
 
-    pub(super) fn precompute_symbol_ids(&self) -> Result<HashMap<(String, String, String), i64>> {
+    /// All symbol ids, keyed by (path, simple name, kind) with every row
+    /// kept, so same-named symbols in one file never overwrite each other
+    /// (0619; see `resolve_symbol_id`).
+    pub(super) fn precompute_symbol_ids(&self) -> Result<SymbolIdMap> {
         let conn = self.storage.get_connection();
-        let mut map = HashMap::new();
+        let mut map: SymbolIdMap = HashMap::new();
         let mut stmt = conn
             .prepare(
-                "SELECT pf.file_path, ps.symbol_name, ps.symbol_kind, ps.id \
+                "SELECT pf.file_path, ps.symbol_name, ps.symbol_kind, ps.qualified_name, \
+                        ps.line_start, ps.byte_start, ps.id \
              FROM project_symbols ps JOIN project_files pf ON ps.file_id = pf.id",
             )
             .into_diagnostic()?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
+                    (
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ),
+                    SymbolIdCandidate {
+                        qualified_name: row.get(3)?,
+                        line_start: row.get(4)?,
+                        byte_start: row.get(5)?,
+                        id: row.get(6)?,
+                    },
                 ))
             })
             .into_diagnostic()?;
         for row in rows {
-            let (fp, name, kind, id) = row.into_diagnostic()?;
-            map.insert((fp, name, kind), id);
+            let (key, candidate) = row.into_diagnostic()?;
+            map.entry(key).or_default().push(candidate);
         }
         Ok(map)
     }
@@ -973,16 +995,17 @@ impl<'a> ConfidenceScorer<'a> {
                 "dead-code explain resolved via exact match"
             );
             let symbols: Vec<Symbol> = rows.iter().map(|(s, _)| s.clone()).collect();
-            let mut symbol_ids = HashMap::new();
+            let mut symbol_ids: SymbolIdMap = HashMap::new();
             for (symbol, id) in rows {
-                symbol_ids.insert(
-                    (
+                let candidate = SymbolIdCandidate::of(&symbol, id);
+                symbol_ids
+                    .entry((
                         normalized.clone(),
                         symbol.name,
                         symbol.kind.as_str().to_string(),
-                    ),
-                    id,
-                );
+                    ))
+                    .or_default()
+                    .push(candidate);
             }
             return Ok(FileSymbols {
                 stored_path,
@@ -1047,16 +1070,17 @@ impl<'a> ConfidenceScorer<'a> {
         );
 
         let symbols: Vec<Symbol> = rows.iter().map(|(s, _)| s.clone()).collect();
-        let mut symbol_ids = HashMap::new();
+        let mut symbol_ids: SymbolIdMap = HashMap::new();
         for (symbol, id) in rows {
-            symbol_ids.insert(
-                (
+            let candidate = SymbolIdCandidate::of(&symbol, id);
+            symbol_ids
+                .entry((
                     stored_path.clone(),
                     symbol.name,
                     symbol.kind.as_str().to_string(),
-                ),
-                id,
-            );
+                ))
+                .or_default()
+                .push(candidate);
         }
         Ok(FileSymbols {
             stored_path,
@@ -1207,9 +1231,15 @@ impl<'a> ConfidenceScorer<'a> {
                          ps.byte_start, ps.byte_end, ps.entrypoint_kind, ps.metadata, pf.file_path\n\
                   FROM project_symbols ps\n\
                   JOIN project_files pf ON ps.file_id = pf.id\n\
-                  WHERE pf.parse_status != 'DELETED'",
+                  WHERE pf.parse_status != 'DELETED'\n\
+                  ORDER BY replace(pf.file_path, '\\', '/'), (ps.line_start IS NULL), ps.line_start,\n\
+                           (ps.byte_start IS NULL), ps.byte_start, ps.qualified_name, ps.symbol_kind,\n\
+                           pf.file_path",
             )
             .into_diagnostic()?;
+        // 0619: `scan_repo` stops at `--limit` while walking these rows, so
+        // they come in a total semantic order (file, span, then the unique
+        // (qualified_name, kind) within a file), not row-id order.
         let rows = stmt
             .query_map([], |row| {
                 let symbol = Self::map_project_symbol_row(row)?;

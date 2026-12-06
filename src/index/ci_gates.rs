@@ -53,8 +53,27 @@ impl<'a> CIGateExtractor<'a> {
     }
 
     pub fn extract(&self) -> Result<CIGateStats> {
+        self.extract_from_listing(self.read_workflow_listing())
+    }
+
+    /// Raw `.github/workflows` directory listing, in filesystem order.
+    fn read_workflow_listing(&self) -> Vec<PathBuf> {
+        let workflows_dir = self.repo_path.join(".github").join("workflows");
+        match std::fs::read_dir(&workflows_dir) {
+            Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// [`extract`](Self::extract) over a given workflow listing. The listing
+    /// is sorted before any `project_files` row is created, so new CI file
+    /// ids do not depend on directory enumeration order (0619).
+    pub(crate) fn extract_from_listing(
+        &self,
+        workflow_listing: Vec<PathBuf>,
+    ) -> Result<CIGateStats> {
         // 1. Ensure all CI config files are registered in project_files
-        let ci_files = self.discover_ci_files();
+        let ci_files = self.discover_ci_files(workflow_listing);
 
         if ci_files.is_empty() {
             info!("CI gates extraction: no CI config files found");
@@ -171,27 +190,25 @@ impl<'a> CIGateExtractor<'a> {
         })
     }
 
-    fn discover_ci_files(&self) -> Vec<(String, String)> {
-        let mut ci_files = Vec::new();
-
-        // GitHub Actions: .github/workflows/*.yml and *.yaml
-        let workflows_dir = self.repo_path.join(".github").join("workflows");
-        if workflows_dir.exists()
-            && let Ok(entries) = std::fs::read_dir(&workflows_dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(ext) = path.extension().and_then(|e| e.to_str())
-                    && (ext == "yml" || ext == "yaml")
-                    && let Ok(relative) = path.strip_prefix(&self.repo_path)
-                {
-                    ci_files.push((
-                        relative.to_string_lossy().replace('\\', "/"),
-                        "github_actions".to_string(),
-                    ));
-                }
-            }
-        }
+    fn discover_ci_files(&self, workflow_listing: Vec<PathBuf>) -> Vec<(String, String)> {
+        // GitHub Actions: .github/workflows/*.yml and *.yaml, in byte order of
+        // the normalized relative path.
+        let mut workflows: Vec<String> = workflow_listing
+            .iter()
+            .filter(|path| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext == "yml" || ext == "yaml")
+            })
+            .filter_map(|path| path.strip_prefix(&self.repo_path).ok())
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .collect();
+        workflows.sort();
+        workflows.dedup();
+        let mut ci_files: Vec<(String, String)> = workflows
+            .into_iter()
+            .map(|relative| (relative, "github_actions".to_string()))
+            .collect();
 
         // GitLab CI: .gitlab-ci.yml
         let gitlab_ci_path = self.repo_path.join(".gitlab-ci.yml");
@@ -853,5 +870,91 @@ jobs:
         let gates = parse_makefile(content);
         assert!(!gates.is_empty());
         assert_eq!(gates[0].job_name, "test");
+    }
+
+    type GateRow = Vec<Option<String>>;
+
+    /// 0619: runs the production extraction on a fresh DB with the raw
+    /// workflow listing in ascending or descending order. Returns the
+    /// `file_path → id` map and the `ci_gates` rows (every column except
+    /// `id` and `last_indexed_at`, joined to `file_path`).
+    fn ci_extract_with_listing(
+        repo: &std::path::Path,
+        descending: bool,
+    ) -> (Vec<(String, i64)>, Vec<GateRow>) {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::state::migrations::get_migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        let storage = StorageManager::init_from_conn(conn);
+        let extractor = CIGateExtractor::new(&storage, repo.to_path_buf());
+        let mut listing = extractor.read_workflow_listing();
+        listing.sort();
+        if descending {
+            listing.reverse();
+        }
+        let stats = extractor.extract_from_listing(listing).expect("extract");
+        assert_eq!(stats.files_processed, 4);
+        let conn = storage.get_connection();
+        let mut stmt = conn
+            .prepare("SELECT file_path, id FROM project_files ORDER BY id")
+            .unwrap();
+        let ids = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT pf.file_path, g.platform, g.job_name, g.trigger, g.steps, g.workflow_name, \
+                 g.environment, g.artifacts, g.release_gates, g.job_if, g.needs, g.uses \
+                 FROM ci_gates g JOIN project_files pf ON pf.id = g.ci_file_id \
+                 ORDER BY pf.file_path, g.platform, g.job_name",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                (0..12)
+                    .map(|i| r.get::<_, Option<String>>(i))
+                    .collect::<Result<GateRow, _>>()
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        (ids, rows)
+    }
+
+    /// 0619 DoD-3: new CI `project_files` ids follow the sorted workflow path,
+    /// not directory enumeration order.
+    #[test]
+    fn ci_file_ids_independent_of_workflow_listing_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflows = dir.path().join(".github").join("workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        for name in ["z", "a", "m"] {
+            std::fs::write(
+                workflows.join(format!("{name}.yml")),
+                format!(
+                    "name: {name}\non: push\njobs:\n  build_{name}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo {name}\n"
+                ),
+            )
+            .unwrap();
+        }
+        // `GNUmakefile`, not `Makefile`: on a case-insensitive filesystem
+        // `Makefile` also matches the `makefile` probe (reported, out of scope).
+        std::fs::write(dir.path().join("GNUmakefile"), "test:\n\tcargo test\n").unwrap();
+
+        let (ids_up, rows_up) = ci_extract_with_listing(dir.path(), false);
+        let (ids_down, rows_down) = ci_extract_with_listing(dir.path(), true);
+        let expected = vec![
+            (".github/workflows/a.yml".to_string(), 1),
+            (".github/workflows/m.yml".to_string(), 2),
+            (".github/workflows/z.yml".to_string(), 3),
+            ("GNUmakefile".to_string(), 4),
+        ];
+        assert_eq!(ids_up, expected, "ascending listing");
+        assert_eq!(ids_down, expected, "descending listing gives the same ids");
+        assert!(!rows_up.is_empty(), "ci_gates rows were written");
+        assert_eq!(rows_up, rows_down, "same ci_gates rows");
     }
 }

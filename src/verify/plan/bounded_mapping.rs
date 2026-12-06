@@ -185,3 +185,75 @@ fn require_mapping_index(tx: &Transaction<'_>) -> Result<(), MappingUnproved> {
     )
     .map_err(|_| MappingUnproved)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// 0619: `count` mappings onto `src/lib.rs`, inserted in forward or
+    /// reversed id order; returns the stems (or refusal) for that file.
+    fn stems_for(count: usize, reverse: bool) -> Result<Option<Vec<String>>, MappingUnproved> {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::state::migrations::get_migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO index_metadata (key, value) VALUES ('head_hash', ?1)",
+            [HEAD],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_files (file_path, last_indexed_at) VALUES ('src/lib.rs', 'now')",
+            [],
+        )
+        .unwrap();
+        let tested = conn.last_insert_rowid();
+        let mut order: Vec<usize> = (0..count).collect();
+        if reverse {
+            order.reverse();
+        }
+        for i in order {
+            conn.execute(
+                "INSERT INTO project_files (file_path, last_indexed_at) VALUES (?1, 'now')",
+                [format!("src/worker_{i:02}.rs")],
+            )
+            .unwrap();
+            let file_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, confidence, last_indexed_at)
+                 VALUES (?1, ?2, ?2, 'Function', 1.0, 'now')",
+                rusqlite::params![file_id, format!("case_{i:02}")],
+            )
+            .unwrap();
+            let symbol_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO test_mapping (test_symbol_id, test_file_id, tested_file_id, last_indexed_at)
+                 VALUES (?1, ?2, ?3, 'now')",
+                rusqlite::params![symbol_id, file_id, tested],
+            )
+            .unwrap();
+        }
+        let tx = conn.transaction().unwrap();
+        let mut mapping = BoundedMapping::new(&tx, HEAD)?;
+        mapping.stems([Path::new("src/lib.rs")])
+    }
+
+    /// 0619 DoD-6: the bounded lookup is full-set-or-refusal, so renumbering
+    /// the same mappings changes neither the stems at the cap nor the refusal
+    /// above it.
+    #[test]
+    fn bounded_mapping_is_invariant_under_renumbering() {
+        let at_cap = stems_for(64, false);
+        assert_eq!(
+            at_cap,
+            stems_for(64, true),
+            "64 rows: same stems in both id orders"
+        );
+        let stems = at_cap.expect("64 rows are within the cap").expect("stems");
+        assert_eq!(stems.len(), 64);
+        assert_eq!(stems_for(65, false), Err(MappingUnproved));
+        assert_eq!(stems_for(65, true), Err(MappingUnproved));
+    }
+}

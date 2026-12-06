@@ -64,7 +64,64 @@ pub(super) struct GitActivityIndex {
 pub(super) struct FileSymbols {
     pub(super) stored_path: String,
     pub(super) symbols: Vec<Symbol>,
-    pub(super) symbol_ids: HashMap<(String, String, String), i64>,
+    pub(super) symbol_ids: SymbolIdMap,
+}
+
+/// One stored `project_symbols` row behind a (path, simple name, kind) key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SymbolIdCandidate {
+    pub(super) qualified_name: Option<String>,
+    pub(super) line_start: Option<i32>,
+    pub(super) byte_start: Option<i32>,
+    pub(super) id: i64,
+}
+
+impl SymbolIdCandidate {
+    pub(super) fn of(symbol: &Symbol, id: i64) -> Self {
+        Self {
+            qualified_name: symbol.qualified_name.clone(),
+            line_start: symbol.line_start,
+            byte_start: symbol.byte_start,
+            id,
+        }
+    }
+}
+
+/// Every row sharing a (path, simple name, kind) key, so same-named methods
+/// on different types in one file keep their own ids (0619).
+pub(super) type SymbolIdMap = HashMap<(String, String, String), Vec<SymbolIdCandidate>>;
+
+/// Picks the row for `symbol` among rows sharing its (path, name, kind) key,
+/// independent of row ids (0619):
+/// - rows stored under the symbol's own qualified name (its bare name when it
+///   has none, as the indexer stores it): the exact span first, then span
+///   order (at most one row under the `(file_id, qualified_name,
+///   symbol_kind)` unique key);
+/// - none of those and exactly one row: that row (compatibility for symbols
+///   scored outside the stored rows, whose qualified name may differ);
+/// - none of those and several rows: `None`, so a symbol never borrows a
+///   same-named sibling's evidence.
+pub(super) fn resolve_symbol_id(candidates: &[SymbolIdCandidate], symbol: &Symbol) -> Option<i64> {
+    let wanted = symbol.qualified_name.as_deref().unwrap_or(&symbol.name);
+    let rank = |c: &SymbolIdCandidate| {
+        (
+            !(c.line_start == symbol.line_start && c.byte_start == symbol.byte_start),
+            c.line_start.is_none(),
+            c.line_start,
+            c.byte_start.is_none(),
+            c.byte_start,
+            c.id,
+        )
+    };
+    let own = candidates
+        .iter()
+        .filter(|c| c.qualified_name.as_deref() == Some(wanted))
+        .min_by_key(|c| rank(c));
+    match (own, candidates) {
+        (Some(row), _) => Some(row.id),
+        (None, [only]) => Some(only.id),
+        (None, _) => None,
+    }
 }
 
 pub struct ConfidenceScorer<'a> {
@@ -88,7 +145,7 @@ pub struct ConfidenceScorer<'a> {
     pub(super) entrypoints_present: std::cell::RefCell<Option<bool>>,
     pub(super) precomputed_reachable_symbols: Option<HashSet<i64>>,
     pub(super) precomputed_tested_symbols: Option<HashSet<i64>>,
-    pub(super) precomputed_symbol_ids: Option<HashMap<(String, String, String), i64>>,
+    pub(super) precomputed_symbol_ids: Option<SymbolIdMap>,
     pub(super) precomputed_git_activity: Option<GitActivityIndex>,
     /// Bare names with Ambiguous/unresolved METHOD_CALL / TRAIT_DISPATCH /
     /// DYNAMIC edges. `None` until first lock-4 lookup.
@@ -207,7 +264,12 @@ impl<'a> ConfidenceScorer<'a> {
             return Ok(());
         }
 
-        let ids: Vec<i64> = resolved.symbol_ids.values().copied().collect();
+        let ids: Vec<i64> = resolved
+            .symbol_ids
+            .values()
+            .flatten()
+            .map(|c| c.id)
+            .collect();
 
         let start = std::time::Instant::now();
         let reachable = self.precompute_reachability_for_symbols(&ids)?;
@@ -2417,6 +2479,173 @@ mod tests {
                 .iter()
                 .any(|factor| matches!(factor.kind, ConfidenceFactor::NoTestCoverage))
         );
+    }
+
+    /// 0619: ten files each with one unreferenced function, inserted forward
+    /// or reversed; returns the findings `scan_repo(3)` keeps.
+    fn capped_scan_findings(reverse: bool) -> Vec<(String, String)> {
+        let (storage, _cozo) = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        seed_rs_edge_and_mapping(conn);
+        let mut order: Vec<usize> = (0..10).collect();
+        if reverse {
+            order.reverse();
+        }
+        for i in order {
+            let file_id = insert_project_file(conn, &format!("src/dead_{i:02}.rs"));
+            insert_project_symbol(
+                conn,
+                file_id,
+                &format!("unused_{i:02}"),
+                "Function",
+                Some(10),
+                Some(40),
+                None,
+            );
+        }
+        let config = default_config();
+        let repo = tempfile::tempdir().unwrap();
+        let scorer = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let mut found: Vec<(String, String)> = scorer
+            .scan_repo(3)
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                (
+                    f.file_path.to_string_lossy().replace('\\', "/"),
+                    f.symbol_name,
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// 0619 (RED on base): the `--limit` cut of a full scan must not depend on
+    /// row ids; candidates are visited in path and span order.
+    #[test]
+    fn scan_repo_limit_cut_is_independent_of_row_order() {
+        let forward = capped_scan_findings(false);
+        let reverse = capped_scan_findings(true);
+        assert_eq!(
+            forward, reverse,
+            "reversed insert order must not change the cut"
+        );
+        let expected: Vec<(String, String)> = (0..3)
+            .map(|i| (format!("src/dead_{i:02}.rs"), format!("unused_{i:02}")))
+            .collect();
+        assert_eq!(forward, expected, "path-first three findings");
+    }
+
+    /// 0619 (Codex round 1, P2): two same-named methods on different types in
+    /// one file, inserted forward or reversed. `entry_main` calls `Live::run`
+    /// only. Runs the CLI path (`precompute()` then `scan_repo(1)`) and returns
+    /// the kept findings as (path, name, line_start).
+    fn precomputed_same_name_findings(
+        reverse: bool,
+        precompute: bool,
+    ) -> Vec<(String, String, Option<usize>)> {
+        let (storage, _cozo) = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        seed_rs_edge_and_mapping(conn);
+        let main_id: i64 = conn
+            .query_row(
+                "SELECT id FROM project_symbols WHERE symbol_name = 'entry_main'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let file_id = insert_project_file(conn, "src/shapes.rs");
+        let methods: [(&str, i32, i32, i32, i32); 2] =
+            [("Live::run", 2, 4, 10, 40), ("Dead::run", 6, 8, 60, 90)];
+        let mut order: Vec<usize> = vec![0, 1];
+        if reverse {
+            order.reverse();
+        }
+        let mut live_id = 0i64;
+        for i in order {
+            let (qualified, line_start, line_end, byte_start, byte_end) = methods[i];
+            conn.execute(
+                "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, line_start, line_end, byte_start, byte_end, last_indexed_at) VALUES (?1, ?2, 'run', 'Method', 'INTERNAL', ?3, ?4, ?5, ?6, '2026-01-01')",
+                rusqlite::params![file_id, qualified, line_start, line_end, byte_start, byte_end],
+            )
+            .unwrap();
+            if i == 0 {
+                live_id = conn.last_insert_rowid();
+            }
+        }
+        conn.execute(
+            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, call_kind, resolution_status) SELECT ?1, file_id, ?2, ?3, 'DIRECT', 'RESOLVED' FROM project_symbols WHERE id = ?1",
+            rusqlite::params![main_id, live_id, file_id],
+        )
+        .unwrap();
+        let config = default_config();
+        let repo = tempfile::tempdir().unwrap();
+        let mut scorer = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        if precompute {
+            scorer.precompute().unwrap();
+        }
+        let mut found: Vec<(String, String, Option<usize>)> = scorer
+            .scan_repo(1)
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                (
+                    f.file_path.to_string_lossy().replace('\\', "/"),
+                    f.symbol_name,
+                    f.line_start,
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// 0619 (RED on the round-1 tree): precomputed scoring evidence must be
+    /// keyed per symbol, not by (path, simple name, kind), so renumbering two
+    /// same-named methods cannot swap which one is reported dead.
+    #[test]
+    fn precomputed_limit_one_same_name_methods_independent_of_row_order() {
+        let expected = vec![("src/shapes.rs".to_string(), "run".to_string(), Some(6))];
+        for precompute in [true, false] {
+            let forward = precomputed_same_name_findings(false, precompute);
+            let reverse = precomputed_same_name_findings(true, precompute);
+            assert_eq!(
+                forward, expected,
+                "forward ids (precompute {precompute}): only Dead::run is dead"
+            );
+            assert_eq!(
+                reverse, expected,
+                "reversed ids (precompute {precompute}): only Dead::run is dead"
+            );
+        }
+    }
+
+    /// 0619 (Codex round 2, P3): a symbol whose qualified name has no stored
+    /// row never borrows one of several same-named siblings' ids; a symbol
+    /// without a qualified name matches the row stored under its bare name.
+    #[test]
+    fn resolve_symbol_id_never_borrows_a_sibling_row() {
+        let row = |qualified: &str, line: i32, id: i64| SymbolIdCandidate {
+            qualified_name: Some(qualified.to_string()),
+            line_start: Some(line),
+            byte_start: Some(line * 10),
+            id,
+        };
+        let missing = make_symbol("run", Some("Missing::run"), None);
+        let siblings = [row("Live::run", 2, 7), row("Dead::run", 6, 8)];
+        assert_eq!(resolve_symbol_id(&siblings, &missing), None);
+        let reversed = [row("Dead::run", 6, 8), row("Live::run", 2, 7)];
+        assert_eq!(resolve_symbol_id(&reversed, &missing), None);
+        // Compatibility (kept from base): a lone row still serves a symbol
+        // scored outside the stored rows.
+        let only_row = [row("Live::run", 2, 7)];
+        assert_eq!(resolve_symbol_id(&only_row, &missing), Some(7));
+        let dead = make_symbol("run", Some("Dead::run"), None);
+        assert_eq!(resolve_symbol_id(&siblings, &dead), Some(8));
+        let bare_rows = [row("run", 3, 9)];
+        let bare = make_symbol("run", None, None);
+        assert_eq!(resolve_symbol_id(&bare_rows, &bare), Some(9));
     }
 
     #[test]
