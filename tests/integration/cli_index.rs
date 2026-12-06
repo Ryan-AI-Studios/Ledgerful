@@ -1220,6 +1220,69 @@ mod dependency_evidence {
         );
     }
 
+    /// 0624 item 3c (mutation-evidenced): a caller symbol the projection
+    /// rejects is a named `unsafeSymbol` partial reason, and the raw name
+    /// appears in neither output.
+    #[test]
+    fn dependency_evidence_unsafe_symbol_is_a_named_partial_reason() {
+        let repo = fixture();
+        repo.index(&[]);
+        let mut db = rusqlite::Connection::open(repo.db()).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("DELETE FROM structural_edges", []).unwrap();
+        let file = tx
+            .query_row(
+                "SELECT id FROM project_files WHERE file_path='main.rs'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        let target = tx
+            .query_row(
+                "SELECT id FROM project_symbols WHERE symbol_name='rust_target'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        tx.execute(
+            "INSERT INTO project_symbols(file_id, qualified_name, symbol_name, symbol_kind, last_indexed_at)
+            VALUES (?1, 'caller_ok', 'caller_ok', 'Function', '')",
+            [file],
+        )
+        .unwrap();
+        let caller = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO structural_edges(caller_symbol_id, caller_file_id, callee_symbol_id,
+            callee_file_id, call_kind, resolution_status, evidence) VALUES
+            (?1, ?2, ?3, ?2, 'DIRECT', 'RESOLVED', 'call_expr:x')",
+            rusqlite::params![caller, file, target],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let control = repo.report();
+        assert_eq!(control["relationships"]["state"], "observed", "{control}");
+        assert_eq!(control["relationships"]["reasons"], json!([]));
+
+        db.execute(
+            "UPDATE project_symbols SET symbol_name = 'PRIVATE SECRET NAME' WHERE id = ?1",
+            [caller],
+        )
+        .unwrap();
+        let machine = repo.call(REPORT);
+        let human = repo.call(&REPORT[..3]);
+        for out in [&machine, &human] {
+            assert!(out.status.success(), "{out:?}");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("PRIVATE SECRET NAME"));
+        }
+        let relation = json_output(machine)["relationships"].clone();
+        assert_eq!(relation["state"], "partial", "{relation}");
+        assert_eq!(relation["reasons"], json!(["unsafeSymbol"]), "{relation}");
+        let witnesses = relation["witnesses"].as_array().unwrap();
+        assert_eq!(witnesses.len(), 1, "{relation}");
+        assert!(witnesses[0]["callerSymbol"].is_null(), "{relation}");
+    }
+
     #[test]
     fn dependency_evidence_sql_surface_failure_preserves_independent_facts() {
         let repo = fixture();

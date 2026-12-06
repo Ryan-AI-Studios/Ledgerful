@@ -411,6 +411,46 @@ mod tests {
         assert_eq!(after.state, "stale");
     }
 
+    /// 0624 item 3b (mutation-evidenced): a stored-inventory read failure is
+    /// `unknown`/`inventoryUnavailable`; with an empty `Err` arm the same
+    /// fixture would be a false `indexInputsMatch`.
+    #[test]
+    fn dependency_evidence_stored_inventory_read_failure_is_unavailable_not_a_match() {
+        let root = tempfile::tempdir().unwrap();
+        gix::init(root.path()).unwrap();
+        let head = "0123456789012345678901234567890123456789";
+        std::fs::write(root.path().join(".git/HEAD"), format!("{head}\n")).unwrap();
+        let original = b"fn a() {}";
+        std::fs::write(root.path().join("a.rs"), original).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::state::migrations::get_migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO index_metadata(key,value) VALUES ('head_hash',?1)",
+            [head],
+        )
+        .unwrap();
+        let digest = blake3::hash(original).to_hex().to_string();
+        conn.execute(
+            "INSERT INTO project_files (file_path, content_hash, last_indexed_at)
+             VALUES ('a.rs', ?1, '')",
+            [digest],
+        )
+        .unwrap();
+        let (control, _) = assess(root.path(), Some(&conn), None);
+        assert_eq!(control.state, "indexInputsMatch", "{:?}", control.reasons);
+
+        conn.execute_batch(
+            "ALTER TABLE project_files RENAME COLUMN content_hash TO content_hash_renamed;",
+        )
+        .unwrap();
+        let (broken, _) = assess(root.path(), Some(&conn), None);
+        assert_ne!(broken.state, "indexInputsMatch", "{:?}", broken.reasons);
+        assert_eq!(broken.state, "unknown");
+        assert_eq!(broken.reasons, BTreeSet::from(["inventoryUnavailable"]));
+    }
+
     #[test]
     fn dependency_evidence_stored_inventory_discards_overflow_and_oversized_paths() {
         let mut conn = Connection::open_in_memory().unwrap();

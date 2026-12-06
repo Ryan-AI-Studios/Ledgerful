@@ -2511,31 +2511,39 @@ mod no_network_d2 {
     }
 
     /// Production text of a source file, using Rust-aware boundaries: the file
-    /// is parsed with `syn`, and the source lines of every item carrying
-    /// `#[cfg(test)]` (recursively inside inline modules) are blanked; line
-    /// numbers are preserved. `Err` when the file does not parse (fail closed).
+    /// is parsed with `syn`, and every character inside the exact byte range of
+    /// each item carrying `#[cfg(test)]` (recursively inside inline modules) is
+    /// replaced with a space. Newlines are kept, so line numbers are preserved
+    /// and production code sharing a line with a test item is still scanned.
+    /// `Err` when the file does not parse or a range cannot be applied (fail
+    /// closed; never a wider fallback mask).
     fn production_text(src: &str) -> Result<String, String> {
         let file = syn::parse_file(src).map_err(|e| e.to_string())?;
+        // `syn::parse_file` strips a BOM and a `#!` line before lexing, so span
+        // byte offsets are relative to the stripped text: shift them back.
+        let bom = if src.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        };
+        let shift = bom + file.shebang.as_ref().map_or(0, String::len);
         let mut spans = Vec::new();
         collect_cfg_test_spans(&file.items, &mut spans);
-        let blanked: Vec<&str> = src
-            .lines()
-            .enumerate()
-            .map(|(i, line)| {
-                let n = i + 1;
-                if spans.iter().any(|&(a, b)| a <= n && n <= b) {
-                    ""
-                } else {
-                    line
-                }
-            })
-            .collect();
-        Ok(blanked.join("\n"))
+        let ranges = spans
+            .into_iter()
+            .map(
+                |r| match (r.start.checked_add(shift), r.end.checked_add(shift)) {
+                    (Some(start), Some(end)) => Ok(start..end),
+                    _ => Err(format!("test item range {r:?} overflows")),
+                },
+            )
+            .collect::<Result<Vec<_>, String>>()?;
+        mask_ranges(src, &ranges)
     }
 
-    /// 1-based inclusive line spans of `#[cfg(test)]` items, recursing into
-    /// non-test inline modules.
-    fn collect_cfg_test_spans(items: &[syn::Item], spans: &mut Vec<(usize, usize)>) {
+    /// Byte ranges (relative to the text `syn` lexed) of `#[cfg(test)]` items,
+    /// recursing into non-test inline modules.
+    fn collect_cfg_test_spans(items: &[syn::Item], spans: &mut Vec<std::ops::Range<usize>>) {
         use syn::spanned::Spanned;
         for item in items {
             let attrs: &[syn::Attribute] = match item {
@@ -2557,14 +2565,43 @@ mod no_network_d2 {
                 _ => &[],
             };
             if attrs.iter().any(is_cfg_test) {
-                let span = item.span();
-                spans.push((span.start().line, span.end().line));
+                spans.push(item.span().byte_range());
             } else if let syn::Item::Mod(m) = item
                 && let Some((_, inner)) = &m.content
             {
                 collect_cfg_test_spans(inner, spans);
             }
         }
+    }
+
+    /// `src` with every character inside any of `ranges` (byte offsets into
+    /// `src`) replaced by one space, except `'\n'`. One pass over the original
+    /// text, so a masked multibyte character never shifts a later range. `Err`
+    /// for an empty, reversed or out-of-bounds range, or one that does not
+    /// start and end on a `char` boundary.
+    fn mask_ranges(src: &str, ranges: &[std::ops::Range<usize>]) -> Result<String, String> {
+        for r in ranges {
+            if r.start >= r.end
+                || r.end > src.len()
+                || !src.is_char_boundary(r.start)
+                || !src.is_char_boundary(r.end)
+            {
+                return Err(format!(
+                    "test item range {r:?} cannot be applied to a {}-byte source",
+                    src.len()
+                ));
+            }
+        }
+        Ok(src
+            .char_indices()
+            .map(|(i, c)| {
+                if c != '\n' && ranges.iter().any(|r| r.contains(&i)) {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect())
     }
 
     /// Exactly `#[cfg(test)]` (conservative: other cfgs stay scanned).
@@ -2772,6 +2809,105 @@ pub fn later() {
             pin_file("commands/broken.rs", broken).is_err(),
             "an unparsable file must fail the pin, not pass silently"
         );
+    }
+
+    /// 0624 item 1 (RED on base): production code that shares a physical line
+    /// with a `#[cfg(test)]` item is still scanned; the item itself is not.
+    #[test]
+    fn model_egress_pin_scans_production_code_sharing_a_line_with_a_test_item() {
+        let u = "ureq::";
+        let production = format!("pub fn f() {{ let a = {u}agent(); }}");
+        let test_mod = format!("#[cfg(test)] mod t {{ fn g() {{ let b = {u}get(\"x\"); }} }}");
+        let test_fn = format!("#[cfg(test)] fn g() {{ let b = {u}get(\"x\"); }}");
+        for (shape, src) in [
+            ("before", format!("{production} {test_mod}\n")),
+            ("after", format!("{test_mod} {production}\n")),
+            (
+                "test-fn-then-production",
+                format!("{test_fn} {production}\n"),
+            ),
+        ] {
+            let got = pin_file("commands/some.rs", &src).expect("parses");
+            assert_eq!(
+                got.len(),
+                1,
+                "{shape}: exactly the production call must be reported: {got:?}"
+            );
+            assert!(
+                got[0].ends_with("let a = ureq::agent(); }") && !got[0].contains("ureq::get"),
+                "{shape}: the test call must stay masked: {got:?}"
+            );
+        }
+
+        // Control: a multi-line test module whose body calls the agent stays hidden.
+        let hidden = format!(
+            "#[cfg(test)]\nmod t {{\n    fn g() {{\n        let b = {u}agent();\n    }}\n}}\n"
+        );
+        let got = pin_file("commands/some.rs", &hidden).expect("parses");
+        assert!(got.is_empty(), "test module body must stay masked: {got:?}");
+    }
+
+    /// 0624 item 1 (RED on base): `syn::parse_file` strips a BOM and a `#!`
+    /// line before lexing, so span offsets must be shifted back onto the
+    /// source; byte offsets must also survive multibyte text. Each fixture
+    /// asserts the exact masked text (prefix intact, item blanked, suffix
+    /// intact) as well as the single production violation.
+    #[test]
+    fn model_egress_pin_byte_mask_survives_bom_shebang_and_multibyte_text() {
+        let u = "ureq::";
+        let item = "#[cfg(test)] mod t {}";
+        let item_multibyte = "#[cfg(test)] mod t { const X: &str = \"ü\"; }";
+        let suffix = format!(" pub fn f() {{ let a = {u}agent(); }}\n");
+        let mut failures = Vec::new();
+        for (shape, prefix, item) in [
+            ("bom", "\u{feff}", item),
+            ("shebang", "#!/usr/bin/env run\n", item),
+            ("multibyte", "const S: &str = \"é€\"; ", item_multibyte),
+        ] {
+            let src = format!("{prefix}{item}{suffix}");
+            let expected = format!("{prefix}{}{suffix}", " ".repeat(item.chars().count()));
+            match production_text(&src) {
+                Ok(masked) if masked == expected => {}
+                other => failures.push(format!(
+                    "{shape}: masked boundary differs\n  want {expected:?}\n  got  {other:?}"
+                )),
+            }
+            match pin_file("commands/some.rs", &src) {
+                Ok(got) if got.len() == 1 && got[0].ends_with("let a = ureq::agent(); }") => {}
+                other => failures.push(format!("{shape}: violations {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// 0624 item 1: the mask keeps every newline, applies several ranges in one
+    /// pass over the original offsets, and fails closed on a range it cannot
+    /// apply exactly (never a wider fallback).
+    #[test]
+    fn model_egress_pin_mask_preserves_lines_and_fails_closed() {
+        let src = "ab\ncd\n";
+        let masked = mask_ranges(src, std::slice::from_ref(&(1..4))).expect("in bounds");
+        assert_eq!(masked, "a \n d\n");
+        assert_eq!(masked.matches('\n').count(), src.matches('\n').count());
+        // The first range holds a two-byte char; the second keeps its offset.
+        assert_eq!(
+            mask_ranges("é1\nab", &[0..2, 4..5]).as_deref(),
+            Ok(" 1\n b")
+        );
+        assert!(
+            mask_ranges("ab", std::slice::from_ref(&(0..99))).is_err(),
+            "out of bounds"
+        );
+        assert!(
+            mask_ranges("é", std::slice::from_ref(&(0..1))).is_err(),
+            "inside a multibyte char"
+        );
+        assert!(
+            mask_ranges("ab", std::slice::from_ref(&(1..1))).is_err(),
+            "empty range"
+        );
+        let reversed = std::ops::Range { start: 2, end: 1 };
+        assert!(mask_ranges("abc", &[reversed]).is_err(), "reversed range");
     }
 }
 
