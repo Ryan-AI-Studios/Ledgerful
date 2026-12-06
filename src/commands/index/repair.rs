@@ -94,7 +94,7 @@ fn repair_preview_json(assessment: &IndexFreshnessAssessment) -> IndexRepairPrev
 pub(crate) fn repair_scope_notice() -> String {
     [
         "Rebuilt now: project files, symbols, file bindings, index metadata.",
-        "Cleared until restored (use the incremental commands below: a full `ledgerful index` currently fails while CI history exists):",
+        "Cleared until restored:",
         "  - docs, topology, call edges, routes, data models, observability patterns, test mapping, CI gates, env, centrality (cleared) and the knowledge graph (not rebuilt; it still reflects the index before the repair): run `ledgerful index --incremental --analyze-graph`",
         "  - SCIP records: run `ledgerful index --incremental --auto-scip` or `ledgerful index --incremental --scip <PATH>`",
         "Preserved: ledger transactions and entries, signatures and chain head, snapshots, verification history, baselines, change evidence, config and registration, usage and timing data, embeddings, doc chunks, contract endpoints, deploy manifests, CI history and the file records it references.",
@@ -303,8 +303,8 @@ mod tests {
         );
     }
 
-    /// Full-mode index commands fail while CI history exists (pre-existing);
-    /// the notice must not prescribe them.
+    /// The notice prescribes only the incremental restore commands (cheaper
+    /// than a full rebuild); it must not prescribe the full-mode ones.
     #[rstest::rstest]
     #[case::plain_index("run `ledgerful index`")]
     #[case::full_analyze_graph("`ledgerful index --analyze-graph`")]

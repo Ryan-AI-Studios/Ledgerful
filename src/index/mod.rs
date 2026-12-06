@@ -11,6 +11,7 @@ pub(crate) mod data_model_query;
 pub mod data_models;
 pub mod deploy_manifests;
 pub mod docs;
+pub(crate) mod durable_tables;
 pub mod entrypoint;
 pub mod env_patterns;
 pub mod env_schema;
