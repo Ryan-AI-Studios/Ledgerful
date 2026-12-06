@@ -13,7 +13,7 @@ use crate::commands::ledger_re_sign::backup::{
 use crate::config::model::Config;
 use crate::index::ProjectIndexer;
 use crate::index::durable_tables::{
-    ALLOWED_DURABLE_REFS, MIXED_TABLES, SchemaInventory, inventory, quote_ident, same_ident,
+    MIXED_TABLES, SchemaInventory, history_file_map, inventory, quote_ident, same_ident,
 };
 use crate::index::orchestrator::lifecycle::CLEARED_BY_FULL_INDEX;
 use crate::state::layout::Layout;
@@ -752,41 +752,6 @@ fn publish_steps(
         ));
     }
     Ok(report)
-}
-
-/// File id -> file path (`None` when the record is missing) for every id that
-/// preserved history references through an allowed durable reference.
-fn history_file_map(
-    live: &Connection,
-    inv: &SchemaInventory,
-) -> Result<BTreeMap<i64, Option<String>>> {
-    let mut map = BTreeMap::new();
-    for (child, from, parent, to) in ALLOWED_DURABLE_REFS {
-        if !MIXED_TABLES.iter().any(|t| same_ident(t, parent)) {
-            continue;
-        }
-        let Some(child) = inv.preserved_name(child) else {
-            continue;
-        };
-        let sql = format!(
-            "SELECT DISTINCT x.{from}, pf.file_path FROM main.{child} x              LEFT JOIN main.{parent} pf ON pf.{to} = x.{from} WHERE x.{from} IS NOT NULL",
-            child = quote_ident(child),
-            from = quote_ident(from),
-            parent = quote_ident(parent),
-            to = quote_ident(to)
-        );
-        let mut stmt = live.prepare(&sql).into_diagnostic()?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
-            })
-            .into_diagnostic()?;
-        for row in rows {
-            let (id, path) = row.into_diagnostic()?;
-            map.insert(id, path);
-        }
-    }
-    Ok(map)
 }
 
 /// Remove the staging directory; failure is reported, never fatal.

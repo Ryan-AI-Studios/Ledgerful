@@ -8,8 +8,8 @@ use crate::index::resolve::{
     ResolveCandidate, ResolveInput, build_resolve_maps, resolve_callee, resolve_candidate_from_row,
 };
 use crate::index::rows::{
-    delete_file_index_dependents, get_file_id_by_path, insert_symbol_row, load_all_file_bindings,
-    replace_file_bindings, upsert_file_row,
+    FileIdAllocator, delete_file_index_dependents, get_file_id_by_path, insert_symbol_row,
+    load_all_file_bindings, replace_file_bindings, upsert_file_row_allocated,
 };
 use crate::index::types::{ProjectFile, ProjectSymbol};
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
@@ -217,7 +217,11 @@ impl IncrementalSyncEngine {
 
         // Phase 2: SQLite mutations within the transaction (mutable borrow)
         let conn = self.indexer.storage_mut().get_connection_mut();
-        let tx = conn.unchecked_transaction().into_diagnostic()?;
+        // 0620 (D7): `IMMEDIATE`, so the id floor read below holds until commit.
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .into_diagnostic()?;
+        let mut alloc = FileIdAllocator::begin(&tx)?;
 
         let mut affected: Vec<AffectedFileRecord> = Vec::new();
         for item in &parsed {
@@ -251,9 +255,8 @@ impl IncrementalSyncEngine {
                     )
                     .into_diagnostic()?;
 
-                    // Upsert file row
-                    upsert_file_row(&tx, project_file)?;
-                    let file_id = get_file_id_by_path(&tx, &relative)?;
+                    // Upsert file row (new records take an allocator id)
+                    let file_id = upsert_file_row_allocated(&tx, &mut alloc, project_file)?;
 
                     // Insert new symbols and bindings
                     for ps in &item.project_symbols {

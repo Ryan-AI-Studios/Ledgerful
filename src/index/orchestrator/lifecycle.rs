@@ -1,5 +1,6 @@
 use super::ProjectIndexer;
 use crate::index::analysis::analyze_file;
+use crate::index::durable_tables;
 use crate::index::languages::Language;
 use crate::index::reorder::ReorderBuffer;
 use crate::index::rows as row_helpers;
@@ -11,8 +12,10 @@ use crate::state::storage::StorageManager;
 use camino::Utf8Path;
 use indicatif::{ProgressBar, ProgressStyle};
 use miette::{IntoDiagnostic, Result};
-use std::collections::HashMap;
+use rusqlite::OptionalExtension;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -69,12 +72,70 @@ pub(crate) fn full_index_with(
     indexer: &mut ProjectIndexer,
     opts: IndexRunOpts,
 ) -> Result<super::IndexStats> {
+    full_index_inner(indexer, opts, None)
+}
+
+/// [`full_index_with`] with a fault hook called inside the clear transaction,
+/// after the deletes and before `COMMIT` (0620, decision D11: a separate
+/// entry point, so `IndexRunOpts` gains no field).
+#[cfg(test)]
+pub(crate) fn full_index_with_clear_fault(
+    indexer: &mut ProjectIndexer,
+    opts: IndexRunOpts,
+    hook: ClearFault,
+) -> Result<super::IndexStats> {
+    full_index_inner(indexer, opts, Some(hook))
+}
+
+/// One full run (0620 §3.1): discovery and the duplicate-key check hold no
+/// write lock; the clear and the pinning of history-referenced file records
+/// are one `IMMEDIATE` transaction; parsing holds no write lock; each batch is
+/// its own `IMMEDIATE` transaction; `finalize_pinned_files` is one more. Only
+/// the clear is atomic with the deletes; the run as a whole is not (D1).
+fn full_index_inner(
+    indexer: &mut ProjectIndexer,
+    opts: IndexRunOpts,
+    clear_fault: Option<ClearFault>,
+) -> Result<super::IndexStats> {
     indexer.content_cache.clear();
     let start = Instant::now();
     let files = super::discovery::discover_files(indexer)?;
+    check_discovered_keys(&indexer.repo_path, &files)?;
 
-    clear_project_data(&mut indexer.storage)?;
+    indexer.pinned_files = clear_pinned_inner(&mut indexer.storage, clear_fault.as_ref())?;
+    let result = full_index_after_clear(indexer, files, opts, start);
+    // Run-scoped: reset on every exit path.
+    indexer.pinned_files = PinnedFiles::default();
+    result
+}
 
+/// Refuse a tree in which two discovered files share one normalized path key
+/// (a literal `src\a.rs` next to `src/a.rs` on Unix) before anything changes:
+/// both would adopt one record and mix their symbols (0620, D15).
+fn check_discovered_keys(repo_path: &Utf8Path, files: &[camino::Utf8PathBuf]) -> Result<()> {
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    for path in files {
+        let path = path
+            .strip_prefix(repo_path)
+            .unwrap_or(path.as_path())
+            .as_str();
+        let key = PinnedFiles::normalize(path);
+        if let Some(previous) = seen.insert(key.clone(), path) {
+            return Err(miette::miette!(
+                "Full index refused: source files {previous} and {path} share the path key `{key}`. \
+                 Nothing was changed."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn full_index_after_clear(
+    indexer: &mut ProjectIndexer,
+    files: Vec<camino::Utf8PathBuf>,
+    opts: IndexRunOpts,
+    start: Instant,
+) -> Result<super::IndexStats> {
     let pb = create_progress_bar(files.len());
     let pool = WorkerPool::new(opts.workers);
     let repo_path = indexer.repo_path.clone();
@@ -89,6 +150,11 @@ pub(crate) fn full_index_with(
     let stats = collect_results(indexer, stream, true);
     pb.finish_and_clear();
     let stats = stats?;
+    finalize_pinned_files(
+        &mut indexer.storage,
+        &indexer.pinned_files,
+        &indexer.repo_path,
+    )?;
     store_index_metadata(indexer)?;
     report_indexed_repo_size_for_timing(&indexer.storage);
 
@@ -334,12 +400,17 @@ struct PendingBatch {
 }
 
 impl PendingBatch {
-    fn flush(&mut self, storage: &mut StorageManager, is_full: bool) -> Result<()> {
+    fn flush(
+        &mut self,
+        storage: &mut StorageManager,
+        pinned: &mut PinnedFiles,
+        is_full: bool,
+    ) -> Result<()> {
         if self.files.is_empty() {
             return Ok(());
         }
         if is_full {
-            insert_batch(storage, &self.files, &self.symbols, &self.bindings)?;
+            insert_batch_pinned(storage, &self.files, &self.symbols, &self.bindings, pinned)?;
         } else {
             upsert_batch(storage, &self.files, &self.symbols, &self.bindings)?;
         }
@@ -430,7 +501,7 @@ fn collect_in_order(
             // Credit is released when the result leaves the reorder buffer.
             stream.admission().drained(seq);
             if batch.files.len() >= super::BATCH_SIZE {
-                batch.flush(&mut indexer.storage, is_full)?;
+                batch.flush(&mut indexer.storage, &mut indexer.pinned_files, is_full)?;
             }
         }
     }
@@ -443,7 +514,7 @@ fn collect_in_order(
         ));
     }
 
-    batch.flush(&mut indexer.storage, is_full)?;
+    batch.flush(&mut indexer.storage, &mut indexer.pinned_files, is_full)?;
 
     Ok(super::IndexStats {
         files_indexed,
@@ -476,31 +547,294 @@ pub(crate) const CLEARED_BY_FULL_INDEX: [&str; 15] = [
     "scip_indices",
 ];
 
-pub fn clear_project_data(storage: &mut StorageManager) -> Result<()> {
-    let conn = storage.get_connection_mut();
-    for table in CLEARED_BY_FULL_INDEX {
-        conn.execute(&format!("DELETE FROM {}", table), [])
-            .into_diagnostic()?;
-    }
-    Ok(())
+/// Test-only fault hook inside the clear transaction (after the deletes,
+/// before `COMMIT`); production passes `None`.
+pub(crate) type ClearFault = Arc<dyn Fn(&rusqlite::Connection) -> Result<()> + Send + Sync>;
+
+/// History-referenced `project_files` records kept by the clear (0620 §3.1).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PinnedFiles {
+    /// Normalized path → retained id (unambiguous: checked in the clear).
+    by_path: HashMap<String, i64>,
+    /// Every history-referenced id → its normalized path (`None` = no record).
+    before: BTreeMap<i64, Option<String>>,
+    /// Retained ids this run rewrote.
+    adopted: HashSet<i64>,
 }
 
+impl PinnedFiles {
+    /// The path key `parse_source_file` stores (`/` separators).
+    pub(crate) fn normalize(path: &str) -> String {
+        path.replace('\\', "/")
+    }
+}
+
+/// Clears the derived tables for a full index. History-referenced file
+/// records are kept (0620); see [`clear_project_data_pinned`]. Test-only since
+/// 0620: production runs the clear through `full_index_inner`.
+#[cfg(test)]
+pub fn clear_project_data(storage: &mut StorageManager) -> Result<()> {
+    clear_project_data_pinned(storage).map(|_| ())
+}
+
+/// The atomic, pin-aware clear (0620 §3.1). One `BEGIN IMMEDIATE`
+/// transaction: schema dependency check, every `CLEARED_BY_FULL_INDEX` delete
+/// (the `project_files` one keeps history-referenced records), a refusal when
+/// two retained records share one normalized path, then `COMMIT`. Any error
+/// rolls everything back. Ids that history references but that have no
+/// record are neither refused nor re-pointed (D4).
+#[cfg(test)]
+pub(crate) fn clear_project_data_pinned(storage: &mut StorageManager) -> Result<PinnedFiles> {
+    clear_pinned_inner(storage, None)
+}
+
+fn clear_pinned_inner(
+    storage: &mut StorageManager,
+    fault: Option<&ClearFault>,
+) -> Result<PinnedFiles> {
+    let conn = storage.get_connection_mut();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .into_diagnostic()?;
+    // Dependency rules only (D10): "Nothing was changed" covers this
+    // transaction, not the later batches or finalize.
+    let inv = durable_tables::inventory(&tx)?;
+    inv.check_dependencies_for("Full index")?;
+    let referenced = durable_tables::history_file_map(&tx, &inv)?;
+
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS temp.full_index_pinned_ids;
+         CREATE TEMP TABLE full_index_pinned_ids (id INTEGER PRIMARY KEY);",
+    )
+    .into_diagnostic()?;
+    {
+        let mut stmt = tx
+            .prepare("INSERT INTO temp.full_index_pinned_ids (id) VALUES (?1)")
+            .into_diagnostic()?;
+        for id in referenced.keys() {
+            stmt.execute([id]).into_diagnostic()?;
+        }
+    }
+    for table in CLEARED_BY_FULL_INDEX {
+        if table == "project_files" {
+            tx.execute(
+                "DELETE FROM main.project_files \
+                 WHERE id NOT IN (SELECT id FROM temp.full_index_pinned_ids)",
+                [],
+            )
+            .into_diagnostic()?;
+        } else {
+            tx.execute(&format!("DELETE FROM main.{table}"), [])
+                .into_diagnostic()?;
+        }
+    }
+
+    // The retained records: exactly the live history-referenced ones.
+    let retained: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, file_path FROM main.project_files ORDER BY id")
+            .into_diagnostic()?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .into_diagnostic()?
+            .collect::<rusqlite::Result<_>>()
+            .into_diagnostic()?
+    };
+    let mut pinned = PinnedFiles::default();
+    for (id, path) in retained {
+        let key = PinnedFiles::normalize(&path);
+        if let Some(other) = pinned.by_path.insert(key.clone(), id) {
+            // Dropping `tx` rolls the clear back.
+            return Err(miette::miette!(
+                "Full index refused: history-referenced file records {other} and {id} share the path `{key}`. \
+                 Nothing was changed."
+            ));
+        }
+    }
+    pinned.before = referenced
+        .into_iter()
+        .map(|(id, path)| (id, path.map(|p| PinnedFiles::normalize(&p))))
+        .collect();
+
+    if let Some(hook) = fault {
+        hook(&tx)?;
+    }
+    tx.execute_batch("DROP TABLE temp.full_index_pinned_ids;")
+        .into_diagnostic()?;
+    tx.commit().into_diagnostic()?;
+    Ok(pinned)
+}
+
+/// A full batch with no pinned records. Test-only since 0620: production
+/// flushes through `insert_batch_pinned`.
+#[cfg(test)]
 pub fn insert_batch(
     storage: &mut StorageManager,
     files: &[ProjectFile],
     symbols: &[Vec<ProjectSymbol>],
     bindings: &[Vec<crate::index::bindings::FileBinding>],
 ) -> Result<()> {
+    insert_batch_pinned(
+        storage,
+        files,
+        symbols,
+        bindings,
+        &mut PinnedFiles::default(),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Begin-to-commit hold of each full-batch transaction on this thread
+    /// (0620 D14/D19 evidence).
+    pub(crate) static BATCH_HOLDS: std::cell::RefCell<Vec<std::time::Duration>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One full batch in one `IMMEDIATE` transaction (0620 §3.2, §3.2b). It reads
+/// the id floor and the existing records for its paths before its first
+/// write, so it takes the write lock up front (same reason as
+/// [`upsert_batch`]). Per file, the record that ends up holding the path is
+/// found, never assumed absent: a retained (pinned) id wins, then a record a
+/// concurrent writer created for the path, else a new allocator id. Symbols
+/// and bindings use that id, never `last_insert_rowid()`.
+pub(crate) fn insert_batch_pinned(
+    storage: &mut StorageManager,
+    files: &[ProjectFile],
+    symbols: &[Vec<ProjectSymbol>],
+    bindings: &[Vec<crate::index::bindings::FileBinding>],
+    pinned: &mut PinnedFiles,
+) -> Result<()> {
     let conn = storage.get_connection_mut();
-    let tx = conn.unchecked_transaction().into_diagnostic()?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .into_diagnostic()?;
+    #[cfg(test)]
+    let began = Instant::now();
+    let mut alloc = row_helpers::FileIdAllocator::begin(&tx)?;
+
+    // 1. Pinned id `P` and existing record `C` per file (normalized key).
+    let mut plan: Vec<(String, Option<i64>, Option<i64>)> = Vec::with_capacity(files.len());
+    let mut existing_paths: Vec<String> = Vec::new();
+    for pf in files {
+        let key = PinnedFiles::normalize(&pf.file_path);
+        let pinned_id = pinned.by_path.get(&key).copied();
+        let current = row_helpers::find_file_id_by_exact_path(&tx, &key)?;
+        if current.is_some() {
+            existing_paths.push(key.clone());
+        }
+        plan.push((key, pinned_id, current));
+    }
+    // 2. Replace whatever symbols and dependents those records carry (a
+    //    concurrent incremental may have written them after the clear). No-op
+    //    in the common case.
+    let refs: Vec<&str> = existing_paths.iter().map(String::as_str).collect();
+    row_helpers::delete_files_index_rows_on(&tx, &refs)?;
+
+    // 3. Which id survives, then 4. symbols and bindings under it.
     for (i, pf) in files.iter().enumerate() {
-        row_helpers::insert_file_row(&tx, pf)?;
-        let file_id = tx.last_insert_rowid();
+        let (key, pinned_id, current) = &plan[i];
+        let file_id = match (*pinned_id, *current) {
+            (None, None) => {
+                let id = alloc.allocate()?;
+                row_helpers::insert_file_row_with_id(&tx, id, pf)?;
+                id
+            }
+            (None, Some(c)) => {
+                row_helpers::adopt_file_row(&tx, c, pf)?;
+                c
+            }
+            (Some(p), None) => {
+                row_helpers::adopt_file_row(&tx, p, pf)?;
+                pinned.adopted.insert(p);
+                p
+            }
+            (Some(p), Some(c)) if c == p => {
+                row_helpers::adopt_file_row(&tx, p, pf)?;
+                pinned.adopted.insert(p);
+                p
+            }
+            (Some(p), Some(c)) => {
+                if durable_tables::history_references_file(&tx, c)? {
+                    return Err(miette::miette!(
+                        "Full index refused to merge file records {p} and {c} for `{key}`: CI history \
+                         references both. This batch was rolled back."
+                    ));
+                }
+                tx.execute("DELETE FROM project_files WHERE id = ?1", [c])
+                    .into_diagnostic()?;
+                row_helpers::adopt_file_row(&tx, p, pf)?;
+                pinned.adopted.insert(p);
+                p
+            }
+        };
         for ps in &symbols[i] {
             row_helpers::insert_symbol_row(&tx, ps, file_id)?;
         }
         let file_bindings = bindings.get(i).map(Vec::as_slice).unwrap_or(&[]);
         row_helpers::replace_file_bindings(&tx, file_id, file_bindings)?;
+    }
+    tx.commit().into_diagnostic()?;
+    #[cfg(test)]
+    BATCH_HOLDS.with(|holds| holds.borrow_mut().push(began.elapsed()));
+    Ok(())
+}
+
+/// After the last batch (0620 §3.3), one `IMMEDIATE` transaction: a retained
+/// record the run did not rewrite is tombstoned (`DELETED`) when its file is
+/// gone and left byte-identical when it is present (0613's rule, D2; the
+/// stored path is judged with `/` separators). Then every history-referenced
+/// id must resolve exactly as before (same normalized path, or still no
+/// record), else roll back and fail.
+fn finalize_pinned_files(
+    storage: &mut StorageManager,
+    pinned: &PinnedFiles,
+    repo_path: &Utf8Path,
+) -> Result<()> {
+    if pinned.before.is_empty() {
+        return Ok(());
+    }
+    let conn = storage.get_connection_mut();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .into_diagnostic()?;
+    let mut retained: Vec<(&String, &i64)> = pinned.by_path.iter().collect();
+    retained.sort();
+    for (key, id) in retained {
+        if pinned.adopted.contains(id) {
+            continue;
+        }
+        if !repo_path.join(key).exists() {
+            tx.execute(
+                "UPDATE project_files SET parse_status = 'DELETED' WHERE id = ?1",
+                [id],
+            )
+            .into_diagnostic()?;
+        }
+    }
+    let mut moved: Vec<String> = Vec::new();
+    for (id, before) in &pinned.before {
+        let now: Option<String> = tx
+            .query_row(
+                "SELECT file_path FROM project_files WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .into_diagnostic()?;
+        let now = now.map(|p| PinnedFiles::normalize(&p));
+        if &now != before {
+            moved.push(format!(
+                "{id} ({} -> {})",
+                before.as_deref().unwrap_or("missing"),
+                now.as_deref().unwrap_or("missing")
+            ));
+        }
+    }
+    if !moved.is_empty() {
+        return Err(miette::miette!(
+            "History would point at a different file after the full index: {}",
+            moved.join(", ")
+        ));
     }
     tx.commit().into_diagnostic()
 }
@@ -542,9 +876,11 @@ pub(crate) fn upsert_batch_rows(
     symbols: &[Vec<ProjectSymbol>],
     bindings: &[Vec<crate::index::bindings::FileBinding>],
 ) -> Result<()> {
+    // 0620 (D7): new records take ids from the shared allocator, never
+    // SQLite's implicit `max(rowid) + 1`.
+    let mut alloc = row_helpers::FileIdAllocator::begin(tx)?;
     for (i, pf) in files.iter().enumerate() {
-        row_helpers::upsert_file_row(tx, pf)?;
-        let file_id = row_helpers::get_file_id_by_path(tx, &pf.file_path)?;
+        let file_id = row_helpers::upsert_file_row_allocated(tx, &mut alloc, pf)?;
         for ps in &symbols[i] {
             row_helpers::insert_symbol_row(tx, ps, file_id)?;
         }

@@ -296,19 +296,29 @@ impl<'a> TestMapper<'a> {
         let mut mappings = 0;
         let conn = self.storage.get_connection();
 
-        let test_file_id: i64 = match conn.query_row(
-            "SELECT id FROM project_files WHERE file_path = 'lcov.info'",
-            [],
-            |row| row.get(0),
-        ) {
-            Ok(id) => id,
-            Err(_) => {
-                conn.execute(
-                    "INSERT INTO project_files (file_path, language, parse_status) VALUES ('lcov.info', 'LCOV', 'OK')",
-                    []
-                ).into_diagnostic()?;
-                conn.last_insert_rowid()
-            }
+        // 0620 (D16, D20): one `IMMEDIATE` transaction; a new record takes an
+        // allocator id and supplies the `NOT NULL` `last_indexed_at`.
+        let test_file_id: i64 = {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .into_diagnostic()?;
+            let id = match crate::index::rows::find_file_id_by_exact_path(&tx, "lcov.info")? {
+                Some(id) => id,
+                None => {
+                    let id = crate::index::rows::FileIdAllocator::begin(&tx)?.allocate()?;
+                    tx.execute(
+                        "INSERT INTO project_files (id, file_path, language, parse_status, last_indexed_at) \
+                         VALUES (?1, 'lcov.info', 'LCOV', 'OK', ?2)",
+                        rusqlite::params![id, chrono::Utc::now().to_rfc3339()],
+                    )
+                    .into_diagnostic()?;
+                    id
+                }
+            };
+            tx.commit().into_diagnostic()?;
+            id
         };
 
         let mut file_id_cache: HashMap<String, i64> = HashMap::new();
@@ -621,6 +631,46 @@ fn extract_python_imported_names(content: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0620 (D7, D16): the `lcov.info` record is written in an `IMMEDIATE`
+    /// transaction: with another connection holding the write lock it waits
+    /// (busy handler observed), then inserts. Called directly: `extract` may
+    /// write mappings first, and its caller swallows the `Result`.
+    #[test]
+    #[allow(non_snake_case)]
+    fn test_mapping_lcov_file_row__competing_writer__waits_then_inserts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lcov.info"),
+            "SF:src/a.rs
+DA:1,1
+end_of_record
+",
+        )
+        .unwrap();
+        let db_path = dir.path().join("ledger.db");
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let mut storage = StorageManager::init_staging(&db_path, root).unwrap();
+        let (committer, calls) =
+            crate::index::rows::hold_write_lock_until_busy(&db_path, storage.get_connection_mut());
+        let mapper = TestMapper::new(&storage, dir.path().to_path_buf());
+        let result = mapper.import_lcov_if_present(&mut Vec::new());
+        let seen = committer.join().unwrap();
+        result.expect("waits, then imports");
+        assert!(
+            seen && calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the busy handler was not called (not an IMMEDIATE begin?)"
+        );
+        let rows: i64 = storage
+            .get_connection()
+            .query_row(
+                "SELECT COUNT(*) FROM project_files WHERE file_path = 'lcov.info' AND last_indexed_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
 
     #[test]
     fn test_is_test_function_prefix() {

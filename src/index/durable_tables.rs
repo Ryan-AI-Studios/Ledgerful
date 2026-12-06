@@ -122,12 +122,20 @@ impl SchemaInventory {
 
     /// Refuse when any dependency could carry a repair write into preserved data.
     pub(crate) fn check_dependencies(&self) -> Result<()> {
+        self.check_dependencies_for("Repair")
+    }
+
+    /// [`check_dependencies`](Self::check_dependencies) for another operation
+    /// (0620: `"Full index"`). The message names `operation`; for `"Repair"`
+    /// it is the repair's original text.
+    pub(crate) fn check_dependencies_for(&self, operation: &str) -> Result<()> {
         if self.violations.is_empty() {
             return Ok(());
         }
         Err(miette!(
-            "Repair refused: the database schema has dependencies the repair cannot classify ({}). \
+            "{operation} refused: the database schema has dependencies the {} cannot classify ({}). \
              Nothing was changed.",
+            operation.to_lowercase(),
             self.violations.join("; ")
         ))
     }
@@ -353,6 +361,73 @@ pub(crate) fn inventory(conn: &Connection) -> Result<SchemaInventory> {
     Ok(inv)
 }
 
+/// File id -> file path (`None` when the record is missing) for every id that
+/// preserved history references through an allowed durable reference.
+pub(crate) fn history_file_map(
+    conn: &Connection,
+    inv: &SchemaInventory,
+) -> Result<BTreeMap<i64, Option<String>>> {
+    let mut map = BTreeMap::new();
+    for (child, from, parent, to) in ALLOWED_DURABLE_REFS {
+        if !MIXED_TABLES.iter().any(|t| same_ident(t, parent)) {
+            continue;
+        }
+        let Some(child) = inv.preserved_name(child) else {
+            continue;
+        };
+        let sql = format!(
+            "SELECT DISTINCT x.{from}, pf.file_path FROM main.{child} x              LEFT JOIN main.{parent} pf ON pf.{to} = x.{from} WHERE x.{from} IS NOT NULL",
+            child = quote_ident(child),
+            from = quote_ident(from),
+            parent = quote_ident(parent),
+            to = quote_ident(to)
+        );
+        let mut stmt = conn.prepare(&sql).into_diagnostic()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .into_diagnostic()?;
+        for row in rows {
+            let (id, path) = row.into_diagnostic()?;
+            map.insert(id, path);
+        }
+    }
+    Ok(map)
+}
+
+/// Whether preserved history references the `project_files` record `id`
+/// through an allowed durable reference (0620 §3.2b reconciliation).
+pub(crate) fn history_references_file(conn: &Connection, id: i64) -> Result<bool> {
+    for (child, from, parent, _to) in ALLOWED_DURABLE_REFS {
+        if !same_ident(parent, "project_files") {
+            continue;
+        }
+        let exists: bool = conn
+            .query_row(
+                // Case-insensitive, as SQLite resolves identifiers.
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_master \
+                 WHERE type = 'table' AND name = ?1 COLLATE NOCASE)",
+                [child],
+                |r| r.get(0),
+            )
+            .into_diagnostic()?;
+        if !exists {
+            continue;
+        }
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM main.{child} WHERE {from} = ?1)",
+            child = quote_ident(child),
+            from = quote_ident(from)
+        );
+        let referenced: bool = conn.query_row(&sql, [id], |r| r.get(0)).into_diagnostic()?;
+        if referenced {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
@@ -498,6 +573,33 @@ mod tests {
         let inv = inventory(&conn).expect("inventory");
         let err = inv.check_dependencies().expect_err("must refuse");
         assert!(err.to_string().contains("ON DELETE"), "{err}");
+    }
+
+    /// 0620: the repair text is byte-identical; the full index names itself.
+    #[test]
+    fn check_dependencies_for__operation_name__in_message() {
+        let conn = migrated();
+        conn.execute_batch("CREATE VIEW probe_view AS SELECT file_path FROM project_files;")
+            .expect("view");
+        let inv = inventory(&conn).expect("inventory");
+        assert_eq!(
+            inv.check_dependencies()
+                .expect_err("repair refuses")
+                .to_string(),
+            "Repair refused: the database schema has dependencies the repair cannot classify \
+             (view `probe_view` is not classified). Nothing was changed."
+        );
+        assert_eq!(
+            inv.check_dependencies_for("Full index")
+                .expect_err("full index refuses")
+                .to_string(),
+            "Full index refused: the database schema has dependencies the full index cannot \
+             classify (view `probe_view` is not classified). Nothing was changed."
+        );
+        let clean = inventory(&migrated()).expect("inventory");
+        clean
+            .check_dependencies_for("Full index")
+            .expect("a clean schema passes");
     }
 
     #[test]

@@ -26,7 +26,6 @@ pub struct CIGateStats {
 }
 
 struct CIGateRow {
-    ci_file_id: i64,
     platform: String,
     job_name: String,
     trigger: Option<String>,
@@ -39,8 +38,6 @@ struct CIGateRow {
     needs: Option<String>,
     uses: Option<String>,
 }
-
-const CI_GATE_BATCH_SIZE: usize = 500;
 
 pub struct CIGateExtractor<'a> {
     storage: &'a StorageManager,
@@ -100,7 +97,6 @@ impl<'a> CIGateExtractor<'a> {
         let mut circleci_gates = 0usize;
         let mut makefile_gates = 0usize;
         let mut files_processed = 0usize;
-        let mut batch: Vec<CIGateRow> = Vec::new();
 
         for (relative_path, platform) in &ci_files {
             let full_path = self.repo_path.join(relative_path);
@@ -112,9 +108,6 @@ impl<'a> CIGateExtractor<'a> {
                 }
             };
 
-            // Get or create the project_files entry
-            let file_id = self.ensure_file_entry(relative_path, &content, &now)?;
-
             // Parse based on platform
             let gates = match platform.as_str() {
                 "github_actions" => parse_github_actions(&content, Some(relative_path.as_str())),
@@ -124,9 +117,9 @@ impl<'a> CIGateExtractor<'a> {
                 _ => Vec::new(),
             };
 
+            let mut rows = Vec::with_capacity(gates.len());
             for gate in &gates {
-                batch.push(CIGateRow {
-                    ci_file_id: file_id,
+                rows.push(CIGateRow {
                     platform: platform.clone(),
                     job_name: gate.job_name.clone(),
                     trigger: gate.trigger.clone(),
@@ -155,19 +148,10 @@ impl<'a> CIGateExtractor<'a> {
                 }
 
                 total_gates += 1;
-
-                if batch.len() >= CI_GATE_BATCH_SIZE {
-                    self.insert_batch(&batch)?;
-                    batch.clear();
-                }
             }
 
+            self.write_file_gates(relative_path, &content, &now, &rows)?;
             files_processed += 1;
-        }
-
-        // Flush remaining
-        if !batch.is_empty() {
-            self.insert_batch(&batch)?;
         }
 
         info!(
@@ -233,30 +217,47 @@ impl<'a> CIGateExtractor<'a> {
         ci_files
     }
 
-    fn ensure_file_entry(&self, relative_path: &str, content: &str, now: &str) -> Result<i64> {
-        let content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-
-        // Check if file already exists
+    /// Resolve or create the CI file's `project_files` record and write its
+    /// gates in one `IMMEDIATE` transaction (0620), so a concurrent full index
+    /// cannot clear the record and reuse its id between the two. Returns the id.
+    fn write_file_gates(
+        &self,
+        relative_path: &str,
+        content: &str,
+        now: &str,
+        rows: &[CIGateRow],
+    ) -> Result<i64> {
         let conn = self.storage.get_connection();
-        let existing_id: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM project_files WHERE file_path = ?1",
-                [relative_path],
-                |row| row.get(0),
-            )
-            .ok();
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .into_diagnostic()?;
+        let file_id = Self::ensure_file_entry(&tx, relative_path, content, now)?;
+        #[cfg(test)]
+        crate::index::rows::enrichment_write_gap();
+        Self::insert_gates(&tx, file_id, rows, now)?;
+        tx.commit().into_diagnostic()?;
+        Ok(file_id)
+    }
 
-        if let Some(id) = existing_id {
+    /// The CI file's record id inside the caller's transaction: an existing
+    /// record under any slash variant of the path is reused as is, a new one
+    /// takes an allocator id.
+    fn ensure_file_entry(
+        tx: &rusqlite::Transaction<'_>,
+        relative_path: &str,
+        content: &str,
+        now: &str,
+    ) -> Result<i64> {
+        let content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+        if let Some(id) = crate::index::rows::find_file_id_by_path_variants(tx, relative_path)? {
             return Ok(id);
         }
-
-        // Insert new file entry using a transaction
-        let conn = self.storage.get_connection();
-        let tx = conn.unchecked_transaction().into_diagnostic()?;
+        let id = crate::index::rows::FileIdAllocator::begin(tx)?.allocate()?;
         tx.execute(
-            "INSERT INTO project_files (file_path, language, content_hash, file_size, parser_version, parse_status, last_indexed_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO project_files (id, file_path, language, content_hash, file_size, parser_version, parse_status, last_indexed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![
+                id,
                 relative_path,
                 "YAML", // Most CI configs are YAML
                 content_hash,
@@ -267,23 +268,21 @@ impl<'a> CIGateExtractor<'a> {
             ],
         )
         .into_diagnostic()?;
-
-        let id = tx.last_insert_rowid();
-        tx.commit().into_diagnostic()?;
         Ok(id)
     }
 
-    fn insert_batch(&self, rows: &[CIGateRow]) -> Result<()> {
-        let conn = self.storage.get_connection();
-        let tx = conn.unchecked_transaction().into_diagnostic()?;
-        let now = chrono::Utc::now().to_rfc3339();
-
+    fn insert_gates(
+        tx: &rusqlite::Transaction<'_>,
+        ci_file_id: i64,
+        rows: &[CIGateRow],
+        now: &str,
+    ) -> Result<()> {
         for row in rows {
             tx.execute(
                 "INSERT INTO ci_gates (ci_file_id, platform, job_name, trigger, steps, workflow_name, environment, artifacts, release_gates, job_if, needs, uses, last_indexed_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![
-                    row.ci_file_id,
+                    ci_file_id,
                     row.platform,
                     row.job_name,
                     row.trigger,
@@ -300,8 +299,6 @@ impl<'a> CIGateExtractor<'a> {
             )
             .into_diagnostic()?;
         }
-
-        tx.commit().into_diagnostic()?;
         Ok(())
     }
 }
@@ -457,6 +454,38 @@ fn is_generated_ci_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0620 (D7): the per-file write begins `IMMEDIATE`: with another
+    /// connection holding the write lock it waits (busy handler observed),
+    /// then inserts. Called directly: `extract` deletes `ci_gates` first.
+    #[test]
+    #[allow(non_snake_case)]
+    fn ci_gates_ensure_file_entry__competing_writer__waits_then_inserts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ledger.db");
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let mut storage = StorageManager::init_staging(&db_path, root).unwrap();
+        let (committer, calls) =
+            crate::index::rows::hold_write_lock_until_busy(&db_path, storage.get_connection_mut());
+        let extractor = CIGateExtractor::new(&storage, dir.path().to_path_buf());
+        let result =
+            extractor.write_file_gates(".github/workflows/ci.yml", "name: ci\n", "now", &[]);
+        let seen = committer.join().unwrap();
+        let id = result.expect("waits, then inserts");
+        assert!(
+            seen && calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the busy handler was not called (not an IMMEDIATE begin?)"
+        );
+        let stored: String = storage
+            .get_connection()
+            .query_row(
+                "SELECT file_path FROM project_files WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, ".github/workflows/ci.yml");
+    }
 
     #[test]
     fn test_parse_github_actions_basic() {

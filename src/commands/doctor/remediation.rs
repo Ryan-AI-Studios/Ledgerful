@@ -287,8 +287,7 @@ pub fn graph_content_stale_index_health_line(n: usize) -> String {
 /// marker means "the graph has not been rebuilt from the repaired index since
 /// the repair"; `index --incremental --analyze-graph` rebuilds it (upserts
 /// only: records for removed files are not pruned, pre-existing behaviour).
-/// The full-mode `index --analyze-graph` is not prescribed: its full clear
-/// fails while CI history references file records (pre-existing).
+/// The incremental command is prescribed because it is the cheaper rebuild.
 /// Severity Warn / Index — does **not** flip `readyForPublish`.
 pub fn build_graph_refresh_required_finding(repaired_at: &str) -> DoctorFinding {
     DoctorFinding::warn(

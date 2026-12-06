@@ -52,6 +52,9 @@ pub struct ProjectIndexer {
     /// Run-scoped source text from the WorkerPool parse. Keyed by normalized
     /// relative path (`/` slashes), never `file_id`. Cleared after extract.
     content_cache: HashMap<String, Arc<str>>,
+    /// History-referenced file records kept by the running full index (0620);
+    /// empty outside a full run.
+    pinned_files: lifecycle::PinnedFiles,
     /// 0613: `graph_refresh_required` generation observed before graph inputs
     /// were read. `None` = not captured yet (graph analysis reads it itself).
     graph_marker_snapshot: Option<Option<String>>,
@@ -80,6 +83,7 @@ impl ProjectIndexer {
             repo_path,
             config,
             content_cache: HashMap::new(),
+            pinned_files: lifecycle::PinnedFiles::default(),
             graph_marker_snapshot: None,
         }
     }
@@ -159,6 +163,7 @@ impl ProjectIndexer {
             repo_path,
             config: Config::default(),
             content_cache: HashMap::new(),
+            pinned_files: lifecycle::PinnedFiles::default(),
             graph_marker_snapshot: None,
         }
     }
