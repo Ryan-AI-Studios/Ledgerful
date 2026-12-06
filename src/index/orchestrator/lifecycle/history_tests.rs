@@ -1566,6 +1566,52 @@ fn full_index__referenced_backslash_path__adopted_with_same_id() {
     assert_eq!(a_fn, legacy);
 }
 
+/// M7 on the slash-variant arm: the legacy `src\b.rs` record is adopted after
+/// the batch inserted `src/a.rs` and its symbol, so the connection's last
+/// insert rowid is not the pinned id; `b_fn` must still use the pinned id.
+#[test]
+fn full_index__backslash_path_adopted_after_an_insert__symbols_use_pinned_id() {
+    let repo = tempfile::tempdir().expect("repo");
+    let db = tempfile::tempdir().expect("db");
+    write_sources(repo.path(), &["a", "b"]);
+    let mut indexer = disk_indexer(repo.path(), db.path());
+    full_index(&mut indexer).expect("baseline full index");
+    let legacy = {
+        let conn = indexer.storage().get_connection();
+        conn.execute(
+            "UPDATE project_files SET file_path = 'src\\b.rs' WHERE file_path = 'src/b.rs'",
+            [],
+        )
+        .expect("legacy path");
+        let embedding = seed_embedding(conn);
+        seed_history_for_path(conn, embedding, "src\\b.rs");
+        id_at(conn, "src/b.rs").expect("legacy b")
+    };
+
+    full_index(&mut indexer).expect("full index");
+
+    let conn = indexer.storage().get_connection();
+    let symbol_file = |name: &str| -> (i64, i64) {
+        conn.query_row(
+            "SELECT id, file_id FROM project_symbols WHERE symbol_name = ?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("symbol")
+    };
+    let (a_symbol, a_file) = symbol_file("a_fn");
+    assert_ne!(a_file, legacy, "src/a.rs was inserted under a new id");
+    assert_ne!(
+        a_symbol, legacy,
+        "precondition: the last insert before the adoption is not the pinned id"
+    );
+    assert_eq!(symbol_file("b_fn").1, legacy, "b_fn uses the pinned id");
+    assert_eq!(
+        id_paths(conn).get(&legacy).map(String::as_str),
+        Some("src/b.rs")
+    );
+}
+
 /// DoD-4 (§3.3, D2, R4): a retained record the run did not rewrite is
 /// tombstoned when its file is gone and byte-identical when it is present
 /// (existence judged with `/`); a later CI-gates pass re-adopts the workflow
