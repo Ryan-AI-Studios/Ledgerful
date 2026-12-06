@@ -160,11 +160,28 @@ mod redaction_r2_tests {
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { std::env::remove_var(k) };
         }
+        let url = "http://127.0.0.1:8081/v1?token=querymarkervalue&mode=fast";
         let mut config = crate::config::model::Config::default();
         config.gemini.api_key = None;
-        config.local_model.base_url =
-            "http://127.0.0.1:8081/v1?token=querymarkervalue&mode=fast".to_string();
-        let out = super::render_verify_report(&config, true, Some("backend"), false);
+        config.local_model.base_url = url.to_string();
+        // Hermetic inputs: `prefer_local` pins the Local backend whatever
+        // Gemini key the process env or a repository `.env` holds, and an
+        // explicit provenance context says the URL comes from the config file.
+        // `render_verify_report` would read the ambient layout's config: with
+        // no `local_model.base_url` there, the row is classed as a default and
+        // dropped from non-verbose output (as on CI), so the redaction
+        // assertions below would never see it.
+        config.local_model.prefer_local = true;
+        let raw = toml::from_str::<toml::Value>(&format!(
+            "[local_model]\nbase_url = \"{url}\"\nprefer_local = true\n"
+        ))
+        .expect("valid toml fixture");
+        let ctx = super::ProvenanceContext {
+            keys: super::present_toml_keys(&raw),
+            config_location: ".ledgerful/config.toml".to_string(),
+            raw: Some(raw),
+        };
+        let out = super::render_verify_report_with(&config, true, Some("backend"), false, &ctx);
         for (k, v) in saved {
             if let Some(v) = v {
                 // SAFETY: this test is serial(env), so no other thread reads or writes the environment meanwhile.
@@ -180,6 +197,10 @@ mod redaction_r2_tests {
         assert!(
             out.contains("token=redacted"),
             "query key kept, value redacted: {out}"
+        );
+        assert!(
+            out.contains("http://127.0.0.1:8081/v1?token=redacted&mode=redacted"),
+            "base_url row rendered with every query value redacted: {out}"
         );
     }
 }
