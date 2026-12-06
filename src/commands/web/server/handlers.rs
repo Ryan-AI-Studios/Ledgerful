@@ -1423,30 +1423,81 @@ pub(crate) const EMBEDDED_SPA_FALLBACK_MESSAGE: &str = "No embedded dashboard in
 struct SpaAssets;
 
 /// Serve an exact static asset or its emitted directory index. Unknown paths
-/// fall back to `index.html` so client-side routing works.
+/// fall back to `index.html` so client-side routing works, except under
+/// `/_next`, where a missing asset is a 404.
 #[cfg(all(not(debug_assertions), feature = "embed-spa"))]
 pub(crate) async fn embedded_spa_handler(uri: axum::http::Uri) -> Result<Response, WebError> {
     let request_path = uri.path();
     serve_embedded_asset(request_path)
 }
 
+/// Which embedded asset a dashboard request is served from.
+#[cfg(any(test, all(not(debug_assertions), feature = "embed-spa")))]
+#[derive(Debug, PartialEq, Eq)]
+enum SpaResolution {
+    /// Serve this asset key (relative to the export root).
+    Serve(String),
+    /// A `/_next` asset request with no exact match.
+    NextMiss,
+    /// No match and no `index.html` to fall back to.
+    MissingIndex,
+}
+
+/// Resolve a request path to an embedded asset key: the exact asset, else its
+/// emitted directory index, else `index.html` for client-side routing.
+#[cfg(any(test, all(not(debug_assertions), feature = "embed-spa")))]
+fn resolve_spa_key(request_path: &str, exists: impl Fn(&str) -> bool) -> SpaResolution {
+    let asset_path = request_path.trim_start_matches('/');
+    if exists(asset_path) {
+        return SpaResolution::Serve(asset_path.to_string());
+    }
+    // `/_next` holds build assets only: a miss is a missing file, never a page.
+    // Segment match, so `/_nextish` stays an ordinary route.
+    if asset_path == "_next" || asset_path.starts_with("_next/") {
+        return SpaResolution::NextMiss;
+    }
+    if !asset_path.is_empty() {
+        let directory = asset_path.strip_suffix('/').unwrap_or(asset_path);
+        let directory_index = format!("{directory}/index.html");
+        if exists(&directory_index) {
+            return SpaResolution::Serve(directory_index);
+        }
+    }
+    if exists("index.html") {
+        SpaResolution::Serve("index.html".to_string())
+    } else {
+        SpaResolution::MissingIndex
+    }
+}
+
+/// `Cache-Control` for an embedded response, keyed on the served asset key.
+#[cfg(any(test, all(not(debug_assertions), feature = "embed-spa")))]
+fn spa_cache_control(served_key: &str) -> &'static str {
+    // Only these export directories hold content-hashed file names. Everything
+    // else (HTML, RSC `.txt` payloads, the fixed-build-id manifests under
+    // `_next/static/<build-id>/`) keeps its URL across builds and must revalidate.
+    const HASHED_PREFIXES: [&str; 2] = ["_next/static/chunks/", "_next/static/media/"];
+    if HASHED_PREFIXES
+        .iter()
+        .any(|prefix| served_key.starts_with(prefix))
+    {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
 #[cfg(all(not(debug_assertions), feature = "embed-spa"))]
 fn serve_embedded_asset(request_path: &str) -> Result<Response, WebError> {
-    let asset_path = request_path.trim_start_matches('/');
-    let (file, path_for_mime) = SpaAssets::get(asset_path)
-        .map(|f| (f, asset_path))
-        .or_else(|| {
-            if asset_path.is_empty() {
-                return None;
-            }
-            let directory = asset_path.strip_suffix('/').unwrap_or(asset_path);
-            let directory_index = format!("{directory}/index.html");
-            SpaAssets::get(&directory_index).map(|f| (f, "index.html"))
-        })
-        .or_else(|| SpaAssets::get("index.html").map(|f| (f, "index.html")))
-        .ok_or_else(|| WebError::Internal("index.html missing from embedded SPA".to_string()))?;
+    let missing_index = || WebError::Internal("index.html missing from embedded SPA".to_string());
+    let key = match resolve_spa_key(request_path, |key| SpaAssets::get(key).is_some()) {
+        SpaResolution::Serve(key) => key,
+        SpaResolution::NextMiss => return Err(WebError::NotFound),
+        SpaResolution::MissingIndex => return Err(missing_index()),
+    };
+    let file = SpaAssets::get(&key).ok_or_else(missing_index)?;
 
-    let content_type = mime_guess::from_path(path_for_mime)
+    let content_type = mime_guess::from_path(&key)
         .first_or_octet_stream()
         .to_string();
 
@@ -1456,11 +1507,9 @@ fn serve_embedded_asset(request_path: &str) -> Result<Response, WebError> {
         HeaderValue::from_str(&content_type)
             .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
-    // Embedded assets are immutable (baked at compile time). Aggressive caching
-    // avoids redundant transfers on the localhost dashboard.
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+        HeaderValue::from_static(spa_cache_control(&key)),
     );
 
     Ok(response)
@@ -1531,6 +1580,110 @@ mod tests {
         );
     }
 
+    /// Export-shaped fixture tree for the embedded-serving helpers.
+    fn spa_fixture() -> tempfile::TempDir {
+        let tmp = tempdir().unwrap();
+        for key in [
+            "index.html",
+            "changes/index.html",
+            "changes.html",
+            "favicon.ico",
+            "__next._tree.txt",
+            "404.html",
+            "_next/static/index.html",
+            "_next/static/chunks/abc123.js",
+            "_next/static/media/font.woff2",
+            "_next/static/ledgerful-frontend/_buildManifest.js",
+        ] {
+            let path = tmp.path().join(key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, key).unwrap();
+        }
+        tmp
+    }
+
+    fn served_key(root: &std::path::Path, request_path: &str) -> SpaResolution {
+        resolve_spa_key(request_path, |key| root.join(key).is_file())
+    }
+
+    #[test]
+    fn spa_cache_control_html_revalidates_hashed_assets_immutable() {
+        let tmp = spa_fixture();
+        for request_path in [
+            "/",
+            "/__unknown__/",
+            "/changes",
+            "/changes/",
+            "/changes.html",
+            "/favicon.ico",
+            "/__next._tree.txt",
+            "/404.html",
+            "/_next/static/ledgerful-frontend/_buildManifest.js",
+        ] {
+            let SpaResolution::Serve(key) = served_key(tmp.path(), request_path) else {
+                panic!("{request_path} must resolve to an asset");
+            };
+            assert_eq!(
+                spa_cache_control(&key),
+                "no-cache",
+                "{request_path} (served key {key}) must revalidate"
+            );
+        }
+        for key in [
+            "_next/static/chunks/abc123.js",
+            "_next/static/media/font.woff2",
+        ] {
+            assert_eq!(
+                served_key(tmp.path(), &format!("/{key}")),
+                SpaResolution::Serve(key.to_string())
+            );
+            assert_eq!(
+                spa_cache_control(key),
+                "public, max-age=31536000, immutable",
+                "{key} is content-hashed"
+            );
+        }
+    }
+
+    #[test]
+    fn spa_request_next_miss_is_not_found_pages_still_fall_back() {
+        let tmp = spa_fixture();
+        for request_path in [
+            "/_next/static/chunks/missing.js",
+            "/_next/static/",
+            "/_next",
+            "/_next/",
+        ] {
+            assert_eq!(
+                served_key(tmp.path(), request_path),
+                SpaResolution::NextMiss,
+                "{request_path} must not fall back to a page"
+            );
+        }
+        for (request_path, key) in [
+            (
+                "/_next/static/chunks/abc123.js",
+                "_next/static/chunks/abc123.js",
+            ),
+            ("/_nextish", "index.html"),
+            ("/__unknown__/", "index.html"),
+            ("/changes", "changes/index.html"),
+            ("/changes/", "changes/index.html"),
+            ("/", "index.html"),
+        ] {
+            assert_eq!(
+                served_key(tmp.path(), request_path),
+                SpaResolution::Serve(key.to_string()),
+                "{request_path}"
+            );
+        }
+        let empty = tempdir().unwrap();
+        assert_eq!(
+            served_key(empty.path(), "/changes"),
+            SpaResolution::MissingIndex
+        );
+    }
+
     #[cfg(not(all(not(debug_assertions), feature = "embed-spa")))]
     #[tokio::test]
     async fn embedded_spa_fallback_handler_returns_not_found_with_locked_sentence() {
@@ -1596,6 +1749,129 @@ mod tests {
             .await
             .expect("expected document bytes");
         assert_eq!(body.as_ref(), expected.data.as_ref());
+    }
+
+    /// SHA-256 CSP tokens (`sha256-<base64>`) of every inline `<script>` in `html`.
+    #[cfg(all(not(debug_assertions), feature = "embed-spa"))]
+    fn inline_script_hashes(html: &str) -> Vec<String> {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let mut hashes = Vec::new();
+        let mut rest = html;
+        while let Some(start) = rest.find("<script") {
+            let after = &rest[start..];
+            let open_end = after.find('>').expect("script open tag ends");
+            let open_tag = &after[..open_end];
+            let body_and_rest = &after[open_end + 1..];
+            let close = body_and_rest.find("</script>").expect("script close tag");
+            if !open_tag.contains(" src=") {
+                let digest = Sha256::digest(&body_and_rest.as_bytes()[..close]);
+                hashes.push(format!(
+                    "sha256-{}",
+                    base64::engine::general_purpose::STANDARD.encode(digest)
+                ));
+            }
+            rest = &body_and_rest[close + "</script>".len()..];
+        }
+        hashes
+    }
+
+    #[cfg(all(not(debug_assertions), feature = "embed-spa"))]
+    #[tokio::test]
+    async fn embedded_spa_handler_real_bundle_cache_and_next_miss() {
+        async fn get(path: &str) -> Result<Response, WebError> {
+            embedded_spa_handler(path.parse::<axum::http::Uri>().expect("uri")).await
+        }
+        async fn body_text(response: Response) -> String {
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
+                .await
+                .expect("body");
+            String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+        }
+        const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+        // Pages revalidate, and every inline script they carry is allowed by the
+        // vendored CSP the embedded server sends.
+        let csp = crate::commands::web::server::csp::embedded_csp();
+        let mut page_chunk = None;
+        for page in ["/", "/changes/"] {
+            let response = get(page).await.expect("page served");
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{page}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-cache",
+                "{page}"
+            );
+            let html = body_text(response).await;
+            let hashes = inline_script_hashes(&html);
+            assert!(!hashes.is_empty(), "{page} has inline scripts");
+            for hash in hashes {
+                assert!(
+                    csp.contains(&format!("'{hash}'")),
+                    "{page} inline script {hash} is not in the embedded CSP"
+                );
+            }
+            if page_chunk.is_none() {
+                page_chunk = html
+                    .split("\"/_next/static/chunks/")
+                    .skip(1)
+                    .filter_map(|tail| tail.split('"').next())
+                    .find(|name| name.ends_with(".js"))
+                    .map(|name| format!("/_next/static/chunks/{name}"));
+            }
+        }
+
+        // A chunk referenced by the home page is served as immutable JavaScript.
+        let chunk = page_chunk.expect("home page references a _next/static/chunks/*.js file");
+        let response = get(&chunk).await.expect("referenced chunk served");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            IMMUTABLE,
+            "{chunk}"
+        );
+        let mime = response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .expect("ascii mime");
+        assert!(mime.contains("javascript"), "{chunk} served as {mime}");
+
+        // Every bundled media file is immutable; the fixed-build-id manifests are not.
+        let keys: Vec<String> = SpaAssets::iter().map(|k| k.into_owned()).collect();
+        for key in keys.iter().filter(|k| k.starts_with("_next/static/media/")) {
+            let response = get(&format!("/{key}")).await.expect("media served");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                IMMUTABLE,
+                "{key}"
+            );
+        }
+        let manifest = keys
+            .iter()
+            .find(|k| k.starts_with("_next/static/") && k.ends_with("/_buildManifest.js"))
+            .expect("bundle has a _buildManifest.js");
+        assert!(
+            !manifest.starts_with("_next/static/chunks/")
+                && !manifest.starts_with("_next/static/media/")
+        );
+        let response = get(&format!("/{manifest}")).await.expect("manifest served");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-cache",
+            "{manifest}"
+        );
+
+        // A missing `/_next` asset is a problem+json 404, never the dashboard page.
+        for missing in ["/_next/static/chunks/__missing__.js", "/_next/static/"] {
+            let error = get(missing).await.expect_err("missing _next asset");
+            assert!(matches!(error, WebError::NotFound), "{missing}: {error:?}");
+            let response = error.into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/problem+json",
+                "{missing}"
+            );
+        }
     }
 
     #[test]

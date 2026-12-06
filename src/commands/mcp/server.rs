@@ -144,10 +144,9 @@ fn handle_request(req: JsonRpcRequest, proposal_cwd: &Path) -> Option<JsonRpcRes
         _ => None,
     };
 
-    // If it was a notification (no ID), don't return a response
-    if req.id.is_none() && req.method != "initialize" {
-        return None;
-    }
+    // No ID: a notification (absent `id`) or an invalid MCP request (`"id": null`,
+    // which MCP forbids). Neither is answered, `initialize` included.
+    req.id.as_ref()?;
 
     let error = if result.is_none() && req.method != "notifications/initialized" {
         Some(serde_json::json!({
@@ -255,6 +254,23 @@ mod tests {
             assert_eq!(
                 String::from_utf8(ok(&nl(INIT))).expect("utf-8"),
                 format!("{}\n", init_reply())
+            );
+        }
+
+        #[test]
+        fn initialize_without_id_is_a_silent_notification_in_both_framings() {
+            // Omitted `id`: a JSON-RPC notification. `"id": null`: an invalid MCP
+            // request id, silently discarded. Neither is answered, and reading continues.
+            let no_id = r#"{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"unit","version":"0"}}}"#;
+            let null_id = r#"{"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"unit","version":"0"}}}"#;
+            let mut input = nl(no_id);
+            input.extend(cl(no_id));
+            input.extend(nl(null_id));
+            input.extend(cl(null_id));
+            input.extend(nl(&ping(2)));
+            assert_eq!(
+                String::from_utf8(ok(&input)).expect("utf-8"),
+                String::from_utf8(nl(&pong(2))).expect("utf-8")
             );
         }
 

@@ -85,6 +85,9 @@ pub(crate) const DEFAULT_LIMITS: Limits = Limits {
     max_header: 16 * 1024,
 };
 
+/// Largest blank-line buffer kept for reuse; a larger one is released at its LF.
+const BLANK_LINE_KEEP: usize = 4096;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// At a line start; only SP/HT/CR seen on this line so far.
@@ -279,8 +282,13 @@ pub(crate) fn read_message<R: BufRead + ?Sized>(
                     append_capped(&mut line, &[b], line_cap)?;
                     if b == b'\n' {
                         if mode == Mode::Start {
-                            // Blank separator line: skip it.
-                            line.clear();
+                            // Blank separator line: skip it, releasing a large
+                            // allocation so the next message does not inherit it.
+                            if line.capacity() > BLANK_LINE_KEEP {
+                                line = Vec::new();
+                            } else {
+                                line.clear();
+                            }
                             continue;
                         }
                         done = Some(finish_json_line(std::mem::take(&mut line), limits)?);
@@ -338,6 +346,8 @@ pub(crate) fn read_message<R: BufRead + ?Sized>(
                 header_used += line.len();
                 let content = strip_terminator(&line);
                 if is_blank(content) {
+                    // No line allocation stays live while the body is allocated.
+                    drop(line);
                     return read_body(r, length, limits);
                 }
                 if let Some(value) = header_value(content, CONTENT_LENGTH) {
@@ -674,6 +684,37 @@ mod tests {
                 }
                 other => panic!("chunk {capacity}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn blank_line_capacity_is_not_retained_by_the_next_message() {
+        // A long blank separator line must not leave its allocation behind to
+        // become the body buffer of the next (short) JSON line.
+        let limits = Limits {
+            max_message: 65536,
+            max_header: 48,
+        };
+        let mut input = vec![b' '; 40_000];
+        input.extend_from_slice(b"\n{}\n");
+        for capacity in [1usize, 4096] {
+            let mut r = BufReader::with_capacity(capacity, Cursor::new(input.clone()));
+            match read_message(&mut r, &limits) {
+                Ok(Inbound::Message { framing, body }) => {
+                    assert_eq!(framing, Framing::Newline);
+                    assert_eq!(body, b"{}");
+                    assert!(
+                        body.capacity() <= 4096,
+                        "capacity {} > 4096 (chunk {capacity})",
+                        body.capacity()
+                    );
+                }
+                other => panic!("chunk {capacity}: {other:?}"),
+            }
+            assert!(
+                matches!(read_message(&mut r, &limits), Ok(Inbound::Eof)),
+                "chunk {capacity}: one message only"
+            );
         }
     }
 
