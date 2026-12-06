@@ -2597,3 +2597,8 @@ mod tests {
         );
     }
 }
+
+/// 0620: full index with CI outcome history (spec §3.7).
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod history_tests;
