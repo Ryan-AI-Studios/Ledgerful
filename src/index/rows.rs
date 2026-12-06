@@ -81,6 +81,84 @@ pub fn delete_file_index_dependents(conn: &Connection, file_path: &str) -> Resul
     Ok(())
 }
 
+/// Dependent-row deletes for [`delete_files_index_rows_on`]: one statement
+/// per (table, column), so each can use that column's index where one exists
+/// (an `OR` across columns forces a full scan per statement). `{F}` is the
+/// batch's file-id set, `{S}` its symbol-id set.
+const SET_BASED_DEPENDENT_DELETES: [&str; 20] = [
+    "DELETE FROM symbol_centrality WHERE file_id IN {F}",
+    "DELETE FROM symbol_centrality WHERE symbol_id IN {S}",
+    "DELETE FROM structural_edges WHERE caller_symbol_id IN {S}",
+    "DELETE FROM structural_edges WHERE callee_symbol_id IN {S}",
+    "DELETE FROM structural_edges WHERE caller_file_id IN {F}",
+    "DELETE FROM structural_edges WHERE callee_file_id IN {F}",
+    "DELETE FROM api_routes WHERE handler_symbol_id IN {S}",
+    "DELETE FROM api_routes WHERE handler_file_id IN {F}",
+    "DELETE FROM data_models WHERE model_file_id IN {F}",
+    "DELETE FROM observability_patterns WHERE file_id IN {F}",
+    "DELETE FROM test_mapping WHERE test_symbol_id IN {S}",
+    "DELETE FROM test_mapping WHERE tested_symbol_id IN {S}",
+    "DELETE FROM test_mapping WHERE test_file_id IN {F}",
+    "DELETE FROM test_mapping WHERE tested_file_id IN {F}",
+    "DELETE FROM ci_gates WHERE ci_file_id IN {F}",
+    "DELETE FROM env_references WHERE file_id IN {F}",
+    "DELETE FROM env_references WHERE symbol_id IN {S}",
+    "DELETE FROM env_declarations WHERE source_file_id IN {F}",
+    "DELETE FROM project_docs WHERE file_id IN {F}",
+    "DELETE FROM file_bindings WHERE file_id IN {F}",
+];
+
+/// Set-based [`delete_file_symbols_on`] for many paths (0619): removes every
+/// listed file's dependent rows and symbols with one statement per (table,
+/// column) instead of a scan per file, so the incremental batch can run it
+/// inside its write transaction without holding the writer lock for long.
+/// Removes exactly the rows the per-path function removes for each path.
+/// Uses connection-local temp tables, dropped before returning; on error
+/// the caller's transaction rolls them back with everything else.
+pub fn delete_files_index_rows_on(conn: &Connection, file_paths: &[&str]) -> Result<()> {
+    if file_paths.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS batch_files (id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS batch_symbols (id INTEGER PRIMARY KEY);
+         DELETE FROM temp.batch_files;
+         DELETE FROM temp.batch_symbols;",
+    )
+    .into_diagnostic()?;
+    {
+        let mut stmt = conn
+            .prepare(
+                "INSERT OR IGNORE INTO temp.batch_files (id) \
+                 SELECT id FROM project_files WHERE file_path = ?1",
+            )
+            .into_diagnostic()?;
+        for path in file_paths {
+            stmt.execute([path]).into_diagnostic()?;
+        }
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.batch_symbols (id) \
+         SELECT id FROM project_symbols WHERE file_id IN (SELECT id FROM temp.batch_files)",
+        [],
+    )
+    .into_diagnostic()?;
+    for statement in SET_BASED_DEPENDENT_DELETES {
+        let sql = statement
+            .replace("{F}", "(SELECT id FROM temp.batch_files)")
+            .replace("{S}", "(SELECT id FROM temp.batch_symbols)");
+        conn.execute(&sql, []).into_diagnostic()?;
+    }
+    conn.execute(
+        "DELETE FROM project_symbols WHERE file_id IN (SELECT id FROM temp.batch_files)",
+        [],
+    )
+    .into_diagnostic()?;
+    conn.execute_batch("DROP TABLE temp.batch_files; DROP TABLE temp.batch_symbols;")
+        .into_diagnostic()?;
+    Ok(())
+}
+
 /// Replace all bindings for a file (delete then insert, deterministic order).
 pub fn replace_file_bindings(
     conn: &Connection,
@@ -254,7 +332,13 @@ use crate::state::storage::StorageManager;
 
 /// Delete all symbols for a given file path, including dependent rows.
 pub fn delete_file_symbols(storage: &mut StorageManager, file_path: &str) -> Result<()> {
-    let conn = storage.get_connection_mut();
+    delete_file_symbols_on(storage.get_connection_mut(), file_path)
+}
+
+/// [`delete_file_symbols`] on a caller-supplied connection, so a caller can
+/// run it inside its own transaction (0619: the incremental batch deletes and
+/// re-inserts each file atomically).
+pub fn delete_file_symbols_on(conn: &Connection, file_path: &str) -> Result<()> {
     delete_file_index_dependents(conn, file_path)?;
     conn.execute(
         "DELETE FROM project_symbols WHERE file_id IN (SELECT id FROM project_files WHERE file_path = ?1)",

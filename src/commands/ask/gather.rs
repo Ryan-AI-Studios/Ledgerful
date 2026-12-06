@@ -830,14 +830,20 @@ fn lookup_symbols_by_content_words(
     words: &[String],
 ) -> Vec<SymbolRow> {
     let mut out: Vec<SymbolRow> = Vec::new();
-    let sql = "SELECT pf.file_path, ps.symbol_name, ps.symbol_kind
+    // 0619: the keys after `symbol_name` make the order total before the
+    // cap, so tied candidates are cut by path and span, not row id.
+    let sql = r"SELECT pf.file_path, ps.symbol_name, ps.symbol_kind
          FROM project_symbols ps
          JOIN project_files pf ON ps.file_id = pf.id
          WHERE instr(lower(ps.symbol_name), lower(?1)) > 0
          ORDER BY (CASE WHEN instr(lower(pf.file_path), 'config') > 0 THEN 0 ELSE 1 END) ASC,
                   (CASE WHEN ps.symbol_kind IN ('Function', 'Method') THEN 0 ELSE 1 END) ASC,
                   length(ps.symbol_name) ASC,
-                  ps.symbol_name ASC
+                  ps.symbol_name ASC,
+                  replace(pf.file_path, '\', '/') ASC,
+                  (ps.line_start IS NULL), ps.line_start,
+                  (ps.byte_start IS NULL), ps.byte_start,
+                  ps.qualified_name, ps.symbol_kind, ps.id
          LIMIT 32";
     for word in words {
         if word.is_empty() {
@@ -2010,5 +2016,63 @@ mod tests {
         assert!(!gathered.is_global);
         assert_eq!(gathered.latest_packet.changes.len(), 1);
         assert!(!gathered.pruned_for_intent);
+    }
+
+    /// 0619: seeds `n` files `src/mNN.rs`, each with one `Function` named
+    /// `handle_request` (name, kind and length tie), in forward or reversed
+    /// insert order, and returns the paths `lookup_symbols_by_content_words`
+    /// selects. Ids are never compared.
+    fn tied_definition_paths(n: usize, reverse: bool) -> Vec<String> {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::state::migrations::get_migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        let mut order: Vec<usize> = (0..n).collect();
+        if reverse {
+            order.reverse();
+        }
+        for i in order {
+            conn.execute(
+                "INSERT INTO project_files (file_path, language, last_indexed_at) VALUES (?1, 'Rust', 'now')",
+                [format!("src/m{i:02}.rs")],
+            )
+            .unwrap();
+            let file_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, is_public, confidence, last_indexed_at, line_start, byte_start)
+                 VALUES (?1, ?2, 'handle_request', 'Function', 1, 1.0, 'now', 1, 0)",
+                rusqlite::params![file_id, format!("m{i:02}::handle_request")],
+            )
+            .unwrap();
+        }
+        lookup_symbols_by_content_words(&conn, &["handle_request".to_string()])
+            .into_iter()
+            .map(|row| row.path)
+            .collect()
+    }
+
+    /// 0619 DoD-6 (RED on base): the 32-row cap must cut tied candidates by
+    /// path, not by insertion order.
+    #[test]
+    fn definition_lookup_cap_breaks_ties_by_path_not_row_order() {
+        let expected: Vec<String> = (0..32).map(|i| format!("src/m{i:02}.rs")).collect();
+        let forward = tied_definition_paths(33, false);
+        let reverse = tied_definition_paths(33, true);
+        assert_eq!(
+            forward, reverse,
+            "reversed insert order must not change the cut"
+        );
+        assert_eq!(forward, expected, "path-first 32; src/m32.rs omitted");
+    }
+
+    /// Control: under the cap, both seedings return every candidate.
+    #[test]
+    fn definition_lookup_under_cap_returns_all_in_both_orders() {
+        let mut forward = tied_definition_paths(32, false);
+        let mut reverse = tied_definition_paths(32, true);
+        forward.sort();
+        reverse.sort();
+        assert_eq!(forward.len(), 32);
+        assert_eq!(forward, reverse);
     }
 }

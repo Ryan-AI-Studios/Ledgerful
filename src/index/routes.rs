@@ -73,10 +73,13 @@ impl<'a> RouteExtractor<'a> {
     pub fn extract(&self) -> Result<RouteStats> {
         let conn = self.storage.get_connection();
 
-        // 1. Query all project_files
+        // 1. Query all project_files, in normalized path order (0619: row
+        //    ids are not a semantic order).
         let mut file_stmt = conn
             .prepare(
-                "SELECT id, file_path, language FROM project_files WHERE parse_status != 'DELETED'",
+                r"SELECT id, file_path, language FROM project_files
+                  WHERE parse_status != 'DELETED'
+                  ORDER BY replace(file_path, '\', '/'), id",
             )
             .into_diagnostic()?;
 
@@ -94,9 +97,21 @@ impl<'a> RouteExtractor<'a> {
 
         drop(file_stmt);
 
-        // 2. Query all project_symbols
+        // 2. Query all project_symbols in a total semantic order (0619): path,
+        //    then earliest known span (missing spans last), then qualified name.
+        //    The handler resolver below takes the first same-file candidate,
+        //    else the first candidate overall, so this order decides ties; the
+        //    row id breaks only rows identical in every semantic column.
         let mut sym_stmt = conn
-            .prepare("SELECT id, file_id, symbol_name, symbol_kind, is_public FROM project_symbols")
+            .prepare(
+                r"SELECT ps.id, ps.file_id, ps.symbol_name, ps.symbol_kind, ps.is_public
+                  FROM project_symbols ps LEFT JOIN project_files pf ON pf.id = ps.file_id
+                  ORDER BY (pf.file_path IS NULL), replace(pf.file_path, '\', '/'),
+                           (ps.line_start IS NULL), ps.line_start,
+                           (ps.byte_start IS NULL), ps.byte_start,
+                           ps.qualified_name, ps.symbol_kind,
+                           (ps.signature_hash IS NULL), ps.signature_hash, ps.id",
+            )
             .into_diagnostic()?;
 
         let symbol_rows: Vec<(i64, i64, String, String, bool)> = sym_stmt
@@ -780,6 +795,125 @@ fn app() -> Router {
             count >= 1,
             "expected at least 1 route in api_routes table, got {}",
             count
+        );
+    }
+
+    type RouteFixtureFile = (&'static str, &'static str, Vec<(&'static str, Option<i32>)>);
+
+    /// 0619: files and symbols for the route tie fixtures. Each symbol is
+    /// `(qualified_name, line_start)`; the simple name is the last `::` part.
+    fn route_tie_fixture() -> Vec<RouteFixtureFile> {
+        let main = "use axum::Router;\nuse axum::routing::get;\n\nfn app() -> Router {\n    Router::new().route(\"/users\", get(list_users))\n}\n";
+        let handlers = "use axum::Router;\nuse axum::routing::get;\n\npub async fn get_user() {}\n\nfn app() -> Router {\n    Router::new().route(\"/users/{id}\", get(get_user))\n}\n";
+        let plain = "pub async fn placeholder() {}\n";
+        vec![
+            ("a/api.rs", plain, vec![("a::list_users", Some(1))]),
+            ("a/other.rs", plain, vec![("a::get_user", Some(1))]),
+            ("b/api.rs", plain, vec![("b::list_users", Some(1))]),
+            (
+                "c/handlers.rs",
+                handlers,
+                vec![
+                    ("c::get_user", Some(10)),
+                    ("c::v1::get_user", Some(30)),
+                    ("c::legacy::get_user", None),
+                ],
+            ),
+            ("routes/main.rs", main, vec![]),
+        ]
+    }
+
+    /// Seeds the fixture into a fresh DB (files, then symbols) in forward or
+    /// fully reversed insert order, runs `extract()`, and returns each
+    /// persisted route's handler as `(path_pattern, file_path, qualified_name,
+    /// line_start)` through the `api_routes → project_symbols → project_files`
+    /// join. Ids are never compared.
+    type ResolvedRoute = (String, Option<String>, Option<String>, Option<i32>);
+
+    fn resolved_routes(reverse: bool) -> Vec<ResolvedRoute> {
+        use std::fs;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut files = route_tie_fixture();
+        for (path, content, _) in &files {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, content).unwrap();
+        }
+        let storage = in_memory_storage();
+        let conn = storage.get_connection();
+        let mut symbols: Vec<(&str, &str, Option<i32>)> = files
+            .iter()
+            .flat_map(|(path, _, syms)| syms.iter().map(move |(q, l)| (*path, *q, *l)))
+            .collect();
+        if reverse {
+            files.reverse();
+            symbols.reverse();
+        }
+        let mut ids = HashMap::new();
+        for (path, _, _) in &files {
+            conn.execute(
+                "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
+                 VALUES (?1, 'Rust', 'h', 1, 'now')",
+                [path],
+            )
+            .unwrap();
+            ids.insert(*path, conn.last_insert_rowid());
+        }
+        for (path, qualified, line) in symbols {
+            let name = qualified.rsplit("::").next().unwrap();
+            conn.execute(
+                "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, is_public, confidence, last_indexed_at, line_start, byte_start)
+                 VALUES (?1, ?2, ?3, 'Function', 1, 1.0, 'now', ?4, ?5)",
+                rusqlite::params![ids[path], qualified, name, line, line.map(|l| l * 10)],
+            )
+            .unwrap();
+        }
+        RouteExtractor::new(&storage, dir.path().to_path_buf())
+            .extract()
+            .expect("extract");
+        let mut stmt = conn
+            .prepare(
+                "SELECT r.path_pattern, pf.file_path, ps.qualified_name, ps.line_start
+                 FROM api_routes r
+                 LEFT JOIN project_symbols ps ON ps.id = r.handler_symbol_id
+                 LEFT JOIN project_files pf ON pf.id = ps.file_id
+                 ORDER BY r.path_pattern",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// 0619 DoD-6 (RED on base): handler resolution must not depend on row
+    /// ids. Fallback picks the path-first file; the same-file preference picks
+    /// that file's earliest known span, never the NULL-span row.
+    #[test]
+    fn route_handler_ties_resolve_by_path_and_span_not_row_order() {
+        let forward = resolved_routes(false);
+        let reverse = resolved_routes(true);
+        assert_eq!(
+            forward, reverse,
+            "reversed insert order must not change handler resolution"
+        );
+        let expected = vec![
+            (
+                "/users".to_string(),
+                Some("a/api.rs".to_string()),
+                Some("a::list_users".to_string()),
+                Some(1),
+            ),
+            (
+                "/users/{id}".to_string(),
+                Some("c/handlers.rs".to_string()),
+                Some("c::get_user".to_string()),
+                Some(10),
+            ),
+        ];
+        assert_eq!(
+            forward, expected,
+            "fallback and same-file + span resolution"
         );
     }
 

@@ -29,6 +29,8 @@ pub mod orchestrator;
 #[cfg(test)]
 mod recovery_boundary;
 pub mod references;
+/// Bounded in-order reassembly of parallel parse results (0619).
+pub(crate) mod reorder;
 /// Shared call-graph callee resolution (full + incremental paths).
 pub mod resolve;
 pub mod routes;
