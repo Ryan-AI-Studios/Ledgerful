@@ -4138,3 +4138,32 @@ async fn test_events_graceful_shutdown_with_live_stream_dod6__slow() {
         "server task must complete within 3s with a live SSE connection (DoD-6); hung graceful shutdown"
     );
 }
+
+/// 0614 R4 (RED): `GET /api/config` names the local model origin only (no
+/// userinfo, path or query).
+#[tokio::test]
+async fn test_api_config_llm_backend_names_origin_only() {
+    let guard = temp_layout();
+    let layout = guard.layout();
+    layout.ensure_state_dir().unwrap();
+    std::fs::write(
+        layout.config_file(),
+        "[local_model]\nbase_url = \"http://user:usermarker@127.0.0.1:9/pathmarker?token=querymarker\"\n",
+    )
+    .unwrap();
+    let (url, token, handle) = spawn_server(layout).await;
+    let body = tokio::task::spawn_blocking(move || {
+        authed_get(&url, &token, "/api/config")
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    handle.abort();
+    assert!(body.contains("http://127.0.0.1:9"), "{body}");
+    for marker in ["usermarker", "pathmarker", "querymarker"] {
+        assert!(!body.contains(marker), "{marker}: {body}");
+    }
+}

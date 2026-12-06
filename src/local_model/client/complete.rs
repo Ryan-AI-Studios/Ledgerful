@@ -1,5 +1,4 @@
-use super::cloud;
-use super::cloud::has_ollama_cloud_fallback;
+use super::cloud::{CloudArm, resolve_cloud_arm_with};
 use super::completion_text;
 use super::fallback_error;
 use super::fallback_error::format_full_report;
@@ -10,6 +9,9 @@ use super::types::{self, ChatMessage, CompletionOptions, EndpointKind, EndpointT
 use super::util::{
     check_base_url_warnings, completion_target, transport_io_kind, transport_is_timeout,
 };
+use crate::config::model::Provider;
+use crate::config::model::credentials::CredentialResolver;
+use crate::local_model::egress::QuietSend;
 
 use crate::config::model::LocalModelConfig;
 use crate::local_model::cloud_policy::{
@@ -61,22 +63,10 @@ pub fn openrouter_default_base() -> String {
     "https://openrouter.ai/api/v1".to_string()
 }
 
-/// Reads a cloud-fallback credential/setting from the real process environment first,
-/// falling back to a `.env` file in the current directory — matching the resolution
-/// pattern already used for `OLLAMA_CLOUD_API_KEY` elsewhere in this module.
-pub(crate) fn cloud_fallback_env(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| crate::config::model::read_env_key(key))
-}
-
 /// Whether cloud credentials/config are present (ignores [`CloudPolicy`]).
 /// Prefer [`has_cloud_fallback`] at call sites that must honor Forbidden.
 pub fn has_cloud_fallback_credentials(config: &LocalModelConfig) -> bool {
-    has_ollama_cloud_fallback(config)
-        || cloud_fallback_env("OPENROUTER_API_KEY").is_some()
-        || cloud_fallback_env("GEMINI_API_KEY").is_some()
+    configured_cloud_arm_count(config) > 0
 }
 
 /// Cloud fallback is available only when credentials exist **and** policy allows.
@@ -94,20 +84,19 @@ pub fn is_configured(config: &LocalModelConfig) -> bool {
     !config.base_url.is_empty() || config.generation_url.is_some() || has_cloud_fallback(config)
 }
 
-/// Count configured cloud fallback arms (credentials present; ignores policy).
+/// Count configured cloud fallback arms (ready or refused by the origin gate;
+/// ignores policy). A refused arm is reported when the cascade reaches it.
 /// Used for hard-deadline sizing (0160 M4).
 pub fn configured_cloud_arm_count(config: &LocalModelConfig) -> u64 {
-    let mut n = 0u64;
-    if has_ollama_cloud_fallback(config) {
-        n += 1;
-    }
-    if cloud_fallback_env("OPENROUTER_API_KEY").is_some() {
-        n += 1;
-    }
-    if cloud_fallback_env("GEMINI_API_KEY").is_some() {
-        n += 1;
-    }
-    n
+    let resolver = CredentialResolver::from_process();
+    [
+        Provider::OllamaCloud,
+        Provider::OpenRouter,
+        Provider::Gemini,
+    ]
+    .into_iter()
+    .filter(|provider| resolve_cloud_arm_with(*provider, config, &resolver).is_configured())
+    .count() as u64
 }
 
 /// Outer hard-deadline seconds for [`complete_with_hard_deadline`].
@@ -137,7 +126,6 @@ pub fn hard_deadline_secs(config: &LocalModelConfig, timeout_secs: Option<u64>) 
     }
 }
 
-use cloud::ollama_cloud_endpoint;
 use ollama::ollama_native_num_predict;
 use types::CompletionEndpoint;
 
@@ -169,10 +157,7 @@ pub(crate) fn ping_completions_detailed(
 
     // 0614 D2: offline flag refuses before any DNS/TCP. Kinds stay those of an
     // unreachable server so doctor classification is unchanged.
-    let target = match egress::authorize(&ModelTarget {
-        url: check_url,
-        label: "Local model server",
-    }) {
+    let target = match egress::authorize(&ModelTarget::model(check_url, "Local model server")) {
         Ok(target) => target,
         Err(refusal) => {
             return Err(CompletionPingFailure {
@@ -189,7 +174,10 @@ pub(crate) fn ping_completions_detailed(
     let precheck = Duration::from_secs(local_tcp_budget_secs(config.timeout_secs));
     if !target.probe(precheck) {
         return Err(CompletionPingFailure {
-            message: format!("Local model server at {check_url} is unreachable"),
+            message: format!(
+                "Local model server at {} is unreachable",
+                egress::shown_origin(check_url)
+            ),
             url_empty: false,
             ureq_kind: Some(ureq::ErrorKind::ConnectionFailed),
             io_kind: Some(std::io::ErrorKind::ConnectionRefused),
@@ -201,7 +189,7 @@ pub(crate) fn ping_completions_detailed(
     } else {
         format!("{}/v1/chat/completions", config.base_url)
     };
-    tracing::debug!("Using completion URL: {}", url);
+    tracing::debug!("Using completion origin: {}", egress::shown_origin(&url));
 
     let body = serde_json::json!({
         "model": config.generation_model,
@@ -221,8 +209,17 @@ pub(crate) fn ping_completions_detailed(
     let response = match agent
         .post(&url)
         .set("Content-Type", "application/json")
-        .send_json(&body)
+        .send_json_quiet(&body)
     {
+        Ok(resp) if (300..400).contains(&resp.status()) => {
+            // 0614 P6: model POSTs follow no redirect.
+            return Err(CompletionPingFailure {
+                message: "Local model server redirect refused".to_string(),
+                url_empty: false,
+                ureq_kind: Some(ureq::ErrorKind::HTTP),
+                io_kind: None,
+            });
+        }
         Ok(resp) => resp,
         Err(ureq::Error::Status(code, response)) => {
             let body = response.into_string().unwrap_or_default();
@@ -248,7 +245,7 @@ pub(crate) fn ping_completions_detailed(
                 });
             }
             return Err(CompletionPingFailure {
-                message: format!("transport ({inner})"),
+                message: format!("transport ({})", egress::transport_reason(&inner)),
                 url_empty: false,
                 ureq_kind: Some(inner.kind()),
                 io_kind,
@@ -330,58 +327,75 @@ fn complete_with_options(
         // Local TCP precheck: min(30, effective). Delayed-accept cold routers
         // survive; connection refused on loopback stays OS-immediate (B2b/D5).
         let precheck = Duration::from_secs(local_tcp_budget_secs(local_timeout));
-        let local_target = egress::authorize(&ModelTarget {
-            url: local_base_url,
-            label: "Local model server",
-        })
-        .map_err(|refusal| refusal.to_string())?;
-        if local_target.probe(precheck) {
-            let endpoint = CompletionEndpoint {
-                label: "Local model server",
-                base_url: local_base_url,
-                model: &config.generation_model,
-                authorization: None,
-            };
-            match complete_with_endpoint(
-                &endpoint,
-                local_timeout,
-                messages,
-                options,
-                first_byte_secs,
-                true, // is_local — explicit param, never label match (D7/L3)
-            ) {
-                Ok(response) => return Ok(response),
-                Err(error) if cloud_ok => {
-                    tracing::debug!("Local completion failed ({error}); trying cloud fallback");
-                    local_error = Some(error);
-                }
-                Err(error) => {
-                    if policy.is_forbidden() && has_cloud_fallback_credentials(config) {
-                        return Err(cloud_policy_forbidden_error(&format!(
-                            "local completion failed ({error}); cloud fallback denied"
-                        )));
+        // 0614: a refused local origin is never contacted, but it does not
+        // abort the cascade: the refusal is reported and approved cloud arms
+        // still run (the offline flag returned above; a forbidden policy or no
+        // cloud arm returns the refusal).
+        let local_target =
+            match egress::authorize(&ModelTarget::model(local_base_url, "Local model server")) {
+                Ok(target) => Some(target),
+                Err(refusal) => {
+                    let text = refusal.to_string();
+                    if !cloud_ok || policy.is_forbidden() {
+                        return Err(text);
                     }
-                    return Err(error);
+                    tracing::debug!(
+                        "Local model server refused by the origin gate; trying cloud fallback"
+                    );
+                    local_error = Some(text);
+                    None
                 }
+            };
+        if let Some(local_target) = local_target {
+            if local_target.probe(precheck) {
+                let endpoint = CompletionEndpoint::local(
+                    "Local model server",
+                    local_base_url,
+                    &config.generation_model,
+                );
+                match complete_with_endpoint(
+                    &endpoint,
+                    local_timeout,
+                    messages,
+                    options,
+                    first_byte_secs,
+                    true, // is_local — explicit param, never label match (D7/L3)
+                ) {
+                    Ok(response) => return Ok(response),
+                    Err(error) if cloud_ok => {
+                        tracing::debug!("Local completion failed ({error}); trying cloud fallback");
+                        local_error = Some(error);
+                    }
+                    Err(error) => {
+                        if policy.is_forbidden() && has_cloud_fallback_credentials(config) {
+                            return Err(cloud_policy_forbidden_error(&format!(
+                                "local completion failed ({error}); cloud fallback denied"
+                            )));
+                        }
+                        return Err(error);
+                    }
+                }
+            } else if !cloud_ok {
+                if policy.is_forbidden() {
+                    return Err(cloud_policy_forbidden_error(&format!(
+                        "local model at {} unreachable; cloud fallback denied",
+                        egress::shown_origin(local_base_url)
+                    )));
+                }
+                return Err(format!(
+                    "Local model server at {} is unreachable. Start llama-server, OpenRouter, or Gemini.",
+                    egress::shown_origin(local_base_url)
+                ));
+            } else {
+                tracing::debug!(
+                    "Local model server at {} is unreachable; trying cloud fallback",
+                    egress::shown_origin(local_base_url)
+                );
+                local_error = Some(format!(
+                    "Local model server at {} is unreachable",
+                    egress::shown_origin(local_base_url)
+                ));
             }
-        } else if !cloud_ok {
-            if policy.is_forbidden() {
-                return Err(cloud_policy_forbidden_error(&format!(
-                    "local model at {local_base_url} unreachable; cloud fallback denied"
-                )));
-            }
-            return Err(format!(
-                "Local model server at {} is unreachable. Start llama-server, OpenRouter, or Gemini.",
-                local_base_url
-            ));
-        } else {
-            tracing::debug!(
-                "Local model server at {} is unreachable; trying cloud fallback",
-                local_base_url
-            );
-            local_error = Some(format!(
-                "Local model server at {local_base_url} is unreachable"
-            ));
         }
     }
 
@@ -398,68 +412,62 @@ fn complete_with_options(
     // 0160: collect each cloud attempt (label, error) for multi-cause exhaust.
     let mut cloud_attempts: Vec<(String, String)> = Vec::new();
 
-    if let Some(endpoint) = ollama_cloud_endpoint(config) {
-        match complete_with_endpoint(
-            &endpoint,
-            cloud_timeout,
-            &sanitized_messages,
-            options,
-            first_byte_secs,
-            false, // cloud
-        ) {
-            Ok(response) => return Ok(response),
-            Err(e) => {
-                tracing::debug!("Ollama cloud fallback failed: {}", e);
-                let is_cq = fallback_error::classify_error(&e)
-                    == fallback_error::ErrorClass::ContentQuality;
-                cloud_attempts.push((endpoint.label.to_string(), e));
-                // B4 soft: short-circuit cascade after content-quality fail
-                // (do not charge later providers for the same unusable pattern).
-                // Transport failures still cascade.
-                if is_cq {
-                    return Err(format_full_report(local_error.as_deref(), &cloud_attempts));
+    // 0614 D1: one resolved endpoint per arm. A refused arm (its credential
+    // may not go to its destination) is reported and never contacted.
+    let resolver = CredentialResolver::from_process();
+    for (provider, label) in [
+        (Provider::OllamaCloud, "Ollama Cloud fallback"),
+        (Provider::OpenRouter, "OpenRouter fallback"),
+    ] {
+        match resolve_cloud_arm_with(provider, config, &resolver) {
+            CloudArm::Absent => {}
+            CloudArm::Refused(reason) => {
+                tracing::debug!("{label} refused by the origin gate");
+                cloud_attempts.push((label.to_string(), reason));
+            }
+            CloudArm::Ready(resolved) => {
+                let endpoint = CompletionEndpoint {
+                    label,
+                    base_url: &resolved.url,
+                    model: &resolved.model,
+                    authorization: Some(format!("Bearer {}", resolved.key)),
+                    provider: Some(provider),
+                    credential: resolved.credential.clone(),
+                };
+                match complete_with_endpoint(
+                    &endpoint,
+                    cloud_timeout,
+                    &sanitized_messages,
+                    options,
+                    first_byte_secs,
+                    false, // cloud
+                ) {
+                    Ok(response) => return Ok(response),
+                    Err(e) => {
+                        tracing::debug!("{label} failed: {}", e);
+                        let is_cq = fallback_error::classify_error(&e)
+                            == fallback_error::ErrorClass::ContentQuality;
+                        cloud_attempts.push((endpoint.label.to_string(), e));
+                        // B4 soft: short-circuit cascade after content-quality fail
+                        // (do not charge later providers for the same unusable pattern).
+                        // Transport failures still cascade.
+                        if is_cq {
+                            return Err(format_full_report(
+                                local_error.as_deref(),
+                                &cloud_attempts,
+                            ));
+                        }
+                    }
                 }
             }
         }
     }
 
-    if let Some(api_key) = cloud_fallback_env("OPENROUTER_API_KEY") {
-        let model = cloud_fallback_env("OPENROUTER_MODEL")
-            .unwrap_or_else(|| "google/gemini-2.5-flash".to_string());
-        let openrouter_base =
-            cloud_fallback_env("OPENROUTER_BASE_URL").unwrap_or_else(openrouter_default_base);
-        let endpoint = CompletionEndpoint {
-            label: "OpenRouter fallback",
-            base_url: &openrouter_base,
-            model: &model,
-            authorization: Some(format!("Bearer {api_key}")),
-        };
-        match complete_with_endpoint(
-            &endpoint,
-            cloud_timeout,
-            &sanitized_messages,
-            options,
-            first_byte_secs,
-            false, // cloud
-        ) {
-            Ok(response) => return Ok(response),
-            Err(e) => {
-                tracing::debug!("OpenRouter fallback failed: {}", e);
-                let is_cq = fallback_error::classify_error(&e)
-                    == fallback_error::ErrorClass::ContentQuality;
-                cloud_attempts.push((endpoint.label.to_string(), e));
-                if is_cq {
-                    return Err(format_full_report(local_error.as_deref(), &cloud_attempts));
-                }
-            }
-        }
-    }
-
-    if let Some(api_key) = cloud_fallback_env("GEMINI_API_KEY") {
+    if let CloudArm::Ready(resolved) = resolve_cloud_arm_with(Provider::Gemini, config, &resolver) {
         // Same M2 budget as OR/OC: omit CLI → 15; explicit N → N.
         // Do not use default GeminiConfig (None → 120) or the old .max(300) floor.
         let default_gemini = crate::config::model::GeminiConfig {
-            api_key: Some(api_key),
+            api_key: Some(resolved.key),
             timeout_secs: Some(cloud_timeout),
             ..Default::default()
         };
@@ -485,7 +493,7 @@ fn complete_with_options(
     } else {
         Err(format!(
             "Local model server at {} is unreachable. Start llama-server, configure OpenRouter or Gemini fallback.",
-            local_base_url
+            egress::shown_origin(local_base_url)
         ))
     }
 }
@@ -643,6 +651,8 @@ pub fn complete_loopback_only(
         base_url: url,
         model: &config.generation_model,
         authorization: None,
+        provider: None,
+        credential: egress::EgressCredential::None,
     };
     let body = serde_json::to_vec(&build_endpoint_body(&endpoint, messages, options, &target))
         .map_err(|_| DraftSkip::ModelError("draft request could not be built".to_string()))?;
@@ -892,8 +902,8 @@ fn complete_with_endpoint(
     let body = build_endpoint_body(endpoint, messages, options, &target);
 
     tracing::debug!(
-        "Using completion URL: {} (kind={:?})",
-        target.url,
+        "Using completion origin: {} (kind={:?})",
+        egress::shown_origin(&target.url),
         target.kind
     );
 
@@ -955,6 +965,8 @@ fn send_endpoint_request(
     let agent = egress::authorize(&ModelTarget {
         url: endpoint.base_url,
         label: endpoint.label,
+        provider: endpoint.provider,
+        credential: &endpoint.credential,
     })
     .map_err(|refusal| refusal.to_string())?
     .agent(ModelTimeouts {
@@ -972,8 +984,12 @@ fn send_endpoint_request(
             request = request.set("Authorization", value);
         }
 
-        match request.send_json(body) {
-            Ok(resp) => return Ok(resp),
+        match request.send_json_quiet(body) {
+            Ok(resp) => {
+                // 0614 P6: model POSTs follow no redirect (agents use redirects(0)).
+                egress::refuse_redirect(endpoint.label, resp.status())?;
+                return Ok(resp);
+            }
             Err(ureq::Error::Status(503, _response)) if !retry => {
                 std::thread::sleep(Duration::from_secs(2));
                 retry = true;
@@ -1015,7 +1031,9 @@ fn send_endpoint_request(
                 }
                 return Err(format!(
                     "{} not reachable at {} \u{2014} {}",
-                    endpoint.label, endpoint.base_url, inner
+                    endpoint.label,
+                    egress::shown_origin(endpoint.base_url),
+                    egress::transport_reason(&inner)
                 ));
             }
         }
@@ -1127,6 +1145,8 @@ fn complete_endpoint_with_first_byte(
         base_url: endpoint.base_url.to_string(),
         model: endpoint.model.to_string(),
         authorization: endpoint.authorization.clone(),
+        provider: endpoint.provider,
+        credential: endpoint.credential.clone(),
     };
     let target = target.clone();
     let body = body.clone();
@@ -1179,6 +1199,8 @@ struct CompletionEndpointOwned {
     #[allow(dead_code)]
     model: String,
     authorization: Option<String>,
+    provider: Option<Provider>,
+    credential: egress::EgressCredential,
 }
 
 fn send_endpoint_request_owned(
@@ -1193,6 +1215,8 @@ fn send_endpoint_request_owned(
     let agent = egress::authorize(&ModelTarget {
         url: &endpoint.base_url,
         label: &endpoint.label,
+        provider: endpoint.provider,
+        credential: &endpoint.credential,
     })
     .map_err(|refusal| refusal.to_string())?
     .agent(ModelTimeouts {
@@ -1211,8 +1235,12 @@ fn send_endpoint_request_owned(
             request = request.set("Authorization", value);
         }
 
-        match request.send_json(body) {
-            Ok(resp) => return Ok(resp),
+        match request.send_json_quiet(body) {
+            Ok(resp) => {
+                // 0614 P6: model POSTs follow no redirect (agents use redirects(0)).
+                egress::refuse_redirect(&endpoint.label, resp.status())?;
+                return Ok(resp);
+            }
             Err(ureq::Error::Status(503, _response)) if !retry => {
                 std::thread::sleep(Duration::from_secs(2));
                 retry = true;
@@ -1254,7 +1282,9 @@ fn send_endpoint_request_owned(
                 }
                 return Err(format!(
                     "{} not reachable at {} \u{2014} {}",
-                    endpoint.label, endpoint.base_url, inner
+                    endpoint.label,
+                    egress::shown_origin(&endpoint.base_url),
+                    egress::transport_reason(&inner)
                 ));
             }
         }
@@ -1345,12 +1375,7 @@ mod length_stop_parse_tests {
             role: "user".to_string(),
             content: "q".to_string(),
         }];
-        let endpoint = CompletionEndpoint {
-            label: "local",
-            base_url: "http://127.0.0.1:9",
-            model: "m",
-            authorization: None,
-        };
+        let endpoint = CompletionEndpoint::local("local", "http://127.0.0.1:9", "m");
         let ollama = build_endpoint_body(
             &endpoint,
             &messages,

@@ -80,10 +80,13 @@ pub(crate) fn format_embedding_backend_availability(
         };
     }
 
-    let endpoint = display_config
-        .embedding_url
-        .as_deref()
-        .unwrap_or(&display_config.base_url);
+    // 0614: status lines name the origin only (no userinfo, path or query).
+    let endpoint = crate::local_model::egress::shown_origin(
+        display_config
+            .embedding_url
+            .as_deref()
+            .unwrap_or(&display_config.base_url),
+    );
 
     // Clone into 'static probe closure (abandoned-thread hard deadline, 0143).
     // Optional embed miss is not a flap — one attempt (0285). Completion keeps
@@ -615,7 +618,7 @@ where
 
 pub(crate) fn format_active_ask_backend(config: &crate::config::model::Config) -> String {
     format_active_ask_backend_with(config, &|name| std::env::var(name).ok(), &|name| {
-        crate::config::model::read_env_key(name)
+        crate::config::model::dotenv_key(name)
     })
 }
 

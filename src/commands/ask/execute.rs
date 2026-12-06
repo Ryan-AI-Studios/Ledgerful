@@ -15,7 +15,7 @@ use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use miette::Result;
 use owo_colors::{OwoColorize, Stream};
-use std::env;
+
 use std::time::Instant;
 
 const MIN_CONTEXT_CHARS: usize = 32_768;
@@ -468,9 +468,9 @@ fn validate_backend_configured(
 ) -> Result<()> {
     match resolved_backend {
         Backend::Gemini => {
-            let has_gemini_key = config.gemini.api_key.is_some()
-                || env::var("GEMINI_API_KEY").is_ok()
-                || crate::config::model::read_env_key("GEMINI_API_KEY").is_some();
+            let has_gemini_key =
+                crate::config::model::credentials::gemini_api_key(config.gemini.api_key.as_deref())
+                    .is_some();
 
             if !has_gemini_key {
                 return Err(miette::miette!(

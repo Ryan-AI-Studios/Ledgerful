@@ -519,6 +519,8 @@ fn apply_joined_network_probes(
     report: &mut crate::output::human::DoctorReport<'_>,
     findings: &mut Vec<DoctorFinding>,
 ) -> Option<&'static str> {
+    // 0614: status lines name the origin only (no userinfo, path or query).
+    let shown_endpoint = crate::local_model::egress::shown_origin(generation_endpoint);
     let avail = match embed_handle.join() {
         Ok(v) => v,
         Err(payload) => std::panic::resume_unwind(payload),
@@ -568,7 +570,7 @@ fn apply_joined_network_probes(
                     } else {
                         model
                     };
-                    report.completion_model_status = format!("{label} @ {generation_endpoint}");
+                    report.completion_model_status = format!("{label} @ {shown_endpoint}");
                 }
                 ProbeResult::ReachableAfterRetry {
                     val: model,
@@ -577,7 +579,7 @@ fn apply_joined_network_probes(
                     report.completion_model_status = format!(
                         "{} @ {} (reachable after retry: flaky/transient - {})",
                         model,
-                        generation_endpoint,
+                        shown_endpoint,
                         format!(
                             "{} {}",
                             retries,

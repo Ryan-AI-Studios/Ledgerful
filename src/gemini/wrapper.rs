@@ -1,10 +1,10 @@
 use crate::config::model::GeminiConfig;
 use crate::gemini::modes::GeminiMode;
 use crate::impact::packet::{ImpactPacket, RiskLevel};
+use crate::local_model::egress::QuietSend;
 use indicatif::{ProgressBar, ProgressStyle};
 use miette::Result;
 use owo_colors::{OwoColorize, Stream, Style};
-use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -103,6 +103,8 @@ fn call_with_retry(
     let agent = crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
         url: &url,
         label: "Gemini",
+        provider: Some(crate::config::model::Provider::Gemini),
+        credential: &crate::local_model::egress::EgressCredential::ProviderKey,
     })
     .map_err(|refusal| miette::miette!("{refusal}"))?
     .agent(crate::local_model::egress::ModelTimeouts {
@@ -128,9 +130,12 @@ fn call_with_retry(
         match agent
             .post(&url)
             .set("x-goog-api-key", api_key)
-            .send_json(&body)
+            .send_json_quiet(&body)
         {
             Ok(response) => {
+                // 0614 P6: model POSTs follow no redirect.
+                crate::local_model::egress::refuse_redirect("Gemini", response.status())
+                    .map_err(|e| miette::miette!("{e}"))?;
                 let value: serde_json::Value = response
                     .into_json()
                     .map_err(|e| miette::miette!("Failed to parse Gemini response: {e}"))?;
@@ -164,8 +169,11 @@ fn call_with_retry(
                     msg.chars().take(200).collect::<String>()
                 ));
             }
-            Err(e) => {
-                return Err(miette::miette!("Gemini HTTP error: {e}"));
+            Err(ureq::Error::Transport(e)) => {
+                return Err(miette::miette!(
+                    "Gemini HTTP error: {}",
+                    crate::local_model::egress::transport_reason(&e)
+                ));
             }
         }
     }
@@ -239,69 +247,22 @@ fn extract_text(value: &serde_json::Value) -> Result<String> {
 }
 
 fn resolve_api_key(configured_key: Option<&str>) -> Result<String> {
-    if let Some(key) = configured_key.and_then(non_empty) {
-        return Ok(key.to_string());
-    }
-
-    if let Ok(key) = std::env::var("GEMINI_API_KEY")
-        && !key.trim().is_empty()
-    {
-        return Ok(key.trim().to_string());
-    }
-
-    if let Some(key) = read_env_key(Path::new(".env")) {
+    // 0614 D1: configured, then the process environment, then the
+    // repository-root `.env` (untracked, git-ignored, provider keys only);
+    // blank values are absent.
+    if let Some(key) = crate::config::model::credentials::gemini_api_key(configured_key) {
         return Ok(key);
     }
 
     Err(miette::miette!(
-        "No Gemini API key found. Set GEMINI_API_KEY environment variable, \
-         add it to .env, or set [gemini] api_key in .ledgerful/config.toml"
+        "No Gemini API key found. Set GEMINI_API_KEY environment variable, add it to the .env at the repository root, or set [gemini] api_key in .ledgerful/config.toml"
     ))
-}
-
-fn read_env_key(path: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim().strip_prefix("export ").unwrap_or(key.trim());
-        if key != "GEMINI_API_KEY" {
-            continue;
-        }
-
-        let value = value
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .to_string();
-        if !value.is_empty() {
-            return Some(value);
-        }
-    }
-
-    None
-}
-
-fn non_empty(value: &str) -> Option<&str> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_text, read_env_key};
-    use std::fs;
-    use tempfile::tempdir;
+    use super::extract_text;
+    use crate::config::model::credentials::parse_dotenv;
 
     #[test]
     fn extract_text_returns_candidate_text() {
@@ -327,26 +288,23 @@ mod tests {
         assert!(extract_text(&json).is_err());
     }
 
+    /// The wrapper's former `.env` reader moved to `config::model::credentials`
+    /// (0614 D1); its line rules are unchanged.
     #[test]
     fn reads_gemini_key_from_env_file() {
-        let tmp = tempdir().unwrap();
-        let env_path = tmp.path().join(".env");
-        fs::write(
-            &env_path,
+        let parsed = parse_dotenv(
             "\n# local secret\nIGNORED\nexport GEMINI_API_KEY=\"test-key-value\"\nOTHER=value\n",
-        )
-        .unwrap();
-
-        assert_eq!(read_env_key(&env_path), Some("test-key-value".to_string()));
+        );
+        assert_eq!(
+            parsed.keys.get("GEMINI_API_KEY").map(String::as_str),
+            Some("test-key-value")
+        );
     }
 
     #[test]
     fn ignores_missing_or_empty_env_key() {
-        let tmp = tempdir().unwrap();
-        let env_path = tmp.path().join(".env");
-        fs::write(&env_path, "GEMINI_API_KEY=\n").unwrap();
-
-        assert_eq!(read_env_key(&env_path), None);
+        let parsed = parse_dotenv("GEMINI_API_KEY=\n");
+        assert_eq!(parsed.keys.get("GEMINI_API_KEY"), None);
     }
 }
 

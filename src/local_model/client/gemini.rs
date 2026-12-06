@@ -2,6 +2,7 @@ use crate::config::model::GeminiConfig;
 use crate::gemini::DEFAULT_GEMINI_TIMEOUT_SECS;
 use crate::local_model::client::types::{ChatMessage, CompletionOptions};
 use crate::local_model::cloud_policy::deny_if_forbidden;
+use crate::local_model::egress::QuietSend;
 use std::time::Duration;
 
 const GEMINI_FAST_MODEL: &str = "gemini-3.1-flash-lite";
@@ -45,15 +46,7 @@ pub fn gemini_complete_unsanitized(
 ) -> Result<String, String> {
     deny_if_forbidden("direct gemini_complete blocked")?;
 
-    let api_key = config
-        .api_key
-        .clone()
-        .filter(|k| !k.is_empty())
-        .or_else(|| {
-            std::env::var("GEMINI_API_KEY")
-                .ok()
-                .filter(|k| !k.is_empty())
-        })
+    let api_key = crate::config::model::credentials::gemini_api_key(config.api_key.as_deref())
         .ok_or_else(|| {
             "Gemini API key not configured. Set gemini.api_key in config.toml or GEMINI_API_KEY env var.".to_string()
         })?;
@@ -101,6 +94,8 @@ pub fn gemini_complete_unsanitized(
     let agent = crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
         url: &url,
         label: "Gemini",
+        provider: Some(crate::config::model::Provider::Gemini),
+        credential: &crate::local_model::egress::EgressCredential::ProviderKey,
     })
     .map_err(|refusal| refusal.to_string())?
     .agent(crate::local_model::egress::ModelTimeouts {
@@ -121,9 +116,11 @@ pub fn gemini_complete_unsanitized(
         match agent
             .post(&url)
             .set("x-goog-api-key", &api_key)
-            .send_json(&body)
+            .send_json_quiet(&body)
         {
             Ok(response) => {
+                // 0614 P6: model POSTs follow no redirect.
+                crate::local_model::egress::refuse_redirect("Gemini", response.status())?;
                 let value: serde_json::Value = response
                     .into_json()
                     .map_err(|e| format!("Failed to parse Gemini response: {e}"))?;
@@ -161,7 +158,10 @@ pub fn gemini_complete_unsanitized(
                 ));
             }
             Err(ureq::Error::Transport(e)) => {
-                last_error = format!("Gemini HTTP error: {e}");
+                last_error = format!(
+                    "Gemini HTTP error: {}",
+                    crate::local_model::egress::transport_reason(&e)
+                );
             }
         }
     }

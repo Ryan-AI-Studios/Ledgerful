@@ -41,27 +41,236 @@ pub fn load_config_or_default_warn(layout: &Layout) -> Config {
 /// **Do not** add `#[serde(deny_unknown_fields)]` on `Config`: that converts a
 /// doctor warning into a hard failure for every user holding an old config.
 pub fn load_config_with_unknown_keys(layout: &Layout) -> Result<(Config, Vec<String>)> {
+    // 0614 D1: host-named config origins are scoped to the configuration
+    // loaded now. The new set is built and validated first, then published in
+    // one replacement: the validated set on success, the empty set on any
+    // error. A concurrent reader sees the old or the new set, never a
+    // cleared intermediate. The load's sequence number is taken before
+    // anything is read, so a load that finishes late cannot overwrite a newer
+    // load's set.
+    let seq = crate::local_model::egress::begin_host_config_load();
+    publish_loaded(seq, load_config_and_host_urls(layout))
+}
+
+/// Publish the outcome of the load numbered `seq`: its host URLs on success,
+/// the empty set on error. Returns the loaded config (or the error).
+pub(crate) fn publish_loaded(
+    seq: u64,
+    loaded: Result<LoadedWithHostUrls>,
+) -> Result<(Config, Vec<String>)> {
+    match loaded {
+        Ok((loaded, host_urls)) => {
+            crate::local_model::egress::publish_host_config_urls(
+                seq,
+                host_urls.iter().map(String::as_str),
+            );
+            Ok(loaded)
+        }
+        Err(error) => {
+            crate::local_model::egress::publish_host_config_urls(seq, std::iter::empty());
+            Err(error)
+        }
+    }
+}
+
+/// A loaded config with its unknown keys, plus the host-controlled model URLs.
+pub(crate) type LoadedWithHostUrls = ((Config, Vec<String>), Vec<String>);
+
+/// [`load_config_with_unknown_keys`] without publishing: the loaded config and
+/// the model URLs of a host-controlled template (empty for repository config).
+pub(crate) fn load_config_and_host_urls(layout: &Layout) -> Result<LoadedWithHostUrls> {
     let path = layout.config_file();
 
     let content = if path.exists() {
+        // Repository config: names no host origin.
         fs::read_to_string(&path).map_err(|e| ConfigError::ReadFailed {
             path: path.to_string(),
             source: e,
         })?
     } else {
-        return finalize_config(
-            crate::config::defaults::default_config_contents().map_err(|e| {
-                ConfigError::ReadFailed {
-                    path: "global default config".to_string(),
-                    source: std::io::Error::other(e.to_string()),
-                }
-            })?,
-            Vec::new(),
-        );
+        let (content, host_controlled) = read_default_template(layout)?;
+        let config: Config =
+            toml::from_str(&content).map_err(|e| ConfigError::ParseFailed { source: e })?;
+        // 0614 D1: model URLs in a user/global config file outside the
+        // repository are host-controlled (a clone cannot write them), like
+        // the process environment. Credentials still follow origin binding.
+        // The registry is replaced on every load, so a reload that drops an
+        // origin de-authorizes it; the caller publishes only after
+        // validation.
+        let host_urls: Vec<String> = if host_controlled {
+            config_model_urls(&config)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let loaded = finalize_loaded(config, Vec::new())?;
+        return Ok((loaded, host_urls));
     };
 
     let (config, unknown) = parse_project_toml(&content)?;
-    finalize_loaded(config, unknown)
+    Ok((finalize_loaded(config, unknown)?, Vec::new()))
+}
+
+/// The default-config template text and whether it is host-controlled.
+///
+/// Trust is decided from the path as selected (`LEDGERFUL_DEFAULT_CONFIG` or
+/// the home default) before any link is followed: if the selected path or
+/// any of its ancestors lies inside the work tree, its repository or the
+/// state directory, the file is repository config wherever a link points.
+/// A host-controlled template is then opened without following a final link
+/// (a link is not host-controlled), the opened handle must be a regular file
+/// whose final path (Windows) is outside those roots, and the bytes are read
+/// from that same handle.
+fn read_default_template(layout: &Layout) -> Result<(String, bool)> {
+    let Some(selected) = crate::config::defaults::default_config_template_path() else {
+        return Ok((crate::config::defaults::DEFAULT_CONFIG.to_string(), false));
+    };
+    let selected = selected.as_std_path();
+    if !selected.exists() {
+        return Ok((crate::config::defaults::DEFAULT_CONFIG.to_string(), false));
+    }
+    let read_failed = |source: std::io::Error| ConfigError::ReadFailed {
+        path: "global default config".to_string(),
+        source,
+    };
+    let host_file = canonical_repo_roots(layout)
+        .filter(|roots| selected_outside_roots(selected, roots))
+        .filter(|_| !same_repository_as_invocation(selected, layout))
+        .and_then(|roots| open_host_template(selected, &roots));
+    match host_file {
+        Some(mut file) => {
+            use std::io::Read;
+            let mut content = String::new();
+            file.read_to_string(&mut content).map_err(read_failed)?;
+            Ok((content, true))
+        }
+        None => Ok((fs::read_to_string(selected).map_err(read_failed)?, false)),
+    }
+}
+
+/// True when any checkout enclosing the template belongs to the same
+/// repository (same common git directory) as the invocation directory's or
+/// the layout root's checkout. Repository identity, not directory names: this
+/// covers a main checkout whose git directory is stored separately and a
+/// submodule or nested repository inside it. Every ancestor directory of both
+/// the selected (lexical) path and its canonical path is checked, not only
+/// the nearest `.git`. A `.git` that does not resolve fails closed
+/// (repository config).
+fn same_repository_as_invocation(selected: &std::path::Path, layout: &Layout) -> bool {
+    use crate::config::model::credentials::{CheckoutAt, PhysicalCheckout};
+    let mut invocation: Vec<std::path::PathBuf> = Vec::new();
+    for start in std::env::current_dir()
+        .into_iter()
+        .chain(std::iter::once(layout.root.as_std_path().to_path_buf()))
+    {
+        match PhysicalCheckout::discover(&start) {
+            CheckoutAt::Absent => {}
+            // An indeterminate invocation repository cannot prove any
+            // template unrelated: not host-controlled.
+            CheckoutAt::Unresolved => return true,
+            CheckoutAt::Found(checkout) => {
+                let Some(common) = checkout.common_dir() else {
+                    return true;
+                };
+                invocation.push(common);
+            }
+        }
+    }
+    let Some(parent) = selected.parent() else {
+        return true;
+    };
+    let starts = [std::path::absolute(parent).ok(), parent.canonicalize().ok()];
+    for start in starts.iter().flatten() {
+        for dir in start.ancestors() {
+            match PhysicalCheckout::at(dir) {
+                CheckoutAt::Absent => {}
+                CheckoutAt::Unresolved => return true,
+                CheckoutAt::Found(checkout) => match checkout.common_dir() {
+                    // Indeterminate repository identity: fail closed.
+                    None => return true,
+                    Some(common) if invocation.contains(&common) => return true,
+                    Some(_) => {}
+                },
+            }
+        }
+    }
+    false
+}
+
+/// Canonical work tree, state directory and repository work tree. `None`
+/// (fail closed) when one exists but cannot be resolved.
+fn canonical_repo_roots(layout: &Layout) -> Option<Vec<std::path::PathBuf>> {
+    use crate::config::model::credentials::{CheckoutAt, PhysicalCheckout};
+    let mut raw = vec![
+        layout.root.as_std_path().to_path_buf(),
+        layout.state_dir.as_std_path().to_path_buf(),
+    ];
+    // The checkout physically containing the invocation directory (layout.root
+    // may come from a configured work tree) and the one containing the layout
+    // root, each with every work tree of its repository (main and linked).
+    let starts = std::env::current_dir()
+        .into_iter()
+        .chain(std::iter::once(layout.root.as_std_path().to_path_buf()));
+    for start in starts {
+        match PhysicalCheckout::discover(&start) {
+            CheckoutAt::Absent => {}
+            // Indeterminate invocation checkout: no host template.
+            CheckoutAt::Unresolved => return None,
+            // Indeterminate repository directories: no host template.
+            CheckoutAt::Found(checkout) => raw.extend(checkout.repository_dirs()?),
+        }
+    }
+    let mut roots = Vec::new();
+    for root in raw {
+        match std::fs::canonicalize(&root) {
+            Ok(canonical) => roots.push(canonical),
+            // A missing directory cannot contain the existing template.
+            Err(_) if !root.exists() => {}
+            Err(_) => return None,
+        }
+    }
+    Some(roots)
+}
+
+/// True when neither the selected path nor any ancestor of it resolves inside
+/// a root. Each ancestor is resolved on its own, so a link anywhere on the
+/// selected path below a root still counts as inside that root.
+fn selected_outside_roots(selected: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
+    let absolute = if selected.is_absolute() {
+        selected.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(selected),
+            Err(_) => return false,
+        }
+    };
+    absolute.ancestors().all(|ancestor| {
+        match std::fs::canonicalize(ancestor) {
+            Ok(resolved) => !roots.iter().any(|root| resolved.starts_with(root)),
+            // An ancestor of an existing file that cannot be resolved: fail closed.
+            Err(_) => false,
+        }
+    })
+}
+
+/// Open a host template without following a final link and check the handle.
+fn open_host_template(
+    selected: &std::path::Path,
+    roots: &[std::path::PathBuf],
+) -> Option<std::fs::File> {
+    use crate::config::model::credentials::{
+        handle_final_path, handle_is_regular_file, open_no_follow,
+    };
+    let file = open_no_follow(selected).ok()?;
+    handle_is_regular_file(&file).ok()?;
+    if let Some(final_path) = handle_final_path(&file)?
+        && roots.iter().any(|root| final_path.starts_with(root))
+    {
+        return None;
+    }
+    Some(file)
 }
 
 /// Decode project-local TOML bytes after the caller has admitted and decoded them.
@@ -81,10 +290,30 @@ pub(crate) fn parse_project_toml(content: &str) -> Result<(Config, Vec<String>)>
     Ok((config, unknown))
 }
 
+#[cfg(test)]
 fn finalize_config(content: String, unknown: Vec<String>) -> Result<(Config, Vec<String>)> {
     let config: Config =
         toml::from_str(&content).map_err(|e| ConfigError::ParseFailed { source: e })?;
     finalize_loaded(config, unknown)
+}
+
+/// Model endpoint URLs named by `config` (before environment resolution).
+fn config_model_urls(config: &Config) -> Vec<&str> {
+    let model = &config.local_model;
+    let mut urls: Vec<&str> = vec![model.base_url.as_str()];
+    urls.extend(model.embedding_url.as_deref());
+    urls.extend(model.generation_url.as_deref());
+    urls.extend(model.ollama_cloud_url.as_deref());
+    urls.extend(
+        config
+            .ask
+            .providers
+            .priority
+            .iter()
+            .filter_map(|entry| entry.base_url.as_deref()),
+    );
+    urls.retain(|url| !url.trim().is_empty());
+    urls
 }
 
 fn finalize_loaded(mut config: Config, unknown: Vec<String>) -> Result<(Config, Vec<String>)> {

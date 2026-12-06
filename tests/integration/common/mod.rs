@@ -135,6 +135,9 @@ pub const ISOLATED_REMOVED_ENV: &[&str] = &[
     "OPENROUTER_BASE_URL",
     "OPENROUTER_MODEL",
     "LEDGERFUL_NO_NETWORK",
+    "LEDGERFUL_MODEL_ALLOWED_ORIGINS",
+    "LEDGERFUL_OPENROUTER_ENDPOINT_KEY",
+    "LEDGERFUL_OLLAMA_CLOUD_ENDPOINT_KEY",
 ];
 
 /// Isolate a child `ledgerful` command from the host template and provider keys

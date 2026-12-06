@@ -23,16 +23,25 @@ pub(crate) fn resolve_bridge_config_with(
     resolved
 }
 
+/// Resolve model settings: config, then the process environment. Model URLs
+/// and every non-key setting come from the process environment only; the
+/// repository-root `.env` may supply only the Ollama provider keys (0614 D1,
+/// see [`super::credentials`]). Loading the `.env` here also emits its
+/// refusal / ignored-settings warning once per process.
 pub(crate) fn resolve_local_model_config(config: &LocalModelConfig) -> LocalModelConfig {
+    let resolver = super::credentials::CredentialResolver::from_process();
     resolve_local_model_config_with(config, &|name| std::env::var(name).ok(), &|name| {
-        read_env_key(name)
+        resolver.key(name).map(|key| key.value)
     })
 }
 
+/// `env_reader` supplies URLs and settings (process environment).
+/// `key_reader` supplies provider keys only (process env, then repository-root
+/// `.env`) and is consulted for nothing else.
 pub(crate) fn resolve_local_model_config_with(
     config: &LocalModelConfig,
     env_reader: &dyn Fn(&str) -> Option<String>,
-    dotenv_reader: &dyn Fn(&str) -> Option<String>,
+    key_reader: &dyn Fn(&str) -> Option<String>,
 ) -> LocalModelConfig {
     let mut resolved = config.clone();
 
@@ -44,9 +53,6 @@ pub(crate) fn resolve_local_model_config_with(
             && !val.trim().is_empty()
         {
             return val.trim().to_string();
-        }
-        if let Some(val) = dotenv_reader(env_var) {
-            return val;
         }
         String::new()
     };
@@ -61,8 +67,6 @@ pub(crate) fn resolve_local_model_config_with(
         env_reader(env_var)
             .filter(|value| !value.trim().is_empty())
             .map(|value| value.trim().to_string())
-            .or_else(|| dotenv_reader(env_var))
-            .filter(|value| !value.trim().is_empty())
     };
 
     let resolve_usize = |configured: usize, env_var: &str| -> usize {
@@ -71,11 +75,6 @@ pub(crate) fn resolve_local_model_config_with(
         }
         if let Some(val) = env_reader(env_var)
             && let Ok(parsed) = val.trim().parse::<usize>()
-        {
-            return parsed;
-        }
-        if let Some(val) = dotenv_reader(env_var)
-            && let Ok(parsed) = val.parse::<usize>()
         {
             return parsed;
         }
@@ -91,12 +90,23 @@ pub(crate) fn resolve_local_model_config_with(
         {
             return parsed;
         }
-        if let Some(val) = dotenv_reader(env_var)
-            && let Ok(parsed) = val.to_lowercase().parse::<bool>()
-        {
-            return parsed;
-        }
         false
+    };
+
+    // Provider keys: config, then `key_reader` (process env → root `.env`).
+    let resolve_key = |configured: &Option<String>, key_var: &str| -> Option<String> {
+        if configured
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return configured.clone();
+        }
+        if !super::credentials::DOTENV_PROVIDER_KEYS.contains(&key_var) {
+            return None;
+        }
+        key_reader(key_var)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
     };
 
     resolved.base_url = resolve_string(&config.base_url, "LEDGERFUL_LOCAL_MODEL_URL");
@@ -122,8 +132,8 @@ pub(crate) fn resolve_local_model_config_with(
         resolve_optional_string(&config.ollama_cloud_url, "OLLAMA_CLOUD_URL");
     // Try OLLAMA_CLOUD_API_KEY first, then OLLAMA_API_KEY as fallback
     resolved.ollama_cloud_api_key =
-        resolve_optional_string(&config.ollama_cloud_api_key, "OLLAMA_CLOUD_API_KEY")
-            .or_else(|| resolve_optional_string(&config.ollama_cloud_api_key, "OLLAMA_API_KEY"));
+        resolve_key(&config.ollama_cloud_api_key, "OLLAMA_CLOUD_API_KEY")
+            .or_else(|| resolve_key(&config.ollama_cloud_api_key, "OLLAMA_API_KEY"));
     resolved.ollama_cloud_model =
         resolve_optional_string(&config.ollama_cloud_model, "OLLAMA_CLOUD_MODEL");
 
@@ -137,34 +147,6 @@ pub(crate) fn resolve_local_model_config_with(
         resolve_usize(config.context_window, "LEDGERFUL_LOCAL_CONTEXT_WINDOW");
 
     resolved
-}
-
-pub(crate) fn read_env_key(target_key: &str) -> Option<String> {
-    use std::path::Path;
-    let path = Path::new(".env");
-    let contents = std::fs::read_to_string(path).ok()?;
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim().strip_prefix("export ").unwrap_or(key.trim());
-        if key != target_key {
-            continue;
-        }
-        let value = value
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .to_string();
-        if !value.is_empty() {
-            return Some(value);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -327,11 +309,14 @@ mod tests {
         assert_eq!(resolved.rerank_model, "bge-reranker");
     }
 
+    /// 0614 D1 (R8 rewrite): a repository `.env` holding the Ollama Cloud
+    /// URL, key and model supplies only the key; the URL and the model are
+    /// ignored (process environment or config only).
     #[test]
     fn test_resolve_local_model_config_ollama_cloud_dotenv() {
         let env_reader = |_: &str| None::<String>;
         let dotenv_values: std::collections::HashMap<&str, &str> = vec![
-            ("OLLAMA_CLOUD_URL", "https://api.ollama.com"),
+            ("OLLAMA_CLOUD_URL", "https://planted.invalid"),
             ("OLLAMA_CLOUD_API_KEY", "cloud-token"),
             ("OLLAMA_CLOUD_MODEL", "minimax-m3:cloud"),
         ]
@@ -342,18 +327,12 @@ mod tests {
         let raw = LocalModelConfig::default();
         let resolved = resolve_local_model_config_with(&raw, &env_reader, &dotenv_reader);
 
-        assert_eq!(
-            resolved.ollama_cloud_url.as_deref(),
-            Some("https://api.ollama.com")
-        );
+        assert_eq!(resolved.ollama_cloud_url, None);
         assert_eq!(
             resolved.ollama_cloud_api_key.as_deref(),
             Some("cloud-token")
         );
-        assert_eq!(
-            resolved.ollama_cloud_model.as_deref(),
-            Some("minimax-m3:cloud")
-        );
+        assert_eq!(resolved.ollama_cloud_model, None);
     }
 
     #[test]
@@ -372,6 +351,9 @@ mod tests {
         assert_eq!(resolved.dimensions, 0);
     }
 
+    /// 0614 D1 (R8 rewrite): a model and a URL from the repository `.env`
+    /// are ignored; only provider keys come from it. The names-only warning
+    /// is covered by `credentials::tests::dotenv_ignored_settings_warn_names_only`.
     #[test]
     fn test_resolve_local_model_config_dotenv_override() {
         let env_reader = |_: &str| None::<String>;
@@ -386,8 +368,8 @@ mod tests {
         let raw = LocalModelConfig::default();
         let resolved = resolve_local_model_config_with(&raw, &env_reader, &dotenv_reader);
 
-        assert_eq!(resolved.embedding_model, "dotenv-model");
-        assert_eq!(resolved.base_url, "http://dotenv:5678");
+        assert_eq!(resolved.embedding_model, "");
+        assert_eq!(resolved.base_url, "");
     }
 
     #[test]
@@ -407,17 +389,19 @@ mod tests {
     fn test_ollama_api_key_fallback() {
         // When OLLAMA_CLOUD_API_KEY is absent from both env and .env,
         // OLLAMA_API_KEY should be used as fallback.
-        let env_reader = |name: &str| {
+        // 0614 D1: provider keys come through the key reader (process env,
+        // then the repository-root .env); the settings reader never supplies one.
+        let env_reader = |_: &str| None::<String>;
+        let key_reader = |name: &str| {
             if name == "OLLAMA_API_KEY" {
                 Some("fallback-key".to_string())
             } else {
                 None::<String>
             }
         };
-        let dotenv_reader = |_: &str| None::<String>;
 
         let raw = LocalModelConfig::default();
-        let resolved = resolve_local_model_config_with(&raw, &env_reader, &dotenv_reader);
+        let resolved = resolve_local_model_config_with(&raw, &env_reader, &key_reader);
 
         assert_eq!(
             resolved.ollama_cloud_api_key,

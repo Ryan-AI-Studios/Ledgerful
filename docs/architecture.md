@@ -167,7 +167,7 @@ Gemini integration is subprocess-based. Prompt flow:
 5. invoke `gemini --model <model> --prompt ""`
 6. write a fallback impact artifact on Gemini failure when possible
 
-Model routing uses `gemini.model` as an explicit override. Without an override, routine `analyze`, `suggest`, and narrative prompts use `gemini-3.1-flash-lite` for low-latency, cost-sensitive assistance. `review-patch` and high-risk packets use `gemini-3.1-pro` for deeper reasoning over code and risk context. `GEMINI_API_KEY` is passed from the process environment, optional local `.env`, or repo-local config.
+Model routing uses `gemini.model` as an explicit override. Without an override, routine `analyze`, `suggest`, and narrative prompts use `gemini-3.1-flash-lite` for low-latency, cost-sensitive assistance. `review-patch` and high-risk packets use `gemini-3.1-pro` for deeper reasoning over code and risk context. `GEMINI_API_KEY` is passed from repo-local config, the process environment, or an untracked, git-ignored `.env` at the repository root. That `.env` supplies provider API keys only; model endpoint URLs come from the process environment or config, and each provider key is sent only to its provider's origin (see `docs/installation.md`).
 
 Narrative mode uses one structured narrative prompt instead of nesting that prompt under the generic question template.
 
