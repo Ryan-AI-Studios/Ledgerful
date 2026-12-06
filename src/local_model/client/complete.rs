@@ -12,9 +12,11 @@ use super::util::{
 };
 
 use crate::config::model::LocalModelConfig;
-use crate::local_model::cloud_policy::{CloudPolicy, cloud_policy_forbidden_error};
+use crate::local_model::cloud_policy::{
+    CloudPolicy, MODEL_NETWORK_DISABLED_MSG, cloud_policy_forbidden_error,
+};
 use crate::local_model::egress::{self, ModelTarget, ModelTimeouts};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Cap for Local TCP precheck and connect budgets (B2b / B3).
 /// Cold delayed-accept routers need more than 500ms; connection refused
@@ -488,6 +490,262 @@ fn complete_with_options(
     }
 }
 
+/// Why a loopback-only draft was not produced (0614 D3). `Display` is the
+/// short reason shown in the commit-msg hook's fallback line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftSkip {
+    /// `LEDGERFUL_NO_NETWORK` is truthy.
+    Offline,
+    /// The local model URL is not a verified loopback destination.
+    NotLoopback,
+    /// The URL is loopback but not plain `http://` (TLS on loopback adds no
+    /// protection and its handshake cannot share the one absolute deadline).
+    NotPlainHttp,
+    /// The configured URL or the whole request is over its size bound.
+    RequestTooLarge,
+    /// No local model URL is configured.
+    NotConfigured,
+    /// The draft budget elapsed (connect, send, headers or body).
+    TimedOut,
+    /// The local model answered with an error, a redirect or an unusable reply.
+    ModelError(String),
+}
+
+impl std::fmt::Display for DraftSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DraftSkip::Offline => f.write_str(MODEL_NETWORK_DISABLED_MSG.trim_end_matches('.')),
+            DraftSkip::NotLoopback => f.write_str("local model URL is not loopback"),
+            DraftSkip::NotPlainHttp => f.write_str("local model URL is not plain http on loopback"),
+            DraftSkip::RequestTooLarge => f.write_str("draft request too large"),
+            DraftSkip::NotConfigured => f.write_str("no local model configured"),
+            DraftSkip::TimedOut => f.write_str("timed out"),
+            DraftSkip::ModelError(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<egress::LoopbackRefusal> for DraftSkip {
+    fn from(refusal: egress::LoopbackRefusal) -> Self {
+        match refusal {
+            egress::LoopbackRefusal::Offline => DraftSkip::Offline,
+            egress::LoopbackRefusal::NotLoopback => DraftSkip::NotLoopback,
+            egress::LoopbackRefusal::NotPlainHttp => DraftSkip::NotPlainHttp,
+        }
+    }
+}
+
+/// A local model URL that passed loopback verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackTarget {
+    url: String,
+}
+
+impl LoopbackTarget {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+/// Accept `url` only as a plain `http://` URL without userinfo whose host is
+/// `127.0.0.0/8`, `::1` or `localhost` (ASCII case-insensitive, no trailing
+/// dot). Never resolves a name.
+pub fn verified_loopback_target(url: &str) -> Result<LoopbackTarget, DraftSkip> {
+    egress::verified_loopback_url(url)?;
+    Ok(LoopbackTarget {
+        url: url.trim().to_string(),
+    })
+}
+
+/// Checks that decide, without any network, whether a loopback-only draft
+/// may be attempted: offline flag, configured URL, loopback URL, URL length.
+pub fn loopback_draft_preflight(config: &LocalModelConfig) -> Result<LoopbackTarget, DraftSkip> {
+    if egress::check_offline().is_err() {
+        return Err(DraftSkip::Offline);
+    }
+    let url = config.generation_url.as_deref().unwrap_or(&config.base_url);
+    if url.trim().is_empty() {
+        return Err(DraftSkip::NotConfigured);
+    }
+    let target = verified_loopback_target(url)?;
+    if target.url().len() > LOOPBACK_MAX_URL_BYTES {
+        return Err(DraftSkip::RequestTooLarge);
+    }
+    Ok(target)
+}
+
+/// Largest configured local model URL the hook will draft against.
+pub const LOOPBACK_MAX_URL_BYTES: usize = 2 * 1024;
+
+/// Largest whole request (request line + headers + JSON body) the hook sends
+/// to a loopback model, checked before connecting.
+///
+/// Assumption: the default loopback TCP buffers hold at least 64 KiB between
+/// the sender's send buffer and the peer's kernel receive buffer (Windows
+/// reports a 64 KiB default send buffer; Linux defaults give more), so a
+/// request of at most 32 KiB is accepted by the kernel without blocking even
+/// when the peer never reads. The write therefore cannot outlast the deadline;
+/// ureq's deadline-derived socket write timeout is a second bound.
+pub const LOOPBACK_MAX_REQUEST_BYTES: usize = 32 * 1024;
+
+/// Fixed allowance for the request headers ureq writes (Host, User-Agent,
+/// Accept, Content-Type, Content-Length, ...). Generous: the real headers for
+/// a loopback host are a few hundred bytes.
+const LOOPBACK_REQUEST_HEADER_ALLOWANCE: usize = 1024;
+
+/// Bytes ureq writes for a POST of `body_len` bytes to `target_url`: request
+/// line from the normalized path and query (as ureq writes it), the fixed
+/// header allowance, and the body. `None` when the URL does not parse.
+fn loopback_request_bytes(target_url: &str, body_len: usize) -> Option<usize> {
+    let parsed = url::Url::parse(target_url).ok()?;
+    // ureq writes `?query` only for a non-empty query.
+    let query = parsed
+        .query()
+        .filter(|q| !q.is_empty())
+        .map_or(0, |q| q.len() + 1);
+    let request_line = "POST ".len() + parsed.path().len() + query + " HTTP/1.1\r\n".len();
+    request_line
+        .checked_add(LOOPBACK_REQUEST_HEADER_ALLOWANCE)?
+        .checked_add(body_len)
+}
+
+/// Largest reply body read from a loopback model.
+const LOOPBACK_MAX_REPLY_BYTES: u64 = 1024 * 1024;
+
+/// Loopback-only completion for the commit-msg hook's intent draft (0614 D3).
+///
+/// Runs on the caller's thread (no worker that could outlive a fallback) and
+/// never enters the cloud cascade: only the configured local URL, and only
+/// when it is a verified plain-http loopback destination. One agent is built
+/// right before the single send with a static loopback resolver (no DNS), no
+/// redirects, no proxy, and `budget` (minus time already spent) as both
+/// connect and overall timeout, so connect, request write, headers and body
+/// share one absolute deadline. No 503 retry; any 3xx is refused.
+///
+/// Errors are typed end to end and carry fixed reasons only: no URL, response
+/// body or model reply ever reaches the reason, and the transport runs with
+/// logging suppressed because ureq's own debug log prints the request URL.
+/// The configured URL (2 KiB) and the whole request (32 KiB: request line,
+/// header allowance and body) are bounded before any connection.
+pub fn complete_loopback_only(
+    config: &LocalModelConfig,
+    messages: &[ChatMessage],
+    options: &CompletionOptions,
+    budget: Duration,
+) -> Result<String, DraftSkip> {
+    let start = Instant::now();
+    let local = loopback_draft_preflight(config)?;
+    let url = local.url();
+    let authorized = egress::authorize_loopback(url)?;
+    let target = completion_target(url);
+    let endpoint = CompletionEndpoint {
+        label: "Local model server",
+        base_url: url,
+        model: &config.generation_model,
+        authorization: None,
+    };
+    let body = serde_json::to_vec(&build_endpoint_body(&endpoint, messages, options, &target))
+        .map_err(|_| DraftSkip::ModelError("draft request could not be built".to_string()))?;
+    match loopback_request_bytes(&target.url, body.len()) {
+        Some(total) if total <= LOOPBACK_MAX_REQUEST_BYTES => {}
+        _ => return Err(DraftSkip::RequestTooLarge),
+    }
+
+    let remaining = budget.saturating_sub(start.elapsed());
+    if remaining.is_zero() {
+        return Err(DraftSkip::TimedOut);
+    }
+    let agent = authorized.loopback_deadline_agent(remaining);
+    // Thread-scoped: only this thread's events are dropped, and the previous
+    // dispatcher is restored on return or unwind.
+    let reply = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+        send_loopback_request(&agent, &target.url, &body, start, budget)
+    })?;
+    parse_loopback_reply(&reply, target.kind)
+}
+
+/// One POST with the deadline agent; reads the whole reply under the same
+/// deadline. Fixed-reason errors; timeouts (io `TimedOut`/`WouldBlock`, or the
+/// budget spent) are [`DraftSkip::TimedOut`].
+fn send_loopback_request(
+    agent: &ureq::Agent,
+    url: &str,
+    body: &[u8],
+    start: Instant,
+    budget: Duration,
+) -> Result<Vec<u8>, DraftSkip> {
+    use std::io::Read;
+    let spent = || start.elapsed() >= budget;
+    let is_timeout_kind = |kind: std::io::ErrorKind| {
+        matches!(
+            kind,
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        )
+    };
+    let response = match agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .send_bytes(body)
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, _)) if spent() => return Err(DraftSkip::TimedOut),
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(DraftSkip::ModelError(format!(
+                "local model returned HTTP {code}"
+            )));
+        }
+        Err(ureq::Error::Transport(transport)) => {
+            if transport_io_kind(&transport).is_some_and(is_timeout_kind) || spent() {
+                return Err(DraftSkip::TimedOut);
+            }
+            return Err(DraftSkip::ModelError(
+                "local model not reachable".to_string(),
+            ));
+        }
+    };
+    let status = response.status();
+    if (300..400).contains(&status) {
+        return Err(DraftSkip::ModelError("redirect refused".to_string()));
+    }
+    if !(200..300).contains(&status) {
+        return Err(DraftSkip::ModelError(format!(
+            "local model returned HTTP {status}"
+        )));
+    }
+    let mut reply = Vec::new();
+    response
+        .into_reader()
+        .take(LOOPBACK_MAX_REPLY_BYTES)
+        .read_to_end(&mut reply)
+        .map_err(|error| {
+            if is_timeout_kind(error.kind()) || spent() {
+                DraftSkip::TimedOut
+            } else {
+                DraftSkip::ModelError("local model reply could not be read".to_string())
+            }
+        })?;
+    Ok(reply)
+}
+
+/// Extract the answer text from a loopback reply; fixed reasons only.
+fn parse_loopback_reply(reply: &[u8], kind: EndpointKind) -> Result<String, DraftSkip> {
+    let unusable = || DraftSkip::ModelError("local model reply was not usable".to_string());
+    let (content, reasoning) = match kind {
+        EndpointKind::OllamaNative => {
+            let parsed: ollama::OllamaChatResponse =
+                serde_json::from_slice(reply).map_err(|_| unusable())?;
+            (parsed.message.content, parsed.message.thinking)
+        }
+        EndpointKind::OpenAICompatible => {
+            let parsed: openai::CompletionResponse =
+                serde_json::from_slice(reply).map_err(|_| unusable())?;
+            let choice = parsed.choices.into_iter().next().ok_or_else(unusable)?;
+            (choice.message.content, choice.message.reasoning)
+        }
+    };
+    completion_text::resolve_completion_text(&content, reasoning.as_deref()).map_err(|_| unusable())
+}
+
 /// First-byte timeout wrapper for `complete` (Track 0017).
 ///
 /// Bounds only the time to receive response headers (first byte). Once the
@@ -704,7 +962,6 @@ fn send_endpoint_request(
         read: Some(Duration::from_secs(timeout_secs)),
         write: Some(Duration::from_secs(30)),
     });
-
     let mut retry = false;
 
     loop {

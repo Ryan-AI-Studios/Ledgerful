@@ -27,8 +27,33 @@ struct Shared {
     sentinels: Mutex<Vec<usize>>,
     stop: AtomicBool,
     requests: Mutex<Vec<String>>,
-    response: Option<Vec<u8>>,
+    /// Accept instant and observed peer-close instant of every accepted
+    /// connection, in accept order (same indices as `peers`).
+    timings: Mutex<Vec<(Instant, Option<Instant>)>>,
+    reply: Reply,
 }
+
+/// What the listener does after reading a request.
+enum Reply {
+    /// Close without answering.
+    Close,
+    /// Write these bytes, then close.
+    Bytes(Vec<u8>),
+    /// Never answer; hold the connection until the peer closes it.
+    Hold,
+    /// Never read and never answer; keep the connection open until the
+    /// probe is dropped (a peer that does not consume the request).
+    Deaf,
+    /// Write `head` at once, then `body` one byte per `every`, then hold.
+    Dribble {
+        head: Vec<u8>,
+        body: Vec<u8>,
+        every: Duration,
+    },
+}
+
+/// Longest a held connection is kept open waiting for the peer to close.
+const HOLD_MAX: Duration = Duration::from_secs(30);
 
 pub struct ConnProbe {
     addr: SocketAddr,
@@ -41,7 +66,7 @@ pub struct ConnProbe {
 impl ConnProbe {
     /// Listener that records requests and closes without answering.
     pub fn start() -> Self {
-        Self::spawn(None)
+        Self::spawn(Reply::Close)
     }
 
     /// Listener that answers every request with `200` and `body` (JSON).
@@ -51,7 +76,38 @@ impl ConnProbe {
             body.len(),
             body
         );
-        Self::spawn(Some(response.into_bytes()))
+        Self::spawn(Reply::Bytes(response.into_bytes()))
+    }
+
+    /// Listener that answers every request with exactly `response` (a full
+    /// HTTP response, e.g. a redirect), then closes.
+    pub fn serve_raw(response: &str) -> Self {
+        Self::spawn(Reply::Bytes(response.as_bytes().to_vec()))
+    }
+
+    /// Listener that reads each request and never answers, holding the
+    /// connection until the client closes it (see [`ConnProbe::peer_close_delays`]).
+    pub fn hold() -> Self {
+        Self::spawn(Reply::Hold)
+    }
+
+    /// Listener that accepts and then never reads or answers.
+    pub fn deaf() -> Self {
+        Self::spawn(Reply::Deaf)
+    }
+
+    /// Listener that answers `200` with a `Content-Length` of `body.len()`
+    /// right away, then sends `body` one byte per `every`.
+    pub fn dribble(body: &str, every: Duration) -> Self {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        Self::spawn(Reply::Dribble {
+            head: head.into_bytes(),
+            body: body.as_bytes().to_vec(),
+            every,
+        })
     }
 
     /// Listener answering with [`UNIVERSAL_MODEL_BODY`].
@@ -59,7 +115,7 @@ impl ConnProbe {
         Self::serve(UNIVERSAL_MODEL_BODY)
     }
 
-    fn spawn(response: Option<Vec<u8>>) -> Self {
+    fn spawn(reply: Reply) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback probe");
         let addr = listener.local_addr().expect("probe local addr");
         listener
@@ -70,7 +126,8 @@ impl ConnProbe {
             sentinels: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
-            response,
+            timings: Mutex::new(Vec::new()),
+            reply,
         });
         let loop_shared = Arc::clone(&shared);
         let handle = std::thread::spawn(move || accept_loop(listener, loop_shared));
@@ -92,7 +149,8 @@ impl ConnProbe {
             sentinels: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
-            response: None,
+            timings: Mutex::new(Vec::new()),
+            reply: Reply::Close,
         });
         Self {
             addr,
@@ -116,6 +174,40 @@ impl ConnProbe {
     /// [`ConnProbe::settle`].
     pub fn accepts(&self) -> usize {
         self.settle()
+    }
+
+    /// For every client connection (sentinels excluded), in accept order: the
+    /// time from accept until this listener observed the client close it, or
+    /// `None` if it had not closed within `wait` of this call. Only the
+    /// holding modes ([`ConnProbe::hold`], [`ConnProbe::dribble`]) observe
+    /// closes.
+    pub fn peer_close_delays(&self, wait: Duration) -> Vec<Option<Duration>> {
+        self.settle();
+        let deadline = Instant::now() + wait;
+        loop {
+            let sentinels = self
+                .shared
+                .sentinels
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            let timings = self
+                .shared
+                .timings
+                .lock()
+                .map(|t| t.clone())
+                .unwrap_or_default();
+            let delays: Vec<Option<Duration>> = timings
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !sentinels.contains(i))
+                .map(|(_, (accepted, closed))| closed.map(|c| c.duration_since(*accepted)))
+                .collect();
+            if delays.iter().all(Option::is_some) || Instant::now() >= deadline {
+                return delays;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Proves the accept worker drained every connection queued before this
@@ -198,11 +290,15 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, peer)) => {
-                if let Ok(mut peers) = shared.peers.lock() {
+                let index = {
+                    let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut timings = shared.timings.lock().unwrap_or_else(|e| e.into_inner());
                     peers.push(peer);
-                }
+                    timings.push((Instant::now(), None));
+                    peers.len() - 1
+                };
                 let conn_shared = Arc::clone(&shared);
-                std::thread::spawn(move || handle_conn(stream, &conn_shared));
+                std::thread::spawn(move || handle_conn(stream, &conn_shared, index));
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(2));
@@ -212,7 +308,15 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
-fn handle_conn(mut stream: TcpStream, shared: &Shared) {
+fn handle_conn(mut stream: TcpStream, shared: &Shared, index: usize) {
+    if matches!(shared.reply, Reply::Deaf) {
+        let started = Instant::now();
+        while started.elapsed() < HOLD_MAX && !shared.stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(stream);
+        return;
+    }
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf: Vec<u8> = Vec::new();
@@ -248,9 +352,67 @@ fn handle_conn(mut stream: TcpStream, shared: &Shared) {
     if let Ok(mut requests) = shared.requests.lock() {
         requests.push(head);
     }
-    if let Some(response) = &shared.response {
-        let _ = stream.write_all(response);
-        let _ = stream.flush();
+    match &shared.reply {
+        Reply::Close => {}
+        Reply::Bytes(response) => {
+            let _ = stream.write_all(response);
+            let _ = stream.flush();
+        }
+        Reply::Hold => hold_until_peer_close(&mut stream, shared, index),
+        Reply::Deaf => {}
+        Reply::Dribble { head, body, every } => {
+            if stream
+                .write_all(head)
+                .and_then(|()| stream.flush())
+                .is_err()
+            {
+                record_close(shared, index);
+                return;
+            }
+            for byte in body {
+                std::thread::sleep(*every);
+                if shared.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if stream
+                    .write_all(std::slice::from_ref(byte))
+                    .and_then(|()| stream.flush())
+                    .is_err()
+                {
+                    record_close(shared, index);
+                    return;
+                }
+            }
+            hold_until_peer_close(&mut stream, shared, index);
+        }
+    }
+}
+
+/// Keep the connection open without answering; record the instant the peer
+/// closes it (EOF or reset). Gives up after [`HOLD_MAX`] or on probe drop.
+fn hold_until_peer_close(stream: &mut TcpStream, shared: &Shared, index: usize) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+    let started = Instant::now();
+    let mut chunk = [0u8; 1024];
+    while started.elapsed() < HOLD_MAX && !shared.stop.load(Ordering::SeqCst) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+    }
+    if started.elapsed() < HOLD_MAX && !shared.stop.load(Ordering::SeqCst) {
+        record_close(shared, index);
+    }
+}
+
+fn record_close(shared: &Shared, index: usize) {
+    let mut timings = shared.timings.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = timings.get_mut(index)
+        && entry.1.is_none()
+    {
+        entry.1 = Some(Instant::now());
     }
 }
 

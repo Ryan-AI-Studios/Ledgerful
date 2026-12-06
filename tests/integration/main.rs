@@ -207,6 +207,8 @@ mod sync_transport;
 mod timings;
 mod track_ta12;
 
+/// 0614 PR-2 (D3): commit-msg hook drafts only with a loopback model.
+mod hook_draft_loopback;
 /// 0073 MCP cloud-egress process-level tests (spawn env + real ask child).
 /// Not gated on mcp feature: exercises the CLI binary with spawn-env pairs,
 /// not the MCP stdio server.

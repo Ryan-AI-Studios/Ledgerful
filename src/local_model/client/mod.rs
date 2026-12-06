@@ -14,11 +14,12 @@ pub use cloud::has_ollama_cloud_fallback;
 pub(crate) use complete::cloud_fallback_env;
 pub(crate) use complete::ping_completions_detailed;
 pub use complete::{
-    CompletionText, DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS, HARD_DEADLINE_BUFFER_SECS,
-    LOCAL_TCP_PRECHECK_CAP_SECS, complete, complete_with_first_byte_timeout,
-    complete_with_hard_deadline, configured_cloud_arm_count, hard_deadline_secs,
-    has_cloud_fallback, has_cloud_fallback_credentials, is_configured, is_first_byte_timeout_error,
-    is_length_stop, openrouter_default_base, ping_completions,
+    CompletionText, DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS, DraftSkip, HARD_DEADLINE_BUFFER_SECS,
+    LOCAL_TCP_PRECHECK_CAP_SECS, LoopbackTarget, complete, complete_loopback_only,
+    complete_with_first_byte_timeout, complete_with_hard_deadline, configured_cloud_arm_count,
+    hard_deadline_secs, has_cloud_fallback, has_cloud_fallback_credentials, is_configured,
+    is_first_byte_timeout_error, is_length_stop, loopback_draft_preflight, openrouter_default_base,
+    ping_completions, verified_loopback_target,
 };
 pub use fallback_error::{
     compact_completion_error, format_compact_report, format_full_report,
@@ -31,5 +32,7 @@ pub use util::{
     check_base_url_warnings, completion_target, detect_endpoint_kind, transport_is_timeout,
 };
 
+#[cfg(test)]
+mod loopback_tests;
 #[cfg(test)]
 mod tests;
