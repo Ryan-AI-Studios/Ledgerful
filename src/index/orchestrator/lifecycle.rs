@@ -456,7 +456,7 @@ fn collect_in_order(
 }
 
 /// Tables `full_index` clears, children first (0613: the repair publish uses
-/// the same order and `repair_tables` asserts the classification matches).
+/// the same order and `durable_tables` asserts the classification matches).
 pub(crate) const CLEARED_BY_FULL_INDEX: [&str; 15] = [
     "symbol_centrality",
     "structural_edges",

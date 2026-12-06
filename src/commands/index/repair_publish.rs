@@ -7,14 +7,14 @@
 //! every preserved table is digested before and after and must be unchanged.
 //! `COMMIT` is the success boundary. No path here opens `ledger.cozo`.
 
-use super::repair_tables::{
-    ALLOWED_DURABLE_REFS, MIXED_TABLES, SchemaInventory, inventory, quote_ident, same_ident,
-};
 use crate::commands::ledger_re_sign::backup::{
     DEFAULT_BACKUP_DEADLINE, backup_ledger_db_verified, nanos_since_epoch, remove_backup_files,
 };
 use crate::config::model::Config;
 use crate::index::ProjectIndexer;
+use crate::index::durable_tables::{
+    ALLOWED_DURABLE_REFS, MIXED_TABLES, SchemaInventory, inventory, quote_ident, same_ident,
+};
 use crate::index::orchestrator::lifecycle::CLEARED_BY_FULL_INDEX;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
