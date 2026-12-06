@@ -10,7 +10,7 @@ debounce_ms = 1000
 ignore_patterns = ["dist/**", "coverage/**", ".ledgerful", ".ledgerful/**"]
 
 [gemini]
-# Prefer GEMINI_API_KEY in the environment or local .env.
+# Prefer GEMINI_API_KEY in the environment or the repository-root .env (keys only).
 # model = "gemini-3.1-pro" # optional override for every ask mode
 fast_model = "gemini-3.1-flash-lite"
 deep_model = "gemini-3.1-pro"

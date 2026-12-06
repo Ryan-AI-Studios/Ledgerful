@@ -17,13 +17,21 @@ use env_guard::TempEnv;
 fn test_cloud_fallback_env_blank() {
     let key = "NONEXISTENT_BLANK_KEY_TEST";
     let _blank = TempEnv::set(key, "   ");
-    assert!(cloud_fallback_env(key).is_none());
+    assert!(
+        crate::config::model::credentials::CredentialResolver::from_process()
+            .key(key)
+            .is_none()
+    );
 }
 
 #[test]
 #[serial_test::serial(env)]
 fn test_cloud_fallback_env_missing() {
-    assert!(cloud_fallback_env("DEFINITELY_MISSING_KEY").is_none());
+    assert!(
+        crate::config::model::credentials::CredentialResolver::from_process()
+            .key("DEFINITELY_MISSING_KEY")
+            .is_none()
+    );
 }
 
 /// A loopback URL whose port nothing listens on. Not `127.0.0.1:1`: under WSL
@@ -38,7 +46,7 @@ fn refused_local_url() -> String {
 
 fn test_config(base_url: &str) -> LocalModelConfig {
     // Isolate from this repo's real `.env` (which may have real OpenRouter/Gemini
-    // keys for manual use) so cloud_fallback_env() can't make these tests flaky.
+    // keys for manual use) so the credential resolver can't make these tests flaky.
     // Legitimate: chdir to OS temp so tests ignore the repo's real .env.
     // nosemgrep: rust.lang.security.temp-dir.temp-dir
     if let Ok(tmp) = std::env::temp_dir().canonicalize() {
@@ -66,6 +74,15 @@ fn isolate_cloud_env() -> Vec<env_guard::TempEnv> {
         env_guard::TempEnv::remove(crate::util::network::NO_NETWORK_ENV),
         env_guard::TempEnv::remove("OPENROUTER_BASE_URL"),
         env_guard::TempEnv::remove("OPENROUTER_MODEL"),
+        env_guard::TempEnv::remove("OLLAMA_API_KEY"),
+        env_guard::TempEnv::remove("OLLAMA_CLOUD_URL"),
+        env_guard::TempEnv::remove("OLLAMA_CLOUD_MODEL"),
+        env_guard::TempEnv::remove("LEDGERFUL_LOCAL_MODEL_URL"),
+        env_guard::TempEnv::remove("LEDGERFUL_LOCAL_GENERATION_URL"),
+        env_guard::TempEnv::remove("LEDGERFUL_LOCAL_EMBEDDING_URL"),
+        env_guard::TempEnv::remove("LEDGERFUL_MODEL_ALLOWED_ORIGINS"),
+        env_guard::TempEnv::remove("LEDGERFUL_OPENROUTER_ENDPOINT_KEY"),
+        env_guard::TempEnv::remove("LEDGERFUL_OLLAMA_CLOUD_ENDPOINT_KEY"),
     ]
 }
 
@@ -179,7 +196,7 @@ fn complete_cloud_fallback_uses_short_budget_when_override_none() {
     });
 
     let _gem = TempEnv::remove("GEMINI_API_KEY");
-    let _or = TempEnv::set("OPENROUTER_API_KEY", "sk-or-test-not-real");
+    let _or = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
     let _orm = TempEnv::set("OPENROUTER_MODEL", "test/model");
     let _orb = TempEnv::set("OPENROUTER_BASE_URL", &openrouter.base_url());
 
@@ -589,6 +606,9 @@ fn complete_falls_back_to_ollama_cloud_with_auth() {
             }));
     });
 
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&server.base_url());
     let config = LocalModelConfig {
         base_url: refused_local_url(),
         ollama_cloud_url: Some(server.base_url()),
@@ -632,6 +652,9 @@ fn complete_strips_ollama_run_prefix_from_cloud_model() {
             }));
     });
 
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&server.base_url());
     let config = LocalModelConfig {
         base_url: refused_local_url(),
         ollama_cloud_url: Some(server.base_url()),
@@ -739,6 +762,9 @@ fn test_ollama_native_endpoint_success() {
 
     // Use a base URL ending in /api to trigger native mode
     let native_url = format!("{}/api", server.base_url().trim_end_matches('/'));
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&native_url);
     let config = LocalModelConfig {
         base_url: String::new(),
         generation_url: None,
@@ -779,6 +805,9 @@ fn test_ollama_native_empty_content_reasoning() {
     });
 
     let native_url = format!("{}/api", server.base_url().trim_end_matches('/'));
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&native_url);
     let config = LocalModelConfig {
         base_url: String::new(),
         generation_url: None,
@@ -824,6 +853,8 @@ fn test_api_dot_ollama_com_native_endpoint_success() {
     });
 
     let base = format!("{}/api", server.base_url());
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin = crate::test_support::provider_origins::register_ollama_cloud_builtin(&base);
     let config = LocalModelConfig {
         base_url: String::new(),
         generation_url: None,
@@ -985,6 +1016,9 @@ fn test_ollama_native_content_think_tags_stripped() {
     });
 
     let native_url = format!("{}/api", server.base_url().trim_end_matches('/'));
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&native_url);
     let config = LocalModelConfig {
         base_url: String::new(),
         generation_url: None,
@@ -1495,7 +1529,10 @@ fn openrouter_sanitize_redacts_api_key_shaped_strings() {
     });
 
     let _pol = TempEnv::remove(CLOUD_POLICY_ENV);
-    let _key = TempEnv::set("OPENROUTER_API_KEY", "sk-or-v1-test-key-not-real");
+    let _key = TempEnv::set(
+        "LEDGERFUL_OPENROUTER_ENDPOINT_KEY",
+        "sk-or-v1-test-key-not-real",
+    );
     let _url = TempEnv::set("OPENROUTER_BASE_URL", &server.base_url());
     // Legitimate: chdir to OS temp so repo .env is ignored.
     // nosemgrep: rust.lang.security.temp-dir.temp-dir
@@ -1550,6 +1587,9 @@ fn multi_cause_local_unreachable_plus_oc_reasoning_only() {
     });
 
     let native_url = format!("{}/api", server.base_url().trim_end_matches('/'));
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&native_url);
     let config = LocalModelConfig {
         base_url: "http://127.0.0.1:1".to_string(),
         generation_url: None,
@@ -1614,6 +1654,9 @@ fn multi_cause_cloud_only_reasoning_only_no_false_local() {
             }));
     });
 
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&server.base_url());
     let config = LocalModelConfig {
         base_url: String::new(),
         generation_url: None,
@@ -1668,6 +1711,9 @@ fn hard_deadline_sizing_and_multi_cause_not_opaque_only() {
             }));
     });
 
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&server.base_url());
     let config = LocalModelConfig {
         base_url: "http://127.0.0.1:1".to_string(),
         generation_model: "test-model".to_string(),
@@ -1776,7 +1822,7 @@ fn content_quality_short_circuits_further_cloud_arms() {
 
     let _gem = TempEnv::remove("GEMINI_API_KEY");
     let _pol = TempEnv::remove(crate::local_model::cloud_policy::CLOUD_POLICY_ENV);
-    let _or = TempEnv::set("OPENROUTER_API_KEY", "sk-or-test-not-real");
+    let _or = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
     let _orm = TempEnv::set("OPENROUTER_MODEL", "test/model");
     let _orb = TempEnv::set("OPENROUTER_BASE_URL", &or.base_url());
     // Isolate repo .env (Gemini keys etc.) without leaking process cwd.
@@ -1787,6 +1833,9 @@ fn content_quality_short_circuits_further_cloud_arms() {
         None
     };
 
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&oc.base_url());
     let config = LocalModelConfig {
         base_url: "http://127.0.0.1:1".to_string(),
         generation_model: "test-model".to_string(),
@@ -1912,6 +1961,9 @@ fn review_patch_egress_ollama_cloud_redacts_diff_secrets() {
 
     // `detect_endpoint_kind` only selects native /api/chat for a URL ending `/api`.
     let native_url = format!("{}/api", server.base_url().trim_end_matches('/'));
+    // 0614 D1: the mock stands in for the Ollama Cloud built-in origin.
+    let _oc_origin =
+        crate::test_support::provider_origins::register_ollama_cloud_builtin(&native_url);
     let config = LocalModelConfig {
         base_url: "http://127.0.0.1:1".to_string(),
         generation_url: None,
@@ -1972,7 +2024,10 @@ fn review_patch_egress_openrouter_redacts_diff_secrets() {
             }));
     });
 
-    let _key = TempEnv::set("OPENROUTER_API_KEY", "sk-or-v1-test-key-not-real");
+    let _key = TempEnv::set(
+        "LEDGERFUL_OPENROUTER_ENDPOINT_KEY",
+        "sk-or-v1-test-key-not-real",
+    );
     let _url = TempEnv::set("OPENROUTER_BASE_URL", &server.base_url());
     let config = LocalModelConfig {
         base_url: "http://127.0.0.1:1".to_string(),
@@ -2077,17 +2132,24 @@ fn review_patch_egress_choke_point_is_structurally_pinned() {
     let sanitize = opts
         .find("sanitize_messages_for_egress(messages)")
         .expect("complete_with_options must sanitize messages");
+    // 0614 D1: Ollama Cloud and OpenRouter share one arm loop driven by
+    // `resolve_cloud_arm_with`; Gemini resolves after it.
     let ollama = opts
-        .find("ollama_cloud_endpoint(config)")
+        .find("(Provider::OllamaCloud, \"Ollama Cloud fallback\")")
         .expect("ollama cloud arm");
-    let openrouter = opts.find("OPENROUTER_API_KEY").expect("openrouter arm");
-    assert!(sanitize < ollama && sanitize < openrouter);
+    let openrouter = opts
+        .find("(Provider::OpenRouter, \"OpenRouter fallback\")")
+        .expect("openrouter arm");
+    let gemini = opts
+        .find("resolve_cloud_arm_with(Provider::Gemini")
+        .expect("gemini arm");
+    assert!(sanitize < ollama && sanitize < openrouter && sanitize < gemini);
     // The Local arm's earlier complete_with_endpoint is expected; every call after
     // the sanitize must take the sanitized copy.
     let cloud_part = &opts[sanitize..];
     assert!(
-        cloud_part.matches("&sanitized_messages").count() >= 3,
-        "Ollama Cloud, OpenRouter and Gemini fallback must take the sanitized copy"
+        cloud_part.matches("&sanitized_messages").count() >= 2,
+        "the Ollama Cloud / OpenRouter arm loop and Gemini fallback must take the sanitized copy"
     );
     assert!(
         !cloud_part.contains("&messages,"),
@@ -2184,6 +2246,8 @@ mod no_network_d2 {
     }
 
     /// DoD-3 (CONTROL): with the flag unset the OpenRouter arm is reached.
+    /// 0614 D1: a loopback gateway gets the dedicated endpoint key paired with
+    /// the process-env URL (a provider key is refused on loopback, P4).
     #[test]
     #[serial_test::serial(env)]
     fn flag_unset_openrouter_arm_reaches_listener() {
@@ -2191,7 +2255,7 @@ mod no_network_d2 {
         let sink = ConnProbe::serve_model();
         let _origins = loopback_builtins(&sink);
         let cloud = ConnProbe::serve_model();
-        let _key = TempEnv::set("OPENROUTER_API_KEY", "sk-or-test-not-real");
+        let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
         let _base = TempEnv::set("OPENROUTER_BASE_URL", &cloud.url());
 
         let result = run_complete(&cloud_only_config());
@@ -2328,13 +2392,18 @@ mod no_network_d2 {
     }
 
     /// DoD-5 (CONTROL twin): with the flag unset the remote URL labelled local
-    /// is reached through the test resolver.
+    /// is reached through the test resolver. 0614 D1: a repository-config URL
+    /// on another origin needs the host allowlist.
     #[test]
     #[serial_test::serial(env)]
     fn flag_unset_remote_labelled_local_reaches_listener() {
         let _iso = isolate_cloud_env();
         let remote = ConnProbe::serve_model();
         let _origins = loopback_builtins(&remote).with_test_resolver("model.test");
+        let _allow = TempEnv::set(
+            "LEDGERFUL_MODEL_ALLOWED_ORIGINS",
+            &format!("http://model.test:{}", remote.port()),
+        );
         let config = test_config(&format!("http://model.test:{}", remote.port()));
 
         let result = run_complete(&config);
@@ -2705,3 +2774,7 @@ pub fn later() {
         );
     }
 }
+
+/// 0614 PR-3 (D1): origin binding, dotenv scope and redirects.
+#[path = "origin_tests.rs"]
+mod origin_d1;

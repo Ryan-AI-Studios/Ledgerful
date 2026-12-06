@@ -2072,3 +2072,81 @@ fn print_doctor_report_warn_ready_includes_scope_line() {
         "warn-ready must print scope line:\n{out}"
     );
 }
+
+/// R4 (RED, 0614): doctor completion status lines name the origin only (no
+/// userinfo, path or query), for a healthy and a reachable-after-retry probe.
+#[test]
+fn doctor_completion_status_names_origin_only() {
+    let endpoint = "http://user:usermarker@127.0.0.1:1/pathmarker?token=querymarker";
+    let config = crate::config::model::Config::default();
+    for probe in [
+        checks::llm::ProbeResult::Healthy("model".to_string()),
+        checks::llm::ProbeResult::ReachableAfterRetry {
+            val: "model".to_string(),
+            retries: 1,
+        },
+    ] {
+        let tools = Vec::new();
+        let mut report = sample_report(&tools);
+        let mut findings = Vec::new();
+        let embed = std::thread::spawn(|| checks::llm::BackendAvailabilityReport {
+            display: "embed".to_string(),
+            is_failure: false,
+            status: crate::semantic::BackendStatus::Ready,
+            debug_detail: None,
+        });
+        let completion =
+            std::thread::spawn(move || (probe, checks::llm::CompletionReadiness::Ready));
+        apply_joined_network_probes(
+            embed,
+            Some(completion),
+            endpoint,
+            &config,
+            &mut report,
+            &mut findings,
+        );
+        let status = report.completion_model_status.clone();
+        assert!(status.contains("http://127.0.0.1:1"), "{status}");
+        for marker in ["usermarker", "pathmarker", "querymarker"] {
+            assert!(!status.contains(marker), "{marker}: {status}");
+        }
+    }
+}
+
+/// R4 (RED, 0614): the doctor embedding status line names the origin only.
+#[test]
+fn doctor_embedding_status_names_origin_only() {
+    let local = crate::test_support::conn_probe::ConnProbe::serve_model();
+    let mut probe = crate::config::model::LocalModelConfig {
+        base_url: local.url(),
+        embedding_model: "embed-test".to_string(),
+        timeout_secs: 5,
+        ..Default::default()
+    };
+    probe.embedding_url = None;
+    let mut display = probe.clone();
+    display.embedding_url = Some(format!(
+        "http://user:usermarker@127.0.0.1:{}/pathmarker?token=querymarker",
+        local.port()
+    ));
+    let report = checks::llm::format_embedding_backend_availability(&display, &probe);
+    assert!(
+        local.accepts() >= 1,
+        "embedding probe not run: {}",
+        report.display
+    );
+    assert!(
+        report
+            .display
+            .contains(&format!("http://127.0.0.1:{}", local.port())),
+        "{}",
+        report.display
+    );
+    for marker in ["usermarker", "pathmarker", "querymarker"] {
+        assert!(
+            !report.display.contains(marker),
+            "{marker}: {}",
+            report.display
+        );
+    }
+}

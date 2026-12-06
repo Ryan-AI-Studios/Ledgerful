@@ -10,8 +10,6 @@ mod types;
 mod util;
 
 pub use cloud::has_ollama_cloud_fallback;
-#[cfg(test)]
-pub(crate) use complete::cloud_fallback_env;
 pub(crate) use complete::ping_completions_detailed;
 pub use complete::{
     CompletionText, DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS, DraftSkip, HARD_DEADLINE_BUFFER_SECS,

@@ -305,7 +305,7 @@ Impact packets are redacted before SQLite persistence. Ask prompts are sanitized
 
 ## Ask (optional Gemini HTTP backend)
 
-Cloud Ask talks to the Gemini API over HTTP using `GEMINI_API_KEY` (process environment or a repo-local `.env`; `.env` is gitignored — use `.env.example` as the template). The `gemini` CLI is an optional local tool (`doctor` code `tool-gemini`); it is not the Cloud Ask backend.
+Cloud Ask talks to the Gemini API over HTTP using `GEMINI_API_KEY` (process environment, or an untracked, git-ignored `.env` at the repository root, which supplies provider API keys only; see [installation](docs/installation.md)). The `gemini` CLI is an optional local tool (`doctor` code `tool-gemini`); it is not the Cloud Ask backend.
 
 - By default, routine `analyze`, `suggest`, and narrative requests use `gemini-3.1-flash-lite`.
 - High-risk packets and `review-patch` requests use `gemini-3.1-pro`.

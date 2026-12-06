@@ -55,21 +55,33 @@ pub(crate) fn execute_ask_with_providers(
                     // For OllamaCloud, override ollama_cloud_url; for Local, override base_url
                     match entry.backend {
                         Provider::OllamaCloud => {
+                            // 0614 D1: the egress origin gate decides whether
+                            // a key may go to this URL (built-in origin for a
+                            // provider key, the paired origin for the
+                            // dedicated endpoint key).
                             provider_config.ollama_cloud_url = Some(base_url.clone());
-                            if let Some(ref key_env) = entry.api_key_env
-                                && let Ok(key) = std::env::var(key_env)
-                            {
-                                provider_config.ollama_cloud_api_key = Some(key);
-                            }
                         }
                         Provider::Local => {
+                            // 0614 M-03: the entry URL is the destination; an
+                            // inherited generation_url must not win over it.
                             provider_config.base_url = base_url.clone();
+                            provider_config.generation_url = None;
                         }
                         Provider::OpenRouter => {
                             // OpenRouter uses its own base_url in the fallback chain
                         }
                         _ => {}
                     }
+                }
+                // 0614 D1: `api_key_env` may name only the Ollama key variables
+                // (resolved through the credential resolver: process env, then
+                // the repository-root .env) or the dedicated endpoint key (used
+                // by the cloud arm itself). Any other name is ignored with a
+                // warning that names the entry, never a value.
+                if entry.backend == Provider::OllamaCloud
+                    && let Some(ref key_env) = entry.api_key_env
+                {
+                    apply_ollama_api_key_env(&mut provider_config, key_env);
                 }
                 // For OllamaCloud, apply model override to ollama_cloud_model
                 if entry.backend == Provider::OllamaCloud
@@ -221,6 +233,30 @@ pub(crate) fn execute_ask_with_providers(
     );
     render_retrieved_context(relevant_chunks);
     Ok(())
+}
+
+/// Apply an Ollama Cloud entry's `api_key_env` (0614 D1, spec §3.3.8).
+fn apply_ollama_api_key_env(
+    provider_config: &mut crate::config::model::LocalModelConfig,
+    key_env: &str,
+) {
+    use crate::config::model::credentials::{
+        CredentialResolver, OLLAMA_CLOUD_ENDPOINT_KEY_ENV, provider_key_names,
+    };
+    let name = key_env.trim();
+    if provider_key_names(crate::config::model::Provider::OllamaCloud).contains(&name) {
+        if let Some(key) = CredentialResolver::from_process().key(name) {
+            provider_config.ollama_cloud_api_key = Some(key.value);
+        }
+        return;
+    }
+    if name == OLLAMA_CLOUD_ENDPOINT_KEY_ENV {
+        // The Ollama Cloud arm pairs this key with OLLAMA_CLOUD_URL itself.
+        return;
+    }
+    crate::config::model::credentials::warn_once(&format!(
+        "warning: ignoring api_key_env = \"{name}\" in an [ask.providers] ollama_cloud entry; only OLLAMA_CLOUD_API_KEY, OLLAMA_API_KEY or {OLLAMA_CLOUD_ENDPOINT_KEY_ENV} may be named."
+    ));
 }
 
 /// Run Gemini backend synthesis. Extracted from the `Backend::Gemini` arm so the
@@ -449,7 +485,7 @@ pub(crate) fn degrade_context_header_for(cause: DegradeCause) -> String {
 pub(crate) fn degrade_warning_unreachable(base_url: &str) -> String {
     format!(
         "Warning: Local completion model at {} is unreachable. Falling back to graph/semantic search.",
-        base_url
+        crate::local_model::egress::shown_origin(base_url)
     )
 }
 
@@ -459,7 +495,7 @@ pub(crate) fn degrade_warning(base_url: &str, err: &str) -> String {
     if is_timeout_error(err) {
         format!(
             "Warning: Local completion model at {} timed out waiting for a response. Falling back to graph/semantic search. Raise --timeout or local_model.timeout_secs, warm/preload the model, or try --backend gemini.",
-            base_url
+            crate::local_model::egress::shown_origin(base_url)
         )
     } else {
         degrade_warning_unreachable(base_url)
@@ -847,6 +883,264 @@ Raise `--timeout`.";
         assert!(
             !should_prompt_for_cloud(&config, true),
             "LEDGERFUL_NO_NETWORK must never prompt for Gemini degrade"
+        );
+    }
+}
+
+/// 0614 PR-3 (D1): `[ask.providers]` entries cannot redirect a credential or
+/// leave an inherited destination in place.
+#[cfg(test)]
+mod origin_d1_tests {
+    use super::*;
+    use crate::config::model::{Provider, ProviderEntry};
+    use crate::test_support::conn_probe::ConnProbe;
+    use crate::test_support::provider_origins::TestProviderOrigins;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    const ISOLATED: &[&str] = &[
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENROUTER_BASE_URL",
+        "OPENROUTER_MODEL",
+        "OLLAMA_CLOUD_API_KEY",
+        "OLLAMA_API_KEY",
+        "OLLAMA_CLOUD_URL",
+        "OLLAMA_CLOUD_MODEL",
+        "LEDGERFUL_CLOUD_POLICY",
+        "LEDGERFUL_NO_NETWORK",
+        "LEDGERFUL_MODEL_ALLOWED_ORIGINS",
+        "LEDGERFUL_OPENROUTER_ENDPOINT_KEY",
+        "LEDGERFUL_OLLAMA_CLOUD_ENDPOINT_KEY",
+    ];
+
+    fn isolate() -> Vec<TempEnv> {
+        ISOLATED.iter().map(|k| TempEnv::remove(k)).collect()
+    }
+
+    fn run_entries(config: &Config, entries: &[ProviderEntry]) {
+        let _ = execute_ask_with_providers(
+            config,
+            "system",
+            "question",
+            &[],
+            Some(5),
+            GeminiMode::Analyze,
+            &crate::impact::packet::ImpactPacket::default(),
+            crate::local_model::context::AdaptiveMode::CodebaseFocus,
+            false,
+            entries,
+            &crate::commands::ask::gather::EvidenceCounts::default(),
+            0,
+        );
+    }
+
+    fn has_bearer(probe: &ConnProbe, key: &str) -> bool {
+        let wanted = format!("Bearer {key}");
+        probe.requests().iter().any(|head| {
+            head.lines().any(|line| {
+                line.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("authorization") && v.trim() == wanted
+                })
+            })
+        })
+    }
+
+    /// DoD-21 (RED, M-03): a Local entry's `base_url` is the destination even
+    /// when the resolved config carries a `generation_url`.
+    #[test]
+    #[serial_test::serial(env)]
+    fn local_entry_base_url_overrides_inherited_generation_url() {
+        let _iso = isolate();
+        let sink = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new()
+            .gemini(&format!("{}/v1beta/models", sink.url()))
+            .openrouter(&format!("{}/api/v1", sink.url()));
+        let inherited = ConnProbe::serve_model();
+        let entry_target = ConnProbe::serve_model();
+        let mut config = Config::default();
+        config.local_model.base_url = inherited.url();
+        config.local_model.generation_url = Some(inherited.url());
+        config.local_model.generation_model = "test-model".to_string();
+        let entries = [ProviderEntry {
+            backend: Provider::Local,
+            model: None,
+            timeout_secs: Some(5),
+            api_key_env: None,
+            base_url: Some(entry_target.url()),
+        }];
+        run_entries(&config, &entries);
+        assert_eq!(inherited.accepts(), 0, "inherited generation_url was used");
+        assert!(entry_target.accepts() >= 1, "entry base_url not used");
+    }
+
+    /// R3 (RED): the legacy degradation warning names the origin only.
+    #[test]
+    fn degrade_warning_names_origin_only() {
+        let url = "http://127.0.0.1:1/pathmarker?token=querymarker";
+        for warning in [
+            degrade_warning(url, "connection refused"),
+            degrade_warning(url, "timed out after 5s"),
+            degrade_warning_unreachable(url),
+        ] {
+            assert!(warning.contains("http://127.0.0.1:1"), "{warning}");
+            assert!(
+                !warning.contains("querymarker") && !warning.contains("pathmarker"),
+                "{warning}"
+            );
+        }
+    }
+
+    /// R2-P2 (RED): `ask --backend local` with a priority list that has no
+    /// Local entry synthesizes one; the request goes to the effective
+    /// generation URL, through ask's own entry resolution and rendering.
+    #[test]
+    #[serial_test::serial(env)]
+    fn ask_backend_local_synthesized_entry_keeps_generation_url() {
+        let _iso = isolate();
+        let sink = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new()
+            .gemini(&format!("{}/v1beta/models", sink.url()))
+            .openrouter(&format!("{}/api/v1", sink.url()));
+        let base = ConnProbe::serve_model();
+        let generation = ConnProbe::serve_model();
+        let mut config = Config::default();
+        config.local_model.base_url = base.url();
+        config.local_model.generation_url = Some(generation.url());
+        config.local_model.generation_model = "test-model".to_string();
+        config.local_model.timeout_secs = 5;
+        config.ask.providers.priority = vec![ProviderEntry {
+            backend: Provider::OllamaCloud,
+            model: Some("model:cloud".to_string()),
+            timeout_secs: Some(5),
+            api_key_env: None,
+            base_url: None,
+        }];
+        let entries = crate::commands::ask::resolve_provider_entries(
+            &config,
+            Some(crate::commands::ask::Backend::Local),
+        )
+        .expect("entries");
+        assert_eq!(entries[0].backend, Provider::Local);
+        run_entries(&config, &entries);
+        assert!(
+            generation.accepts() >= 1,
+            "the configured generation endpoint was bypassed"
+        );
+        assert_eq!(
+            base.accepts(),
+            0,
+            "the generic base_url was used for generation"
+        );
+    }
+
+    /// R2 (replaces the bypassing `synthetic_entry_preserves_process_env_source`):
+    /// a process-env generation URL on a remote origin stays host-named
+    /// through `ask --backend local` entry synthesis and rendering.
+    #[test]
+    #[serial_test::serial(env)]
+    fn synthetic_entry_preserves_process_env_source() {
+        let _iso = isolate();
+        let sink = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new()
+            .gemini(&format!("{}/v1beta/models", sink.url()))
+            .openrouter(&format!("{}/api/v1", sink.url()))
+            .with_test_resolver("model.test");
+        let remote = ConnProbe::serve_model();
+        let url = format!("http://model.test:{}", remote.port());
+        let _env_url = TempEnv::set("LEDGERFUL_LOCAL_GENERATION_URL", &url);
+        let _base = TempEnv::remove("LEDGERFUL_LOCAL_MODEL_URL");
+        let mut raw = crate::config::model::LocalModelConfig {
+            generation_model: "test-model".to_string(),
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        raw.base_url = String::new();
+        let mut config = Config::default();
+        config.local_model = crate::config::model::resolve_local_model_config(&raw);
+        config.ask.providers.priority = vec![ProviderEntry {
+            backend: Provider::OllamaCloud,
+            model: Some("model:cloud".to_string()),
+            timeout_secs: Some(5),
+            api_key_env: None,
+            base_url: None,
+        }];
+        let entries = crate::commands::ask::resolve_provider_entries(
+            &config,
+            Some(crate::commands::ask::Backend::Local),
+        )
+        .expect("entries");
+        run_entries(&config, &entries);
+        assert!(
+            remote.accepts() >= 1,
+            "process-env generation URL lost its source through ask"
+        );
+        assert_eq!(sink.accepts(), 0);
+    }
+
+    /// DoD-21 (RED): `api_key_env` on an Ollama Cloud entry may name only the
+    /// Ollama key variables; any other variable is never sent.
+    #[test]
+    #[serial_test::serial(env)]
+    fn api_key_env_limited_to_ollama_key_names() {
+        let _iso = isolate();
+        let sink = ConnProbe::serve_model();
+        let ollama = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new()
+            .gemini(&format!("{}/v1beta/models", sink.url()))
+            .openrouter(&format!("{}/api/v1", sink.url()))
+            .ollama_cloud_builtin(&ollama.url());
+        let _secret = TempEnv::set("UNRELATED_SECRET_FOR_TEST", "unrelated-secret-not-real");
+        let mut config = Config::default();
+        config.local_model.base_url = String::new();
+        let entries = [ProviderEntry {
+            backend: Provider::OllamaCloud,
+            model: Some("model:cloud".to_string()),
+            timeout_secs: Some(5),
+            api_key_env: Some("UNRELATED_SECRET_FOR_TEST".to_string()),
+            base_url: Some(ollama.url()),
+        }];
+        run_entries(&config, &entries);
+        assert!(
+            !has_bearer(&ollama, "unrelated-secret-not-real"),
+            "an arbitrary environment variable was sent as a bearer token"
+        );
+    }
+
+    /// DoD-21 (RED): an Ollama Cloud entry `base_url` on a non-Ollama origin
+    /// never receives the Ollama key.
+    #[test]
+    #[serial_test::serial(env)]
+    fn entry_base_url_origin_checked() {
+        let _iso = isolate();
+        let sink = ConnProbe::serve_model();
+        let other = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new()
+            .gemini(&format!("{}/v1beta/models", sink.url()))
+            .openrouter(&format!("{}/api/v1", sink.url()))
+            .with_test_resolver("model.test");
+        let _key = TempEnv::set("OLLAMA_CLOUD_API_KEY", "test-ollama-key-not-real");
+        let mut config = Config::default();
+        config.local_model.base_url = String::new();
+        config.local_model.ollama_cloud_api_key = Some("test-ollama-key-not-real".to_string());
+        let entries = [ProviderEntry {
+            backend: Provider::OllamaCloud,
+            model: Some("model:cloud".to_string()),
+            timeout_secs: Some(5),
+            api_key_env: None,
+            base_url: Some(format!("http://model.test:{}", other.port())),
+        }];
+        run_entries(&config, &entries);
+        assert_eq!(
+            other.accepts(),
+            0,
+            "Ollama key sent to an entry-chosen origin"
         );
     }
 }

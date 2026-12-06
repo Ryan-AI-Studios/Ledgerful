@@ -3,4 +3,5 @@
 //! Compiled only under `#[cfg(test)]` (see `lib.rs`).
 
 pub(crate) mod conn_probe;
+pub(crate) mod log_capture;
 pub(crate) mod provider_origins;

@@ -2,13 +2,27 @@
 //!
 //! Every model HTTP agent and every model reachability probe is obtained from
 //! an [`AuthorizedTarget`], which only [`authorize`] can construct. The gate
-//! order is fixed: **offline → (origin, PR-3) → probe → request**. Under a
-//! truthy `LEDGERFUL_NO_NETWORK`, [`authorize`] refuses before any DNS lookup
-//! or TCP connect, for every destination including endpoints labelled local
-//! (0614 D2).
+//! order is fixed: **offline → origin → probe → request**. Under a truthy
+//! `LEDGERFUL_NO_NETWORK`, [`authorize`] refuses before any DNS lookup or TCP
+//! connect, for every destination including endpoints labelled local (0614
+//! D2). The origin gate (0614 D1, [`authorize_origin`]) then decides whether
+//! this destination may be contacted at all and with which credential:
 //!
-//! Names resolve through [`resolver`]: the system resolver in release builds;
-//! test builds additionally map hosts registered with
+//! - a provider key goes only to its provider's own built-in origin;
+//! - a dedicated endpoint key goes only to the exact origin of the process-env
+//!   URL it is paired with (`https` unless loopback);
+//! - a credential-free request may go to loopback, to a built-in origin of the
+//!   same provider, or to another origin only when the host named it (a
+//!   process-env URL variable or `LEDGERFUL_MODEL_ALLOWED_ORIGINS`).
+//!
+//! A refused destination is never resolved, probed or connected. Model agents
+//! follow no redirects; callers refuse any 3xx on a model POST
+//! ([`refuse_redirect`]) and follow same-origin redirects only on GET probes
+//! ([`get_same_origin`]).
+//!
+//! Names resolve through [`resolver`]: `localhost` statically to loopback,
+//! everything else through the system resolver; test builds additionally map
+//! hosts registered with
 //! `crate::test_support::provider_origins::TestProviderOrigins` to loopback.
 //!
 //! Loopback-only callers (the commit-msg hook's intent drafter, 0614 D3) use
@@ -19,11 +33,29 @@
 //! `model_egress_structurally_pinned` (client tests) fails if a model agent or
 //! socket probe is built anywhere else.
 
-use crate::local_model::cloud_policy::{MODEL_NETWORK_DISABLED_MSG, model_network_disabled_error};
+use crate::config::model::Provider;
+use crate::config::model::credentials::{ALLOWED_ORIGINS_ENV, PROCESS_URL_VARS, http_origin};
+use crate::local_model::cloud_policy::{
+    CLOUD_POLICY_FORBIDDEN_CODE, MODEL_NETWORK_DISABLED_MSG, model_network_disabled_error,
+};
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
+
+/// The credential a request to a model destination would carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EgressCredential {
+    /// No credential (local model, embeddings, rerank, probes).
+    None,
+    /// A provider API key (config, process env or repository `.env`).
+    ProviderKey,
+    /// A dedicated endpoint key paired with exactly this origin.
+    EndpointKey { paired_origin: url::Origin },
+}
+
+/// No credential (shared value for [`ModelTarget::model`]).
+pub(crate) static NO_CREDENTIAL: EgressCredential = EgressCredential::None;
 
 /// A model destination about to be contacted.
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +64,24 @@ pub(crate) struct ModelTarget<'a> {
     pub url: &'a str,
     /// Human label for diagnostics (e.g. "Local model server").
     pub label: &'a str,
+    /// The provider whose built-in origin this request may use; `None` for
+    /// local model, embedding and rerank destinations.
+    pub provider: Option<Provider>,
+    /// What the request carries.
+    pub credential: &'a EgressCredential,
+}
+
+impl<'a> ModelTarget<'a> {
+    /// A credential-free, provider-less destination (local model, embeddings,
+    /// rerank, probes).
+    pub(crate) fn model(url: &'a str, label: &'a str) -> Self {
+        Self {
+            url,
+            label,
+            provider: None,
+            credential: &NO_CREDENTIAL,
+        }
+    }
 }
 
 /// Per-agent ureq timeouts; `None` keeps ureq's default for that phase.
@@ -43,17 +93,22 @@ pub(crate) struct ModelTimeouts {
 }
 
 /// Why a model destination may not be contacted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EgressRefusal {
     /// `LEDGERFUL_NO_NETWORK` is truthy.
     NoNetwork,
+    /// The origin gate refused this destination/credential pair. Holds the
+    /// full `cloud_policy_forbidden: …` text (origin only, never the URL).
+    Origin(String),
 }
 
 impl EgressRefusal {
-    /// The reason sentence without the error code (optional-path skips).
-    pub(crate) fn reason(self) -> &'static str {
+    /// The reason without the offline error code (optional-path skips). For
+    /// origin refusals this is the full refusal text.
+    pub(crate) fn reason(&self) -> &str {
         match self {
             EgressRefusal::NoNetwork => MODEL_NETWORK_DISABLED_MSG,
+            EgressRefusal::Origin(text) => text,
         }
     }
 }
@@ -63,15 +118,19 @@ impl fmt::Display for EgressRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EgressRefusal::NoNetwork => f.write_str(&model_network_disabled_error()),
+            EgressRefusal::Origin(text) => f.write_str(text),
         }
     }
 }
 
 /// A destination that passed [`authorize`]. Private fields: the only way to
-/// get a model agent or a model probe.
+/// get a model agent or a model probe. Holds the host and effective port of
+/// the URL the gate parsed, so the probe contacts exactly what was approved.
 #[derive(Debug)]
 pub(crate) struct AuthorizedTarget {
-    url: String,
+    host: url::Host<String>,
+    port: u16,
+    origin: String,
     label: String,
 }
 
@@ -84,25 +143,387 @@ pub(crate) fn check_offline() -> Result<(), EgressRefusal> {
     Ok(())
 }
 
-/// Gate a model destination. Refuses under `LEDGERFUL_NO_NETWORK` with zero
-/// DNS/TCP.
+/// Gate a model destination: offline flag, then origin binding. Refuses with
+/// zero DNS/TCP.
 pub(crate) fn authorize(target: &ModelTarget<'_>) -> Result<AuthorizedTarget, EgressRefusal> {
     if let Err(refusal) = check_offline() {
         tracing::debug!(endpoint = %target.label, "model network refused: LEDGERFUL_NO_NETWORK");
         return Err(refusal);
     }
+    let parsed = match authorize_url(target.url, target.provider, target.credential) {
+        Ok(parsed) => parsed,
+        Err(text) => {
+            tracing::debug!(endpoint = %target.label, "model network refused: origin not authorized");
+            return Err(EgressRefusal::Origin(text));
+        }
+    };
+    let (Some(host), Some(port)) = (parsed.host(), parsed.port_or_known_default()) else {
+        return Err(EgressRefusal::Origin(format!(
+            "{CLOUD_POLICY_FORBIDDEN_CODE}: model endpoint (no host) is not authorized for {} (the URL names no host).",
+            provider_name(target.provider)
+        )));
+    };
     Ok(AuthorizedTarget {
-        url: target.url.to_string(),
+        host: host.to_owned(),
+        port,
+        origin: parsed.origin().ascii_serialization(),
         label: target.label.to_string(),
     })
 }
 
+// ---------------------------------------------------------------------------
+// Origin binding (0614 D1)
+// ---------------------------------------------------------------------------
+
+/// Built-in HTTPS origins of each provider (derived from the provider URL
+/// seams so tests can redirect them to loopback stand-ins).
+pub(crate) fn builtin_provider_origins() -> Vec<(Provider, url::Origin)> {
+    let mut origins = Vec::new();
+    if let Some(origin) = http_origin(&crate::gemini::api_base()) {
+        origins.push((Provider::Gemini, origin));
+    }
+    if let Some(origin) = http_origin(&crate::local_model::client::openrouter_default_base()) {
+        origins.push((Provider::OpenRouter, origin));
+    }
+    for url in ["https://api.ollama.com", "https://ollama.com"] {
+        if let Some(origin) = http_origin(url) {
+            origins.push((Provider::OllamaCloud, origin));
+        }
+    }
+    #[cfg(test)]
+    for url in crate::test_support::provider_origins::ollama_cloud_builtins() {
+        if let Some(origin) = http_origin(&url) {
+            origins.push((Provider::OllamaCloud, origin));
+        }
+    }
+    origins
+}
+
+/// True when `origin` is a built-in origin of `provider`.
+pub(crate) fn is_builtin_origin(provider: Provider, origin: &url::Origin) -> bool {
+    builtin_provider_origins()
+        .iter()
+        .any(|(p, o)| *p == provider && o == origin)
+}
+
+/// Origins of model URLs in the currently loaded host-controlled config file
+/// (the user / global default config outside the repository; see
+/// `config::load::read_default_template`). Replaced on every config load.
+static HOST_CONFIG_ORIGINS: std::sync::Mutex<HostConfigRegistry> =
+    std::sync::Mutex::new(HostConfigRegistry {
+        published_seq: 0,
+        origins: Vec::new(),
+    });
+
+/// The published host-config origin set and the sequence number of the load
+/// that published it.
+struct HostConfigRegistry {
+    published_seq: u64,
+    origins: Vec<url::Origin>,
+}
+
+/// Sequence of config loads, taken when a load starts.
+static HOST_CONFIG_LOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Start a config load: its sequence number, taken before anything is read.
+pub(crate) fn begin_host_config_load() -> u64 {
+    HOST_CONFIG_LOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Publish the host-config origins of the load numbered `seq` (empty for
+/// repository config or a failed load), replacing the previous set so a
+/// reload that drops an origin de-authorizes it. The set is built first and
+/// swapped in under the lock only if `seq` is newer than the last published
+/// load: a load that started earlier but finishes later is discarded.
+/// Returns whether the set was published.
+pub(crate) fn publish_host_config_urls<'a>(
+    seq: u64,
+    urls: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let mut origins: Vec<url::Origin> = Vec::new();
+    for origin in urls.into_iter().filter_map(http_origin) {
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    let mut registry = HOST_CONFIG_ORIGINS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if seq <= registry.published_seq {
+        return false;
+    }
+    registry.published_seq = seq;
+    registry.origins = origins;
+    true
+}
+
+/// Test-only: forget every registered host-config origin.
+#[cfg(test)]
+pub(crate) fn clear_host_config_origins() {
+    HOST_CONFIG_ORIGINS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .origins
+        .clear();
+}
+
+/// Origins the host named: the origin of every process-env model URL
+/// variable, each entry of `LEDGERFUL_MODEL_ALLOWED_ORIGINS`
+/// (comma-separated `scheme://host[:port]`), and the model URLs of a
+/// host-controlled config file. Never read from dotenv or repository config.
+pub(crate) fn host_named_origins() -> Vec<url::Origin> {
+    let mut origins: Vec<url::Origin> = PROCESS_URL_VARS
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .filter_map(|value| http_origin(&value))
+        .collect();
+    if let Ok(list) = std::env::var(ALLOWED_ORIGINS_ENV) {
+        origins.extend(
+            list.split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .filter_map(http_origin),
+        );
+    }
+    origins.extend(
+        HOST_CONFIG_ORIGINS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .origins
+            .iter()
+            .cloned(),
+    );
+    origins
+}
+
+fn provider_name(provider: Option<Provider>) -> &'static str {
+    match provider {
+        Some(Provider::Gemini) => "Gemini",
+        Some(Provider::OpenRouter) => "OpenRouter",
+        Some(Provider::OllamaCloud) => "Ollama Cloud",
+        Some(Provider::Local) | None => "model",
+    }
+}
+
+/// The D1 origin table. `Ok(())` when `url` may be contacted by a request for
+/// `provider` carrying `credential`; otherwise the refusal text, which names
+/// the origin only (never the path, query or userinfo).
+pub(crate) fn authorize_origin(
+    url: &str,
+    provider: Option<Provider>,
+    credential: &EgressCredential,
+) -> Result<(), String> {
+    authorize_url(url, provider, credential).map(|_| ())
+}
+
+/// [`authorize_origin`], returning the parsed URL the decision was made on.
+fn authorize_url(
+    url: &str,
+    provider: Option<Provider>,
+    credential: &EgressCredential,
+) -> Result<url::Url, String> {
+    let who = provider_name(provider);
+    let refuse = |origin: &str, reason: &str| {
+        format!(
+            "{CLOUD_POLICY_FORBIDDEN_CODE}: model endpoint {origin} is not authorized for {who} ({reason})."
+        )
+    };
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return Err(refuse("(unparsable URL)", "the URL does not parse"));
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(refuse(
+            "(non-http URL)",
+            "only http and https endpoints are supported",
+        ));
+    }
+    // User information is never part of a model URL; refuse it outright with
+    // a fixed text (it may hold a credential or a second host name).
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(refuse(
+            "(URL with user information)",
+            "user information in a model URL is not supported",
+        ));
+    }
+    if parsed.host().is_none() {
+        return Err(refuse("(no host)", "the URL names no host"));
+    }
+    let origin = parsed.origin();
+    let shown = origin.ascii_serialization();
+    let loopback = parsed
+        .host()
+        .is_some_and(|host| classify_loopback_host(&host));
+    let owners: Vec<Provider> = builtin_provider_origins()
+        .into_iter()
+        .filter(|(_, o)| *o == origin)
+        .map(|(p, _)| p)
+        .collect();
+
+    // A dedicated endpoint key goes only to the exact origin of its paired
+    // process-env URL, and never to a built-in provider origin.
+    if let EgressCredential::EndpointKey { paired_origin } = credential {
+        return if *paired_origin != origin {
+            Err(refuse(
+                &shown,
+                "the dedicated endpoint key is paired with a different origin",
+            ))
+        } else if !owners.is_empty() {
+            Err(refuse(
+                &shown,
+                "a dedicated endpoint key is never sent to a built-in provider origin",
+            ))
+        } else if !loopback && parsed.scheme() != "https" {
+            Err(refuse(
+                &shown,
+                "a dedicated endpoint key is sent only over https to a non-loopback origin",
+            ))
+        } else {
+            Ok(parsed)
+        };
+    }
+
+    // Built-in provider origins: a stand-in on loopback in tests is still the
+    // provider's origin.
+    if let Some(first_owner) = owners.first() {
+        return if provider.is_some_and(|p| owners.contains(&p)) {
+            Ok(parsed)
+        } else {
+            Err(refuse(
+                &shown,
+                &format!("it is the {} origin", provider_name(Some(*first_owner))),
+            ))
+        };
+    }
+
+    match credential {
+        // Endpoint keys returned above.
+        EgressCredential::ProviderKey | EgressCredential::EndpointKey { .. } => Err(refuse(
+            &shown,
+            "a provider API key is sent only to the provider's own HTTPS origin; use a dedicated endpoint key for a custom endpoint",
+        )),
+        EgressCredential::None => {
+            if loopback || host_named_origins().contains(&origin) {
+                Ok(parsed)
+            } else {
+                Err(refuse(
+                    &shown,
+                    "set the URL in the process environment or list the origin in LEDGERFUL_MODEL_ALLOWED_ORIGINS",
+                ))
+            }
+        }
+    }
+}
+
+/// Silence tracing, and the `log` bridge that carries ureq's records, on this
+/// thread while the guard lives. ureq's debug log prints request URLs and
+/// every header except `Authorization`/`Cookie` (e.g. `x-goog-api-key`), so
+/// model transports never run under a `--verbose` subscriber.
+pub(crate) fn quiet() -> tracing::dispatcher::DefaultGuard {
+    tracing::dispatcher::set_default(&tracing::Dispatch::none())
+}
+
+/// `send_json` under [`quiet`].
+pub(crate) trait QuietSend {
+    // ureq's own error type, unchanged for callers.
+    #[allow(clippy::result_large_err)]
+    fn send_json_quiet(self, body: impl serde::Serialize) -> Result<ureq::Response, ureq::Error>;
+}
+
+impl QuietSend for ureq::Request {
+    fn send_json_quiet(self, body: impl serde::Serialize) -> Result<ureq::Response, ureq::Error> {
+        let _quiet = quiet();
+        self.send_json(body)
+    }
+}
+
+/// ureq transport error text without the request URL (ureq's `Display`
+/// starts with the full URL, path and query included).
+///
+/// A malformed header (`BadHeader`) is reported with fixed text: ureq's
+/// message for it includes the header value, which may be a credential.
+pub(crate) fn transport_reason(inner: &ureq::Transport) -> String {
+    if inner.kind() == ureq::ErrorKind::BadHeader {
+        return "invalid credential header".to_string();
+    }
+    let mut out = inner.kind().to_string();
+    if let Some(message) = inner.message() {
+        out.push_str(": ");
+        out.push_str(message);
+    }
+    if let Some(source) = std::error::Error::source(inner) {
+        out.push_str(&format!(": {source}"));
+    }
+    out
+}
+
+/// The origin of `url` for diagnostics and error text (never the path, query
+/// or userinfo). Empty stays empty.
+pub(crate) fn shown_origin(url: &str) -> String {
+    if url.trim().is_empty() {
+        return String::new();
+    }
+    url::Url::parse(url.trim())
+        .ok()
+        .filter(|parsed| parsed.has_host())
+        .map(|parsed| parsed.origin().ascii_serialization())
+        .unwrap_or_else(|| "(unparsable URL)".to_string())
+}
+
+/// `"<label> redirect refused"` for any 3xx answer to a model POST (agents
+/// follow no redirects, so a 3xx arrives as a response).
+pub(crate) fn refuse_redirect(label: &str, status: u16) -> Result<(), String> {
+    if (300..400).contains(&status) {
+        return Err(format!("{label} redirect refused"));
+    }
+    Ok(())
+}
+
+/// GET `url`, following a redirect only when its target has the same origin
+/// as the request (at most `max_hops`). The outer `Err` is the refusal text;
+/// the inner result is ureq's for the final hop.
+pub(crate) fn get_same_origin(
+    agent: &ureq::Agent,
+    url: &str,
+    max_hops: usize,
+    label: &str,
+) -> Result<Result<ureq::Response, ureq::Error>, String> {
+    let refused = || format!("{label} redirect refused");
+    let mut current = url::Url::parse(url).map_err(|_| refused())?;
+    let origin = current.origin();
+    let mut hops = 0;
+    loop {
+        let result = {
+            let _quiet = quiet();
+            agent.get(current.as_str()).call()
+        };
+        let response = match result {
+            Ok(response) if (300..400).contains(&response.status()) => response,
+            other => return Ok(other),
+        };
+        let Some(next) = response
+            .header("Location")
+            .and_then(|location| current.join(location).ok())
+        else {
+            return Err(refused());
+        };
+        // A redirect may not add user information (ureq would send it as a
+        // Basic authorization header), even on the same origin.
+        let has_userinfo = !next.username().is_empty() || next.password().is_some();
+        if next.origin() != origin || has_userinfo || hops >= max_hops {
+            return Err(refused());
+        }
+        hops += 1;
+        current = next;
+    }
+}
+
 impl AuthorizedTarget {
     /// ureq agent for this destination: the given timeouts, the model
-    /// [`resolver`], no proxy from the environment, ureq default redirects.
+    /// [`resolver`], no proxy from the environment, no redirects.
     pub(crate) fn agent(&self, timeouts: ModelTimeouts) -> ureq::Agent {
         let mut builder = ureq::AgentBuilder::new()
             .resolver(resolver())
+            .redirects(0)
             .try_proxy_from_env(false);
         if let Some(connect) = timeouts.connect {
             builder = builder.timeout_connect(connect);
@@ -116,23 +537,42 @@ impl AuthorizedTarget {
         builder.build()
     }
 
-    /// TCP reachability probe (no HTTP): host:port parsed as
-    /// `util::network::is_url_reachable` does, resolved through the model
-    /// resolver, first successful connect wins.
+    /// TCP reachability probe (no HTTP) to the host and effective port the
+    /// gate authorized (never a re-parse of the raw URL), resolved through the
+    /// model resolver; first successful connect wins. Logs the origin only.
     pub(crate) fn probe(&self, timeout: Duration) -> bool {
         #[cfg(test)]
         crate::util::network::record_probe_call();
-        let (host, port) = crate::util::network::url_host_port(&self.url);
-        let addrs = resolve_host_port(host, port);
+        let addrs = match &self.host {
+            url::Host::Ipv4(ip) => vec![SocketAddr::from((*ip, self.port))],
+            url::Host::Ipv6(ip) => vec![SocketAddr::from((*ip, self.port))],
+            url::Host::Domain(domain) => resolve_host_port(domain, self.port),
+        };
         let reachable = crate::util::network::connect_any(&addrs, timeout);
-        tracing::debug!(endpoint = %self.label, url = %self.url, reachable, "model probe");
+        tracing::debug!(endpoint = %self.label, origin = %self.origin, reachable, "model probe");
         reachable
     }
 }
 
+/// `localhost` (ASCII case-insensitive, no trailing dot) resolves statically
+/// to `127.0.0.1` then `[::1]`, so the origin gate's loopback classification
+/// and the connection always agree.
+fn static_localhost(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    host.eq_ignore_ascii_case("localhost").then(|| {
+        vec![
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+        ]
+    })
+}
+
 /// Resolve `(host, port)` the way the reachability helpers always have
-/// (`(host, port).to_socket_addrs()`), plus registered test hosts in tests.
+/// (`(host, port).to_socket_addrs()`), plus static `localhost` and registered
+/// test hosts in tests.
 fn resolve_host_port(host: &str, port: u16) -> Vec<SocketAddr> {
+    if let Some(addrs) = static_localhost(host, port) {
+        return addrs;
+    }
     #[cfg(test)]
     {
         if crate::test_support::provider_origins::is_test_host(host) {
@@ -147,6 +587,12 @@ fn resolve_host_port(host: &str, port: u16) -> Vec<SocketAddr> {
 
 /// Resolve a `host:port` net location for a model connection.
 pub(crate) fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    if let Some((host, port)) = netloc.rsplit_once(':')
+        && let Ok(port) = port.parse::<u16>()
+        && let Some(addrs) = static_localhost(host, port)
+    {
+        return Ok(addrs);
+    }
     #[cfg(test)]
     {
         if let Some((host, port)) = netloc.rsplit_once(':')
@@ -159,7 +605,8 @@ pub(crate) fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
     netloc.to_socket_addrs().map(|iter| iter.collect())
 }
 
-/// ureq resolver for model agents (system resolver; test hosts in test builds).
+/// ureq resolver for model agents (static `localhost`, system resolver
+/// otherwise; test hosts in test builds).
 pub(crate) fn resolver() -> impl ureq::Resolver + 'static {
     resolve as fn(&str) -> io::Result<Vec<SocketAddr>>
 }

@@ -140,9 +140,104 @@ pub fn strip_url_userinfo(value: &str) -> String {
     )
 }
 
+#[cfg(test)]
+mod redaction_r2_tests {
+    /// R2-P2 (RED): `config verify --json` never shows URL query values (keys
+    /// kept, values replaced) or userinfo.
+    #[test]
+    #[serial_test::serial(env)]
+    fn verify_json_redacts_url_query_values() {
+        let saved: Vec<(&str, Option<String>)> = [
+            "GEMINI_API_KEY",
+            "LEDGERFUL_LOCAL_MODEL_URL",
+            "LEDGERFUL_CLOUD_POLICY",
+        ]
+        .iter()
+        .map(|k| (*k, std::env::var(k).ok()))
+        .collect();
+        for (k, _) in &saved {
+            // SAFETY: this test is serial(env), so no other thread reads or writes the environment meanwhile.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { std::env::remove_var(k) };
+        }
+        let url = "http://127.0.0.1:8081/v1?token=querymarkervalue&mode=fast";
+        let mut config = crate::config::model::Config::default();
+        config.gemini.api_key = None;
+        config.local_model.base_url = url.to_string();
+        // Hermetic inputs: `prefer_local` pins the Local backend whatever
+        // Gemini key the process env or a repository `.env` holds, and an
+        // explicit provenance context says the URL comes from the config file.
+        // `render_verify_report` would read the ambient layout's config: with
+        // no `local_model.base_url` there, the row is classed as a default and
+        // dropped from non-verbose output (as on CI), so the redaction
+        // assertions below would never see it.
+        config.local_model.prefer_local = true;
+        let raw = toml::from_str::<toml::Value>(&format!(
+            "[local_model]\nbase_url = \"{url}\"\nprefer_local = true\n"
+        ))
+        .expect("valid toml fixture");
+        let ctx = super::ProvenanceContext {
+            keys: super::present_toml_keys(&raw),
+            config_location: ".ledgerful/config.toml".to_string(),
+            raw: Some(raw),
+        };
+        let out = super::render_verify_report_with(&config, true, Some("backend"), false, &ctx);
+        for (k, v) in saved {
+            if let Some(v) = v {
+                // SAFETY: this test is serial(env), so no other thread reads or writes the environment meanwhile.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { std::env::set_var(k, v) };
+            }
+        }
+        let out = out.expect("verify");
+        assert!(
+            !out.contains("querymarkervalue"),
+            "query value shown: {out}"
+        );
+        assert!(
+            out.contains("token=redacted"),
+            "query key kept, value redacted: {out}"
+        );
+        assert!(
+            out.contains("http://127.0.0.1:8081/v1?token=redacted&mode=redacted"),
+            "base_url row rendered with every query value redacted: {out}"
+        );
+    }
+}
+
+/// Replace every URL query value with `redacted` (keys kept). A bare query
+/// item and any fragment are redacted whole (either may be a secret).
+pub fn redact_url_query(value: &str) -> String {
+    let Some(start) = value.find(['?', '#']) else {
+        return value.to_string();
+    };
+    let (head, tail) = value.split_at(start);
+    let (query, fragment) = match tail.find('#') {
+        Some(at) => (&tail[..at], &tail[at..]),
+        None => (tail, ""),
+    };
+    let mut out = head.to_string();
+    if let Some(query) = query.strip_prefix('?') {
+        let items: Vec<String> = query
+            .split('&')
+            .filter(|item| !item.is_empty())
+            .map(|item| match item.split_once('=') {
+                Some((key, _)) => format!("{key}=redacted"),
+                None => "redacted".to_string(),
+            })
+            .collect();
+        out.push('?');
+        out.push_str(&items.join("&"));
+    }
+    if !fragment.is_empty() {
+        out.push_str("#redacted");
+    }
+    out
+}
+
 fn apply_provenance(row: &mut ConfigRow, ctx: &ProvenanceContext) {
-    if row.label == "base_url" {
-        row.value = strip_url_userinfo(&row.value);
+    if row.label == "base_url" || row.value.contains("://") {
+        row.value = redact_url_query(&strip_url_userinfo(&row.value));
     }
     let Some(toml_key) = row.toml_key else {
         return;
@@ -157,14 +252,8 @@ fn apply_provenance(row: &mut ConfigRow, ctx: &ProvenanceContext) {
             row.source = ValueSource::Explicit;
             return;
         }
-        if crate::config::model::read_env_key("LEDGERFUL_LOCAL_MODEL_URL")
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            row.origin = Some(RowOrigin::Dotenv);
-            row.location = Some("LEDGERFUL_LOCAL_MODEL_URL".to_string());
-            row.source = ValueSource::Explicit;
-            return;
-        }
+        // 0614 D1: the repository .env never supplies a URL, so there is no
+        // dotenv origin for this row (`RowOrigin::Dotenv` stays in the schema).
         row.origin = Some(RowOrigin::Default);
         row.location = None;
         row.source = ValueSource::Default;
@@ -367,7 +456,7 @@ impl ConfigSection for BackendSection {
         let mut rows = Vec::new();
 
         let env_reader = |name: &str| std::env::var(name).ok();
-        let dotenv_reader = |name: &str| crate::config::model::read_env_key(name);
+        let dotenv_reader = |name: &str| crate::config::model::dotenv_key(name);
 
         let resolved = ask::resolve_backend_with(config, None, &env_reader, &dotenv_reader);
 
@@ -433,27 +522,12 @@ fn has_gemini_api_key_with(
     env_reader: &dyn Fn(&str) -> Option<String>,
     dotenv_reader: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    if config
-        .gemini
-        .api_key
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-    {
-        return true;
-    }
-    if env_reader("GEMINI_API_KEY")
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-    {
-        return true;
-    }
-    if dotenv_reader("GEMINI_API_KEY")
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-    {
-        return true;
-    }
-    false
+    crate::config::model::credentials::gemini_api_key_with(
+        config.gemini.api_key.as_deref(),
+        env_reader,
+        dotenv_reader,
+    )
+    .is_some()
 }
 
 /// U22: surfaces the resolved timeout values that `ledgerful ask` uses.

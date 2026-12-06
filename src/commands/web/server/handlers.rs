@@ -315,13 +315,10 @@ fn compute_status(layout: &Layout) -> Result<StatusResponse> {
 fn model_reachable(url: Option<&str>) -> bool {
     match url {
         // 0614 D2: refused (offline) reports not reachable, with no socket.
-        Some(u) if !u.is_empty() => {
-            crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
-                url: u,
-                label: "Local model server",
-            })
-            .is_ok_and(|target| target.probe(std::time::Duration::from_millis(500)))
-        }
+        Some(u) if !u.is_empty() => crate::local_model::egress::authorize(
+            &crate::local_model::egress::ModelTarget::model(u, "Local model server"),
+        )
+        .is_ok_and(|target| target.probe(std::time::Duration::from_millis(500))),
         _ => true,
     }
 }
@@ -1389,7 +1386,11 @@ pub(crate) async fn config_handler(
     let llm_backend = if config.local_model.base_url.is_empty() {
         "none".to_string()
     } else {
-        format!("local ({})", config.local_model.base_url)
+        // 0614: origin only (no userinfo, path or query).
+        format!(
+            "local ({})",
+            crate::local_model::egress::shown_origin(&config.local_model.base_url)
+        )
     };
 
     Ok(Json(ConfigResponse {
@@ -2063,5 +2064,56 @@ mod no_network_d2_tests {
         let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
         assert!(!model_reachable(Some(&probe.url())));
         assert_eq!(probe.accepts(), 0);
+    }
+}
+
+/// 0614 PR-3 (D1): the web status probe is origin-authorized before any socket.
+#[cfg(test)]
+mod origin_d1_tests {
+    use super::model_reachable;
+    use crate::test_support::conn_probe::ConnProbe;
+    use crate::test_support::provider_origins::TestProviderOrigins;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    fn other_origin_status(allowlisted: bool) -> (bool, usize) {
+        let probe = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new().with_test_resolver("model.test");
+        let _flag = TempEnv::remove(crate::util::network::NO_NETWORK_ENV);
+        let url = format!("http://model.test:{}", probe.port());
+        let _allow = if allowlisted {
+            TempEnv::set("LEDGERFUL_MODEL_ALLOWED_ORIGINS", &url)
+        } else {
+            TempEnv::remove("LEDGERFUL_MODEL_ALLOWED_ORIGINS")
+        };
+        let reachable = model_reachable(Some(&url));
+        (reachable, probe.accepts())
+    }
+
+    /// DoD-20 (RED): a repository-config URL on an unlisted origin is never probed.
+    #[test]
+    #[serial_test::serial(env)]
+    fn unauthorized_origin_zero_connections_web_status() {
+        let (reachable, accepts) = other_origin_status(false);
+        assert_eq!(accepts, 0, "unauthorized origin probed by /status");
+        assert!(
+            !reachable,
+            "an unauthorized origin must not report reachable"
+        );
+    }
+
+    /// DoD-20 (CONTROL): the same origin, allowlisted by the host, is probed.
+    #[test]
+    #[serial_test::serial(env)]
+    fn authorized_origin_reaches_listener_web_status() {
+        let (reachable, accepts) = other_origin_status(true);
+        assert!(accepts >= 1, "allowlisted origin not probed");
+        assert!(reachable);
     }
 }

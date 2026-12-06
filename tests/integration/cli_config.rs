@@ -782,6 +782,8 @@ fn config_verify_base_url_origin_dotenv__slow() {
     let root = tmp.path();
     setup_git_repo(root);
     fs::write(root.join("dummy.txt"), "content").unwrap();
+    // 0614 D1: an otherwise-valid root `.env` (untracked, git-ignored).
+    fs::write(root.join(".gitignore"), ".env\n").unwrap();
     git_add_and_commit(root, "initial");
 
     let exe = env!("CARGO_BIN_EXE_ledgerful");
@@ -828,13 +830,38 @@ fn config_verify_base_url_origin_dotenv__slow() {
     let v: Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("expected verify array: {e}\n{stdout}"));
     let rows = v[0]["rows"].as_array().expect("rows");
-    let base = rows
+    // 0614 D1 (R8 rewrite): the repository `.env` never supplies a model URL.
+    // With no URL from config or the process environment the backend stays
+    // the default (not Local), no row has a dotenv origin, and the dotenv
+    // value appears nowhere. A `base_url` row, if shown, has origin `default`.
+    assert!(
+        !v.to_string().contains("dotenv-origin"),
+        "dotenv URL used: {v}"
+    );
+    assert!(
+        rows.iter().all(|r| r["origin"] != "dotenv"),
+        "a row claims a dotenv origin: {v}"
+    );
+    let backend_type = rows
         .iter()
-        .find(|r| r["label"] == "base_url")
-        .unwrap_or_else(|| panic!("missing base_url in {v}"));
-    assert_eq!(base["origin"], "dotenv");
-    assert_eq!(base["location"], "LEDGERFUL_LOCAL_MODEL_URL");
-    assert_eq!(base["source"], "explicit");
+        .find(|r| r["label"] == "type")
+        .unwrap_or_else(|| panic!("missing type in {v}"));
+    assert_ne!(
+        backend_type["value"], "Local",
+        "dotenv URL selected Local: {v}"
+    );
+    if let Some(base) = rows.iter().find(|r| r["label"] == "base_url") {
+        assert_eq!(base["origin"], "default", "base_url row: {base}");
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ignoring LEDGERFUL_LOCAL_MODEL_URL in the repository .env"),
+        "names-only warning expected: {stderr}"
+    );
+    assert!(
+        !stderr.contains("dotenv-origin"),
+        "warning leaked the value: {stderr}"
+    );
 
     let human = Command::new(exe)
         .args(["config", "verify", "--section", "backend", "--verbose"])
@@ -843,7 +870,8 @@ fn config_verify_base_url_origin_dotenv__slow() {
         .unwrap();
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(
-        human_out.contains("explicit (dotenv:LEDGERFUL_LOCAL_MODEL_URL)"),
+        !human_out.contains("dotenv:LEDGERFUL_LOCAL_MODEL_URL")
+            && !human_out.contains("dotenv-origin"),
         "human Source cell: {human_out}"
     );
 }

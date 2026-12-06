@@ -1,4 +1,5 @@
 use crate::config::model::LocalModelConfig;
+use crate::local_model::egress::QuietSend;
 use crate::local_model::egress::{self, ModelTarget, ModelTimeouts};
 use std::time::Duration;
 
@@ -54,10 +55,7 @@ pub fn optional_embed_tcp_down(config: &LocalModelConfig) -> bool {
     match embedding_endpoint_url(config) {
         None => true,
         // 0614 D2: refused (offline) counts as down — the existing skip, no socket.
-        Some(url) => match egress::authorize(&ModelTarget {
-            url,
-            label: EMBED_LABEL,
-        }) {
+        Some(url) => match egress::authorize(&ModelTarget::model(url, EMBED_LABEL)) {
             Ok(target) => !target.probe(Duration::from_millis(500)),
             Err(_) => true,
         },
@@ -71,7 +69,7 @@ pub fn optional_embed_offline_reason(config: &LocalModelConfig) -> Option<&'stat
     embedding_endpoint_url(config)?;
     egress::check_offline()
         .err()
-        .map(|refusal| refusal.reason())
+        .map(|_| crate::local_model::cloud_policy::MODEL_NETWORK_DISABLED_MSG)
 }
 
 pub fn check_local_model(config: &LocalModelConfig) -> Result<Dimensions, String> {
@@ -86,30 +84,31 @@ pub fn check_local_model(config: &LocalModelConfig) -> Result<Dimensions, String
     let url = config.embedding_url.as_deref().unwrap_or(&config.base_url);
 
     // 0614 D2: name the offline flag instead of claiming the server is unreachable.
-    let target = egress::authorize(&ModelTarget {
-        url,
-        label: EMBED_LABEL,
-    })
-    .map_err(|refusal| refusal.reason().to_string())?;
+    let target = egress::authorize(&ModelTarget::model(url, EMBED_LABEL))
+        .map_err(|refusal| refusal.reason().to_string())?;
 
     // CR3: Increased from 150ms to 500ms to prevent false negatives on WSL/container hosts.
     if !target.probe(Duration::from_millis(500)) {
         return Err(format!(
             "Local embedding model server at {} is unreachable",
-            url
+            egress::shown_origin(url)
         ));
     }
 
     let vectors = match embed_batch(url, &config.embedding_model, &["ping"], config.timeout_secs) {
         Ok(v) => v,
         Err(e) => {
-            tracing::debug!("Probe failed at {}: {}", url, e);
+            tracing::debug!("Probe failed at {}", egress::shown_origin(url));
             return Err(e);
         }
     };
 
     let dims = vectors.first().map(|v| v.len()).unwrap_or(0);
-    tracing::debug!("Probe at {} returned {} dimensions", url, dims);
+    tracing::debug!(
+        "Probe at {} returned {} dimensions",
+        egress::shown_origin(url),
+        dims
+    );
 
     Ok(Dimensions {
         dimensions: dims,
@@ -200,18 +199,16 @@ pub fn embed_batch(
     }
 
     let url = format!("{base_url}/v1/embeddings");
-    tracing::debug!("Using embedding URL: {}", url);
+    tracing::debug!("Using embedding origin: {}", egress::shown_origin(&url));
 
-    let target = egress::authorize(&ModelTarget {
-        url: base_url,
-        label: EMBED_LABEL,
-    })
-    .map_err(|refusal| refusal.reason().to_string())?;
+    let target = egress::authorize(&ModelTarget::model(base_url, EMBED_LABEL))
+        .map_err(|refusal| refusal.reason().to_string())?;
 
     // CR3: Fast network probe to prevent 20s TCP hangs when model server is down.
     if !target.probe(Duration::from_millis(500)) {
         return Err(format!(
-            "Local embedding model server at {base_url} is unreachable"
+            "Local embedding model server at {} is unreachable",
+            egress::shown_origin(base_url)
         ));
     }
 
@@ -229,7 +226,7 @@ pub fn embed_batch(
     let response = agent
         .post(&url)
         .set("Content-Type", "application/json")
-        .send_json(&body)
+        .send_json_quiet(&body)
         .map_err(|e| match e {
             ureq::Error::Status(code, response) => {
                 let msg = response.into_string().unwrap_or_default();
@@ -245,10 +242,15 @@ pub fn embed_batch(
                 }
             }
             ureq::Error::Transport(inner) => {
-                format!("Embedding server unreachable: {inner}")
+                format!(
+                    "Embedding server unreachable: {}",
+                    egress::transport_reason(&inner)
+                )
             }
         })?;
 
+    // 0614 P6: model POSTs follow no redirect.
+    egress::refuse_redirect(EMBED_LABEL, response.status())?;
     let value: serde_json::Value = response
         .into_json()
         .map_err(|e| format!("Failed to parse embedding response: {e}"))?;

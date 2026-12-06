@@ -22,7 +22,7 @@ This is a **capability that can be off**:
 
 | Item | Config key / command |
 |------|----------------------|
-| Embedding server URL | `local_model.base_url` or `local_model.embedding_url` |
+| Embedding server URL | `local_model.base_url` or `local_model.embedding_url` (a server on another machine must be named by the host; see [installation](installation.md)) |
 | Model name | `local_model.embedding_model` |
 | Dimensions (optional; probed when 0) | `local_model.dimensions` |
 | Inspect without writing | `ledgerful index --semantic-dry-run` |

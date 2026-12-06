@@ -138,10 +138,10 @@ pub fn resolve_provider_entries(
                 model: Some(config.local_model.generation_model.clone()),
                 timeout_secs: Some(config.local_model.timeout_secs),
                 api_key_env: None,
-                base_url: Some(config.local_model.base_url.clone()),
+                base_url: None, // 0614: rendering keeps the effective local endpoint
             }]);
         }
-        let dotenv_reader = |name: &str| crate::config::model::read_env_key(name);
+        let dotenv_reader = |name: &str| crate::config::model::dotenv_key(name);
         let legacy = resolve_backend_with(config, explicit, &env_reader, &dotenv_reader);
         let legacy_provider = match legacy {
             Backend::Gemini => Provider::Gemini,
@@ -199,7 +199,7 @@ pub fn resolve_provider_entries(
                         model: Some(config.local_model.generation_model.clone()),
                         timeout_secs: Some(config.local_model.timeout_secs),
                         api_key_env: None,
-                        base_url: Some(config.local_model.base_url.clone()),
+                        base_url: None, // 0614: rendering keeps the effective local endpoint
                     },
                     Provider::OpenRouter => ProviderEntry {
                         backend: Provider::OpenRouter,
@@ -224,7 +224,7 @@ pub fn resolve_provider_entries(
                 model: Some(config.local_model.generation_model.clone()),
                 timeout_secs: Some(config.local_model.timeout_secs),
                 api_key_env: None,
-                base_url: Some(config.local_model.base_url.clone()),
+                base_url: None, // 0614: rendering keeps the effective local endpoint
             });
         }
     }
@@ -234,7 +234,7 @@ pub fn resolve_provider_entries(
 
 pub fn resolve_backend(config: &Config, explicit: Option<Backend>) -> Backend {
     resolve_backend_with(config, explicit, &|name| env::var(name).ok(), &|name| {
-        crate::config::model::read_env_key(name)
+        crate::config::model::dotenv_key(name)
     })
 }
 
@@ -244,9 +244,12 @@ pub fn resolve_backend_with(
     env_reader: &dyn Fn(&str) -> Option<String>,
     dotenv_reader: &dyn Fn(&str) -> Option<String>,
 ) -> Backend {
-    let has_gemini_key = config.gemini.api_key.is_some()
-        || env_reader("GEMINI_API_KEY").is_some()
-        || dotenv_reader("GEMINI_API_KEY").is_some();
+    let has_gemini_key = crate::config::model::credentials::gemini_api_key_with(
+        config.gemini.api_key.as_deref(),
+        env_reader,
+        dotenv_reader,
+    )
+    .is_some();
 
     let has_local = crate::local_model::client::is_configured(&config.local_model);
 

@@ -115,20 +115,21 @@ impl ImpactOrchestrator {
         if crate::util::network::network_disabled_from_env() {
             return Some("AI enrichment skipped: LEDGERFUL_NO_NETWORK is set".to_string());
         }
-        let target =
-            match crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
-                url,
-                label: "Local model server",
-            }) {
-                Ok(target) => target,
-                Err(_) => {
-                    return Some("AI enrichment skipped: LEDGERFUL_NO_NETWORK is set".to_string());
-                }
-            };
+        let target = match crate::local_model::egress::authorize(
+            &crate::local_model::egress::ModelTarget::model(url, "Local model server"),
+        ) {
+            Ok(target) => target,
+            Err(crate::local_model::egress::EgressRefusal::NoNetwork) => {
+                return Some("AI enrichment skipped: LEDGERFUL_NO_NETWORK is set".to_string());
+            }
+            Err(refusal) => {
+                return Some(format!("AI enrichment skipped: {}", refusal.reason()));
+            }
+        };
         if !target.probe(Duration::from_millis(500)) {
             return Some(format!(
                 "AI enrichment skipped: local model at {} is unreachable",
-                url
+                crate::local_model::egress::shown_origin(url)
             ));
         }
         None
@@ -1743,5 +1744,56 @@ mod tests {
             "Expected no INFO logs during enrichment orchestration on empty corpus, but got: {:?}",
             info_logs
         );
+    }
+}
+
+/// 0614 PR-3 (D1): impact enrichment's reachability probe is origin-authorized.
+#[cfg(test)]
+mod origin_d1_tests {
+    use super::*;
+    use crate::test_support::conn_probe::ConnProbe;
+    use crate::test_support::provider_origins::TestProviderOrigins;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    fn other_origin_status(allowlisted: bool) -> (Option<String>, usize) {
+        let probe = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new().with_test_resolver("model.test");
+        let _flag = TempEnv::remove(crate::util::network::NO_NETWORK_ENV);
+        let url = format!("http://model.test:{}", probe.port());
+        let _allow = if allowlisted {
+            TempEnv::set("LEDGERFUL_MODEL_ALLOWED_ORIGINS", &url)
+        } else {
+            TempEnv::remove("LEDGERFUL_MODEL_ALLOWED_ORIGINS")
+        };
+        let mut config = Config::default();
+        config.local_model.base_url = url;
+        config.local_model.embedding_url = None;
+        let status = ImpactOrchestrator::ai_enrichment_status(&config);
+        (status, probe.accepts())
+    }
+
+    /// DoD-20 (RED): an unlisted repository-config origin is never probed.
+    #[test]
+    #[serial_test::serial(env)]
+    fn unauthorized_origin_zero_connections_impact_enrichment() {
+        let (status, accepts) = other_origin_status(false);
+        assert_eq!(accepts, 0, "unauthorized origin probed: {status:?}");
+        assert!(status.is_some(), "enrichment must be reported as skipped");
+    }
+
+    /// DoD-20 (CONTROL): the allowlisted origin is probed.
+    #[test]
+    #[serial_test::serial(env)]
+    fn authorized_origin_reaches_listener_impact_enrichment() {
+        let (status, accepts) = other_origin_status(true);
+        assert!(accepts >= 1, "allowlisted origin not probed: {status:?}");
+        assert_eq!(status, None);
     }
 }

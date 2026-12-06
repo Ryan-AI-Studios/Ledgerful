@@ -72,6 +72,12 @@ impl ConnProbe {
         Self::spawn(Reply::Bytes(response.into_bytes()))
     }
 
+    /// Listener that answers every request with exactly `response` (a full
+    /// HTTP response, e.g. a redirect), then closes.
+    pub(crate) fn serve_raw(response: &str) -> Self {
+        Self::spawn(Reply::Bytes(response.as_bytes().to_vec()))
+    }
+
     /// Listener that reads each request and never answers, holding the
     /// connection until the client closes it (see [`ConnProbe::peer_close_delays`]).
     pub(crate) fn hold() -> Self {
@@ -161,6 +167,27 @@ impl ConnProbe {
     /// [`ConnProbe::settle`].
     pub(crate) fn accepts(&self) -> usize {
         self.settle()
+    }
+
+    /// Captured request heads (request line + headers), in arrival order.
+    /// Bare TCP reachability probes send no bytes and are not recorded.
+    pub(crate) fn requests(&self) -> Vec<String> {
+        let expected = self.settle();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // Handler threads record asynchronously; wait until every accepted
+        // connection that sent bytes has been recorded or the bound elapses.
+        loop {
+            let got = self
+                .shared
+                .requests
+                .lock()
+                .map(|r| r.clone())
+                .unwrap_or_default();
+            if got.len() >= expected || Instant::now() > deadline {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// For every client connection (sentinels excluded), in accept order: the

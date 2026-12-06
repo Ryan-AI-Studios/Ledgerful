@@ -20,6 +20,24 @@ pub struct CompletionEndpoint<'a> {
     pub base_url: &'a str,
     pub model: &'a str,
     pub authorization: Option<String>,
+    /// Provider whose built-in origin this endpoint may use (`None` = local).
+    pub(crate) provider: Option<crate::config::model::Provider>,
+    /// What `authorization` is, for the egress origin gate (0614 D1).
+    pub(crate) credential: crate::local_model::egress::EgressCredential,
+}
+
+impl<'a> CompletionEndpoint<'a> {
+    /// A credential-free local model endpoint.
+    pub(crate) fn local(label: &'a str, base_url: &'a str, model: &'a str) -> Self {
+        Self {
+            label,
+            base_url,
+            model,
+            authorization: None,
+            provider: None,
+            credential: crate::local_model::egress::EgressCredential::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

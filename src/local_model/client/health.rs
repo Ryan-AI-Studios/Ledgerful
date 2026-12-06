@@ -16,6 +16,9 @@ pub(crate) fn health_origin(url: &str) -> String {
     base
 }
 
+/// Same-origin redirect hops followed by the `/health` and `/models` GETs.
+const HEALTH_MAX_REDIRECTS: usize = 5;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HealthProbeResult {
     Ready {
@@ -50,18 +53,16 @@ pub(crate) fn probe_generation_health(config: &LocalModelConfig) -> HealthProbeR
 
     // 0614 D2: no `/health` GET under the offline flag; doctor maps this to
     // the existing `unreachable` readiness with the reason as detail.
-    let target =
-        match crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
-            url: &origin,
-            label: "Local model server",
-        }) {
-            Ok(target) => target,
-            Err(refusal) => {
-                return HealthProbeResult::Unreachable {
-                    detail: refusal.reason().to_string(),
-                };
-            }
-        };
+    let target = match crate::local_model::egress::authorize(
+        &crate::local_model::egress::ModelTarget::model(&origin, "Local model server"),
+    ) {
+        Ok(target) => target,
+        Err(refusal) => {
+            return HealthProbeResult::Unreachable {
+                detail: refusal.reason().to_string(),
+            };
+        }
+    };
 
     let budget = config.timeout_secs.max(1);
     let connect = Duration::from_secs(budget.min(30));
@@ -72,7 +73,17 @@ pub(crate) fn probe_generation_health(config: &LocalModelConfig) -> HealthProbeR
     });
 
     let health_url = format!("{origin}/health");
-    match agent.get(&health_url).call() {
+    // 0614 P6: same-origin redirects only (agents follow none by themselves).
+    let result = match crate::local_model::egress::get_same_origin(
+        &agent,
+        &health_url,
+        HEALTH_MAX_REDIRECTS,
+        "Local model server",
+    ) {
+        Ok(result) => result,
+        Err(refused) => return HealthProbeResult::Unreachable { detail: refused },
+    };
+    match result {
         Ok(resp) => classify_health_ok(config, &agent, &origin, resp.status(), read_body(resp)),
         Err(ureq::Error::Status(code, resp)) => {
             classify_health_status(config, &agent, &origin, code, read_body(resp))
@@ -85,7 +96,10 @@ pub(crate) fn probe_generation_health(config: &LocalModelConfig) -> HealthProbeR
                 ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns
             ) {
                 HealthProbeResult::Unreachable {
-                    detail: format!("Local model server at {check_url} is unreachable"),
+                    detail: format!(
+                        "Local model server at {} is unreachable",
+                        crate::local_model::egress::shown_origin(check_url)
+                    ),
                 }
             } else {
                 HealthProbeResult::Unknown
@@ -168,7 +182,16 @@ fn classify_models_listing(
     origin: &str,
 ) -> HealthProbeResult {
     let models_url = format!("{origin}/models");
-    let body = match agent.get(&models_url).call() {
+    let result = match crate::local_model::egress::get_same_origin(
+        agent,
+        &models_url,
+        HEALTH_MAX_REDIRECTS,
+        "Local model server",
+    ) {
+        Ok(result) => result,
+        Err(refused) => return HealthProbeResult::Unreachable { detail: refused },
+    };
+    let body = match result {
         Ok(resp) => read_body(resp),
         Err(ureq::Error::Status(200, resp)) => read_body(resp),
         Err(_) => {

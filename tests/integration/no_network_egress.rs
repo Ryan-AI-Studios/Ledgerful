@@ -146,7 +146,8 @@ fn no_network_ask_explicit_openrouter_fails_zero_connections() {
 }
 
 /// DoD-6 (CONTROL twin): flag unset, the explicit OpenRouter request reaches
-/// its (loopback) listener.
+/// its (loopback) listener. 0614 D1: a loopback gateway takes the dedicated
+/// endpoint key paired with the process-env URL (a provider key is refused).
 #[test]
 fn flag_unset_ask_explicit_openrouter_reaches_listener() {
     let cloud = ConnProbe::serve_model();
@@ -156,7 +157,7 @@ fn flag_unset_ask_explicit_openrouter_reaches_listener() {
     let out = ledgerful(&fx)
         .args(["ask", "--backend", "open-router", "--", QUESTION])
         .env_remove("LEDGERFUL_NO_NETWORK")
-        .env("OPENROUTER_API_KEY", "sk-or-test-not-real")
+        .env("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real")
         .env("OPENROUTER_BASE_URL", cloud.url())
         .output()
         .expect("spawn ask");

@@ -1,3 +1,4 @@
+use crate::local_model::egress::QuietSend;
 use crate::retrieval::query::RetrievedChunk;
 use serde::Deserialize;
 use std::time::Duration;
@@ -28,17 +29,15 @@ pub fn rerank(
     }
 
     // 0614 D2: optional path — keep the chunks unranked and say why.
-    let target =
-        match crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
-            url: base_url,
-            label: "Reranker",
-        }) {
-            Ok(target) => target,
-            Err(refusal) => {
-                tracing::warn!("Reranker skipped: {}", refusal.reason());
-                return chunks;
-            }
-        };
+    let target = match crate::local_model::egress::authorize(
+        &crate::local_model::egress::ModelTarget::model(base_url, "Reranker"),
+    ) {
+        Ok(target) => target,
+        Err(refusal) => {
+            tracing::warn!("Reranker skipped: {}", refusal.reason());
+            return chunks;
+        }
+    };
 
     let url = format!("{base_url}/v1/rerank");
 
@@ -59,8 +58,13 @@ pub fn rerank(
     let response = match agent
         .post(&url)
         .set("Content-Type", "application/json")
-        .send_json(&body)
+        .send_json_quiet(&body)
     {
+        Ok(resp) if (300..400).contains(&resp.status()) => {
+            // 0614 P6: model POSTs follow no redirect.
+            tracing::warn!("Reranker call failed: Reranker redirect refused");
+            return chunks;
+        }
         Ok(resp) => resp,
         Err(e) => {
             let msg = match e {
@@ -72,7 +76,10 @@ pub fn rerank(
                     )
                 }
                 ureq::Error::Transport(inner) => {
-                    format!("Reranker server unreachable: {inner}")
+                    format!(
+                        "Reranker server unreachable: {}",
+                        crate::local_model::egress::transport_reason(&inner)
+                    )
                 }
             };
             tracing::warn!("Reranker call failed: {msg}");

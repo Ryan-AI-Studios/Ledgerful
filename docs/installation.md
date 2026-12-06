@@ -374,9 +374,37 @@ work tree, or covered by `.gitignore`. If it is listed in
 `<sd>/**`) — never a parent or any broader prefix — because tracked changes
 that match are suppressed too.
 
-Store credentials in the process environment or an ignored repo-local `.env`.
-Supported names include `GEMINI_API_KEY`, `OLLAMA_CLOUD_API_KEY`, and the
-legacy `OLLAMA_API_KEY`. Ledgerful does not expand `${VAR}` syntax in TOML.
+Store credentials in the process environment or in a `.env` file at the
+repository root. Ledgerful reads that file only when it is a regular file that
+git ignores and does not track, and from it reads only provider API keys:
+`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_CLOUD_API_KEY` and the legacy
+`OLLAMA_API_KEY`. Every other name in it is ignored. A `.env` in a subdirectory,
+a tracked or unignored `.env`, and a `.env` in a repository that has no git
+index yet (make a first commit or `git add` a file) are ignored with a warning, and so are model URLs and
+model settings found in it; the warning names the setting, never its value. Ledgerful does not expand `${VAR}`
+syntax in TOML.
+
+Model endpoint URLs (`LEDGERFUL_LOCAL_MODEL_URL`,
+`LEDGERFUL_LOCAL_GENERATION_URL`, `LEDGERFUL_LOCAL_EMBEDDING_URL`,
+`OLLAMA_CLOUD_URL`, `OPENROUTER_BASE_URL`) come only from the process
+environment or `.ledgerful/config.toml`. Each provider key is sent only to that
+provider's own origin (Gemini, OpenRouter, Ollama Cloud). To use a key with a
+self-hosted or proxy endpoint, set the URL in the process environment and put the
+key in `LEDGERFUL_OPENROUTER_ENDPOINT_KEY` or
+`LEDGERFUL_OLLAMA_CLOUD_ENDPOINT_KEY` (process environment only); that key goes
+only to the origin of `OPENROUTER_BASE_URL` or `OLLAMA_CLOUD_URL`, and only over
+HTTPS unless the origin is loopback; it is never sent to a provider's own
+origin. A model URL in the repository's
+`.ledgerful/config.toml` on any origin other than loopback or a provider origin
+needs that origin listed (comma-separated) in `LEDGERFUL_MODEL_ALLOWED_ORIGINS`
+or set through one of the URL variables above. The user config
+(`~/.ledgerful/default-config.toml`, or the file named by
+`LEDGERFUL_DEFAULT_CONFIG`; used when the repository has no
+`.ledgerful/config.toml`) is host-controlled when it is a regular file (not a link) and both the path
+that selects it and the file it opens lie outside the repository, so its model URLs may name any origin; provider keys still go only to
+the provider's own origin.
+Model URLs with user information (`user@host`) are refused. Model requests do
+not follow redirects to another origin.
 
 ### Offline mode: `LEDGERFUL_NO_NETWORK`
 

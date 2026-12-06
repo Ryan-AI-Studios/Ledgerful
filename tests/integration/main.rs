@@ -102,6 +102,7 @@ mod crypto_key_migrate;
 mod daemon_lifecycle;
 mod demo_command;
 mod doc_generation;
+mod dotenv_origin;
 mod dump_rust_tree;
 #[cfg(feature = "export")]
 mod export_cli_parity;
