@@ -146,11 +146,22 @@ impl Fixture {
         args: &[&str],
         state: Option<&Path>,
     ) -> (String, String, i32) {
+        self.cli_at(&self.root, binary, args, state)
+    }
+
+    /// Run from an explicit working directory spelling, such as an alias.
+    fn cli_at(
+        &self,
+        cwd: &Path,
+        binary: &str,
+        args: &[&str],
+        state: Option<&Path>,
+    ) -> (String, String, i32) {
         let mut command = isolated_command(binary, &self.profile);
         if let Some(state) = state {
             command.env("LEDGERFUL_STATE_DIR", state);
         }
-        let result = command.current_dir(&self.root).args(args).output().unwrap();
+        let result = command.current_dir(cwd).args(args).output().unwrap();
         (
             String::from_utf8(result.stdout).unwrap(),
             String::from_utf8(result.stderr).unwrap(),
@@ -287,6 +298,131 @@ fn architecture_check_refuses_storage_on_an_unsupported_runtime__slow() {
     checkpoint_fixture(&fixture);
     let before = fixture.files();
     fixture.reject(&["--fail"], ARCH_STORAGE_UNAVAILABLE);
+    assert_eq!(fixture.files(), before);
+}
+
+/// The 8.3 short spelling of `path`, when the volume generated one that differs.
+#[cfg(windows)]
+fn windows_short_alias(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut short = [0_u16; 4096];
+    // SAFETY: both buffers are valid for the API's synchronous call. The input
+    // is NUL-terminated and the output capacity exactly matches the slice.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) }
+        as usize;
+    (0 < len && len < short.len())
+        .then(|| PathBuf::from(std::ffi::OsString::from_wide(&short[..len])))
+        .filter(|alias| alias != path)
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(non_snake_case)]
+fn architecture_check_names_a_respelled_path_component__slow() {
+    let required = std::env::var_os("LEDGERFUL_TEST_REQUIRE_WINDOWS_SHORT_ALIAS").is_some();
+    let fixture = Fixture::indexed();
+    let Some(alias) = windows_short_alias(&fixture.root) else {
+        assert!(
+            !required,
+            "hosted short-folder witness requires a real 8.3 name for {:?}",
+            fixture.root
+        );
+        eprintln!("8.3 folder names are unavailable on this local test volume");
+        return;
+    };
+    assert_eq!(dunce::canonicalize(&alias).unwrap(), fixture.root);
+    let expected = alias
+        .components()
+        .zip(fixture.root.components())
+        .find(|(short, long)| short != long)
+        .map(|(short, _)| short.as_os_str().to_string_lossy().into_owned())
+        .unwrap();
+    // Control: the canonical spelling is accepted, so the refusal below is
+    // caused by the alias and not by any other state.
+    fixture.check(&[], 0);
+    let before = fixture.files();
+    let (out, err, exit) = fixture.cli_at(&alias, BIN, &["architecture", "check", "--json"], None);
+    assert_eq!(err.lines().count(), 1, "{err}");
+    let quoted = format!("{expected:?}");
+    assert_refusal(out, err.clone(), exit, ARCH_STORAGE_UNAVAILABLE);
+    assert!(err.contains(&quoted), "expected {quoted}: {err}");
+    assert_eq!(fixture.files(), before);
+
+    // Same-depth junction control under the canonical base: a redirect is not
+    // a short name, so the refusal keeps its historical message.
+    let junction = fixture.base.join("repo-junction");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let (out, err, exit) =
+        fixture.cli_at(&junction, BIN, &["architecture", "check", "--json"], None);
+    assert_refusal(out, err.clone(), exit, ARCH_STORAGE_UNAVAILABLE);
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(!err.contains("path component"), "{err}");
+    assert!(!err.contains("8.3"), "{err}");
+    assert_eq!(fixture.files(), before);
+    fs::remove_dir(&junction).unwrap();
+
+    // State spellings through `LEDGERFUL_STATE_DIR`: a trailing dot that Win32
+    // drops is not a short name, and an alias stays named under `\\?\`.
+    let args = ["architecture", "check", "--json"];
+    let dotted = PathBuf::from(format!("{}.", fixture.root.display())).join(".ledgerful");
+    let (dot_out, dot_err, dot_exit) = fixture.cli_at(&fixture.root, BIN, &args, Some(&dotted));
+    let verbatim = PathBuf::from(format!(r"\\?\{}", alias.display())).join(".ledgerful");
+    let (raw_out, raw_err, raw_exit) = fixture.cli_at(&fixture.root, BIN, &args, Some(&verbatim));
+    eprintln!("trailing-dot state: exit={dot_exit} stderr={dot_err:?}");
+    eprintln!("verbatim alias state: exit={raw_exit} stderr={raw_err:?}");
+
+    // Mixed: a trailing dot on a normal component directly before a real
+    // alias. The dotted component is never named; the hint names the first
+    // other alias component. Search for a usable alias, since the first one
+    // can sit directly under the drive root.
+    let parts: Vec<_> = alias.components().collect();
+    let long_parts: Vec<_> = fixture.root.components().collect();
+    let is_alias = |index: usize| parts[index] != long_parts[index];
+    let dotted = (1..parts.len())
+        .find(|&index| {
+            is_alias(index) && matches!(parts[index - 1], std::path::Component::Normal(_))
+        })
+        .map(|index| index - 1);
+    if let Some(dotted) = dotted {
+        let mut mixed = PathBuf::new();
+        for (index, part) in parts.iter().enumerate() {
+            if index == dotted {
+                mixed.push(format!("{}.", part.as_os_str().to_string_lossy()));
+            } else {
+                mixed.push(part);
+            }
+        }
+        let mixed = mixed.join(".ledgerful");
+        let named = (0..parts.len())
+            .find(|&index| index != dotted && is_alias(index))
+            .map(|index| format!("{:?}", parts[index].as_os_str().to_string_lossy()))
+            .unwrap();
+        let (mix_out, mix_err, mix_exit) = fixture.cli_at(&fixture.root, BIN, &args, Some(&mixed));
+        eprintln!("mixed dot-then-alias state: exit={mix_exit} stderr={mix_err:?}");
+        assert_refusal(mix_out, mix_err.clone(), mix_exit, ARCH_STORAGE_UNAVAILABLE);
+        assert_eq!(mix_err.lines().count(), 1, "{mix_err}");
+        assert!(mix_err.contains(&named), "expected {named}: {mix_err}");
+    } else {
+        eprintln!(
+            "mixed dot-then-alias state: skipped, no alias follows a normal component in {alias:?}"
+        );
+    }
+    assert_refusal(dot_out, dot_err.clone(), dot_exit, ARCH_STORAGE_UNAVAILABLE);
+    assert_eq!(dot_err.lines().count(), 1, "{dot_err}");
+    assert!(!dot_err.contains("path component"), "{dot_err}");
+    assert_refusal(raw_out, raw_err.clone(), raw_exit, ARCH_STORAGE_UNAVAILABLE);
+    assert_eq!(raw_err.lines().count(), 1, "{raw_err}");
+    assert!(raw_err.contains(&quoted), "expected {quoted}: {raw_err}");
     assert_eq!(fixture.files(), before);
 }
 

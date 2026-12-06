@@ -22,6 +22,7 @@ pub(crate) mod proposal_source;
 #[cfg(target_os = "linux")]
 #[path = "pack_store/stock_vfs.rs"]
 pub(crate) mod stock_vfs;
+mod storage_hint;
 
 #[cfg(all(
     target_os = "linux",
@@ -127,10 +128,11 @@ fn qualify_architecture_observation<T>(
     observed: Option<miette::Result<T>>,
 ) -> miette::Result<T> {
     observed.ok_or_else(|| {
-        miette::miette!(
-            "ARCHITECTURE_STORAGE_UNAVAILABLE: could not qualify a passive SQLite read at {}",
-            layout.state_subdir().join("ledger.db")
-        )
+        let message = storage_hint::storage_unavailable_message(
+            layout.state_subdir().join("ledger.db"),
+            storage_hint::short_name_in_layout(layout).as_deref(),
+        );
+        miette::miette!("{message}")
     })?
 }
 
