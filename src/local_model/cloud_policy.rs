@@ -16,7 +16,7 @@
 //! | CLI `ask --backend gemini` / openrouter / ollama_cloud | Allowed |
 //! | CLI `ask` default (no backend) | unchanged legacy |
 //! | Semantic extract (`--fast`) | Forbidden when env marker set |
-//! | Intent drafter | Forbidden when env marker set |
+//! | Intent drafter (commit-msg hook) | Loopback only by construction (0614 D3): never enters the cloud cascade |
 //! | Bridge CLI spawn | Not HTTP policy; allowlist (M2) |
 //!
 //! Under Forbidden: zero cloud on complete*, provider chain Local-only,

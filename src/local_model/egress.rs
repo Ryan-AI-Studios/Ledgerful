@@ -11,6 +11,11 @@
 //! test builds additionally map hosts registered with
 //! `crate::test_support::provider_origins::TestProviderOrigins` to loopback.
 //!
+//! Loopback-only callers (the commit-msg hook's intent drafter, 0614 D3) use
+//! [`authorize_loopback`] instead: offline flag, then a verified loopback URL,
+//! then one agent with a static loopback resolver (no DNS), no redirects, no
+//! proxy and a single absolute deadline.
+//!
 //! `model_egress_structurally_pinned` (client tests) fails if a model agent or
 //! socket probe is built anywhere else.
 
@@ -157,4 +162,121 @@ pub(crate) fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
 /// ureq resolver for model agents (system resolver; test hosts in test builds).
 pub(crate) fn resolver() -> impl ureq::Resolver + 'static {
     resolve as fn(&str) -> io::Result<Vec<SocketAddr>>
+}
+
+// ---------------------------------------------------------------------------
+// Loopback-only destinations (0614 D3: commit-msg hook intent drafting)
+// ---------------------------------------------------------------------------
+
+/// Why a destination is not usable by a loopback-only caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopbackRefusal {
+    /// `LEDGERFUL_NO_NETWORK` is truthy.
+    Offline,
+    /// The URL does not name a verified loopback host (or is malformed or
+    /// carries userinfo).
+    NotLoopback,
+    /// The host is loopback but the scheme is not plain `http`.
+    NotPlainHttp,
+}
+
+/// True when `host` is a verified loopback host: an IPv4 literal in
+/// `127.0.0.0/8`, the IPv6 literal `::1`, or the name `localhost`
+/// (ASCII case-insensitive, no trailing dot). IPv4-mapped IPv6
+/// (`::ffff:127.0.0.1`), `localhost.` and every other name are not.
+pub(crate) fn classify_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => *ip == std::net::Ipv6Addr::LOCALHOST,
+        url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+/// Parse `url` and accept it only as a plain `http://` URL without userinfo
+/// whose host passes [`classify_loopback_host`]. A loopback host with any
+/// other scheme (including `https`) is [`LoopbackRefusal::NotPlainHttp`]:
+/// TLS to this machine adds no protection, and ureq's TLS handshake cannot be
+/// held to the caller's single absolute deadline. Never resolves a name.
+pub(crate) fn verified_loopback_url(url: &str) -> Result<url::Url, LoopbackRefusal> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| LoopbackRefusal::NotLoopback)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(LoopbackRefusal::NotLoopback);
+    }
+    match parsed.host() {
+        Some(host) if classify_loopback_host(&host) => {}
+        _ => return Err(LoopbackRefusal::NotLoopback),
+    }
+    if parsed.scheme() != "http" {
+        return Err(LoopbackRefusal::NotPlainHttp);
+    }
+    Ok(parsed)
+}
+
+/// Static resolver for loopback-only agents. A loopback IP literal resolves to
+/// itself; `localhost` resolves to `127.0.0.1` then `[::1]`; anything else is
+/// an error. The system resolver is never called, so no DNS lookup happens.
+pub(crate) fn loopback_resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    let not_loopback =
+        || io::Error::new(io::ErrorKind::InvalidInput, "not a loopback host (no DNS)");
+    let (host, port) = netloc.rsplit_once(':').ok_or_else(not_loopback)?;
+    let port: u16 = port.parse().map_err(|_| not_loopback())?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(vec![
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+        ]);
+    }
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    match literal.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_loopback() => Ok(vec![SocketAddr::from((ip, port))]),
+        Ok(std::net::IpAddr::V6(ip)) if ip == std::net::Ipv6Addr::LOCALHOST => {
+            Ok(vec![SocketAddr::from((ip, port))])
+        }
+        _ => Err(not_loopback()),
+    }
+}
+
+/// ureq resolver for loopback-only agents ([`loopback_resolve`]).
+pub(crate) fn loopback_resolver() -> impl ureq::Resolver + 'static {
+    loopback_resolve as fn(&str) -> io::Result<Vec<SocketAddr>>
+}
+
+/// A destination that passed [`authorize_loopback`]. Private field: the only
+/// way to get a loopback deadline agent.
+#[derive(Debug)]
+pub(crate) struct AuthorizedLoopback {
+    _private: (),
+}
+
+/// Gate a loopback-only destination: offline flag first, then loopback
+/// classification (plain `http` only). No DNS, no TCP.
+pub(crate) fn authorize_loopback(url: &str) -> Result<AuthorizedLoopback, LoopbackRefusal> {
+    if check_offline().is_err() {
+        return Err(LoopbackRefusal::Offline);
+    }
+    verified_loopback_url(url)?;
+    Ok(AuthorizedLoopback { _private: () })
+}
+
+impl AuthorizedLoopback {
+    /// Single-use agent bounded by one absolute deadline: static loopback
+    /// resolver, no redirects, no proxy, and `remaining` as both the connect
+    /// timeout (ureq's 30 s default connect timeout would otherwise override
+    /// the overall deadline for connect) and the overall timeout. For plain
+    /// http, ureq sets the socket write timeout from that deadline at connect
+    /// and re-derives read timeouts from it for headers and body; callers keep
+    /// the request small enough to fit the socket send buffer, so a peer that
+    /// never reads cannot block the write.
+    pub(crate) fn loopback_deadline_agent(&self, remaining: Duration) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .resolver(loopback_resolver())
+            .redirects(0)
+            .try_proxy_from_env(false)
+            .timeout_connect(remaining)
+            .timeout(remaining)
+            .build()
+    }
 }

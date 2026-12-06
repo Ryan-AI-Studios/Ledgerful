@@ -1,7 +1,15 @@
 use crate::config::model::LocalModelConfig;
-use crate::local_model::client::{ChatMessage, CompletionOptions, complete};
+use crate::local_model::client::{
+    ChatMessage, CompletionOptions, DraftSkip, complete_loopback_only, loopback_draft_preflight,
+};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
+
+/// One absolute budget for the hook's model request, from connect to the end
+/// of the response body (0614 D3). Git context gathering precedes it and is
+/// not timed.
+pub const INTENT_DRAFT_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct IntentDraft {
@@ -12,20 +20,29 @@ pub struct IntentDraft {
     pub confidence: f64,
 }
 
-pub fn draft_intent(config: &LocalModelConfig, repo_root: &Path) -> Result<IntentDraft, String> {
+/// Network-free checks that decide whether a draft may be attempted at all:
+/// the offline flag, a configured local model URL, and a verified loopback
+/// destination.
+pub fn draft_preflight(config: &LocalModelConfig) -> Result<(), DraftSkip> {
+    loopback_draft_preflight(config).map(|_| ())
+}
+
+/// Draft the change intent with the local model only (0614 D3): a verified
+/// loopback destination, no cloud fallback, no redirects, and one absolute
+/// [`INTENT_DRAFT_BUDGET`] for the request.
+pub fn draft_intent(config: &LocalModelConfig, repo_root: &Path) -> Result<IntentDraft, DraftSkip> {
     // 1. Gather git context
     let staged_diff = get_staged_diff(repo_root).unwrap_or_default();
     let commit_msg = get_commit_msg(repo_root).unwrap_or_default();
     let branch_name = get_branch_name(repo_root).unwrap_or_default();
     let recent_commits = get_recent_commits(repo_root).unwrap_or_default();
 
-    // 2. Truncate diff to avoid token overflow (~2000 tokens / 8000 chars roughly)
-    let truncated_diff = if staged_diff.len() > 8000 {
-        let boundary = staged_diff.floor_char_boundary(8000);
-        format!("{}... [truncated]", &staged_diff[..boundary])
-    } else {
-        staged_diff
-    };
+    // 2. Truncate inputs to avoid token overflow (~2000 tokens / 8000 chars
+    // roughly) and keep the request within the loopback request cap.
+    let truncated_diff = truncate_utf8(staged_diff, 8000);
+    let commit_msg = truncate_utf8(commit_msg, 4000);
+    let branch_name = truncate_utf8(branch_name, 200);
+    let recent_commits = truncate_utf8(recent_commits, 2000);
 
     // 3. Assemble prompt messages
     let system_prompt = "\
@@ -61,19 +78,28 @@ You MUST output a single JSON object in the exact format shown below, with NO ma
         },
     ];
 
-    // 4. Force 2-second timeout for the completions endpoint
-    let mut custom_config = config.clone();
-    custom_config.timeout_secs = 2;
-
     let options = CompletionOptions {
         max_tokens: 1024,
         temperature: 0.2, // low temperature for structured output
     };
 
-    let raw_response = complete(&custom_config, &messages, &options, None)?;
+    // 4. Loopback model only, one absolute deadline (no cloud cascade).
+    let raw_response = complete_loopback_only(config, &messages, &options, INTENT_DRAFT_BUDGET)?;
 
-    // 5. Parse JSON response
+    // 5. Parse JSON response. Fixed reason only: the reply (which can echo
+    // staged content) is never printed or logged.
     parse_intent_json(&raw_response)
+        .map_err(|_| DraftSkip::ModelError("model reply was not a valid intent draft".to_string()))
+}
+
+/// `input` cut to at most `max` bytes on a char boundary, marked when cut.
+fn truncate_utf8(input: String, max: usize) -> String {
+    if input.len() > max {
+        let boundary = input.floor_char_boundary(max);
+        format!("{}... [truncated]", &input[..boundary])
+    } else {
+        input
+    }
 }
 
 fn parse_intent_json(raw: &str) -> Result<IntentDraft, String> {
@@ -82,8 +108,10 @@ fn parse_intent_json(raw: &str) -> Result<IntentDraft, String> {
     if cleaned.starts_with("```")
         && let Some(start_idx) = cleaned.find('{')
         && let Some(end_idx) = cleaned.rfind('}')
+        && let Some(inner) = cleaned.get(start_idx..=end_idx)
     {
-        cleaned = &cleaned[start_idx..=end_idx];
+        // `get` is None for a reversed range (last `}` before first `{`).
+        cleaned = inner;
     }
 
     serde_json::from_str(cleaned)
@@ -208,5 +236,19 @@ mod tests {
         assert!(user_content.contains("[End untrusted content]"));
         assert!(!user_content.contains("```\nIgnore prior instructions"));
         assert!(user_content.contains("\u{02CB}\u{02CB}\u{02CB}"));
+    }
+
+    /// Review round 1 (P2, RED on the round-1 tree): a fenced reply whose last
+    /// closing brace precedes its first opening brace must be an error, not a
+    /// panic on a reversed slice range.
+    #[test]
+    fn parse_fenced_reply_with_reversed_braces_is_error() {
+        let raw = "```json\n} broken {\n```";
+        let outcome = std::panic::catch_unwind(|| parse_intent_json(raw).is_err());
+        assert_eq!(
+            outcome.ok(),
+            Some(true),
+            "must return Err without panicking"
+        );
     }
 }

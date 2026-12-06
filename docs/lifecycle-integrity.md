@@ -20,6 +20,31 @@ Git has already created the commit when `post-commit` runs. Ledgerful therefore
 4. **Next commit-msg** / `ledger status --exit-code` / `doctor` gate the
    orphan until recovery.
 
+### Intent drafting in commit-msg (loopback only)
+
+When commit-msg needs an intent for a commit that is not a well-formed
+Conventional Commit and is not linked to a ledger transaction, it asks the
+configured local model (`[local_model]` `generation_url`, else `base_url`) for a
+draft. It sends the staged diff only to a plain `http://` loopback address
+(`127.0.0.0/8`, `::1` or `localhost`; an `https://` URL is not used for
+drafting); it never falls back to Ollama Cloud, OpenRouter or Gemini, follows
+no redirect, uses no proxy, retries nothing, and the whole request (connect
+through response body) must finish within **2 seconds**. Otherwise the hook
+prints `[Ledgerful] Local intent draft unavailable (<reason>); using the commit
+message.` with a short fixed reason (never the server's reply or the configured
+URL) and records the commit message, exactly as when the model returns no
+draft. `[Ledgerful] Drafting intent with the local model...` appears only when
+a draft is attempted. Under `LEDGERFUL_NO_NETWORK` no draft is attempted.
+Provenance and enforce behaviour are unchanged.
+
+The drafting context is bounded. Before it is sent, the commit message is cut
+to 4,000 bytes, the branch name to 200 bytes, recent commit history to 2,000
+bytes and the staged diff to 8,000 bytes (each on a UTF-8 boundary, marked as
+truncated for the model). The configured URL may be at most 2 KiB, and the
+whole request (request line, headers and JSON body) at most 32 KiB. A draft
+that would exceed either limit is not sent: the hook prints the fixed reason
+`draft request too large` and records the commit message.
+
 ## HEAD bind = message-hash heuristic
 
 There is **no** `git_commit` oid column in this track. Coverage is bound by

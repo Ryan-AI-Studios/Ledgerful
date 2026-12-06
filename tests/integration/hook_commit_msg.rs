@@ -591,7 +591,7 @@ fn provenance_sot_already_committed_skips_intent_draft() {
         "expected Provenance SoT already-committed line, got:\n{combined}"
     );
     assert!(
-        !combined.contains("Drafting change intent via local LLM"),
+        !combined.contains("Drafting intent with the local model"),
         "must not draft LLM intent on AlreadyCommitted:\n{combined}"
     );
 
@@ -715,7 +715,7 @@ fn provenance_sot_link_pending_single_open() {
         "expected LinkPending SoT line, got:\n{combined}"
     );
     assert!(
-        !combined.contains("Drafting change intent via local LLM"),
+        !combined.contains("Drafting intent with the local model"),
         "must not draft LLM on LinkPending:\n{combined}"
     );
 

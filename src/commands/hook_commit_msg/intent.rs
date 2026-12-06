@@ -5,7 +5,7 @@ use super::helpers::{
 use super::record::{
     RecordEnforceSkippedArgs, SilentRecordArgs, record_enforce_skipped, silently_record_ledger,
 };
-use crate::ai::intent_drafter::draft_intent;
+use crate::ai::intent_drafter::{IntentDraft, draft_intent, draft_preflight};
 use crate::config::model::Config;
 use crate::state::layout::Layout;
 use crate::ui::intent_tui::{IntentState, run_tui};
@@ -132,21 +132,31 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
         confidence = 1.0;
         conventional_bypass = true;
     } else {
-        tracing::info!(target: "cli_summary", "[Ledgerful] Drafting change intent via local LLM...");
-
-        let spinner = if is_terminal && !env_no_tui {
-            Some(crate::ui::spinner::Spinner::new(
-                "Drafting change intent via local LLM...",
-            ))
-        } else {
-            None
-        };
-
-        let draft = draft_intent(&config.local_model, repo_root).unwrap_or_default();
-
-        if let Some(s) = spinner {
-            s.finish();
-        }
+        // 0614 D3: draft only with a verified loopback model. Announce an
+        // attempt only when one is made; otherwise say why and fall back to
+        // the commit message.
+        let attempt = draft_preflight(&config.local_model).and_then(|()| {
+            tracing::info!(target: "cli_summary", "[Ledgerful] Drafting intent with the local model...");
+            let spinner = if is_terminal && !env_no_tui {
+                Some(crate::ui::spinner::Spinner::new(
+                    "Drafting intent with the local model...",
+                ))
+            } else {
+                None
+            };
+            let result = draft_intent(&config.local_model, repo_root);
+            if let Some(s) = spinner {
+                s.finish();
+            }
+            result
+        });
+        let draft = attempt.unwrap_or_else(|skip| {
+            tracing::info!(
+                target: "cli_summary",
+                "[Ledgerful] Local intent draft unavailable ({skip}); using the commit message."
+            );
+            IntentDraft::default()
+        });
 
         // Fill defaults from git if LLM returned empty
         drafted_what = if draft.what.is_empty() {
