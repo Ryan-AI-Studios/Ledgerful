@@ -395,6 +395,7 @@ fn format_embedding_partial_config_is_not_configured_failure() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn format_embedding_unreachable_url_one_attempt_optional_finding() {
     use crate::config::model::LocalModelConfig;
     use crate::semantic::BackendStatus;
@@ -613,6 +614,7 @@ fn graph_current_status_is_not_a_finding() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn format_active_ask_backend_prefers_gemini_when_configured() {
     let mut config = crate::config::model::Config::default();
     config.gemini.api_key = Some("AIzaTestKey".to_string());
@@ -625,6 +627,7 @@ fn format_active_ask_backend_prefers_gemini_when_configured() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn format_active_ask_backend_prefers_local_when_configured() {
     let mut config = crate::config::model::Config::default();
     config.local_model.base_url = "http://127.0.0.1:8081".to_string();
@@ -648,6 +651,7 @@ fn format_active_ask_backend_uses_generation_url_host() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn parse_url_host_extracts_host_from_http_and_https() {
     assert_eq!(
         parse_url_host("http://127.0.0.1:8081/v1"),

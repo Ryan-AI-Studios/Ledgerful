@@ -1830,6 +1830,7 @@ fn change_context_permission_denied_omits_index_refresh() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn change_context_embeddings_orphans_are_stale_content_hash() {
     use crate::config::model::LocalModelConfig;
     use crate::index::surface_freshness::{SurfaceFreshnessSource, SurfaceFreshnessStatus};
@@ -1899,6 +1900,7 @@ fn change_context_embeddings_orphans_are_stale_content_hash() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn change_context_embeddings_edited_file_is_stale_content_hash() {
     use crate::config::model::LocalModelConfig;
     use crate::index::surface_freshness::{SurfaceFreshnessSource, SurfaceFreshnessStatus};

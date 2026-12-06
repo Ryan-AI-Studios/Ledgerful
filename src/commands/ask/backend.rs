@@ -206,7 +206,7 @@ pub fn resolve_provider_entries(
                         model: env_reader("OPENROUTER_MODEL"),
                         timeout_secs: None,
                         api_key_env: Some("OPENROUTER_API_KEY".to_string()),
-                        base_url: Some("https://openrouter.ai/api/v1".to_string()),
+                        base_url: Some(crate::local_model::client::openrouter_default_base()),
                     },
                 };
                 entries.insert(0, default_entry);

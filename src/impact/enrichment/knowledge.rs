@@ -154,6 +154,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn enrich_skips_when_doc_chunks_empty() {
         let mut conn = Connection::open_in_memory().unwrap();
         get_migrations().to_latest(&mut conn).unwrap();

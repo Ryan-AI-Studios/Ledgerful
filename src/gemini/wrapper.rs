@@ -11,7 +11,6 @@ use std::time::Duration;
 /// Default Gemini request timeout when CLI `--timeout` is omitted and
 /// `config.gemini.timeout_secs` is unset (starter ships 120).
 pub const DEFAULT_GEMINI_TIMEOUT_SECS: u64 = 120;
-const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const MAX_RETRIES: u32 = 3;
 
 pub fn run_query(
@@ -21,6 +20,8 @@ pub fn run_query(
     model: &str,
     api_key: Option<&str>,
 ) -> Result<()> {
+    // 0614 D2: refuse before resolving a key or touching the network.
+    crate::local_model::egress::check_offline().map_err(|refusal| miette::miette!("{refusal}"))?;
     let key = resolve_api_key(api_key)?;
     let timeout = timeout_secs.unwrap_or(DEFAULT_GEMINI_TIMEOUT_SECS);
 
@@ -87,7 +88,7 @@ fn call_with_retry(
     timeout_secs: u64,
     pb: &ProgressBar,
 ) -> Result<String> {
-    let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
+    let url = format!("{}/{model}:generateContent", crate::gemini::api_base());
 
     let body = serde_json::json!({
         "system_instruction": {
@@ -99,11 +100,16 @@ fn call_with_retry(
         }]
     });
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(timeout_secs))
-        .timeout_write(Duration::from_secs(30))
-        .build();
+    let agent = crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
+        url: &url,
+        label: "Gemini",
+    })
+    .map_err(|refusal| miette::miette!("{refusal}"))?
+    .agent(crate::local_model::egress::ModelTimeouts {
+        connect: Some(Duration::from_secs(5)),
+        read: Some(Duration::from_secs(timeout_secs)),
+        write: Some(Duration::from_secs(30)),
+    });
 
     let mut delay = Duration::from_secs(2);
 
@@ -341,5 +347,79 @@ mod tests {
         fs::write(&env_path, "GEMINI_API_KEY=\n").unwrap();
 
         assert_eq!(read_env_key(&env_path), None);
+    }
+}
+
+/// 0614 PR-1 (D2): the Gemini wrapper under `LEDGERFUL_NO_NETWORK`.
+#[cfg(test)]
+mod no_network_d2_tests {
+    use super::run_query;
+    use crate::test_support::conn_probe::ConnProbe;
+    use crate::test_support::provider_origins::TestProviderOrigins;
+    use crate::util::network::NO_NETWORK_ENV;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    /// DoD-4 (RED): `run_query` opens no connection and fails with the D2 text.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_blocks_run_query() {
+        let gemini = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new()
+            .gemini(&format!("{}/v1beta/models", gemini.url()))
+            .openrouter(&format!("{}/api/v1", gemini.url()));
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+
+        let result = run_query(
+            "system",
+            "user",
+            Some(5),
+            "gemini-test",
+            Some("test-gemini-key-not-real"),
+        );
+        assert_eq!(
+            gemini.accepts(),
+            0,
+            "run_query connected under LEDGERFUL_NO_NETWORK: {result:?}"
+        );
+        let err = result.err().map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some(
+                "cloud_policy_forbidden: Model network access is disabled by LEDGERFUL_NO_NETWORK."
+            )
+        );
+    }
+
+    /// Review R1 (P3) positive control: with the flag unset, `run_query`
+    /// still reaches the (loopback) Gemini origin and succeeds.
+    #[test]
+    #[serial_test::serial(env)]
+    fn flag_unset_run_query_reaches_listener() {
+        let gemini = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new()
+            .gemini(&format!("{}/v1beta/models", gemini.url()))
+            .openrouter(&format!("{}/api/v1", gemini.url()));
+        let _flag = TempEnv::remove(NO_NETWORK_ENV);
+        let _policy = TempEnv::remove(crate::local_model::cloud_policy::CLOUD_POLICY_ENV);
+
+        let result = run_query(
+            "system",
+            "user",
+            Some(5),
+            "gemini-test",
+            Some("test-gemini-key-not-real"),
+        );
+        assert!(
+            gemini.accepts() >= 1,
+            "flag unset: run_query must reach the listener: {result:?}"
+        );
+        assert!(result.is_ok(), "flag unset: run_query failed: {result:?}");
     }
 }

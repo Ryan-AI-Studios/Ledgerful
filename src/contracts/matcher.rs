@@ -232,6 +232,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn match_changed_files_empty_endpoints_returns_empty() {
         let conn = setup_db();
         // Don't seed any endpoints
@@ -251,6 +252,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn match_changed_files_empty_changed_list_returns_empty() {
         let conn = setup_db();
         seed_endpoints(&conn);
@@ -270,6 +272,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn matched_when_file_embeddings_present() {
         let conn = setup_db();
         seed_endpoints(&conn);
@@ -322,6 +325,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn skipped_when_file_embedding_missing() {
         let conn = setup_db();
         seed_endpoints(&conn);
@@ -342,6 +346,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn no_embedding_generated_during_matching() {
         let conn = setup_db();
         seed_endpoints(&conn);

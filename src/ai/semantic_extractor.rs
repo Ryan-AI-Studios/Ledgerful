@@ -354,6 +354,13 @@ impl SemanticExtractor {
         let mut attempt = 0;
         let mut current_chunk = escape_code_chunk(chunk);
 
+        // 0614 D2: the offline refusal is final — no attempt, no retry. Typed
+        // check, not an error-string match: a policy-wrapped local failure
+        // (`LEDGERFUL_CLOUD_POLICY=forbidden`) keeps the retry loop below.
+        if let Err(refusal) = crate::local_model::egress::check_offline() {
+            return Err(format!("LLM extraction skipped: {refusal}"));
+        }
+
         while attempt < self.config.max_retries {
             attempt += 1;
             let prompt = format!("{}{}\n```", EXTRACTION_PROMPT, current_chunk);
@@ -968,6 +975,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn parse_accepts_valid_response() {
         let response = serde_json::to_string(&LlmResponse {
             nodes: vec![LlmNode {
@@ -992,5 +1000,114 @@ mod tests {
             warnings.is_empty(),
             "known category/relation should not warn"
         );
+    }
+}
+
+/// 0614 review R1 (P2): extraction fail-fast is limited to the D2 offline
+/// refusal; a policy-wrapped local 503 keeps the base retry behaviour.
+#[cfg(test)]
+mod no_network_d2_tests {
+    use super::*;
+    use crate::test_support::provider_origins::TestProviderOrigins;
+    use httpmock::prelude::*;
+    use serial_test::serial;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    fn local_config(base_url: &str) -> LocalModelConfig {
+        LocalModelConfig {
+            base_url: base_url.to_string(),
+            generation_model: "probe-model".to_string(),
+            timeout_secs: 2,
+            ..LocalModelConfig::default()
+        }
+    }
+
+    /// Requests the extractor makes against a local server that always
+    /// answers 503, with `LEDGERFUL_CLOUD_POLICY=forbidden`, a cloud credential
+    /// visible, and the offline flag unset.
+    fn hits_for_503(max_retries: usize) -> (usize, String) {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.any_request();
+            then.status(503).body("busy");
+        });
+        let extractor = SemanticExtractor::new(SemanticExtractorConfig {
+            max_retries,
+            ..SemanticExtractorConfig::default()
+        });
+        let err = extractor
+            .call_llm(
+                Path::new("src/a.rs"),
+                0,
+                "fn a() {}",
+                &local_config(&server.base_url()),
+                &GeminiConfig::default(),
+            )
+            .expect_err("503 must not succeed");
+        (mock.calls(), err)
+    }
+
+    #[test]
+    #[serial(env)]
+    fn policy_forbidden_local_503_keeps_retrying() {
+        let _env = [
+            TempEnv::remove(crate::util::network::NO_NETWORK_ENV),
+            TempEnv::remove("OPENROUTER_API_KEY"),
+            TempEnv::remove("OLLAMA_CLOUD_API_KEY"),
+            TempEnv::set(
+                crate::local_model::cloud_policy::CLOUD_POLICY_ENV,
+                "forbidden",
+            ),
+            TempEnv::set("GEMINI_API_KEY", "test-not-a-key"),
+        ];
+        // Defence in depth: a regression that reached "the cloud" stays local.
+        let _origins = TestProviderOrigins::new()
+            .gemini("http://127.0.0.1:9")
+            .openrouter("http://127.0.0.1:9");
+
+        let (one, err_one) = hits_for_503(1);
+        assert!(
+            err_one.contains(crate::local_model::CLOUD_POLICY_FORBIDDEN_CODE),
+            "fixture must exercise the policy-wrapped 503: {err_one}"
+        );
+        assert!(one >= 1, "local server not reached: {one}");
+        let (two, err_two) = hits_for_503(2);
+        assert_eq!(
+            two,
+            2 * one,
+            "policy-wrapped local 503 must keep the base retry (2 attempts); last error: {err_two}"
+        );
+    }
+
+    #[test]
+    #[serial(env)]
+    fn no_network_extraction_stops_without_retry() {
+        let _env = [
+            TempEnv::set(crate::util::network::NO_NETWORK_ENV, "1"),
+            TempEnv::remove(crate::local_model::cloud_policy::CLOUD_POLICY_ENV),
+        ];
+        let probe = crate::test_support::conn_probe::ConnProbe::serve_model();
+        let extractor = SemanticExtractor::new(SemanticExtractorConfig::default());
+        let err = extractor
+            .call_llm(
+                Path::new("src/a.rs"),
+                0,
+                "fn a() {}",
+                &local_config(&probe.url()),
+                &GeminiConfig::default(),
+            )
+            .expect_err("offline extraction must fail");
+        assert!(
+            err.contains(crate::local_model::MODEL_NETWORK_DISABLED_MSG),
+            "missing D2 reason: {err}"
+        );
+        assert_eq!(probe.accepts(), 0, "offline extraction opened a connection");
     }
 }

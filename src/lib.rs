@@ -37,6 +37,9 @@ pub mod sync;
 #[cfg(test)]
 pub mod tests;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub const BINARY_NAME: &str = "ledgerful";
 
 #[cfg(feature = "export")]

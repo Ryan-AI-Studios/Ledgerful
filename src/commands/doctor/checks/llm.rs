@@ -765,6 +765,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn classified_health_cold_does_not_post() {
         use httpmock::prelude::*;
         let server = MockServer::start();
@@ -787,6 +788,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn classified_health_ready_does_not_post() {
         use httpmock::prelude::*;
         let server = MockServer::start();
@@ -809,6 +811,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn classified_health_401_falls_back_to_completion_ping() {
         use httpmock::prelude::*;
         let server = MockServer::start();
@@ -831,6 +834,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn classified_no_health_falls_back_to_completion_ping() {
         use httpmock::prelude::*;
         let server = MockServer::start();
@@ -853,6 +857,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn classified_tcp_closed_is_unreachable() {
         use super::CompletionReadiness;
         let cfg = crate::config::model::LocalModelConfig {
@@ -868,6 +873,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn classified_health_hung_worker_abandoned_within_deadline() {
         use crate::local_model::client::HealthProbeResult;
         let deadline = std::time::Duration::from_millis(80);
@@ -939,6 +945,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[allow(non_snake_case)] // project test naming: feature__condition__expected
     fn completion_finding_message__url_shaped_cause__sanitize_cause_strips() {
         let raw = "POST http://127.0.0.1:11434/v1/chat/completions \

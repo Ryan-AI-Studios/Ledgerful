@@ -4,7 +4,6 @@ use crate::local_model::client::types::{ChatMessage, CompletionOptions};
 use crate::local_model::cloud_policy::deny_if_forbidden;
 use std::time::Duration;
 
-const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const GEMINI_FAST_MODEL: &str = "gemini-3.1-flash-lite";
 
 /// Effective ureq read timeout for Gemini completions.
@@ -66,7 +65,7 @@ pub fn gemini_complete_unsanitized(
         .or_else(|| config.model.as_deref().filter(|m| !m.is_empty()))
         .unwrap_or(GEMINI_FAST_MODEL);
 
-    let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
+    let url = format!("{}/{model}:generateContent", crate::gemini::api_base());
 
     // Build Gemini request body from messages
     let system_parts: Vec<serde_json::Value> = messages
@@ -99,11 +98,16 @@ pub fn gemini_complete_unsanitized(
     }
 
     let timeout = gemini_read_timeout_secs(config);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(timeout))
-        .timeout_write(Duration::from_secs(30))
-        .build();
+    let agent = crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
+        url: &url,
+        label: "Gemini",
+    })
+    .map_err(|refusal| refusal.to_string())?
+    .agent(crate::local_model::egress::ModelTimeouts {
+        connect: Some(Duration::from_secs(5)),
+        read: Some(Duration::from_secs(timeout)),
+        write: Some(Duration::from_secs(30)),
+    });
 
     let mut last_error = String::new();
     let mut delay = 2u64;

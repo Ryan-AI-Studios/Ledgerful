@@ -314,8 +314,13 @@ fn compute_status(layout: &Layout) -> Result<StatusResponse> {
 
 fn model_reachable(url: Option<&str>) -> bool {
     match url {
+        // 0614 D2: refused (offline) reports not reachable, with no socket.
         Some(u) if !u.is_empty() => {
-            crate::util::network::is_url_reachable(u, std::time::Duration::from_millis(500))
+            crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
+                url: u,
+                label: "Local model server",
+            })
+            .is_ok_and(|target| target.probe(std::time::Duration::from_millis(500)))
         }
         _ => true,
     }
@@ -1712,6 +1717,7 @@ mod tests {
 mod discovery_contract_tests {
     use super::*;
     #[test]
+    #[serial_test::serial(env)]
     fn safe_display_names_and_additive_wire_shape() {
         assert_eq!(safe_discovery_label(Some("Repo 1._-")), "Repo 1._-");
         for name in [
@@ -1755,5 +1761,31 @@ mod discovery_contract_tests {
         })
         .unwrap();
         assert_eq!(legacy, list);
+    }
+}
+
+/// 0614 PR-1 (D2): the web status probe under `LEDGERFUL_NO_NETWORK`.
+#[cfg(test)]
+mod no_network_d2_tests {
+    use super::model_reachable;
+    use crate::test_support::conn_probe::ConnProbe;
+    use crate::util::network::NO_NETWORK_ENV;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    /// DoD-5 (CONTROL): `/status` model probe reports false with zero connections.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_web_model_reachable_zero_connections() {
+        let probe = ConnProbe::serve_model();
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+        assert!(!model_reachable(Some(&probe.url())));
+        assert_eq!(probe.accepts(), 0);
     }
 }

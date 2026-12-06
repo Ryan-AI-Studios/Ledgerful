@@ -21,6 +21,7 @@ fn test_cloud_fallback_env_blank() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn test_cloud_fallback_env_missing() {
     assert!(cloud_fallback_env("DEFINITELY_MISSING_KEY").is_none());
 }
@@ -62,6 +63,9 @@ fn isolate_cloud_env() -> Vec<env_guard::TempEnv> {
         env_guard::TempEnv::remove("OPENROUTER_API_KEY"),
         env_guard::TempEnv::remove("OLLAMA_CLOUD_API_KEY"),
         env_guard::TempEnv::remove(crate::local_model::cloud_policy::CLOUD_POLICY_ENV),
+        env_guard::TempEnv::remove(crate::util::network::NO_NETWORK_ENV),
+        env_guard::TempEnv::remove("OPENROUTER_BASE_URL"),
+        env_guard::TempEnv::remove("OPENROUTER_MODEL"),
     ]
 }
 
@@ -396,6 +400,7 @@ fn complete_empty_url() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn completions_ping_success() {
     let server = MockServer::start();
     server.mock(|when, then| {
@@ -422,6 +427,7 @@ fn completions_ping_transport_failure() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn completions_ping_non_200() {
     let server = MockServer::start();
     server.mock(|when, then| {
@@ -646,6 +652,7 @@ fn complete_strips_ollama_run_prefix_from_cloud_model() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn test_detect_endpoint_kind_openai() {
     assert_eq!(
         detect_endpoint_kind("https://ollama.com"),
@@ -662,6 +669,7 @@ fn test_detect_endpoint_kind_openai() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn test_detect_endpoint_kind_native() {
     assert_eq!(
         detect_endpoint_kind("https://ollama.com/api"),
@@ -696,6 +704,7 @@ fn test_check_base_url_warning_malformed_api_v1() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn test_check_base_url_no_warning_for_valid() {
     assert!(
         check_base_url_warnings("https://ollama.com", EndpointKind::OpenAICompatible).is_none()
@@ -2028,6 +2037,7 @@ fn review_patch_egress_local_arm_stays_raw_by_design() {
 /// Structural pin: Ask's non-Gemini arms reach cloud only through the
 /// sanitizing completion choke point, and sanitize precedes the cloud arms.
 #[test]
+#[serial_test::serial(env)]
 fn review_patch_egress_choke_point_is_structurally_pinned() {
     fn body_of<'a>(src: &'a str, sig: &str) -> &'a str {
         let start = src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
@@ -2083,4 +2093,615 @@ fn review_patch_egress_choke_point_is_structurally_pinned() {
         !cloud_part.contains("&messages,"),
         "no cloud arm may take the raw messages after the sanitize"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 0614 PR-1 (D2): LEDGERFUL_NO_NETWORK is authoritative for model network.
+// Every network assertion counts accepted TCP connections on a loopback
+// ConnProbe. Built-in Gemini/OpenRouter origins are pinned to a loopback sink
+// via TestProviderOrigins so no test can reach a real provider.
+// ---------------------------------------------------------------------------
+
+mod no_network_d2 {
+    use super::*;
+    use crate::test_support::conn_probe::ConnProbe;
+    use crate::test_support::provider_origins::TestProviderOrigins;
+    use crate::util::network::NO_NETWORK_ENV;
+
+    const NO_NETWORK_FORBIDDEN: &str =
+        "cloud_policy_forbidden: Model network access is disabled by LEDGERFUL_NO_NETWORK.";
+    const NO_NETWORK_MSG: &str = "Model network access is disabled by LEDGERFUL_NO_NETWORK.";
+
+    /// Built-in provider origins → `sink` (never the internet).
+    fn loopback_builtins(sink: &ConnProbe) -> TestProviderOrigins {
+        TestProviderOrigins::new()
+            .gemini(&format!("{}/v1beta/models", sink.url()))
+            .openrouter(&format!("{}/api/v1", sink.url()))
+    }
+
+    fn cloud_only_config() -> LocalModelConfig {
+        test_config("")
+    }
+
+    fn ollama_cloud_config(url: &str) -> LocalModelConfig {
+        let mut config = cloud_only_config();
+        config.ollama_cloud_url = Some(url.to_string());
+        config.ollama_cloud_api_key = Some("test-ollama-key-not-real".to_string());
+        config.ollama_cloud_model = Some("model:cloud".to_string());
+        config
+    }
+
+    fn run_complete(config: &LocalModelConfig) -> Result<String, String> {
+        complete(
+            config,
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(5),
+        )
+    }
+
+    /// DoD-3 (RED): the Ollama Cloud arm opens no connection under the flag.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_blocks_ollama_cloud_arm() {
+        let _iso = isolate_cloud_env();
+        let sink = ConnProbe::serve_model();
+        let _origins = loopback_builtins(&sink);
+        let cloud = ConnProbe::serve_model();
+        let config = ollama_cloud_config(&cloud.url());
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+
+        let result = run_complete(&config);
+        assert_eq!(
+            cloud.accepts(),
+            0,
+            "Ollama Cloud arm connected under LEDGERFUL_NO_NETWORK: {result:?}"
+        );
+        assert_eq!(sink.accepts(), 0, "built-in origin connected: {result:?}");
+        assert_eq!(result, Err(NO_NETWORK_FORBIDDEN.to_string()));
+    }
+
+    /// DoD-3 (RED): the OpenRouter arm opens no connection under the flag.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_blocks_openrouter_arm() {
+        let _iso = isolate_cloud_env();
+        let sink = ConnProbe::serve_model();
+        let _origins = loopback_builtins(&sink);
+        let cloud = ConnProbe::serve_model();
+        let _key = TempEnv::set("OPENROUTER_API_KEY", "sk-or-test-not-real");
+        let _base = TempEnv::set("OPENROUTER_BASE_URL", &cloud.url());
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+
+        let result = run_complete(&cloud_only_config());
+        assert_eq!(
+            cloud.accepts(),
+            0,
+            "OpenRouter arm connected under LEDGERFUL_NO_NETWORK: {result:?}"
+        );
+        assert_eq!(sink.accepts(), 0, "built-in origin connected: {result:?}");
+        assert_eq!(result, Err(NO_NETWORK_FORBIDDEN.to_string()));
+    }
+
+    /// DoD-3 (CONTROL): with the flag unset the OpenRouter arm is reached.
+    #[test]
+    #[serial_test::serial(env)]
+    fn flag_unset_openrouter_arm_reaches_listener() {
+        let _iso = isolate_cloud_env();
+        let sink = ConnProbe::serve_model();
+        let _origins = loopback_builtins(&sink);
+        let cloud = ConnProbe::serve_model();
+        let _key = TempEnv::set("OPENROUTER_API_KEY", "sk-or-test-not-real");
+        let _base = TempEnv::set("OPENROUTER_BASE_URL", &cloud.url());
+
+        let result = run_complete(&cloud_only_config());
+        assert!(
+            cloud.accepts() >= 1,
+            "OpenRouter arm not reached: {result:?}"
+        );
+        assert_eq!(result.as_deref(), Ok("probe-ok"));
+    }
+
+    /// DoD-3 (RED): the Gemini cascade arm opens no connection under the flag.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_blocks_gemini_fallback_arm() {
+        let _iso = isolate_cloud_env();
+        let gemini = ConnProbe::serve_model();
+        let _origins = loopback_builtins(&gemini);
+        let _key = TempEnv::set("GEMINI_API_KEY", "test-gemini-key-not-real");
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+
+        let result = run_complete(&cloud_only_config());
+        assert_eq!(
+            gemini.accepts(),
+            0,
+            "Gemini arm connected under LEDGERFUL_NO_NETWORK: {result:?}"
+        );
+        assert_eq!(result, Err(NO_NETWORK_FORBIDDEN.to_string()));
+    }
+
+    /// DoD-4 (RED): direct `gemini_complete` opens no connection under the flag.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_blocks_direct_gemini_complete() {
+        let _iso = isolate_cloud_env();
+        let gemini = ConnProbe::serve_model();
+        let _origins = loopback_builtins(&gemini);
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+        let config = crate::config::model::GeminiConfig {
+            api_key: Some("test-gemini-key-not-real".to_string()),
+            timeout_secs: Some(5),
+            ..Default::default()
+        };
+
+        let result = gemini_complete(&config, &test_messages(), &CompletionOptions::default());
+        assert_eq!(
+            gemini.accepts(),
+            0,
+            "direct Gemini connected under LEDGERFUL_NO_NETWORK: {result:?}"
+        );
+        assert_eq!(result, Err(NO_NETWORK_FORBIDDEN.to_string()));
+    }
+
+    /// DoD-5 (RED on message): a loopback local arm names the flag, not "unreachable".
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_local_arm_reports_reason() {
+        let _iso = isolate_cloud_env();
+        let local = ConnProbe::serve_model();
+        let config = test_config(&local.url());
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+
+        let result = run_complete(&config);
+        assert_eq!(local.accepts(), 0, "local arm connected: {result:?}");
+        assert_eq!(result, Err(NO_NETWORK_FORBIDDEN.to_string()));
+    }
+
+    /// DoD-5 (RED on message): the completion ping names the flag.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_ping_reports_reason() {
+        let _iso = isolate_cloud_env();
+        let local = ConnProbe::serve_model();
+        let config = test_config(&local.url());
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+
+        let result = ping_completions(&config);
+        assert_eq!(local.accepts(), 0, "ping connected: {result:?}");
+        assert_eq!(result, Err(NO_NETWORK_FORBIDDEN.to_string()));
+    }
+
+    /// DoD-5 (RED): doctor's `/health` probe opens no socket under the flag.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_health_probe_opens_no_socket() {
+        let _iso = isolate_cloud_env();
+        let local = ConnProbe::serve(r#"{"status":"ok","model_loaded":true}"#);
+        let config = test_config(&local.url());
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+
+        let result = probe_generation_health(&config);
+        assert_eq!(local.accepts(), 0, "/health probe connected: {result:?}");
+        assert_eq!(
+            result,
+            HealthProbeResult::Unreachable {
+                detail: NO_NETWORK_MSG.to_string()
+            }
+        );
+    }
+
+    /// DoD-5 (CONTROL): with the flag unset `/health` is probed.
+    #[test]
+    #[serial_test::serial(env)]
+    fn flag_unset_health_reaches_listener() {
+        let _iso = isolate_cloud_env();
+        let local = ConnProbe::serve(r#"{"status":"ok","model_loaded":true}"#);
+        let config = test_config(&local.url());
+
+        let result = probe_generation_health(&config);
+        assert!(local.accepts() >= 1, "/health not probed: {result:?}");
+        assert!(
+            matches!(result, HealthProbeResult::Ready { .. }),
+            "expected Ready, got {result:?}"
+        );
+    }
+
+    /// DoD-5 / D2 acceptance (RED on message): a remote URL labelled local is
+    /// never resolved or connected under the flag.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_remote_url_labelled_local_zero_connections() {
+        let _iso = isolate_cloud_env();
+        let remote = ConnProbe::serve_model();
+        let _origins = loopback_builtins(&remote).with_test_resolver("model.test");
+        let config = test_config(&format!("http://model.test:{}", remote.port()));
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+
+        let result = run_complete(&config);
+        assert_eq!(
+            remote.accepts(),
+            0,
+            "remote-labelled-local connected: {result:?}"
+        );
+        assert_eq!(result, Err(NO_NETWORK_FORBIDDEN.to_string()));
+    }
+
+    /// DoD-5 (CONTROL twin): with the flag unset the remote URL labelled local
+    /// is reached through the test resolver.
+    #[test]
+    #[serial_test::serial(env)]
+    fn flag_unset_remote_labelled_local_reaches_listener() {
+        let _iso = isolate_cloud_env();
+        let remote = ConnProbe::serve_model();
+        let _origins = loopback_builtins(&remote).with_test_resolver("model.test");
+        let config = test_config(&format!("http://model.test:{}", remote.port()));
+
+        let result = run_complete(&config);
+        assert!(remote.accepts() >= 1, "remote URL not reached: {result:?}");
+        assert_eq!(result.as_deref(), Ok("probe-ok"));
+    }
+
+    /// Structural-pin rules for one production source text (`rel` is the path
+    /// under `src/`, `/`-separated). Patterns are assembled so this file never
+    /// matches itself.
+    fn egress_pin_violations(rel: &str, prod: &str) -> Vec<String> {
+        let u = "ureq::";
+        let agent_patterns = [
+            format!("{u}AgentBuilder::new"),
+            format!("{u}builder"),
+            format!("{u}agent"),
+            format!("{u}get("),
+            format!("{u}post("),
+            format!("{u}request"),
+            format!("{u}Agent::new"),
+        ];
+        let agent_allow = [
+            "local_model/egress.rs",
+            // Non-model egress (spec §2.6; out of D2 scope).
+            "commands/doctor/binary_latest.rs",
+            "commands/release/pins/fetch.rs",
+            "commands/review.rs",
+            "commands/update/binary.rs",
+            "commands/usage.rs",
+            "observability/prometheus.rs",
+            // HTTP-call detector string literals, not calls.
+            "coverage/services.rs",
+        ];
+        let probe_patterns = [
+            format!("is_url_{}(", "reachable"),
+            format!("is_host_port_{}(", "reachable"),
+            format!("connect_{}(", "any"),
+            format!("TcpStream::{}", "connect"),
+        ];
+        let probe_allow = ["util/network.rs", "local_model/egress.rs"];
+        // Imported / bare forms (review R1 P3): word tokens, so a `use`
+        // import followed by a bare call is still caught.
+        let bare_agent_words = [
+            format!("Agent{}::new", "Builder"),
+            format!("Agent{}", "::new"),
+        ];
+        let socket_words = [format!("Tcp{}", "Stream"), format!("to_socket_{}", "addrs")];
+        // Server-side sockets (local viz/web servers), not model egress.
+        let socket_allow = [
+            "util/network.rs",
+            "local_model/egress.rs",
+            "commands/viz_server.rs",
+        ];
+        let import_crates = [format!("u{}", "req"), format!("req{}", "west")];
+        let reqwest_pattern = format!("{}::", "reqwest");
+        let reqwest_allow = [
+            "commands/web/server/middleware.rs",
+            "commands/web/server/startup.rs",
+            "coverage/services.rs",
+        ];
+
+        let mut violations = Vec::new();
+        for line in prod.lines() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            for pat in &agent_patterns {
+                if code.contains(pat.as_str()) && !agent_allow.contains(&rel) {
+                    violations.push(format!("{rel}: {pat} — {}", code.trim()));
+                }
+            }
+            for pat in &probe_patterns {
+                if code.contains(pat.as_str()) && !probe_allow.contains(&rel) {
+                    violations.push(format!("{rel}: {pat} — {}", code.trim()));
+                }
+            }
+            if code.contains(reqwest_pattern.as_str()) && !reqwest_allow.contains(&rel) {
+                violations.push(format!("{rel}: {reqwest_pattern} — {}", code.trim()));
+            }
+            for word in &bare_agent_words {
+                if has_word(code, word) && !agent_allow.contains(&rel) {
+                    violations.push(format!("{rel}: {word} — {}", code.trim()));
+                }
+            }
+            for word in &socket_words {
+                if has_word(code, word) && !socket_allow.contains(&rel) {
+                    violations.push(format!("{rel}: {word} — {}", code.trim()));
+                }
+            }
+            if is_use_line(code) {
+                for krate in &import_crates {
+                    let allow: &[&str] = if krate.starts_with('u') {
+                        &agent_allow
+                    } else {
+                        &reqwest_allow
+                    };
+                    if has_word(code, krate) && !allow.contains(&rel) {
+                        violations.push(format!("{rel}: use {krate} — {}", code.trim()));
+                    }
+                }
+            }
+        }
+        violations
+    }
+
+    /// Production text of a source file, using Rust-aware boundaries: the file
+    /// is parsed with `syn`, and the source lines of every item carrying
+    /// `#[cfg(test)]` (recursively inside inline modules) are blanked; line
+    /// numbers are preserved. `Err` when the file does not parse (fail closed).
+    fn production_text(src: &str) -> Result<String, String> {
+        let file = syn::parse_file(src).map_err(|e| e.to_string())?;
+        let mut spans = Vec::new();
+        collect_cfg_test_spans(&file.items, &mut spans);
+        let blanked: Vec<&str> = src
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let n = i + 1;
+                if spans.iter().any(|&(a, b)| a <= n && n <= b) {
+                    ""
+                } else {
+                    line
+                }
+            })
+            .collect();
+        Ok(blanked.join("\n"))
+    }
+
+    /// 1-based inclusive line spans of `#[cfg(test)]` items, recursing into
+    /// non-test inline modules.
+    fn collect_cfg_test_spans(items: &[syn::Item], spans: &mut Vec<(usize, usize)>) {
+        use syn::spanned::Spanned;
+        for item in items {
+            let attrs: &[syn::Attribute] = match item {
+                syn::Item::Const(i) => &i.attrs,
+                syn::Item::Enum(i) => &i.attrs,
+                syn::Item::ExternCrate(i) => &i.attrs,
+                syn::Item::Fn(i) => &i.attrs,
+                syn::Item::ForeignMod(i) => &i.attrs,
+                syn::Item::Impl(i) => &i.attrs,
+                syn::Item::Macro(i) => &i.attrs,
+                syn::Item::Mod(i) => &i.attrs,
+                syn::Item::Static(i) => &i.attrs,
+                syn::Item::Struct(i) => &i.attrs,
+                syn::Item::Trait(i) => &i.attrs,
+                syn::Item::TraitAlias(i) => &i.attrs,
+                syn::Item::Type(i) => &i.attrs,
+                syn::Item::Union(i) => &i.attrs,
+                syn::Item::Use(i) => &i.attrs,
+                _ => &[],
+            };
+            if attrs.iter().any(is_cfg_test) {
+                let span = item.span();
+                spans.push((span.start().line, span.end().line));
+            } else if let syn::Item::Mod(m) = item
+                && let Some((_, inner)) = &m.content
+            {
+                collect_cfg_test_spans(inner, spans);
+            }
+        }
+    }
+
+    /// Exactly `#[cfg(test)]` (conservative: other cfgs stay scanned).
+    fn is_cfg_test(attr: &syn::Attribute) -> bool {
+        attr.path().is_ident("cfg")
+            && attr
+                .meta
+                .require_list()
+                .is_ok_and(|list| list.tokens.to_string().trim() == "test")
+    }
+
+    /// Pin one source file: its violations, or `Err` when the file cannot be
+    /// scanned (fail closed).
+    fn pin_file(rel: &str, src: &str) -> Result<Vec<String>, String> {
+        Ok(egress_pin_violations(rel, &production_text(src)?))
+    }
+
+    /// `word` occurs in `code` with no identifier character on either side.
+    fn has_word(code: &str, word: &str) -> bool {
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        code.match_indices(word).any(|(i, _)| {
+            let before = code[..i].chars().next_back();
+            let after = code[i + word.len()..].chars().next();
+            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+        })
+    }
+
+    /// A `use` declaration line (any visibility).
+    fn is_use_line(code: &str) -> bool {
+        let rest = code
+            .strip_prefix("pub(crate) ")
+            .or_else(|| code.strip_prefix("pub(super) "))
+            .or_else(|| code.strip_prefix("pub "))
+            .unwrap_or(code);
+        rest.starts_with("use ")
+    }
+
+    /// DoD-8 (RED): deny-by-default structural pin. Model HTTP agents are built
+    /// only in `local_model/egress.rs`; reachability sockets are opened only by
+    /// `util/network.rs` and `egress.rs`. Other `ureq`/`reqwest` users are the
+    /// non-model allowlist of spec §2.6.
+    #[test]
+    fn model_egress_structurally_pinned() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(files.len() > 100, "src walk found too few files");
+
+        let mut violations = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(&root)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.starts_with("test_support/")
+                || rel.ends_with("/tests.rs")
+                || rel == "tests.rs"
+                || rel.contains("/tests/")
+            {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path)
+                .expect("read source")
+                .replace("\r\n", "\n");
+            match pin_file(&rel, &src) {
+                Ok(found) => violations.extend(found),
+                Err(e) => violations.push(format!("{rel}: cannot be scanned (fail closed): {e}")),
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "model network must go through local_model/egress.rs (0614 D2):\n  {}",
+            violations.join("\n  ")
+        );
+    }
+
+    /// Review R1 P3 (RED): imported forms are caught too — `use ureq::…` then
+    /// `AgentBuilder::new`, `use reqwest::Client`, `use std::net::TcpStream`.
+    #[test]
+    fn model_egress_pin_catches_imported_forms() {
+        let src = [
+            "use ureq::AgentBuilder;",
+            "use reqwest::Client;",
+            "use std::net::TcpStream;",
+            "use std::net::{SocketAddr, TcpStream as Sock};",
+            "fn f() {",
+            "    let a = AgentBuilder::new().build();",
+            "    let b = Agent::new();",
+            "    let c = Client::new();",
+            "    let addrs = (\"h\", 1).to_socket_addrs();",
+            "}",
+        ]
+        .join("\n");
+        let got = egress_pin_violations("commands/some_model_feature.rs", &src);
+        let joined = got.join("\n");
+        for line in [
+            "use ureq::AgentBuilder;",
+            "use reqwest::Client;",
+            "use std::net::TcpStream;",
+            "use std::net::{SocketAddr, TcpStream as Sock};",
+            "let a = AgentBuilder::new().build();",
+            "let b = Agent::new();",
+            "let addrs = (\"h\", 1).to_socket_addrs();",
+        ] {
+            assert!(
+                got.iter().any(|v| v.ends_with(line)),
+                "pin missed `{line}`; violations:\n{joined}"
+            );
+        }
+        assert!(
+            egress_pin_violations("util/network.rs", "use std::net::TcpStream;").is_empty(),
+            "util/network.rs stays allowed"
+        );
+    }
+
+    /// Review R2 (P2, RED): production code after a `#[cfg(test)] mod x;`
+    /// declaration or an inline test module is still scanned; the test
+    /// module body itself is not.
+    #[test]
+    fn model_egress_pin_scans_code_after_test_modules() {
+        let u = "ureq::";
+        let decl = format!(
+            "use crate::x;\n#[cfg(test)]\nmod tests;\n\npub fn later() {{\n    let a = {u}AgentBuilder::new().build();\n}}\n"
+        );
+        let got = pin_file("commands/mcp/tools/mod.rs", &decl).expect("parses");
+        assert!(
+            got.iter()
+                .any(|v| v.ends_with("let a = ureq::AgentBuilder::new().build();")),
+            "constructor after `#[cfg(test)] mod tests;` was not scanned: {got:?}"
+        );
+
+        let inline = format!(
+            "#[cfg(test)]\nmod tests {{\n    fn t() {{\n        let s = \"}}{{\";\n        let c = '}}';\n        let a = {u}agent();\n    }}\n}}\n\npub fn later() {{\n    let b = {u}agent();\n}}\n"
+        );
+        let got = pin_file("commands/some.rs", &inline).expect("parses");
+        assert_eq!(
+            got.len(),
+            1,
+            "inline test module body must be skipped and later code scanned: {got:?}"
+        );
+        assert!(got[0].ends_with("let b = ureq::agent();"), "{got:?}");
+    }
+
+    /// Review R3 (P2, RED): Rust-aware test-module boundaries. Production
+    /// `ureq::agent()` after a test module holding a nested block comment or a
+    /// raw byte string is still caught; an unparsable file fails closed.
+    #[test]
+    fn model_egress_pin_nested_block_comment_boundary() {
+        let nested_comment = r#"#[cfg(test)]
+mod tests {
+    /* outer /* inner */ { */
+    fn t() {}
+}
+
+pub fn later() {
+    let b = ureq::agent();
+}
+"#;
+        let got = pin_file("commands/some.rs", nested_comment).expect("parses");
+        assert!(
+            got.iter().any(|v| v.ends_with("let b = ureq::agent();")),
+            "nested block comment hid production code: {got:?}"
+        );
+    }
+
+    #[test]
+    fn model_egress_pin_raw_byte_string_boundary() {
+        let raw_bytes = r##"#[cfg(test)]
+mod tests {
+    const B: &[u8] = br#"{"#;
+    const C: &[u8] = br#"a"{"#;
+    fn t() {
+        let a = ureq::agent();
+    }
+}
+
+pub fn later() {
+    let b = ureq::agent();
+}
+"##;
+        let got = pin_file("commands/some.rs", raw_bytes).expect("parses");
+        assert_eq!(
+            got.len(),
+            1,
+            "raw byte string: test body skipped, later code caught: {got:?}"
+        );
+        assert!(got[0].ends_with("let b = ureq::agent();"), "{got:?}");
+    }
+
+    #[test]
+    fn model_egress_pin_unparsable_file_fails_closed() {
+        let broken = "pub fn later( {\n    let b = 1;\n";
+        assert!(
+            pin_file("commands/broken.rs", broken).is_err(),
+            "an unparsable file must fail the pin, not pass silently"
+        );
+    }
 }

@@ -21,6 +21,15 @@
 //!
 //! Under Forbidden: zero cloud on complete*, provider chain Local-only,
 //! direct Gemini blocked, non-interactive degrade→Gemini blocked.
+//!
+//! # Offline flag (0614 D2)
+//!
+//! A truthy `LEDGERFUL_NO_NETWORK` forces Forbidden before anything else is
+//! consulted (neither `LEDGERFUL_CLOUD_POLICY` nor the MCP host opt-in can
+//! clear it), and every model transport refuses at
+//! `crate::local_model::egress::authorize` before DNS or TCP — including
+//! endpoints labelled local. Required calls fail with
+//! [`model_network_disabled_error`].
 
 /// Structured error code substring used in error messages and MCP clients.
 pub const CLOUD_POLICY_FORBIDDEN_CODE: &str = "cloud_policy_forbidden";
@@ -33,6 +42,19 @@ pub const CLOUD_POLICY_ENV: &str = "LEDGERFUL_CLOUD_POLICY";
 
 /// Value of [`CLOUD_POLICY_ENV`] that forces Forbidden.
 pub const CLOUD_POLICY_FORBIDDEN_VALUE: &str = "forbidden";
+
+/// Reason given when `LEDGERFUL_NO_NETWORK` blocks a model call (0614 D2).
+pub const MODEL_NETWORK_DISABLED_MSG: &str =
+    "Model network access is disabled by LEDGERFUL_NO_NETWORK.";
+
+/// Why the effective policy is Forbidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForbiddenCause {
+    /// `LEDGERFUL_NO_NETWORK` is truthy (checked first; nothing clears it).
+    NoNetwork,
+    /// `LEDGERFUL_CLOUD_POLICY=forbidden` (MCP child marker).
+    PolicyEnv,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CloudPolicy {
@@ -50,12 +72,28 @@ impl CloudPolicy {
     /// Repo config / `.env` cannot clear Forbidden once this marker is set —
     /// only process env is consulted here; MCP parent is the sole writer of
     /// the marker (host opt-in decides whether the marker is set at spawn).
+    ///
+    /// A truthy `LEDGERFUL_NO_NETWORK` is checked first and always yields
+    /// Forbidden (0614 D2).
     pub fn from_env() -> Self {
+        if Self::forbidden_cause().is_some() {
+            CloudPolicy::Forbidden
+        } else {
+            CloudPolicy::Allowed
+        }
+    }
+
+    /// The cause of a Forbidden policy in the current process environment,
+    /// or `None` when cloud egress is allowed. `NoNetwork` wins over `PolicyEnv`.
+    pub fn forbidden_cause() -> Option<ForbiddenCause> {
+        if crate::util::network::network_disabled_from_env() {
+            return Some(ForbiddenCause::NoNetwork);
+        }
         match std::env::var(CLOUD_POLICY_ENV) {
             Ok(v) if v.trim().eq_ignore_ascii_case(CLOUD_POLICY_FORBIDDEN_VALUE) => {
-                CloudPolicy::Forbidden
+                Some(ForbiddenCause::PolicyEnv)
             }
-            _ => CloudPolicy::Allowed,
+            _ => None,
         }
     }
 
@@ -107,8 +145,21 @@ pub fn mcp_tool_spawn_env_removes() -> Vec<String> {
     }
 }
 
+/// Required-call error under `LEDGERFUL_NO_NETWORK`: exactly
+/// `cloud_policy_forbidden: Model network access is disabled by LEDGERFUL_NO_NETWORK.`
+pub fn model_network_disabled_error() -> String {
+    format!("{CLOUD_POLICY_FORBIDDEN_CODE}: {MODEL_NETWORK_DISABLED_MSG}")
+}
+
 /// Build a structured Forbidden error naming the opt-in env var.
+///
+/// When the cause is `LEDGERFUL_NO_NETWORK`, returns exactly
+/// [`model_network_disabled_error`] (the context is dropped: no opt-in clears
+/// the offline flag).
 pub fn cloud_policy_forbidden_error(context: &str) -> String {
+    if CloudPolicy::forbidden_cause() == Some(ForbiddenCause::NoNetwork) {
+        return model_network_disabled_error();
+    }
     format!(
         "{CLOUD_POLICY_FORBIDDEN_CODE}: {context}. \
          Cloud egress is blocked by {CLOUD_POLICY_ENV}={CLOUD_POLICY_FORBIDDEN_VALUE}. \
@@ -200,8 +251,74 @@ mod tests {
         assert!(mcp_tool_spawn_env_removes().is_empty());
     }
 
+    /// D2 required-call text (0614): code + sentence, nothing else.
+    const NO_NETWORK_FORBIDDEN: &str =
+        "cloud_policy_forbidden: Model network access is disabled by LEDGERFUL_NO_NETWORK.";
+
+    /// 0614 DoD-2 (RED): a truthy `LEDGERFUL_NO_NETWORK` forces Forbidden and
+    /// the required-call error is exactly the D2 code + sentence.
+    #[rstest::rstest]
+    #[case::one("1")]
+    #[case::true_lower("true")]
+    #[case::true_upper("TRUE")]
+    #[case::padded(" true ")]
+    #[serial_test::serial(env)]
+    fn no_network_truthy_spellings_force_forbidden(#[case] value: &str) {
+        let _policy = TempEnv::remove(CLOUD_POLICY_ENV);
+        let _allow = TempEnv::remove(MCP_ALLOW_CLOUD_EGRESS_ENV);
+        let _flag = TempEnv::set(crate::util::network::NO_NETWORK_ENV, value);
+        assert_eq!(
+            CloudPolicy::from_env(),
+            CloudPolicy::Forbidden,
+            "LEDGERFUL_NO_NETWORK={value:?} must force Forbidden"
+        );
+        assert_eq!(
+            deny_if_forbidden("direct gemini_complete blocked"),
+            Err(NO_NETWORK_FORBIDDEN.to_string())
+        );
+    }
+
+    /// 0614 DoD-2 (CONTROL): falsy spellings leave the policy Allowed.
+    #[rstest::rstest]
+    #[case::zero("0")]
+    #[case::false_lower("false")]
+    #[case::empty("")]
+    #[case::yes("yes")]
+    #[serial_test::serial(env)]
+    fn no_network_falsy_spellings_stay_allowed(#[case] value: &str) {
+        let _policy = TempEnv::remove(CLOUD_POLICY_ENV);
+        let _flag = TempEnv::set(crate::util::network::NO_NETWORK_ENV, value);
+        assert_eq!(CloudPolicy::from_env(), CloudPolicy::Allowed, "{value:?}");
+        assert_eq!(deny_if_forbidden("ctx"), Ok(()));
+    }
+
+    /// 0614 DoD-2 (RED): the MCP host opt-in and `LEDGERFUL_CLOUD_POLICY`
+    /// cannot clear the offline flag.
     #[test]
+    #[serial_test::serial(env)]
+    fn no_network_overrides_mcp_allow_cloud_egress() {
+        let _allow = TempEnv::set(MCP_ALLOW_CLOUD_EGRESS_ENV, "1");
+        let _policy = TempEnv::set(CLOUD_POLICY_ENV, "allowed");
+        let _flag = TempEnv::set(crate::util::network::NO_NETWORK_ENV, "1");
+        // The host opt-in still drops the policy marker from MCP children ...
+        assert!(
+            !mcp_tool_spawn_env()
+                .iter()
+                .any(|(k, _)| k == CLOUD_POLICY_ENV)
+        );
+        // ... but the inherited offline flag keeps every child Forbidden.
+        assert_eq!(CloudPolicy::from_env(), CloudPolicy::Forbidden);
+        assert_eq!(
+            cloud_policy_forbidden_error("local model unreachable; cloud fallback denied"),
+            NO_NETWORK_FORBIDDEN
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
     fn forbidden_error_names_code_and_opt_in() {
+        // The offline flag replaces the opt-in text (D2); test the policy case.
+        let _flag = TempEnv::remove(crate::util::network::NO_NETWORK_ENV);
         let err = cloud_policy_forbidden_error("test context");
         assert!(err.contains(CLOUD_POLICY_FORBIDDEN_CODE));
         assert!(err.contains(MCP_ALLOW_CLOUD_EGRESS_ENV));

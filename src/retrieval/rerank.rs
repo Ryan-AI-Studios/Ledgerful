@@ -27,6 +27,19 @@ pub fn rerank(
         return chunks;
     }
 
+    // 0614 D2: optional path — keep the chunks unranked and say why.
+    let target =
+        match crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
+            url: base_url,
+            label: "Reranker",
+        }) {
+            Ok(target) => target,
+            Err(refusal) => {
+                tracing::warn!("Reranker skipped: {}", refusal.reason());
+                return chunks;
+            }
+        };
+
     let url = format!("{base_url}/v1/rerank");
 
     let documents: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
@@ -37,10 +50,11 @@ pub fn rerank(
         "documents": documents,
     });
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(Duration::from_secs(timeout_secs))
-        .timeout_write(Duration::from_secs(30))
-        .build();
+    let agent = target.agent(crate::local_model::egress::ModelTimeouts {
+        connect: None,
+        read: Some(Duration::from_secs(timeout_secs)),
+        write: Some(Duration::from_secs(30)),
+    });
 
     let response = match agent
         .post(&url)
@@ -130,6 +144,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn rerank_empty_model_returns_original() {
         let chunks = make_chunks();
         let result = rerank("http://localhost:1234", "", "query", chunks.clone(), 10);
@@ -137,12 +152,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn rerank_empty_chunks_returns_empty() {
         let result = rerank("http://localhost:1234", "model", "query", vec![], 10);
         assert!(result.is_empty());
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn rerank_reorders_by_server_scores() {
         let server = MockServer::start();
 
@@ -174,6 +191,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn rerank_server_unreachable_returns_original() {
         let chunks = make_chunks();
         let result = rerank("http://127.0.0.1:1", "model", "query", chunks.clone(), 1);
@@ -183,6 +201,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn rerank_server_error_returns_original() {
         let server = MockServer::start();
 
@@ -197,6 +216,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn rerank_missing_indices_fall_back_to_cosine() {
         let server = MockServer::start();
 
@@ -222,5 +242,65 @@ mod tests {
         assert_eq!(result[0].entity_id, "a::0");
         assert_eq!(result[1].entity_id, "c::0");
         assert_eq!(result[2].entity_id, "b::0");
+    }
+}
+
+/// 0614 PR-1 (D2): rerank under `LEDGERFUL_NO_NETWORK`.
+#[cfg(test)]
+mod no_network_d2_tests {
+    use super::*;
+    use crate::test_support::conn_probe::ConnProbe;
+    use crate::util::network::NO_NETWORK_ENV;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    fn chunks() -> Vec<RetrievedChunk> {
+        ["a", "b", "c"]
+            .iter()
+            .zip([0.8_f32, 0.6, 0.4])
+            .map(|(id, similarity)| RetrievedChunk {
+                entity_id: format!("{id}::0"),
+                similarity,
+                content: format!("Content {id}"),
+                heading: None,
+                file_path: format!("docs/{id}.md"),
+            })
+            .collect()
+    }
+
+    fn ids(chunks: &[RetrievedChunk]) -> Vec<String> {
+        chunks.iter().map(|c| c.entity_id.clone()).collect()
+    }
+
+    /// DoD-5 (RED): rerank opens no connection and returns chunks unranked.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_rerank_zero_connections_unranked() {
+        let probe = ConnProbe::serve_model();
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+        let result = rerank(&probe.url(), "rerank-test", "q", chunks(), 5);
+        assert_eq!(
+            probe.accepts(),
+            0,
+            "rerank connected under LEDGERFUL_NO_NETWORK"
+        );
+        assert_eq!(ids(&result), vec!["a::0", "b::0", "c::0"]);
+    }
+
+    /// DoD-5 (CONTROL): with the flag unset rerank reaches the server and reorders.
+    #[test]
+    #[serial_test::serial(env)]
+    fn flag_unset_rerank_reaches_listener() {
+        let probe = ConnProbe::serve_model();
+        let _flag = TempEnv::remove(NO_NETWORK_ENV);
+        let result = rerank(&probe.url(), "rerank-test", "q", chunks(), 5);
+        assert!(probe.accepts() >= 1, "rerank not sent");
+        assert_eq!(ids(&result), vec!["b::0", "c::0", "a::0"]);
     }
 }

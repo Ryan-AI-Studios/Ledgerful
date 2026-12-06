@@ -213,6 +213,8 @@ mod track_ta12;
 mod mcp_cloud_egress;
 #[cfg(feature = "mcp")]
 mod mcp_server;
+/// 0614 PR-1 (D2): `LEDGERFUL_NO_NETWORK` authoritative for model network.
+mod no_network_egress;
 
 #[cfg(feature = "daemon")]
 mod cli_daemon_help;

@@ -1,5 +1,8 @@
 use crate::config::model::LocalModelConfig;
+use crate::local_model::egress::{self, ModelTarget, ModelTimeouts};
 use std::time::Duration;
+
+const EMBED_LABEL: &str = "Local embedding model server";
 
 pub const MAX_BATCH_SIZE: usize = 8;
 
@@ -50,8 +53,25 @@ pub fn embedding_endpoint_url(config: &LocalModelConfig) -> Option<&str> {
 pub fn optional_embed_tcp_down(config: &LocalModelConfig) -> bool {
     match embedding_endpoint_url(config) {
         None => true,
-        Some(url) => !crate::util::network::is_url_reachable(url, Duration::from_millis(500)),
+        // 0614 D2: refused (offline) counts as down — the existing skip, no socket.
+        Some(url) => match egress::authorize(&ModelTarget {
+            url,
+            label: EMBED_LABEL,
+        }) {
+            Ok(target) => !target.probe(Duration::from_millis(500)),
+            Err(_) => true,
+        },
     }
+}
+
+/// 0614 D2: the reason optional embed callers are skipped when an embedding
+/// endpoint is configured but model network access is refused (offline), so
+/// callers can name it in their existing warnings. `None` otherwise.
+pub fn optional_embed_offline_reason(config: &LocalModelConfig) -> Option<&'static str> {
+    embedding_endpoint_url(config)?;
+    egress::check_offline()
+        .err()
+        .map(|refusal| refusal.reason())
 }
 
 pub fn check_local_model(config: &LocalModelConfig) -> Result<Dimensions, String> {
@@ -65,8 +85,15 @@ pub fn check_local_model(config: &LocalModelConfig) -> Result<Dimensions, String
 
     let url = config.embedding_url.as_deref().unwrap_or(&config.base_url);
 
+    // 0614 D2: name the offline flag instead of claiming the server is unreachable.
+    let target = egress::authorize(&ModelTarget {
+        url,
+        label: EMBED_LABEL,
+    })
+    .map_err(|refusal| refusal.reason().to_string())?;
+
     // CR3: Increased from 150ms to 500ms to prevent false negatives on WSL/container hosts.
-    if !crate::util::network::is_url_reachable(url, Duration::from_millis(500)) {
+    if !target.probe(Duration::from_millis(500)) {
         return Err(format!(
             "Local embedding model server at {} is unreachable",
             url
@@ -175,8 +202,14 @@ pub fn embed_batch(
     let url = format!("{base_url}/v1/embeddings");
     tracing::debug!("Using embedding URL: {}", url);
 
+    let target = egress::authorize(&ModelTarget {
+        url: base_url,
+        label: EMBED_LABEL,
+    })
+    .map_err(|refusal| refusal.reason().to_string())?;
+
     // CR3: Fast network probe to prevent 20s TCP hangs when model server is down.
-    if !crate::util::network::is_url_reachable(base_url, Duration::from_millis(500)) {
+    if !target.probe(Duration::from_millis(500)) {
         return Err(format!(
             "Local embedding model server at {base_url} is unreachable"
         ));
@@ -187,11 +220,11 @@ pub fn embed_batch(
         "input": texts,
     });
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(std::cmp::min(timeout_secs, 5)))
-        .timeout_read(Duration::from_secs(timeout_secs))
-        .timeout_write(Duration::from_secs(30))
-        .build();
+    let agent = target.agent(ModelTimeouts {
+        connect: Some(Duration::from_secs(std::cmp::min(timeout_secs, 5))),
+        read: Some(Duration::from_secs(timeout_secs)),
+        write: Some(Duration::from_secs(30)),
+    });
 
     let response = agent
         .post(&url)
@@ -289,6 +322,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn is_embedding_backend_configured_true_for_base_url() {
         let config = LocalModelConfig {
             base_url: "http://127.0.0.1:8083".to_string(),
@@ -298,6 +332,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_check_local_model_unreachable() {
         let config = LocalModelConfig {
             base_url: "http://127.0.0.1:1".to_string(),
@@ -318,6 +353,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn check_local_model_http_fail_does_not_emit_error() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tracing::Level;
@@ -368,6 +404,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn optional_embed_tcp_down_uses_embedding_url_not_completions_base() {
         let config = LocalModelConfig {
             base_url: "http://127.0.0.1:9".to_string(),
@@ -382,6 +419,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_embed_long_text_short_delegates_to_batch() {
         let server = MockServer::start();
 
@@ -414,6 +452,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_embed_long_text_long_text_chunked_and_pooled() {
         let server = MockServer::start();
 
@@ -456,12 +495,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_embed_batch_empty_texts_returns_empty() {
         let result = embed_batch("http://localhost:1234", "model", &[], 30).unwrap();
         assert!(result.is_empty());
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_embed_batch_exceeds_max_batch() {
         let texts: Vec<String> = (0..=MAX_BATCH_SIZE).map(|i| format!("text{i}")).collect();
         let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
@@ -471,6 +512,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_embed_batch_success() {
         let server = MockServer::start();
 
@@ -496,6 +538,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_embed_batch_server_error() {
         let server = MockServer::start();
 
@@ -510,6 +553,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_embed_batch_connection_refused() {
         let result = embed_batch("http://127.0.0.1:1", "model", &["hello"], 1);
         assert!(result.is_err());
@@ -517,6 +561,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_embed_batch_pooling_none_error() {
         let server = MockServer::start();
 
@@ -530,5 +575,79 @@ mod tests {
         let err = result.unwrap_err();
         assert!(err.contains("pooling type none"));
         assert!(err.contains("--embedding or --pooling"));
+    }
+}
+
+/// 0614 PR-1 (D2): embeddings under `LEDGERFUL_NO_NETWORK`.
+#[cfg(test)]
+mod no_network_d2_tests {
+    use super::*;
+    use crate::test_support::conn_probe::ConnProbe;
+    use crate::util::network::NO_NETWORK_ENV;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    const NO_NETWORK_MSG: &str = "Model network access is disabled by LEDGERFUL_NO_NETWORK.";
+
+    fn embed_config(url: &str) -> LocalModelConfig {
+        LocalModelConfig {
+            base_url: String::new(),
+            embedding_url: Some(url.to_string()),
+            embedding_model: "embed-test".to_string(),
+            timeout_secs: 5,
+            ..LocalModelConfig::default()
+        }
+    }
+
+    /// DoD-5 (RED on message): `check_local_model` names the flag.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_check_local_model_reports_reason() {
+        let probe = ConnProbe::serve_model();
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+        let result = check_local_model(&embed_config(&probe.url()));
+        assert_eq!(probe.accepts(), 0, "embedding probe connected: {result:?}");
+        assert_eq!(
+            result.map(|d| d.dimensions),
+            Err(NO_NETWORK_MSG.to_string())
+        );
+    }
+
+    /// DoD-5 (RED on message): `embed_batch` names the flag.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_embed_batch_reports_reason() {
+        let probe = ConnProbe::serve_model();
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+        let result = embed_batch(&probe.url(), "embed-test", &["x"], 5);
+        assert_eq!(probe.accepts(), 0, "embed_batch connected: {result:?}");
+        assert_eq!(result, Err(NO_NETWORK_MSG.to_string()));
+    }
+
+    /// DoD-5 (CONTROL): with the flag unset `embed_batch` reaches the server.
+    #[test]
+    #[serial_test::serial(env)]
+    fn flag_unset_embed_reaches_listener() {
+        let probe = ConnProbe::serve_model();
+        let _flag = TempEnv::remove(NO_NETWORK_ENV);
+        let result = embed_batch(&probe.url(), "embed-test", &["x"], 5);
+        assert!(probe.accepts() >= 1, "embed_batch not sent: {result:?}");
+        assert_eq!(result, Ok(vec![vec![0.25, 0.5, 0.75]]));
+    }
+
+    /// DoD-5 (CONTROL): optional embed callers skip with zero connections.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_network_optional_embed_skips_zero_connections() {
+        let probe = ConnProbe::serve_model();
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+        assert!(optional_embed_tcp_down(&embed_config(&probe.url())));
+        assert_eq!(probe.accepts(), 0);
     }
 }

@@ -403,6 +403,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn record_test_outcomes_stores_outcomes_in_db() {
         let conn = setup_db();
         let server = MockServer::start();
@@ -508,6 +509,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn record_test_outcomes_skips_when_diff_text_empty() {
         let conn = setup_db();
         let config = LocalModelConfig {
@@ -539,6 +541,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn query_similar_outcomes_empty_when_no_data() {
         let conn = setup_db();
         let config = LocalModelConfig {
@@ -562,6 +565,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn query_similar_outcomes_skips_tcp_closed_embed_url_not_completions_base() {
         let conn = setup_db();
         let server = MockServer::start();
@@ -604,6 +608,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn query_similar_outcomes_http_dead_respects_short_timeout() {
         let conn = setup_db();
         let server = MockServer::start();
@@ -647,6 +652,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn query_similar_outcomes_empty_when_diff_text_empty() {
         let conn = setup_db();
         let config = LocalModelConfig {
@@ -662,6 +668,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn query_similar_outcomes_returns_matching_outcomes() {
         let conn = setup_db();
         let server = MockServer::start();

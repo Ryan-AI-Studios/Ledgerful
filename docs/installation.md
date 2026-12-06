@@ -378,6 +378,32 @@ Store credentials in the process environment or an ignored repo-local `.env`.
 Supported names include `GEMINI_API_KEY`, `OLLAMA_CLOUD_API_KEY`, and the
 legacy `OLLAMA_API_KEY`. Ledgerful does not expand `${VAR}` syntax in TOML.
 
+### Offline mode: `LEDGERFUL_NO_NETWORK`
+
+Set `LEDGERFUL_NO_NETWORK=1` (or `true`, any case) in the process environment
+to turn off all model network access. Ledgerful then makes no DNS lookup,
+connection or request to any model endpoint: no cloud completion fallback
+(Ollama Cloud, OpenRouter, Gemini), no direct Gemini call, no embedding,
+rerank or completion request, and no model reachability or `/health` probe.
+This includes endpoints configured as local, such as `http://127.0.0.1:8081`,
+so run local-model and loopback-mock workflows with the variable unset.
+Neither `LEDGERFUL_CLOUD_POLICY` nor `LEDGERFUL_MCP_ALLOW_CLOUD_EGRESS` can
+re-enable model access while it is set.
+
+A command that needs a model fails with
+`cloud_policy_forbidden: Model network access is disabled by LEDGERFUL_NO_NETWORK.`
+`ask` still returns retrieved context when it found some, under the header
+`Retrieved context (synthesis skipped: Model network access is disabled by LEDGERFUL_NO_NETWORK.):`,
+and exits 0. A global question that retrieves nothing keeps its usual
+`Note: no retrieved snippets for this query.` result and exits 0. `ask` fails
+with the message above only for an explicit
+`--backend gemini|ollama-cloud|open-router`, or when a change-focused question
+has a saved change but no retrieved context to show. Optional model
+steps (embeddings, rerank, AI enrichment) are skipped, and `doctor` reports the
+completion model as `unreachable` with that reason. This section describes
+model traffic; other features (for example the doctor release check) keep their
+own documented handling of the variable.
+
 ## Compatibility alias repair
 
 `ledgerful` is the canonical installed executable; `ledgerful` is a
