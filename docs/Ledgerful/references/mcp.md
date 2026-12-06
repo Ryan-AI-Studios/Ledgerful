@@ -69,6 +69,9 @@ Limits and errors:
 - A complete message that is not valid UTF-8 or not a JSON-RPC request gets a `-32700`
   "Parse error" reply with `"id": null`, in that message's framing, and the server keeps
   reading.
+- A JSON-RPC request without an `id` is a notification and gets no reply, including
+  `initialize`. A request with `"id": null` (an invalid MCP request id) gets no reply
+  either. Reading continues with the next message.
 - A message whose boundary cannot be trusted ends the server with exit 1 and an
   `MCP framing: ...` diagnostic on stderr, without writing to stdout: a line or header
   block over its limit, a `Content-Length` over 16 MiB, a missing, duplicate or
