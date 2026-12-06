@@ -115,7 +115,17 @@ impl ImpactOrchestrator {
         if crate::util::network::network_disabled_from_env() {
             return Some("AI enrichment skipped: LEDGERFUL_NO_NETWORK is set".to_string());
         }
-        if !crate::util::network::is_url_reachable(url, Duration::from_millis(500)) {
+        let target =
+            match crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
+                url,
+                label: "Local model server",
+            }) {
+                Ok(target) => target,
+                Err(_) => {
+                    return Some("AI enrichment skipped: LEDGERFUL_NO_NETWORK is set".to_string());
+                }
+            };
+        if !target.probe(Duration::from_millis(500)) {
             return Some(format!(
                 "AI enrichment skipped: local model at {} is unreachable",
                 url

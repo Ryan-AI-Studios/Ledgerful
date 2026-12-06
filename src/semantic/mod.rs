@@ -75,6 +75,20 @@ pub fn overlay_semantic_walk_stale(
     }
 }
 
+/// 0614 D2: `cloud_policy_forbidden: …LEDGERFUL_NO_NETWORK.` when model
+/// network access is refused (offline), so semantic diagnostics name it.
+fn offline_refusal() -> Option<String> {
+    crate::local_model::egress::check_offline()
+        .err()
+        .map(|refusal| refusal.to_string())
+}
+
+/// [`offline_refusal`] when an embedding endpoint is configured.
+fn embed_offline_refusal(config: &LocalModelConfig) -> Option<String> {
+    crate::embed::client::embedding_endpoint_url(config)?;
+    offline_refusal()
+}
+
 /// User-facing readiness messages for `search --semantic` (DoD-4).
 /// Distinct wording per state; never recommends `index --semantic` when
 /// the backend is not configured.
@@ -89,9 +103,14 @@ pub fn semantic_readiness_messages(readiness: &SemanticReadiness) -> Vec<String>
                     .to_string(),
             );
         }
-        BackendStatus::Unreachable => {
-            msgs.push("Local embedding endpoint unreachable. Check your model server.".to_string());
-        }
+        BackendStatus::Unreachable => match offline_refusal() {
+            // 0614 D2: refused before any connection; name the reason.
+            Some(refusal) => {
+                msgs.push(format!("Local embedding endpoint not contacted: {refusal}"))
+            }
+            None => msgs
+                .push("Local embedding endpoint unreachable. Check your model server.".to_string()),
+        },
         BackendStatus::Ready if readiness.vector_count == 0 => {
             msgs.push(
                 "Semantic index is empty. Run `ledgerful index --semantic` to populate."
@@ -163,11 +182,14 @@ pub fn semantic_empty_result_message(readiness: &SemanticReadiness) -> String {
              Showing BM25 results."
                 .to_string()
         }
-        BackendStatus::Unreachable => {
-            "Semantic search did not run: embedding endpoint unreachable. \
-             Check your model server. Showing BM25 results."
-                .to_string()
-        }
+        BackendStatus::Unreachable => match offline_refusal() {
+            Some(refusal) => {
+                format!("Semantic search did not run: {refusal} Showing BM25 results.")
+            }
+            None => "Semantic search did not run: embedding endpoint unreachable. \
+                     Check your model server. Showing BM25 results."
+                .to_string(),
+        },
         BackendStatus::Ready if readiness.vector_count == 0 => {
             "Semantic index empty. Showing BM25 results. \
              Run `ledgerful index --semantic` to populate."
@@ -196,11 +218,14 @@ pub fn semantic_query_failure_message(
              Showing BM25 results."
                 .to_string()
         }
-        BackendStatus::Unreachable => {
-            "Semantic search did not run: embedding endpoint unreachable. \
-             Check your model server. Showing BM25 results."
-                .to_string()
-        }
+        BackendStatus::Unreachable => match offline_refusal() {
+            Some(refusal) => {
+                format!("Semantic search did not run: {refusal} Showing BM25 results.")
+            }
+            None => "Semantic search did not run: embedding endpoint unreachable. \
+                     Check your model server. Showing BM25 results."
+                .to_string(),
+        },
         BackendStatus::Ready => {
             let detail = error.to_string();
             let first_line = detail
@@ -307,6 +332,12 @@ impl<'a> SemanticDiscovery<'a> {
         let dim = match resolved.open_dim {
             Some(d) if d > 0 => d,
             _ => {
+                // 0614 D2: the probe was refused, not empty — name the reason.
+                if let Some(refusal) = embed_offline_refusal(&config) {
+                    return Err(miette::miette!(
+                        "{refusal} The embedding dimension probe was not run."
+                    ));
+                }
                 return Err(miette::miette!(
                     "Cannot create snippet_embedding with dimension 0. Set `local_model.dimensions` (nomic-embed-text is 768) or ensure the embedding probe returns a non-zero size. Inspect with `ledgerful index --semantic-dry-run`."
                 ));
@@ -346,6 +377,12 @@ impl<'a> SemanticDiscovery<'a> {
         let dim = match resolved.preferred {
             Some(d) if d > 0 => d,
             _ => {
+                // 0614 D2: the probe was refused, not empty — name the reason.
+                if let Some(refusal) = embed_offline_refusal(&config) {
+                    return Err(miette::miette!(
+                        "{refusal} The embedding dimension probe was not run."
+                    ));
+                }
                 return Err(miette::miette!(
                     "Cannot create snippet_embedding with dimension 0. Set `local_model.dimensions` (nomic-embed-text is 768) or ensure the embedding probe returns a non-zero size. Inspect with `ledgerful index --semantic-dry-run`."
                 ));
@@ -798,6 +835,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn backend_status_unreachable_on_probe_err() {
         let config = LocalModelConfig {
             base_url: "http://127.0.0.1:9".to_string(),
@@ -812,6 +850,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn backend_status_ready_when_active() {
         let config = LocalModelConfig {
             base_url: "http://127.0.0.1:8083".to_string(),
@@ -832,6 +871,7 @@ mod tests {
 
     /// DoD-3: Ready + empty index is expressible (orthogonal axes).
     #[test]
+    #[serial_test::serial(env)]
     fn readiness_ready_and_empty_is_expressible() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
         let config = LocalModelConfig {
@@ -868,6 +908,7 @@ mod tests {
 
     /// DoD-4: NotConfigured message never suggests index --semantic.
     #[test]
+    #[serial_test::serial(env)]
     fn readiness_messages_not_configured_never_suggests_index_semantic() {
         let readiness = SemanticReadiness {
             backend_status: BackendStatus::NotConfigured,
@@ -903,6 +944,7 @@ mod tests {
 
     /// DoD-4: Unreachable message.
     #[test]
+    #[serial_test::serial(env)]
     fn readiness_messages_unreachable() {
         let readiness = SemanticReadiness {
             backend_status: BackendStatus::Unreachable,
@@ -1022,6 +1064,7 @@ mod tests {
 
     /// NotConfigured + zero rows must not recommend bare `index --semantic`.
     #[test]
+    #[serial_test::serial(env)]
     fn readiness_messages_zero_vector_not_configured_no_index_remedy() {
         let readiness = SemanticReadiness {
             backend_status: BackendStatus::NotConfigured,
@@ -1051,6 +1094,7 @@ mod tests {
 
     /// Unreachable + zero rows must not recommend bare `index --semantic`.
     #[test]
+    #[serial_test::serial(env)]
     fn readiness_messages_zero_vector_unreachable_no_index_remedy() {
         let readiness = SemanticReadiness {
             backend_status: BackendStatus::Unreachable,
@@ -1110,6 +1154,7 @@ mod tests {
 
     /// NotConfigured query Err reuses did-not-run wording (config-related).
     #[test]
+    #[serial_test::serial(env)]
     fn query_failure_message_not_configured_did_not_run() {
         let readiness = SemanticReadiness {
             backend_status: BackendStatus::NotConfigured,
@@ -1134,6 +1179,7 @@ mod tests {
 
     /// Unreachable query Err reuses did-not-run wording.
     #[test]
+    #[serial_test::serial(env)]
     fn query_failure_message_unreachable_did_not_run() {
         let readiness = SemanticReadiness {
             backend_status: BackendStatus::Unreachable,
@@ -1207,6 +1253,7 @@ mod tests {
     /// 0161 C1 companion: hash-current + zero snippets → file_has_snippets false
     /// so incremental filter re-processes (orphan hash after dim-wipe).
     #[test]
+    #[serial_test::serial(env)]
     fn file_has_snippets_false_when_hash_only_no_vectors() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
         let config = LocalModelConfig {
@@ -1259,6 +1306,7 @@ mod tests {
 
     /// 0553 DoD-3: an absent row is a known "no hash", not a lookup error.
     #[test]
+    #[serial_test::serial(env)]
     fn stored_file_hash_absent_row_is_none() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
         let config = LocalModelConfig {
@@ -1282,6 +1330,7 @@ mod tests {
 
     /// 0553 DoD-3: a failed query is `Err`, never "no hash" (which would clear rows).
     #[test]
+    #[serial_test::serial(env)]
     fn stored_file_hash_missing_relation_is_err() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
         let config = LocalModelConfig {
@@ -1311,6 +1360,7 @@ mod tests {
     /// 0553 DoD-3: the key is bound as a parameter, so quotes, backslashes
     /// (normalized) and control characters stay inert and cannot read another row.
     #[test]
+    #[serial_test::serial(env)]
     fn stored_file_hash_binds_adversarial_keys() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
         let config = LocalModelConfig {
@@ -1380,6 +1430,7 @@ mod tests {
 
     /// 0553 DoD-3: match -> `Ok(true)`, different/absent -> `Ok(false)`, failure -> `Err`.
     #[test]
+    #[serial_test::serial(env)]
     fn is_file_hash_current_matches_tri_state() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
         let config = LocalModelConfig {
@@ -1422,6 +1473,7 @@ mod tests {
     /// work root from both `snippet_embedding` and `semantic_file_hash`.
     /// Local relative warm keys survive so post-purge count can still warm-resolve.
     #[test]
+    #[serial_test::serial(env)]
     fn purge_foreign_before_warm_removes_absolute_outside_root() {
         use cozo::{DataValue, ScriptMutability};
         use std::collections::BTreeMap;
@@ -1548,6 +1600,7 @@ mod tests {
     /// Companion: hash-only foreign key (no vectors) is still purged from
     /// `semantic_file_hash` so it cannot poison warm tracking.
     #[test]
+    #[serial_test::serial(env)]
     fn purge_foreign_hash_only_key_removed() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
         let config = LocalModelConfig {
@@ -1622,6 +1675,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_query_dimensions_mismatch_does_not_drop_relation() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
         VectorStore::new_without_hnsw(&storage, 768).expect("768 store");
@@ -1642,6 +1696,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn semantic_discovery_new_does_not_default_to_384() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
         let config = LocalModelConfig {
@@ -1676,6 +1731,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[allow(non_snake_case)]
     fn new_for_index__preferred_differs_from_stored__recreates_dim_and_purges_hashes() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
@@ -1743,6 +1799,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[allow(non_snake_case)]
     fn new_with_semantic_config__stored_differs_from_preferred__opens_stored_no_drop() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
@@ -1762,6 +1819,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[allow(non_snake_case)]
     fn new_for_index__same_width__does_not_purge_hashes() {
         let storage = CozoStorage::new_in_memory().expect("cozo");
@@ -1793,6 +1851,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn check_readiness_stays_not_stale_when_store_has_orphans() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("src")).expect("mkdir");
@@ -1855,6 +1914,7 @@ mod tests {
     /// 0537 discriminator: a stored file under a walk-skip dir still exists, so the
     /// stat overlay is not stale, while the walk would call it an orphan.
     #[test]
+    #[serial_test::serial(env)]
     fn overlay_stats_stored_paths_and_does_not_walk() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("src")).expect("mkdir");

@@ -1,4 +1,4 @@
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// Env var: when truthy (`1` or `true`, case-insensitive), reachability probes
@@ -22,41 +22,33 @@ pub fn network_disabled_from_env() -> bool {
 ///
 /// When [`network_disabled_from_env`] is true, returns `false` without opening
 /// a socket (honesty for offline / CI Action runs).
+///
+/// Model code must not call this: model probes go through
+/// `crate::local_model::egress::AuthorizedTarget::probe` (0614 D2).
 pub fn is_host_port_reachable(host: &str, port: u16, timeout: Duration) -> bool {
     if network_disabled_from_env() {
         return false;
     }
     // Some hosts might have brackets if IPv6, (host, port).to_socket_addrs() handles it
     // but we need to ensure the brackets are passed correctly if they were parsed out.
-    if let Ok(addrs) = (host, port).to_socket_addrs() {
-        for addr in addrs {
-            if TcpStream::connect_timeout(&addr, timeout).is_ok() {
-                return true;
-            }
-        }
+    match (host, port).to_socket_addrs() {
+        Ok(addrs) => connect_any(&addrs.collect::<Vec<_>>(), timeout),
+        Err(_) => false,
     }
-    false
 }
 
-/// Helper to parse a base URL (e.g. "http://127.0.0.1:8081" or "http://[::1]:11434")
-/// and check if it is reachable.
-///
-/// When [`network_disabled_from_env`] is true, returns `false` without DNS or
-/// TCP (see also the explicit short-circuit in
-/// `ImpactOrchestrator::ai_enrichment_status`).
-pub fn is_url_reachable(url: &str, timeout: Duration) -> bool {
-    #[cfg(test)]
-    {
-        // Thread-local so parallel nextest processes/threads cannot race the
-        // DoD-4 "probe never entered" assertion (0082 RT-X3).
-        REACHABILITY_PROBE_CALLS.with(|c| {
-            let n = c.get();
-            c.set(n.saturating_add(1));
-        });
-    }
-    if network_disabled_from_env() {
-        return false;
-    }
+/// Try each address in order; true on the first successful TCP connect.
+pub(crate) fn connect_any(addrs: &[SocketAddr], timeout: Duration) -> bool {
+    addrs
+        .iter()
+        .any(|addr| TcpStream::connect_timeout(addr, timeout).is_ok())
+}
+
+/// Split a base URL (e.g. "http://127.0.0.1:8081" or "http://[::1]:11434") into
+/// the host (brackets kept for IPv6 literals) and port used by reachability
+/// probes. A missing or unparsable port defaults to 443 for `https://`, else 80.
+pub(crate) fn url_host_port(url: &str) -> (&str, u16) {
+    let default_port = if url.starts_with("https://") { 443 } else { 80 };
     let stripped = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
@@ -66,33 +58,48 @@ pub fn is_url_reachable(url: &str, timeout: Duration) -> bool {
     let host_port = stripped.split('/').next().unwrap_or(stripped);
 
     // Correctly handle IPv6 literals in brackets [::1]:8080
-    let (host, port) = if let Some(last_colon) = host_port.rfind(':') {
+    if let Some(last_colon) = host_port.rfind(':') {
         let (host_part, port_part) = host_port.split_at(last_colon);
         let port_str = &port_part[1..];
 
         // If the host starts with '[' and the colon is after ']', it's a bracketed IPv6
-        if host_part.starts_with('[') {
-            if host_part.ends_with(']') {
-                (host_part, port_str.parse::<u16>().unwrap_or(80))
-            } else {
-                // Malformed or no port? [::1:8080 or similar
-                (
-                    host_port,
-                    if url.starts_with("https://") { 443 } else { 80 },
-                )
-            }
+        if host_part.starts_with('[') && !host_part.ends_with(']') {
+            // Malformed or no port? [::1:8080 or similar
+            (host_port, default_port)
         } else {
-            // Standard host:port
             (host_part, port_str.parse::<u16>().unwrap_or(80))
         }
     } else {
         // No colon found
-        (
-            host_port,
-            if url.starts_with("https://") { 443 } else { 80 },
-        )
-    };
+        (host_port, default_port)
+    }
+}
 
+/// Test-only: count one reachability-probe entry on this thread.
+#[cfg(test)]
+pub(crate) fn record_probe_call() {
+    // Thread-local so parallel nextest processes/threads cannot race the
+    // DoD-4 "probe never entered" assertion (0082 RT-X3).
+    REACHABILITY_PROBE_CALLS.with(|c| {
+        let n = c.get();
+        c.set(n.saturating_add(1));
+    });
+}
+
+/// Helper to parse a base URL (e.g. "http://127.0.0.1:8081" or "http://[::1]:11434")
+/// and check if it is reachable.
+///
+/// When [`network_disabled_from_env`] is true, returns `false` without DNS or
+/// TCP. Model code must not call this (0614 D2): model probes go through
+/// `crate::local_model::egress::AuthorizedTarget::probe`, which records the
+/// same test counter.
+pub fn is_url_reachable(url: &str, timeout: Duration) -> bool {
+    #[cfg(test)]
+    record_probe_call();
+    if network_disabled_from_env() {
+        return false;
+    }
+    let (host, port) = url_host_port(url);
     is_host_port_reachable(host, port, timeout)
 }
 

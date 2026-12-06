@@ -398,9 +398,24 @@ pub(crate) fn should_prompt_for_cloud(config: &Config, interactive: bool) -> boo
 /// Emits a deterministic, ranked view of the chunks that would have been sent
 /// to the LLM (code snippets, KG neighborhood, documentation).
 pub(crate) fn render_retrieved_context(chunks: &[pruner::RankedChunk]) {
+    render_retrieved_context_for(chunks, DegradeCause::LocalUnavailable);
+}
+
+/// Why synthesis was skipped for a context-only render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DegradeCause {
+    /// The local completion model was unavailable (existing degrade path).
+    LocalUnavailable,
+    /// `LEDGERFUL_NO_NETWORK` disabled model network access (0614 D2).
+    NoNetwork,
+}
+
+/// Context-only render with the header for `cause`, on stdout (so MCP
+/// callers, which only see stdout on success, receive the reason).
+pub(crate) fn render_retrieved_context_for(chunks: &[pruner::RankedChunk], cause: DegradeCause) {
     println!(
         "\n{}",
-        degrade_context_header()
+        degrade_context_header_for(cause)
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().bold().cyan()))
     );
     print!("{}", format_retrieved_context_body(chunks));
@@ -410,6 +425,19 @@ pub(crate) fn render_retrieved_context(chunks: &[pruner::RankedChunk]) {
 /// helper so the exact wording is unit-testable without capturing stdout.
 pub(crate) fn degrade_context_header() -> &'static str {
     "Retrieved context (local model unavailable, skipping synthesis):"
+}
+
+/// Header for a context-only render by cause. `NoNetwork` names the offline
+/// flag: `Retrieved context (synthesis skipped: Model network access is
+/// disabled by LEDGERFUL_NO_NETWORK.):`
+pub(crate) fn degrade_context_header_for(cause: DegradeCause) -> String {
+    match cause {
+        DegradeCause::LocalUnavailable => degrade_context_header().to_string(),
+        DegradeCause::NoNetwork => format!(
+            "Retrieved context (synthesis skipped: {}):",
+            crate::local_model::MODEL_NETWORK_DISABLED_MSG
+        ),
+    }
 }
 
 /// Spec-pinned warning emitted when the local completion model is unreachable
@@ -796,6 +824,29 @@ Raise `--timeout`.";
         assert!(
             !should_prompt_for_cloud(&config, true),
             "Forbidden must never prompt for Gemini degrade"
+        );
+    }
+    /// 0614 DoD-6 (RED): the interactive degrade→Gemini prompt is suppressed
+    /// under `LEDGERFUL_NO_NETWORK` even with a configured key and no policy marker.
+    #[test]
+    #[serial_test::serial(env)]
+    fn degrade_prompt_suppressed_under_no_network() {
+        mod env_guard {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/integration/common/env_guard.rs"
+            ));
+        }
+        use crate::local_model::cloud_policy::CLOUD_POLICY_ENV;
+        use env_guard::TempEnv;
+
+        let _pol = TempEnv::remove(CLOUD_POLICY_ENV);
+        let _flag = TempEnv::set(crate::util::network::NO_NETWORK_ENV, "1");
+        let mut config = Config::default();
+        config.gemini.api_key = Some("test-key".to_string());
+        assert!(
+            !should_prompt_for_cloud(&config, true),
+            "LEDGERFUL_NO_NETWORK must never prompt for Gemini degrade"
         );
     }
 }

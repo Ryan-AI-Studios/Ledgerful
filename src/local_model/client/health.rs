@@ -48,13 +48,28 @@ pub(crate) fn probe_generation_health(config: &LocalModelConfig) -> HealthProbeR
         return HealthProbeResult::Unknown;
     }
 
+    // 0614 D2: no `/health` GET under the offline flag; doctor maps this to
+    // the existing `unreachable` readiness with the reason as detail.
+    let target =
+        match crate::local_model::egress::authorize(&crate::local_model::egress::ModelTarget {
+            url: &origin,
+            label: "Local model server",
+        }) {
+            Ok(target) => target,
+            Err(refusal) => {
+                return HealthProbeResult::Unreachable {
+                    detail: refusal.reason().to_string(),
+                };
+            }
+        };
+
     let budget = config.timeout_secs.max(1);
     let connect = Duration::from_secs(budget.min(30));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(connect)
-        .timeout_read(Duration::from_secs(budget))
-        .timeout_write(Duration::from_secs(budget.min(30)))
-        .build();
+    let agent = target.agent(crate::local_model::egress::ModelTimeouts {
+        connect: Some(connect),
+        read: Some(Duration::from_secs(budget)),
+        write: Some(Duration::from_secs(budget.min(30))),
+    });
 
     let health_url = format!("{origin}/health");
     match agent.get(&health_url).call() {
@@ -234,6 +249,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[allow(non_snake_case)]
     fn health_origin__strips_trailing_v1() {
         assert_eq!(
@@ -251,6 +267,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn health_model_loaded_false_is_cold() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {
@@ -286,6 +303,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn health_model_loaded_true_is_ready() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {
@@ -311,6 +329,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn health_llamacpp_503_is_loading() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {
@@ -336,6 +355,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn health_llamacpp_200_status_ok_without_models_is_cold() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {
@@ -366,6 +386,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn health_llamacpp_models_loaded_is_ready() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {
@@ -398,6 +419,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn health_409_is_busy() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {
@@ -421,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn health_v1_base_hits_origin_health() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {
@@ -448,6 +471,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn health_401_is_unknown_not_cold() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {
@@ -465,6 +489,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn no_health_is_unknown() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {
@@ -477,6 +502,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn health_proxy_true_without_model_loaded_is_cold() {
         let server = MockServer::start();
         let health = server.mock(|when, then| {

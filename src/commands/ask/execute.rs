@@ -35,6 +35,31 @@ pub struct ExecuteAskOpts {
     pub auto_scan: bool,
 }
 
+/// `ask` under `LEDGERFUL_NO_NETWORK` (0614 D2, spec §3.1.4).
+///
+/// An explicit cloud backend, or nothing retrieved, is a required model call:
+/// fail with the `cloud_policy_forbidden` code and the D2 sentence. Otherwise
+/// render the retrieved context under a stdout header that names the flag and
+/// exit 0. Provider settings are not consulted and nothing is contacted.
+fn offline_ask_decision(
+    explicit_backend: Option<Backend>,
+    relevant_chunks: &[crate::local_model::pruner::RankedChunk],
+    refusal: crate::local_model::egress::EgressRefusal,
+) -> Result<()> {
+    let explicit_cloud = matches!(
+        explicit_backend,
+        Some(Backend::Gemini | Backend::OllamaCloud | Backend::OpenRouter)
+    );
+    if explicit_cloud || relevant_chunks.is_empty() {
+        return Err(miette::miette!("{refusal}"));
+    }
+    crate::commands::ask::render::render_retrieved_context_for(
+        relevant_chunks,
+        crate::commands::ask::render::DegradeCause::NoNetwork,
+    );
+    Ok(())
+}
+
 /// Entry point for the `ledgerful ask` CLI subcommand.
 ///
 /// `timeout_secs` is the optional CLI `--timeout` override (U22 / 0158).
@@ -103,6 +128,12 @@ pub fn execute_ask(opts: ExecuteAskOpts) -> Result<()> {
             );
         }
         return Ok(());
+    }
+
+    // 0614 D2 (P7): decided once, after retrieval and before any backend
+    // resolution, validation or provider chain.
+    if let Err(refusal) = crate::local_model::egress::check_offline() {
+        return offline_ask_decision(backend, &gathered.relevant_chunks, refusal);
     }
 
     let resolved_backend = resolve_backend(&config, backend);

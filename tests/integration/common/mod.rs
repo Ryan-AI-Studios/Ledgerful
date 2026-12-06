@@ -2,6 +2,7 @@ use camino::Utf8Path;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub mod conn_probe;
 pub mod env_guard;
 pub use env_guard::TempEnv;
 
@@ -130,6 +131,10 @@ pub const ISOLATED_REMOVED_ENV: &[&str] = &[
     "LEDGERFUL_BRIDGE",
     "LEDGERFUL_CONFIG_HOME",
     "LEDGERFUL_STATE_DIR",
+    "OPENROUTER_API_KEY",
+    "OPENROUTER_BASE_URL",
+    "OPENROUTER_MODEL",
+    "LEDGERFUL_NO_NETWORK",
 ];
 
 /// Isolate a child `ledgerful` command from the host template and provider keys

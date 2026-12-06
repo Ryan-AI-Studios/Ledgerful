@@ -68,6 +68,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn embed_and_store_new_text_returns_true() {
         let conn = setup_db();
         let server = MockServer::start();
@@ -99,6 +100,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn embed_and_store_duplicate_skip_returns_false() {
         let conn = setup_db();
         let server = MockServer::start();

@@ -13,6 +13,7 @@ use super::util::{
 
 use crate::config::model::LocalModelConfig;
 use crate::local_model::cloud_policy::{CloudPolicy, cloud_policy_forbidden_error};
+use crate::local_model::egress::{self, ModelTarget, ModelTimeouts};
 use std::time::Duration;
 
 /// Cap for Local TCP precheck and connect budgets (B2b / B3).
@@ -42,6 +43,20 @@ fn connect_timeout_secs(is_local: bool, effective_timeout: u64) -> u64 {
     } else {
         CLOUD_CONNECT_TIMEOUT_SECS
     }
+}
+
+/// Built-in OpenRouter API base used when `OPENROUTER_BASE_URL` is unset.
+///
+/// Test builds may redirect it via
+/// `crate::test_support::provider_origins::TestProviderOrigins`.
+pub fn openrouter_default_base() -> String {
+    #[cfg(test)]
+    {
+        if let Some(base) = crate::test_support::provider_origins::openrouter_base() {
+            return base;
+        }
+    }
+    "https://openrouter.ai/api/v1".to_string()
 }
 
 /// Reads a cloud-fallback credential/setting from the real process environment first,
@@ -150,10 +165,27 @@ pub(crate) fn ping_completions_detailed(
         });
     }
 
+    // 0614 D2: offline flag refuses before any DNS/TCP. Kinds stay those of an
+    // unreachable server so doctor classification is unchanged.
+    let target = match egress::authorize(&ModelTarget {
+        url: check_url,
+        label: "Local model server",
+    }) {
+        Ok(target) => target,
+        Err(refusal) => {
+            return Err(CompletionPingFailure {
+                message: refusal.to_string(),
+                url_empty: false,
+                ureq_kind: Some(ureq::ErrorKind::ConnectionFailed),
+                io_kind: Some(std::io::ErrorKind::ConnectionRefused),
+            });
+        }
+    };
+
     // Local TCP precheck uses min(30, effective) so delayed-accept cold routers
     // are not killed at 500ms (B2b). Connection refused on loopback stays fast.
     let precheck = Duration::from_secs(local_tcp_budget_secs(config.timeout_secs));
-    if !crate::util::network::is_url_reachable(check_url, precheck) {
+    if !target.probe(precheck) {
         return Err(CompletionPingFailure {
             message: format!("Local model server at {check_url} is unreachable"),
             url_empty: false,
@@ -178,11 +210,11 @@ pub(crate) fn ping_completions_detailed(
 
     // Local connect budget matches complete path (B3); read uses full config timeout.
     let connect_secs = connect_timeout_secs(true, config.timeout_secs);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(connect_secs))
-        .timeout_read(Duration::from_secs(config.timeout_secs))
-        .timeout_write(Duration::from_secs(30))
-        .build();
+    let agent = target.agent(ModelTimeouts {
+        connect: Some(Duration::from_secs(connect_secs)),
+        read: Some(Duration::from_secs(config.timeout_secs)),
+        write: Some(Duration::from_secs(30)),
+    });
 
     let response = match agent
         .post(&url)
@@ -264,6 +296,9 @@ fn complete_with_options(
     timeout_secs_override: Option<u64>,
     first_byte_secs: Option<u64>,
 ) -> Result<CompletionText, String> {
+    // 0614 D2: no model network at all under LEDGERFUL_NO_NETWORK — neither the
+    // local arm (whatever its URL) nor any cloud arm. Refuse before any probe.
+    egress::check_offline().map_err(|refusal| refusal.to_string())?;
     let policy = CloudPolicy::from_env();
     let cloud_ok = has_cloud_fallback(config);
 
@@ -293,7 +328,12 @@ fn complete_with_options(
         // Local TCP precheck: min(30, effective). Delayed-accept cold routers
         // survive; connection refused on loopback stays OS-immediate (B2b/D5).
         let precheck = Duration::from_secs(local_tcp_budget_secs(local_timeout));
-        if crate::util::network::is_url_reachable(local_base_url, precheck) {
+        let local_target = egress::authorize(&ModelTarget {
+            url: local_base_url,
+            label: "Local model server",
+        })
+        .map_err(|refusal| refusal.to_string())?;
+        if local_target.probe(precheck) {
             let endpoint = CompletionEndpoint {
                 label: "Local model server",
                 base_url: local_base_url,
@@ -384,8 +424,8 @@ fn complete_with_options(
     if let Some(api_key) = cloud_fallback_env("OPENROUTER_API_KEY") {
         let model = cloud_fallback_env("OPENROUTER_MODEL")
             .unwrap_or_else(|| "google/gemini-2.5-flash".to_string());
-        let openrouter_base = cloud_fallback_env("OPENROUTER_BASE_URL")
-            .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
+        let openrouter_base =
+            cloud_fallback_env("OPENROUTER_BASE_URL").unwrap_or_else(openrouter_default_base);
         let endpoint = CompletionEndpoint {
             label: "OpenRouter fallback",
             base_url: &openrouter_base,
@@ -654,11 +694,16 @@ fn send_endpoint_request(
     // Local: min(30, effective); cloud: 5s. Explicit is_local param — never
     // match on endpoint.label (D7/L3).
     let connect_secs = connect_timeout_secs(is_local, timeout_secs);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(connect_secs))
-        .timeout_read(Duration::from_secs(timeout_secs))
-        .timeout_write(Duration::from_secs(30))
-        .build();
+    let agent = egress::authorize(&ModelTarget {
+        url: endpoint.base_url,
+        label: endpoint.label,
+    })
+    .map_err(|refusal| refusal.to_string())?
+    .agent(ModelTimeouts {
+        connect: Some(Duration::from_secs(connect_secs)),
+        read: Some(Duration::from_secs(timeout_secs)),
+        write: Some(Duration::from_secs(30)),
+    });
 
     let mut retry = false;
 
@@ -888,11 +933,16 @@ fn send_endpoint_request_owned(
 ) -> Result<ureq::Response, String> {
     // Local: min(30, effective); cloud: 5s. Explicit is_local param (D7/L3).
     let connect_secs = connect_timeout_secs(is_local, timeout_secs);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(connect_secs))
-        .timeout_read(Duration::from_secs(timeout_secs))
-        .timeout_write(Duration::from_secs(30))
-        .build();
+    let agent = egress::authorize(&ModelTarget {
+        url: &endpoint.base_url,
+        label: &endpoint.label,
+    })
+    .map_err(|refusal| refusal.to_string())?
+    .agent(ModelTimeouts {
+        connect: Some(Duration::from_secs(connect_secs)),
+        read: Some(Duration::from_secs(timeout_secs)),
+        write: Some(Duration::from_secs(30)),
+    });
 
     let mut retry = false;
 
@@ -1028,6 +1078,7 @@ mod length_stop_parse_tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn ask_length_stop_body_sends_1024() {
         let options = CompletionOptions {
             max_tokens: 1024,

@@ -472,6 +472,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn gather_semantic_chunks_mismatch_is_failed_not_drop() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = camino::Utf8Path::from_path(tmp.path()).expect("utf8 path");

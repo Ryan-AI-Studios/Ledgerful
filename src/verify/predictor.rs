@@ -107,6 +107,18 @@ impl OutcomePredictor {
 
         // Semantic prediction enrichment
         let semantic_weight = ctx.config.verify.semantic_weight;
+        // 0614 D2: name the offline refusal that skips both optional embed
+        // enrichments below (one warning; response shape unchanged).
+        if semantic_weight > 0.0
+            && ctx.storage.is_some()
+            && !semantic_predictor::build_diff_text(&packet).is_empty()
+            && let Some(reason) =
+                crate::embed::client::optional_embed_offline_reason(&ctx.config.local_model)
+        {
+            let warning = format!("Semantic and CI prediction skipped: {reason}");
+            warn!("{warning}");
+            ctx.add_warning(warning);
+        }
         if semantic_weight > 0.0
             && let Some(storage) = &ctx.storage
         {
@@ -553,6 +565,98 @@ mod tests {
             ctx.warnings.iter().all(|w| !is_truncate_warning(w)),
             "truncation warning must not fire on load error: {:?}",
             ctx.warnings
+        );
+    }
+}
+
+/// 0614 review R1 (P2): optional prediction skipped by the D2 offline refusal
+/// names the reason in the existing verify warnings.
+#[cfg(test)]
+mod no_network_d2_tests {
+    use super::*;
+    use crate::config::model::Config;
+    use crate::impact::packet::ChangedFile;
+    use crate::state::storage::connection::in_memory_storage;
+    use crate::test_support::conn_probe::ConnProbe;
+    use serial_test::serial;
+    use std::path::PathBuf;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    fn ctx_with_embed(url: &str, tmp: &tempfile::TempDir) -> VerificationContext {
+        let root = camino::Utf8Path::from_path(tmp.path()).expect("utf8 tmp");
+        let mut config = Config::default();
+        config.local_model.embedding_url = Some(url.to_string());
+        config.local_model.embedding_model = "probe-embed".to_string();
+        config.verify.semantic_weight = 0.3;
+        VerificationContext {
+            layout: Layout::new(root),
+            current_dir: tmp.path().to_path_buf(),
+            config,
+            packet: Some(ImpactPacket {
+                changes: vec![ChangedFile {
+                    path: PathBuf::from("src/a.rs"),
+                    status: "Modified".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            storage: Some(in_memory_storage()),
+            no_predict: false,
+            explain: false,
+            health: false,
+            warnings: Vec::new(),
+            suppress_human_output: true,
+            verbose: false,
+        }
+    }
+
+    #[test]
+    #[serial(env)]
+    fn no_network_optional_prediction_warns_with_reason() {
+        let _env = TempEnv::set(crate::util::network::NO_NETWORK_ENV, "1");
+        let probe = ConnProbe::serve_model();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut ctx = ctx_with_embed(&probe.url(), &tmp);
+        OutcomePredictor::predict(&mut ctx).expect("predict");
+        let hits: Vec<_> = ctx
+            .warnings
+            .iter()
+            .filter(|w| w.contains(crate::local_model::MODEL_NETWORK_DISABLED_MSG))
+            .collect();
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected one warning naming the D2 reason; warnings: {:?}",
+            ctx.warnings
+        );
+        assert_eq!(probe.accepts(), 0, "offline prediction opened a connection");
+    }
+
+    #[test]
+    #[serial(env)]
+    fn flag_unset_optional_prediction_has_no_offline_warning() {
+        let _env = TempEnv::remove(crate::util::network::NO_NETWORK_ENV);
+        let probe = ConnProbe::serve_model();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut ctx = ctx_with_embed(&probe.url(), &tmp);
+        OutcomePredictor::predict(&mut ctx).expect("predict");
+        assert!(
+            ctx.warnings
+                .iter()
+                .all(|w| !w.contains(crate::local_model::MODEL_NETWORK_DISABLED_MSG)),
+            "unexpected offline warning: {:?}",
+            ctx.warnings
+        );
+        assert!(
+            probe.accepts() >= 1,
+            "flag unset: embed probe must reach the listener"
         );
     }
 }

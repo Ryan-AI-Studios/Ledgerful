@@ -254,6 +254,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn query_similar_ci_outcomes_skips_tcp_closed_embed_url_not_completions_base() {
         let conn = setup_db();
         let server = MockServer::start();
@@ -296,6 +297,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn query_similar_ci_outcomes_http_dead_respects_short_timeout() {
         let conn = setup_db();
         let server = MockServer::start();

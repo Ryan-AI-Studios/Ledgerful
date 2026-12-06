@@ -190,6 +190,9 @@ proptest = "1"
 reqwest = { version = "0.13.4", features = ["rustls"] }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 filetime = "0.2"
+# 0614 structural egress pin: Rust-aware test-module boundaries (already locked).
+syn = { version = "2.0.117", features = ["full", "parsing"] }
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 
 # Unix-only stdout-capture helpers for integration tests (gated by #[cfg(unix)]
 # in the test source); required so the unix test target compiles on macOS/Linux.

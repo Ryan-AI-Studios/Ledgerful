@@ -424,6 +424,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_scan_logs_embedding_path_detects_anomalies() {
         use httpmock::prelude::*;
 
