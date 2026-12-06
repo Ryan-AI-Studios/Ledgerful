@@ -16,6 +16,11 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, &'static str>;
 const WORK_UNITS: usize = 512 * 1024 * 1024;
 const MAX_WALK_ENTRIES: usize = 20_000;
+/// The enforced cumulative scoped-source cap (`proposal-source-cap`). Each
+/// indexed source file is charged at twice its indexed size (the Git blob and
+/// the checkout copy, `index_inputs.rs`), and both observation passes in
+/// `architecture propose` charge the same budget, so at most 4 MiB of distinct
+/// indexed source fits. Not the internal 128 MiB capture allowance.
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 

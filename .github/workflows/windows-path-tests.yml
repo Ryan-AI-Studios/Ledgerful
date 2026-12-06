@@ -5,10 +5,12 @@ on:
   pull_request:
     paths:
       - .github/workflows/windows-path-tests.yml
+      - src/change_evidence/pack_store.rs
       - src/cli/dispatch/**
       - src/commands/architecture/**
       - src/util/path.rs
       - tests/fixtures/architecture-proposal/**
+      - tests/integration/cli_architecture.rs
       - tests/integration/cli_architecture_proposal.rs
       - tests/integration/path_security.rs
 
@@ -73,7 +75,7 @@ jobs:
             Write-Output "Windows proposal 8.3 checkout clean $phase candidate=$head tree=$tree"
           }
           Confirm-WitnessCheckout 'before'
-          cargo nextest run --locked --all-features -j 1 --test integration --profile slow --retries 0 --no-tests fail --success-output immediate-final -E 'test(=cli_architecture_proposal::architecture_proposal_native_windows_short_alias__slow)'
+          cargo nextest run --locked --all-features -j 1 --test integration --profile slow --retries 0 --no-tests fail --success-output immediate-final -E 'test(=cli_architecture_proposal::architecture_proposal_native_windows_short_alias__slow) | test(=cli_architecture::architecture_check_names_a_respelled_path_component__slow)'
           $result = $LASTEXITCODE
           Write-Output "Windows proposal 8.3 nextest exit=$result candidate=$head tree=$tree"
           Confirm-WitnessCheckout 'after'

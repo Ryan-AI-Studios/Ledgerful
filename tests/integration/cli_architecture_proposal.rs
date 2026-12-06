@@ -153,11 +153,22 @@ impl Fixture {
     }
 
     fn index_initial(&self, path: &Path) -> String {
+        self.index_initial_observed(path).0
+    }
+
+    /// Like `index_initial`, also returning the observed `init` and `index` exits.
+    fn index_initial_observed(&self, path: &Path) -> (String, i32, i32) {
         let head = self.commit("oracle pre-edit");
         let path = path.to_str().unwrap();
-        assert_exit(&self.cli(&["-C", path, "init"]), 0);
-        assert_exit(&self.cli(&["-C", path, "index", "--full"]), 0);
-        head
+        let init = self.cli(&["-C", path, "init"]);
+        assert_exit(&init, 0);
+        let index = self.cli(&["-C", path, "index", "--full"]);
+        assert_exit(&index, 0);
+        (
+            head,
+            init.status.code().unwrap(),
+            index.status.code().unwrap(),
+        )
     }
 
     fn packet(&self, from: &str, to: &str, head: &str, token: Option<&str>) -> Value {
@@ -172,6 +183,18 @@ impl Fixture {
         token: Option<&str>,
         configure: impl FnOnce(&mut Command),
     ) -> Value {
+        self.packet_with_exit(from, to, head, token, configure).0
+    }
+
+    /// Like `packet_with`, also returning the observed process exit.
+    fn packet_with_exit(
+        &self,
+        from: &str,
+        to: &str,
+        head: &str,
+        token: Option<&str>,
+        configure: impl FnOnce(&mut Command),
+    ) -> (Value, i32) {
         let mut command = self.command(BIN);
         command.env("RUST_LOG", "trace");
         configure(&mut command);
@@ -202,7 +225,7 @@ impl Fixture {
         assert_eq!(packet["schemaVersion"], 1);
         assert_eq!(packet["permission"], "unknown");
         check_packet_keys(&packet);
-        packet
+        (packet, output.status.code().unwrap())
     }
 
     fn snapshot(&self) -> BTreeMap<PathBuf, (Option<String>, Option<std::time::SystemTime>)> {
@@ -765,23 +788,133 @@ fn architecture_proposal_native_windows_short_alias__slow() {
         eprintln!("8.3 folder names are unavailable on this local test volume");
         return;
     };
+    let same_object = dunce::canonicalize(&alias).unwrap() == fixture.root;
     assert_eq!(dunce::canonicalize(&alias).unwrap(), fixture.root);
-    let head = fixture.index_initial(&alias);
+    let (head, init_exit, index_exit) = fixture.index_initial_observed(&alias);
     let (from, to) = ("src/a.rs", "src/d.rs");
     let before = fixture.snapshot();
-    let prepare = fixture.packet(from, to, &head, None);
-    let replay = fixture.packet(from, to, &head, Some(prepared(&prepare)));
+    let (prepare, canonical_prepare_exit) = fixture.packet_with_exit(from, to, &head, None, |_| {});
+    let (replay, canonical_replay_exit) =
+        fixture.packet_with_exit(from, to, &head, Some(prepared(&prepare)), |_| {});
     assert_eq!(replay["ruleDecision"], "allow", "{replay}");
     assert_eq!(replay["ruleId"], "allow-ad");
     assert_eq!(replay["cycleEffect"], "noChangeObserved");
-    let refused = fixture.packet_with(from, to, &head, None, |command| {
-        command.args(["-C", alias.to_str().unwrap()]);
-    });
+    let (refused, alias_proposal_exit) =
+        fixture.packet_with_exit(from, to, &head, None, |command| {
+            command.args(["-C", alias.to_str().unwrap()]);
+        });
     refuse(&refused, "STORAGE_UNAVAILABLE");
     assert_eq!(before, fixture.snapshot());
+    let alias_reason = refused["reasonCodes"][0].as_str().unwrap().to_owned();
     println!(
-        "Windows 8.3 witness alias={} canonical={} same_object=true init_exit=0 index_exit=0 canonical_prepare_exit=0 canonical_replay_exit=0 alias_proposal_exit=0 alias_reason=STORAGE_UNAVAILABLE",
-        alias.display(),
-        fixture.root.display()
+        "{}",
+        short_alias_witness_line(&WitnessFacts {
+            alias,
+            canonical: fixture.root.clone(),
+            same_object,
+            init_exit,
+            index_exit,
+            canonical_prepare_exit,
+            canonical_replay_exit,
+            alias_proposal_exit,
+            alias_reason,
+        })
     );
+}
+
+/// Values observed by the hosted 8.3 witness run, printed for its log.
+struct WitnessFacts {
+    alias: PathBuf,
+    canonical: PathBuf,
+    same_object: bool,
+    init_exit: i32,
+    index_exit: i32,
+    canonical_prepare_exit: i32,
+    canonical_replay_exit: i32,
+    alias_proposal_exit: i32,
+    alias_reason: String,
+}
+
+/// Keep the prefix and field order the 0603 evidence and log readers use.
+fn short_alias_witness_line(facts: &WitnessFacts) -> String {
+    format!(
+        "Windows 8.3 witness alias={} canonical={} same_object={} init_exit={} index_exit={} canonical_prepare_exit={} canonical_replay_exit={} alias_proposal_exit={} alias_reason={}",
+        facts.alias.display(),
+        facts.canonical.display(),
+        facts.same_object,
+        facts.init_exit,
+        facts.index_exit,
+        facts.canonical_prepare_exit,
+        facts.canonical_replay_exit,
+        facts.alias_proposal_exit,
+        facts.alias_reason
+    )
+}
+
+#[test]
+fn short_alias_witness_line_reports_observed_values() {
+    let observed = short_alias_witness_line(&WitnessFacts {
+        alias: PathBuf::from("C:/Users/RUNNER~1/proposal"),
+        canonical: PathBuf::from("C:/Users/runneradmin/proposal"),
+        same_object: false,
+        init_exit: 3,
+        index_exit: 4,
+        canonical_prepare_exit: 5,
+        canonical_replay_exit: 7,
+        alias_proposal_exit: 9,
+        alias_reason: "CONTENT_DRIFT".to_owned(),
+    });
+    assert_eq!(
+        observed,
+        "Windows 8.3 witness alias=C:/Users/RUNNER~1/proposal canonical=C:/Users/runneradmin/proposal same_object=false init_exit=3 index_exit=4 canonical_prepare_exit=5 canonical_replay_exit=7 alias_proposal_exit=9 alias_reason=CONTENT_DRIFT"
+    );
+    let success = short_alias_witness_line(&WitnessFacts {
+        alias: PathBuf::from("C:/A~1"),
+        canonical: PathBuf::from("C:/a long"),
+        same_object: true,
+        init_exit: 0,
+        index_exit: 0,
+        canonical_prepare_exit: 0,
+        canonical_replay_exit: 0,
+        alias_proposal_exit: 0,
+        alias_reason: "STORAGE_UNAVAILABLE".to_owned(),
+    });
+    assert_eq!(
+        success,
+        "Windows 8.3 witness alias=C:/A~1 canonical=C:/a long same_object=true init_exit=0 index_exit=0 canonical_prepare_exit=0 canonical_replay_exit=0 alias_proposal_exit=0 alias_reason=STORAGE_UNAVAILABLE"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(non_snake_case)]
+fn architecture_proposal_windows_same_path_replacement_changes_the_token__slow() {
+    let original = Fixture::new();
+    let replacement = Fixture::new();
+    let head = original.index_initial(&original.root);
+    assert_eq!(replacement.index_initial(&replacement.root), head);
+    let (from, to) = ("src/a.rs", "src/d.rs");
+    let before = original.packet(from, to, &head, None);
+    let token = prepared(&before).to_owned();
+    // Control: the token replays at the original checkout before the swap, so a
+    // later mismatch is attributable to checkout identity, not staleness.
+    assert_eq!(
+        original.packet(from, to, &head, Some(&token))["status"],
+        "evaluated"
+    );
+    // Swap trees while no process holds either: the same path now names a
+    // different directory with identical content.
+    let moved = original.root.with_file_name("moved original repository");
+    fs::rename(&original.root, &moved).unwrap();
+    fs::rename(&replacement.root, &original.root).unwrap();
+    refuse(
+        &original.packet(from, to, &head, Some(&token)),
+        "CONTEXT_MISMATCH",
+    );
+    let after = original.packet(from, to, &head, None);
+    assert_eq!(
+        before["observedContext"]["inputDigest"],
+        after["observedContext"]["inputDigest"]
+    );
+    assert_ne!(prepared(&after), token);
 }

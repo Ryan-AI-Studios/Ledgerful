@@ -37,6 +37,11 @@ mod native {
 
     const MAX_INDEX_FILES: usize = 2_000;
     const MAX_RAW_EDGES: usize = 25_000;
+    // Internal capture backstop, not a source allowance: it sets both the SQL
+    // snapshot's `text_bytes` and the `CaptureBudget` aggregate read and memory
+    // budgets for the whole observation. The documented source cap is
+    // `MAX_SOURCE_BYTES` (16 MiB); this is also distinct from `CAPTURE_BYTES`
+    // (256 MiB), which the proposal does not use.
     const MAX_READ_BYTES: usize = 128 * 1024 * 1024;
     const SNAPSHOT_LIMITS: CaptureSnapshotLimits = CaptureSnapshotLimits {
         active_files: MAX_INDEX_FILES,
