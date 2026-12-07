@@ -103,37 +103,19 @@ jobs:
           fi
 
   web-build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      # Public frontend repo — no PAT. Dependabot PR workflows cannot read
-      # repository secrets (only Dependabot secrets), so a required token
-      # fails as empty ("Input required and not supplied: token").
-      # 0573: clippy, test, test-slow, and search-perf no longer need this job.
-      # Pinned frontend commit 7e14d3ec (frontend main, #86) on Node 24, matching its
-      # `engines.node: 24.x`. The previous pin 4a1df7e2 imports `next/font/google`;
-      # its `npm run build` failed on hosted Ubuntu with a next/font/google import-map
-      # error (run 47686854606). 7e14d3ec uses `next/font/local` with tracked font
-      # files. `npm run build` runs
-      # scripts/build-with-csp.mjs, which includes the CSP manifest step.
-      # release.yml embeds frontend main dynamically on windows-latest.
-      # smoke.yml does not build this frontend (0492); this pin stays on ci.yml.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: Ryan-AI-Studios/ledgerful-frontend
-          ref: 7e14d3ece89533dac87138360ab0fc19673cf0d1
-          path: ledgerful-frontend
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-      - run: npm ci
-        working-directory: ledgerful-frontend
-      - run: npm run build
-        working-directory: ledgerful-frontend
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ledgerful-web-spa
-          path: ledgerful-frontend/out
+    # The dashboard export, the CSP manifest pairing guard and the release-mode
+    # embedded dashboard tests live in .github/workflows/embedded-dashboard.yml,
+    # the same workflow release.yml calls after Gate A. The frontend commit is
+    # .github/frontend-pin.sha. Public frontend repo — no PAT. Dependabot PR
+    # workflows cannot read repository secrets (only Dependabot secrets), so a
+    # required token fails as empty ("Input required and not supplied: token").
+    # 0573: clippy, test, test-slow, and search-perf no longer need this job.
+    # smoke.yml does not build this frontend (0492).
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/embedded-dashboard.yml
 
   fmt:
     runs-on: ${{ matrix.os }}

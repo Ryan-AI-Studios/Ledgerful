@@ -1041,6 +1041,7 @@ fn smoke_yml_installs_without_building_the_spa() {
     let smoke = include_str!("../../.github/workflows/smoke.yml");
     let ci = include_str!("../../.github/workflows/ci.yml");
     let release = include_str!("../../.github/workflows/release.yml");
+    let reusable = include_str!("../../.github/workflows/embedded-dashboard.yml");
     let gate = include_str!("../../scripts/check-release-state.sh");
     let docs = include_str!("../../docs/package-distribution.md");
 
@@ -1093,11 +1094,11 @@ fn smoke_yml_installs_without_building_the_spa() {
         present.join("\n  ")
     );
 
+    // 0627: the export moved into the one reusable workflow both ci.yml and release.yml call;
+    // the frontend commit is named only in .github/frontend-pin.sha.
     let ci_required = [
-        "7e14d3ece89533dac87138360ab0fc19673cf0d1",
-        "ledgerful-web-spa",
-        "node-version: 24",
-        "smoke.yml does not build this frontend (0492); this pin stays on ci.yml.",
+        "uses: ./.github/workflows/embedded-dashboard.yml",
+        "smoke.yml does not build this frontend (0492).",
     ];
     let ci_missing: Vec<&str> = ci_required
         .into_iter()
@@ -1108,6 +1109,20 @@ fn smoke_yml_installs_without_building_the_spa() {
         "ci.yml is missing smoke-boundary literals:\n  {}",
         ci_missing.join("\n  ")
     );
+    let reusable_required = [
+        "ledgerful-web-spa",
+        "node-version: 24",
+        ".github/frontend-pin.sha",
+    ];
+    let reusable_missing: Vec<&str> = reusable_required
+        .into_iter()
+        .filter(|literal| !reusable.contains(literal))
+        .collect();
+    assert!(
+        reusable_missing.is_empty(),
+        "embedded-dashboard.yml is missing export literals:\n  {}",
+        reusable_missing.join("\n  ")
+    );
     assert!(
         !ci.contains("Keep identical to smoke.yml"),
         "ci.yml must not keep the old smoke.yml identity clause"
@@ -1117,7 +1132,13 @@ fn smoke_yml_installs_without_building_the_spa() {
     // Line-bounded so a future `needs: [clippy, …]` cannot hide inside a longer list.
     assert_eq!(ci.matches("needs: [clippy]\n").count(), 0);
 
-    let release_required = ["ledgerful-web-spa", "--all-features", "node-version: 24"];
+    // 0627: the release matrix downloads the export by the artifact id the reusable workflow
+    // recorded, not by the name ledgerful-web-spa (which now lives in embedded-dashboard.yml).
+    let release_required = [
+        "artifact-ids: ${{ needs.web-build.outputs.artifact_id }}",
+        "--all-features",
+        "node-version: 24",
+    ];
     let release_missing: Vec<&str> = release_required
         .into_iter()
         .filter(|literal| !release.contains(literal))
@@ -1151,6 +1172,114 @@ fn smoke_yml_installs_without_building_the_spa() {
 
     assert!(docs.contains("`smoke.yml` does not check out the frontend."));
     assert!(!docs.contains("`ci.yml` / `smoke.yml` frontend"));
+}
+
+/// 0627: true when `line` holds `ref: ` followed by 40 lowercase hex characters.
+fn has_forty_hex_ref(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(at) = rest.find("ref: ") {
+        let tail = &rest[at + "ref: ".len()..];
+        let hex = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            .count();
+        if hex >= 40 {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+/// 0627: the embedded frontend commit is named only in `.github/frontend-pin.sha`, and the one
+/// checkout of the frontend (in `embedded-dashboard.yml`) reads it through the validator.
+#[test]
+fn frontend_pin_file_is_the_only_frontend_ref() {
+    let pin = include_str!("../../.github/frontend-pin.sha");
+    let reusable = include_str!("../../.github/workflows/embedded-dashboard.yml");
+    let ci = include_str!("../../.github/workflows/ci.yml");
+    let release = include_str!("../../.github/workflows/release.yml");
+    let gate = include_str!("../../scripts/check-release-state.sh");
+
+    assert_eq!(pin.len(), 41, "frontend-pin.sha must be 40 hex and one LF");
+    assert!(pin.ends_with('\n') && !pin.contains('\r'));
+    assert!(
+        pin[..40]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "frontend-pin.sha must be lowercase hex"
+    );
+
+    for literal in [
+        "scripts/read-frontend-pin.mjs",
+        ".github/frontend-pin.sha",
+        "ref: ${{ steps.pin.outputs.sha }}",
+        "repository: Ryan-AI-Studios/ledgerful-frontend",
+        "value: ${{ jobs.web-export.outputs.frontend_sha }}",
+        "value: ${{ jobs.web-export.outputs.artifact_id }}",
+    ] {
+        assert!(
+            reusable.contains(literal),
+            "embedded-dashboard.yml is missing {literal}"
+        );
+    }
+    assert_eq!(
+        reusable
+            .matches("repository: Ryan-AI-Studios/ledgerful-frontend")
+            .count(),
+        1,
+        "embedded-dashboard.yml must check out the frontend exactly once"
+    );
+    assert!(
+        !reusable.lines().any(has_forty_hex_ref),
+        "embedded-dashboard.yml must not name a frontend commit literally"
+    );
+
+    for (label, source) in [("ci.yml", ci), ("release.yml", release)] {
+        let web_build = job_lines(source, "web-build");
+        assert!(
+            web_build
+                .iter()
+                .any(|line| line.trim() == "uses: ./.github/workflows/embedded-dashboard.yml"),
+            "{label} web-build must call embedded-dashboard.yml"
+        );
+        assert!(
+            !web_build.iter().any(|line| line.contains("ls-remote")),
+            "{label} web-build must not resolve a frontend ref at run time"
+        );
+        for forbidden in [
+            "repository: Ryan-AI-Studios/ledgerful-frontend",
+            "frontend_ref",
+            "read-frontend-pin",
+            "id: pin",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "{label} must not contain {forbidden}"
+            );
+        }
+        assert!(
+            !source.lines().any(has_forty_hex_ref),
+            "{label} must not pin a frontend commit literally; use .github/frontend-pin.sha"
+        );
+    }
+    assert!(release.contains("needs.web-build.outputs.frontend_sha"));
+    // The release matrix downloads the export by the id the reusable workflow recorded, so a
+    // rerun cannot hand it a same-name artifact from another attempt.
+    let build = job_lines(release, "build");
+    assert!(
+        build
+            .iter()
+            .any(|line| line.trim() == "artifact-ids: ${{ needs.web-build.outputs.artifact_id }}"),
+        "release.yml build must download the SPA by artifact id"
+    );
+    assert!(
+        !build
+            .iter()
+            .any(|line| line.trim() == "name: ledgerful-web-spa"),
+        "release.yml build must not download the SPA by name"
+    );
+    assert!(gate.contains("frontend-pin.sha"));
 }
 
 #[test]
