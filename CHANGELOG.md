@@ -10,6 +10,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Release preflight requires a tag ref (0629):** the release workflow's first preflight step now refuses a run whose ref is not a tag; tag pushes and re-runs with `--ref vX.Y.Z` are unchanged.
 
+### Fixed
+
+- **Default config template (0629):** on Unix the default config template is treated as host-controlled only when it is opened through directories outside the repository, decided from the opened handles and from repository roots bound when they are classified; a repository root that cannot be resolved or bound makes the template repository config.
+
 ## [0.2.20] - 2026-12-07
 
 ### Added
