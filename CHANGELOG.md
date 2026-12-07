@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.20] - 2026-12-07
+
 ### Added
 
 - **Benchmark RSS tracing (#722, #723, #726):** `bench --rss-trace <path>` appends one JSONL row per counted descendant process per tick (pid, parent, name, RSS, command line), so a peak-RSS reading can be attributed after the run. The flag is diagnostic only, cannot be combined with `--check` or `--compare`, and its path must differ from `--output`; the advisory performance workflow uploads one trace per workload.
