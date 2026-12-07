@@ -104,18 +104,19 @@ A release binary embeds the dashboard export of one `ledgerful-frontend` commit,
    Copy-Item <dir>\ledgerful-frontend\.csp\csp-script-hashes.json src\commands\web\server\csp_script_hashes.json
    ```
 
-4. Guard, then the release-mode test against the same export, with the engine checkout at `<dir>\ledgerful` so that `../ledgerful-frontend/out` is the export just built:
+4. Guard, then the test list, then the release-mode test against the same export, with the engine checkout at `<dir>\ledgerful` so that `../ledgerful-frontend/out` is the export just built:
 
    ```powershell
    node scripts/check-frontend-csp-pairing.mjs <dir>\ledgerful-frontend
+   cargo nextest list --release --features embed-spa --lib --locked --message-format oneline -E 'test(/commands::web::server::handlers::tests::embedded_/)'
    cargo nextest run --release --features embed-spa --lib --locked --no-tests=fail -E 'test(/commands::web::server::handlers::tests::embedded_/)'
    ```
 
-   The guard prints `ok: frontend CSP manifest matches the engine manifest (<routes> routes, <hashes> union hashes)`; the test list must include `embedded_spa_handler_real_bundle_cache_and_next_miss`.
+   The guard prints `ok: frontend CSP manifest matches the engine manifest (<routes> routes, <hashes> union hashes)`; the list must include `embedded_spa_handler_real_bundle_cache_and_next_miss` (without it, `embed-spa` was lost and only the fallback test matches); the run must pass every listed test.
 
 **Pre-cut check.** `release.yml` runs on the tag, and the release-cut workflow tags the cut PR's merge commit automatically, so the last safe checkpoint is before that PR is merged. Before merging a release-cut PR, require a green `ci.yml` run on the exact release-candidate `main` SHA (a fresh run on that SHA; a rerun of an older run keeps its old SHA) in which both `web-build / Windows frontend export` and `web-build / Release-mode embedded dashboard tests` passed, and record the engine SHA, the frontend SHA, the run id and attempt, and the artifact id and digest from the run summary. Re-read the `main` tip and the cut PR head immediately before the merge; if either moved, check again.
 
-**Rollback is paired.** Never revert the manifest alone or the pin alone: the old manifest with the new pin (or the reverse) fails the guard and the release-mode test, and blocks the release. Roll back by one PR that sets the pin to a previously gated frontend commit and copies that commit's manifest by the recipe above, and that passes the same checks before any cut.
+**Rollback is paired.** Never revert the manifest alone or the pin alone: the old manifest with the new pin (or the reverse) fails the guard in `web-export`, which stops that job before the upload, so the release-mode embedded tests and the release build never run, and the release is blocked. Roll back by one PR that sets the pin to a previously gated frontend commit and copies that commit's manifest by the recipe above, and that passes the same checks before any cut.
 
 **Limits.** The tag run re-tests its own export before the release matrix builds, but it runs after the tag exists: a red there blocks the release assets, not the tag. `web-build` is not a required PR check.
 

@@ -24,20 +24,11 @@ permissions:
 jobs:
   web-export:
     name: Windows frontend export
-    # windows-latest, not ubuntu-latest: ledgerful-frontend's gating ci.yml only ever runs `npm run
-    # build` (the CSP script-hash-manifest generation/check) on windows-latest. A separate, non-gating
-    # bundle-scan.yml also runs `npm run build` on ubuntu-latest (weekly cron + manual dispatch only)
-    # — but its last recorded run (2026-07-20) predates 0081's CSP-hash mechanism (landed 2026-07-24),
-    # so there is zero empirical evidence this manifest has ever built cleanly on Linux under the
-    # current code, despite build-with-csp.mjs / linux-csp-refresh.sh's own comments claiming "Linux
-    # CI parity" as the target (confirmed via `gh run list --repo ledgerful-frontend
-    # --workflow=bundle-scan.yml` — 2026-07-25). Discovered here (0087): after fixing the stale
-    # frontend ref pin and then the Node 22->24 mismatch, this job *still* failed on ubuntu-latest with
-    # the same CSP-drift error — verified via `gh run list` that frontend CI's windows-latest `build`
-    # job passed clean on this exact commit, and reproduced a clean match locally on Windows/Node 24.
-    # Switching this job to windows-latest matches the only environment this manifest has ever
-    # actually been proven against. The frontend-side "Linux parity" claim vs. no gating Linux
-    # enforcement is a real cross-repo gap, logged to deferred.md — not fixed here.
+    # windows-latest matches ledgerful-frontend's gating `build` job (`npm run build`, which generates
+    # and checks the CSP script-hash manifest). The frontend's own CI also gates CSP parity across
+    # platforms (`csp-parity`, `csp-parity-cross-platform`), and both passed on the pinned commit; the
+    # bump procedure in docs/package-distribution.md also rebuilds on Linux Node 24. Keep this job on
+    # Windows unless the frontend's gating build moves.
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
