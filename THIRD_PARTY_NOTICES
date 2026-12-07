@@ -44,13 +44,13 @@
     
         <h2>Overview of licenses:</h2>
         <ul class="licenses-overview">
-            <li><a href="#Apache-2.0">Apache License 2.0</a> (505)</li>
+            <li><a href="#Apache-2.0">Apache License 2.0</a> (506)</li>
             <li><a href="#MIT">MIT License</a> (193)</li>
             <li><a href="#ISC">ISC License</a> (21)</li>
             <li><a href="#Unicode-3.0">Unicode License v3</a> (20)</li>
             <li><a href="#BSD-3-Clause">BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License</a> (14)</li>
             <li><a href="#MPL-2.0">Mozilla Public License 2.0</a> (5)</li>
-            <li><a href="#Zlib">zlib License</a> (4)</li>
+            <li><a href="#Zlib">zlib License</a> (5)</li>
             <li><a href="#BSD-2-Clause">BSD 2-Clause &quot;Simplified&quot; License</a> (2)</li>
             <li><a href="#CDLA-Permissive-2.0">Community Data License Agreement Permissive 2.0</a> (2)</li>
             <li><a href="#0BSD">BSD Zero Clause License</a> (1)</li>
@@ -8716,6 +8716,7 @@ limitations under the License.</pre>
                     <li><a href=" https://github.com/japaric/hash32 ">hash32 0.3.1</a></li>
                     <li><a href=" https://github.com/rust-lang/hashbrown ">hashbrown 0.12.3</a></li>
                     <li><a href=" https://github.com/rust-lang/hashbrown ">hashbrown 0.14.5</a></li>
+                    <li><a href=" https://github.com/rust-lang/hashbrown ">hashbrown 0.15.5</a></li>
                     <li><a href=" https://github.com/rust-lang/hashbrown ">hashbrown 0.16.1</a></li>
                     <li><a href=" https://github.com/rust-lang/hashbrown ">hashbrown 0.17.1</a></li>
                     <li><a href=" https://github.com/japaric/heapless ">heapless 0.7.17</a></li>
@@ -11927,7 +11928,7 @@ limitations under the License.
                     <li><a href=" https://github.com/serde-rs/serde ">serde_core 1.0.229</a></li>
                     <li><a href=" https://github.com/serde-rs/serde ">serde_derive 1.0.229</a></li>
                     <li><a href=" https://github.com/dtolnay/serde-ignored ">serde_ignored 0.1.14</a></li>
-                    <li><a href=" https://github.com/serde-rs/json ">serde_json 1.0.154</a></li>
+                    <li><a href=" https://github.com/serde-rs/json ">serde_json 1.0.157</a></li>
                     <li><a href=" https://github.com/dtolnay/path-to-error ">serde_path_to_error 0.1.20</a></li>
                     <li><a href=" https://github.com/nox/serde_urlencoded ">serde_urlencoded 0.7.1</a></li>
                     <li><a href=" https://github.com/dtolnay/serde-yaml ">serde_yaml 0.9.34+deprecated</a></li>
@@ -18958,6 +18959,7 @@ freely, subject to the following restrictions:
                 <h3 id="Zlib">zlib License</h3>
                 <h4>Used by:</h4>
                 <ul class="license-used-by">
+                    <li><a href=" https://github.com/orlp/foldhash ">foldhash 0.1.5</a></li>
                     <li><a href=" https://github.com/orlp/foldhash ">foldhash 0.2.0</a></li>
                 </ul>
                 <pre class="license-text">Copyright (c) 2024 Orson Peters
