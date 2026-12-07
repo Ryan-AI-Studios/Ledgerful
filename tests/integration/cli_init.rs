@@ -567,7 +567,13 @@ fn init_enforce_fails_before_writing_config_when_the_signing_key_cannot_be_publi
     let result = execute_init(true, true);
 
     let err = result.expect_err("enforced init must fail when it cannot provision the signing key");
-    let message = format!("{err:?}");
+    // The report wraps to the terminal width, so compare with the line breaks and
+    // gutter characters removed.
+    let message = format!("{err:?}")
+        .split_whitespace()
+        .filter(|word| *word != "\u{2502}")
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
         message.contains("signing key") && message.contains("cannot be published atomically"),
         "the error must name the signing key and the publication failure: {message}"
