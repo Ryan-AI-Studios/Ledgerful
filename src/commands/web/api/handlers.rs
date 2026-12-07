@@ -531,6 +531,14 @@ fn empty_trend_response() -> HotspotTrendResponse {
 // Project trend endpoint
 // ---------------------------------------------------------------------------
 
+/// The `days` window `GET /api/trends` actually uses: the default when omitted, else the
+/// request clamped to `TRENDS_DAYS_MIN..=TRENDS_DAYS_MAX` (out-of-range values are clamped, not rejected).
+fn effective_trends_days(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(TRENDS_DAYS_DEFAULT)
+        .clamp(TRENDS_DAYS_MIN, TRENDS_DAYS_MAX)
+}
+
 /// `GET /api/trends` — project-level trend series from the cached daily rollup.
 #[utoipa::path(
     get,
@@ -547,7 +555,7 @@ pub async fn trends_handler(
     Query(params): Query<TrendsQuery>,
 ) -> Result<impl IntoResponse, WebError> {
     let layout = state.layout.clone();
-    let days = params.days.unwrap_or(90).clamp(1, 365);
+    let days = effective_trends_days(params.days);
     let response = tokio::task::spawn_blocking(move || fetch_trends(&layout, days))
         .await
         .map_err(|e| WebError::Internal(format!("Background task failed: {e}")))?
@@ -1225,6 +1233,18 @@ pub async fn compliance_export_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T-1b (0625): the handler clamps to the range the OpenAPI contract advertises. Literal
+    /// expectations, so a changed constant fails here as well as in the OpenAPI test.
+    #[test]
+    fn trends_days_clamp_matches_the_advertised_range() {
+        assert_eq!(effective_trends_days(None), 90);
+        assert_eq!(effective_trends_days(Some(0)), 1);
+        assert_eq!(effective_trends_days(Some(1)), 1);
+        assert_eq!(effective_trends_days(Some(365)), 365);
+        assert_eq!(effective_trends_days(Some(366)), 365);
+        assert_eq!(effective_trends_days(Some(u64::MAX)), 365);
+    }
 
     #[test]
     fn friendly_step_name_none_falls_back_to_command() {

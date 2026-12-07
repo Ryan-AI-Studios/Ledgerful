@@ -79,6 +79,18 @@ pub enum CryptoError {
     KeypairMismatchChainHead,
     #[error("Refusing to write key file {path:?} outside state root {root:?}")]
     PathEscape { path: PathBuf, root: PathBuf },
+    #[error(
+        "Refusing to create key file {path:?}: the path is occupied by something other than a regular file"
+    )]
+    KeyPathOccupied { path: PathBuf },
+    #[error(
+        "Refusing to create key file {path:?}: it cannot be published atomically on this file system ({source}); file systems without hard links (FAT/exFAT, some network shares) cannot hold the Ledgerful keys directory"
+    )]
+    AtomicPublishUnavailable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -246,51 +258,323 @@ pub fn get_or_create_keys_in(keys_dir: &Path) -> Result<(SigningKey, VerifyingKe
         // If the public key file is missing, derive it from the private
         // seed rather than minting a brand-new identity. This preserves
         // the user's existing signing identity even if `public.pem` was
-        // lost or never written.
-        let verifying_key = if pub_path.exists() {
-            // Verify the stored public key matches the private seed.
-            // If they disagree, trust the private seed (authoritative)
-            // and rewrite the public key.
-            let stored = read_public_key(&pub_path)?;
-            if stored.to_bytes() == signing_key.verifying_key().to_bytes() {
-                stored
-            } else {
-                tracing::warn!(
-                    "Public key at {:?} does not match the private seed; regenerating.",
-                    pub_path
-                );
-                let vk = signing_key.verifying_key();
-                assert_within_state_root(&pub_path, keys_dir)?;
-                fs::write(&pub_path, hex::encode(vk.to_bytes()))?;
-                vk
-            }
-        } else {
-            let vk = signing_key.verifying_key();
-            assert_within_state_root(&pub_path, keys_dir)?;
-            fs::write(&pub_path, hex::encode(vk.to_bytes()))?;
-            vk
-        };
+        // lost or never written. A stored public key that disagrees with
+        // the seed is rewritten: the private seed is authoritative.
+        let verifying_key = ensure_public_key(keys_dir, &pub_path, &signing_key)?;
 
         Ok((signing_key, verifying_key))
     } else {
-        // No private key exists at all — fresh install. Generate a new
-        // keypair and write both files.
-        let mut bytes = [0u8; 32];
-        use rand::Rng;
-        rand::rng().fill_bytes(&mut bytes);
-        let signing_key = SigningKey::from_bytes(&bytes);
-        let verifying_key = signing_key.verifying_key();
+        // No private key exists at all — fresh install.
+        create_fresh_keypair(keys_dir)
+    }
+}
 
-        let priv_hex = hex::encode(signing_key.to_bytes());
-        let pub_hex = hex::encode(verifying_key.to_bytes());
+/// Bound on the publish/verify loop in [`ensure_public_key`]. Each pass either returns
+/// or reacts to another writer, so a few passes cover any interleaving of honest runs.
+const PUBLIC_KEY_ATTEMPTS: u32 = 4;
 
-        assert_within_state_root(&priv_path, keys_dir)?;
-        fs::write(&priv_path, priv_hex)?;
-        restrict_private_key_permissions(&priv_path)?;
-        assert_within_state_root(&pub_path, keys_dir)?;
-        fs::write(&pub_path, pub_hex)?;
+/// Fresh install: generate a keypair and publish `private.key` without replacing
+/// anything. If another run published one first, adopt that key so both runs sign with
+/// one identity, then make sure `public.pem` matches the key actually in use.
+fn create_fresh_keypair(keys_dir: &Path) -> Result<(SigningKey, VerifyingKey), CryptoError> {
+    let priv_path = keys_dir.join("private.key");
+    let pub_path = keys_dir.join("public.pem");
 
-        Ok((signing_key, verifying_key))
+    let mut bytes = [0u8; 32];
+    use rand::Rng;
+    rand::rng().fill_bytes(&mut bytes);
+    let fresh_key = SigningKey::from_bytes(&bytes);
+    let priv_hex = hex::encode(fresh_key.to_bytes());
+
+    assert_within_state_root(&priv_path, keys_dir)?;
+    let signing_key = match write_new_key_file(&priv_path, priv_hex.as_bytes(), true) {
+        Ok(()) => {
+            restrict_private_key_permissions(&priv_path)?;
+            fresh_key
+        }
+        Err(e) if is_already_exists(&e) => {
+            // Another run published first. Its file appeared complete (publication is a
+            // single link of a fully written file), so it is read once, not polled.
+            require_regular_file(&priv_path)?;
+            read_private_key(&priv_path)?
+        }
+        Err(e) => return Err(e),
+    };
+    let verifying_key = ensure_public_key(keys_dir, &pub_path, &signing_key)?;
+    Ok((signing_key, verifying_key))
+}
+
+/// Make `public.pem` hold the public key of `signing_key` and return that key.
+///
+/// A missing file is published without replacing anything; a file another writer
+/// published meanwhile is read and verified, never accepted unread. A regular file (or a
+/// link resolving to one) that holds a different key is replaced atomically: the link
+/// itself is replaced, its target is never written. A dangling link, directory or other
+/// non-file is refused.
+fn ensure_public_key(
+    keys_dir: &Path,
+    pub_path: &Path,
+    signing_key: &SigningKey,
+) -> Result<VerifyingKey, CryptoError> {
+    let derived = signing_key.verifying_key();
+    let derived_hex = hex::encode(derived.to_bytes());
+    let mut last_error: Option<std::io::Error> = None;
+    for _ in 0..PUBLIC_KEY_ATTEMPTS {
+        let meta = match fs::symlink_metadata(pub_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                assert_within_state_root(pub_path, keys_dir)?;
+                match write_new_key_file(pub_path, derived_hex.as_bytes(), false) {
+                    Ok(()) => return Ok(derived),
+                    // Another writer published first: loop to read and verify it.
+                    Err(e) if is_already_exists(&e) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let readable_file = meta.is_file() || (meta.file_type().is_symlink() && pub_path.is_file());
+        if !readable_file {
+            return Err(CryptoError::KeyPathOccupied {
+                path: pub_path.to_path_buf(),
+            });
+        }
+        let stored = read_public_key(pub_path)?;
+        if stored.to_bytes() == derived.to_bytes() {
+            return Ok(stored);
+        }
+        tracing::warn!(
+            "Public key at {:?} does not match the private seed; regenerating.",
+            pub_path
+        );
+        assert_within_state_root(pub_path, keys_dir)?;
+        if let Err(e) = replace_key_file(pub_path, derived_hex.as_bytes()) {
+            // A concurrent repair can make the replace fail on some platforms; the next
+            // pass re-reads what is on disk now.
+            last_error = Some(e);
+        }
+    }
+    Err(match last_error {
+        Some(e) => e.into(),
+        None => CryptoError::KeyPathOccupied {
+            path: pub_path.to_path_buf(),
+        },
+    })
+}
+
+/// `Ok` when `path` is a regular file (not a link, directory or device).
+fn require_regular_file(path: &Path) -> Result<(), CryptoError> {
+    if fs::symlink_metadata(path)?.is_file() {
+        Ok(())
+    } else {
+        Err(CryptoError::KeyPathOccupied {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+/// Create the key file `path` holding `bytes`, never replacing anything already there.
+///
+/// The bytes are written and synced to a new temp file in the same directory (created
+/// with `create_new`, user-only on Unix when `secret`), then published with
+/// `fs::hard_link`, which fails with `AlreadyExists` if any entry (a file, a directory, a
+/// symlink, dangling or not) has the final name and never follows a link there. Readers
+/// therefore see either no file or the complete bytes. Hard links are used because std
+/// has no portable no-replace rename (`fs::rename` replaces). Where the link fails for
+/// any other reason (FAT/exFAT, some network shares) nothing is written under the final
+/// name: the call fails with [`CryptoError::AtomicPublishUnavailable`] rather than
+/// publishing a file that could be read before its bytes are complete.
+///
+/// `AlreadyExists` comes back as `CryptoError::Io` so callers can adopt the winner.
+fn write_new_key_file(path: &Path, bytes: &[u8], secret: bool) -> Result<(), CryptoError> {
+    key_write_hook(path, KeyWriteStage::BeforeCreate);
+    let staged = stage_key_file(path, bytes, secret)?;
+    key_write_hook(path, KeyWriteStage::Staged);
+    let linked = link_no_replace(&staged, path);
+    remove_staged(&staged);
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        Err(source) => Err(CryptoError::AtomicPublishUnavailable {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// `true` when another writer already holds the final name.
+fn is_already_exists(error: &CryptoError) -> bool {
+    matches!(error, CryptoError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+}
+
+/// Remove a temp key file; a failure is logged, never silently dropped (the temp holds a
+/// copy of the key until someone deletes it).
+fn remove_staged(staged: &Path) {
+    if let Err(e) = fs::remove_file(staged) {
+        tracing::warn!(
+            "Could not remove temporary key file {:?}: {}; delete it by hand.",
+            staged,
+            e
+        );
+    }
+}
+
+/// Atomically replace `path` with a regular file holding `bytes`. Used only to repair a
+/// mismatched `public.pem`, where every honest writer writes the same derived bytes. A
+/// link at `path` is replaced, its target is never written.
+fn replace_key_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    key_write_hook(path, KeyWriteStage::BeforeCreate);
+    let staged = stage_key_file(path, bytes, false)?;
+    key_write_hook(path, KeyWriteStage::Staged);
+    let renamed = fs::rename(&staged, path);
+    if renamed.is_err() {
+        remove_staged(&staged);
+    }
+    renamed
+}
+
+/// Open a brand-new file for writing; user-only from the first instant on Unix when `secret`.
+fn open_new_key_file(path: &Path, secret: bool) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    options.open(path)
+}
+
+/// Write `bytes` into a new, uniquely named temp file next to `path` and sync it.
+/// Returns the temp path; on any failure the temp file is removed.
+fn stage_key_file(path: &Path, bytes: &[u8], secret: bool) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut attempts = 0;
+    let (staged, mut file) = loop {
+        let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        match open_new_key_file(&candidate, secret) {
+            Ok(file) => break (candidate, file),
+            // A leftover from a crashed run with a reused pid: try the next name.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    match written {
+        Ok(()) => Ok(staged),
+        Err(e) => {
+            remove_staged(&staged);
+            Err(e)
+        }
+    }
+}
+
+/// Publish `staged` under `path` without replacing anything there (a hard link).
+fn link_no_replace(staged: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(e) = key_write_hooks::link_failure(path) {
+        return Err(e);
+    }
+    fs::hard_link(staged, path)
+}
+
+/// Points inside key-file creation where tests can pause a writer (0625).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyWriteStage {
+    /// Nothing has been created for this key file yet.
+    BeforeCreate,
+    /// The new bytes are on disk but not yet complete under the final name.
+    Staged,
+}
+
+/// No-op outside tests: production builds have no hook.
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+fn key_write_hook(_path: &Path, _stage: KeyWriteStage) {}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn key_write_hook(path: &Path, stage: KeyWriteStage) {
+    key_write_hooks::fire(path, stage);
+}
+
+/// Integration-test seam (0625): from now on every no-replace publication of `path`
+/// fails the way it does on a file system without hard links. Compiled only with the
+/// `test-hooks` feature, which only the root crate's `[dev-dependencies]` enable; release
+/// builds (`cargo auditable build --release --all-features` on the root package) never
+/// see it.
+#[cfg(feature = "test-hooks")]
+pub fn fail_key_publication_for_tests(path: &Path) {
+    key_write_hooks::fail_links_to(path);
+}
+
+/// Test-only registry of key-write pause points, keyed by the key file's final path so
+/// tests in different temp directories never see each other's hooks (0625).
+#[cfg(any(test, feature = "test-hooks"))]
+mod key_write_hooks {
+    use super::KeyWriteStage;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    pub(super) type Hook = Arc<dyn Fn() + Send + Sync>;
+    static HOOKS: Mutex<Vec<(PathBuf, KeyWriteStage, Hook)>> = Mutex::new(Vec::new());
+    static LINK_FAILURES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// From now on every no-replace publication of `path` fails the way it does on a
+    /// file system without hard links.
+    pub(super) fn fail_links_to(path: &Path) {
+        LINK_FAILURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_path_buf());
+    }
+
+    pub(super) fn link_failure(path: &Path) -> Option<std::io::Error> {
+        LINK_FAILURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|p| p == path)
+            .then(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "hard links are not supported (forced by test)",
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn install(path: &Path, stage: KeyWriteStage, hook: Hook) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((path.to_path_buf(), stage, hook));
+    }
+
+    pub(super) fn fire(path: &Path, stage: KeyWriteStage) {
+        let matching: Vec<Hook> = HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(p, s, _)| p == path && *s == stage)
+            .map(|(_, _, h)| Arc::clone(h))
+            .collect();
+        for hook in matching {
+            hook();
+        }
     }
 }
 
@@ -353,6 +637,19 @@ pub fn read_public_key_hex(keys_dir: &Path) -> Result<Option<String>, CryptoErro
     Ok(Some(hex))
 }
 
+// Accepted residuals of key-file creation (0625). Creation refuses any existing entry at
+// the final name (including a dangling symlink) and never writes through a link, but this
+// is not a complete TOCTOU defence:
+// - a swap of the keys directory itself or any ancestor between checks and writes is not
+//   prevented (that needs handle-relative `openat`-style calls; a platform track);
+// - reads (`read_private_key`, `read_public_key`, `read_public_key_hex`) still follow
+//   symlinks, including ones that resolve inside the root;
+// - on Windows a new `private.key` has inherited ACLs until `icacls` narrows them, just
+//   after publication;
+// - a run that crashes between staging and publication can leave a `.<name>.<pid>.<n>.tmp`
+//   file in the keys directory (user-only on Unix);
+// - the legacy `private.pem` rename is unchanged;
+// - an attacker running as the same user can read or replace the keys anyway.
 pub(crate) fn assert_within_state_root(path: &Path, root: &Path) -> Result<(), CryptoError> {
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     // If the target already exists, canonicalize the full path to resolve
@@ -1624,5 +1921,386 @@ mod tests {
         let err = read_private_key(&path).unwrap_err();
         assert!(matches!(err, CryptoError::Hex(_)));
         assert!(std::error::Error::source(&err).is_some());
+    }
+
+    // -----------------------------------------------------------------
+    // 0625: key-file creation never follows a link, never clobbers, and
+    // concurrent first runs converge on one signing identity.
+    // -----------------------------------------------------------------
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    /// Upper bound on any wait in the synchronized tests, so an ordering that never happens
+    /// fails as an assertion instead of hanging the run.
+    const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Create a file symlink. Without the privilege (Windows) a local run prints
+    /// `NOT PROVEN` and the caller returns early; with `CI` set that is a failure instead.
+    fn make_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        match made {
+            Ok(()) => true,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "CI must be able to create symlinks for the 0625 key tests: {e}"
+                );
+                eprintln!("NOT PROVEN: could not create a symlink: {e}");
+                false
+            }
+        }
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A one-shot pause: the first writer to reach `stage` for `path` blocks there until
+    /// released (or `HOOK_TIMEOUT`); later writers pass straight through.
+    struct Pause {
+        reached: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+    }
+
+    fn pause_once_at(path: &Path, stage: KeyWriteStage) -> Pause {
+        let (reached_tx, reached) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let fired = AtomicBool::new(false);
+        let release_rx = Mutex::new(release_rx);
+        key_write_hooks::install(
+            path,
+            stage,
+            Arc::new(move || {
+                if fired.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let _ = reached_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(HOOK_TIMEOUT);
+            }),
+        );
+        Pause { reached, release }
+    }
+
+    type KeyResult = Result<(SigningKey, VerifyingKey), CryptoError>;
+
+    /// Run one caller of the public entry point until it pauses, run a second caller to
+    /// completion, then release the first. Returns (first, second).
+    fn race_through_entry_point(keys_dir: &Path, pause: Pause) -> (KeyResult, KeyResult) {
+        let first = {
+            let dir = keys_dir.to_path_buf();
+            std::thread::spawn(move || get_or_create_keys_in(&dir))
+        };
+        pause
+            .reached
+            .recv_timeout(HOOK_TIMEOUT)
+            .expect("first caller must reach the paused key-write stage");
+        let second = get_or_create_keys_in(keys_dir);
+        let _ = pause.release.send(());
+        let first = first.join().expect("first caller thread");
+        (first, second)
+    }
+
+    /// Both callers succeeded with one signing identity, and the files on disk are that
+    /// identity's pair with no temp file left behind.
+    fn assert_one_identity(keys_dir: &Path, first: KeyResult, second: KeyResult) {
+        let (first_sk, first_vk) = first.expect("first caller must succeed");
+        let (second_sk, second_vk) = second.expect("second caller must succeed");
+        assert_eq!(
+            first_sk.to_bytes(),
+            second_sk.to_bytes(),
+            "both callers must sign with one identity"
+        );
+        assert_eq!(first_vk.to_bytes(), second_vk.to_bytes());
+        assert_eq!(
+            first_vk.to_bytes(),
+            first_sk.verifying_key().to_bytes(),
+            "returned public key must match the seed"
+        );
+        let on_disk = read_private_key(&keys_dir.join("private.key")).unwrap();
+        assert_eq!(
+            on_disk.to_bytes(),
+            first_sk.to_bytes(),
+            "private.key on disk"
+        );
+        assert_eq!(
+            fs::read_to_string(keys_dir.join("public.pem")).unwrap(),
+            hex::encode(first_vk.to_bytes()),
+            "public.pem on disk must match the private seed"
+        );
+        assert_eq!(
+            file_names(keys_dir),
+            ["private.key", "public.pem"],
+            "no stray key or temp files"
+        );
+    }
+
+    fn write_seed(keys_dir: &Path, seed: [u8; 32]) -> SigningKey {
+        fs::write(keys_dir.join("private.key"), hex::encode(seed)).unwrap();
+        SigningKey::from_bytes(&seed)
+    }
+
+    /// T-4a: a dangling link at `private.key` is refused, not followed.
+    #[test]
+    fn fresh_install_refuses_a_dangling_private_key_symlink() {
+        let (temp, keys_dir) = temp_keys_dir();
+        let outside = temp.path().join("outside-private.key");
+        if !make_symlink(&outside, &keys_dir.join("private.key")) {
+            return;
+        }
+        let result = get_or_create_keys_in(&keys_dir);
+        assert!(
+            matches!(result, Err(CryptoError::KeyPathOccupied { .. })),
+            "a dangling private.key link must be refused, got {result:?}"
+        );
+        assert!(!outside.exists(), "the link target must not be created");
+        assert_eq!(
+            file_names(&keys_dir),
+            ["private.key"],
+            "nothing else may be written inside the keys dir"
+        );
+    }
+
+    /// T-4b: a dangling link at `public.pem` is refused when the public key is derived.
+    #[test]
+    fn missing_public_key_refuses_a_dangling_symlink() {
+        let (temp, keys_dir) = temp_keys_dir();
+        write_seed(&keys_dir, [7u8; 32]);
+        let outside = temp.path().join("outside-public.pem");
+        if !make_symlink(&outside, &keys_dir.join("public.pem")) {
+            return;
+        }
+        let result = get_or_create_keys_in(&keys_dir);
+        assert!(
+            matches!(result, Err(CryptoError::KeyPathOccupied { .. })),
+            "a dangling public.pem link must be refused, got {result:?}"
+        );
+        assert!(!outside.exists(), "the link target must not be created");
+    }
+
+    /// T-4c: the mismatch repair replaces a link with a regular file and leaves its target alone.
+    #[test]
+    fn mismatched_public_key_replaces_a_link_without_writing_through_it() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        let signing_key = write_seed(&keys_dir, [8u8; 32]);
+        let other = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
+        let target = keys_dir.join("old-public.pem");
+        fs::write(&target, hex::encode(other.to_bytes())).unwrap();
+        let link = keys_dir.join("public.pem");
+        if !make_symlink(&target, &link) {
+            return;
+        }
+        let (_sk, vk) = get_or_create_keys_in(&keys_dir).unwrap();
+        assert_eq!(vk.to_bytes(), signing_key.verifying_key().to_bytes());
+        assert!(
+            fs::symlink_metadata(&link).unwrap().file_type().is_file(),
+            "public.pem must now be a regular file"
+        );
+        assert_eq!(
+            fs::read_to_string(&link).unwrap(),
+            hex::encode(vk.to_bytes())
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            hex::encode(other.to_bytes()),
+            "the old link target must be byte-unchanged"
+        );
+    }
+
+    /// T-4d: a secret key file is user-only from creation (no later chmod involved).
+    #[cfg(unix)]
+    #[test]
+    fn key_file_is_created_user_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, keys_dir) = temp_keys_dir();
+        let path = keys_dir.join("private.key");
+        write_new_key_file(&path, b"00", true).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "new private key mode was {mode:o}");
+    }
+
+    /// T-4e: key creation never truncates or overwrites an existing file.
+    #[test]
+    fn key_file_creation_never_clobbers_an_existing_file() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        let path = keys_dir.join("private.key");
+        fs::write(&path, "existing").unwrap();
+        let err = write_new_key_file(&path, b"replacement", true)
+            .expect_err("creating over an existing file must fail");
+        assert!(is_already_exists(&err), "got {err:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "existing");
+        assert_eq!(file_names(&keys_dir), ["private.key"], "no temp file left");
+    }
+
+    /// T-4g (pin, green on base): a fresh install replaces a stale regular `public.pem`.
+    #[test]
+    fn fresh_install_replaces_a_stale_public_key_file() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        let stale = SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+        fs::write(keys_dir.join("public.pem"), hex::encode(stale.to_bytes())).unwrap();
+        let (sk, vk) = get_or_create_keys_in(&keys_dir).unwrap();
+        assert_eq!(vk.to_bytes(), sk.verifying_key().to_bytes());
+        assert_eq!(
+            fs::read_to_string(keys_dir.join("public.pem")).unwrap(),
+            hex::encode(vk.to_bytes())
+        );
+    }
+
+    /// T-4h (pin, green on base): reads still follow a link to an existing in-root key.
+    #[test]
+    fn existing_private_key_symlink_inside_root_is_still_read() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        let seed = [6u8; 32];
+        let real = keys_dir.join("real-private.key");
+        fs::write(&real, hex::encode(seed)).unwrap();
+        if !make_symlink(&real, &keys_dir.join("private.key")) {
+            return;
+        }
+        let (sk, _vk) = get_or_create_keys_in(&keys_dir).unwrap();
+        assert_eq!(sk.to_bytes(), seed);
+    }
+
+    /// R1: a caller arriving while the first run's private key is not yet complete never
+    /// reads partial bytes; both runs end with one identity.
+    #[test]
+    fn concurrent_first_run_never_reads_a_half_written_private_key() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        let pause = pause_once_at(&keys_dir.join("private.key"), KeyWriteStage::Staged);
+        let (first, second) = race_through_entry_point(&keys_dir, pause);
+        assert_one_identity(&keys_dir, first, second);
+    }
+
+    /// R2: the run that loses the race to publish `private.key` adopts the winner's key
+    /// instead of overwriting it.
+    #[test]
+    fn concurrent_first_run_loser_adopts_the_winners_private_key() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        let pause = pause_once_at(&keys_dir.join("private.key"), KeyWriteStage::BeforeCreate);
+        let (first, second) = race_through_entry_point(&keys_dir, pause);
+        assert_one_identity(&keys_dir, first, second);
+    }
+
+    /// R3: two runs deriving a missing `public.pem` never read a half-written one.
+    #[test]
+    fn concurrent_public_key_publication_is_never_read_half_written() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        write_seed(&keys_dir, [11u8; 32]);
+        let pause = pause_once_at(&keys_dir.join("public.pem"), KeyWriteStage::Staged);
+        let (first, second) = race_through_entry_point(&keys_dir, pause);
+        assert_one_identity(&keys_dir, first, second);
+    }
+
+    /// R4: two runs repairing a mismatched `public.pem` never read a half-written one.
+    #[test]
+    fn concurrent_public_key_repair_is_never_read_half_written() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        write_seed(&keys_dir, [12u8; 32]);
+        let stale = SigningKey::from_bytes(&[13u8; 32]).verifying_key();
+        fs::write(keys_dir.join("public.pem"), hex::encode(stale.to_bytes())).unwrap();
+        let pause = pause_once_at(&keys_dir.join("public.pem"), KeyWriteStage::Staged);
+        let (first, second) = race_through_entry_point(&keys_dir, pause);
+        assert_one_identity(&keys_dir, first, second);
+    }
+
+    /// R6: where no-replace publication is unavailable, concurrent first runs fail with
+    /// the explicit error and never expose `private.key` under its final name, not even
+    /// while one of them holds a fully staged copy; no temp file is left behind.
+    #[test]
+    fn unavailable_atomic_publication_fails_explicitly_and_never_exposes_the_private_key() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        let priv_path = keys_dir.join("private.key");
+        key_write_hooks::fail_links_to(&priv_path);
+        let pause = pause_once_at(&priv_path, KeyWriteStage::Staged);
+        let first = {
+            let dir = keys_dir.clone();
+            std::thread::spawn(move || get_or_create_keys_in(&dir))
+        };
+        pause
+            .reached
+            .recv_timeout(HOOK_TIMEOUT)
+            .expect("first caller must reach the staged stage");
+        let second = get_or_create_keys_in(&keys_dir);
+        let visible_while_staged = priv_path.exists();
+        let _ = pause.release.send(());
+        let first = first.join().expect("first caller thread");
+        assert!(
+            !visible_while_staged,
+            "private.key must not exist under its final name before it is complete"
+        );
+        for (who, result) in [("first", first), ("second", second)] {
+            assert!(
+                matches!(result, Err(CryptoError::AtomicPublishUnavailable { .. })),
+                "{who} caller must fail explicitly, got {result:?}"
+            );
+        }
+        assert_eq!(
+            file_names(&keys_dir),
+            Vec::<String>::new(),
+            "no key or temp file may be left behind"
+        );
+    }
+
+    /// R7: a missing `public.pem` that cannot be published atomically is not created in
+    /// place; the call fails explicitly and leaves `private.key` untouched.
+    #[test]
+    fn unavailable_atomic_publication_of_the_public_key_fails_explicitly() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        write_seed(&keys_dir, [16u8; 32]);
+        let before = fs::read(keys_dir.join("private.key")).unwrap();
+        key_write_hooks::fail_links_to(&keys_dir.join("public.pem"));
+        let result = get_or_create_keys_in(&keys_dir);
+        assert!(
+            matches!(result, Err(CryptoError::AtomicPublishUnavailable { .. })),
+            "must fail explicitly, got {result:?}"
+        );
+        assert_eq!(fs::read(keys_dir.join("private.key")).unwrap(), before);
+        assert_eq!(
+            file_names(&keys_dir),
+            ["private.key"],
+            "no public.pem or temp file may be left behind"
+        );
+    }
+
+    /// R5 (pin, green on base): a `public.pem` that another writer publishes first is
+    /// verified against the seed before it is accepted; a mismatched one is repaired.
+    #[test]
+    fn public_key_published_by_another_writer_is_verified_before_it_is_accepted() {
+        let (_temp, keys_dir) = temp_keys_dir();
+        let signing_key = write_seed(&keys_dir, [14u8; 32]);
+        let pub_path = keys_dir.join("public.pem");
+        let stale_hex = hex::encode(
+            SigningKey::from_bytes(&[15u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let fired = AtomicBool::new(false);
+        let injected = pub_path.clone();
+        key_write_hooks::install(
+            &pub_path,
+            KeyWriteStage::BeforeCreate,
+            Arc::new(move || {
+                if !fired.swap(true, Ordering::SeqCst) {
+                    fs::write(&injected, &stale_hex).unwrap();
+                }
+            }),
+        );
+        let (sk, vk) = get_or_create_keys_in(&keys_dir).unwrap();
+        assert_eq!(sk.to_bytes(), signing_key.to_bytes());
+        assert_eq!(vk.to_bytes(), signing_key.verifying_key().to_bytes());
+        assert_eq!(
+            fs::read_to_string(&pub_path).unwrap(),
+            hex::encode(vk.to_bytes()),
+            "a mismatched public.pem must not be accepted"
+        );
+        assert_eq!(file_names(&keys_dir), ["private.key", "public.pem"]);
     }
 }

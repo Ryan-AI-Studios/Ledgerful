@@ -582,12 +582,28 @@ pub struct SecurityBoundariesResponse {
     pub boundaries: serde_json::Value,
 }
 
+/// Smallest `days` value `GET /api/trends` uses; smaller requests are clamped up to it.
+pub(crate) const TRENDS_DAYS_MIN: u64 = 1;
+/// Largest `days` value `GET /api/trends` uses; larger requests are clamped down to it.
+pub(crate) const TRENDS_DAYS_MAX: u64 = 365;
+/// `days` used by `GET /api/trends` when the query omits it.
+pub(crate) const TRENDS_DAYS_DEFAULT: u64 = 90;
+
 #[derive(Debug, Deserialize, Default)]
 #[cfg_attr(
     any(test, feature = "openapi", feature = "web"),
     derive(IntoParams, ToSchema)
 )]
 pub struct TrendsQuery {
+    /// Number of days of history, 1 to 365 (default 90); values outside the range are clamped, not rejected.
+    #[cfg_attr(
+        any(test, feature = "openapi", feature = "web"),
+        param(minimum = 1, maximum = 365)
+    )]
+    #[cfg_attr(
+        any(test, feature = "openapi", feature = "web"),
+        schema(minimum = 1, maximum = 365)
+    )]
     pub(crate) days: Option<u64>,
 }
 

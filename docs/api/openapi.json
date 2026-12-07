@@ -891,6 +891,7 @@
           {
             "name": "days",
             "in": "query",
+            "description": "Number of days of history, 1 to 365 (default 90); values outside the range are clamped, not rejected.",
             "required": false,
             "schema": {
               "type": [
@@ -898,7 +899,8 @@
                 "null"
               ],
               "format": "int64",
-              "minimum": 0
+              "maximum": 365,
+              "minimum": 1
             }
           }
         ],
@@ -3315,7 +3317,9 @@
               "null"
             ],
             "format": "int64",
-            "minimum": 0
+            "description": "Number of days of history, 1 to 365 (default 90); values outside the range are clamped, not rejected.",
+            "maximum": 365,
+            "minimum": 1
           }
         }
       },

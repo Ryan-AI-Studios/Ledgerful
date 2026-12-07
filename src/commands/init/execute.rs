@@ -75,8 +75,23 @@ pub fn execute_init_with(no_gitignore: bool, enforce: bool, operator_pack: bool)
             }
         }
         // Auto-pin freshly generated public key into trusted_public_keys (0072 pin C).
-        if let Ok(keys_dir) = crate::ledger::crypto::get_keys_dir() {
-            let _ = crate::ledger::crypto::get_or_create_keys_in(&keys_dir);
+        // Enforce mode writes `require_signing = true`, so a signing key it cannot
+        // provision fails init here, before that config is written (0625). Observe mode
+        // does not require signing and keeps going without a pinned key.
+        let keys_dir = match crate::ledger::crypto::get_keys_dir() {
+            Ok(keys_dir) => Some(keys_dir),
+            Err(e) if enforce => return Err(enforce_key_error("locate the key store", &e)),
+            Err(_) => None,
+        };
+        if let Some(keys_dir) = keys_dir {
+            if let Err(e) = crate::ledger::crypto::get_or_create_keys_in(&keys_dir)
+                && enforce
+            {
+                return Err(enforce_key_error(
+                    &format!("create it in {}", keys_dir.display()),
+                    &e,
+                ));
+            }
             if let Ok(Some(pub_hex)) = crate::ledger::crypto::read_public_key_hex(&keys_dir) {
                 let pin_line = format!("trusted_public_keys = [\"{}\"]\n", pub_hex);
                 if contents.contains("[intent]") {
@@ -237,6 +252,13 @@ pub fn execute_init_with(no_gitignore: bool, enforce: bool, operator_pack: bool)
         super::pack::apply_operator_pack(&layout, &mut std::io::stdout())?;
     }
     Ok(())
+}
+
+/// `init --enforce` cannot provision the signing key its config would require.
+fn enforce_key_error(step: &str, error: &crate::ledger::crypto::CryptoError) -> miette::Report {
+    miette::miette!(
+        "ledgerful init --enforce requires a signing key, but could not {step}: {error}.          No configuration was written; fix the key store or run `ledgerful init` without --enforce."
+    )
 }
 
 pub(crate) fn write_initial_mode_ledger_entry(

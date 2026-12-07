@@ -27,6 +27,11 @@ tracing = "0.1"
 unicode-normalization = "0.1"
 uuid = { version = "1.26", features = ["v4", "serde"] }
 
+[features]
+# Test seam (0625): exposes `crypto::fail_key_publication_for_tests`. Enabled only by the
+# root crate's [dev-dependencies]; never part of a release build.
+test-hooks = []
+
 [dev-dependencies]
 rstest = "0.27.0"
 tempfile = "3"

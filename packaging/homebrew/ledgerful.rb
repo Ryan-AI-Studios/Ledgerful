@@ -50,7 +50,11 @@ class Ledgerful < Formula
       odie "ledgerful binary not found in archive (buildpath children: #{children})"
     end
 
+    # Third-party licence notices ship next to the binary from 0625 on; archives
+    # published before that do not carry the file, so install it only if present.
+    notices = binary.dirname/"THIRD_PARTY_NOTICES"
     bin.install binary => "ledgerful"
+    doc.install notices if notices.exist?
   end
 
   def caveats

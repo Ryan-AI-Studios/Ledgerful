@@ -15,8 +15,9 @@ use std::process::Command;
 const DEFAULT_DEMO_DIR: &str = "ledgerful-demo";
 const DEMO_EVIDENCE_FILE: &str = "ledgerful-DEMO-evidence.zip";
 
-/// Canonical golden-path steps (Track 0070). Mirrored byte-for-byte intent in
-/// `docs/golden-path.md` — keep both in sync (unit test guards argv substrings).
+/// Canonical golden-path steps (Track 0070). Mirrored in `docs/golden-path.md` — keep both
+/// in sync: `golden_path_doc_mirrors_canonical_argv` compares the doc's block with this
+/// constant byte for byte (after line-ending normalisation, 0625).
 ///
 /// Success criterion: human-visible cryptographic VALID + openable DEMO zip.
 /// Not `demo` exit 0 alone.
@@ -634,10 +635,105 @@ mod tests {
         );
     }
 
+    /// The fenced block under `## Canonical path` in `doc` must equal `canonical`, line
+    /// for line, after `\r\n` -> `\n` and trailing-newline trimming (0625). A missing
+    /// heading or fence is an error, never a pass.
+    fn golden_path_doc_drift(doc: &str, canonical: &str) -> Result<(), String> {
+        let doc = doc.replace("\r\n", "\n");
+        let canonical = canonical.replace("\r\n", "\n");
+        let lines: Vec<&str> = doc.lines().collect();
+        let heading = lines
+            .iter()
+            .position(|l| l.starts_with("## Canonical path"))
+            .ok_or("docs/golden-path.md: heading `## Canonical path` not found")?;
+        let mut open = None;
+        for (i, line) in lines.iter().enumerate().skip(heading + 1) {
+            if line.starts_with("## ") {
+                break;
+            }
+            if *line == "```text" {
+                open = Some(i);
+                break;
+            }
+        }
+        let open = open.ok_or(
+            "docs/golden-path.md: opening ```text fence under `## Canonical path` not found",
+        )?;
+        let close = lines
+            .iter()
+            .skip(open + 1)
+            .position(|l| *l == "```")
+            .map(|offset| open + 1 + offset)
+            .ok_or("docs/golden-path.md: closing ``` fence of the canonical block not found")?;
+        let block = &lines[open + 1..close];
+        let expected: Vec<&str> = canonical.trim_end_matches('\n').lines().collect();
+        for n in 0..block.len().max(expected.len()) {
+            let (a, b) = (block.get(n).copied(), expected.get(n).copied());
+            if a != b {
+                return Err(format!(
+                    "docs/golden-path.md block line {} differs from GOLDEN_PATH_CANONICAL_STEPS: doc={:?} canonical={:?}",
+                    n + 1,
+                    a.unwrap_or("<no line>"),
+                    b.unwrap_or("<no line>")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    const DRIFT_CANONICAL: &str = "# step\nledgerful demo --keep\ncd ./ledgerful-demo\n";
+
+    fn drift_doc(block: &str) -> String {
+        format!(
+            "# Title\n\n## Canonical path\n\n```text\n{block}```\n\n## Next\n\n```bash\nx\n```\n"
+        )
+    }
+
+    /// T-3a: one changed argv token on one line is reported with its line number.
+    #[test]
+    fn golden_path_doc_drift_flags_a_changed_argv_line() {
+        let doc = drift_doc("# step\nledgerful demo --keep\ncd ./ledgerful-demo2\n");
+        let err = golden_path_doc_drift(&doc, DRIFT_CANONICAL)
+            .expect_err("a changed argv line must be reported");
+        assert!(err.contains("line 3"), "message must name line 3: {err}");
+        assert!(
+            err.contains("cd ./ledgerful-demo2"),
+            "message must show the doc text: {err}"
+        );
+    }
+
+    /// T-3b: a missing heading, opening fence or closing fence is an error.
+    #[test]
+    fn golden_path_doc_drift_flags_a_missing_block() {
+        let no_heading = "# Title\n\n```text\n# step\n```\n";
+        let no_open = "# Title\n\n## Canonical path\n\nprose only\n\n## Next\n\n```text\nx\n```\n";
+        let no_close = "# Title\n\n## Canonical path\n\n```text\n# step\nledgerful demo --keep\n";
+        for (label, doc) in [
+            ("no heading", no_heading),
+            ("no opening fence", no_open),
+            ("no closing fence", no_close),
+        ] {
+            assert!(
+                golden_path_doc_drift(doc, DRIFT_CANONICAL).is_err(),
+                "{label}: a missing block must be an error"
+            );
+        }
+    }
+
+    /// T-3c (pin): an equal block passes with LF and with CRLF line endings.
+    #[test]
+    fn golden_path_doc_drift_accepts_equal_and_crlf() {
+        let lf = drift_doc(DRIFT_CANONICAL);
+        assert_eq!(golden_path_doc_drift(&lf, DRIFT_CANONICAL), Ok(()));
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(golden_path_doc_drift(&crlf, DRIFT_CANONICAL), Ok(()));
+    }
+
     /// Single-source narration drift guard: docs/golden-path.md mirrors the const.
     #[test]
     fn golden_path_doc_mirrors_canonical_argv() {
         let doc = include_str!("../../docs/golden-path.md");
+        golden_path_doc_drift(doc, GOLDEN_PATH_CANONICAL_STEPS).unwrap_or_else(|e| panic!("{e}"));
         for needle in [
             "ledgerful demo --keep",
             "verify --signatures --chain",
