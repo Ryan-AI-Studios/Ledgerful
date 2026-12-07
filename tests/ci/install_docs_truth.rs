@@ -1988,6 +1988,170 @@ fn embedded_dashboard_checkouts_do_not_persist_credentials() {
     );
 }
 
+/// Bash for running workflow step scripts: Git Bash on Windows (bare `bash` there may be
+/// WSL), as in tests/integration/require_secret.rs; `bash` elsewhere. Required, not skipped.
+fn step_bash() -> std::process::Command {
+    if cfg!(windows) {
+        for candidate in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ] {
+            if std::path::Path::new(candidate).is_file() {
+                return std::process::Command::new(candidate);
+            }
+        }
+    }
+    std::process::Command::new("bash")
+}
+
+/// Run a workflow step's `run:` script with bash (script on stdin) and the given env;
+/// returns the exit code.
+fn run_step_script(script: &str, env: &[(&str, &str)]) -> Result<i32, String> {
+    use std::io::Write as _;
+    let mut cmd = step_bash();
+    cmd.arg("-s")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("bash is required to run workflow step scripts: {err}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("bash stdin")?
+        .write_all(script.as_bytes())
+        .map_err(|err| format!("writing the step script to bash: {err}"))?;
+    let status = child
+        .wait()
+        .map_err(|err| format!("waiting for bash: {err}"))?;
+    status
+        .code()
+        .ok_or_else(|| "bash was terminated by a signal".to_string())
+}
+
+/// 0627 (review round 2 #1): run the artifact id check step itself. One numeric id passes;
+/// an empty, spaced, comma-separated, non-numeric, negative or multi-line id fails.
+fn check_artifact_id_step_behaviour(doc: &serde_yaml::Value, job: &str) -> Result<(), String> {
+    let steps = job_steps(doc, job)?;
+    let check = find_step(steps, "artifact id check", |step| {
+        yaml_str(step, "name") == Some("Validate the export artifact id")
+    })?;
+    let script = yaml_str(check, "run").ok_or("the artifact id check has no run")?;
+    let cases = [
+        ("4521987654", true),
+        ("", false),
+        ("12 34", false),
+        ("1,2", false),
+        ("abc", false),
+        ("-1", false),
+        ("12\n34", false),
+    ];
+    for (id, accept) in cases {
+        let code = run_step_script(script, &[("ARTIFACT_ID", id)])?;
+        if (code == 0) != accept {
+            return Err(format!(
+                "job {job}: the artifact id check exited {code} for ARTIFACT_ID={id:?} (expected {})",
+                if accept { "0" } else { "non-zero" }
+            ));
+        }
+    }
+    Ok(())
+}
+
+const REAL_BUNDLE_TEST: &str = "ledgerful commands::web::server::handlers::tests::embedded_spa_handler_real_bundle_cache_and_next_miss";
+const FALLBACK_TEST: &str = "ledgerful commands::web::server::handlers::tests::embedded_spa_fallback_message_is_the_locked_sentence";
+
+/// 0627 (review round 2 #2): run the real-bundle list check with `cargo` replaced by a bash
+/// function that prints a given list. A list with the real-bundle test passes; a list with
+/// only the fallback test (embed-spa lost) or an empty list fails.
+fn check_real_bundle_list_step_behaviour(doc: &serde_yaml::Value) -> Result<(), String> {
+    let steps = job_steps(doc, "embed-spa-test")?;
+    let check = find_step(steps, "real-bundle list check", |step| {
+        yaml_str(step, "name") == Some("Require the real-bundle test in the list")
+    })?;
+    let script = yaml_str(check, "run").ok_or("the list check has no run")?;
+    let stubbed = format!("cargo() {{ printf '%s\\n' \"$FAKE_NEXTEST_LIST\"; }}\n{script}");
+    let with_real = format!("{FALLBACK_TEST}\n{REAL_BUNDLE_TEST}");
+    let cases = [
+        (with_real.as_str(), true),
+        (FALLBACK_TEST, false),
+        ("", false),
+    ];
+    for (list, accept) in cases {
+        let code = run_step_script(&stubbed, &[("FAKE_NEXTEST_LIST", list)])?;
+        if (code == 0) != accept {
+            return Err(format!(
+                "the real-bundle list check exited {code} for list {list:?} (expected {})",
+                if accept { "0" } else { "non-zero" }
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn embedded_dashboard_step_scripts_reject_bad_ids_and_a_lost_real_bundle_test() {
+    let reusable = parse_workflow("embedded-dashboard.yml", REUSABLE_SRC);
+    let release = parse_workflow("release.yml", RELEASE_SRC);
+    check_artifact_id_step_behaviour(&reusable, "embed-spa-test")
+        .unwrap_or_else(|err| panic!("embedded-dashboard.yml: {err}"));
+    check_artifact_id_step_behaviour(&release, "build")
+        .unwrap_or_else(|err| panic!("release.yml: {err}"));
+    check_real_bundle_list_step_behaviour(&reusable)
+        .unwrap_or_else(|err| panic!("embedded-dashboard.yml: {err}"));
+}
+
+#[test]
+fn embedded_dashboard_step_script_checks_reject_inverted_or_warning_only_gates() {
+    let inverted_reusable = mutate(
+        REUSABLE_SRC,
+        "if ! [[ \"${ARTIFACT_ID}\" =~",
+        "if [[ \"${ARTIFACT_ID}\" =~",
+    );
+    assert!(
+        check_artifact_id_step_behaviour(
+            &parse_workflow("inverted", &inverted_reusable),
+            "embed-spa-test"
+        )
+        .is_err_and(|err| err.contains(" exited ")),
+        "the behaviour check must reject an inverted id check in embedded-dashboard.yml"
+    );
+    let inverted_release = mutate(
+        RELEASE_SRC,
+        "if ! [[ \"${ARTIFACT_ID}\" =~",
+        "if [[ \"${ARTIFACT_ID}\" =~",
+    );
+    assert!(
+        check_artifact_id_step_behaviour(&parse_workflow("inverted", &inverted_release), "build")
+            .is_err_and(|err| err.contains(" exited ")),
+        "the behaviour check must reject an inverted id check in release.yml"
+    );
+    let no_exit_id = mutate(
+        RELEASE_SRC,
+        "refusing an unrestricted download\" >&2\n            exit 1\n",
+        "refusing an unrestricted download\" >&2\n",
+    );
+    assert!(
+        check_artifact_id_step_behaviour(&parse_workflow("no exit", &no_exit_id), "build")
+            .is_err_and(|err| err.contains(" exited ")),
+        "the behaviour check must reject an id check that only warns"
+    );
+    let warning_only = mutate(
+        REUSABLE_SRC,
+        "is not in the release embed-spa test list\" >&2; exit 1; }",
+        "is not in the release embed-spa test list\" >&2; }",
+    );
+    assert!(
+        check_real_bundle_list_step_behaviour(&parse_workflow("warning only", &warning_only))
+            .is_err_and(|err| err.contains(" exited ")),
+        "the behaviour check must reject a list check without exit 1"
+    );
+}
+
 #[test]
 fn build_rs_keeps_git_sha_and_names_embed_spa_panic_literals() {
     let source = include_str!("../../build.rs");
