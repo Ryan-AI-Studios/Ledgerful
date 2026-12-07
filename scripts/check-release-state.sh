@@ -9,9 +9,11 @@
 # Exit 0 when (1) is still under ## [Unreleased] (normal in-dev) and (2) matches
 # (or the registry is unreachable — warn-not-fail, see below).
 #
-# Report-only (non-failing) warning when the ci.yml frontend ref
-# pin is behind ledgerful-frontend main. Do NOT refresh that pin here
-# (0098 §4.7 — blocked on Node 24 + frontend-owned Linux CSP gap).
+# Report-only (non-failing) warning when the embedded dashboard frontend pin
+# (.github/frontend-pin.sha, built by .github/workflows/embedded-dashboard.yml)
+# is behind ledgerful-frontend main. Refresh it only by the pairing recipe in
+# docs/package-distribution.md ("Embedded dashboard pairing"): the pin and the
+# vendored CSP manifest move together.
 # smoke.yml does not check out the frontend (0492).
 #
 # Optional env for deterministic red-path tests (DoD-4):
@@ -29,23 +31,19 @@ source "${SCRIPT_DIR}/lib/release-changelog.sh"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Extract first 40-hex frontend pin from a workflow file (ref: <sha>).
-_workflow_frontend_ref() {
-  local file="$1"
-  if [ ! -f "$file" ]; then
-    return 1
-  fi
-  grep -E 'ref: [0-9a-f]{40}' "$file" | head -n1 \
-    | sed -E 's/.*ref: ([0-9a-f]{40}).*/\1/' || true
+# Print the validated embedded dashboard frontend pin (empty when it is absent
+# or not exactly 40 lowercase hex; scripts/read-frontend-pin.mjs decides).
+_frontend_pin() {
+  node scripts/read-frontend-pin.mjs .github/frontend-pin.sha 2>/dev/null || true
 }
 
-# Report-only: name when the ci.yml frontend pin lags frontend main.
+# Report-only: name when the frontend pin lags frontend main.
 # smoke.yml does not check out the frontend (0492).
 # Offline / ls-remote failure → skip with a warning (does not fail the gate).
-# Reason this is non-failing: refreshing the ci.yml pin is blocked on Node 24 +
-# the frontend-owned Linux CSP-manifest gap (0098 §4.7 / deferred.md). A gate
-# that cannot be satisfied would get disabled; detection without enforcement
-# keeps the drift visible.
+# Reason this is non-failing: frontend main moving ahead is normal; a bump is a
+# deliberate PR that refreshes the pin and the vendored CSP manifest together
+# (docs/package-distribution.md, "Embedded dashboard pairing"). Detection
+# without enforcement keeps the drift visible.
 warn_stale_frontend_pins() {
   local frontend_main=""
   local ls_out=""
@@ -60,19 +58,22 @@ warn_stale_frontend_pins() {
   fi
 
   local wf pin
+  pin="$(_frontend_pin)"
   for wf in .github/workflows/ci.yml; do
-    pin="$(_workflow_frontend_ref "$wf" || true)"
-    if [ -z "$pin" ]; then
-      echo "warn: no frontend ref pin found in ${wf}" >&2
-      continue
-    fi
-    if [ "$pin" != "$frontend_main" ]; then
-      # Report-only — do not affect exit code (0098 §4.7).
-      echo "warn: ${wf} frontend ref: ${pin} is behind ledgerful-frontend main ${frontend_main} (detection-only; not failing — Node 24 + Linux CSP gap blocks refresh; see 0098 §4.7)" >&2
-    else
-      echo "ok: ${wf} frontend ref matches ledgerful-frontend main"
+    if ! grep -q 'uses: ./.github/workflows/embedded-dashboard.yml' "$wf"; then
+      echo "warn: ${wf} does not call embedded-dashboard.yml (the pinned dashboard export)" >&2
     fi
   done
+  if [ -z "$pin" ]; then
+    echo "warn: no valid frontend pin in .github/frontend-pin.sha" >&2
+    return 0
+  fi
+  if [ "$pin" != "$frontend_main" ]; then
+    # Report-only — do not affect exit code.
+    echo "warn: .github/frontend-pin.sha frontend ref: ${pin} is behind ledgerful-frontend main ${frontend_main} (detection-only; not failing — bump the pin and the vendored CSP manifest together, see docs/package-distribution.md)" >&2
+  else
+    echo "ok: .github/frontend-pin.sha frontend ref matches ledgerful-frontend main"
+  fi
 }
 
 version="$(cargo_toml_version "Cargo.toml")"

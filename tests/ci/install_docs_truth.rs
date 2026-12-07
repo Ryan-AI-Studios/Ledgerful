@@ -1041,6 +1041,7 @@ fn smoke_yml_installs_without_building_the_spa() {
     let smoke = include_str!("../../.github/workflows/smoke.yml");
     let ci = include_str!("../../.github/workflows/ci.yml");
     let release = include_str!("../../.github/workflows/release.yml");
+    let reusable = include_str!("../../.github/workflows/embedded-dashboard.yml");
     let gate = include_str!("../../scripts/check-release-state.sh");
     let docs = include_str!("../../docs/package-distribution.md");
 
@@ -1093,11 +1094,11 @@ fn smoke_yml_installs_without_building_the_spa() {
         present.join("\n  ")
     );
 
+    // 0627: the export moved into the one reusable workflow both ci.yml and release.yml call;
+    // the frontend commit is named only in .github/frontend-pin.sha.
     let ci_required = [
-        "7e14d3ece89533dac87138360ab0fc19673cf0d1",
-        "ledgerful-web-spa",
-        "node-version: 24",
-        "smoke.yml does not build this frontend (0492); this pin stays on ci.yml.",
+        "uses: ./.github/workflows/embedded-dashboard.yml",
+        "smoke.yml does not build this frontend (0492).",
     ];
     let ci_missing: Vec<&str> = ci_required
         .into_iter()
@@ -1108,6 +1109,20 @@ fn smoke_yml_installs_without_building_the_spa() {
         "ci.yml is missing smoke-boundary literals:\n  {}",
         ci_missing.join("\n  ")
     );
+    let reusable_required = [
+        "ledgerful-web-spa",
+        "node-version: 24",
+        ".github/frontend-pin.sha",
+    ];
+    let reusable_missing: Vec<&str> = reusable_required
+        .into_iter()
+        .filter(|literal| !reusable.contains(literal))
+        .collect();
+    assert!(
+        reusable_missing.is_empty(),
+        "embedded-dashboard.yml is missing export literals:\n  {}",
+        reusable_missing.join("\n  ")
+    );
     assert!(
         !ci.contains("Keep identical to smoke.yml"),
         "ci.yml must not keep the old smoke.yml identity clause"
@@ -1117,7 +1132,13 @@ fn smoke_yml_installs_without_building_the_spa() {
     // Line-bounded so a future `needs: [clippy, …]` cannot hide inside a longer list.
     assert_eq!(ci.matches("needs: [clippy]\n").count(), 0);
 
-    let release_required = ["ledgerful-web-spa", "--all-features", "node-version: 24"];
+    // 0627: the release matrix downloads the export by the artifact id the reusable workflow
+    // recorded, not by the name ledgerful-web-spa (which now lives in embedded-dashboard.yml).
+    let release_required = [
+        "artifact-ids: ${{ needs.web-build.outputs.artifact_id }}",
+        "--all-features",
+        "node-version: 24",
+    ];
     let release_missing: Vec<&str> = release_required
         .into_iter()
         .filter(|literal| !release.contains(literal))
@@ -1151,6 +1172,984 @@ fn smoke_yml_installs_without_building_the_spa() {
 
     assert!(docs.contains("`smoke.yml` does not check out the frontend."));
     assert!(!docs.contains("`ci.yml` / `smoke.yml` frontend"));
+}
+
+/// 0627: true when `line` holds `ref: ` followed by 40 lowercase hex characters.
+fn has_forty_hex_ref(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(at) = rest.find("ref: ") {
+        let tail = &rest[at + "ref: ".len()..];
+        let hex = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            .count();
+        if hex >= 40 {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+/// 0627: the embedded frontend commit is named only in `.github/frontend-pin.sha`, and the one
+/// checkout of the frontend (in `embedded-dashboard.yml`) reads it through the validator.
+#[test]
+fn frontend_pin_file_is_the_only_frontend_ref() {
+    let pin = include_str!("../../.github/frontend-pin.sha");
+    let reusable = include_str!("../../.github/workflows/embedded-dashboard.yml");
+    let ci = include_str!("../../.github/workflows/ci.yml");
+    let release = include_str!("../../.github/workflows/release.yml");
+    let gate = include_str!("../../scripts/check-release-state.sh");
+
+    assert_eq!(pin.len(), 41, "frontend-pin.sha must be 40 hex and one LF");
+    assert!(pin.ends_with('\n') && !pin.contains('\r'));
+    assert!(
+        pin[..40]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "frontend-pin.sha must be lowercase hex"
+    );
+
+    for literal in [
+        "scripts/read-frontend-pin.mjs",
+        ".github/frontend-pin.sha",
+        "ref: ${{ steps.pin.outputs.sha }}",
+        "repository: Ryan-AI-Studios/ledgerful-frontend",
+        "value: ${{ jobs.web-export.outputs.frontend_sha }}",
+        "value: ${{ jobs.web-export.outputs.artifact_id }}",
+    ] {
+        assert!(
+            reusable.contains(literal),
+            "embedded-dashboard.yml is missing {literal}"
+        );
+    }
+    assert_eq!(
+        reusable
+            .matches("repository: Ryan-AI-Studios/ledgerful-frontend")
+            .count(),
+        1,
+        "embedded-dashboard.yml must check out the frontend exactly once"
+    );
+    assert!(
+        !reusable.lines().any(has_forty_hex_ref),
+        "embedded-dashboard.yml must not name a frontend commit literally"
+    );
+
+    for (label, source) in [("ci.yml", ci), ("release.yml", release)] {
+        let web_build = job_lines(source, "web-build");
+        assert!(
+            web_build
+                .iter()
+                .any(|line| line.trim() == "uses: ./.github/workflows/embedded-dashboard.yml"),
+            "{label} web-build must call embedded-dashboard.yml"
+        );
+        assert!(
+            !web_build.iter().any(|line| line.contains("ls-remote")),
+            "{label} web-build must not resolve a frontend ref at run time"
+        );
+        for forbidden in [
+            "repository: Ryan-AI-Studios/ledgerful-frontend",
+            "frontend_ref",
+            "read-frontend-pin",
+            "id: pin",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "{label} must not contain {forbidden}"
+            );
+        }
+        assert!(
+            !source.lines().any(has_forty_hex_ref),
+            "{label} must not pin a frontend commit literally; use .github/frontend-pin.sha"
+        );
+    }
+    assert!(release.contains("needs.web-build.outputs.frontend_sha"));
+    // The release matrix downloads the export by the id the reusable workflow recorded, so a
+    // rerun cannot hand it a same-name artifact from another attempt.
+    let build = job_lines(release, "build");
+    assert!(
+        build
+            .iter()
+            .any(|line| line.trim() == "artifact-ids: ${{ needs.web-build.outputs.artifact_id }}"),
+        "release.yml build must download the SPA by artifact id"
+    );
+    assert!(
+        !build
+            .iter()
+            .any(|line| line.trim() == "name: ledgerful-web-spa"),
+        "release.yml build must not download the SPA by name"
+    );
+    assert!(gate.contains("frontend-pin.sha"));
+}
+
+/// 0627: the export job runs the guard unit tests before the build and the pairing guard
+/// after `npm run build` and before the upload, so a mismatched pair never uploads an export.
+#[test]
+fn web_export_job_runs_the_unit_tests_and_the_csp_pairing_guard_in_order() {
+    let reusable = include_str!("../../.github/workflows/embedded-dashboard.yml");
+    let body: Vec<&str> = job_lines(reusable, "web-export")
+        .into_iter()
+        .filter(|line| !line.trim().starts_with('#'))
+        .collect();
+    assert!(
+        !body.is_empty(),
+        "embedded-dashboard.yml is missing web-export"
+    );
+    let order = [
+        "uses: actions/checkout@",
+        "run: node --test scripts/read-frontend-pin.test.mjs scripts/check-frontend-csp-pairing.test.mjs",
+        "scripts/read-frontend-pin.mjs",
+        "repository: Ryan-AI-Studios/ledgerful-frontend",
+        "- run: npm run build",
+        "run: node scripts/check-frontend-csp-pairing.mjs ledgerful-frontend",
+        "actions/upload-artifact@",
+    ];
+    let mut last: Option<(usize, &str)> = None;
+    for needle in order {
+        let at = body
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("web-export is missing {needle}"));
+        if let Some((prev, prev_needle)) = last {
+            assert!(
+                at > prev,
+                "web-export must run {needle} after {prev_needle} (lines {at} <= {prev})"
+            );
+        }
+        last = Some((at, needle));
+    }
+}
+
+/// 0627: the `needs` of a job body from `job_lines`, inline (`needs: a`, `needs: [a, b]`) or as a
+/// block list of `      - a` lines.
+fn job_needs(body: &[&str]) -> Vec<String> {
+    let Some(at) = body.iter().position(|line| line.starts_with("    needs:")) else {
+        return Vec::new();
+    };
+    let inline = body[at]["    needs:".len()..].trim();
+    if !inline.is_empty() {
+        return inline
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+    }
+    body[at + 1..]
+        .iter()
+        .map_while(|line| line.strip_prefix("      - "))
+        .map(|item| item.trim().to_string())
+        .collect()
+}
+
+#[test]
+fn job_needs_reads_inline_and_block_lists() {
+    assert_eq!(job_needs(&["  a:", "    needs: web-build"]), ["web-build"]);
+    assert_eq!(
+        job_needs(&["  a:", "    needs: [preflight, web-build]"]),
+        ["preflight", "web-build"]
+    );
+    assert_eq!(
+        job_needs(&[
+            "  a:",
+            "    needs:",
+            "      - build",
+            "      - web-build",
+            "    runs-on: x"
+        ]),
+        ["build", "web-build"]
+    );
+    assert!(job_needs(&["  a:", "    runs-on: x"]).is_empty());
+}
+
+/// 0627: the release-mode embedded dashboard tests run on the exact export this workflow run
+/// uploaded, every caller waits for them, and the reusable workflow cannot publish anything.
+#[test]
+fn embedded_dashboard_workflow_tests_its_own_export_and_cannot_publish() {
+    let reusable = include_str!("../../.github/workflows/embedded-dashboard.yml");
+    let ci = include_str!("../../.github/workflows/ci.yml");
+    let release = include_str!("../../.github/workflows/release.yml");
+
+    let test_job = job_lines(reusable, "embed-spa-test");
+    assert!(
+        !test_job.is_empty(),
+        "embedded-dashboard.yml is missing embed-spa-test"
+    );
+    assert_eq!(job_needs(&test_job), ["web-export"]);
+    let trimmed: Vec<&str> = test_job.iter().map(|line| line.trim()).collect();
+    for literal in [
+        "runs-on: ubuntu-latest",
+        "contents: read",
+        "artifact-ids: ${{ needs.web-export.outputs.artifact_id }}",
+        "path: ../ledgerful-frontend/out",
+        "toolchain: stable",
+        "tool: nextest",
+        "run: cargo nextest run --release --features embed-spa --lib --locked --no-tests=fail -E 'test(/commands::web::server::handlers::tests::embedded_/)'",
+    ] {
+        assert!(
+            trimmed.contains(&literal),
+            "embed-spa-test is missing the line {literal}"
+        );
+    }
+    assert!(
+        trimmed
+            .iter()
+            .any(|line| line.starts_with("timeout-minutes: "))
+    );
+    assert!(
+        !trimmed.contains(&"name: ledgerful-web-spa"),
+        "embed-spa-test must download the export by id, not by name"
+    );
+    assert!(
+        test_job
+            .iter()
+            .any(|line| line.contains("embedded_spa_handler_real_bundle_cache_and_next_miss")),
+        "embed-spa-test must require the real-bundle test in the list"
+    );
+    assert_job_level_rustup_toolchain(reusable, "embedded-dashboard.yml", "embed-spa-test");
+
+    let code: String = reusable
+        .lines()
+        .filter(|line| !line.trim().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(code.contains("\"on\":\n  workflow_call:"));
+    assert!(code.contains("\npermissions:\n  contents: read\n"));
+    for forbidden in [
+        "workflow_dispatch",
+        "push:",
+        "pull_request",
+        "schedule:",
+        "secrets",
+        "write",
+        "id-token",
+        "attestations",
+        "action-gh-release",
+        "gh release",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ] {
+        assert!(
+            !code.contains(forbidden),
+            "embedded-dashboard.yml must stay read-only and unpublishable: found {forbidden}"
+        );
+    }
+
+    for (label, source) in [("ci.yml", ci), ("release.yml", release)] {
+        let caller = job_lines(source, "web-build");
+        let lines: Vec<&str> = caller.iter().map(|line| line.trim()).collect();
+        assert!(lines.contains(&"uses: ./.github/workflows/embedded-dashboard.yml"));
+        assert!(lines.contains(&"permissions:") && lines.contains(&"contents: read"));
+        assert!(
+            !lines.iter().any(|line| line.starts_with("secrets:")),
+            "{label} web-build must not pass secrets"
+        );
+        assert_eq!(
+            source.matches("uses: ./.github/workflows/").count(),
+            1,
+            "{label} must call exactly one local reusable workflow"
+        );
+    }
+    assert_eq!(job_needs(&job_lines(ci, "web-build")), ["changes"]);
+    assert_eq!(job_needs(&job_lines(release, "web-build")), ["preflight"]);
+    for job in ["build", "publish"] {
+        assert!(
+            job_needs(&job_lines(release, job)).contains(&"web-build".to_string()),
+            "release.yml {job} must wait for web-build (export and release-mode tests)"
+        );
+    }
+}
+
+// 0627 structural workflow checks: the workflows are parsed with serde_yaml (already a crate
+// dependency), so a check sees jobs, steps and their keys instead of loose lines.
+
+fn parse_workflow(label: &str, src: &str) -> serde_yaml::Value {
+    serde_yaml::from_str(src).unwrap_or_else(|err| panic!("{label} is not valid YAML: {err}"))
+}
+
+fn workflow_job<'a>(
+    doc: &'a serde_yaml::Value,
+    job: &str,
+) -> Result<&'a serde_yaml::Value, String> {
+    doc.get("jobs")
+        .and_then(|jobs| jobs.get(job))
+        .ok_or_else(|| format!("missing job {job}"))
+}
+
+fn job_steps<'a>(doc: &'a serde_yaml::Value, job: &str) -> Result<&'a [serde_yaml::Value], String> {
+    workflow_job(doc, job)?
+        .get("steps")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("job {job} has no steps"))
+}
+
+fn yaml_str<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(serde_yaml::Value::as_str)
+}
+
+fn step_uses(step: &serde_yaml::Value, action: &str) -> bool {
+    yaml_str(step, "uses").is_some_and(|uses| uses.starts_with(&format!("{action}@")))
+}
+
+/// Replace the single occurrence of `from` in a workflow text (test mutations).
+fn mutate(src: &str, from: &str, to: &str) -> String {
+    assert_eq!(
+        src.matches(from).count(),
+        1,
+        "mutation anchor must occur exactly once: {from}"
+    );
+    src.replacen(from, to, 1)
+}
+
+/// 0627: a consumer of the export downloads exactly one artifact, by the id the producer
+/// recorded, and a bash step right before it fails unless that id is one all-digit value.
+/// An empty `artifact-ids` input makes the pinned download-artifact fetch every artifact of
+/// the run, so the id is checked before the action sees it. The id reaches the shell only
+/// through `env:`, never through a `${{ }}` expression inside `run:`.
+fn check_artifact_id_download(
+    doc: &serde_yaml::Value,
+    job: &str,
+    id_expr: &str,
+) -> Result<(), String> {
+    let steps = job_steps(doc, job)?;
+    let downloads: Vec<usize> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step_uses(step, "actions/download-artifact"))
+        .map(|(at, _)| at)
+        .collect();
+    let &[at] = downloads.as_slice() else {
+        return Err(format!(
+            "job {job} must have exactly one download-artifact step, found {}",
+            downloads.len()
+        ));
+    };
+    let with = steps[at]
+        .get("with")
+        .ok_or_else(|| format!("job {job} download step has no with"))?;
+    if yaml_str(with, "artifact-ids") != Some(id_expr) {
+        return Err(format!("job {job} must download artifact-ids: {id_expr}"));
+    }
+    for key in [
+        "name",
+        "pattern",
+        "merge-multiple",
+        "run-id",
+        "repository",
+        "github-token",
+    ] {
+        if with.get(key).is_some() {
+            return Err(format!("job {job} download step must not set {key}"));
+        }
+    }
+    let Some(check) = at.checked_sub(1).map(|prev| &steps[prev]) else {
+        return Err(format!(
+            "job {job} has no artifact id check before the download"
+        ));
+    };
+    let run = yaml_str(check, "run")
+        .ok_or_else(|| format!("job {job}: the step before the download must be a run step"))?;
+    if yaml_str(check, "shell") != Some("bash") {
+        return Err(format!(
+            "job {job}: the artifact id check must use shell: bash"
+        ));
+    }
+    let env_id = check
+        .get("env")
+        .and_then(|env| yaml_str(env, "ARTIFACT_ID"));
+    if env_id != Some(id_expr) {
+        return Err(format!(
+            "job {job}: the artifact id check must read ARTIFACT_ID from env bound to {id_expr}"
+        ));
+    }
+    if run.contains("${{") {
+        return Err(format!(
+            "job {job}: the artifact id check must not interpolate expressions into run"
+        ));
+    }
+    if !(run.contains("[[ \"${ARTIFACT_ID}\" =~ ^[0-9]+$ ]]") && run.contains("exit 1")) {
+        return Err(format!(
+            "job {job}: the artifact id check must fail unless ARTIFACT_ID matches ^[0-9]+$"
+        ));
+    }
+    Ok(())
+}
+
+const REUSABLE_ARTIFACT_ID: &str = "${{ needs.web-export.outputs.artifact_id }}";
+const RELEASE_ARTIFACT_ID: &str = "${{ needs.web-build.outputs.artifact_id }}";
+
+#[test]
+fn embedded_dashboard_artifact_id_is_validated_before_each_download() {
+    let reusable = parse_workflow(
+        "embedded-dashboard.yml",
+        include_str!("../../.github/workflows/embedded-dashboard.yml"),
+    );
+    let release = parse_workflow(
+        "release.yml",
+        include_str!("../../.github/workflows/release.yml"),
+    );
+    check_artifact_id_download(&reusable, "embed-spa-test", REUSABLE_ARTIFACT_ID)
+        .unwrap_or_else(|err| panic!("embedded-dashboard.yml: {err}"));
+    check_artifact_id_download(&release, "build", RELEASE_ARTIFACT_ID)
+        .unwrap_or_else(|err| panic!("release.yml: {err}"));
+}
+
+#[test]
+fn artifact_id_check_rejects_weakened_workflows() {
+    let src = include_str!("../../.github/workflows/embedded-dashboard.yml");
+    let check_step = "      - name: Validate the export artifact id\n";
+    let start = src.find(check_step).expect("artifact id check step");
+    let end = start
+        + src[start..]
+            .find("      - uses: actions/download-artifact@")
+            .expect("download after the check");
+    let mutations = [
+        ("check removed", src.replacen(&src[start..end], "", 1)),
+        (
+            "pattern weakened",
+            mutate(src, "=~ ^[0-9]+$ ]]", "=~ ^[0-9]*$ ]]"),
+        ),
+        (
+            "expression interpolated into run",
+            mutate(
+                src,
+                "[[ \"${ARTIFACT_ID}\" =~",
+                "[[ \"${{ needs.web-export.outputs.artifact_id }}\" =~",
+            ),
+        ),
+        (
+            "env bound to another output",
+            mutate(
+                src,
+                "ARTIFACT_ID: ${{ needs.web-export.outputs.artifact_id }}",
+                "ARTIFACT_ID: ${{ needs.web-export.outputs.frontend_sha }}",
+            ),
+        ),
+        (
+            "download by name",
+            mutate(
+                src,
+                "artifact-ids: ${{ needs.web-export.outputs.artifact_id }}",
+                "name: ledgerful-web-spa",
+            ),
+        ),
+    ];
+    for (label, text) in mutations {
+        let doc = parse_workflow(label, &text);
+        assert!(
+            check_artifact_id_download(&doc, "embed-spa-test", REUSABLE_ARTIFACT_ID).is_err(),
+            "the artifact id check must reject a workflow with the {label}"
+        );
+    }
+}
+
+/// 0627: a job or step that gates the embedded dashboard pair must not be skippable or
+/// allowed to fail: no `if:` and no `continue-on-error`.
+fn check_unconditional(node: &serde_yaml::Value, label: &str) -> Result<(), String> {
+    for key in ["if", "continue-on-error"] {
+        if node.get(key).is_some() {
+            return Err(format!("{label} must not set {key}"));
+        }
+    }
+    Ok(())
+}
+
+fn job_needs_list(job: &serde_yaml::Value) -> Vec<&str> {
+    match job.get("needs") {
+        Some(serde_yaml::Value::String(one)) => vec![one.as_str()],
+        Some(serde_yaml::Value::Sequence(many)) => {
+            many.iter().filter_map(serde_yaml::Value::as_str).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn find_step<'a>(
+    steps: &'a [serde_yaml::Value],
+    label: &str,
+    pred: impl Fn(&serde_yaml::Value) -> bool,
+) -> Result<&'a serde_yaml::Value, String> {
+    let found: Vec<&serde_yaml::Value> = steps.iter().filter(|step| pred(step)).collect();
+    match found.as_slice() {
+        [one] => Ok(*one),
+        _ => Err(format!(
+            "expected exactly one {label} step, found {}",
+            found.len()
+        )),
+    }
+}
+
+fn run_is(step: &serde_yaml::Value, run: &str) -> bool {
+    yaml_str(step, "run").is_some_and(|text| text.trim() == run)
+}
+
+/// 0627 (review #4): the export, the pairing guard, the release-mode tests and both
+/// downloads cannot be skipped or soft-failed, and the artifact id each consumer downloads
+/// is the one the upload step produced, wired through the job and workflow outputs.
+fn check_embedded_dashboard_gates(
+    reusable: &serde_yaml::Value,
+    release: &serde_yaml::Value,
+    ci: &serde_yaml::Value,
+) -> Result<(), String> {
+    // Every job and step of the reusable workflow runs unconditionally and must pass.
+    for job in ["web-export", "embed-spa-test"] {
+        check_unconditional(workflow_job(reusable, job)?, &format!("reusable job {job}"))?;
+        for (at, step) in job_steps(reusable, job)?.iter().enumerate() {
+            check_unconditional(step, &format!("reusable job {job} step {at}"))?;
+        }
+    }
+    let export = job_steps(reusable, "web-export")?;
+    find_step(export, "pairing guard", |step| {
+        run_is(
+            step,
+            "node scripts/check-frontend-csp-pairing.mjs ledgerful-frontend",
+        )
+    })?;
+    find_step(export, "guard unit tests", |step| {
+        run_is(
+            step,
+            "node --test scripts/read-frontend-pin.test.mjs scripts/check-frontend-csp-pairing.test.mjs",
+        )
+    })?;
+    let upload = find_step(export, "upload", |step| {
+        step_uses(step, "actions/upload-artifact")
+    })?;
+    if yaml_str(upload, "id") != Some("upload") {
+        return Err("the upload step must have id: upload".into());
+    }
+    let upload_with = upload.get("with").ok_or("the upload step has no with")?;
+    if yaml_str(upload_with, "name") != Some("ledgerful-web-spa")
+        || yaml_str(upload_with, "path") != Some("ledgerful-frontend/out")
+        || yaml_str(upload_with, "if-no-files-found") != Some("error")
+    {
+        return Err(
+            "the upload must be ledgerful-web-spa from ledgerful-frontend/out, failing on no files"
+                .into(),
+        );
+    }
+    let tests = job_steps(reusable, "embed-spa-test")?;
+    find_step(tests, "release-mode test run", |step| {
+        run_is(
+            step,
+            "cargo nextest run --release --features embed-spa --lib --locked --no-tests=fail -E 'test(/commands::web::server::handlers::tests::embedded_/)'",
+        )
+    })?;
+    find_step(tests, "real-bundle list check", |step| {
+        yaml_str(step, "run").is_some_and(|text| {
+            text.contains("cargo nextest list --release --features embed-spa")
+                && text.contains("embedded_spa_handler_real_bundle_cache_and_next_miss")
+        })
+    })?;
+
+    // Producer to consumer: upload step -> web-export output -> embed-spa-test download,
+    // and -> workflow_call output -> release.yml build download.
+    let export_out = workflow_job(reusable, "web-export")?
+        .get("outputs")
+        .and_then(|outputs| yaml_str(outputs, "artifact_id"));
+    if export_out != Some("${{ steps.upload.outputs.artifact-id }}") {
+        return Err(
+            "web-export output artifact_id must be steps.upload.outputs.artifact-id".into(),
+        );
+    }
+    if job_needs_list(workflow_job(reusable, "embed-spa-test")?) != ["web-export"] {
+        return Err("embed-spa-test must need exactly web-export".into());
+    }
+    check_artifact_id_download(reusable, "embed-spa-test", REUSABLE_ARTIFACT_ID)?;
+    let call_out = reusable
+        .get("on")
+        .and_then(|on| on.get("workflow_call"))
+        .and_then(|call| call.get("outputs"))
+        .and_then(|outputs| outputs.get("artifact_id"))
+        .and_then(|output| yaml_str(output, "value"));
+    if call_out != Some("${{ jobs.web-export.outputs.artifact_id }}") {
+        return Err(
+            "workflow_call output artifact_id must be jobs.web-export.outputs.artifact_id".into(),
+        );
+    }
+
+    let caller = workflow_job(release, "web-build")?;
+    check_unconditional(caller, "release.yml web-build")?;
+    if yaml_str(caller, "uses") != Some("./.github/workflows/embedded-dashboard.yml") {
+        return Err("release.yml web-build must call embedded-dashboard.yml".into());
+    }
+    let build = workflow_job(release, "build")?;
+    check_unconditional(build, "release.yml build")?;
+    if !job_needs_list(build).contains(&"web-build") {
+        return Err("release.yml build must need web-build".into());
+    }
+    check_artifact_id_download(release, "build", RELEASE_ARTIFACT_ID)?;
+    let build_steps = job_steps(release, "build")?;
+    for (at, step) in build_steps.iter().enumerate() {
+        let gate = step_uses(step, "actions/download-artifact")
+            || yaml_str(step, "name") == Some("Validate the export artifact id");
+        if gate {
+            check_unconditional(step, &format!("release.yml build step {at}"))?;
+        }
+    }
+    if !job_needs_list(workflow_job(release, "publish")?).contains(&"web-build") {
+        return Err("release.yml publish must need web-build".into());
+    }
+
+    let ci_caller = workflow_job(ci, "web-build")?;
+    if ci_caller.get("continue-on-error").is_some() {
+        return Err("ci.yml web-build must not set continue-on-error".into());
+    }
+    if yaml_str(ci_caller, "if") != Some("needs.changes.outputs.rust == 'true'") {
+        return Err("ci.yml web-build may only be skipped for a docs-only change".into());
+    }
+    if yaml_str(ci_caller, "uses") != Some("./.github/workflows/embedded-dashboard.yml") {
+        return Err("ci.yml web-build must call embedded-dashboard.yml".into());
+    }
+    Ok(())
+}
+
+const REUSABLE_SRC: &str = include_str!("../../.github/workflows/embedded-dashboard.yml");
+const RELEASE_SRC: &str = include_str!("../../.github/workflows/release.yml");
+const CI_SRC: &str = include_str!("../../.github/workflows/ci.yml");
+
+fn gates_hold(reusable: &str, release: &str, ci: &str) -> Result<(), String> {
+    check_embedded_dashboard_gates(
+        &parse_workflow("embedded-dashboard.yml", reusable),
+        &parse_workflow("release.yml", release),
+        &parse_workflow("ci.yml", ci),
+    )
+}
+
+#[test]
+fn embedded_dashboard_gates_cannot_be_skipped_and_downloads_are_bound_to_the_upload() {
+    gates_hold(REUSABLE_SRC, RELEASE_SRC, CI_SRC).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn embedded_dashboard_gate_check_rejects_disabled_or_detached_gates() {
+    let guard = "      - name: Check frontend CSP manifest pairing\n";
+    let run_tests = "      - name: Run release-mode embedded dashboard tests\n";
+    let reusable_mutations = [
+        (
+            "if: false on the pairing guard",
+            mutate(REUSABLE_SRC, guard, &format!("{guard}        if: false\n")),
+        ),
+        (
+            "continue-on-error on the test run",
+            mutate(
+                REUSABLE_SRC,
+                run_tests,
+                &format!("{run_tests}        continue-on-error: true\n"),
+            ),
+        ),
+        (
+            "continue-on-error on the test job",
+            mutate(
+                REUSABLE_SRC,
+                "    needs: web-export\n",
+                "    needs: web-export\n    continue-on-error: true\n",
+            ),
+        ),
+        (
+            "if on the export job",
+            mutate(
+                REUSABLE_SRC,
+                "    name: Windows frontend export\n",
+                "    name: Windows frontend export\n    if: github.event_name == 'push'\n",
+            ),
+        ),
+        (
+            "export output detached from the upload",
+            mutate(
+                REUSABLE_SRC,
+                "artifact_id: ${{ steps.upload.outputs.artifact-id }}",
+                "artifact_id: ${{ steps.pin.outputs.sha }}",
+            ),
+        ),
+        (
+            "workflow output detached from the export job",
+            mutate(
+                REUSABLE_SRC,
+                "value: ${{ jobs.web-export.outputs.artifact_id }}",
+                "value: ${{ jobs.web-export.outputs.artifact_digest }}",
+            ),
+        ),
+        (
+            "test download detached from the export output",
+            REUSABLE_SRC.replace(
+                "${{ needs.web-export.outputs.artifact_id }}",
+                "${{ needs.web-export.outputs.artifact_digest }}",
+            ),
+        ),
+        (
+            "upload allowed to find no files",
+            mutate(
+                REUSABLE_SRC,
+                "if-no-files-found: error",
+                "if-no-files-found: warn",
+            ),
+        ),
+    ];
+    for (label, text) in reusable_mutations {
+        assert!(
+            gates_hold(&text, RELEASE_SRC, CI_SRC).is_err(),
+            "the gate check must reject embedded-dashboard.yml with {label}"
+        );
+    }
+    let release_download = "      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2\n        with:\n          artifact-ids: ${{ needs.web-build.outputs.artifact_id }}\n";
+    let release_mutations = [
+        (
+            "if on the release download",
+            mutate(
+                RELEASE_SRC,
+                release_download,
+                &release_download.replacen(
+                    "        with:\n",
+                    "        if: false\n        with:\n",
+                    1,
+                ),
+            ),
+        ),
+        (
+            "release download detached from the workflow output",
+            RELEASE_SRC.replace(
+                "${{ needs.web-build.outputs.artifact_id }}",
+                "${{ needs.web-build.outputs.frontend_sha }}",
+            ),
+        ),
+        (
+            "continue-on-error on the release web-build caller",
+            mutate(
+                RELEASE_SRC,
+                "    needs: preflight\n    permissions:\n      contents: read\n    uses: ./.github/workflows/embedded-dashboard.yml\n",
+                "    needs: preflight\n    continue-on-error: true\n    permissions:\n      contents: read\n    uses: ./.github/workflows/embedded-dashboard.yml\n",
+            ),
+        ),
+    ];
+    for (label, text) in release_mutations {
+        assert!(
+            gates_hold(REUSABLE_SRC, &text, CI_SRC).is_err(),
+            "the gate check must reject release.yml with {label}"
+        );
+    }
+    let ci_widened = mutate(
+        CI_SRC,
+        "    if: needs.changes.outputs.rust == 'true'\n    permissions:\n      contents: read\n    uses: ./.github/workflows/embedded-dashboard.yml\n",
+        "    if: false\n    permissions:\n      contents: read\n    uses: ./.github/workflows/embedded-dashboard.yml\n",
+    );
+    assert!(
+        gates_hold(REUSABLE_SRC, RELEASE_SRC, &ci_widened).is_err(),
+        "the gate check must reject ci.yml with web-build disabled"
+    );
+}
+
+/// 0627 (review #5): no checkout in the reusable workflow leaves its token in the git config
+/// for the frontend npm build or the engine test build; no later step needs git credentials.
+fn check_checkouts_drop_credentials(doc: &serde_yaml::Value) -> Result<usize, String> {
+    let jobs = doc
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or("workflow has no jobs")?;
+    let mut checkouts = 0;
+    for name in jobs.keys() {
+        let name = name.as_str().ok_or("workflow job names must be strings")?;
+        for (at, step) in job_steps(doc, name)?.iter().enumerate() {
+            if !step_uses(step, "actions/checkout") {
+                continue;
+            }
+            checkouts += 1;
+            let persist = step
+                .get("with")
+                .and_then(|with| with.get("persist-credentials"))
+                .and_then(serde_yaml::Value::as_bool);
+            if persist != Some(false) {
+                return Err(format!(
+                    "job {name} step {at}: actions/checkout must set persist-credentials: false"
+                ));
+            }
+        }
+    }
+    Ok(checkouts)
+}
+
+#[test]
+fn embedded_dashboard_checkouts_do_not_persist_credentials() {
+    let doc = parse_workflow("embedded-dashboard.yml", REUSABLE_SRC);
+    let checkouts = check_checkouts_drop_credentials(&doc).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        checkouts, 3,
+        "embedded-dashboard.yml has three checkouts (engine and frontend in web-export, engine in embed-spa-test)"
+    );
+    let persisted = mutate(
+        REUSABLE_SRC,
+        "          path: ledgerful-frontend\n          persist-credentials: false\n",
+        "          path: ledgerful-frontend\n",
+    );
+    assert!(
+        check_checkouts_drop_credentials(&parse_workflow("mutated", &persisted)).is_err(),
+        "the check must reject a checkout that persists credentials"
+    );
+}
+
+/// Bash for running workflow step scripts: Git Bash on Windows (bare `bash` there may be
+/// WSL), as in tests/integration/require_secret.rs; `bash` elsewhere. Required, not skipped.
+fn step_bash() -> std::process::Command {
+    if cfg!(windows) {
+        for candidate in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ] {
+            if std::path::Path::new(candidate).is_file() {
+                return std::process::Command::new(candidate);
+            }
+        }
+    }
+    std::process::Command::new("bash")
+}
+
+/// Run a workflow step's `run:` script with bash (script on stdin) and the given env;
+/// returns the exit code.
+fn run_step_script(script: &str, env: &[(&str, &str)]) -> Result<i32, String> {
+    use std::io::Write as _;
+    let mut cmd = step_bash();
+    cmd.arg("-s")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("bash is required to run workflow step scripts: {err}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("bash stdin")?
+        .write_all(script.as_bytes())
+        .map_err(|err| format!("writing the step script to bash: {err}"))?;
+    let status = child
+        .wait()
+        .map_err(|err| format!("waiting for bash: {err}"))?;
+    status
+        .code()
+        .ok_or_else(|| "bash was terminated by a signal".to_string())
+}
+
+/// 0627 (review round 2 #1): run the artifact id check step itself. One numeric id passes;
+/// an empty, spaced, comma-separated, non-numeric, negative or multi-line id fails.
+fn check_artifact_id_step_behaviour(doc: &serde_yaml::Value, job: &str) -> Result<(), String> {
+    let steps = job_steps(doc, job)?;
+    let check = find_step(steps, "artifact id check", |step| {
+        yaml_str(step, "name") == Some("Validate the export artifact id")
+    })?;
+    let script = yaml_str(check, "run").ok_or("the artifact id check has no run")?;
+    let cases = [
+        ("4521987654", true),
+        ("", false),
+        ("12 34", false),
+        ("1,2", false),
+        ("abc", false),
+        ("-1", false),
+        ("12\n34", false),
+    ];
+    for (id, accept) in cases {
+        let code = run_step_script(script, &[("ARTIFACT_ID", id)])?;
+        if (code == 0) != accept {
+            return Err(format!(
+                "job {job}: the artifact id check exited {code} for ARTIFACT_ID={id:?} (expected {})",
+                if accept { "0" } else { "non-zero" }
+            ));
+        }
+    }
+    Ok(())
+}
+
+const REAL_BUNDLE_TEST: &str = "ledgerful commands::web::server::handlers::tests::embedded_spa_handler_real_bundle_cache_and_next_miss";
+const FALLBACK_TEST: &str = "ledgerful commands::web::server::handlers::tests::embedded_spa_fallback_message_is_the_locked_sentence";
+
+/// 0627 (review round 2 #2): run the real-bundle list check with `cargo` replaced by a bash
+/// function that prints a given list. A list with the real-bundle test passes; a list with
+/// only the fallback test (embed-spa lost) or an empty list fails.
+fn check_real_bundle_list_step_behaviour(doc: &serde_yaml::Value) -> Result<(), String> {
+    let steps = job_steps(doc, "embed-spa-test")?;
+    let check = find_step(steps, "real-bundle list check", |step| {
+        yaml_str(step, "name") == Some("Require the real-bundle test in the list")
+    })?;
+    let script = yaml_str(check, "run").ok_or("the list check has no run")?;
+    let stubbed = format!("cargo() {{ printf '%s\\n' \"$FAKE_NEXTEST_LIST\"; }}\n{script}");
+    let with_real = format!("{FALLBACK_TEST}\n{REAL_BUNDLE_TEST}");
+    let cases = [
+        (with_real.as_str(), true),
+        (FALLBACK_TEST, false),
+        ("", false),
+    ];
+    for (list, accept) in cases {
+        let code = run_step_script(&stubbed, &[("FAKE_NEXTEST_LIST", list)])?;
+        if (code == 0) != accept {
+            return Err(format!(
+                "the real-bundle list check exited {code} for list {list:?} (expected {})",
+                if accept { "0" } else { "non-zero" }
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn embedded_dashboard_step_scripts_reject_bad_ids_and_a_lost_real_bundle_test() {
+    let reusable = parse_workflow("embedded-dashboard.yml", REUSABLE_SRC);
+    let release = parse_workflow("release.yml", RELEASE_SRC);
+    check_artifact_id_step_behaviour(&reusable, "embed-spa-test")
+        .unwrap_or_else(|err| panic!("embedded-dashboard.yml: {err}"));
+    check_artifact_id_step_behaviour(&release, "build")
+        .unwrap_or_else(|err| panic!("release.yml: {err}"));
+    check_real_bundle_list_step_behaviour(&reusable)
+        .unwrap_or_else(|err| panic!("embedded-dashboard.yml: {err}"));
+}
+
+#[test]
+fn embedded_dashboard_step_script_checks_reject_inverted_or_warning_only_gates() {
+    let inverted_reusable = mutate(
+        REUSABLE_SRC,
+        "if ! [[ \"${ARTIFACT_ID}\" =~",
+        "if [[ \"${ARTIFACT_ID}\" =~",
+    );
+    assert!(
+        check_artifact_id_step_behaviour(
+            &parse_workflow("inverted", &inverted_reusable),
+            "embed-spa-test"
+        )
+        .is_err_and(|err| err.contains(" exited ")),
+        "the behaviour check must reject an inverted id check in embedded-dashboard.yml"
+    );
+    let inverted_release = mutate(
+        RELEASE_SRC,
+        "if ! [[ \"${ARTIFACT_ID}\" =~",
+        "if [[ \"${ARTIFACT_ID}\" =~",
+    );
+    assert!(
+        check_artifact_id_step_behaviour(&parse_workflow("inverted", &inverted_release), "build")
+            .is_err_and(|err| err.contains(" exited ")),
+        "the behaviour check must reject an inverted id check in release.yml"
+    );
+    let no_exit_id = mutate(
+        RELEASE_SRC,
+        "refusing an unrestricted download\" >&2\n            exit 1\n",
+        "refusing an unrestricted download\" >&2\n",
+    );
+    assert!(
+        check_artifact_id_step_behaviour(&parse_workflow("no exit", &no_exit_id), "build")
+            .is_err_and(|err| err.contains(" exited ")),
+        "the behaviour check must reject an id check that only warns"
+    );
+    let warning_only = mutate(
+        REUSABLE_SRC,
+        "is not in the release embed-spa test list\" >&2; exit 1; }",
+        "is not in the release embed-spa test list\" >&2; }",
+    );
+    assert!(
+        check_real_bundle_list_step_behaviour(&parse_workflow("warning only", &warning_only))
+            .is_err_and(|err| err.contains(" exited ")),
+        "the behaviour check must reject a list check without exit 1"
+    );
 }
 
 #[test]

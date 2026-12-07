@@ -70,7 +70,55 @@ Gate B is scheduled, not a PR gate — a short red window between a merged relea
 - Parser unit matrix: `bash scripts/test-release-changelog.sh` (also run as the first step of `release-state.yml`).
 - Gate A tag-placement matrix: `bash scripts/test-check-release-tag.sh` (cut tag passes; post-cut merge is rejected; merge-commit cut passes).
 
-`ci.yml` frontend `ref:` drift is **reported only** by Gate B (warnings do not fail the job). Do not refresh that pin without resolving the Node 24 + Linux CSP gap (see track 0098 / `deferred.md`). `smoke.yml` does not check out the frontend.
+The frontend commit embedded in a release is `.github/frontend-pin.sha`, read by the reusable `.github/workflows/embedded-dashboard.yml` that `ci.yml` and `release.yml` both call. Gate B **reports only** (warnings do not fail the job) when that pin lags `ledgerful-frontend` `main`; bump it only by the pairing procedure below. `smoke.yml` does not check out the frontend.
+
+### Embedded dashboard pairing (pin, manifest, guard)
+
+A release binary embeds the dashboard export of one `ledgerful-frontend` commit, and its default Content-Security-Policy allows exactly the inline scripts listed in `src/commands/web/server/csp_script_hashes.json`. The two are a **pair**: the manifest must be a byte copy of that commit's `.csp/csp-script-hashes.json`, or the embedded pages' inline scripts are blocked.
+
+- **The pin.** `.github/frontend-pin.sha` holds the frontend commit: 40 lowercase hex characters and one LF. `scripts/read-frontend-pin.mjs` rejects anything else (a branch, tag, short SHA, uppercase or CRLF), so no workflow can embed a floating frontend ref.
+- **One workflow builds and tests the pair.** `.github/workflows/embedded-dashboard.yml` is reusable and read-only. Its `web-export` job reads the pin, builds the frontend on `windows-latest` with Node 24, runs `scripts/check-frontend-csp-pairing.mjs` (fails when the frontend's committed manifest differs from the engine's), and uploads the export as `ledgerful-web-spa`. Its `embed-spa-test` job downloads that exact artifact by id and runs the release-mode embedded dashboard tests on Ubuntu. PR CI (`ci.yml` `web-build`) and the tag run (`release.yml` `web-build`, after Gate A) both call it, and the release `build` and `publish` jobs wait for it; the release matrix downloads the export by the same artifact id.
+- **What it proves.** The guard compares every route of the two manifests. The release-mode test checks the inline scripts of `/` and `/changes/` of the real export against the embedded CSP and the cache headers of the embedded bundle. Neither runs a browser.
+
+**Bump procedure** (one PR; the pin and the manifest move together): edit the pin file, rebuild per the recipe, copy the manifest, run the guard.
+
+1. Fresh clone at the pin (never a working checkout with an old `out/`; `-c core.autocrlf=false` after `clone` is stored in the clone, so the checkout writes LF):
+
+   ```powershell
+   git clone -c core.autocrlf=false --no-hardlinks <ledgerful-frontend clone or URL> <dir>\ledgerful-frontend
+   git -C <dir>\ledgerful-frontend checkout --detach <pin>
+   ```
+
+2. Verifying build on Linux Node 24:
+
+   ```powershell
+   docker run --rm -v "<dir>\ledgerful-frontend:/app" -w /app -e CI=true -e NEXT_TELEMETRY_DISABLED=1 node:24-bookworm bash -c "node -v && npm ci && npm run build"
+   git -C <dir>\ledgerful-frontend status --porcelain
+   ```
+
+   Required: exit 0, the log line `CSP manifest matches committed file`, and empty `git status --porcelain` (the build did not rewrite `.csp/`). Do **not** use `scripts/linux-csp-refresh.sh` in the frontend: it sets `UPDATE_CSP_MANIFEST=1` and rewrites the committed manifest on drift instead of failing.
+
+3. Byte copy (no re-serialisation; the file stays LF):
+
+   ```powershell
+   Copy-Item <dir>\ledgerful-frontend\.csp\csp-script-hashes.json src\commands\web\server\csp_script_hashes.json
+   ```
+
+4. Guard, then the test list, then the release-mode test against the same export, with the engine checkout at `<dir>\ledgerful` so that `../ledgerful-frontend/out` is the export just built:
+
+   ```powershell
+   node scripts/check-frontend-csp-pairing.mjs <dir>\ledgerful-frontend
+   cargo nextest list --release --features embed-spa --lib --locked --message-format oneline -E 'test(/commands::web::server::handlers::tests::embedded_/)'
+   cargo nextest run --release --features embed-spa --lib --locked --no-tests=fail -E 'test(/commands::web::server::handlers::tests::embedded_/)'
+   ```
+
+   The guard prints `ok: frontend CSP manifest matches the engine manifest (<routes> routes, <hashes> union hashes)`; the list must include `embedded_spa_handler_real_bundle_cache_and_next_miss` (without it, `embed-spa` was lost and only the fallback test matches); the run must pass every listed test.
+
+**Pre-cut check.** `release.yml` runs on the tag, and the release-cut workflow tags the cut PR's merge commit automatically, so the last safe checkpoint is before that PR is merged. Before merging a release-cut PR, require a green `ci.yml` run on the exact release-candidate `main` SHA (a fresh run on that SHA; a rerun of an older run keeps its old SHA) in which both `web-build / Windows frontend export` and `web-build / Release-mode embedded dashboard tests` passed, and record the engine SHA, the frontend SHA, the run id and attempt, and the artifact id and digest from the run summary. Re-read the `main` tip and the cut PR head immediately before the merge; if either moved, check again.
+
+**Rollback is paired.** Never revert the manifest alone or the pin alone: the old manifest with the new pin (or the reverse) fails the guard in `web-export`, which stops that job before the upload, so the release-mode embedded tests and the release build never run, and the release is blocked. Roll back by one PR that sets the pin to a previously gated frontend commit and copies that commit's manifest by the recipe above, and that passes the same checks before any cut.
+
+**Limits.** The tag run re-tests its own export before the release matrix builds, but it runs after the tag exists: a red there blocks the release assets, not the tag. `web-build` is not a required PR check.
 
 ### Ops recovery — re-run a release without retagging
 
@@ -78,7 +126,7 @@ Gate B is scheduled, not a PR gate — a short red window between a merged relea
 gh workflow run release.yml --ref vX.Y.Z
 ```
 
-`GITHUB_REF_NAME` becomes the tag for Gate A and every `${GITHUB_REF_NAME#v}` step. There is **no** separate `tag` input (removed 0098 — a second source of truth would fight the preflight). Optional `frontend_ref` pins the embedded SPA for a recovery rebuild; empty resolves `ledgerful-frontend` `main` at run time (SHA is recorded in the release body).
+`GITHUB_REF_NAME` becomes the tag for Gate A and every `${GITHUB_REF_NAME#v}` step. There is **no** separate `tag` input (removed 0098 — a second source of truth would fight the preflight). A re-run embeds the frontend commit in `.github/frontend-pin.sha` at the tag; there is no input to embed another one (any other commit would not match the vendored CSP manifest). The embedded frontend SHA is recorded in the release body.
 
 ### Ops recovery — orphaned remote tag (Gate A red)
 

@@ -8,12 +8,6 @@ on:
   # Recover with: gh workflow run release.yml --ref vX.Y.Z
   # (GITHUB_REF_NAME becomes the tag; do not reintroduce a separate version input.)
   workflow_dispatch:
-    inputs:
-      frontend_ref:
-        description: "Optional ledgerful-frontend git ref/SHA to embed (empty = resolve main at run time)"
-        required: false
-        type: string
-        default: ""
 
 # Do not cancel an in-flight real release mid-publish (queued duplicate is preferable).
 concurrency:
@@ -61,90 +55,16 @@ jobs:
           npm ci
           node --test test/platform.test.js
 
+  # The Windows frontend export (from .github/frontend-pin.sha), the CSP manifest
+  # pairing guard and the release-mode embedded dashboard tests on that exact
+  # export: one read-only reusable workflow, the same one ci.yml runs on every
+  # PR and main push. `build` and `publish` wait for all of it.
   web-build:
-    # windows-latest, not ubuntu-latest: ledgerful-frontend's gating ci.yml only ever runs `npm run
-    # build` (the CSP script-hash-manifest generation/check) on windows-latest. A separate, non-gating
-    # bundle-scan.yml also runs `npm run build` on ubuntu-latest (weekly cron + manual dispatch only)
-    # — but its last recorded run (2026-07-20) predates 0081's CSP-hash mechanism (landed 2026-07-24),
-    # so there is zero empirical evidence this manifest has ever built cleanly on Linux under the
-    # current code, despite build-with-csp.mjs / linux-csp-refresh.sh's own comments claiming "Linux
-    # CI parity" as the target (confirmed via `gh run list --repo ledgerful-frontend
-    # --workflow=bundle-scan.yml` — 2026-07-25). Discovered here (0087): after fixing the stale
-    # frontend ref pin and then the Node 22->24 mismatch, this job *still* failed on ubuntu-latest with
-    # the same CSP-drift error — verified via `gh run list` that frontend CI's windows-latest `build`
-    # job passed clean on this exact commit, and reproduced a clean match locally on Windows/Node 24.
-    # Switching this job to windows-latest matches the only environment this manifest has ever
-    # actually been proven against. The frontend-side "Linux parity" claim vs. no gating Linux
-    # enforcement is a real cross-repo gap, logged to deferred.md — not fixed here.
+    name: Embedded dashboard (Windows export, pairing guard, release-mode tests)
     needs: preflight
-    runs-on: windows-latest
-    timeout-minutes: 15
     permissions:
       contents: read
-    outputs:
-      frontend_sha: ${{ steps.resolve.outputs.sha }}
-    steps:
-      # Public frontend repo — no PAT required. SHA is resolved at run time (0098 / spec §2.3 P3):
-      # use workflow_dispatch frontend_ref when set, else ledgerful-frontend main via git ls-remote.
-      # Resolve-and-record (job output + release body + step summary) buys post-hoc reproducibility.
-      - name: Resolve frontend SHA
-        id: resolve
-        shell: bash
-        env:
-          INPUT_FRONTEND_REF: ${{ inputs.frontend_ref }}
-        run: |
-          set -euo pipefail
-          if [ -n "${INPUT_FRONTEND_REF:-}" ]; then
-            sha="${INPUT_FRONTEND_REF}"
-            echo "Using workflow_dispatch frontend_ref=${sha}"
-          else
-            sha="$(git ls-remote https://github.com/Ryan-AI-Studios/ledgerful-frontend.git refs/heads/main | awk '{print $1; exit}')"
-            if [ -z "$sha" ]; then
-              echo "error: could not resolve ledgerful-frontend main via git ls-remote" >&2
-              exit 1
-            fi
-            echo "Resolved ledgerful-frontend main=${sha}"
-          fi
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-          {
-            echo "### Embedded SPA"
-            echo ""
-            echo "frontend_sha: \`${sha}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: Ryan-AI-Studios/ledgerful-frontend
-          ref: ${{ steps.resolve.outputs.sha }}
-          path: ledgerful-frontend
-      # Node 24 is explicit and deterministic (0087). Do NOT switch to
-      # node-version-file: package.json — resolving engines ranges can float the
-      # build Node version (the failure class 0087 spent three tag attempts on).
-      # The engines guard below is forward defence only: with the SPA SHA floating
-      # to frontend main, the frontend can raise its Node floor with no edit here.
-      # It is NOT fixing a current mismatch (this job is already Node 24).
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-      - name: Node engines guard (frontend package.json)
-        shell: bash
-        run: |
-          set -euo pipefail
-          engines="$(node -p "require('./ledgerful-frontend/package.json').engines.node")"
-          node_v="$(node -v)"
-          echo "engines.node=${engines} node -v=${node_v}"
-          if ! npx --yes semver -r "${engines}" "${node_v}"; then
-            echo "error: Node ${node_v} does not satisfy ledgerful-frontend engines.node '${engines}'" >&2
-            echo "error: raise release.yml node-version (keep it explicit; do not float via node-version-file)" >&2
-            exit 1
-          fi
-      - run: npm ci
-        working-directory: ledgerful-frontend
-      - run: npm run build
-        working-directory: ledgerful-frontend
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ledgerful-web-spa
-          path: ledgerful-frontend/out
+    uses: ./.github/workflows/embedded-dashboard.yml
 
   build:
     name: Build ${{ matrix.asset }}
@@ -193,9 +113,24 @@ jobs:
       BASELINE_IMAGE: rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The ledgerful-web-spa export web-build built and tested, by its artifact id
+      # (not by name: a rerun cannot hand this job another attempt's artifact). An
+      # empty artifact-ids input would download every artifact of the run, so the id
+      # must be one numeric value first. If that artifact is gone or superseded,
+      # start a fresh run (gh workflow run release.yml --ref vX.Y.Z), not a job rerun.
+      - name: Validate the export artifact id
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.web-build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${ARTIFACT_ID}" =~ ^[0-9]+$ ]]; then
+            echo "error: web-build artifact id '${ARTIFACT_ID}' is not one numeric id; refusing an unrestricted download" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ledgerful-web-spa
+          artifact-ids: ${{ needs.web-build.outputs.artifact_id }}
           path: ../ledgerful-frontend/out
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:

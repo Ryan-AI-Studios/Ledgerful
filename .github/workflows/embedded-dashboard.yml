@@ -1,0 +1,179 @@
+name: Embedded dashboard pair
+
+# Reusable and read-only: called by ci.yml (web-build) and by release.yml (web-build, after Gate A).
+# It builds the pinned frontend on windows-latest, checks that the frontend's CSP manifest equals the
+# engine's, uploads the export as ledgerful-web-spa and tests that exact export in release mode.
+# It has no secrets, no write permission and no publishing step.
+# "on" is quoted so YAML 1.1 loaders keep it as a string key, not the boolean true.
+"on":
+  workflow_call:
+    outputs:
+      frontend_sha:
+        description: Frontend commit that was built and tested (from .github/frontend-pin.sha)
+        value: ${{ jobs.web-export.outputs.frontend_sha }}
+      artifact_id:
+        description: Id of the ledgerful-web-spa artifact this run uploaded
+        value: ${{ jobs.web-export.outputs.artifact_id }}
+      artifact_digest:
+        description: SHA-256 digest of the ledgerful-web-spa artifact this run uploaded
+        value: ${{ jobs.web-export.outputs.artifact_digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  web-export:
+    name: Windows frontend export
+    # windows-latest matches ledgerful-frontend's gating `build` job (`npm run build`, which generates
+    # and checks the CSP script-hash manifest). The frontend's own CI also gates CSP parity across
+    # platforms (`csp-parity`, `csp-parity-cross-platform`), and both passed on the pinned commit; the
+    # bump procedure in docs/package-distribution.md also rebuilds on Linux Node 24. Keep this job on
+    # Windows unless the frontend's gating build moves.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      frontend_sha: ${{ steps.pin.outputs.sha }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      # No checkout keeps its token: nothing later in this workflow needs git credentials.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Node 24 is explicit and deterministic (0087). Do NOT switch to
+      # node-version-file: package.json — resolving engines ranges can float the
+      # build Node version (the failure class 0087 spent three tag attempts on).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Pin and manifest guard unit tests
+        run: node --test scripts/read-frontend-pin.test.mjs scripts/check-frontend-csp-pairing.test.mjs
+      # Public frontend repo — no PAT. The frontend commit is fixed by
+      # .github/frontend-pin.sha; the validator rejects anything but 40 lowercase hex,
+      # so a branch, tag or short SHA can never float the embedded frontend.
+      - name: Read frontend pin
+        id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(node scripts/read-frontend-pin.mjs .github/frontend-pin.sha)"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Embedded SPA"
+            echo ""
+            echo "engine_sha: \`${GITHUB_SHA}\`"
+            echo "frontend_sha: \`${sha}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Ryan-AI-Studios/ledgerful-frontend
+          ref: ${{ steps.pin.outputs.sha }}
+          path: ledgerful-frontend
+          persist-credentials: false
+      # The engines guard catches a pin bump to a frontend that raised its Node floor
+      # above the explicit node-version above.
+      - name: Node engines guard (frontend package.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          engines="$(node -p "require('./ledgerful-frontend/package.json').engines.node")"
+          node_v="$(node -v)"
+          echo "engines.node=${engines} node -v=${node_v}"
+          if ! npx --yes semver -r "${engines}" "${node_v}"; then
+            echo "error: Node ${node_v} does not satisfy ledgerful-frontend engines.node '${engines}'" >&2
+            echo "error: raise embedded-dashboard.yml node-version (keep it explicit; do not float via node-version-file)" >&2
+            exit 1
+          fi
+      - run: npm ci
+        working-directory: ledgerful-frontend
+      - run: npm run build
+        working-directory: ledgerful-frontend
+      # `npm run build` already fails when the export differs from the frontend's own
+      # committed .csp/csp-script-hashes.json; this fails when that manifest differs from
+      # the engine's vendored copy, before anything is uploaded.
+      - name: Check frontend CSP manifest pairing
+        shell: bash
+        run: node scripts/check-frontend-csp-pairing.mjs ledgerful-frontend
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ledgerful-web-spa
+          path: ledgerful-frontend/out
+          if-no-files-found: error
+      # Consumers download by this id, not by name, so a rerun cannot hand them a
+      # same-name artifact from another attempt. An empty id fails the job.
+      - name: Record artifact
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ARTIFACT_ID}" ] || [ -z "${ARTIFACT_DIGEST}" ]; then
+            echo "error: upload-artifact returned an empty artifact id or digest" >&2
+            exit 1
+          fi
+          {
+            echo "run_id: \`${GITHUB_RUN_ID}\`"
+            echo "run_attempt: \`${GITHUB_RUN_ATTEMPT}\`"
+            echo "artifact_id: \`${ARTIFACT_ID}\`"
+            echo "artifact_digest: \`${ARTIFACT_DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Tests the exact export web-export uploaded in this run (downloaded by its artifact id, not
+  # rebuilt; a Windows build tested on Linux). It is the only job that runs the cfg-gated
+  # release-mode embedded tests (handlers.rs: cfg(all(not(debug_assertions), feature = "embed-spa"))),
+  # so every caller that waits for web-build waits for them. `stable` is the toolchain release.yml
+  # builds the embedded binary with.
+  embed-spa-test:
+    name: Release-mode embedded dashboard tests
+    needs: web-export
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # An empty artifact-ids input makes download-artifact fetch every artifact of the
+      # run, so refuse anything but one numeric id before the download sees it.
+      - name: Validate the export artifact id
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.web-export.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${ARTIFACT_ID}" =~ ^[0-9]+$ ]]; then
+            echo "error: web-export artifact id '${ARTIFACT_ID}' is not one numeric id; refusing an unrestricted download" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.web-export.outputs.artifact_id }}
+          path: ../ledgerful-frontend/out
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Install cargo-nextest
+        # Pin mainline v2 release SHA (not per-tool tags), as in ci.yml.
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: nextest
+      # --no-tests=fail alone would pass if embed-spa were lost: the fallback-message test
+      # matches the filter in every build. Require the real-bundle test by name.
+      - name: Require the real-bundle test in the list
+        shell: bash
+        run: |
+          set -euo pipefail
+          list="$(cargo nextest list --release --features embed-spa --lib --locked --message-format oneline -E 'test(/commands::web::server::handlers::tests::embedded_/)')"
+          printf '%s\n' "$list"
+          n="$(printf '%s\n' "$list" | grep -c 'embedded_spa_handler_real_bundle_cache_and_next_miss' || true)"
+          [ "$n" -ge 1 ] || { echo "error: embedded_spa_handler_real_bundle_cache_and_next_miss is not in the release embed-spa test list" >&2; exit 1; }
+      - name: Run release-mode embedded dashboard tests
+        run: cargo nextest run --release --features embed-spa --lib --locked --no-tests=fail -E 'test(/commands::web::server::handlers::tests::embedded_/)'
