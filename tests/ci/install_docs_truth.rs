@@ -1317,6 +1317,137 @@ fn web_export_job_runs_the_unit_tests_and_the_csp_pairing_guard_in_order() {
     }
 }
 
+/// 0627: the `needs` of a job body from `job_lines`, inline (`needs: a`, `needs: [a, b]`) or as a
+/// block list of `      - a` lines.
+fn job_needs(body: &[&str]) -> Vec<String> {
+    let Some(at) = body
+        .iter()
+        .position(|line| line.starts_with("    needs:"))
+    else {
+        return Vec::new();
+    };
+    let inline = body[at]["    needs:".len()..].trim();
+    if !inline.is_empty() {
+        return inline
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+    }
+    body[at + 1..]
+        .iter()
+        .map_while(|line| line.strip_prefix("      - "))
+        .map(|item| item.trim().to_string())
+        .collect()
+}
+
+#[test]
+fn job_needs_reads_inline_and_block_lists() {
+    assert_eq!(job_needs(&["  a:", "    needs: web-build"]), ["web-build"]);
+    assert_eq!(
+        job_needs(&["  a:", "    needs: [preflight, web-build]"]),
+        ["preflight", "web-build"]
+    );
+    assert_eq!(
+        job_needs(&["  a:", "    needs:", "      - build", "      - web-build", "    runs-on: x"]),
+        ["build", "web-build"]
+    );
+    assert!(job_needs(&["  a:", "    runs-on: x"]).is_empty());
+}
+
+/// 0627: the release-mode embedded dashboard tests run on the exact export this workflow run
+/// uploaded, every caller waits for them, and the reusable workflow cannot publish anything.
+#[test]
+fn embedded_dashboard_workflow_tests_its_own_export_and_cannot_publish() {
+    let reusable = include_str!("../../.github/workflows/embedded-dashboard.yml");
+    let ci = include_str!("../../.github/workflows/ci.yml");
+    let release = include_str!("../../.github/workflows/release.yml");
+
+    let test_job = job_lines(reusable, "embed-spa-test");
+    assert!(!test_job.is_empty(), "embedded-dashboard.yml is missing embed-spa-test");
+    assert_eq!(job_needs(&test_job), ["web-export"]);
+    let trimmed: Vec<&str> = test_job.iter().map(|line| line.trim()).collect();
+    for literal in [
+        "runs-on: ubuntu-latest",
+        "contents: read",
+        "artifact-ids: ${{ needs.web-export.outputs.artifact_id }}",
+        "path: ../ledgerful-frontend/out",
+        "toolchain: stable",
+        "tool: nextest",
+        "run: cargo nextest run --release --features embed-spa --lib --locked --no-tests=fail -E 'test(/commands::web::server::handlers::tests::embedded_/)'",
+    ] {
+        assert!(
+            trimmed.contains(&literal),
+            "embed-spa-test is missing the line {literal}"
+        );
+    }
+    assert!(trimmed.iter().any(|line| line.starts_with("timeout-minutes: ")));
+    assert!(
+        !trimmed.contains(&"name: ledgerful-web-spa"),
+        "embed-spa-test must download the export by id, not by name"
+    );
+    assert!(
+        test_job
+            .iter()
+            .any(|line| line.contains("embedded_spa_handler_real_bundle_cache_and_next_miss")),
+        "embed-spa-test must require the real-bundle test in the list"
+    );
+    assert_job_level_rustup_toolchain(reusable, "embedded-dashboard.yml", "embed-spa-test");
+
+    let code: String = reusable
+        .lines()
+        .filter(|line| !line.trim().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(code.contains("\"on\":\n  workflow_call:"));
+    assert!(code.contains("\npermissions:\n  contents: read\n"));
+    for forbidden in [
+        "workflow_dispatch",
+        "push:",
+        "pull_request",
+        "schedule:",
+        "secrets",
+        "write",
+        "id-token",
+        "attestations",
+        "action-gh-release",
+        "gh release",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ] {
+        assert!(
+            !code.contains(forbidden),
+            "embedded-dashboard.yml must stay read-only and unpublishable: found {forbidden}"
+        );
+    }
+
+    for (label, source) in [("ci.yml", ci), ("release.yml", release)] {
+        let caller = job_lines(source, "web-build");
+        let lines: Vec<&str> = caller.iter().map(|line| line.trim()).collect();
+        assert!(lines.contains(&"uses: ./.github/workflows/embedded-dashboard.yml"));
+        assert!(lines.contains(&"permissions:") && lines.contains(&"contents: read"));
+        assert!(
+            !lines.iter().any(|line| line.starts_with("secrets:")),
+            "{label} web-build must not pass secrets"
+        );
+        assert_eq!(
+            source.matches("uses: ./.github/workflows/").count(),
+            1,
+            "{label} must call exactly one local reusable workflow"
+        );
+    }
+    assert_eq!(job_needs(&job_lines(ci, "web-build")), ["changes"]);
+    assert_eq!(job_needs(&job_lines(release, "web-build")), ["preflight"]);
+    for job in ["build", "publish"] {
+        assert!(
+            job_needs(&job_lines(release, job)).contains(&"web-build".to_string()),
+            "release.yml {job} must wait for web-build (export and release-mode tests)"
+        );
+    }
+}
+
 #[test]
 fn build_rs_keeps_git_sha_and_names_embed_spa_panic_literals() {
     let source = include_str!("../../build.rs");
