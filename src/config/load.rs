@@ -263,6 +263,8 @@ fn open_host_template(
     use crate::config::model::credentials::{
         handle_final_path, handle_is_regular_file, open_no_follow,
     };
+    #[cfg(all(test, unix))]
+    open_host_template_hook::run();
     let file = open_no_follow(selected).ok()?;
     handle_is_regular_file(&file).ok()?;
     if let Some(final_path) = handle_final_path(&file)?
@@ -768,5 +770,160 @@ x = 1
             ),
             "floor must not mask a user error: {error:?}"
         );
+    }
+}
+
+/// Test-only hook: runs once between the name resolution and the first open of the next
+/// default config template open on this thread.
+#[cfg(all(test, unix))]
+pub(crate) mod open_host_template_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` once, between name resolution and the first open of the next template open
+    /// on this thread.
+    pub(crate) fn set(hook: impl FnOnce() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod host_template_open_tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::TempDir;
+
+    /// `T/host/cfg.toml` ("host"), `T/repo/cfg.toml` and `T/repo/conf/cfg.toml` ("repo"); the
+    /// only root is `T/repo`.
+    fn fixture() -> (TempDir, PathBuf, Vec<PathBuf>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let t = tmp.path().canonicalize().expect("canonical temp");
+        std::fs::create_dir_all(t.join("host")).expect("mkdir host");
+        std::fs::create_dir_all(t.join("repo").join("conf")).expect("mkdir repo/conf");
+        std::fs::write(t.join("host").join("cfg.toml"), "host").expect("write host");
+        std::fs::write(t.join("repo").join("cfg.toml"), "repo").expect("write repo");
+        std::fs::write(t.join("repo").join("conf").join("cfg.toml"), "repo").expect("write conf");
+        let roots = vec![t.join("repo")];
+        (tmp, t, roots)
+    }
+
+    /// The one call every helper-level test makes.
+    fn open_with(selected: &Path, roots: &[PathBuf]) -> Option<std::fs::File> {
+        open_host_template(selected, roots)
+    }
+
+    fn read(mut file: std::fs::File) -> String {
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("read template");
+        text
+    }
+
+    /// Install `swap` as the hook and return a flag that proves it ran.
+    fn hook(swap: impl FnOnce() + 'static) -> Arc<AtomicBool> {
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        open_host_template_hook::set(move || {
+            swap();
+            flag.store(true, Ordering::SeqCst);
+        });
+        ran
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_parent_replaced_by_a_link_into_the_repository() {
+        let (_tmp, t, roots) = fixture();
+        let selected = t.join("host").join("cfg.toml");
+        let base = t.clone();
+        let ran = hook(move || {
+            std::fs::rename(base.join("host"), base.join("host.aside")).expect("move host aside");
+            symlink(base.join("repo").join("conf"), base.join("host")).expect("link host");
+        });
+        let opened = open_with(&selected, &roots);
+        assert!(ran.load(Ordering::SeqCst), "the swap hook did not run");
+        assert!(
+            opened.is_none(),
+            "a template reached through a parent replaced by a link into the repository was accepted"
+        );
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_parent_replaced_by_a_repository_directory() {
+        let (_tmp, t, roots) = fixture();
+        let selected = t.join("host").join("cfg.toml");
+        let base = t.clone();
+        let ran = hook(move || {
+            std::fs::rename(base.join("host"), base.join("host.aside")).expect("move host aside");
+            std::fs::rename(base.join("repo"), base.join("host")).expect("move repo to host");
+        });
+        let opened = open_with(&selected, &roots);
+        assert!(ran.load(Ordering::SeqCst), "the swap hook did not run");
+        assert!(
+            opened.is_none(),
+            "a template reached through a repository root directory was accepted"
+        );
+    }
+
+    #[test]
+    fn open_host_template_accepts_a_template_outside_the_roots() {
+        let (_tmp, t, roots) = fixture();
+        let opened = open_with(&t.join("host").join("cfg.toml"), &roots).expect("host template");
+        assert_eq!(read(opened), "host");
+    }
+
+    #[test]
+    fn open_host_template_accepts_a_template_below_a_linked_ancestor() {
+        let (_tmp, t, roots) = fixture();
+        std::fs::create_dir_all(t.join("real").join("host")).expect("mkdir real/host");
+        std::fs::write(t.join("real").join("host").join("cfg.toml"), "host").expect("write");
+        symlink(t.join("real"), t.join("alias")).expect("link alias");
+        let selected = t.join("alias").join("host").join("cfg.toml");
+        let opened = open_with(&selected, &roots).expect("template below a linked ancestor");
+        assert_eq!(read(opened), "host");
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_final_link() {
+        let (_tmp, t, roots) = fixture();
+        symlink(
+            t.join("host").join("cfg.toml"),
+            t.join("host").join("final"),
+        )
+        .expect("link");
+        assert!(open_with(&t.join("host").join("final"), &roots).is_none());
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_missing_path() {
+        let (_tmp, t, roots) = fixture();
+        assert!(open_with(&t.join("host").join("absent.toml"), &roots).is_none());
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_directory() {
+        let (_tmp, t, roots) = fixture();
+        assert!(open_with(&t.join("host"), &roots).is_none());
+    }
+
+    #[test]
+    fn open_host_template_refuses_an_unresolvable_ancestry() {
+        let (_tmp, t, roots) = fixture();
+        assert!(
+            !t.join("nodir").exists(),
+            "precondition: the parent must not exist"
+        );
+        assert!(open_with(&t.join("nodir").join("cfg.toml"), &roots).is_none());
     }
 }
