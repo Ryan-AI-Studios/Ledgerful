@@ -510,7 +510,8 @@ fn recovery_boundary__tantivy_clear_stop__empty_index_ledger_remains() {
     fs::write(dir.path().join("src").join("probe.rs"), "fn probe() {}\n").expect("probe file");
     let index_dir = layout.search_index_dir();
     {
-        let engine = TantivySearchEngine::open_or_create(index_dir.as_std_path()).expect("open");
+        let engine =
+            TantivySearchEngine::open_or_create_for_write(index_dir.as_std_path()).expect("open");
         add_one_document(&engine);
         assert_eq!(
             engine.document_count(),
@@ -558,7 +559,8 @@ fn recovery_boundary__missing_segment__open_fails() {
     commit_one_ledger_row(&mut storage, dir.path(), "src/ledger_seed.rs");
     let index_dir = layout.search_index_dir();
     {
-        let engine = TantivySearchEngine::open_or_create(index_dir.as_std_path()).expect("open");
+        let engine =
+            TantivySearchEngine::open_or_create_for_write(index_dir.as_std_path()).expect("open");
         add_one_document(&engine);
         assert!(
             engine.document_count() > 0,
@@ -594,7 +596,8 @@ fn recovery_boundary__missing_segment__integrity_error() {
     let mut storage = open_storage(&layout);
     commit_one_ledger_row(&mut storage, dir.path(), "src/ledger_seed.rs");
     let index_dir = layout.search_index_dir();
-    let engine = TantivySearchEngine::open_or_create(index_dir.as_std_path()).expect("open");
+    let engine =
+        TantivySearchEngine::open_or_create_for_write(index_dir.as_std_path()).expect("open");
     add_one_document(&engine);
     delete_store_files(index_dir.as_std_path());
     let err = engine

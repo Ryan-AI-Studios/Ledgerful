@@ -1407,27 +1407,45 @@ mod tests {
             receipt.rss_measured_samples = 20;
             receipt
         };
-        let at_ceiling = make_receipt(13_000, 13_200, 218_103_808);
+        // Ceilings come from the row (0626: Stage B may re-derive them), so this
+        // test checks the policy shape, not fixed numbers.
+        let (p50_ceiling, p95_ceiling) = HOSTED_WINDOWS_REVIEW_LATENCY_MS;
+        assert_eq!(
+            (row.p50_budget_ms, row.p95_budget_ms),
+            (p50_ceiling, p95_ceiling)
+        );
+        let rss_ceiling = row
+            .peak_rss_budget_bytes
+            .expect("hosted review RSS ceiling");
+        let at_ceiling = make_receipt(p50_ceiling, p95_ceiling, rss_ceiling);
         assert_eq!(
             compare_to_row(&at_ceiling, row),
             (STATUS_WITHIN_BUDGET, None)
         );
-        assert_eq!(row.interactive_target_ms, Some(10_000));
         let result = check(&[at_ceiling], EMBED).results.remove(0);
-        if row.os == os_name() && row.target_triple == env!("TARGET") {
+        let qualified_host = row.os == os_name() && row.target_triple == env!("TARGET");
+        if qualified_host {
             assert_eq!(result.status, STATUS_WITHIN_BUDGET);
-            assert_eq!(result.target_status, "not-met");
-            let below_ceiling = make_receipt(11_000, 12_000, 218_103_808);
-            let result = check(&[below_ceiling], EMBED).results.remove(0);
-            assert_eq!(result.status, STATUS_WITHIN_BUDGET);
-            assert_eq!(result.target_status, "not-met");
         } else {
             assert_eq!(result.status, STATUS_UNQUALIFIED_HOST);
         }
+        // The 10 s interactive target is independent of the hard ceilings: met at
+        // the target and missed one millisecond above it, whatever the ceilings are.
+        let target = row
+            .interactive_target_ms
+            .expect("review interactive target");
+        assert_eq!(target, 10_000);
+        if qualified_host {
+            for (p95, expected) in [(target, "met"), (target + 1, "not-met")] {
+                let receipt = make_receipt(p95.min(p50_ceiling), p95, rss_ceiling);
+                let result = check(&[receipt], EMBED).results.remove(0);
+                assert_eq!(result.target_status, expected, "p95 {p95} ms");
+            }
+        }
         for (p50, p95, rss, reason) in [
-            (13_001, 13_200, 218_103_808, "p50"),
-            (13_000, 13_201, 218_103_808, "p95"),
-            (13_000, 13_200, 218_103_809, "peak RSS"),
+            (p50_ceiling + 1, p95_ceiling, rss_ceiling, "p50"),
+            (p50_ceiling, p95_ceiling + 1, rss_ceiling, "p95"),
+            (p50_ceiling, p95_ceiling, rss_ceiling + 1, "peak RSS"),
         ] {
             let (status, detail) = compare_to_row(&make_receipt(p50, p95, rss), row);
             assert_eq!(status, STATUS_OVER_BUDGET);

@@ -433,10 +433,19 @@ mod tests {
         }
     }
 
+    /// Hang guard for one helper run (0626). A healthy cold `powershell.exe` start
+    /// takes about 11 s on a loaded runner (see the readiness test below), and the
+    /// hosted failures sat at the old 30 s cap; this is a hang guard, not a
+    /// latency bound. nextest only labels a longer test SLOW.
+    #[cfg(windows)]
+    const HEARTBEAT_HELPER_TIMEOUT: Duration = Duration::from_secs(120);
+
     /// Run the helper under a bounded grouped wait so a regression fails fast
-    /// instead of hanging, and with an explicit error path.
+    /// instead of hanging, and with an explicit error path. On failure the panic
+    /// names the run and shows whether the helper got as far as `started`.
     #[cfg(windows)]
     fn run_heartbeat_helper(
+        label: &str,
         helper: &HeartbeatHelper,
         error_path: &std::path::Path,
     ) -> CapturedGrouped {
@@ -454,8 +463,18 @@ mod tests {
         .arg(&helper.marker)
         .arg(&helper.started)
         .arg(error_path);
-        spawn_wait_grouped_captured(c, Duration::from_secs(30), 64 * 1024)
-            .expect("run heartbeat helper")
+        match spawn_wait_grouped_captured(c, HEARTBEAT_HELPER_TIMEOUT, 64 * 1024) {
+            Ok(output) => output,
+            Err(error) => panic!(
+                "run heartbeat helper ({label}) failed: {error:?}; started={} ({}), \
+                 error_file={} ({}) contents={:?}",
+                helper.started.is_file(),
+                helper.started.display(),
+                error_path.is_file(),
+                error_path.display(),
+                std::fs::read_to_string(error_path).ok(),
+            ),
+        }
     }
 
     /// The helper's own diagnostics must land on the paths Rust reads. A missing
@@ -470,7 +489,7 @@ mod tests {
         let helper =
             write_heartbeat_helper(dir.path(), dir.path().join("missing").join("heartbeat.txt"));
 
-        let output = run_heartbeat_helper(&helper, &helper.error);
+        let output = run_heartbeat_helper("first", &helper, &helper.error);
 
         assert!(
             !output.status.success(),
@@ -494,6 +513,7 @@ mod tests {
             unwritable_dir.path().join("missing").join("heartbeat.txt"),
         );
         let output = run_heartbeat_helper(
+            "unwritable-error-path",
             &unwritable,
             &unwritable_dir.path().join("missing").join("heartbeat.err"),
         );

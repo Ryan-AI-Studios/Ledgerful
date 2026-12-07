@@ -226,7 +226,8 @@ fn recovery_boundaries__cleared_index__search_empty() {
     seed_one_ledger_row(tmp.path(), &root);
     index_repo(tmp.path(), &root);
     {
-        let engine = TantivySearchEngine::open_or_create(&search_index_dir(&root)).expect("open");
+        let engine =
+            TantivySearchEngine::open_or_create_for_write(&search_index_dir(&root)).expect("open");
         assert!(
             engine.document_count() > 0,
             "index left at least one document"

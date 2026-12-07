@@ -174,7 +174,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn make_engine(dir: &TempDir) -> TantivySearchEngine {
-        TantivySearchEngine::open_or_create(dir.path()).expect("open_or_create")
+        TantivySearchEngine::open_or_create_for_write(dir.path()).expect("open_or_create")
     }
 
     fn index_doc(engine: &TantivySearchEngine, path: &str, content: &str) {

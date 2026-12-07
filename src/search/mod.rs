@@ -4,6 +4,10 @@ pub mod encoding;
 pub mod format_stamp;
 pub mod rebuild;
 pub mod regex_filter;
+// Only the Windows engine wraps its directory; the retry policy and its tests
+// compile everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod retrying_directory;
 pub mod stream_indexer;
 pub mod tantivy_engine;
 pub mod trigram;

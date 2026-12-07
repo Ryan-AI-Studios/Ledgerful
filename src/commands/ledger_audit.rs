@@ -1879,7 +1879,6 @@ mod tests {
         use std::fs;
         use std::process::Command;
 
-        let started = Instant::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         assert!(
@@ -1919,6 +1918,8 @@ mod tests {
         );
         let _guard = DirGuard::new(root);
         let mut buf = Vec::new();
+        // Time the emit only: the git fixture above is setup, not the subject (0626).
+        let started = Instant::now();
         execute_ledger_audit_in(
             None,
             false,
@@ -1936,7 +1937,7 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(
             elapsed <= Duration::from_secs(5),
-            "1ms Instant must emit in ≤5s, took {elapsed:?}"
+            "1ms Instant must emit in ≤5s (emit only), took {elapsed:?}"
         );
         let stdout = String::from_utf8_lossy(&buf);
         let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect(&stdout);

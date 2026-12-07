@@ -16,7 +16,7 @@ use miette::Result;
 /// serve stale postings.
 pub fn rebuild_tantivy_index(layout: &Layout) -> Result<()> {
     let index_path = layout.search_index_dir();
-    let engine = TantivySearchEngine::open_or_create(index_path.as_std_path())?;
+    let engine = TantivySearchEngine::open_or_create_for_write(index_path.as_std_path())?;
     engine.clear()?;
     let stream_indexer = StreamIndexer::new(engine);
     stream_indexer.index_repository(&layout.root)?;

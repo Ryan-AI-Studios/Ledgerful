@@ -210,6 +210,11 @@ impl SearchCollector {
     }
 
     #[cfg(test)]
+    pub(crate) fn search_index_status_for_test(&self) -> Option<&SearchIndexStatus> {
+        self.search_index_status.as_ref()
+    }
+
+    #[cfg(test)]
     pub(crate) fn semantic_for_test(&self) -> Option<&SearchSemantic> {
         self.semantic.as_ref()
     }

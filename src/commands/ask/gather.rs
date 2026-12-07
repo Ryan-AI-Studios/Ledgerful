@@ -1789,8 +1789,9 @@ mod tests {
         let storage = StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path())
             .expect("storage");
 
-        let engine = TantivySearchEngine::open_or_create(layout.search_index_dir().as_std_path())
-            .expect("engine");
+        let engine =
+            TantivySearchEngine::open_or_create_for_write(layout.search_index_dir().as_std_path())
+                .expect("engine");
         {
             let schema = engine.schema();
             let path_field = schema.get_field("path").expect("path");
