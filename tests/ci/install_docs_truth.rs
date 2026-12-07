@@ -1940,6 +1940,54 @@ fn embedded_dashboard_gate_check_rejects_disabled_or_detached_gates() {
     );
 }
 
+/// 0627 (review #5): no checkout in the reusable workflow leaves its token in the git config
+/// for the frontend npm build or the engine test build; no later step needs git credentials.
+fn check_checkouts_drop_credentials(doc: &serde_yaml::Value) -> Result<usize, String> {
+    let jobs = doc
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or("workflow has no jobs")?;
+    let mut checkouts = 0;
+    for (name, job) in jobs {
+        let name = name.as_str().unwrap_or("?");
+        for (at, step) in job_steps(doc, name)?.iter().enumerate() {
+            if !step_uses(step, "actions/checkout") {
+                continue;
+            }
+            checkouts += 1;
+            let persist = step
+                .get("with")
+                .and_then(|with| with.get("persist-credentials"))
+                .and_then(serde_yaml::Value::as_bool);
+            if persist != Some(false) {
+                return Err(format!(
+                    "job {name} step {at}: actions/checkout must set persist-credentials: false"
+                ));
+            }
+        }
+    }
+    Ok(checkouts)
+}
+
+#[test]
+fn embedded_dashboard_checkouts_do_not_persist_credentials() {
+    let doc = parse_workflow("embedded-dashboard.yml", REUSABLE_SRC);
+    let checkouts = check_checkouts_drop_credentials(&doc).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        checkouts, 3,
+        "embedded-dashboard.yml has three checkouts (engine and frontend in web-export, engine in embed-spa-test)"
+    );
+    let persisted = mutate(
+        REUSABLE_SRC,
+        "          path: ledgerful-frontend\n          persist-credentials: false\n",
+        "          path: ledgerful-frontend\n",
+    );
+    assert!(
+        check_checkouts_drop_credentials(&parse_workflow("mutated", &persisted)).is_err(),
+        "the check must reject a checkout that persists credentials"
+    );
+}
+
 #[test]
 fn build_rs_keeps_git_sha_and_names_embed_spa_panic_literals() {
     let source = include_str!("../../build.rs");

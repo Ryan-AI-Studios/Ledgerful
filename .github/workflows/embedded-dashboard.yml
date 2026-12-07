@@ -47,7 +47,10 @@ jobs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
     steps:
+      # No checkout keeps its token: nothing later in this workflow needs git credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Node 24 is explicit and deterministic (0087). Do NOT switch to
       # node-version-file: package.json — resolving engines ranges can float the
       # build Node version (the failure class 0087 spent three tag attempts on).
@@ -77,6 +80,7 @@ jobs:
           repository: Ryan-AI-Studios/ledgerful-frontend
           ref: ${{ steps.pin.outputs.sha }}
           path: ledgerful-frontend
+          persist-credentials: false
       # The engines guard catches a pin bump to a frontend that raised its Node floor
       # above the explicit node-version above.
       - name: Node engines guard (frontend package.json)
@@ -143,6 +147,8 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # An empty artifact-ids input makes download-artifact fetch every artifact of the
       # run, so refuse anything but one numeric id before the download sees it.
       - name: Validate the export artifact id
