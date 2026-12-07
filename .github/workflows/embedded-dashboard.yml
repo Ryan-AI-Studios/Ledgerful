@@ -143,6 +143,18 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # An empty artifact-ids input makes download-artifact fetch every artifact of the
+      # run, so refuse anything but one numeric id before the download sees it.
+      - name: Validate the export artifact id
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.web-export.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${ARTIFACT_ID}" =~ ^[0-9]+$ ]]; then
+            echo "error: web-export artifact id '${ARTIFACT_ID}' is not one numeric id; refusing an unrestricted download" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.web-export.outputs.artifact_id }}

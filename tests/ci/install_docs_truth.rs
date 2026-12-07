@@ -1461,6 +1461,190 @@ fn embedded_dashboard_workflow_tests_its_own_export_and_cannot_publish() {
     }
 }
 
+// 0627 structural workflow checks: the workflows are parsed with serde_yaml (already a crate
+// dependency), so a check sees jobs, steps and their keys instead of loose lines.
+
+fn parse_workflow(label: &str, src: &str) -> serde_yaml::Value {
+    serde_yaml::from_str(src).unwrap_or_else(|err| panic!("{label} is not valid YAML: {err}"))
+}
+
+fn workflow_job<'a>(
+    doc: &'a serde_yaml::Value,
+    job: &str,
+) -> Result<&'a serde_yaml::Value, String> {
+    doc.get("jobs")
+        .and_then(|jobs| jobs.get(job))
+        .ok_or_else(|| format!("missing job {job}"))
+}
+
+fn job_steps<'a>(doc: &'a serde_yaml::Value, job: &str) -> Result<&'a [serde_yaml::Value], String> {
+    workflow_job(doc, job)?
+        .get("steps")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("job {job} has no steps"))
+}
+
+fn yaml_str<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(serde_yaml::Value::as_str)
+}
+
+fn step_uses(step: &serde_yaml::Value, action: &str) -> bool {
+    yaml_str(step, "uses").is_some_and(|uses| uses.starts_with(&format!("{action}@")))
+}
+
+/// Replace the single occurrence of `from` in a workflow text (test mutations).
+fn mutate(src: &str, from: &str, to: &str) -> String {
+    assert_eq!(
+        src.matches(from).count(),
+        1,
+        "mutation anchor must occur exactly once: {from}"
+    );
+    src.replacen(from, to, 1)
+}
+
+/// 0627: a consumer of the export downloads exactly one artifact, by the id the producer
+/// recorded, and a bash step right before it fails unless that id is one all-digit value.
+/// An empty `artifact-ids` input makes the pinned download-artifact fetch every artifact of
+/// the run, so the id is checked before the action sees it. The id reaches the shell only
+/// through `env:`, never through a `${{ }}` expression inside `run:`.
+fn check_artifact_id_download(
+    doc: &serde_yaml::Value,
+    job: &str,
+    id_expr: &str,
+) -> Result<(), String> {
+    let steps = job_steps(doc, job)?;
+    let downloads: Vec<usize> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step_uses(step, "actions/download-artifact"))
+        .map(|(at, _)| at)
+        .collect();
+    let &[at] = downloads.as_slice() else {
+        return Err(format!(
+            "job {job} must have exactly one download-artifact step, found {}",
+            downloads.len()
+        ));
+    };
+    let with = steps[at]
+        .get("with")
+        .ok_or_else(|| format!("job {job} download step has no with"))?;
+    if yaml_str(with, "artifact-ids") != Some(id_expr) {
+        return Err(format!("job {job} must download artifact-ids: {id_expr}"));
+    }
+    for key in [
+        "name",
+        "pattern",
+        "merge-multiple",
+        "run-id",
+        "repository",
+        "github-token",
+    ] {
+        if with.get(key).is_some() {
+            return Err(format!("job {job} download step must not set {key}"));
+        }
+    }
+    let Some(check) = at.checked_sub(1).map(|prev| &steps[prev]) else {
+        return Err(format!(
+            "job {job} has no artifact id check before the download"
+        ));
+    };
+    let run = yaml_str(check, "run")
+        .ok_or_else(|| format!("job {job}: the step before the download must be a run step"))?;
+    if yaml_str(check, "shell") != Some("bash") {
+        return Err(format!(
+            "job {job}: the artifact id check must use shell: bash"
+        ));
+    }
+    let env_id = check
+        .get("env")
+        .and_then(|env| yaml_str(env, "ARTIFACT_ID"));
+    if env_id != Some(id_expr) {
+        return Err(format!(
+            "job {job}: the artifact id check must read ARTIFACT_ID from env bound to {id_expr}"
+        ));
+    }
+    if run.contains("${{") {
+        return Err(format!(
+            "job {job}: the artifact id check must not interpolate expressions into run"
+        ));
+    }
+    if !(run.contains("[[ \"${ARTIFACT_ID}\" =~ ^[0-9]+$ ]]") && run.contains("exit 1")) {
+        return Err(format!(
+            "job {job}: the artifact id check must fail unless ARTIFACT_ID matches ^[0-9]+$"
+        ));
+    }
+    Ok(())
+}
+
+const REUSABLE_ARTIFACT_ID: &str = "${{ needs.web-export.outputs.artifact_id }}";
+const RELEASE_ARTIFACT_ID: &str = "${{ needs.web-build.outputs.artifact_id }}";
+
+#[test]
+fn embedded_dashboard_artifact_id_is_validated_before_each_download() {
+    let reusable = parse_workflow(
+        "embedded-dashboard.yml",
+        include_str!("../../.github/workflows/embedded-dashboard.yml"),
+    );
+    let release = parse_workflow(
+        "release.yml",
+        include_str!("../../.github/workflows/release.yml"),
+    );
+    check_artifact_id_download(&reusable, "embed-spa-test", REUSABLE_ARTIFACT_ID)
+        .unwrap_or_else(|err| panic!("embedded-dashboard.yml: {err}"));
+    check_artifact_id_download(&release, "build", RELEASE_ARTIFACT_ID)
+        .unwrap_or_else(|err| panic!("release.yml: {err}"));
+}
+
+#[test]
+fn artifact_id_check_rejects_weakened_workflows() {
+    let src = include_str!("../../.github/workflows/embedded-dashboard.yml");
+    let check_step = "      - name: Validate the export artifact id\n";
+    let start = src.find(check_step).expect("artifact id check step");
+    let end = start
+        + src[start..]
+            .find("      - uses: actions/download-artifact@")
+            .expect("download after the check");
+    let mutations = [
+        ("check removed", src.replacen(&src[start..end], "", 1)),
+        (
+            "pattern weakened",
+            mutate(src, "=~ ^[0-9]+$ ]]", "=~ ^[0-9]*$ ]]"),
+        ),
+        (
+            "expression interpolated into run",
+            mutate(
+                src,
+                "[[ \"${ARTIFACT_ID}\" =~",
+                "[[ \"${{ needs.web-export.outputs.artifact_id }}\" =~",
+            ),
+        ),
+        (
+            "env bound to another output",
+            mutate(
+                src,
+                "ARTIFACT_ID: ${{ needs.web-export.outputs.artifact_id }}",
+                "ARTIFACT_ID: ${{ needs.web-export.outputs.frontend_sha }}",
+            ),
+        ),
+        (
+            "download by name",
+            mutate(
+                src,
+                "artifact-ids: ${{ needs.web-export.outputs.artifact_id }}",
+                "name: ledgerful-web-spa",
+            ),
+        ),
+    ];
+    for (label, text) in mutations {
+        let doc = parse_workflow(label, &text);
+        assert!(
+            check_artifact_id_download(&doc, "embed-spa-test", REUSABLE_ARTIFACT_ID).is_err(),
+            "the artifact id check must reject a workflow with the {label}"
+        );
+    }
+}
+
 #[test]
 fn build_rs_keeps_git_sha_and_names_embed_spa_panic_literals() {
     let source = include_str!("../../build.rs");

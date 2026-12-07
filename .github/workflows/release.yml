@@ -114,7 +114,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The ledgerful-web-spa export web-build built and tested, by its artifact id
-      # (not by name: a rerun cannot hand this job another attempt's artifact).
+      # (not by name: a rerun cannot hand this job another attempt's artifact). An
+      # empty artifact-ids input would download every artifact of the run, so the id
+      # must be one numeric value first. If that artifact is gone or superseded,
+      # start a fresh run (gh workflow run release.yml --ref vX.Y.Z), not a job rerun.
+      - name: Validate the export artifact id
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.web-build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${ARTIFACT_ID}" =~ ^[0-9]+$ ]]; then
+            echo "error: web-build artifact id '${ARTIFACT_ID}' is not one numeric id; refusing an unrestricted download" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.web-build.outputs.artifact_id }}
