@@ -195,4 +195,39 @@ mod tests {
             "OpenAPI info.version must track CARGO_PKG_VERSION (0146)"
         );
     }
+
+    /// T-1a (0625): both places the `days` query parameter of `GET /api/trends` is published
+    /// advertise the range the handler clamps to.
+    #[test]
+    fn trends_days_parameter_advertises_the_clamp_range() {
+        use crate::commands::web::types::{TRENDS_DAYS_MAX, TRENDS_DAYS_MIN};
+        let json = generate_openapi_json();
+        let doc: serde_json::Value = serde_json::from_str(&json).expect("OpenAPI JSON parses");
+        let param_schema = doc["paths"]["/api/trends"]["get"]["parameters"]
+            .as_array()
+            .expect("/api/trends GET parameters array")
+            .iter()
+            .find(|p| p["name"] == "days")
+            .map(|p| p["schema"].clone())
+            .expect("days parameter on /api/trends");
+        let component = doc["components"]["schemas"]["TrendsQuery"]["properties"]["days"].clone();
+        for (location, schema) in [
+            (
+                "paths./api/trends.get.parameters[days].schema",
+                &param_schema,
+            ),
+            ("components.schemas.TrendsQuery.properties.days", &component),
+        ] {
+            assert_eq!(
+                schema["minimum"].as_f64(),
+                Some(TRENDS_DAYS_MIN as f64),
+                "{location}: minimum must be {TRENDS_DAYS_MIN}, schema = {schema}"
+            );
+            assert_eq!(
+                schema["maximum"].as_f64(),
+                Some(TRENDS_DAYS_MAX as f64),
+                "{location}: maximum must be {TRENDS_DAYS_MAX}, schema = {schema}"
+            );
+        }
+    }
 }
