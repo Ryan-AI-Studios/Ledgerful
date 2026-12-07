@@ -199,11 +199,16 @@ All paths are track-relative under `C:\dev\coordinated\conductor\0564-Representa
 
 ## CI table (`ci-windows-latest`)
 
-Baseline: `2026-11-05`, `buildSha` `85ada8cafb25` (the Run 1 PR merge commit), n=20 per row, on
+Baseline for every row except `review-warm`: `2026-11-05`, `buildSha` `85ada8cafb25` (the Run 1 PR merge commit), n=20 per row, on
 `windows-2025-vs2026` (image version `20261030.294.1`; recorded from
 [Run 1](https://github.com/Ryan-AI-Studios/Ledgerful/actions/runs/42080144098), job
 `127430743893`). The measured Run 1 fixture is 1171 files / 685 commits at root
 `85ace228532eb523a4840c34d2ae59850b6cb6ae`.
+
+`review-warm` baseline: `2026-12-07`, `buildSha` `e1b998c3586a`, n=20, from
+[run 47768936503 attempt 2](https://github.com/Ryan-AI-Studios/Ledgerful/actions/runs/47768936503/attempts/2).
+The workload reviews a detached clone pinned at `7ac6118` (`HEAD~5` `c9ef0db`), 1324 files / 728
+commits at the same root, so its input no longer moves with the commits under test.
 
 | Workload | n | p50 | p95 | p50 budget | p95 budget | peak RSS | RSS budget | B37 target | Target status |
 |---|---|---|---|---|---|---|---|---|---|
@@ -213,25 +218,27 @@ Baseline: `2026-11-05`, `buildSha` `85ada8cafb25` (the Run 1 PR merge commit), n
 | `doctor-warm` | 20 | 670 | 732 | 840 | 920 | 247 730 176 | 385 875 968 | 3000 | `met` |
 | `hotspots-warm` | 20 | 602 | 617 | 760 | 780 | 32 133 120 | 50 331 648 | 3000 | `met` |
 | `impact-warm` | 20 | 1 055 | 1 082 | 1 320 | 1 360 | 42 549 248 | 67 108 864 | 10 000 | `met` |
-| `review-warm` | 20 | 6 835 | 6 907 | 13 000 | 13 200 | 141 189 120 | 218 103 808 | 10 000 | `met` |
+| `review-warm` | 20 | 5 003 | 5 115 | 6 260 | 6 400 | 46 399 488 | 83 886 080 | 10 000 | `met` |
 
-The hosted `review-warm` latency policy applies only to `ci-windows-latest` on
-`windows` / `x86_64-pc-windows-msvc`. It replaces the baseline-derived 8,550/8,640 ms
-ceilings with maintained, owner-approved limits of 13,000/13,200 ms p50/p95, enforced by
-`bench --check` in the advisory CI job. This exception may widen, not lower, the baseline-derived
-ceilings. These are policy values, not a new baseline: the
+The hosted `review-warm` ceilings apply only to `ci-windows-latest` on `windows` /
+`x86_64-pc-windows-msvc`. They are each percentile's observed maximum × 1.25 (integer division, then
+rounded up to 10 ms) over attempts 1 and 2 of run 47768936503, both on build `e1b998c3586a` and the
+pinned input: p50 4 584 / 5 003 ms and p95 4 670 / 5 115 ms give 6,260/6,400 ms, enforced by
+`bench --check` in the advisory CI job. The RSS ceiling is derived from the baseline peak like every
+other row. History: before the input was pinned, the workload reviewed `HEAD~5..HEAD` of the
+commit under test, so its time followed the size of the latest commits; owner-approved
+13,000/13,200 ms limits replaced the 8,550/8,640 ms ceilings derived from the 2026-11-05 baseline
+(6,835/6,907 ms) after the
 [#697 hosted run](https://github.com/Ryan-AI-Studios/Ledgerful/actions/runs/45938877970/job/140308319340)
-recorded 12,902/12,995 ms, and a matched local comparison did not establish a consistent
-candidate-specific latency effect. The rounded caps accommodate that hosted observation, but
-would still reject the slower
+recorded 12,902/12,995 ms, the
 [#695](https://github.com/Ryan-AI-Studios/Ledgerful/actions/runs/45913588323/job/140227411176)
 (14,015/14,174 ms) and
 [#698](https://github.com/Ryan-AI-Studios/Ledgerful/actions/runs/45938894966/job/140308369220)
-(13,726/14,036 ms) latency pairs.
-The table's `met` status describes the retained baseline, not later runs. A measured p95 above the
-unchanged 10,000 ms interactive target still reports `not-met`, even below the new ceilings.
-The baseline, local row, RSS limits, timeout and other
-workloads are unchanged. Historical verdicts are not rewritten.
+(13,726/14,036 ms) pairs exceeded even those, and later runs reached about 15 s. Pinning the input
+removed that drift. The table's `met` status describes the baseline's p95 against the 10,000 ms
+interactive target, not later runs; a measured p95 above it still reports `not-met`. If the new
+ceilings trip repeatedly, repeat the same build and pin on fresh runners across days before
+widening them. Historical verdicts are not rewritten.
 
 `status-warm` and `search-warm` carry no peak-RSS ceiling for the same reason as their local
 counterparts (p95 below 500 ms).
@@ -243,7 +250,7 @@ and [Run 1-rerun2](https://github.com/Ryan-AI-Studios/Ledgerful/actions/runs/420
 measured from empty trigger commits on the PR branch (identical merge tree, new immutable run
 ids). Every workload's p95 agreed with Run 1 within ±25 % in at least one rerun; `search-warm`
 (−30.5 % on Run 1-rerun) and `doctor-warm` (+165 % on Run 1-rerun2, two slow samples, 1944 and
-1988 ms, in the n=20 set) were the two outliers, each settled by the other run. The baselines are
+1988 ms, in the n=20 set) were the two outliers, each settled by the other run. The original baselines are
 from Run 1 only and are never averaged. [Run 2](https://github.com/Ryan-AI-Studios/Ledgerful/actions/runs/42095089818)
 (head `674d995`, measured merge build `e7cbbf5a0f37`) re-checked the committed rows against its
 own build: all seven `within-budget`, 0 violations / 0 unqualified; its p95s were
@@ -253,11 +260,11 @@ badge) is the verdict evidence.
 
 Measured refresh cost for the CI rows (`samplerWallMs / n`): `status-warm` 0 ms, `search-warm`
 0 ms, `context-warm` 18 ms, `doctor-warm` 9 ms, `hotspots-warm` 8 ms, `impact-warm` 15 ms,
-`review-warm` 101 ms. All are below `max(50 ms, 5 % of p50)` (56, 50, 50, 52 and 341 ms for
-context, doctor, hotspots, impact and review).
+`review-warm` 101 ms (84 ms on the pinned 2026-12-07 baseline). All are below `max(50 ms, 5 % of p50)` (56, 50, 50, 52 and 341 ms for
+context, doctor, hotspots, impact and review; 250 ms for the pinned `review-warm` baseline).
 
 The CI check is a sanity band, not a fine regression detector. Baseline-derived latency ceilings
-allow roughly 25 % headroom; hosted `review-warm` uses the wider, explicit limits above.
+allow roughly 25 % headroom; hosted `review-warm` uses the same × 1.25 rule over two pinned-input attempts, described above.
 The original cross-run comparison did not establish agreement for p50 or peak RSS.
 
 ## Measurement clock vs shipped clocks
