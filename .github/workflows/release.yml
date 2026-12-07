@@ -309,8 +309,14 @@ jobs:
             cp target/release/${{ matrix.binary }} dist/${{ matrix.asset }}/
           fi
           cp -r ../ledgerful-frontend/out dist/${{ matrix.asset }}/web
-          cp README.md LICENSE dist/${{ matrix.asset }}/
+          cp README.md LICENSE THIRD_PARTY_NOTICES dist/${{ matrix.asset }}/
           tar -czf dist/${{ matrix.asset }}.tar.gz -C dist ${{ matrix.asset }}
+          # 0625: the binary embeds third-party code (crates, vis-network); its notices must ship with it.
+          # grep reads the whole listing (no -q): under pipefail an early exit would SIGPIPE tar (141).
+          if ! tar -tzf dist/${{ matrix.asset }}.tar.gz | grep -Fx "${{ matrix.asset }}/THIRD_PARTY_NOTICES" >/dev/null; then
+            echo "error: THIRD_PARTY_NOTICES missing from dist/${{ matrix.asset }}.tar.gz" >&2
+            exit 1
+          fi
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum dist/${{ matrix.asset }}.tar.gz > dist/${{ matrix.asset }}.tar.gz.sha256
           else
@@ -323,8 +329,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/${{ matrix.asset }}" | Out-Null
           Copy-Item "target/release/${{ matrix.binary }}" "dist/${{ matrix.asset }}/"
           Copy-Item "../ledgerful-frontend/out" "dist/${{ matrix.asset }}/web" -Recurse -Force
-          Copy-Item README.md,LICENSE "dist/${{ matrix.asset }}/"
+          Copy-Item README.md,LICENSE,THIRD_PARTY_NOTICES "dist/${{ matrix.asset }}/"
           Compress-Archive -Path "dist/${{ matrix.asset }}/*" -DestinationPath "dist/${{ matrix.asset }}.zip" -Force
+          # 0625: the binary embeds third-party code (crates, vis-network); its notices must ship with it.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist/${{ matrix.asset }}.zip").Path)
+          try {
+            if (-not ($zip.Entries | Where-Object { $_.FullName -eq 'THIRD_PARTY_NOTICES' })) {
+              throw "THIRD_PARTY_NOTICES missing from dist/${{ matrix.asset }}.zip"
+            }
+          } finally { $zip.Dispose() }
           $archiveName = "${{ matrix.asset }}.zip"
           $archivePath = "dist/$archiveName"
           $hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
