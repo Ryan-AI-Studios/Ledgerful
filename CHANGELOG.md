@@ -49,6 +49,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Web ledger counts (#720):** an unreadable or uncountable ledger reports unknown counts instead of zero, and the daemon SSE payload and its OpenAPI schema carry a `countsKnown` boolean so a consumer can tell an unknown count from a real zero.
 - **Index ignore rules (#715):** the admitted ignore-rule bound counts rules rather than physical lines.
 - **Benchmark RSS attribution (#724, #725, #730):** the per-sample process-tree walk rejects recycled-pid parent edges, compares creation times at 100 ns precision on Windows (other platforms keep the coarser resolution) so a same-second reuse is not merged, and takes a short first sample so a fast workload still records coverage.
+- **Embedded dashboard release is pinned and paired (0627):** the release build now embeds one pinned dashboard commit (`.github/frontend-pin.sha`), shared with CI, instead of the latest `main` at release time; the engine's vendored CSP script-hash manifest is refreshed from that commit's export; the CI and release builds fail when the dashboard's manifest and the engine's differ; and CI and the release run the release-mode embedded dashboard tests against the export they built before the release builds or publishes, downloading that export by its artifact id.
 
 ## [0.2.19] - 2026-11-29
 

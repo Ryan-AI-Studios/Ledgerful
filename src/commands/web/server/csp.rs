@@ -3,9 +3,12 @@
 //! # Vendored hash manifest
 //!
 //! The embedded default CSP is built from `csp_script_hashes.json` in this
-//! directory — a vendored copy of `ledgerful-frontend/.csp/csp-script-hashes.json`.
-//! Keep them in sync when the frontend build (track 0081) lands new inline
-//! scripts; engine CI must not depend on a sibling frontend checkout.
+//! directory — a vendored copy of `ledgerful-frontend/.csp/csp-script-hashes.json`
+//! at the frontend commit in `.github/frontend-pin.sha`. It is refreshed from that
+//! commit's export by the recipe in `docs/package-distribution.md` ("Embedded
+//! dashboard pairing"), together with the pin, and
+//! `scripts/check-frontend-csp-pairing.mjs` fails CI and the release when the two
+//! manifests differ. Engine CI must not depend on a sibling frontend checkout.
 //!
 //! # `--spa-dir` sidecar
 //!
