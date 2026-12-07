@@ -182,6 +182,9 @@ name = "ledgerful"
 path = "src/lib.rs"
 
 [dev-dependencies]
+# 0625: the key-publication test seam for integration tests (see crates/ledgerful-ledger
+# feature `test-hooks`); dev-dependency features never reach release builds.
+ledgerful-ledger = { path = "crates/ledgerful-ledger", features = ["test-hooks"] }
 tempfile = "3"
 httpmock = "0.8.3"
 rstest = "0.27.0"

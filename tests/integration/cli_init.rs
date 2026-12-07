@@ -538,3 +538,68 @@ fn init_help_names_operator_pack_and_force_does_not_overwrite() {
         "--force help must say it does not overwrite:\n{help}"
     );
 }
+
+/// Point the key store (`~/.ledgerful/keys`) at a temp home for the guard's lifetime.
+fn temp_home(home: &std::path::Path) -> (TempEnv, TempEnv) {
+    let home = home.to_str().expect("utf-8 temp home");
+    (
+        TempEnv::set("HOME", home),
+        TempEnv::set("USERPROFILE", home),
+    )
+}
+
+/// 0625: `init --enforce` writes a config that requires signing, so a signing key it
+/// cannot provision (here: a key store without hard links, forced through the ledger
+/// crate's test seam) must fail the command before that config is written.
+#[test]
+#[serial(env, cwd)]
+fn init_enforce_fails_before_writing_config_when_the_signing_key_cannot_be_published() {
+    let _env_non_interactive = non_interactive();
+    let tmp = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let root = Utf8Path::from_path(tmp.path()).unwrap();
+    setup_git_repo(tmp.path());
+    let _guard = DirGuard::from_utf8(root);
+    let _home = temp_home(home.path());
+    let keys = home.path().join(".ledgerful").join("keys");
+    ledgerful_ledger::crypto::fail_key_publication_for_tests(&keys.join("private.key"));
+
+    let result = execute_init(true, true);
+
+    let err = result.expect_err("enforced init must fail when it cannot provision the signing key");
+    let message = format!("{err:?}");
+    assert!(
+        message.contains("signing key") && message.contains("cannot be published atomically"),
+        "the error must name the signing key and the publication failure: {message}"
+    );
+    assert!(
+        !root.join(".ledgerful").join("config.toml").exists(),
+        "no config requiring signing may be written"
+    );
+    assert!(
+        !keys.join("private.key").exists(),
+        "no key may be left behind"
+    );
+}
+
+/// 0625 (pin): observe-mode init does not require signing, so the same failure leaves
+/// it as before: init succeeds and the config does not require signing.
+#[test]
+#[serial(env, cwd)]
+fn init_observe_still_succeeds_when_the_signing_key_cannot_be_published() {
+    let _env_non_interactive = non_interactive();
+    let tmp = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let root = Utf8Path::from_path(tmp.path()).unwrap();
+    setup_git_repo(tmp.path());
+    let _guard = DirGuard::from_utf8(root);
+    let _home = temp_home(home.path());
+    let keys = home.path().join(".ledgerful").join("keys");
+    ledgerful_ledger::crypto::fail_key_publication_for_tests(&keys.join("private.key"));
+
+    execute_init(true, false).expect("observe-mode init does not need a signing key");
+
+    let config = fs::read_to_string(root.join(".ledgerful").join("config.toml")).unwrap();
+    assert!(!config.contains("require_signing = true"));
+    assert!(!keys.join("private.key").exists());
+}
