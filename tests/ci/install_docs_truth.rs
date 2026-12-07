@@ -1078,7 +1078,7 @@ fn smoke_yml_installs_without_building_the_spa() {
         "npm run build",
         "npm ci",
         "embed-spa",
-        "4a1df7e2",
+        "7e14d3ec",
         "actions/setup-node",
         "actions/upload-artifact",
         "actions/download-artifact",
@@ -1094,10 +1094,10 @@ fn smoke_yml_installs_without_building_the_spa() {
     );
 
     let ci_required = [
-        "4a1df7e2be68bb1136a18c52f1ba420801858c89",
+        "7e14d3ece89533dac87138360ab0fc19673cf0d1",
         "ledgerful-web-spa",
-        "node-version: 22",
-        "Windows-only (0087). smoke.yml does not build this frontend (0492); this pin stays on ci.yml.",
+        "node-version: 24",
+        "smoke.yml does not build this frontend (0492); this pin stays on ci.yml.",
     ];
     let ci_missing: Vec<&str> = ci_required
         .into_iter()
