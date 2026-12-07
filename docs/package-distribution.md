@@ -55,7 +55,7 @@ Two gates keep half-executed releases from going unnoticed:
 
 | Gate | Script / workflow | When it fails |
 |---|---|---|
-| **A** (preflight) | `scripts/check-release-tag.sh` as first job in `release.yml` | Tag disagrees with `Cargo.toml` version, dated CHANGELOG **heading**, dated section **body empty**, or `mcp-server` `ledgerfulEngineTag` — **before any build** |
+| **A** (preflight) | `scripts/check-release-tag.sh` as first job in `release.yml` | Tag disagrees with `Cargo.toml` version, dated CHANGELOG **heading**, dated section **body empty**, or `mcp-server` `ledgerfulEngineTag` — **before any build**. The first step also refuses a run whose ref is not a tag. |
 | **B** (drift) | `scripts/check-release-state.sh` via `release-state.yml` (weekday schedule + `workflow_dispatch`) | (1) `Cargo.toml` version has a dated CHANGELOG section but no matching remote tag; (2) published `@ledgerful/mcp-server` `ledgerfulEngineTag` ≠ newest remote `vX.Y.Z` tag |
 
 Gate B is scheduled, not a PR gate — a short red window between a merged release commit and the tag push is expected. **Where to look for a red run:** Actions → *Release state*. A scheduled red has no pager; someone must watch that workflow.
@@ -127,6 +127,8 @@ gh workflow run release.yml --ref vX.Y.Z
 ```
 
 `GITHUB_REF_NAME` becomes the tag for Gate A and every `${GITHUB_REF_NAME#v}` step. There is **no** separate `tag` input (removed 0098 — a second source of truth would fight the preflight). A re-run embeds the frontend commit in `.github/frontend-pin.sha` at the tag; there is no input to embed another one (any other commit would not match the vendored CSP manifest). The embedded frontend SHA is recorded in the release body.
+
+Gate A refuses a run whose ref is a branch: pass the tag name to `--ref`, and use a tag name that no branch shares.
 
 ### Ops recovery — orphaned remote tag (Gate A red)
 

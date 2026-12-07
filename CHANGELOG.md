@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Release preflight requires a tag ref (0629):** the release workflow's first preflight step now refuses a run whose ref is not a tag; tag pushes and re-runs with `--ref vX.Y.Z` are unchanged.
+
 ## [0.2.20] - 2026-12-07
 
 ### Added

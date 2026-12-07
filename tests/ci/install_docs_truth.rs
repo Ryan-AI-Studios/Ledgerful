@@ -2007,12 +2007,21 @@ fn step_bash() -> std::process::Command {
 /// Run a workflow step's `run:` script with bash (script on stdin) and the given env;
 /// returns the exit code.
 fn run_step_script(script: &str, env: &[(&str, &str)]) -> Result<i32, String> {
+    run_step_script_env(script, env, &[])
+}
+
+/// [`run_step_script`] that also removes the named variables from the inherited
+/// environment, so a case never depends on what the host or CI runner set.
+fn run_step_script_env(script: &str, env: &[(&str, &str)], remove: &[&str]) -> Result<i32, String> {
     use std::io::Write as _;
     let mut cmd = step_bash();
     cmd.arg("-s")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    for name in remove {
+        cmd.env_remove(name);
+    }
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -2149,6 +2158,195 @@ fn embedded_dashboard_step_script_checks_reject_inverted_or_warning_only_gates()
         check_real_bundle_list_step_behaviour(&parse_workflow("warning only", &warning_only))
             .is_err_and(|err| err.contains(" exited ")),
         "the behaviour check must reject a list check without exit 1"
+    );
+}
+
+/// 0629: the release preflight's first step refuses any run whose ref is not a tag.
+const TAG_REF_STEP_NAME: &str = "Require a tag ref";
+
+/// 0629: the `check-release-tag` step's script, kept whole (a commented-out or weakened
+/// invocation must not pass).
+const CHECK_RELEASE_TAG_RUN: &str = "set -euo pipefail\nchmod +x scripts/check-release-tag.sh\nscripts/check-release-tag.sh \"${GITHUB_REF_NAME}\"";
+
+fn tag_ref_step(steps: &[serde_yaml::Value]) -> Result<&serde_yaml::Value, String> {
+    find_step(steps, "tag-ref", |step| {
+        yaml_str(step, "name") == Some(TAG_REF_STEP_NAME)
+    })
+}
+
+/// 0629: the tag-ref step is the first step of an unconditional preflight job, runs before
+/// the checkout and `check-release-tag`, and the `check-release-tag` script is unchanged.
+fn check_preflight_tag_ref_structure(release: &serde_yaml::Value) -> Result<(), String> {
+    check_unconditional(workflow_job(release, "preflight")?, "preflight job")?;
+    let steps = job_steps(release, "preflight")?;
+    let tag_ref = tag_ref_step(steps)?;
+    if !std::ptr::eq(tag_ref, &steps[0]) {
+        return Err("tag-ref step must be the first step of preflight".to_string());
+    }
+    if yaml_str(tag_ref, "shell") != Some("bash") {
+        return Err("tag-ref step must use shell: bash".to_string());
+    }
+    check_unconditional(tag_ref, "tag-ref step")?;
+    let run = yaml_str(tag_ref, "run").ok_or("tag-ref step has no run")?;
+    if !run.contains("ref type '${GITHUB_REF_TYPE:-}'") {
+        return Err("tag-ref step must print the observed ref type".to_string());
+    }
+    let position = |target: &serde_yaml::Value| steps.iter().position(|s| std::ptr::eq(s, target));
+    let checkout = find_step(steps, "checkout", |step| {
+        step_uses(step, "actions/checkout")
+    })?;
+    let check_tag = find_step(steps, "check-release-tag", |step| {
+        yaml_str(step, "name") == Some("check-release-tag")
+    })?;
+    let at = position(tag_ref);
+    if at >= position(checkout) || at >= position(check_tag) {
+        return Err("tag-ref step must precede the checkout and check-release-tag".to_string());
+    }
+    if !run_is(check_tag, CHECK_RELEASE_TAG_RUN) {
+        return Err("check-release-tag step run changed".to_string());
+    }
+    Ok(())
+}
+
+/// 0629: run the tag-ref step's script under explicit `GITHUB_REF_TYPE` values. Only `tag`
+/// exits 0; every other value, an empty value and an unset variable exit exactly 1.
+fn check_preflight_tag_ref_behaviour(release: &serde_yaml::Value) -> Result<(), String> {
+    let steps = job_steps(release, "preflight")?;
+    let run = yaml_str(tag_ref_step(steps)?, "run").ok_or("tag-ref step has no run")?;
+    let cases: [(Option<&str>, i32); 8] = [
+        (Some("tag"), 0),
+        (Some("branch"), 1),
+        (Some(""), 1),
+        (Some("Tag"), 1),
+        (Some("tag "), 1),
+        (Some("tags"), 1),
+        (Some("pull_request"), 1),
+        (None, 1),
+    ];
+    for (value, want) in cases {
+        let got = match value {
+            Some(value) => run_step_script_env(run, &[("GITHUB_REF_TYPE", value)], &[])?,
+            None => run_step_script_env(run, &[], &["GITHUB_REF_TYPE"])?,
+        };
+        if got != want {
+            return Err(format!(
+                "GITHUB_REF_TYPE={value:?} expected exit {want}, got {got}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn preflight_tag_ref_holds(release_src: &str) -> Result<(), String> {
+    let release = parse_workflow("release.yml", release_src);
+    check_preflight_tag_ref_structure(&release)?;
+    check_preflight_tag_ref_behaviour(&release)
+}
+
+#[test]
+fn release_preflight_requires_a_tag_ref() {
+    let release = parse_workflow("release.yml", RELEASE_SRC);
+    let steps = job_steps(&release, "preflight").unwrap_or_else(|err| panic!("{err}"));
+    tag_ref_step(steps).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn release_preflight_tag_ref_step_accepts_only_a_tag() {
+    check_preflight_tag_ref_behaviour(&parse_workflow("release.yml", RELEASE_SRC))
+        .unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn release_preflight_tag_ref_step_runs_first_and_unconditionally() {
+    check_preflight_tag_ref_structure(&parse_workflow("release.yml", RELEASE_SRC))
+        .unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn release_preflight_tag_ref_check_rejects_weakened_steps() {
+    preflight_tag_ref_holds(RELEASE_SRC).unwrap_or_else(|err| panic!("{err}"));
+    let step = "      - name: Require a tag ref\n";
+    let job = "    name: Release preflight (Gate A)\n";
+    let text_mutations: [(&str, &str, String, &str); 8] = [
+        (
+            "invert",
+            "if [ \"${GITHUB_REF_TYPE:-}\" != \"tag\" ]; then",
+            "if [ \"${GITHUB_REF_TYPE:-}\" == \"tag\" ]; then".to_string(),
+            "expected exit 0, got 1",
+        ),
+        (
+            "drop exit 1",
+            "ref type '${GITHUB_REF_TYPE:-}').\"\n            exit 1\n",
+            "ref type '${GITHUB_REF_TYPE:-}').\"\n".to_string(),
+            "expected exit 1, got 0",
+        ),
+        (
+            "soft-fail",
+            "!= \"tag\" ]; then",
+            "!= \"tag\" ] && false; then".to_string(),
+            "expected exit 1, got 0",
+        ),
+        (
+            "step if",
+            step,
+            format!("{step}        if: false\n"),
+            "tag-ref step must not set if",
+        ),
+        (
+            "step continue-on-error",
+            step,
+            format!("{step}        continue-on-error: true\n"),
+            "tag-ref step must not set continue-on-error",
+        ),
+        (
+            "job if",
+            job,
+            format!("{job}    if: false\n"),
+            "preflight job must not set if",
+        ),
+        (
+            "job continue-on-error",
+            job,
+            format!("{job}    continue-on-error: true\n"),
+            "preflight job must not set continue-on-error",
+        ),
+        (
+            "comment out check-release-tag",
+            "          scripts/check-release-tag.sh \"${GITHUB_REF_NAME}\"\n",
+            "          # scripts/check-release-tag.sh \"${GITHUB_REF_NAME}\"\n".to_string(),
+            "check-release-tag step run changed",
+        ),
+    ];
+    for (label, from, to, fragment) in &text_mutations {
+        let mutated = mutate(RELEASE_SRC, from, to);
+        assert_ne!(mutated, RELEASE_SRC, "{label}: mutation changed nothing");
+        match preflight_tag_ref_holds(&mutated) {
+            Ok(()) => panic!("{label}: weakened preflight was accepted"),
+            Err(err) => assert!(
+                err.contains(fragment),
+                "{label}: rejected for the wrong reason (want {fragment:?}): {err}"
+            ),
+        }
+    }
+    // Reorder: the tag-ref step moved after check-release-tag.
+    let mut release = parse_workflow("release.yml", RELEASE_SRC);
+    let steps = release
+        .get_mut("jobs")
+        .and_then(|jobs| jobs.get_mut("preflight"))
+        .and_then(|job| job.get_mut("steps"))
+        .and_then(serde_yaml::Value::as_sequence_mut)
+        .expect("preflight steps");
+    let first = steps.remove(0);
+    let check_at = steps
+        .iter()
+        .position(|s| yaml_str(s, "name") == Some("check-release-tag"))
+        .expect("check-release-tag step");
+    steps.insert(check_at + 1, first);
+    let err = check_preflight_tag_ref_structure(&release)
+        .expect_err("reorder: a tag-ref step after check-release-tag was accepted");
+    assert!(
+        err.contains("tag-ref step must be the first step"),
+        "reorder: rejected for the wrong reason: {err}"
     );
 }
 

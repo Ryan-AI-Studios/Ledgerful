@@ -7,6 +7,7 @@ on:
   # Allow re-running a release for an existing tag without retagging (ops recovery).
   # Recover with: gh workflow run release.yml --ref vX.Y.Z
   # (GITHUB_REF_NAME becomes the tag; do not reintroduce a separate version input.)
+  # A branch ref is refused by the first preflight step.
   workflow_dispatch:
 
 # Do not cancel an in-flight real release mid-publish (queued duplicate is preferable).
@@ -20,7 +21,7 @@ permissions:
 jobs:
   # Gate A — fail before any build when tag disagrees with tree (0098).
   # workflow_dispatch --ref vX.Y.Z sets GITHUB_REF_NAME to the tag, so recovery
-  # cannot skip preflight.
+  # cannot skip preflight. The first step refuses any ref that is not a tag.
   preflight:
     name: Release preflight (Gate A)
     runs-on: ubuntu-latest
@@ -28,6 +29,15 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Require a tag ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+            echo "::error::release.yml runs on a tag ref only (ref type '${GITHUB_REF_TYPE:-}')."
+            exit 1
+          fi
+          echo "release ref type: ${GITHUB_REF_TYPE}"
       # fetch-depth: 0 — Gate A step (e) locates the release-cut commit in
       # history and compares its tree with the tagged commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
