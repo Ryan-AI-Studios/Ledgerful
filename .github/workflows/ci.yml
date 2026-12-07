@@ -110,19 +110,22 @@ jobs:
       # repository secrets (only Dependabot secrets), so a required token
       # fails as empty ("Input required and not supplied: token").
       # 0573: clippy, test, test-slow, and search-perf no longer need this job.
-      # 0241 shipped-vs-tested: required ubuntu web-build still pins 4a1df7e2 / Node 22.
-      # Tried frontend main 71d2d2db + Node 24: npm ci passed (not EBADENGINE); npm run
-      # build failed in ~36s (not timeout) — Linux CSP/build class. release.yml still
-      # embeds frontend main dynamically on windows-latest. Frontend gating `build` is
-      # Windows-only (0087). smoke.yml does not build this frontend (0492); this pin stays on ci.yml.
+      # Pinned frontend commit 7e14d3ec (frontend main, #86) on Node 24, matching its
+      # `engines.node: 24.x`. The previous pin 4a1df7e2 imports `next/font/google`;
+      # its `npm run build` failed on hosted Ubuntu with a next/font/google import-map
+      # error (run 47686854606). 7e14d3ec uses `next/font/local` with tracked font
+      # files. `npm run build` runs
+      # scripts/build-with-csp.mjs, which includes the CSP manifest step.
+      # release.yml embeds frontend main dynamically on windows-latest.
+      # smoke.yml does not build this frontend (0492); this pin stays on ci.yml.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Ryan-AI-Studios/ledgerful-frontend
-          ref: 4a1df7e2be68bb1136a18c52f1ba420801858c89
+          ref: 7e14d3ece89533dac87138360ab0fc19673cf0d1
           path: ledgerful-frontend
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
       - run: npm ci
         working-directory: ledgerful-frontend
       - run: npm run build
