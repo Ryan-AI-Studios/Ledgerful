@@ -163,8 +163,58 @@ pub struct TrigramPage {
     pub document_count: usize,
 }
 
+/// The index directory: on Windows, `MmapDirectory` wrapped so a commit's atomic
+/// `meta.json` replace retries transient access-denied / sharing failures (0626).
+fn default_directory(path: &Path) -> Result<Box<dyn tantivy::directory::Directory>> {
+    let mmap = tantivy::directory::MmapDirectory::open(path).into_diagnostic()?;
+    #[cfg(windows)]
+    let directory: Box<dyn tantivy::directory::Directory> = Box::new(
+        crate::search::retrying_directory::RetryingDirectory::new(mmap),
+    );
+    #[cfg(not(windows))]
+    let directory: Box<dyn tantivy::directory::Directory> = Box::new(mmap);
+    Ok(directory)
+}
+
+type DirectoryFactory<'a> = &'a dyn Fn(&Path) -> Result<Box<dyn tantivy::directory::Directory>>;
+
 impl TantivySearchEngine {
+    /// Open for reading. The reader follows new commits by itself
+    /// (`OnCommitWithDelay`, which starts a `meta.json` watcher thread).
     pub fn open_or_create(path: &Path) -> Result<Self> {
+        Self::open_with(path, ReloadPolicy::OnCommitWithDelay, &default_directory)
+    }
+
+    /// Open for a process that commits to this index, or that holds an engine
+    /// while another engine in the same process commits. The reader is `Manual`:
+    /// no `meta.json` watcher thread holds the file open while a commit replaces
+    /// it (on Windows that open handle failed the replace with os error 5), and
+    /// the caller refreshes with [`Self::reload_reader`] after a commit (0626).
+    pub fn open_or_create_for_write(path: &Path) -> Result<Self> {
+        Self::open_with(path, ReloadPolicy::Manual, &default_directory)
+    }
+
+    /// Test seam: a write-path engine whose directory reports each commit retry
+    /// to `hook` instead of sleeping.
+    #[cfg(all(test, windows))]
+    pub(crate) fn open_for_write_with_retry_hook(
+        path: &Path,
+        hook: crate::search::retrying_directory::RetryHook,
+    ) -> Result<Self> {
+        let factory = move |path: &Path| -> Result<Box<dyn tantivy::directory::Directory>> {
+            let mmap = tantivy::directory::MmapDirectory::open(path).into_diagnostic()?;
+            Ok(Box::new(
+                crate::search::retrying_directory::RetryingDirectory::with_hook(mmap, hook.clone()),
+            ))
+        };
+        Self::open_with(path, ReloadPolicy::Manual, &factory)
+    }
+
+    fn open_with(
+        path: &Path,
+        reload: ReloadPolicy,
+        directory: DirectoryFactory<'_>,
+    ) -> Result<Self> {
         let mut schema_builder = Schema::builder();
         schema_builder.add_text_field("path", TEXT | STORED);
         schema_builder.add_u64_field("line_count", STORED);
@@ -194,10 +244,7 @@ impl TantivySearchEngine {
             std::fs::create_dir_all(path).into_diagnostic()?;
         }
 
-        let index = match Index::open_or_create(
-            tantivy::directory::MmapDirectory::open(path).into_diagnostic()?,
-            schema.clone(),
-        ) {
+        let index = match Index::open_or_create(directory(path)?, schema.clone()) {
             Ok(idx) => idx,
             Err(tantivy::TantivyError::SchemaError(e)) => {
                 tracing::warn!(
@@ -207,11 +254,7 @@ impl TantivySearchEngine {
                 // Clear index directory
                 let _ = std::fs::remove_dir_all(path);
                 let _ = std::fs::create_dir_all(path);
-                Index::open_or_create(
-                    tantivy::directory::MmapDirectory::open(path).into_diagnostic()?,
-                    schema.clone(),
-                )
-                .into_diagnostic()?
+                Index::open_or_create(directory(path)?, schema.clone()).into_diagnostic()?
             }
             Err(e) => return Err(e).into_diagnostic(),
         };
@@ -232,7 +275,7 @@ impl TantivySearchEngine {
 
         let reader = index
             .reader_builder()
-            .reload_policy(ReloadPolicy::OnCommitWithDelay)
+            .reload_policy(reload)
             .try_into()
             .into_diagnostic()?;
 
@@ -1006,7 +1049,144 @@ mod tests {
     }
 
     fn make_engine(dir: &TempDir) -> TantivySearchEngine {
-        TantivySearchEngine::open_or_create(dir.path()).expect("open_or_create")
+        TantivySearchEngine::open_or_create_for_write(dir.path()).expect("open_or_create")
+    }
+
+    /// Stage one document on a new writer without committing it.
+    fn stage_doc(engine: &TantivySearchEngine, path: &str) -> IndexWriter {
+        let path_field = engine.schema().get_field("path").expect("path field");
+        let writer = engine.get_writer(15_000_000).expect("writer");
+        let mut doc = TantivyDocument::default();
+        doc.add_text(path_field, path);
+        writer.add_document(doc).expect("add_document");
+        writer
+    }
+
+    /// 0626 T-1a, characterization: on Windows a plain `MmapDirectory` commit
+    /// fails while another handle is open on `meta.json`. This is the mechanism
+    /// the retry exists for; if it ever stops failing here, the retry test below
+    /// no longer proves anything and this test says so.
+    #[cfg(windows)]
+    #[test]
+    fn held_meta_json_handle_fails_a_plain_commit() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut builder = Schema::builder();
+        let body = builder.add_text_field("body", TEXT | STORED);
+        let index = Index::create_in_dir(dir.path(), builder.build()).expect("create index");
+        let commit_one = |text: &str| {
+            let mut writer: IndexWriter = index
+                .writer_with_num_threads(1, 15_000_000)
+                .expect("writer");
+            let mut doc = TantivyDocument::default();
+            doc.add_text(body, text);
+            writer.add_document(doc).expect("add_document");
+            writer.commit()
+        };
+        commit_one("first").expect("initial commit");
+        let held = std::fs::File::open(dir.path().join("meta.json")).expect("hold meta.json");
+        let held_result = commit_one("second");
+        let code = match &held_result {
+            Err(tantivy::TantivyError::IoError(error)) => error.raw_os_error(),
+            other => panic!(
+                "precondition: a commit with meta.json held open must fail with an OS error on \
+                 Windows, got {other:?}"
+            ),
+        };
+        eprintln!("T-1a plain commit with meta.json held: os error {code:?}");
+        assert!(
+            matches!(code, Some(5 | 32)),
+            "expected access denied (5) or sharing violation (32), got {held_result:?}"
+        );
+        drop(held);
+        // A fresh writer: the failed one is dropped by the closure.
+        commit_one("third").expect("commit after the handle is released");
+    }
+
+    /// 0626 T-1d: the engine's Windows directory retries the `meta.json` replace.
+    /// The test holds `meta.json` open; the retry hook releases it on the first
+    /// retry, so attempt one must fail with 5/32 and attempt two must succeed.
+    /// Deterministic: the write-path engine has no watcher, so the test's handle
+    /// is the only holder.
+    #[cfg(windows)]
+    #[test]
+    fn commit_retries_through_the_injected_sleep_hook() {
+        use crate::search::retrying_directory::{RETRY_BACKOFF_MS, RetryHook};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        type Seen = Vec<(usize, Option<i32>, Duration)>;
+        let dir = TempDir::new().expect("tempdir");
+        let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
+        let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(Vec::new()));
+        let hook: RetryHook = {
+            let held = Arc::clone(&held);
+            let seen = Arc::clone(&seen);
+            Arc::new(move |attempt, error, delay| {
+                seen.lock()
+                    .unwrap()
+                    .push((attempt, error.raw_os_error(), delay));
+                held.lock().unwrap().take();
+            })
+        };
+        let engine =
+            TantivySearchEngine::open_for_write_with_retry_hook(dir.path(), hook).expect("open");
+        index_doc(&engine, "src/first.rs", "fn first() {}");
+        seen.lock().unwrap().clear();
+
+        let mut writer = stage_doc(&engine, "src/second.rs");
+        *held.lock().unwrap() =
+            Some(std::fs::File::open(dir.path().join("meta.json")).expect("hold meta.json"));
+        let result = writer.commit();
+        let seen = seen.lock().unwrap().clone();
+        eprintln!(
+            "T-1d commit {:?}; retries (attempt, os code, delay) {seen:?}",
+            result.as_ref().map(|_| ())
+        );
+        assert!(
+            result.is_ok(),
+            "commit with meta.json held until the first retry: {result:?}; retries {seen:?}"
+        );
+        assert!(
+            !seen.is_empty(),
+            "attempt one must fail while the handle is held (else this test is vacuous)"
+        );
+        assert!(
+            seen.iter().all(|(_, code, _)| matches!(code, Some(5 | 32))),
+            "only access denied / sharing violation are retried: {seen:?}"
+        );
+        assert_eq!(
+            (seen[0].0, seen[0].2),
+            (1, Duration::from_millis(RETRY_BACKOFF_MS[0])),
+            "the first retry follows attempt 1 after the first backoff"
+        );
+        assert!(held.lock().unwrap().is_none(), "hook released the handle");
+        engine.reload_reader().expect("reload");
+        assert_eq!(
+            engine.document_count(),
+            2,
+            "the retried commit's data is present"
+        );
+    }
+
+    /// 0626 T-1e: the write-path engine's reader never reloads by itself (no
+    /// watcher), and sees a commit only after `reload_reader()`.
+    #[test]
+    fn write_constructor_reader_stays_put_until_reload() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = make_engine(&dir);
+        index_doc(&engine, "src/first.rs", "fn first() {}");
+        assert_eq!(engine.document_count(), 1);
+        let mut writer = stage_doc(&engine, "src/second.rs");
+        writer.commit().expect("commit");
+        // Twice tantivy's 500 ms meta-file poll.
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        assert_eq!(
+            engine.document_count(),
+            1,
+            "a manual reader must not pick up a commit on its own"
+        );
+        engine.reload_reader().expect("reload");
+        assert_eq!(engine.document_count(), 2);
     }
 
     fn index_doc(engine: &TantivySearchEngine, path: &str, content: &str) {

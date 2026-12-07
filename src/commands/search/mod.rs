@@ -459,9 +459,13 @@ pub fn execute_search(args: SearchArgs) -> Result<()> {
     }
 
     let index_path = layout.search_index_dir();
+    // 0626: this engine may stay open while `rebuild_tantivy_index` commits
+    // below, so it must not run a `meta.json` watcher (on Windows its open handle
+    // failed the commit's replace with os error 5). Its reader is a snapshot taken
+    // here; every path that serves it after a rebuild attempt refreshes first.
     let engine = {
         let _stage = stage_span!("index_open").entered();
-        TantivySearchEngine::open_or_create(index_path.as_std_path())?
+        TantivySearchEngine::open_or_create_for_write(index_path.as_std_path())?
     };
 
     // 0126: capture pre_count BEFORE rebuild — StreamIndexer consumes engine.
@@ -541,7 +545,16 @@ pub fn execute_search(args: SearchArgs) -> Result<()> {
             }
             Err(e) if auto_index_ran_work && !args.index => {
                 // B4 residual (retry after early rebuild failed, or empty-doc path).
-                emit_fts_rebuild_failed(&args, &mut collector, Some(pre_count), &e);
+                let (engine, served) = serve_after_failed_rebuild(
+                    &args,
+                    collector,
+                    engine,
+                    index_path.as_std_path(),
+                    pre_count,
+                    e,
+                    SearchCollector::finish,
+                )?;
+                collector = served;
                 engine
             }
             Err(e) => return Err(e),
@@ -590,6 +603,45 @@ pub fn execute_search(args: SearchArgs) -> Result<()> {
 
     collector.finish();
     Ok(())
+}
+
+/// After a failed rebuild, bring the pre-rebuild engine to the committed state on
+/// disk: reload its manual reader, or reopen if the reload fails. An error means
+/// no trustworthy reader exists (the caller then returns the rebuild error).
+/// B4 residual after a failed FTS rebuild (0626): record `fts_rebuild_failed`,
+/// then serve the index as committed on disk, never the pre-rebuild snapshot.
+/// When the index cannot be reloaded or reopened either, there is nothing to
+/// query: `finish` still emits the envelope, so `--json` callers keep the
+/// status and remediation, and the rebuild error is returned.
+fn serve_after_failed_rebuild(
+    args: &SearchArgs,
+    mut collector: SearchCollector,
+    engine: TantivySearchEngine,
+    index_path: &std::path::Path,
+    pre_count: usize,
+    error: miette::Report,
+    finish: impl FnOnce(SearchCollector),
+) -> Result<(TantivySearchEngine, SearchCollector)> {
+    emit_fts_rebuild_failed(args, &mut collector, Some(pre_count), &error);
+    match refresh_after_failed_rebuild(engine, index_path) {
+        Ok(engine) => Ok((engine, collector)),
+        Err(_refresh_err) => {
+            finish(collector);
+            Err(error)
+        }
+    }
+}
+
+fn refresh_after_failed_rebuild(
+    engine: TantivySearchEngine,
+    index_path: &std::path::Path,
+) -> Result<TantivySearchEngine> {
+    if engine.reload_reader().is_ok() {
+        return Ok(engine);
+    }
+    drop(engine);
+    let _stage = stage_span!("index_open").entered();
+    TantivySearchEngine::open_or_create_for_write(index_path)
 }
 
 /// B4 honesty when post-auto-index full FTS rebuild fails.
@@ -722,6 +774,117 @@ mod constructor_err_tests {
         assert_ne!(
             sem.backend_status, "ready",
             "must not emit Ready+empty readiness on constructor Err"
+        );
+    }
+}
+
+#[cfg(test)]
+mod failed_rebuild_reader_tests {
+    use super::*;
+    use tantivy::TantivyDocument;
+
+    fn commit_docs(engine: &TantivySearchEngine, paths: &[&str]) {
+        let path_field = engine.schema().get_field("path").expect("path field");
+        let mut writer = engine.get_writer(15_000_000).expect("writer");
+        for path in paths {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(path_field, *path);
+            writer.add_document(doc).expect("add");
+        }
+        writer.commit().expect("commit");
+    }
+
+    /// 0626 (review amendment 1): the search command's pre-rebuild engine reads a
+    /// manual snapshot. When a rebuild fails after its `clear()` has committed,
+    /// the failure arm must not serve the old documents.
+    #[test]
+    fn failed_rebuild_refresh_serves_the_committed_clear_not_the_snapshot() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let seed = TantivySearchEngine::open_or_create_for_write(dir.path()).expect("seed");
+        commit_docs(&seed, &["src/a.rs", "src/b.rs"]);
+        drop(seed);
+
+        let pre_rebuild = TantivySearchEngine::open_or_create_for_write(dir.path()).expect("open");
+        assert_eq!(pre_rebuild.document_count(), 2);
+        // The rebuild's own engine commits the clear, then (in the real path) fails.
+        let rebuild = TantivySearchEngine::open_or_create_for_write(dir.path()).expect("rebuild");
+        rebuild.clear().expect("clear commits");
+        drop(rebuild);
+        assert_eq!(
+            pre_rebuild.document_count(),
+            2,
+            "precondition: the pre-rebuild reader is a stale snapshot until refreshed"
+        );
+
+        let served = refresh_after_failed_rebuild(pre_rebuild, dir.path()).expect("refresh");
+        assert_eq!(
+            served.document_count(),
+            0,
+            "the failure arm must serve the committed (cleared) index"
+        );
+    }
+
+    /// 0626 (completion review P2): when the failed rebuild leaves an index that
+    /// can be neither reloaded nor reopened, `search --json` must still emit its
+    /// envelope with `fts_rebuild_failed` and the remediation, return the rebuild
+    /// error, and never query the pre-rebuild snapshot.
+    #[test]
+    fn unreadable_index_after_failed_rebuild_still_emits_the_status_envelope() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let seed = TantivySearchEngine::open_or_create_for_write(dir.path()).expect("seed");
+        commit_docs(&seed, &["src/a.rs", "src/b.rs"]);
+        drop(seed);
+        let pre_rebuild = TantivySearchEngine::open_or_create_for_write(dir.path()).expect("open");
+        // The failed rebuild left meta.json unreadable: reload and reopen both fail.
+        std::fs::write(dir.path().join("meta.json"), b"{ not json").expect("corrupt meta.json");
+        assert!(
+            TantivySearchEngine::open_or_create_for_write(dir.path()).is_err(),
+            "precondition: the index cannot be reopened"
+        );
+
+        let args = SearchArgs {
+            query: "q".into(),
+            regex: false,
+            semantic: false,
+            limit: 10,
+            index: false,
+            json_mode: SearchJsonMode::Envelope,
+            auto_index: true,
+            project_id: "proj".into(),
+            hybrid: false,
+        };
+        let collector =
+            SearchCollector::new(SearchJsonMode::Envelope, "proj".into(), "q".into(), 10);
+        let finished = std::cell::RefCell::new(None);
+        let outcome = serve_after_failed_rebuild(
+            &args,
+            collector,
+            pre_rebuild,
+            dir.path(),
+            2,
+            miette::miette!("rebuild failed: os error 5"),
+            |collector: SearchCollector| {
+                *finished.borrow_mut() = Some(collector.search_index_status_for_test().cloned());
+            },
+        );
+
+        let error = match outcome {
+            Ok(_) => panic!("an unreadable index must not be served"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("rebuild failed: os error 5"),
+            "the rebuild error is returned unchanged: {error}"
+        );
+        let status = finished
+            .into_inner()
+            .expect("the envelope is finished before the error is returned");
+        let status = status.expect("searchIndexStatus is set");
+        assert_eq!(status.state, "fts_rebuild_failed");
+        assert_eq!(status.document_count, Some(2));
+        assert_eq!(
+            status.remediation.as_deref(),
+            Some("ledgerful index --incremental")
         );
     }
 }

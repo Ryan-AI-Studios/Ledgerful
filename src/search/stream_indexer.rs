@@ -157,6 +157,11 @@ impl StreamIndexer {
         writer.commit().into_diagnostic()?;
         writer.wait_merging_threads().into_diagnostic()?;
 
+        // A write-path engine's reader is manual (0626): refresh it so the count
+        // below is the committed one. Best effort: the commit already succeeded.
+        if let Err(error) = self.engine.reload_reader() {
+            debug!("reader reload after commit failed: {error}");
+        }
         let segment_count = self.engine.segment_count()?;
         debug!("Tantivy index committed with {} segments", segment_count);
 

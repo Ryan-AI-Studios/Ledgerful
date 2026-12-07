@@ -255,8 +255,9 @@ fn test_search_symbol_secondary_term_exact_format() {
     let layout = Layout::new(root);
     layout.ensure_state_dir().expect("state dir");
 
-    let engine = TantivySearchEngine::open_or_create(layout.search_index_dir().as_std_path())
-        .expect("engine");
+    let engine =
+        TantivySearchEngine::open_or_create_for_write(layout.search_index_dir().as_std_path())
+            .expect("engine");
     {
         let schema = engine.schema();
         let path_field = schema.get_field("path").expect("path");

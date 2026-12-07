@@ -964,7 +964,7 @@ mod identifier_fallback_tests {
     fn identifier_literal_fallback_recovers_when_fts_content_misses() {
         let dir = TempDir::new().expect("tempdir");
         let fts_dir = dir.path().join("fts");
-        let engine = TantivySearchEngine::open_or_create(&fts_dir).expect("engine");
+        let engine = TantivySearchEngine::open_or_create_for_write(&fts_dir).expect("engine");
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join("src")).expect("mkdir");
         let file_rel = "src/miss.rs";
