@@ -1291,7 +1291,10 @@ fn web_export_job_runs_the_unit_tests_and_the_csp_pairing_guard_in_order() {
         .into_iter()
         .filter(|line| !line.trim().starts_with('#'))
         .collect();
-    assert!(!body.is_empty(), "embedded-dashboard.yml is missing web-export");
+    assert!(
+        !body.is_empty(),
+        "embedded-dashboard.yml is missing web-export"
+    );
     let order = [
         "uses: actions/checkout@",
         "run: node --test scripts/read-frontend-pin.test.mjs scripts/check-frontend-csp-pairing.test.mjs",
@@ -1320,10 +1323,7 @@ fn web_export_job_runs_the_unit_tests_and_the_csp_pairing_guard_in_order() {
 /// 0627: the `needs` of a job body from `job_lines`, inline (`needs: a`, `needs: [a, b]`) or as a
 /// block list of `      - a` lines.
 fn job_needs(body: &[&str]) -> Vec<String> {
-    let Some(at) = body
-        .iter()
-        .position(|line| line.starts_with("    needs:"))
-    else {
+    let Some(at) = body.iter().position(|line| line.starts_with("    needs:")) else {
         return Vec::new();
     };
     let inline = body[at]["    needs:".len()..].trim();
@@ -1351,7 +1351,13 @@ fn job_needs_reads_inline_and_block_lists() {
         ["preflight", "web-build"]
     );
     assert_eq!(
-        job_needs(&["  a:", "    needs:", "      - build", "      - web-build", "    runs-on: x"]),
+        job_needs(&[
+            "  a:",
+            "    needs:",
+            "      - build",
+            "      - web-build",
+            "    runs-on: x"
+        ]),
         ["build", "web-build"]
     );
     assert!(job_needs(&["  a:", "    runs-on: x"]).is_empty());
@@ -1366,7 +1372,10 @@ fn embedded_dashboard_workflow_tests_its_own_export_and_cannot_publish() {
     let release = include_str!("../../.github/workflows/release.yml");
 
     let test_job = job_lines(reusable, "embed-spa-test");
-    assert!(!test_job.is_empty(), "embedded-dashboard.yml is missing embed-spa-test");
+    assert!(
+        !test_job.is_empty(),
+        "embedded-dashboard.yml is missing embed-spa-test"
+    );
     assert_eq!(job_needs(&test_job), ["web-export"]);
     let trimmed: Vec<&str> = test_job.iter().map(|line| line.trim()).collect();
     for literal in [
@@ -1383,7 +1392,11 @@ fn embedded_dashboard_workflow_tests_its_own_export_and_cannot_publish() {
             "embed-spa-test is missing the line {literal}"
         );
     }
-    assert!(trimmed.iter().any(|line| line.starts_with("timeout-minutes: ")));
+    assert!(
+        trimmed
+            .iter()
+            .any(|line| line.starts_with("timeout-minutes: "))
+    );
     assert!(
         !trimmed.contains(&"name: ledgerful-web-spa"),
         "embed-spa-test must download the export by id, not by name"
