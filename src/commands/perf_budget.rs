@@ -24,8 +24,8 @@ pub(crate) const STATUS_FOREIGN_BUILD: &str = "foreign-build";
 pub(crate) const STATUS_DUPLICATE_RECEIPT: &str = "duplicate-receipt";
 pub(crate) const STATUS_INVALID_RECEIPT: &str = "invalid-receipt";
 
-// Owner-set advisory ceilings, not a new baseline or interactive target.
-const HOSTED_WINDOWS_REVIEW_LATENCY_MS: (i64, i64) = (13_000, 13_200);
+// Observed maxima x 1.25 over run 47768936503 attempts 1 and 2 (pinned input 7ac6118).
+const HOSTED_WINDOWS_REVIEW_LATENCY_MS: (i64, i64) = (6_260, 6_400);
 
 /// One budget row: a regression ceiling for a declared host class and fixture band.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -587,23 +587,23 @@ pub(crate) const BUDGETS: &[BudgetRow] = &[
         n_min: 10,
         p50_budget_ms: HOSTED_WINDOWS_REVIEW_LATENCY_MS.0,
         p95_budget_ms: HOSTED_WINDOWS_REVIEW_LATENCY_MS.1,
-        peak_rss_budget_bytes: Some(218_103_808),
+        peak_rss_budget_bytes: Some(83_886_080),
         interactive_target_ms: Some(10_000),
         expected_child_args: &["review", "HEAD~5..HEAD", "--json", "--timeout", "120"],
         expected_start_state: "warm",
         expects_setup: true,
         baseline: Baseline {
-            date: "2026-11-05",
-            build_sha: "85ada8cafb25",
+            date: "2026-12-07",
+            build_sha: "e1b998c3586a",
             n: 20,
-            p50_ms: 6_835,
-            p95_ms: 6_907,
-            sampler_wall_ms: 2_034,
-            peak_rss_bytes: Some(141_189_120),
+            p50_ms: 5_003,
+            p95_ms: 5_115,
+            sampler_wall_ms: 1_699,
+            peak_rss_bytes: Some(46_399_488),
             rss_measured_samples: 20,
-            fixture_id: "1171:9ff9f973dcc4",
-            fixture_files: 1_171,
-            fixture_commits: 685,
+            fixture_id: "1324:4081b3e977b3",
+            fixture_files: 1_324,
+            fixture_commits: 728,
             fixture_root_commit: "85ace228532eb523a4840c34d2ae59850b6cb6ae",
             host_class: "ci-windows-latest",
         },
@@ -1471,7 +1471,7 @@ mod tests {
                 .any(|error| error.contains("p95 ceiling"))
         );
         let mut arbitrary = row.clone();
-        arbitrary.peak_rss_budget_bytes = Some(218_103_809);
+        arbitrary.peak_rss_budget_bytes = row.peak_rss_budget_bytes.map(|bytes| bytes + 1);
         assert!(
             validate_rows(&[arbitrary])
                 .iter()
@@ -1499,6 +1499,8 @@ mod tests {
             other.host_class = host_class;
             other.os = os;
             other.target_triple = target_triple;
+            // A ceiling the derivation does not produce is allowed only for the hosted key.
+            other.p50_budget_ms += 10;
             assert!(
                 validate_rows(&[other])
                     .iter()
