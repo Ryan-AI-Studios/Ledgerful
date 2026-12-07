@@ -966,4 +966,137 @@ mod tests {
         assert_eq!(legacy.status(), StatusCode::FORBIDDEN);
         assert!(legacy.headers().get(header::CACHE_CONTROL).is_none());
     }
+
+    /// 0624 item 5a: a **mapping and envelope pin**, not a worker-failure
+    /// injection. Every `WorkerError` is turned into its `Problem` and served
+    /// behind the real `response_boundary`, so the typed `500
+    /// evidence-internal` and `503 storage-busy` responses, their status, body,
+    /// `no-store` and content type are pinned. Whether a worker can reach each
+    /// variant is not shown here.
+    #[tokio::test]
+    async fn evidence_problem_responses_cover_every_worker_error() {
+        use PassiveReadError as P;
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let internal = StatusCode::INTERNAL_SERVER_ERROR;
+        let rows = [
+            (WorkerError::Saturated, unavailable, "worker-saturated"),
+            (WorkerError::Deadline, unavailable, "request-budget"),
+            (WorkerError::Cancelled, unavailable, "request-budget"),
+            (WorkerError::TooLarge, unavailable, "request-budget"),
+            (WorkerError::Join, internal, "evidence-internal"),
+            (WorkerError::Registration, internal, "evidence-internal"),
+            (WorkerError::Storage, internal, "evidence-internal"),
+            (
+                WorkerError::PassiveRead(P::PairNotFound),
+                StatusCode::NOT_FOUND,
+                "pair-not-found",
+            ),
+            (
+                WorkerError::PassiveRead(P::Uninitialized),
+                unavailable,
+                "uninitialized",
+            ),
+            (
+                WorkerError::PassiveRead(P::SchemaIncompatible),
+                unavailable,
+                "schema-incompatible",
+            ),
+            (
+                WorkerError::PassiveRead(P::ScopeUnavailable),
+                unavailable,
+                "scope-unavailable",
+            ),
+            (
+                WorkerError::PassiveRead(P::StorageBusy),
+                unavailable,
+                "storage-busy",
+            ),
+            (
+                WorkerError::PassiveRead(P::RequestBudget),
+                unavailable,
+                "request-budget",
+            ),
+            (
+                WorkerError::PassiveRead(P::Internal),
+                internal,
+                "evidence-internal",
+            ),
+        ];
+        for (error, status, reason) in rows {
+            let router = Router::new()
+                .route(
+                    PATH,
+                    get(move || async move { Problem::from(error).response() }),
+                )
+                .layer(middleware::from_fn(response_boundary));
+            let response = router
+                .oneshot(Request::builder().uri(PATH).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{error:?}");
+            problem(response, status, Some(reason)).await;
+        }
+    }
+
+    /// 0624 item 5b: the real `get_change_evidence` with an already elapsed
+    /// deadline answers `503 request-budget` (`WorkerGate::try_start`'s early
+    /// return). The inner `Extension` overrides the boundary's `now + 3.5 s`.
+    #[tokio::test]
+    async fn evidence_route_reports_request_budget_when_the_deadline_has_elapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            AppState::new(
+                Layout::new(camino::Utf8Path::from_path(dir.path()).unwrap()),
+                TOKEN.to_owned(),
+                None,
+                None,
+                None,
+            )
+            .with_change_evidence(StateDirOrigin::RepositoryLocal, false),
+        );
+        let routed = |deadline: Instant| {
+            Router::new()
+                .route(PATH, get(get_change_evidence))
+                .with_state(Arc::clone(&state))
+                .layer(Extension(EvidenceDeadline(deadline)))
+                .layer(middleware::from_fn(response_boundary))
+        };
+        let send = || {
+            Request::builder()
+                .uri(format!("{PATH}?{QUERY}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let elapsed = Instant::now();
+        let response = routed(elapsed).oneshot(send()).await.unwrap();
+        problem(
+            response,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("request-budget"),
+        )
+        .await;
+
+        // Control: with budget left the same request reaches the worker and
+        // is answered with a typed problem carrying some other reason.
+        let response = routed(Instant::now() + Duration::from_secs(60))
+            .oneshot(send())
+            .await
+            .unwrap();
+        let status = response.status();
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json",
+            "{status}"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let reason = body["reasonCode"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{body}"));
+        assert_ne!(reason, "request-budget", "{status} {body}");
+    }
 }

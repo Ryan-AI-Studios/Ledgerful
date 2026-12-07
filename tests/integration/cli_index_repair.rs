@@ -962,11 +962,34 @@ const GRAPH_RESTORE_ARGS: &[&str] = &["index", "--incremental", "--analyze-graph
 // 0613 DoD-6: no write before the backup, none in a preview, plain refusals
 // ---------------------------------------------------------------------------
 
+/// The only `-shm` bytes a reader may legitimately move. The WAL-index header
+/// (bundled SQLite, `sqlite3.c` `WalCkptInfo`) is two 48-byte `WalIndexHdr`
+/// copies (0..96), then `nBackfill` (96..100), `aReadMark[5]` (100..120) and
+/// `aLock[8]` (120..128). `aReadMark[0]` is always 0 and `aLock` is reserved
+/// space for the locks, so only `aReadMark[1..=4]` (104..120) can move when a
+/// reader opens beside a live connection; that records no stored data. Every
+/// other byte must stay identical.
+const SHM_MOVABLE_READ_MARKS: std::ops::Range<usize> = 104..120;
+
 /// Recursive map of every path under `dir` to its content hash (`<dir>` for
-/// directories). Absent `dir` → empty map.
+/// directories). Absent `dir` → empty map. A file that cannot be read is a
+/// panic naming it, never the hash of an empty file.
 fn tree_hashes(dir: &Path) -> std::collections::BTreeMap<String, String> {
+    tree_hashes_with(dir, &|path| fs::read(path))
+}
+
+/// [`tree_hashes`] with an injectable file reader (test seam).
+fn tree_hashes_with(
+    dir: &Path,
+    read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
+) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
-    fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, String>) {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -979,27 +1002,106 @@ fn tree_hashes(dir: &Path) -> std::collections::BTreeMap<String, String> {
                 .replace('\\', "/");
             if path.is_dir() {
                 out.insert(rel, "<dir>".to_string());
-                walk(base, &path, out);
+                walk(base, &path, read, out);
             } else if rel.ends_with("-shm") {
-                // WAL-index header: bytes 100..120 are the five read-mark
-                // slots (aReadMark) and 120..128 the lock bytes (aLock) of
-                // WalCkptInfo. Any reader that opens while another connection
-                // is live may move a read mark; that records no stored data.
-                // Every other byte (both header copies, nBackfill, the hash
-                // tables) must stay identical.
-                let mut bytes = fs::read(&path).unwrap_or_default();
-                if bytes.len() >= 128 {
-                    bytes[100..128].fill(0);
+                let mut bytes =
+                    read(&path).unwrap_or_else(|e| panic!("tree_hashes: cannot read {rel}: {e}"));
+                if bytes.len() >= SHM_MOVABLE_READ_MARKS.end {
+                    bytes[SHM_MOVABLE_READ_MARKS].fill(0);
                 }
                 out.insert(rel, blake3::hash(&bytes).to_hex().to_string());
             } else {
-                let bytes = fs::read(&path).unwrap_or_default();
+                let bytes =
+                    read(&path).unwrap_or_else(|e| panic!("tree_hashes: cannot read {rel}: {e}"));
                 out.insert(rel, blake3::hash(&bytes).to_hex().to_string());
             }
         }
     }
-    walk(dir, dir, &mut out);
+    walk(dir, dir, read, &mut out);
     out
+}
+
+/// 0624 item 2a (RED on base): only `aReadMark[1..=4]` (bytes 104..120) of a
+/// `-shm` file are ignored. Offsets are literal so this stays an independent
+/// oracle of the helper's constant.
+#[test]
+fn tree_hashes_shm_mask_covers_only_read_mark_slots_one_to_four() {
+    let tmp = tempdir().expect("tempdir");
+    let shm = tmp.path().join("x-shm");
+    let pattern: Vec<u8> = (0..32768_u32).map(|i| (i % 251) as u8).collect();
+    fs::write(&shm, &pattern).expect("write shm");
+    let base = tree_hashes(tmp.path());
+    let flipped = |bytes: &[u8], offset: usize| {
+        let mut bytes = bytes.to_vec();
+        bytes[offset] ^= 0xFF;
+        fs::write(&shm, &bytes).expect("write flipped shm");
+        tree_hashes(tmp.path())
+    };
+    let mut wrong = Vec::new();
+    for offset in [104, 112, 119] {
+        if flipped(&pattern, offset) != base {
+            wrong.push(format!("byte {offset} must be ignored"));
+        }
+    }
+    for offset in [0, 96, 100, 103, 120, 127, 128] {
+        if flipped(&pattern, offset) == base {
+            wrong.push(format!("byte {offset} must be compared"));
+        }
+    }
+    let short = &pattern[..119];
+    fs::write(&shm, short).expect("write short shm");
+    let short_base = tree_hashes(tmp.path());
+    if flipped(short, 104) == short_base {
+        wrong.push("a 119-byte -shm must be hashed unmasked".to_owned());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}
+
+/// A tempdir with one ordinary file and one `-shm` file, for the reader tests.
+fn reader_fixture() -> tempfile::TempDir {
+    let tmp = tempdir().expect("tempdir");
+    fs::write(tmp.path().join("plain.txt"), b"plain").expect("plain");
+    fs::write(tmp.path().join("x-shm"), [7_u8; 200]).expect("shm");
+    tmp
+}
+
+/// A reader that fails for the file named `name` only.
+fn failing_for(name: &'static str) -> impl Fn(&Path) -> std::io::Result<Vec<u8>> {
+    move |path: &Path| {
+        if path.file_name().is_some_and(|n| n == name) {
+            Err(std::io::Error::other("injected"))
+        } else {
+            fs::read(path)
+        }
+    }
+}
+
+/// 0624 item 2b (RED on base): a failed ordinary-file read is a panic naming
+/// the file, never the hash of an empty file.
+#[test]
+#[should_panic(expected = "tree_hashes: cannot read plain.txt: injected")]
+fn tree_hashes_fails_on_an_ordinary_file_read_error() {
+    let tmp = reader_fixture();
+    tree_hashes_with(tmp.path(), &failing_for("plain.txt"));
+}
+
+/// 0624 item 2b (RED on base): the same for a `-shm` file.
+#[test]
+#[should_panic(expected = "tree_hashes: cannot read x-shm: injected")]
+fn tree_hashes_fails_on_a_shm_read_error() {
+    let tmp = reader_fixture();
+    tree_hashes_with(tmp.path(), &failing_for("x-shm"));
+}
+
+/// Control for the reader tests: the default reader hashes both files.
+#[test]
+fn tree_hashes_with_the_default_reader_hashes_every_file() {
+    let tmp = reader_fixture();
+    let map = tree_hashes(tmp.path());
+    assert_eq!(
+        map.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["plain.txt", "x-shm"]
+    );
 }
 
 /// An indexed repo (no `init`) in `<tmp>/repo`, synthetic home in `<tmp>/home`.

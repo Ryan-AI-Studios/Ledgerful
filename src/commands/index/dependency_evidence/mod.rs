@@ -363,4 +363,94 @@ mod tests {
             "a non-absolute path is unverifiable by construction, not by a refineable lookup"
         );
     }
+
+    /// A canonically spelled artifact file, a migrated in-memory database and
+    /// the file's blake3 hex (0624 item 3a).
+    fn registered_fixture() -> (tempfile::TempDir, std::path::PathBuf, Connection, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.scip");
+        std::fs::write(&path, b"fixture").unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::state::migrations::get_migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        let digest = blake3::hash(b"fixture").to_hex().to_string();
+        (dir, path, conn, digest)
+    }
+
+    fn register(conn: &Connection, path: &Path, hash: &str) {
+        conn.execute("DELETE FROM scip_indices", []).unwrap();
+        conn.execute(
+            "INSERT INTO scip_indices (index_path, blake3_hash) VALUES (?1, ?2)",
+            rusqlite::params![path.to_str().unwrap(), hash],
+        )
+        .unwrap();
+    }
+
+    fn reasons(artifact: &Artifact) -> Vec<&'static str> {
+        artifact.reasons.iter().copied().collect()
+    }
+
+    /// Non-vacuity controls: the file read and spelling steps succeed, so an
+    /// `unknown` result afterwards is attributable to the registration branch.
+    fn assert_registration_controls(conn: &Connection, path: &Path, digest: &str) {
+        register(conn, path, digest);
+        let matched = assess_artifact(Some(conn), Some(path), None);
+        assert_eq!(
+            matched.state,
+            "matchesRegisteredBytes",
+            "{:?}",
+            reasons(&matched)
+        );
+        assert!(matched.reasons.is_empty());
+        assert_eq!(matched.source_freshness, "unknown");
+        register(conn, path, &"0".repeat(64));
+        let changed = assess_artifact(Some(conn), Some(path), None);
+        assert_eq!(
+            changed.state,
+            "changedSinceRegistration",
+            "{:?}",
+            reasons(&changed)
+        );
+        assert!(changed.reasons.is_empty());
+    }
+
+    /// 0624 item 3a (mutation-evidenced): a stored hash of the wrong length is
+    /// read back as `""` and rejected by the length clause only.
+    #[test]
+    fn dependency_evidence_registration_with_a_wrong_length_hash_is_unknown() {
+        let (_dir, path, conn, digest) = registered_fixture();
+        assert_registration_controls(&conn, &path, &digest);
+        register(&conn, &path, "not-a-hash");
+        let artifact = assess_artifact(Some(&conn), Some(&path), None);
+        assert_eq!(artifact.state, "unknown");
+        assert_eq!(reasons(&artifact), ["registrationInvalid"]);
+    }
+
+    /// 0624 item 3a (mutation-evidenced): a 64-character non-hex hash is
+    /// rejected by the hex clause only.
+    #[test]
+    fn dependency_evidence_registration_with_a_non_hex_hash_is_unknown() {
+        let (_dir, path, conn, digest) = registered_fixture();
+        assert_registration_controls(&conn, &path, &digest);
+        let non_hex = format!("z{}", &digest[1..]);
+        assert_eq!(non_hex.len(), 64);
+        register(&conn, &path, &non_hex);
+        let artifact = assess_artifact(Some(&conn), Some(&path), None);
+        assert_eq!(artifact.state, "unknown");
+        assert_eq!(reasons(&artifact), ["registrationInvalid"]);
+    }
+
+    /// 0624 item 3a (mutation-evidenced): an unreadable registration table is
+    /// `unknown`/`registrationReadFailed`, never a clean-looking state.
+    #[test]
+    fn dependency_evidence_registration_read_failure_is_unknown() {
+        let (_dir, path, conn, digest) = registered_fixture();
+        assert_registration_controls(&conn, &path, &digest);
+        conn.execute_batch("DROP TABLE scip_indices;").unwrap();
+        let artifact = assess_artifact(Some(&conn), Some(&path), None);
+        assert_eq!(artifact.state, "unknown");
+        assert_eq!(reasons(&artifact), ["registrationReadFailed"]);
+    }
 }

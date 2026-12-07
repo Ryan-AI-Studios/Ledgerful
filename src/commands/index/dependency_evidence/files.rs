@@ -842,14 +842,57 @@ mod tests {
         )));
     }
 
+    /// 0624 item 4: an owned `MiXeD` directory under `root`, returned as
+    /// `(spelled, disk)`: the directory spelled through a deliberately re-cased
+    /// parent component (`mixed`) and its on-disk spelling. On Windows the
+    /// re-cased spelling is asserted to resolve to the same directory (a
+    /// case-sensitive directory fails here; it is never skipped). Elsewhere a
+    /// re-cased path would not exist, so both are the disk spelling.
+    fn owned_parent(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let disk = root.join("MiXeD");
+        std::fs::create_dir(&disk).unwrap();
+        #[cfg(windows)]
+        {
+            let spelled = root.join("mixed");
+            assert!(
+                std::fs::metadata(&spelled).is_ok_and(|meta| meta.is_dir()),
+                "{} does not resolve: the owned directory is case-sensitive",
+                spelled.display()
+            );
+            assert_eq!(
+                spelled.canonicalize().unwrap(),
+                disk.canonicalize().unwrap(),
+                "the re-cased spelling must name the owned directory"
+            );
+            (spelled, disk)
+        }
+        #[cfg(not(windows))]
+        {
+            (disk.clone(), disk)
+        }
+    }
+
+    /// `ReadFailure` has no `Debug`; name the outcome for assertion messages.
+    fn outcome(result: &Result<u64, ReadFailure>) -> String {
+        match result {
+            Ok(n) => format!("Ok({n})"),
+            Err(ReadFailure::Missing) => "Missing".to_owned(),
+            Err(ReadFailure::Unreadable) => "Unreadable".to_owned(),
+            Err(ReadFailure::Unstable) => "Unstable".to_owned(),
+            Err(ReadFailure::Capped) => "Capped".to_owned(),
+            Err(ReadFailure::Spelling) => "Spelling".to_owned(),
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn dependency_evidence_windows_requires_canonical_artifact_spelling() {
         let repo = tempfile::tempdir().unwrap();
-        let directory = repo.path().join("MiXeD");
-        std::fs::create_dir(&directory).unwrap();
-        let artifact = directory.join("fixture.scip");
-        std::fs::write(&artifact, b"fixture").unwrap();
+        let (spelled, directory) = owned_parent(repo.path());
+        std::fs::write(directory.join("fixture.scip"), b"fixture").unwrap();
+        // The positive path is canonicalized from the re-cased spelling, not
+        // from the spelling it was created with (0624 item 4).
+        let artifact = spelled.join("fixture.scip");
         let artifact = artifact.canonicalize().unwrap();
         let alias = artifact
             .parent()
@@ -864,8 +907,14 @@ mod tests {
         let (result, read) = read_stable(&artifact, 1024, true, |input| {
             io::copy(input, &mut io::sink())
         });
+        assert!(
+            !matches!(result, Err(ReadFailure::Spelling)),
+            "the positive artifact must be canonically spelled: {}",
+            outcome(&result)
+        );
         assert_eq!(read, 7);
         assert!(matches!(result, Ok(7)));
+        assert_eq!(artifact.parent().unwrap().file_name().unwrap(), "MiXeD");
     }
 
     #[rstest::rstest]
@@ -873,17 +922,35 @@ mod tests {
     #[case(100 * 1024 * 1024 + 1, true)]
     fn dependency_evidence_artifact_boundary(#[case] bytes: u64, #[case] capped: bool) {
         let repo = tempfile::tempdir().unwrap();
-        let path = repo.path().join("fixture.scip");
+        // 0624 item 4: the path reaches `read_stable` only through
+        // `canonicalize()` of a deliberately re-cased owned parent, so the
+        // canonical-spelling setup is exercised on every host.
+        let (spelled, _disk) = owned_parent(repo.path());
+        let path = spelled.join("fixture.scip");
         File::create(&path).unwrap().set_len(bytes).unwrap();
         let path = path.canonicalize().unwrap();
         let (result, read) = read_stable(&path, 100 * 1024 * 1024, true, |input| {
             io::copy(input, &mut io::sink())
         });
+        assert!(
+            !matches!(result, Err(ReadFailure::Spelling)),
+            "the fixture path must be canonically spelled: {}",
+            outcome(&result)
+        );
         assert_eq!(read, bytes);
         if capped {
             assert!(matches!(result, Err(ReadFailure::Capped)));
         } else {
             assert!(matches!(result, Ok(n) if n == bytes));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(spelled.file_name().unwrap(), "mixed");
+            assert_eq!(
+                path.parent().unwrap().file_name().unwrap(),
+                "MiXeD",
+                "canonicalize() must restore the on-disk spelling"
+            );
         }
     }
 
