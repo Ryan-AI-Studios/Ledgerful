@@ -1,3 +1,27 @@
+# cargo-about configuration for THIRD_PARTY_NOTICES (pinned tool: cargo-about 0.9.2).
+#
+# Recipe (track 0625). THIRD_PARTY_NOTICES is only ever produced by these steps,
+# run from the repository root:
+#
+#   cargo fetch --locked     # network; only when the local registry cache is incomplete
+#   cargo about generate --frozen --fail --all-features about.hbs -o THIRD_PARTY_NOTICES
+#   node scripts/append-vis-network-notice.mjs
+#
+# - about.hbs is the unmodified template from `cargo about init` (0.9.2).
+# - --all-features matches the release build (release.yml builds with --all-features).
+# - --fail makes generation exit non-zero when a crate's licence cannot be resolved.
+# - The last step inserts the hand-maintained section for the vis-network
+#   JavaScript file the binary embeds (third_party/vis-network/NOTICES-SECTION.html);
+#   it is not a Cargo crate, so cargo-about cannot list it.
+# - Check afterwards: cargo nextest run --test ci --run-ignored only -E 'test(/third_party_notices/)'
+
+# Dev-dependencies (test tooling such as trybuild, httpmock, rstest, stringmetrics)
+# never reach the release binary, so they are not listed.
+ignore-dev-dependencies = true
+# First-party crates (the workspace's publish = false crates, such as
+# ledgerful-ledger) are not third-party components.
+private = { ignore = true }
+
 accepted = [
     "0BSD",
     "Apache-2.0",
@@ -15,3 +39,26 @@ accepted = [
     "Unlicense",
     "Zlib",
 ]
+
+# The root crate's LICENSE file is detected as `MIT AND Pixar AND
+# PolyForm-Noncommercial-1.0.0` (it quotes other licence texts), and Pixar is not
+# accepted. State the actual licence. Editing LICENSE changes its checksum, which
+# makes generation fail loudly until this checksum is refreshed; that is intended.
+[ledgerful.clarify]
+license = "PolyForm-Noncommercial-1.0.0"
+
+[[ledgerful.clarify.files]]
+path = "LICENSE"
+license = "PolyForm-Noncommercial-1.0.0"
+checksum = "f59787145eedf3d2962eef0aa29d73807f9a26307416e237ccc8c0abf7431da6"
+
+# parse-zoneinfo 0.3.1 ships one combined LICENSE (MIT + Apache-2.0) that
+# cargo-about does not match on its own, so the offline run fell back to the
+# canonical MIT text and lost the copyright line. Pin the packaged file.
+[parse-zoneinfo.clarify]
+license = "MIT"
+
+[[parse-zoneinfo.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "4789210f4df8abc03fce1cddd9c2ba517f184840687f2815d741de282c1aa93a"

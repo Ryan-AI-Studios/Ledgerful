@@ -1,0 +1,15 @@
+# Third-party packages named in the `sources` of the source map published with the pinned file:
+# package/standalone/umd/vis-network.min.js.map in https://registry.npmjs.org/vis-network/-/vis-network-10.1.2.tgz
+# (sha256 3888640504921ca5127f90160d26d0006bd40017cbcf1a1f20c9739fd835ae22; 567 sources, 73 of them vis-network's own lib/ files).
+# Versions from package-lock.json at https://github.com/visjs/vis-network commit f2584c8d1264d8591e6c4d8f09e3a81d599ce1b8.
+# Each package needs a "==== <name> <version> " section in BUNDLED-NOTICES.txt (checked by tests/ci/third_party_notices.rs).
+# name version source-files
+@babel/runtime-corejs3 7.29.7 57
+@egjs/hammerjs 2.0.17 1
+component-emitter 1.3.1 1
+core-js-pure 3.49.0 428
+keycharm 0.4.0 1
+style-inject 0.3.0 1
+uuid 14.0.1 3
+vis-data 8.0.4 1
+vis-util 6.0.0 1

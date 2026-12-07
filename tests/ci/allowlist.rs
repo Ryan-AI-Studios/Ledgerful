@@ -139,3 +139,6 @@ fn published_fields_are_expected() {
 
 #[path = "licence_wording.rs"]
 mod licence_wording;
+
+#[path = "third_party_notices.rs"]
+mod third_party_notices;

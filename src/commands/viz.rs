@@ -10,6 +10,10 @@ use std::path::PathBuf;
 const VIS_NETWORK_JS: &str =
     include_str!("../../third_party/vis-network/10.1.2/standalone/umd/vis-network.min.js");
 const ASSET_TOKEN: &str = "asset: vis-network 10.1.2 (Apache-2.0 OR MIT)";
+/// Licence notices for everything inside the pinned bundle (0625); every generated page
+/// carries them in an HTML comment next to the script, so a copied page keeps them.
+const VIS_NETWORK_NOTICES: &str =
+    include_str!("../../third_party/vis-network/10.1.2/BUNDLED-NOTICES.txt");
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 struct VizNode {
@@ -370,6 +374,8 @@ fn generate_html(nodes: &[VizNode], edges: &[VizEdge], banner: &str) -> String {
         <button onclick="resetGraph()">Reset Graph</button>
     </div>
 
+    <!--
+{vis_notices}-->
     <script>{vis_js}</script>
     <script type="text/javascript">
         const raw_nodes = {nodes_json};
@@ -550,6 +556,7 @@ fn generate_html(nodes: &[VizNode], edges: &[VizEdge], banner: &str) -> String {
         nodes_json = nodes_json,
         edges_json = edges_json,
         banner = banner,
+        vis_notices = VIS_NETWORK_NOTICES,
         vis_js = VIS_NETWORK_JS
     )
 }
@@ -830,6 +837,8 @@ fn generate_services_html(
         <div id="info-panel">Click a node to inspect it.</div>
     </aside>
 </div>
+<!--
+{vis_notices}-->
 <script>{vis_js}</script>
 <script>
 const SVC_NODES = {nodes_json};
@@ -965,6 +974,7 @@ network.on('click', params => {{
         edges_json = edges_json,
         banner = banner,
         empty_note = empty_note,
+        vis_notices = VIS_NETWORK_NOTICES,
         vis_js = VIS_NETWORK_JS
     )
 }
@@ -982,6 +992,87 @@ mod tests {
             "vendored vis-network must not contain raw </script>"
         );
         assert!(VIS_NETWORK_JS.contains("vis.Network") || VIS_NETWORK_JS.contains("Network"));
+    }
+
+    /// 0625: the bundled notices can sit inside an HTML comment and name every upstream
+    /// copyright holder of the components the pinned bundle contains.
+    #[test]
+    fn bundled_notices__fit_an_html_comment_and_name_every_holder() {
+        for forbidden in ["-->", "--!>", "<!--"] {
+            assert!(
+                !VIS_NETWORK_NOTICES.contains(forbidden),
+                "BUNDLED-NOTICES.txt must not contain {forbidden:?}"
+            );
+        }
+        for holder in [
+            "Copyright (c) 2014-2017 Almende B.V.",
+            "Copyright (c) 2018-present NAVER Corp.",
+            "Copyright (C) 2011-2017 by Jorik Tangelder (Eight Media)",
+            "Copyright (c) 2014 Almende B.V.",
+            "Copyright (c) 2018-2019 Contributors",
+            "Copyright (C) 2010 by Johannes Baag\u{f8}e",
+            "Copyright (c) 2010-2020 Robert Kieffer and other contributors",
+            "Copyright (c) 2014 Component contributors",
+            "Copyright (c) 2014-present Sebastian McKenzie and other contributors",
+            "Copyright (c) 2015 egoist",
+            "Copyright (c) 2013\u{2013}2025 Denis Pushkarev (zloirock.ru)",
+        ] {
+            assert!(
+                VIS_NETWORK_NOTICES.contains(holder),
+                "BUNDLED-NOTICES.txt must carry {holder:?}"
+            );
+        }
+    }
+
+    /// 0625: both standalone pages carry the complete bundled notices next to the script.
+    #[test]
+    fn standalone_html__carries_the_complete_bundled_notices() {
+        let comment = format!("<!--\n{VIS_NETWORK_NOTICES}-->");
+        let graph = generate_html(&[], &[], ASSET_TOKEN);
+        let services =
+            generate_services_html(&[] as &[SvcNode], &[] as &[SvcEdge], ASSET_TOKEN, None);
+        assert!(
+            graph.contains(&comment),
+            "graph page must carry BUNDLED-NOTICES.txt in an HTML comment"
+        );
+        assert!(
+            services.contains(&comment),
+            "services page must carry BUNDLED-NOTICES.txt in an HTML comment"
+        );
+    }
+
+    /// 0625: both standalone pages carry the pinned file's licence comments unmodified
+    /// (the vis-network header and the Hammer.JS banner), so redistributed HTML keeps them.
+    #[test]
+    fn standalone_html__keeps_bundled_licence_banners() {
+        let comments: Vec<&str> = VIS_NETWORK_JS
+            .match_indices("/*")
+            .map(|(start, _)| {
+                let end = VIS_NETWORK_JS[start..]
+                    .find("*/")
+                    .map(|e| start + e + 2)
+                    .expect("terminated block comment");
+                &VIS_NETWORK_JS[start..end]
+            })
+            .collect();
+        assert!(
+            comments.iter().any(|c| c.contains("@license")),
+            "vis-network header banner present in the pinned file"
+        );
+        assert!(
+            comments.iter().any(|c| c.starts_with("/*! Hammer.JS")),
+            "Hammer.JS banner present in the pinned file"
+        );
+        let graph = generate_html(&[], &[], ASSET_TOKEN);
+        let services =
+            generate_services_html(&[] as &[SvcNode], &[] as &[SvcEdge], ASSET_TOKEN, None);
+        for comment in comments {
+            assert!(graph.contains(comment), "graph page must keep {comment:?}");
+            assert!(
+                services.contains(comment),
+                "services page must keep {comment:?}"
+            );
+        }
     }
 
     #[test]
