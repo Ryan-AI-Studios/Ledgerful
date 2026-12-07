@@ -83,7 +83,8 @@ to = "ui"
                 self.write(FROM, "pub fn helper() {}\n");
                 self.write(TO, "pub fn caller() { helper(); }\n");
                 self.write(".gitignore", concat!(".change", "guard/\n.ledgerful/\n"));
-                git_add_and_commit(&self.root, "native call fixture");
+                git_cmd(&self.root, &["add", "-A"]);
+                git_cmd(&self.root, &commit_args("native call fixture"));
             }
 
             fn write(&self, path: &str, body: &str) {
@@ -161,6 +162,53 @@ to = "ui"
                 fs::write(&sentinel, b"side-effect tripwire").unwrap();
                 sentinel
             }
+        }
+
+        /// A fixture `git commit` may start a detached `git maintenance run --auto`,
+        /// which creates and removes `.git/objects/maintenance.lock` while
+        /// `snapshot` walks `.git` (0626). The flags go on the command line, not in
+        /// `.git/config`: evidence admission refuses a local config with a
+        /// `[maintenance]` or `[gc]` section (`src/change_evidence/git_config.rs`).
+        const NO_AUTO_MAINTENANCE: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
+        fn commit_args(message: &str) -> Vec<&str> {
+            let mut args = NO_AUTO_MAINTENANCE.to_vec();
+            args.extend(["commit", "-m", message]);
+            args
+        }
+
+        /// The fixture's commit must not spawn git auto-maintenance. Witness: git's
+        /// own trace2 event log for the commit names no `maintenance` child.
+        #[test]
+        fn git_fixture_commit_spawns_no_auto_maintenance() {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("repo");
+            fs::create_dir(&repo).unwrap();
+            setup_git_repo(&repo);
+            git_cmd(&repo, &["config", "commit.gpgsign", "false"]);
+            fs::write(repo.join("a.txt"), "a\n").unwrap();
+            git_cmd(&repo, &["add", "-A"]);
+            let trace = temp.path().join("trace2.json");
+            let output = Command::new("git")
+                .args(commit_args("witness"))
+                .env("GIT_TRACE2_EVENT", &trace)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "fixture commit failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let events = fs::read_to_string(&trace).expect("git wrote a trace2 event log");
+            assert!(
+                events.contains("\"commit\""),
+                "precondition: the trace must record the commit itself: {events}"
+            );
+            assert!(
+                !events.contains("\"maintenance\""),
+                "the fixture commit started git maintenance: {events}"
+            );
         }
 
         type Snapshot = BTreeMap<PathBuf, (Option<blake3::Hash>, Option<SystemTime>)>;

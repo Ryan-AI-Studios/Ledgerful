@@ -179,6 +179,13 @@ impl Checkout {
             &hooks,
             "-c",
             "commit.gpgSign=false",
+            // No detached auto-maintenance racing the daemon's .git reads (0626).
+            // On the command line, not in .git/config: evidence admission refuses
+            // a local config with a [maintenance] or [gc] section.
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
             "commit",
             "--quiet",
             "-m",
@@ -197,12 +204,26 @@ struct Daemon<'a> {
     addr: SocketAddr,
     token: String,
     http: ureq::Agent,
+    log: PathBuf,
 }
 
 struct Packet {
     status: u16,
     cache_control: Option<String>,
     body: String,
+    /// The daemon's stderr file, so a status mismatch can show its tail.
+    log: PathBuf,
+}
+
+/// The last 4 KiB of the daemon log, lossy (0626 diagnostics).
+fn log_tail(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let start = bytes.len().saturating_sub(4096);
+            String::from_utf8_lossy(&bytes[start..]).into_owned()
+        }
+        Err(error) => format!("<daemon log unreadable: {error}>"),
+    }
 }
 
 impl Daemon<'_> {
@@ -228,6 +249,7 @@ impl Daemon<'_> {
             http: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(5))
                 .build(),
+            log: checkout.fixture.join("daemon.stderr"),
         };
         let stdout = daemon.child.stdout.take().expect("daemon stdout");
         let (send, ready) = mpsc::channel();
@@ -260,12 +282,16 @@ impl Daemon<'_> {
         }
         let response = match request.call() {
             Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(error) => panic!("loopback request failed: {error}"),
+            Err(error) => panic!(
+                "loopback request failed: {error}\n--- daemon.stderr tail ---\n{}",
+                log_tail(&self.log)
+            ),
         };
         Packet {
             status: response.status(),
             cache_control: response.header("Cache-Control").map(str::to_owned),
             body: response.into_string().expect("HTTP body"),
+            log: self.log.clone(),
         }
     }
 }
@@ -285,7 +311,19 @@ impl Drop for Daemon<'_> {
 
 impl Packet {
     fn evidence(&self, status: u16) -> Value {
-        assert_eq!(self.status, status, "{}", self.body);
+        if self.status != status {
+            // 0626: make a hosted mismatch (such as a 503 scope-unavailable)
+            // attributable from its own panic text.
+            let reason = serde_json::from_str::<Value>(&self.body)
+                .ok()
+                .and_then(|body| body.get("reasonCode").cloned());
+            panic!(
+                "expected status {status}, got {}; reasonCode={reason:?}; body={}\n--- daemon.stderr tail ---\n{}",
+                self.status,
+                self.body,
+                log_tail(&self.log)
+            );
+        }
         assert_eq!(self.cache_control.as_deref(), Some("no-store"));
         assert!(self.body.len() <= 256 * 1024);
         serde_json::from_str(&self.body).expect("evidence JSON")

@@ -3139,18 +3139,97 @@ mod engine_tests {
         );
     }
 
+    /// Debug cap for one warm scan of the engine tree (0626). Observed hosted
+    /// maximum 6 589 ms (CI flake survey 2026-12-06: Windows debug 6 006-6 589 ms,
+    /// coverage 6 008-6 447 ms, all over the old 6 000 ms budget); x 1.4 = 9 225 ms,
+    /// rounded up to the owner's 10 000 ms.
+    const DEBUG_SCAN_CAP_MS: u128 = 10_000;
+    /// Debug per-file rate: ceil(1.4 x 6 589 ms / 1 117 files) = ceil(8.26) = 9 ms/file,
+    /// with 1 117 the scanner's own `scanned_sources.len()` at `f69e97d`.
+    const DEBUG_SCAN_MS_PER_FILE: u128 = 9;
+    /// Release cap, unchanged.
+    const RELEASE_SCAN_CAP_MS: u128 = 1_500;
+
+    /// Verdict for one warm scan. Debug: under the cap and under the per-file
+    /// rate. The two bounds cross at 10 000 / 9 = 1 111 files; at 1 117 files the
+    /// 10 000 ms cap is the one that binds, and the rate binds only for a smaller
+    /// tree. The rate does not make the guard independent of tree size; it tells a
+    /// failure from growth (ms/file normal) apart from a slowdown (ms/file high).
+    /// Release: the 1 500 ms cap only. Zero files fails closed.
+    fn within_scan_budget(ms: u128, files: usize, debug: bool) -> Result<(), String> {
+        if files == 0 {
+            return Err("scan found no sources".to_string());
+        }
+        let files = files as u128;
+        if debug {
+            if ms >= DEBUG_SCAN_CAP_MS {
+                return Err(format!("cap: {ms} ms >= {DEBUG_SCAN_CAP_MS} ms"));
+            }
+            if ms >= DEBUG_SCAN_MS_PER_FILE * files {
+                return Err(format!(
+                    "rate: {ms} ms >= {DEBUG_SCAN_MS_PER_FILE} ms/file x {files} files"
+                ));
+            }
+        } else if ms >= RELEASE_SCAN_CAP_MS {
+            return Err(format!("cap: {ms} ms >= {RELEASE_SCAN_CAP_MS} ms"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scan_budget_boundaries_debug() {
+        assert!(within_scan_budget(9_999, 1_117, true).is_ok());
+        assert!(
+            within_scan_budget(10_000, 1_117, true)
+                .unwrap_err()
+                .starts_with("cap")
+        );
+        assert!(within_scan_budget(8_999, 1_000, true).is_ok());
+        assert!(
+            within_scan_budget(9_000, 1_000, true)
+                .unwrap_err()
+                .starts_with("rate")
+        );
+    }
+
+    #[test]
+    fn scan_budget_boundaries_release() {
+        assert!(within_scan_budget(1_499, 1_117, false).is_ok());
+        assert!(
+            within_scan_budget(1_500, 1_117, false)
+                .unwrap_err()
+                .starts_with("cap")
+        );
+        // The rate is not applied in release: 1 ms per file would fail it.
+        assert!(within_scan_budget(1_499, 10, false).is_ok());
+    }
+
+    #[test]
+    fn scan_budget_rejects_zero_files() {
+        assert!(within_scan_budget(1, 0, true).is_err());
+        assert!(within_scan_budget(1, 0, false).is_err());
+    }
+
     /// D2: warm scan of the engine tree stays inside the latency budget
-    /// (generous slack for debug builds and shared CI runners).
+    /// ([`within_scan_budget`]: 10 000 ms and 9 ms/file debug, 1 500 ms release;
+    /// bounds from observed CI data, 0626 evidence).
     /// `.config/nextest.toml` gives this test `threads-required = "num-cpus"` so those budgets measure the scan, not the rest of the suite.
     #[test]
     fn engine_scan_latency_guard() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let _warm = EmbeddedScan::scan(root);
         let t = std::time::Instant::now();
-        let _ = EmbeddedScan::scan(root);
+        let scan = EmbeddedScan::scan(root);
         let ms = t.elapsed().as_millis();
-        eprintln!("embedded engine scan warm ms={ms}");
-        let budget = if cfg!(debug_assertions) { 6000 } else { 1500 };
-        assert!(ms < budget, "scan took {ms} ms (budget {budget} ms)");
+        let files = scan.scanned_sources.len();
+        let per_file = ms as f64 / files.max(1) as f64;
+        eprintln!("embedded engine scan warm ms={ms} files={files} ms_per_file={per_file:.2}");
+        if let Err(reason) = within_scan_budget(ms, files, cfg!(debug_assertions)) {
+            panic!(
+                "scan took {ms} ms for {files} files ({per_file:.2} ms/file); {reason} \
+                 (debug cap {DEBUG_SCAN_CAP_MS} ms and {DEBUG_SCAN_MS_PER_FILE} ms/file, \
+                 release cap {RELEASE_SCAN_CAP_MS} ms)"
+            );
+        }
     }
 }
