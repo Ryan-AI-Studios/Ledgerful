@@ -64,6 +64,10 @@ Isolated no-write preview (human path + block id; `--json` is `kind: hookRefresh
 
 `--json` is schemaVersion 1 `kind: indexCheck`. `--strict` exits 1 when any `surfaces[].status` is `stale`. `unavailable` does not fail `--strict`. Non-strict mixed output may print both `Index is up to date.` **and** `Surface …: stale` when surfaces lag. `files` / `symbols` stay content-hash. `mapping` / `routes` stay index-head. **embeddings** is independent of lexical HEAD (`contentHash`: stored paths vs the current semantic walk, and stored semantic file hashes vs current content); embeddings `stale` refreshes with `ledgerful index --semantic` and does fail `--strict`. Not Daily 5.
 
+## `ledgerful index --analyze-graph`
+
+Known limitation: the knowledge graph is loaded by adding or updating the current files, symbols and call edges; entries for files that were deleted and symbols that were renamed or removed are not pruned. After such changes the graph is a superset of the code: commands that read the graph can still list a deleted file or an old symbol name. Nothing is lost, and current entries are correct. Pruning is deferred until a rebuild can preserve ledger, ADR and advisory history and recover cleanly from interruption.
+
 ## `ledgerful index --repair-metadata --dry-run --json`
 
 schemaVersion 1 `kind: indexRepairPreview`. Always `executed: false` + `dryRun: true`. Age-only camelCase `assessment` (omit `emptyDiagnostics`; `staleFiles` / `unindexedFiles` are zeros, not drift). Locked sorted `proposed[]` (`force full index`, `replace metadata if successful`). Pretty JSON. Preview never writes and creates no files (no `-wal`/`-shm` on an idle database). Human `--dry-run` copy unchanged. Not `kind: indexCheck`. `--json` without `--dry-run` on repair is still silent (not this contract).
