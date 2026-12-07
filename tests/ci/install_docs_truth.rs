@@ -1948,8 +1948,8 @@ fn check_checkouts_drop_credentials(doc: &serde_yaml::Value) -> Result<usize, St
         .and_then(serde_yaml::Value::as_mapping)
         .ok_or("workflow has no jobs")?;
     let mut checkouts = 0;
-    for (name, job) in jobs {
-        let name = name.as_str().unwrap_or("?");
+    for name in jobs.keys() {
+        let name = name.as_str().ok_or("workflow job names must be strings")?;
         for (at, step) in job_steps(doc, name)?.iter().enumerate() {
             if !step_uses(step, "actions/checkout") {
                 continue;
