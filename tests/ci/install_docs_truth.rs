@@ -1282,6 +1282,41 @@ fn frontend_pin_file_is_the_only_frontend_ref() {
     assert!(gate.contains("frontend-pin.sha"));
 }
 
+/// 0627: the export job runs the guard unit tests before the build and the pairing guard
+/// after `npm run build` and before the upload, so a mismatched pair never uploads an export.
+#[test]
+fn web_export_job_runs_the_unit_tests_and_the_csp_pairing_guard_in_order() {
+    let reusable = include_str!("../../.github/workflows/embedded-dashboard.yml");
+    let body: Vec<&str> = job_lines(reusable, "web-export")
+        .into_iter()
+        .filter(|line| !line.trim().starts_with('#'))
+        .collect();
+    assert!(!body.is_empty(), "embedded-dashboard.yml is missing web-export");
+    let order = [
+        "uses: actions/checkout@",
+        "run: node --test scripts/read-frontend-pin.test.mjs scripts/check-frontend-csp-pairing.test.mjs",
+        "scripts/read-frontend-pin.mjs",
+        "repository: Ryan-AI-Studios/ledgerful-frontend",
+        "- run: npm run build",
+        "run: node scripts/check-frontend-csp-pairing.mjs ledgerful-frontend",
+        "actions/upload-artifact@",
+    ];
+    let mut last: Option<(usize, &str)> = None;
+    for needle in order {
+        let at = body
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("web-export is missing {needle}"));
+        if let Some((prev, prev_needle)) = last {
+            assert!(
+                at > prev,
+                "web-export must run {needle} after {prev_needle} (lines {at} <= {prev})"
+            );
+        }
+        last = Some((at, needle));
+    }
+}
+
 #[test]
 fn build_rs_keeps_git_sha_and_names_embed_spa_panic_literals() {
     let source = include_str!("../../build.rs");

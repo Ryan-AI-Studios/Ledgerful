@@ -54,6 +54,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
+      - name: Pin and manifest guard unit tests
+        run: node --test scripts/read-frontend-pin.test.mjs scripts/check-frontend-csp-pairing.test.mjs
       # Public frontend repo — no PAT. The frontend commit is fixed by
       # .github/frontend-pin.sha; the validator rejects anything but 40 lowercase hex,
       # so a branch, tag or short SHA can never float the embedded frontend.
@@ -93,6 +95,12 @@ jobs:
         working-directory: ledgerful-frontend
       - run: npm run build
         working-directory: ledgerful-frontend
+      # `npm run build` already fails when the export differs from the frontend's own
+      # committed .csp/csp-script-hashes.json; this fails when that manifest differs from
+      # the engine's vendored copy, before anything is uploaded.
+      - name: Check frontend CSP manifest pairing
+        shell: bash
+        run: node scripts/check-frontend-csp-pairing.mjs ledgerful-frontend
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
