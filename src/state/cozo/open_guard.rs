@@ -68,6 +68,44 @@ pub(crate) fn lock_identity(db_path: &Path) -> io::Result<PathBuf> {
     Ok(dunce::canonicalize(parent)?.join(name))
 }
 
+/// The one path both the guard and the backend use for a store. An existing
+/// store, or any alias of one, resolves to its canonical path; a missing store
+/// to its canonical parent joined with its file name. A symbolic link at the
+/// store path whose target cannot be resolved is refused before anything is
+/// written: the backend would create the store through it, under a name the
+/// guard of the target does not cover.
+pub(crate) fn resolve_store_path(db_path: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(db_path) {
+        Ok(meta) => dunce::canonicalize(db_path).map_err(|err| {
+            if meta.file_type().is_symlink() {
+                miette!(
+                    "refusing to open the graph store through {}: it is a symbolic link whose \
+                     target does not exist or cannot be resolved ({err}). Nothing was created. \
+                     Point the link at an existing store, or remove it.",
+                    db_path.display()
+                )
+            } else {
+                miette!(
+                    "cannot resolve the graph store path {}: {err}",
+                    db_path.display()
+                )
+            }
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            lock_identity(db_path).map_err(|err| {
+                miette!(
+                    "cannot resolve the graph store path {}: {err}",
+                    db_path.display()
+                )
+            })
+        }
+        Err(err) => Err(miette!(
+            "cannot inspect the graph store path {}: {err}",
+            db_path.display()
+        )),
+    }
+}
+
 /// The sidecar beside the store: `<store file name>.open.lock`.
 pub(crate) fn sidecar_path(identity: &Path) -> PathBuf {
     let mut name = identity

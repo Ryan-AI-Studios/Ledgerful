@@ -107,6 +107,16 @@ impl CozoStorage {
     }
 
     fn new_with_options(db_path: &Path, read_only: bool) -> Result<Self> {
+        // 0628: resolve the store path once. The guard and the backend both use
+        // the resolved path, in every mode, so two spellings of one store share
+        // one sidecar and one SQLite file name (and with it one rollback journal);
+        // a dangling symlink is refused before anything is written.
+        let resolved = if db_path.as_os_str().is_empty() {
+            std::path::PathBuf::new()
+        } else {
+            open_guard::resolve_store_path(db_path)?
+        };
+        let db_path = resolved.as_path();
         // 0628: one cross-process guard for the whole writable open (initialize,
         // setup_schema, migrate); dropped when this function returns. Read-only and
         // in-memory opens take none.
