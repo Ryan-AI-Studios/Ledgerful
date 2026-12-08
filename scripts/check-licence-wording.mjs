@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 //! Licence-wording guard (track 0618): Ledgerful is source-available, not
-//! open source. This is the single text classifier shared by the `fmt` CI job
-//! (which runs on docs-only pull requests) and by the Rust test
-//! `tests/ci/licence_wording.rs` (which runs in the test jobs). Both call this
-//! script, so a file is classified identically everywhere.
+//! open source. This is the classifier the `fmt` CI job runs, because that job
+//! also runs on docs-only pull requests that skip the Rust suites.
+//!
+//! `tests/ci/licence_wording.rs` enforces the same rule with the same
+//! NUL-anywhere + strict-UTF-8 text filter, and asserts that this script scans
+//! the same roots, exclusion and ALLOWED entries. Keep the two in step; the
+//! Rust test is what catches drift between them.
 //!
 //! A file is "prose" only when its raw bytes contain no NUL and decode as
 //! strict UTF-8. `git grep -I` used to approximate that with "no NUL in the

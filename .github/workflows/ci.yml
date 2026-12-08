@@ -134,9 +134,10 @@ jobs:
           components: rustfmt
       - run: cargo fmt --check
       # 0618: this job runs on every PR, including docs-only ones that skip the
-      # Rust suites, so the licence-wording guard runs here too. It is the same
-      # classifier the Rust test uses (scripts/check-licence-wording.mjs), so a
-      # file cannot be binary for one guard and prose for the other.
+      # Rust suites, so the licence-wording guard runs here too. It applies the
+      # same NUL-anywhere + strict-UTF-8 text filter as the Rust test
+      # (tests/ci/licence_wording.rs), which asserts this step and the script's
+      # scope agree.
       - name: Licence wording guard (source-available)
         run: node scripts/check-licence-wording.mjs
   # The release builds the MCP package with a restricted feature set. Nothing
