@@ -350,9 +350,9 @@ fn open_host_template(selected: &std::path::Path, roots: &RepoRoots) -> Option<s
 /// covered). Not covered: a bind mount of a directory inside a root, the same-repository rule
 /// in `same_repository_as_invocation`, a root confirmed absent when the roots were bound (it is
 /// skipped, not bound), the path reads that found the roots, a held directory that is moved to
-/// another parent between the walk and the leaf open, and a regular file, or a directory from
-/// inside a root, renamed into the accepted path before it is opened (it is opened and keeps
-/// host trust). A directory on the path replaced by a link or by a bound root while this runs,
+/// another parent between the walk and the leaf open, and a regular file, or a directory that
+/// is not a bound root, renamed into the accepted path before it is opened (it can be opened and
+/// keep host trust). A directory on the path replaced by a link or by a bound root while this runs,
 /// or an ancestor that allows search but not read, makes the walk refuse; a refused template is
 /// still read, as repository configuration.
 #[cfg(unix)]
