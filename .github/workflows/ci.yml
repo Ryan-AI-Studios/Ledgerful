@@ -559,3 +559,52 @@ jobs:
         with:
           name: mutants-report
           path: mutants.out/
+
+  # 0628 TEMPORARY (reverted before the final head): release scale probe of the
+  # Cozo v2 to v3 migration, base (C3, unfixed) and fixed (this merge commit),
+  # one fresh nextest process per size, same runner.
+  probe-0628:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.98.1" # quoted: keeps the pinned-job count in install_docs_truth at 11
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: nextest
+      - name: Add the base tree (C3)
+        shell: bash
+        run: |
+          git worktree add ../probe-base 5588625d2227d2b0d54151b0cf29f3522d386f1b
+          echo "fixed: $(git rev-parse HEAD HEAD^{tree} | tr '\n' ' ')"
+          echo "base:  $(git -C ../probe-base rev-parse HEAD HEAD^{tree} | tr '\n' ' ')"
+      - name: Run the four release probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/probe-0628.out"
+          : > "$OUT"
+          FIXED="$PWD"
+          count=0
+          for spec in "base 100000" "base 200000" "fixed 100000" "fixed 200000"; do
+            set -- $spec
+            tree=$1; n=$2
+            if [ "$tree" = base ]; then dir="$FIXED/../probe-base"; else dir="$FIXED"; fi
+            echo "=== probe tree=$tree nodes=$n"
+            nproc
+            free -m
+            ( cd "$dir" && CARGO_TARGET_DIR="$RUNNER_TEMP/target-$tree" LEDGERFUL_0628_PROBE_NODES="$n" LEDGERFUL_0628_PROBE_OUT="$OUT" \
+              cargo nextest run --release --profile slow --retries 0 --success-output immediate --no-tests fail --lib \
+                -E 'test(=state::cozo::migration_tests::v2_to_v3_scale_probe__slow)' )
+            [ "$(wc -l < "$OUT")" -eq "$((count + 1))" ] && tail -n 1 "$OUT" | grep -q "nodes=$n .*profile=release"               || { echo "probe line missing for $tree $n"; exit 1; }
+            count=$((count + 1))
+            echo "probe-0628 tree=$tree $(tail -n 1 "$OUT")"
+          done
+          echo "=== all probe lines"
+          cat "$OUT"
