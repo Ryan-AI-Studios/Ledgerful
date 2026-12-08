@@ -123,8 +123,9 @@ pub(crate) fn load_config_and_host_urls(layout: &Layout) -> Result<LoadedWithHos
 /// (a link is not host-controlled), the opened handle must be a regular file
 /// whose final path (Windows) is outside those roots, and the bytes are read
 /// from that same handle. On Unix the roots are bound when they are classified
-/// and the open walks the parent directories through no-follow handles, refusing
-/// a template reached through a bound root.
+/// (a root confirmed absent is skipped) and the open walks the parent
+/// directories through no-follow handles, refusing a template reached through a
+/// bound root. A refused template is still read, as repository config.
 fn read_default_template(layout: &Layout) -> Result<(String, bool)> {
     let Some(selected) = crate::config::defaults::default_config_template_path() else {
         return Ok((crate::config::defaults::DEFAULT_CONFIG.to_string(), false));
@@ -254,8 +255,11 @@ struct RepoRoots {
 }
 
 impl RepoRoots {
-    /// `None` (indeterminate) when a root that exists cannot be bound.
-    fn bind(paths: Vec<std::path::PathBuf>) -> Option<Self> {
+    /// `None` (indeterminate) when a root that exists cannot be bound. The invocation and the
+    /// layout often find the same checkout, so each canonical root is bound once.
+    fn bind(mut paths: Vec<std::path::PathBuf>) -> Option<Self> {
+        paths.sort();
+        paths.dedup();
         #[cfg(unix)]
         {
             let held = paths
@@ -343,12 +347,14 @@ fn open_host_template(selected: &std::path::Path, roots: &RepoRoots) -> Option<s
 /// repository configuration.
 ///
 /// Limits: identity, not names, decides (so letter case and a bind mount of a root are
-/// covered); a bind mount of a directory inside a root, the same-repository rule in
-/// `same_repository_as_invocation`, a root that did not exist when the roots were bound, the
-/// path reads that found the roots, and a held directory that is moved to another parent
-/// between the walk and the leaf open are not covered; a template replaced while this runs, or
-/// below an ancestor that allows search but not read, is read as repository configuration, so
-/// trust is only ever lowered.
+/// covered). Not covered: a bind mount of a directory inside a root, the same-repository rule
+/// in `same_repository_as_invocation`, a root confirmed absent when the roots were bound (it is
+/// skipped, not bound), the path reads that found the roots, a held directory that is moved to
+/// another parent between the walk and the leaf open, and a regular file, or a directory from
+/// inside a root, renamed into the accepted path before it is opened (it is opened and keeps
+/// host trust). A directory on the path replaced by a link or by a bound root while this runs,
+/// or an ancestor that allows search but not read, makes the walk refuse; a refused template is
+/// still read, as repository configuration.
 #[cfg(unix)]
 fn open_unix_host_template(selected: &std::path::Path, roots: &RepoRoots) -> Option<std::fs::File> {
     use nix::fcntl::{OFlag, open, openat};
