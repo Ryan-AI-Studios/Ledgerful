@@ -29,7 +29,7 @@
 #   and the ignored rows test, which goes stale at every lock change:
 #     cargo nextest run --test ci --run-ignored only -E 'test(/third_party_notices_rows_exist_in_cargo_lock/)'
 
-# Dev-dependencies (test tooling such as trybuild, httpmock, rstest, stringmetrics)
+# Dev-dependencies (test tooling such as httpmock, rstest, stringmetrics)
 # never reach the release binary, so they are not listed.
 ignore-dev-dependencies = true
 # First-party crates (the workspace's publish = false crates, such as

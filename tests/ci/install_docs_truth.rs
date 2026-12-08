@@ -4965,3 +4965,25 @@ fn published_v0_2_17_docs_do_not_claim_an_unshipped_install() {
         "does not claim that vcruntime140.dll is absent"
     ));
 }
+
+/// The README is the first install surface most readers see, and 0051's polish
+/// row recorded that its brew/scoop lines were not pin-tested (Assert 23 lives
+/// only in the web repo). Keep the live one-liners and the winget id honest
+/// here, in the same job that already guards `docs/installation.md`.
+#[test]
+fn readme_lists_the_live_package_manager_one_liners() {
+    let readme = include_str!("../../README.md");
+    // Match the backtick-wrapped commands so a suffix typo such as
+    // `...-beta` cannot satisfy the pin.
+    for snippet in REQUIRED_INSTALLATION_SNIPPETS {
+        let pinned = format!("`{snippet}`");
+        assert!(
+            readme.contains(&pinned),
+            "README.md is missing the live install snippet {pinned}"
+        );
+    }
+    assert!(
+        readme.contains("`winget install Ledgerful.Ledgerful`"),
+        "README.md is missing the winget package id"
+    );
+}
