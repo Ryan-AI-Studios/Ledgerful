@@ -121,16 +121,12 @@ pub(crate) fn next_sleep(remaining: Duration, poll: Duration) -> Duration {
     poll.min(remaining)
 }
 
-/// Take the guard for the store at `db_path`, polling a held lock every `poll`
-/// for at most `budget`.
-pub(crate) fn acquire(db_path: &Path, poll: Duration, budget: Duration) -> Result<OpenGuard> {
-    let identity = lock_identity(db_path).map_err(|err| {
-        miette!(
-            "cannot resolve the graph store path {} for its open guard: {err}",
-            db_path.display()
-        )
-    })?;
-    let sidecar = sidecar_path(&identity);
+/// Take the guard for the store at `store`, polling a held lock every `poll`
+/// for at most `budget`. `store` is the path `resolve_store_path` returned:
+/// the sidecar is derived from it directly and the path is not resolved again,
+/// so the guard and the backend can never pick two different files.
+pub(crate) fn acquire(store: &Path, poll: Duration, budget: Duration) -> Result<OpenGuard> {
+    let sidecar = sidecar_path(store);
     let file = OpenOptions::new()
         .read(true)
         .write(true)

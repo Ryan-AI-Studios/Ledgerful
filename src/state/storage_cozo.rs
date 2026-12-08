@@ -116,6 +116,7 @@ impl CozoStorage {
     }
 
     fn new_with_options(db_path: &Path, read_only: bool) -> Result<Self> {
+        let requested = db_path;
         // 0628: resolve the store path once. The guard and the backend both use
         // the resolved path, in every mode, so two spellings of one store share
         // one sidecar and one SQLite file name (and with it one rollback journal);
@@ -134,11 +135,25 @@ impl CozoStorage {
         // setup_schema, migrate); dropped when this function returns. Read-only and
         // in-memory opens take none.
         let _guard = if !read_only && !db_path.as_os_str().is_empty() {
-            Some(open_guard::acquire(
+            let guard = open_guard::acquire(
                 db_path,
                 open_guard::OPEN_GUARD_POLL,
                 open_guard::OPEN_GUARD_BUDGET,
-            )?)
+            )?;
+            // 0628: the path must still resolve to the store the guard covers;
+            // if it changed meanwhile, refuse (the guard is released on return).
+            let again = open_guard::resolve_store_path(requested)?;
+            if again != resolved {
+                return Err(miette::miette!(
+                    "the graph store path {} changed while its open guard was being taken: it \
+                     resolved to {} and now resolves to {}. Refusing to open it; re-run the \
+                     command once the path is stable.",
+                    requested.display(),
+                    resolved.display(),
+                    again.display()
+                ));
+            }
+            Some(guard)
         } else {
             None
         };
