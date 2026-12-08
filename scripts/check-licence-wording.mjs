@@ -61,7 +61,7 @@ function trackedFiles() {
 
 /** True when `line` uses "open source" / "open-source" on word boundaries. */
 export function usesOpenSourcePhrase(line) {
-  const lower = line.toLowerCase();
+  const lower = asciiLower(line);
   for (const needle of ["open source", "open-source"]) {
     let from = 0;
     for (;;) {
@@ -76,6 +76,19 @@ export function usesOpenSourcePhrase(line) {
     }
   }
   return false;
+}
+
+/**
+ * ASCII-only lowercase, matching Rust's `str::to_ascii_lowercase`.
+ *
+ * `String.prototype.toLowerCase` folds non-ASCII letters too: the Kelvin sign
+ * U+212A becomes "k", so `\u{212A}open source` would match in Rust (a
+ * non-ASCII boundary) and stop matching here. Keep every non-ASCII byte as is.
+ */
+function asciiLower(line) {
+  return line.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
 }
 
 /** Strict UTF-8 decode; `undefined` for binary or invalid UTF-8. */
@@ -119,6 +132,15 @@ function scan() {
     });
   }
   return { hits, scannedPerRoot };
+}
+
+// Test hook: print the scope without scanning, so the Rust guard test can
+// compare this script's roots/exclusions/allowlist with its own constants.
+if (process.argv.includes("--scope")) {
+  for (const root of ROOTS) console.log(`root=${root}`);
+  for (const [entry] of EXCLUDED) console.log(`exclude=${entry}`);
+  for (const [entry] of ALLOWED) console.log(`allow=${entry}`);
+  process.exit(0);
 }
 
 const { hits, scannedPerRoot } = scan();
