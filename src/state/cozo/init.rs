@@ -403,7 +403,31 @@ impl MigrationTx {
             )),
         };
         let finished = finish(tx);
-        outcome.and(finished)
+        combine_teardown(outcome, finished)
+    }
+
+    /// Rolls the transaction back and waits for the worker, like `Drop`, but
+    /// returns the teardown error instead of logging it.
+    pub(super) fn abort(mut self) -> Result<()> {
+        match self.tx.take() {
+            Some(tx) => {
+                let _ = tx.sender.send(TransactionPayload::Abort);
+                finish(tx)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// Keeps the migration outcome first and adds a teardown failure to it, so a
+/// caller learns why the store may stay locked until the worker exits.
+fn combine_teardown(outcome: Result<()>, teardown: Result<()>) -> Result<()> {
+    match (outcome, teardown) {
+        (Ok(()), teardown) => teardown,
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(t)) => Err(miette::miette!(
+            "{e}; the migration worker teardown also failed, so the store stays locked until it exits: {t}"
+        )),
     }
 }
 
@@ -839,11 +863,22 @@ fn read_version_in(tx: &MigrationTx) -> Result<u32> {
 /// one `Commit` is sent, at the end; every other exit aborts.
 pub(super) fn migrate_v2_to_v3(storage: &CozoStorage, page_rows: usize) -> Result<()> {
     let tx = MigrationTx::begin(storage)?;
-    let version = read_version_in(&tx)?;
+    match migrate_v2_to_v3_in(&tx, page_rows) {
+        Ok(true) => tx.commit(),
+        // Already at v3: nothing written, roll back as the dropped tx did.
+        Ok(false) => tx.abort(),
+        Err(e) => combine_teardown(Err(e), tx.abort()),
+    }
+}
+
+/// The migration body. `Ok(true)` means rows were rewritten and must be
+/// committed; `Ok(false)` means the store is already at v3.
+fn migrate_v2_to_v3_in(tx: &MigrationTx, page_rows: usize) -> Result<bool> {
+    let version = read_version_in(tx)?;
     #[cfg(test)]
     super::migration_hooks::fire(super::migration_hooks::Point::TxVersionRead(version))?;
     if version >= 3 {
-        return Ok(());
+        return Ok(false);
     }
     if version < 2 {
         return Err(miette::miette!(
@@ -853,11 +888,11 @@ pub(super) fn migrate_v2_to_v3(storage: &CozoStorage, page_rows: usize) -> Resul
     if let Some((place, id)) = detect_urn_shaped(|q| tx.run(q, BTreeMap::new()), true, true)? {
         return Err(refusal(version, place, &id));
     }
-    migrate_nodes(&tx, page_rows)?;
+    migrate_nodes(tx, page_rows)?;
     #[cfg(test)]
     super::migration_hooks::fire(super::migration_hooks::Point::AfterNodes)?;
-    migrate_edges(&tx, page_rows)?;
-    assert_drained(&tx)?;
+    migrate_edges(tx, page_rows)?;
+    assert_drained(tx)?;
     #[cfg(test)]
     super::migration_hooks::fire(super::migration_hooks::Point::AfterEdges)?;
     tx.run(
@@ -866,7 +901,30 @@ pub(super) fn migrate_v2_to_v3(storage: &CozoStorage, page_rows: usize) -> Resul
     )?;
     #[cfg(test)]
     super::migration_hooks::fire(super::migration_hooks::Point::BeforeCommit)?;
-    tx.commit()
+    Ok(true)
+}
+
+#[cfg(test)]
+mod combine_teardown_tests {
+    use super::combine_teardown;
+
+    #[test]
+    fn combine_teardown_keeps_the_outcome_first_and_adds_the_teardown_error() {
+        assert!(combine_teardown(Ok(()), Ok(())).is_ok());
+        let only_teardown = combine_teardown(Ok(()), Err(miette::miette!("teardown timed out")));
+        assert_eq!(only_teardown.unwrap_err().to_string(), "teardown timed out");
+        let only_outcome = combine_teardown(Err(miette::miette!("commit failed")), Ok(()));
+        assert_eq!(only_outcome.unwrap_err().to_string(), "commit failed");
+        let both = combine_teardown(
+            Err(miette::miette!("commit failed")),
+            Err(miette::miette!("teardown timed out")),
+        )
+        .unwrap_err()
+        .to_string();
+        let first = both.find("commit failed").expect("outcome kept");
+        let second = both.find("teardown timed out").expect("teardown added");
+        assert!(first < second, "{both}");
+    }
 }
 
 pub fn initialize_instance(db_path: &Path, read_only: bool) -> Result<DbInstance> {
