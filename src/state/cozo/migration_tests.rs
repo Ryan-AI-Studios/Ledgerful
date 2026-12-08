@@ -1904,7 +1904,7 @@ fn urn_scheme_prefix_matches_build_urn() {
         URN_SCHEME_END.as_bytes(),
         "the end is the prefix with its last byte incremented"
     );
-    let in_interval = |s: &str| URN_SCHEME_PREFIX <= s && s < URN_SCHEME_END;
+    let in_interval = |s: &str| (URN_SCHEME_PREFIX..URN_SCHEME_END).contains(&s);
     let inside = [
         "urn:ledgerful:".to_string(),
         "urn:ledgerful:file:x".to_string(),
