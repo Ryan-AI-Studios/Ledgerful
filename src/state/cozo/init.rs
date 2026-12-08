@@ -1,11 +1,12 @@
 use cozo::*;
 use miette::Result;
+use std::collections::BTreeMap;
 use std::path::Path;
 use tracing::{debug, info, warn};
 
 use crate::state::cozo::queries::*;
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
-use crate::state::storage_cozo::{CozoStorage, GraphEdge, GraphNode};
+use crate::state::storage_cozo::CozoStorage;
 use serde_json::json;
 
 pub mod setup_schema {
@@ -21,6 +22,7 @@ pub mod setup_schema {
 }
 
 pub fn setup_schema(storage: &CozoStorage, options: setup_schema::Options) -> Result<()> {
+    refuse_pre_v3_urn_shaped(storage)?;
     let existing = storage.get_relations()?;
 
     if !existing.contains(&"node".to_string()) {
@@ -161,148 +163,632 @@ pub fn migrate_cozo_schema(storage: &CozoStorage) -> Result<()> {
 
     if version < 3 {
         info!("[migrate] Upgrading CozoDB schema from v2 to v3 (URN IDs and typed kinds)");
-
-        // Migrate 'node' table
-        let nodes = storage.run_script("?[id, label, category, risk_score, metadata] := *node{id, label, category, risk_score, metadata}")?;
-        if !nodes.rows.is_empty() {
-            let mut new_nodes = Vec::new();
-            let mut old_ids = Vec::new();
-            for row in nodes.rows {
-                if let (
-                    Some(DataValue::Str(id)),
-                    Some(DataValue::Str(label)),
-                    Some(DataValue::Str(cat)),
-                    Some(risk_val),
-                    Some(meta_val),
-                ) = (row.first(), row.get(1), row.get(2), row.get(3), row.get(4))
-                {
-                    // Convert old category to NodeKind
-                    let kind = match cat.as_str() {
-                        "file" => NodeKind::File,
-                        "symbol" | "code" => NodeKind::Symbol,
-                        _ => NodeKind::File, // Default
-                    };
-
-                    // Build new URN ID
-                    let new_id = crate::platform::urn::build_urn(kind, id);
-
-                    // Update metadata with schema_version
-                    let mut metadata: serde_json::Value = if let DataValue::Json(j) = meta_val {
-                        serde_json::to_value(j).unwrap_or(json!({}))
-                    } else {
-                        json!({})
-                    };
-                    if let Some(obj) = metadata.as_object_mut() {
-                        obj.insert("schema_version".to_string(), json!("v1"));
-                    }
-
-                    let risk_score = match risk_val {
-                        DataValue::Num(Num::Float(f)) => *f,
-                        DataValue::Num(Num::Int(i)) => *i as f64,
-                        _ => 0.0,
-                    };
-
-                    new_nodes.push(GraphNode {
-                        id: new_id,
-                        label: label.to_string(),
-                        category: kind,
-                        risk_score,
-                        metadata: Some(metadata),
-                    });
-                    old_ids.push(id.to_string());
-                }
-            }
-
-            // Put new nodes
-            storage.insert_nodes(&new_nodes)?;
-
-            // Remove old nodes (only if they are different from new IDs)
-            storage.remove_nodes_by_id(&old_ids)?;
-        }
-        #[cfg(test)]
-        super::migration_hooks::fire(super::migration_hooks::Point::AfterNodes)?;
-
-        // Migrate 'edge' table
-        let edges = storage.run_script("?[source, target, relation, confidence, provenance_id] := *edge{source, target, relation, confidence, provenance_id}")?;
-        if !edges.rows.is_empty() {
-            let mut new_edges = Vec::new();
-            let mut old_edge_triples = Vec::new();
-            for row in edges.rows {
-                if let (
-                    Some(DataValue::Str(src)),
-                    Some(DataValue::Str(tgt)),
-                    Some(DataValue::Str(rel)),
-                    Some(conf_val),
-                    Some(prov_val),
-                ) = (row.first(), row.get(1), row.get(2), row.get(3), row.get(4))
-                {
-                    // Guess kinds
-                    let src_kind = if rel == "calls" || rel == "call" {
-                        NodeKind::Symbol
-                    } else {
-                        NodeKind::File
-                    };
-                    let tgt_kind = if rel == "calls" || rel == "call" {
-                        NodeKind::Symbol
-                    } else {
-                        NodeKind::File
-                    };
-
-                    let new_src = crate::platform::urn::build_urn(src_kind, src);
-                    let new_tgt = crate::platform::urn::build_urn(tgt_kind, tgt);
-
-                    let new_rel = match rel.as_str() {
-                        "calls" | "call" => EdgeKind::Calls,
-                        _ => EdgeKind::DependsOn,
-                    };
-
-                    let confidence = match conf_val {
-                        DataValue::Num(Num::Float(f)) => *f,
-                        DataValue::Num(Num::Int(i)) => *i as f64,
-                        _ => 1.0,
-                    };
-
-                    new_edges.push(GraphEdge {
-                        source: new_src,
-                        target: new_tgt,
-                        relation: new_rel,
-                        confidence,
-                        provenance_id: prov_val.to_string(),
-                    });
-                    old_edge_triples.push((src.to_string(), tgt.to_string(), rel.to_string()));
-                }
-            }
-
-            // Put new edges
-            storage.insert_edges(&new_edges)?;
-
-            // Remove old edges
-            if !old_edge_triples.is_empty() {
-                for chunk in old_edge_triples.chunks(100) {
-                    let mut params = std::collections::BTreeMap::new();
-                    let batch: Vec<DataValue> = chunk
-                        .iter()
-                        .map(|(s, t, r)| {
-                            DataValue::List(Box::new(vec![
-                                DataValue::Str(s.clone().into()),
-                                DataValue::Str(t.clone().into()),
-                                DataValue::Str(r.clone().into()),
-                            ]))
-                        })
-                        .collect();
-                    params.insert("batch".to_string(), DataValue::List(Box::new(batch)));
-                    let script = "old_edges[source, target, relation] <- $batch\n?[source, target, relation] := old_edges[source, target, relation], *edge{source, target, relation}\n:rm edge {source, target, relation}";
-                    storage.run_script_with_params(script, params, ScriptMutability::Mutable)?;
-                }
-            }
-        }
-
-        #[cfg(test)]
-        super::migration_hooks::fire(super::migration_hooks::Point::AfterEdges)?;
-        storage.run_script("?[key, value] <- [[\"cozo_schema_version\", \"3\"]] :put cozo_meta")?;
+        migrate_v2_to_v3(storage, MIGRATION_PAGE_ROWS)?;
     }
 
     Ok(())
+}
+
+// ---- 0628: early refusal and the atomic v2 to v3 rewrite ---------------------------
+
+/// Every id the v3 migration writes starts with this prefix (`build_urn`).
+pub(super) const URN_SCHEME_PREFIX: &str = "urn:ledgerful:";
+/// The exclusive end of the prefix interval: `;` (0x3B) follows `:` (0x3A),
+/// so a string starts with [`URN_SCHEME_PREFIX`] exactly when it lies in
+/// `[URN_SCHEME_PREFIX, URN_SCHEME_END)`. It is also the inclusive start of the
+/// high page range.
+pub(super) const URN_SCHEME_END: &str = "urn:ledgerful;";
+/// Rows read per page of the v2 to v3 rewrite.
+pub(super) const MIGRATION_PAGE_ROWS: usize = 1000;
+/// The recovery paragraph of a refusal.
+const REFUSAL_RECOVERY: &str = " To recover, with no ledgerful process running: (1) create a folder \
+such as cozo-snapshot in the state directory (the folder that holds ledger.db and ledger.cozo); \
+(2) move into it, and never delete, every file there whose name starts with \"ledger.cozo\" \
+(ledger.cozo, ledger.cozo-journal if it exists, ledger.cozo.open.lock); (3) run \"ledgerful index \
+--analyze-graph\", which creates a fresh graph store and rebuilds the code graph from ledger.db. \
+Plain \"ledgerful index\" does not rebuild the graph. The rebuild does not bring back anything \
+that is not derived from the index: graph nodes added by \"ledgerful ledger commit\", imported \
+advisory data, semantic or SCIP edges, embeddings (re-run \"ledgerful index --semantic\") and any \
+ledger_entry, ledger_link or bridge rows. They stay in the snapshot.";
+
+const VERSION_QUERY: &str = "?[value] := *cozo_meta{key: \"cozo_schema_version\", value: value}";
+const PUT_NODES: &str = "?[id, label, category, risk_score, metadata] <- $batch :put node";
+const PUT_EDGES: &str =
+    "?[source, target, relation, confidence, provenance_id] <- $batch :put edge";
+const RM_NODES: &str = "?[id] <- $batch :rm node {id}";
+const RM_EDGES: &str = "old_edges[source, target, relation] <- $batch\n?[source, target, relation] := old_edges[source, target, relation], *edge{source, target, relation}\n:rm edge {source, target, relation}";
+const EXISTING_NODES: &str = "ids[id] <- $batch\n?[id, label, category, risk_score, metadata] := ids[id], *node{id, label, category, risk_score, metadata}";
+const EXISTING_EDGES: &str = "ids[source, target, relation] <- $batch\n?[source, target, relation, confidence, provenance_id] := ids[source, target, relation], *edge{source, target, relation, confidence, provenance_id}";
+
+fn parse_version(rows: &NamedRows) -> u32 {
+    rows.rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| {
+            if let DataValue::Str(s) = v {
+                s.parse::<u32>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1)
+}
+
+fn cell_text(cell: &DataValue) -> String {
+    match cell {
+        DataValue::Str(s) => s.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The three early-stopping probes over the exact prefix interval (never
+/// `starts_with`, whose planner bound stops at the prefix plus U+10FFFF). Each
+/// runs only when its relation is present; the first hit is returned.
+fn detect_urn_shaped(
+    run: impl Fn(&str) -> Result<NamedRows>,
+    node: bool,
+    edge: bool,
+) -> Result<Option<(&'static str, String)>> {
+    let probes = [
+        ("node id", node, "node", "id"),
+        ("edge source", edge, "edge", "source"),
+        ("edge target", edge, "edge", "target"),
+    ];
+    for (place, present, relation, column) in probes {
+        if !present {
+            continue;
+        }
+        let script = format!(
+            "?[{column}] := *{relation}{{{column}}}, {column} >= \"{URN_SCHEME_PREFIX}\", {column} < \"{URN_SCHEME_END}\"\n:limit 1"
+        );
+        let rows = run(&script)?;
+        if let Some(cell) = rows.rows.first().and_then(|r| r.first()) {
+            return Ok(Some((place, cell_text(cell))));
+        }
+    }
+    Ok(None)
+}
+
+fn refusal(version: u32, place: &str, id: &str) -> miette::Report {
+    miette::miette!(
+        "refusing to migrate the graph store: it is at schema version {version} but already holds an id that starts with \"{URN_SCHEME_PREFIX}\" ({place}: {id}). That is the footprint of an interrupted or concurrent run of an older ledgerful, and a legacy id that merely looks like one cannot be told apart from it, so ledger.cozo was not changed.{REFUSAL_RECOVERY}"
+    )
+}
+
+/// 0628: the first statement of `setup_schema`. A pre-v3 store that already
+/// holds an urn-shaped id is refused before anything is created, removed or
+/// put. It only reads.
+fn refuse_pre_v3_urn_shaped(storage: &CozoStorage) -> Result<()> {
+    let existing = storage.get_relations()?;
+    let has = |name: &str| existing.iter().any(|r| r == name);
+    let (has_node, has_edge) = (has("node"), has("edge"));
+    if !has_node && !has_edge {
+        return Ok(());
+    }
+    // The version the code after this would see: no cozo_meta means 2
+    // (setup_schema creates it at "2"); no row or an unparsable value means 1.
+    let version = if has("cozo_meta") {
+        parse_version(&storage.run_script(VERSION_QUERY)?)
+    } else {
+        2
+    };
+    if version >= 3 {
+        return Ok(());
+    }
+    if let Some((place, id)) = detect_urn_shaped(|q| storage.run_script(q), has_node, has_edge)? {
+        return Err(refusal(version, place, &id));
+    }
+    Ok(())
+}
+
+/// The migration's one write transaction. Every exit other than `commit`
+/// aborts it on drop, and drop waits until the worker has released it.
+pub(super) struct MigrationTx {
+    tx: Option<MultiTransaction>,
+}
+
+/// Drop the sender and wait until the worker has dropped its result sender,
+/// which it does only after the transaction itself was dropped.
+fn finish(tx: MultiTransaction) {
+    let MultiTransaction { sender, receiver } = tx;
+    drop(sender);
+    while receiver.recv().is_ok() {}
+}
+
+impl MigrationTx {
+    pub(super) fn begin(storage: &CozoStorage) -> Result<Self> {
+        Ok(Self {
+            tx: Some(storage.begin_write_tx()?),
+        })
+    }
+
+    fn run(&self, script: &str, params: BTreeMap<String, DataValue>) -> Result<NamedRows> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| miette::miette!("graph store migration transaction already ended"))?;
+        tx.run_script(script, params).map_err(|e| {
+            miette::miette!("graph store migration query failed: {e}\nscript: {script}")
+        })
+    }
+
+    /// Sends `Commit` and checks the runner's real reply (never
+    /// `MultiTransaction::commit`, which ignores the inner error).
+    pub(super) fn commit(mut self) -> Result<()> {
+        let tx = self
+            .tx
+            .take()
+            .ok_or_else(|| miette::miette!("graph store migration transaction already ended"))?;
+        let outcome = match tx.sender.send(TransactionPayload::Commit) {
+            Ok(()) => commit_outcome(tx.receiver.recv()),
+            Err(e) => Err(miette::miette!(
+                "graph store migration commit failed: the transaction is gone ({e})"
+            )),
+        };
+        finish(tx);
+        outcome
+    }
+}
+
+#[cfg(test)]
+impl MigrationTx {
+    /// True once the worker has dropped its result sender, that is after it
+    /// released the transaction.
+    pub(super) fn completion_probe(&self) -> Box<dyn Fn() -> bool> {
+        let receiver = self.tx.as_ref().map(|tx| tx.receiver.clone());
+        Box::new(move || {
+            receiver
+                .as_ref()
+                .is_some_and(|rx| matches!(rx.try_recv(), Err(e) if e.is_disconnected()))
+        })
+    }
+}
+
+impl Drop for MigrationTx {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if tx.sender.send(TransactionPayload::Abort).is_ok() {
+                let _ = tx.receiver.recv();
+            }
+            finish(tx);
+        }
+    }
+}
+
+/// Both layers of the runner's commit reply: the channel and the real
+/// `commit_tx()` result. Generic because Cozo's error is a `miette` 5 report.
+pub(super) fn commit_outcome<I: std::fmt::Display, E: std::fmt::Display>(
+    received: std::result::Result<std::result::Result<NamedRows, I>, E>,
+) -> Result<()> {
+    match received {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(inner)) => Err(miette::miette!(
+            "graph store migration commit failed: {inner}"
+        )),
+        Err(channel) => Err(miette::miette!(
+            "graph store migration commit failed: no reply from the transaction ({channel})"
+        )),
+    }
+}
+
+fn batch(rows: Vec<DataValue>) -> BTreeMap<String, DataValue> {
+    let mut params = BTreeMap::new();
+    params.insert("batch".to_string(), DataValue::List(Box::new(rows)));
+    params
+}
+
+fn str_cell(row: &[DataValue], i: usize, what: &str) -> Result<String> {
+    match row.get(i) {
+        Some(DataValue::Str(s)) => Ok(s.to_string()),
+        other => Err(miette::miette!(
+            "graph store migration: {what} is not a string: {other:?}"
+        )),
+    }
+}
+
+fn float_cell(row: &[DataValue], i: usize, what: &str, default: f64) -> Result<f64> {
+    match row.get(i) {
+        Some(DataValue::Num(Num::Float(f))) => Ok(*f),
+        Some(DataValue::Num(Num::Int(n))) => Ok(*n as f64),
+        Some(_) => Ok(default),
+        None => Err(miette::miette!("graph store migration: {what} is missing")),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct NodeRow {
+    id: String,
+    label: String,
+    category: String,
+    risk_score: f64,
+    metadata: serde_json::Value,
+}
+
+impl NodeRow {
+    /// The collision order: label, category, risk (`total_cmp`), metadata text.
+    fn greater_than(&self, other: &Self) -> bool {
+        self.label
+            .cmp(&other.label)
+            .then_with(|| self.category.cmp(&other.category))
+            .then_with(|| self.risk_score.total_cmp(&other.risk_score))
+            .then_with(|| self.metadata.to_string().cmp(&other.metadata.to_string()))
+            == std::cmp::Ordering::Greater
+    }
+
+    fn to_values(&self) -> Vec<DataValue> {
+        vec![
+            DataValue::Str(self.id.as_str().into()),
+            DataValue::Str(self.label.as_str().into()),
+            DataValue::Str(self.category.as_str().into()),
+            DataValue::from(self.risk_score),
+            DataValue::Json(Box::new(JsonData(self.metadata.clone()))),
+        ]
+    }
+
+    /// A row as stored (already v3).
+    fn stored(row: &[DataValue]) -> Result<Self> {
+        let metadata = match row.get(4) {
+            Some(DataValue::Json(j)) => j.0.clone(),
+            other => {
+                return Err(miette::miette!(
+                    "graph store migration: stored metadata is not JSON: {other:?}"
+                ));
+            }
+        };
+        Ok(Self {
+            id: str_cell(row, 0, "node id")?,
+            label: str_cell(row, 1, "node label")?,
+            category: str_cell(row, 2, "node category")?,
+            risk_score: float_cell(row, 3, "node risk", 0.0)?,
+            metadata,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EdgeRow {
+    source: String,
+    target: String,
+    relation: String,
+    confidence: f64,
+    provenance_id: String,
+}
+
+type EdgeKey = (String, String, String);
+
+impl EdgeRow {
+    /// The collision order: confidence (`total_cmp`), then provenance.
+    fn greater_than(&self, other: &Self) -> bool {
+        self.confidence
+            .total_cmp(&other.confidence)
+            .then_with(|| self.provenance_id.cmp(&other.provenance_id))
+            == std::cmp::Ordering::Greater
+    }
+
+    fn key(&self) -> EdgeKey {
+        (
+            self.source.clone(),
+            self.target.clone(),
+            self.relation.clone(),
+        )
+    }
+
+    fn to_values(&self) -> Vec<DataValue> {
+        vec![
+            DataValue::Str(self.source.as_str().into()),
+            DataValue::Str(self.target.as_str().into()),
+            DataValue::Str(self.relation.as_str().into()),
+            DataValue::from(self.confidence),
+            DataValue::Str(self.provenance_id.as_str().into()),
+        ]
+    }
+
+    fn stored(row: &[DataValue]) -> Result<Self> {
+        Ok(Self {
+            source: str_cell(row, 0, "edge source")?,
+            target: str_cell(row, 1, "edge target")?,
+            relation: str_cell(row, 2, "edge relation")?,
+            confidence: float_cell(row, 3, "edge confidence", 1.0)?,
+            provenance_id: str_cell(row, 4, "edge provenance")?,
+        })
+    }
+}
+
+/// A v2 node row: (old id, the v3 row). Kind, metadata and risk exactly as
+/// the pre-0628 rewrite; non-object JSON metadata is carried through unchanged.
+fn v3_node_row(row: &[DataValue]) -> Result<(String, NodeRow)> {
+    let old_id = str_cell(row, 0, "node id")?;
+    let label = str_cell(row, 1, "node label")?;
+    let category = str_cell(row, 2, "node category")?;
+    let kind = match category.as_str() {
+        "symbol" | "code" => NodeKind::Symbol,
+        _ => NodeKind::File,
+    };
+    let risk_score = float_cell(row, 3, "node risk", 0.0)?;
+    let mut metadata = match row.get(4) {
+        Some(DataValue::Json(j)) => j.0.clone(),
+        Some(_) => json!({}),
+        None => {
+            return Err(miette::miette!(
+                "graph store migration: node metadata is missing"
+            ));
+        }
+    };
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.insert("schema_version".to_string(), json!("v1"));
+    }
+    let new = NodeRow {
+        id: crate::platform::urn::build_urn(kind, &old_id),
+        label,
+        category: kind.to_string(),
+        risk_score,
+        metadata,
+    };
+    Ok((old_id, new))
+}
+
+/// A v2 edge row: (old key, the v3 row). Provenance is copied verbatim.
+fn v3_edge_row(row: &[DataValue]) -> Result<(EdgeKey, EdgeRow)> {
+    let source = str_cell(row, 0, "edge source")?;
+    let target = str_cell(row, 1, "edge target")?;
+    let relation = str_cell(row, 2, "edge relation")?;
+    let calls = relation == "calls" || relation == "call";
+    let kind = if calls {
+        NodeKind::Symbol
+    } else {
+        NodeKind::File
+    };
+    let new_relation = if calls {
+        EdgeKind::Calls
+    } else {
+        EdgeKind::DependsOn
+    };
+    let new = EdgeRow {
+        source: crate::platform::urn::build_urn(kind, &source),
+        target: crate::platform::urn::build_urn(kind, &target),
+        relation: new_relation.to_string(),
+        confidence: float_cell(row, 3, "edge confidence", 1.0)?,
+        provenance_id: str_cell(row, 4, "edge provenance")?,
+    };
+    Ok(((source, target, relation), new))
+}
+
+fn existing_nodes(tx: &MigrationTx, ids: &[String]) -> Result<BTreeMap<String, NodeRow>> {
+    let keys = ids
+        .iter()
+        .map(|id| DataValue::List(Box::new(vec![DataValue::Str(id.as_str().into())])))
+        .collect();
+    let rows = tx.run(EXISTING_NODES, batch(keys))?;
+    let mut out = BTreeMap::new();
+    for row in &rows.rows {
+        let node = NodeRow::stored(row)?;
+        out.insert(node.id.clone(), node);
+    }
+    Ok(out)
+}
+
+fn existing_edges(tx: &MigrationTx, keys: &[EdgeKey]) -> Result<BTreeMap<EdgeKey, EdgeRow>> {
+    let cells = keys
+        .iter()
+        .map(|(s, t, r)| {
+            DataValue::List(Box::new(vec![
+                DataValue::Str(s.as_str().into()),
+                DataValue::Str(t.as_str().into()),
+                DataValue::Str(r.as_str().into()),
+            ]))
+        })
+        .collect();
+    let rows = tx.run(EXISTING_EDGES, batch(cells))?;
+    let mut out = BTreeMap::new();
+    for row in &rows.rows {
+        let edge = EdgeRow::stored(row)?;
+        out.insert(edge.key(), edge);
+    }
+    Ok(out)
+}
+
+/// The low page range (below the prefix interval) and the high one (at or
+/// after its end), so the written block between them is never scanned.
+fn page_bounds(column: &str) -> [String; 2] {
+    [
+        format!("{column} < \"{URN_SCHEME_PREFIX}\""),
+        format!("{column} >= \"{URN_SCHEME_END}\""),
+    ]
+}
+
+fn migrate_nodes(tx: &MigrationTx, page_rows: usize) -> Result<()> {
+    for bound in page_bounds("id") {
+        let script = format!(
+            "?[id, label, category, risk_score, metadata] := *node{{id, label, category, risk_score, metadata}}, {bound}\n:limit {page_rows}"
+        );
+        let mut previous_first: Option<String> = None;
+        loop {
+            let page = tx.run(&script, BTreeMap::new())?;
+            if page.rows.is_empty() {
+                break;
+            }
+            let mut converted: Vec<(String, NodeRow)> = Vec::with_capacity(page.rows.len());
+            for row in &page.rows {
+                converted.push(v3_node_row(row)?);
+            }
+            let first = converted
+                .iter()
+                .map(|(old, _)| old.as_str())
+                .min()
+                .unwrap_or_default()
+                .to_string();
+            if previous_first.as_deref() == Some(first.as_str()) {
+                return Err(miette::miette!(
+                    "graph store migration made no progress at node {first}"
+                ));
+            }
+            previous_first = Some(first);
+
+            let mut winners: BTreeMap<String, NodeRow> = BTreeMap::new();
+            for (_, row) in &converted {
+                let keep_seen = winners
+                    .get(&row.id)
+                    .is_some_and(|seen| !row.greater_than(seen));
+                if !keep_seen {
+                    winners.insert(row.id.clone(), row.clone());
+                }
+            }
+            let ids: Vec<String> = winners.keys().cloned().collect();
+            let existing = existing_nodes(tx, &ids)?;
+            let puts: Vec<DataValue> = winners
+                .values()
+                .filter(|row| {
+                    existing
+                        .get(&row.id)
+                        .is_none_or(|stored| row.greater_than(stored))
+                })
+                .map(|row| DataValue::List(Box::new(row.to_values())))
+                .collect();
+            if !puts.is_empty() {
+                tx.run(PUT_NODES, batch(puts))?;
+            }
+            let olds = converted
+                .iter()
+                .map(|(old, _)| {
+                    DataValue::List(Box::new(vec![DataValue::Str(old.as_str().into())]))
+                })
+                .collect();
+            tx.run(RM_NODES, batch(olds))?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_edges(tx: &MigrationTx, page_rows: usize) -> Result<()> {
+    for bound in page_bounds("source") {
+        let script = format!(
+            "?[source, target, relation, confidence, provenance_id] := *edge{{source, target, relation, confidence, provenance_id}}, {bound}\n:limit {page_rows}"
+        );
+        let mut previous_first: Option<EdgeKey> = None;
+        loop {
+            let page = tx.run(&script, BTreeMap::new())?;
+            if page.rows.is_empty() {
+                break;
+            }
+            let mut converted: Vec<(EdgeKey, EdgeRow)> = Vec::with_capacity(page.rows.len());
+            for row in &page.rows {
+                converted.push(v3_edge_row(row)?);
+            }
+            let first = converted
+                .iter()
+                .map(|(old, _)| old)
+                .min()
+                .cloned()
+                .unwrap_or_default();
+            if previous_first.as_ref() == Some(&first) {
+                return Err(miette::miette!(
+                    "graph store migration made no progress at edge {first:?}"
+                ));
+            }
+            previous_first = Some(first);
+
+            let mut winners: BTreeMap<EdgeKey, EdgeRow> = BTreeMap::new();
+            for (_, row) in &converted {
+                let key = row.key();
+                let keep_seen = winners
+                    .get(&key)
+                    .is_some_and(|seen| !row.greater_than(seen));
+                if !keep_seen {
+                    winners.insert(key, row.clone());
+                }
+            }
+            let keys: Vec<EdgeKey> = winners.keys().cloned().collect();
+            let existing = existing_edges(tx, &keys)?;
+            let puts: Vec<DataValue> = winners
+                .iter()
+                .filter(|(key, row)| {
+                    existing
+                        .get(*key)
+                        .is_none_or(|stored| row.greater_than(stored))
+                })
+                .map(|(_, row)| DataValue::List(Box::new(row.to_values())))
+                .collect();
+            if !puts.is_empty() {
+                tx.run(PUT_EDGES, batch(puts))?;
+            }
+            let olds = converted
+                .iter()
+                .map(|((s, t, r), _)| {
+                    DataValue::List(Box::new(vec![
+                        DataValue::Str(s.as_str().into()),
+                        DataValue::Str(t.as_str().into()),
+                        DataValue::Str(r.as_str().into()),
+                    ]))
+                })
+                .collect();
+            tx.run(RM_EDGES, batch(olds))?;
+        }
+    }
+    Ok(())
+}
+
+/// The ranges are an optimisation of the predicate; this check is the
+/// predicate itself.
+fn assert_drained(tx: &MigrationTx) -> Result<()> {
+    for (what, script) in [
+        (
+            "node",
+            "?[id] := *node{id}, !starts_with(id, \"urn:ledgerful:\")\n:limit 1",
+        ),
+        (
+            "edge",
+            "?[source] := *edge{source}, !starts_with(source, \"urn:ledgerful:\")\n:limit 1",
+        ),
+    ] {
+        let rows = tx.run(script, BTreeMap::new())?;
+        if let Some(cell) = rows.rows.first().and_then(|r| r.first()) {
+            return Err(miette::miette!(
+                "graph store migration left a {what} id without the prefix: {}",
+                cell_text(cell)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_version_in(tx: &MigrationTx) -> Result<u32> {
+    Ok(parse_version(&tx.run(VERSION_QUERY, BTreeMap::new())?))
+}
+
+/// 0628: the v2 to v3 rewrite as one write transaction. The version is
+/// re-read inside it (idempotence), an urn-shaped id refuses before any
+/// write, rows are paged over two key ranges with typed batches, and exactly
+/// one `Commit` is sent, at the end; every other exit aborts.
+pub(super) fn migrate_v2_to_v3(storage: &CozoStorage, page_rows: usize) -> Result<()> {
+    let tx = MigrationTx::begin(storage)?;
+    let version = read_version_in(&tx)?;
+    #[cfg(test)]
+    super::migration_hooks::fire(super::migration_hooks::Point::TxVersionRead(version))?;
+    if version >= 3 {
+        return Ok(());
+    }
+    if version < 2 {
+        return Err(miette::miette!(
+            "graph store is at schema version {version} inside the v2 to v3 migration; the v1 to v2 step did not run"
+        ));
+    }
+    if let Some((place, id)) = detect_urn_shaped(|q| tx.run(q, BTreeMap::new()), true, true)? {
+        return Err(refusal(version, place, &id));
+    }
+    migrate_nodes(&tx, page_rows)?;
+    #[cfg(test)]
+    super::migration_hooks::fire(super::migration_hooks::Point::AfterNodes)?;
+    migrate_edges(&tx, page_rows)?;
+    assert_drained(&tx)?;
+    #[cfg(test)]
+    super::migration_hooks::fire(super::migration_hooks::Point::AfterEdges)?;
+    tx.run(
+        "?[key, value] <- [[\"cozo_schema_version\", \"3\"]] :put cozo_meta",
+        BTreeMap::new(),
+    )?;
+    #[cfg(test)]
+    super::migration_hooks::fire(super::migration_hooks::Point::BeforeCommit)?;
+    tx.commit()
 }
 
 pub fn initialize_instance(db_path: &Path, read_only: bool) -> Result<DbInstance> {

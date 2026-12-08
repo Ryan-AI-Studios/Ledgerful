@@ -346,6 +346,15 @@ impl CozoStorage {
         Ok(0)
     }
 
+    /// 0628: a write transaction on this instance for the v2 to v3 migration.
+    /// While it is open it holds the instance's write lock: any other call on
+    /// this `CozoStorage` blocks until it ends, so all migration I/O goes
+    /// through the returned handle.
+    pub(crate) fn begin_write_tx(&self) -> Result<MultiTransaction> {
+        self.require_writable()?;
+        Ok(self.db.multi_transaction(true))
+    }
+
     fn require_writable(&self) -> Result<()> {
         if self.is_read_only {
             return Err(miette::miette!(

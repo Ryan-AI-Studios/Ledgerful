@@ -98,13 +98,29 @@ fn v2_non_object_metadata() -> V2Fixture {
 /// `a\s.rs` as edge sources) with `fillers` rows whose keys sort between them
 /// (`/` is 0x2F, `\` is 0x5C), so the pair falls into different 200-row chunks.
 fn collide_fixture(fillers: usize) -> V2Fixture {
+    collide_fixture_ordered(fillers, true)
+}
+
+/// As [`collide_fixture`], with the winner on the slash key or on the
+/// backslash key.
+fn collide_fixture_ordered(fillers: usize, winner_on_slash: bool) -> V2Fixture {
+    let (slash_label, back_label) = if winner_on_slash {
+        ("slash", "backslash")
+    } else {
+        ("a-slash", "backslash")
+    };
+    let (slash_edge, back_edge) = if winner_on_slash {
+        ((0.9, "prov-z"), (0.1, "prov-a"))
+    } else {
+        ((0.1, "prov-a"), (0.9, "prov-z"))
+    };
     let mut nodes = vec![
-        n("src/a.rs", "slash", "file", 0.5, json!({})),
-        n("src\\a.rs", "backslash", "file", 0.5, json!({})),
+        n("src/a.rs", slash_label, "file", 0.5, json!({})),
+        n("src\\a.rs", back_label, "file", 0.5, json!({})),
     ];
     let mut edges = vec![
-        e("a/s.rs", "t.rs", "imports", 0.9, "prov-z"),
-        e("a\\s.rs", "t.rs", "imports", 0.1, "prov-a"),
+        e("a/s.rs", "t.rs", "imports", slash_edge.0, slash_edge.1),
+        e("a\\s.rs", "t.rs", "imports", back_edge.0, back_edge.1),
     ];
     for i in 0..fillers {
         nodes.push(n(&format!("src/f{i:03}.rs"), "f", "file", 0.0, json!({})));
@@ -617,6 +633,10 @@ fn v2_to_v3_keeps_non_object_metadata() {
 fn fault_at(point: Point, label: &str) {
     let st = store_with(&v2_standard());
     let before = dump(&st);
+    // Built before the fault hook is installed: the fixture's own open migrates.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let disk_before = dump(&CozoStorage::new_read_only(&path).expect("reader before"));
     let _hook = migration_hooks::install(move |p| {
         if p == point {
             Err(miette::miette!("{FAULT}"))
@@ -635,6 +655,19 @@ fn fault_at(point: Point, label: &str) {
     assert!(
         after == before && after.version == "2",
         "{label}: a failed migration must leave the v2 store unchanged\n got: {after:?}"
+    );
+
+    // The same fault through the public open of an on-disk store, then a
+    // read-only reopen after the failed open returned.
+    let text = err_text(CozoStorage::new(&path)).unwrap_or_default();
+    assert!(
+        text.contains(FAULT),
+        "{label}: the on-disk open must fail on the injected fault, got: {text}"
+    );
+    let disk_after = dump(&CozoStorage::new_read_only(&path).expect("reader after"));
+    assert!(
+        disk_after == disk_before && disk_after.version == "2",
+        "{label}: a failed on-disk migration must leave the v2 store unchanged\n got: {disk_after:?}"
     );
 }
 
@@ -990,6 +1023,10 @@ fn stale_second_opener_does_not_remigrate() {
         got == reference_dump(&v2_standard()) && got.version == "3",
         "r1: stale second opener must leave exactly the migrated rows\n got: {got:?}"
     );
+    assert!(
+        got == expected_v3(&v2_standard()),
+        "r1: the migrated rows keep their provenance verbatim"
+    );
 }
 
 // ---- C4: the open guard -----------------------------------------------------------
@@ -1344,6 +1381,10 @@ fn contended_opener_waits_for_the_holder_then_opens() {
         got == reference_dump(&v2_standard()) && got.version == "3",
         "g7: the opener must leave exactly the migrated rows\n got: {got:?}"
     );
+    assert!(
+        got == expected_v3(&v2_standard()),
+        "g7: the migrated rows keep their provenance verbatim"
+    );
 }
 
 #[test]
@@ -1425,6 +1466,503 @@ fn read_only_open_of_a_missing_path_is_characterized() {
     assert!(
         !sidecar_of(&path).exists(),
         "g9: a read-only open must not create the sidecar"
+    );
+}
+
+// ---- C5: the atomic rewrite (green-after-only) ------------------------------------
+
+fn migrate_paged(fx: &V2Fixture, page_rows: usize) -> Dump {
+    let st = store_with(fx);
+    super::init::migrate_v2_to_v3(&st, page_rows).expect("paged migration");
+    dump(&st)
+}
+
+fn assert_paged_equals_expected(label: &str, fx: &V2Fixture, pages: &[usize]) {
+    let want = expected_v3(fx);
+    for &page_rows in pages {
+        let got = migrate_paged(fx, page_rows);
+        assert!(
+            got == want,
+            "{label}: page size {page_rows} must give the expected v3 rows\n got: {got:?}\nwant: {want:?}"
+        );
+    }
+}
+
+#[test]
+fn v2_to_v3_multi_page_visits_each_row_once() {
+    let ids = [
+        ("a::f", "symbol"),
+        ("a::g", "code"),
+        ("src/a.rs", "file"),
+        ("src/b.rs", "file"),
+        ("urn-legacy/x.rs", "file"),
+        ("urn:other/y.rs", "file"),
+        ("util/y.rs", "file"),
+        ("zeta/z.rs", "file"),
+        ("zz/last.rs", "file"),
+    ];
+    let fx = V2Fixture {
+        nodes: ids
+            .iter()
+            .map(|(id, category)| n(id, id, category, 0.5, json!({"k": 1})))
+            .collect(),
+        edges: vec![
+            e("src/a.rs", "src/b.rs", "imports", 0.9, "p1"),
+            e("a::f", "a::g", "calls", 1.0, "p2"),
+            e("urn-legacy/x.rs", "util/y.rs", "imports", 0.5, "p3"),
+            e("zeta/z.rs", "urn:other/y.rs", "imports", 0.5, "p4"),
+            e("zz/last.rs", "src/a.rs", "imports", 0.5, "p5"),
+            e("util/y.rs", "zz/last.rs", "imports", 0.5, "p6"),
+        ],
+    };
+    assert_paged_equals_expected("multi-page", &fx, &[2]);
+}
+
+#[test]
+fn v2_to_v3_edge_source_spanning_pages() {
+    let mut edges: Vec<EdgeIn> = (1..=5)
+        .map(|i| e("s.rs", &format!("t{i}.rs"), "imports", 0.5, "p"))
+        .collect();
+    edges.push(e("u.rs", "t1.rs", "imports", 0.5, "p"));
+    let fx = V2Fixture {
+        nodes: vec![
+            n("s.rs", "s", "file", 0.0, json!({})),
+            n("u.rs", "u", "file", 0.0, json!({})),
+        ],
+        edges,
+    };
+    assert_paged_equals_expected("esp", &fx, &[1, 2, 3]);
+}
+
+#[test]
+fn v2_to_v3_collision_winner_is_page_size_independent() {
+    for winner_on_slash in [true, false] {
+        let fx = collide_fixture_ordered(10, winner_on_slash);
+        let want = expected_v3(&fx);
+        let dumps: Vec<Dump> = [1, 2, 3, 1000]
+            .iter()
+            .map(|&page_rows| migrate_paged(&fx, page_rows))
+            .collect();
+        for (got, page_rows) in dumps.iter().zip([1, 2, 3, 1000]) {
+            assert!(
+                *got == want,
+                "cps: page size {page_rows} (winner_on_slash={winner_on_slash}) must keep the oracle's winner\n got: {got:?}\nwant: {want:?}"
+            );
+            assert_eq!(
+                (got.nodes.len(), got.edges.len()),
+                (11, 11),
+                "cps: one row per colliding key"
+            );
+        }
+    }
+}
+
+#[test]
+fn v2_to_v3_ids_either_side_of_the_prefix_interval_migrate_once() {
+    let mut fx = v2_standard();
+    let odd = [
+        "urn:ledgerful9x",
+        "urn:ledgerful;",
+        "urn:ledgerful;x",
+        "urn:ledgerfulz",
+    ];
+    for id in odd {
+        fx.nodes.push(n(id, id, "file", 0.1, json!({})));
+    }
+    fx.edges.push(e(odd[0], odd[1], "imports", 0.5, "b1"));
+    fx.edges.push(e(odd[2], odd[3], "imports", 0.5, "b2"));
+    fx.edges.push(e(odd[3], odd[0], "imports", 0.5, "b3"));
+    assert_paged_equals_expected("bnd", &fx, &[1, 2, 3]);
+}
+
+/// Pairs that normalize to one URN and tie on everything but the float.
+fn non_finite_fixture() -> V2Fixture {
+    let mut nodes = vec![
+        n("src/a.rs", "x", "file", f64::NAN, json!({})),
+        n("src\\a.rs", "x", "file", f64::INFINITY, json!({})),
+        n("src/b.rs", "x", "file", f64::NEG_INFINITY, json!({})),
+        n("src\\b.rs", "x", "file", 0.0, json!({})),
+        n("src/c.rs", "x", "file", f64::INFINITY, json!({})),
+        n("src\\c.rs", "x", "file", 1.0, json!({})),
+    ];
+    let mut edges = vec![
+        e("a/s.rs", "t.rs", "imports", f64::NAN, "p"),
+        e("a\\s.rs", "t.rs", "imports", f64::INFINITY, "p"),
+        e("b/s.rs", "t.rs", "imports", f64::NEG_INFINITY, "p"),
+        e("b\\s.rs", "t.rs", "imports", 0.0, "p"),
+        e("c/s.rs", "t.rs", "imports", f64::INFINITY, "p"),
+        e("c\\s.rs", "t.rs", "imports", 1.0, "p"),
+    ];
+    for i in 0..5 {
+        nodes.push(n(&format!("src/f{i}.rs"), "f", "file", 0.0, json!({})));
+        edges.push(e(&format!("b/f{i}.rs"), "t.rs", "imports", 0.5, "p"));
+    }
+    V2Fixture { nodes, edges }
+}
+
+#[test]
+fn v2_to_v3_non_finite_collision_is_page_size_independent() {
+    let fx = non_finite_fixture();
+    let want = format!("{:?}", expected_v3(&fx));
+    for page_rows in [1, 2, 3, 1000] {
+        let got = migrate_paged(&fx, page_rows);
+        let rendered = format!("{got:?}");
+        assert_eq!(
+            rendered, want,
+            "nfc: page size {page_rows} must keep the total_cmp winner"
+        );
+        let risk = |id: &str| {
+            got.nodes
+                .iter()
+                .find(|r| r.0 == urn_file(id))
+                .map(|r| r.3)
+                .unwrap_or(0.0)
+        };
+        assert!(risk("src/a.rs").is_nan(), "nfc: NaN wins over +inf");
+        assert_eq!(risk("src/b.rs"), 0.0, "nfc: 0.0 wins over -inf");
+        assert!(
+            risk("src/c.rs").is_infinite() && risk("src/c.rs") > 0.0,
+            "nfc: +inf wins over 1.0"
+        );
+    }
+}
+
+#[test]
+fn v2_to_v3_fault_before_commit_leaves_v2_store_unchanged() {
+    fault_at(Point::BeforeCommit, "a1c");
+}
+
+#[test]
+fn v2_to_v3_in_tx_version_check_makes_the_rewrite_a_noop() {
+    let st = store_with(&v2_standard());
+    set_version(&st, "3");
+    let before = dump(&st);
+    let (seen, _hook) = record_points();
+    super::init::migrate_v2_to_v3(&st, 2).expect("in-tx version check");
+    assert!(
+        seen.borrow().contains(&Point::TxVersionRead(3)),
+        "the in-transaction read must see version 3, got {:?}",
+        seen.borrow()
+    );
+    assert!(dump(&st) == before, "a v3 store must be left unchanged");
+}
+
+#[test]
+fn second_call_is_a_noop_and_writes_nothing() {
+    let st = store_with(&v2_standard());
+    st.migrate_cozo_schema().expect("first migration");
+    let before = dump(&st);
+    let (seen, _hook) = record_points();
+    st.migrate_cozo_schema().expect("second call");
+    let seen = seen.borrow().clone();
+    assert!(
+        seen.contains(&Point::VersionRead(3)),
+        "the second call reads version 3, got {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|p| matches!(p, Point::TxVersionRead(_))),
+        "the second call opens no transaction, got {seen:?}"
+    );
+    assert!(dump(&st) == before, "the second call writes nothing");
+}
+
+#[test]
+fn commit_outcome_surfaces_the_inner_error() {
+    use super::init::commit_outcome;
+    type Reply = std::result::Result<NamedRows, String>;
+    let inner = err_text(commit_outcome(Ok::<Reply, String>(Err("disk full".into()))))
+        .expect("an inner commit error is an error");
+    assert!(
+        inner.contains("commit failed") && inner.contains("disk full"),
+        "the inner layer must be surfaced, got: {inner}"
+    );
+    assert!(
+        commit_outcome(Ok::<Reply, String>(Ok(NamedRows::default()))).is_ok(),
+        "a successful commit is Ok"
+    );
+    assert!(
+        commit_outcome(Err::<Reply, String>("disconnected".into())).is_err(),
+        "a closed channel is an error"
+    );
+}
+
+#[test]
+fn migration_tx_waits_for_worker_completion() {
+    let st = store_with(&v2_standard());
+    let tx = super::init::MigrationTx::begin(&st).expect("begin");
+    let finished = tx.completion_probe();
+    tx.commit().expect("commit of an empty transaction");
+    assert!(
+        finished(),
+        "after commit returns the worker must have finished"
+    );
+    let tx = super::init::MigrationTx::begin(&st).expect("begin");
+    let finished = tx.completion_probe();
+    drop(tx);
+    assert!(finished(), "after drop the worker must have finished");
+}
+
+#[derive(Debug)]
+enum CEv {
+    AtCommit,
+    Done(Result<(), String>),
+}
+
+/// Runs `CozoStorage::new(path)` on a worker whose `BeforeCommit` hook reports
+/// and then waits for the release channel.
+fn open_paused_at_commit(
+    path: &Path,
+    ev: mpsc::Sender<CEv>,
+    release: mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<()> {
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let hook_ev = ev.clone();
+        let _hook = migration_hooks::install(move |point| {
+            if point == Point::BeforeCommit {
+                let _ = hook_ev.send(CEv::AtCommit);
+                let _ = release.recv_timeout(HANG);
+            }
+            Ok(())
+        });
+        let _ = ev.send(CEv::Done(open_result(&path)));
+    })
+}
+
+fn wait_c(rx: &mpsc::Receiver<CEv>, step: &str) -> CEv {
+    rx.recv_timeout(HANG)
+        .unwrap_or_else(|err| panic!("hang guard at step '{step}': {err}"))
+}
+
+fn node_ids(st: &CozoStorage) -> Vec<String> {
+    first_col(&st.run_script("?[id] := *node{id}").expect("node ids"))
+}
+
+fn edge_endpoints(st: &CozoStorage) -> Vec<String> {
+    let rows = st
+        .run_script("?[source, target] := *edge{source, target}")
+        .expect("edge endpoints");
+    rows.rows
+        .iter()
+        .flat_map(|r| [cell_str(&r[0]), cell_str(&r[1])])
+        .collect()
+}
+
+fn prefixed(id: &str) -> bool {
+    id.starts_with("urn:ledgerful:")
+}
+
+#[test]
+fn read_only_open_during_migration_sees_only_committed_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let observed: std::rc::Rc<std::cell::RefCell<Option<Result<Dump, String>>>> =
+        Default::default();
+    let sink = observed.clone();
+    let reader_path = path.clone();
+    let _hook = migration_hooks::install(move |point| {
+        if point == Point::AfterNodes {
+            let seen = CozoStorage::new_read_only(&reader_path)
+                .map(|reader| dump(&reader))
+                .map_err(|err| report_text(&err));
+            *sink.borrow_mut() = Some(seen);
+        }
+        Ok(())
+    });
+    CozoStorage::new(&path).expect("r6: migration");
+    let observed = observed.borrow_mut().take().expect("r6: the hook ran");
+    match &observed {
+        Ok(seen) => {
+            println!("r6: branch=opened version={}", seen.version);
+            assert!(
+                seen.nodes.iter().all(|r| !prefixed(&r.0)) && seen.version == "2",
+                "r6: a reader mid-migration must see only committed v2 state, got {seen:?}"
+            );
+        }
+        Err(text) => {
+            println!("r6: branch=lock-error text={text}");
+            assert!(
+                text.to_lowercase().contains("lock"),
+                "r6: a refused reader must fail on a lock, got: {text}"
+            );
+        }
+    }
+    let reader = CozoStorage::new_read_only(&path).expect("reopen");
+    assert!(
+        dump(&reader) == expected_v3(&v2_standard()),
+        "r6: after the migration the store holds the expected v3 rows"
+    );
+}
+
+#[test]
+fn read_only_queries_straddling_commit_are_each_pure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let reader = CozoStorage::new_read_only(&path).expect("reader before the migration");
+    let (ev_tx, ev_rx) = mpsc::channel::<CEv>();
+    let (rel_tx, rel_rx) = mpsc::channel::<()>();
+    let _release = ReleaseOnDrop(vec![rel_tx.clone()]);
+    let worker = open_paused_at_commit(&path, ev_tx, rel_rx);
+    assert!(
+        matches!(wait_c(&ev_rx, "M reaches BeforeCommit"), CEv::AtCommit),
+        "r7: the writer must reach BeforeCommit"
+    );
+    let q1 = node_ids(&reader);
+    rel_tx.send(()).expect("release M");
+    let done = wait_c(&ev_rx, "M finishes");
+    worker.join().expect("worker");
+    assert!(
+        matches!(done, CEv::Done(Ok(()))),
+        "r7: the migration must succeed, got {done:?}"
+    );
+    let q2 = node_ids(&reader);
+    let q3 = edge_endpoints(&reader);
+    let class = |ids: &[String]| {
+        (
+            ids.iter().filter(|id| !prefixed(id)).count(),
+            ids.iter().filter(|id| prefixed(id)).count(),
+        )
+    };
+    println!(
+        "r7: q1 (plain, prefixed)={:?} q2={:?} q3={:?}",
+        class(&q1),
+        class(&q2),
+        class(&q3)
+    );
+    assert_eq!(class(&q1), (4, 0), "r7: Q1 before the commit is pure v2");
+    assert_eq!(class(&q2), (0, 4), "r7: Q2 after the commit is pure v3");
+    assert!(
+        !q3.is_empty() && q3.iter().all(|id| prefixed(id)),
+        "r7: Q3 after the commit is pure v3, got {q3:?}"
+    );
+}
+
+#[test]
+fn commit_refused_by_an_open_read_transaction_leaves_v2_and_retry_succeeds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let before = dump(&CozoStorage::new_read_only(&path).expect("pre-run reader"));
+    let (ev_tx, ev_rx) = mpsc::channel::<CEv>();
+    let (rel_tx, rel_rx) = mpsc::channel::<()>();
+    let _release = ReleaseOnDrop(vec![rel_tx.clone()]);
+    let worker = open_paused_at_commit(&path, ev_tx, rel_rx);
+    assert!(
+        matches!(wait_c(&ev_rx, "W reaches BeforeCommit"), CEv::AtCommit),
+        "r8: the writer must reach BeforeCommit"
+    );
+    let reader =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("r8: reader connection");
+    let established = reader
+        .execute_batch("BEGIN")
+        .and_then(|()| reader.query_row("SELECT count(*) FROM cozo", [], |r| r.get::<_, i64>(0)));
+    assert!(
+        established.is_ok(),
+        "r8: the read transaction must be established: {established:?}"
+    );
+    rel_tx.send(()).expect("release W");
+    let done = wait_c(&ev_rx, "W finishes");
+    worker.join().expect("worker");
+    let text = match done {
+        CEv::Done(Err(text)) => text,
+        other => panic!("r8: the commit must fail while a read transaction is open, got {other:?}"),
+    };
+    println!("r8: commit error: {text}");
+    assert!(
+        text.contains("commit failed"),
+        "r8: the failure must come from the commit, got: {text}"
+    );
+    reader.execute_batch("ROLLBACK").expect("reader rollback");
+    drop(reader);
+    let after = dump(&CozoStorage::new_read_only(&path).expect("reopen"));
+    assert!(
+        after == before && after.version == "2",
+        "r8: a refused commit must leave the v2 store intact\n got: {after:?}"
+    );
+    let st = CozoStorage::new(&path).expect("r8: the retry must succeed");
+    assert!(
+        dump(&st) == expected_v3(&v2_standard()),
+        "r8: the retry must leave the expected v3 rows"
+    );
+}
+
+#[test]
+fn urn_scheme_prefix_matches_build_urn() {
+    use super::init::{URN_SCHEME_END, URN_SCHEME_PREFIX};
+    for kind in [NodeKind::File, NodeKind::Symbol] {
+        assert!(
+            build_urn(kind, "x").starts_with(URN_SCHEME_PREFIX),
+            "build_urn output starts with the prefix"
+        );
+    }
+    let mut end = URN_SCHEME_PREFIX.as_bytes().to_vec();
+    if let Some(last) = end.last_mut() {
+        *last += 1;
+    }
+    assert_eq!(
+        end.as_slice(),
+        URN_SCHEME_END.as_bytes(),
+        "the end is the prefix with its last byte incremented"
+    );
+    let in_interval = |s: &str| URN_SCHEME_PREFIX <= s && s < URN_SCHEME_END;
+    let inside = [
+        "urn:ledgerful:".to_string(),
+        "urn:ledgerful:file:x".to_string(),
+        "urn:ledgerful:\u{10FFFF}".to_string(),
+        BOUNDARY.to_string(),
+    ];
+    for s in &inside {
+        assert!(
+            s.starts_with(URN_SCHEME_PREFIX) && in_interval(s),
+            "{s:?} is inside"
+        );
+    }
+    for s in ["urn:ledgerful9", "urn:ledgerful;", "urn:ledgerful;x"] {
+        assert!(
+            !s.starts_with(URN_SCHEME_PREFIX) && !in_interval(s),
+            "{s:?} is outside"
+        );
+    }
+}
+
+#[test]
+fn fresh_on_disk_store_reaches_v3_without_refusal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let st = CozoStorage::new(&dir.path().join("ledger.cozo")).expect("fresh store");
+    assert_eq!(dump_version(&st), "3", "a fresh store is at version 3");
+}
+
+#[test]
+fn refusal_text_names_the_recovery_procedure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = on_disk_store(
+        dir.path(),
+        Shape::MissingRelations { with_edge: true },
+        Offender::LegacyNode,
+    );
+    let text = err_text(CozoStorage::new(&path)).expect("txt: the open is refused");
+    for needle in [
+        "refusing to migrate",
+        "ledger.cozo-journal",
+        "cozo-snapshot",
+        "never delete",
+        "index --analyze-graph",
+        "ledger commit",
+        "index --semantic",
+        "urn:ledgerful:legacy.rs",
+    ] {
+        assert!(
+            text.contains(needle),
+            "txt: the refusal must mention {needle:?}, got: {text}"
+        );
+    }
+}
+
+#[test]
+fn single_pass_result_equals_expected_v3() {
+    assert!(
+        reference_dump(&v2_standard()) == expected_v3(&v2_standard()),
+        "the single-pass result has verbatim provenance"
     );
 }
 

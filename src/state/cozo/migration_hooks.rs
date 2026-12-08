@@ -24,6 +24,10 @@ pub(super) enum Point {
     GuardContended,
     /// The open guard took the lock.
     GuardHeld,
+    /// The version read inside the migration transaction.
+    TxVersionRead(u32),
+    /// The version put is done; the commit is next.
+    BeforeCommit,
 }
 
 type Hook = Box<dyn FnMut(Point) -> miette::Result<()>>;
