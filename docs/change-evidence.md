@@ -42,6 +42,8 @@ A repository supports up to 128 attested names, 32 prepared keys, and 256 attemp
 
 `ledgerful web start` serves evidence through the authenticated local dashboard. `GET /api/projects` advertises readiness for the primary project, `GET /api/changes` supplies eligible revision keys, and `GET /api/change-evidence` accepts an exact `repoScope`, `head`, and `base`. Supply `baselineName` and `baselineDigest` together when selecting a baseline. The [OpenAPI contract](api/openapi.json) describes the response sections and status codes. The daemon validates a saved comparison in a passive read. It sends `Cache-Control: no-store`, accepts queries up to 512 bytes, and admits at most two evidence workers. The response deadline is 3.5 seconds, the SQLite busy ceiling is 100 milliseconds, and serialized responses are capped at 256 KiB. Typed limits and partial states describe the evidence available within those bounds.
 
+When the route answers 503 with reasonCode scope-unavailable, the body also carries causeCode, a short label naming the check that could not be completed. Treat it as a diagnostic for support and test output, not as a value to branch on; reasonCode is unchanged.
+
 Use `ledgerful web start --disable-change-evidence` to disable serving while retaining captured records and the rest of the dashboard. Re-enable serving by restarting without that flag. Use an engine that supports the migrated schema throughout.
 
 If you need to recover from a pre-migration backup, work from a copy of that backup in a separate checkout and keep the current database for recovery. The restored copy contains evidence saved through the backup date.

@@ -1988,6 +1988,13 @@
           "reasonCode"
         ],
         "properties": {
+          "causeCode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Diagnostic present only when reasonCode is scope-unavailable; an open-ended label that\nmust not be branched on."
+          },
           "reasonCode": {
             "type": "string"
           },

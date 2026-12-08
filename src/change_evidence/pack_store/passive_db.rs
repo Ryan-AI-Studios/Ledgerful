@@ -54,10 +54,124 @@ pub(crate) enum PassiveReadError {
     PairNotFound,
     Uninitialized,
     SchemaIncompatible,
-    ScopeUnavailable,
+    ScopeUnavailable(ScopeCause),
     StorageBusy,
     RequestBudget,
     Internal,
+}
+
+/// The check behind a `ScopeUnavailable` answer: a closed set of causes, one per producer
+/// site, so a `scope-unavailable` response can name what could not be completed. Codes are
+/// keyed by the site, never by forwarding an inner reason.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(strum::EnumIter))]
+#[allow(
+    dead_code,
+    reason = "each platform constructs a different subset of the variants"
+)]
+pub(crate) enum ScopeCause {
+    /// The route has no state-directory origin.
+    OriginUnset,
+    /// The scoped passive observation could not be opened.
+    OpenScope,
+    /// The local Git configuration could not be observed.
+    GitConfigObserve,
+    /// The pack inventory changed during the read.
+    InventoryChanged,
+    /// The pack inventory could not be confirmed after the read.
+    InventoryConfirm,
+    /// The local Git configuration changed during the read.
+    GitConfigChanged,
+    /// The local Git configuration could not be confirmed after the read.
+    GitConfigConfirm,
+    /// Evidence storage reported its scope unavailable.
+    StorageScope,
+    /// Evidence storage was unavailable.
+    StorageUnavailable,
+    /// A prepared-row write reported its scope unavailable.
+    WriteScope,
+    /// The absence of a storage entry could not be verified.
+    AbsenceUnverified,
+    /// The passive scope guard could not be taken.
+    PassiveScope,
+    /// The scope guard changed across the commit-pair read.
+    PairGuardMoved,
+    /// The evidence database entry could not be retained.
+    DbRetain,
+    /// The shared-memory entry could not be retained.
+    ShmRetain,
+    /// The database could not be retained without writers.
+    DbExclusive,
+    /// The exclusively retained database identity differs.
+    DbIdentity,
+    /// The database header could not be read.
+    DbHeaderRead,
+    /// The database header is not in its cold state.
+    DbNotCold,
+    /// A sidecar file's state could not be established.
+    SidecarState,
+    /// The immutable planning reader could not be opened.
+    ImmutableOpen,
+    /// The opened database identity differs from the retained one.
+    OpenedIdentity,
+    /// The scope guard changed across the evidence read.
+    ReadGuardMoved,
+    /// The admitted heap budget is unavailable.
+    HeapUnavailable,
+    /// The passive storage handle is missing.
+    StorageMissing,
+    /// The read scope could not be armed.
+    ScopeArm,
+    /// The admitted heap is missing.
+    HeapMissing,
+    /// Passive reads are not supported on this target.
+    ReadUnsupported,
+    /// The isolated reader's guard was unavailable.
+    GuardUnavailable,
+    /// The isolated reader's pager input was unavailable.
+    PagerUnavailable,
+}
+
+#[allow(
+    dead_code,
+    reason = "the code is read only by the web route, which is feature-gated"
+)]
+impl ScopeCause {
+    /// A fixed kebab-case code for this cause.
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::OriginUnset => "origin-unset",
+            Self::OpenScope => "scope-open",
+            Self::GitConfigObserve => "git-config-observe",
+            Self::InventoryChanged => "inventory-changed",
+            Self::InventoryConfirm => "inventory-confirm",
+            Self::GitConfigChanged => "git-config-changed",
+            Self::GitConfigConfirm => "git-config-confirm",
+            Self::StorageScope => "storage-scope",
+            Self::StorageUnavailable => "storage-unavailable",
+            Self::WriteScope => "write-scope",
+            Self::AbsenceUnverified => "absence-unverified",
+            Self::PassiveScope => "scope-guard",
+            Self::PairGuardMoved => "pair-guard-moved",
+            Self::DbRetain => "db-retain",
+            Self::ShmRetain => "shm-retain",
+            Self::DbExclusive => "db-exclusive",
+            Self::DbIdentity => "db-identity-changed",
+            Self::DbHeaderRead => "db-header-read",
+            Self::DbNotCold => "db-not-cold",
+            Self::SidecarState => "sidecar-state",
+            Self::ImmutableOpen => "immutable-open",
+            Self::OpenedIdentity => "opened-identity",
+            Self::ReadGuardMoved => "read-guard-moved",
+            Self::HeapUnavailable => "heap-unavailable",
+            Self::StorageMissing => "storage-missing",
+            Self::ScopeArm => "scope-arm",
+            Self::HeapMissing => "heap-missing",
+            Self::ReadUnsupported => "read-unsupported",
+            Self::GuardUnavailable => "guard-unavailable",
+            Self::PagerUnavailable => "pager-unavailable",
+        }
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -67,8 +181,11 @@ impl From<EvidenceStorageError> for PassiveReadError {
             EvidenceStorageError::ForeignScope => Self::PairNotFound,
             EvidenceStorageError::Uninitialized => Self::Uninitialized,
             EvidenceStorageError::SchemaIncompatible => Self::SchemaIncompatible,
-            EvidenceStorageError::ScopeUnavailable | EvidenceStorageError::StorageUnavailable => {
-                Self::ScopeUnavailable
+            EvidenceStorageError::ScopeUnavailable => {
+                Self::ScopeUnavailable(ScopeCause::StorageScope)
+            }
+            EvidenceStorageError::StorageUnavailable => {
+                Self::ScopeUnavailable(ScopeCause::StorageUnavailable)
             }
             EvidenceStorageError::StorageBusy => Self::StorageBusy,
             EvidenceStorageError::PayloadOverBudget => Self::RequestBudget,
@@ -113,7 +230,7 @@ pub(crate) struct PassiveRead {
 fn prepared_error(error: WriteError) -> PassiveReadError {
     match error {
         WriteError::Storage(error) => error.into(),
-        WriteError::ScopeUnavailable => PassiveReadError::ScopeUnavailable,
+        WriteError::ScopeUnavailable => PassiveReadError::ScopeUnavailable(ScopeCause::WriteScope),
         WriteError::PayloadOverBudget => PassiveReadError::RequestBudget,
         _ => PassiveReadError::Internal,
     }
@@ -205,7 +322,9 @@ fn read_passive_snapshot(
 fn require_absent(observation: &Observation<'_>, paths: &[&str]) -> Result<(), PassiveReadError> {
     entries_absent(&observation.root, &observation.io, paths)
         .then_some(())
-        .ok_or(PassiveReadError::ScopeUnavailable)
+        .ok_or(PassiveReadError::ScopeUnavailable(
+            ScopeCause::AbsenceUnverified,
+        ))
 }
 
 #[cfg(windows)]
@@ -575,7 +694,7 @@ impl Observation<'_> {
         self.io
             .checkpoint()
             .map_err(|_| PassiveReadError::RequestBudget)?;
-        result.map_err(|_| PassiveReadError::ScopeUnavailable)
+        result.map_err(|_| PassiveReadError::ScopeUnavailable(ScopeCause::PassiveScope))
     }
 
     /// This seals the historical pair to the same admitted repository as its Git
@@ -590,7 +709,9 @@ impl Observation<'_> {
         let guard = self.passive_scope(layout, origin)?;
         let pair = self.observe_commit_pair(head, parent);
         if self.passive_scope(layout, origin)? != guard {
-            return Err(PassiveReadError::ScopeUnavailable);
+            return Err(PassiveReadError::ScopeUnavailable(
+                ScopeCause::PairGuardMoved,
+            ));
         }
         let pair = pair.map_err(|reason| match reason {
             "deadline" | "work-cap" | "memory-cap" | "pack-read-cap" | "inventory-entry-cap" => {
@@ -628,7 +749,7 @@ impl Observation<'_> {
                 ReadError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     PassiveReadError::Uninitialized
                 }
-                _ => PassiveReadError::ScopeUnavailable,
+                _ => PassiveReadError::ScopeUnavailable(ScopeCause::DbRetain),
             })?;
         let path = layout.state_subdir().join("ledger.db");
         let lease = match self.root.retain_database_entry(WAL, &self.io) {
@@ -636,7 +757,7 @@ impl Observation<'_> {
                 let shm = self
                     .root
                     .retain_database_entry(SHM, &self.io)
-                    .map_err(|_| PassiveReadError::ScopeUnavailable)?;
+                    .map_err(|_| PassiveReadError::ScopeUnavailable(ScopeCause::ShmRetain))?;
                 require_absent(self, &[JOURNAL])?;
                 SidecarLease::Live {
                     _wal: wal,
@@ -647,33 +768,35 @@ impl Observation<'_> {
                 let exclusive = self
                     .root
                     .retain_database_read_excluding_writers(DB, &self.io)
-                    .map_err(|_| PassiveReadError::ScopeUnavailable)?;
+                    .map_err(|_| PassiveReadError::ScopeUnavailable(ScopeCause::DbExclusive))?;
                 if exclusive.identity() != main.identity() {
-                    return Err(PassiveReadError::ScopeUnavailable);
+                    return Err(PassiveReadError::ScopeUnavailable(ScopeCause::DbIdentity));
                 }
                 require_absent(self, &[WAL, SHM, JOURNAL])?;
                 let (header, bytes) = exclusive
                     .database_header(&self.io)
-                    .map_err(|_| PassiveReadError::ScopeUnavailable)?;
+                    .map_err(|_| PassiveReadError::ScopeUnavailable(ScopeCause::DbHeaderRead))?;
                 if !cold_sqlite_header(&header, bytes) {
-                    return Err(PassiveReadError::ScopeUnavailable);
+                    return Err(PassiveReadError::ScopeUnavailable(ScopeCause::DbNotCold));
                 }
                 SidecarLease::Cold {
                     _exclusive: exclusive,
                 }
             }
-            _ => return Err(PassiveReadError::ScopeUnavailable),
+            _ => return Err(PassiveReadError::ScopeUnavailable(ScopeCause::SidecarState)),
         };
         let mut reader = match lease {
             SidecarLease::Live { .. } => EvidenceReader::open_existing(path.as_std_path())?,
             SidecarLease::Cold { .. } => EvidenceReader::from_immutable_connection(
                 open_immutable_planning_reader(path.as_std_path())
-                    .map_err(|_| PassiveReadError::ScopeUnavailable)?,
+                    .map_err(|_| PassiveReadError::ScopeUnavailable(ScopeCause::ImmutableOpen))?,
             )?,
         };
         let connection = reader.connection_mut();
         if opened_identity(connection).ok() != Some(main.identity()) {
-            return Err(PassiveReadError::ScopeUnavailable);
+            return Err(PassiveReadError::ScopeUnavailable(
+                ScopeCause::OpenedIdentity,
+            ));
         }
         let registered = worker.register(connection).map_err(|error| match error {
             crate::change_evidence::http_worker::WorkerError::Cancelled => {
@@ -688,7 +811,9 @@ impl Observation<'_> {
             require_absent(self, &[WAL, SHM, JOURNAL])?;
         }
         if self.passive_scope(layout, origin)? != guard {
-            return Err(PassiveReadError::ScopeUnavailable);
+            return Err(PassiveReadError::ScopeUnavailable(
+                ScopeCause::ReadGuardMoved,
+            ));
         }
         result.map_err(PassiveReadError::from)
     }
@@ -708,8 +833,9 @@ impl Observation<'_> {
     ) -> Result<PassiveRead, PassiveReadError> {
         use super::isolated_passive::{SNAPSHOTS_PER_REQUEST, observe};
         use super::linux_capture::LinuxReadScope;
-        let bytes = crate::change_evidence::passive_startup::admitted_heap_bytes()
-            .ok_or(PassiveReadError::ScopeUnavailable)?;
+        let bytes = crate::change_evidence::passive_startup::admitted_heap_bytes().ok_or(
+            PassiveReadError::ScopeUnavailable(ScopeCause::HeapUnavailable),
+        )?;
         let guard = self.passive_scope(layout, origin)?;
         if selected.as_ref().is_some_and(|s| s.proof.guard != guard) {
             return Err(PassiveReadError::PairNotFound);
@@ -717,7 +843,9 @@ impl Observation<'_> {
         let storage = self
             .passive_storage
             .as_mut()
-            .ok_or(PassiveReadError::ScopeUnavailable)?;
+            .ok_or(PassiveReadError::ScopeUnavailable(
+                ScopeCause::StorageMissing,
+            ))?;
         // Allocation work is cumulative across the two snapshots. Live
         // allocation stays bounded by one slice and the shared memory budget.
         let request_credit = bytes
@@ -742,7 +870,7 @@ impl Observation<'_> {
             LinuxReadScope::arm(root, proc_fd, &mut storage.work, &self.io).map_err(|reason| {
                 match reason {
                     "deadline" | "work-cap" | "memory-cap" => PassiveReadError::RequestBudget,
-                    _ => PassiveReadError::ScopeUnavailable,
+                    _ => PassiveReadError::ScopeUnavailable(ScopeCause::ScopeArm),
                 }
             })?;
         let result = observe(
@@ -752,7 +880,7 @@ impl Observation<'_> {
             storage
                 .heap
                 .as_ref()
-                .ok_or(PassiveReadError::ScopeUnavailable)?,
+                .ok_or(PassiveReadError::ScopeUnavailable(ScopeCause::HeapMissing))?,
             worker,
             |connection| {
                 read_passive_snapshot(connection, &guard, selected).map_err(PassiveReadError::from)
@@ -765,7 +893,9 @@ impl Observation<'_> {
             storage.heap_credit = Some(remaining - spent);
         }
         if self.passive_scope(layout, origin)? != guard {
-            return Err(PassiveReadError::ScopeUnavailable);
+            return Err(PassiveReadError::ScopeUnavailable(
+                ScopeCause::ReadGuardMoved,
+            ));
         }
         Ok(result)
     }
@@ -786,7 +916,9 @@ impl Observation<'_> {
         _: &WorkerContext,
         _: Option<PassiveSelection<'_>>,
     ) -> Result<PassiveRead, PassiveReadError> {
-        Err(PassiveReadError::ScopeUnavailable)
+        Err(PassiveReadError::ScopeUnavailable(
+            ScopeCause::ReadUnsupported,
+        ))
     }
 }
 
@@ -840,5 +972,97 @@ pub(crate) fn prove_live_checkout(
         Ok(())
     } else {
         Err(BaselineVerdict::LiveProofUnavailable)
+    }
+}
+
+#[cfg(test)]
+mod scope_cause_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use strum::IntoEnumIterator;
+
+    /// The variant count of the 0629 site table, written by hand (not taken from the
+    /// iterator), so an added or dropped variant is a visible change here.
+    const RECORDED_VARIANTS: usize = 30;
+
+    /// The expected code of every variant; no wildcard arm, so a new variant without a row
+    /// does not compile.
+    fn expected(cause: ScopeCause) -> &'static str {
+        match cause {
+            ScopeCause::OriginUnset => "origin-unset",
+            ScopeCause::OpenScope => "scope-open",
+            ScopeCause::GitConfigObserve => "git-config-observe",
+            ScopeCause::InventoryChanged => "inventory-changed",
+            ScopeCause::InventoryConfirm => "inventory-confirm",
+            ScopeCause::GitConfigChanged => "git-config-changed",
+            ScopeCause::GitConfigConfirm => "git-config-confirm",
+            ScopeCause::StorageScope => "storage-scope",
+            ScopeCause::StorageUnavailable => "storage-unavailable",
+            ScopeCause::WriteScope => "write-scope",
+            ScopeCause::AbsenceUnverified => "absence-unverified",
+            ScopeCause::PassiveScope => "scope-guard",
+            ScopeCause::PairGuardMoved => "pair-guard-moved",
+            ScopeCause::DbRetain => "db-retain",
+            ScopeCause::ShmRetain => "shm-retain",
+            ScopeCause::DbExclusive => "db-exclusive",
+            ScopeCause::DbIdentity => "db-identity-changed",
+            ScopeCause::DbHeaderRead => "db-header-read",
+            ScopeCause::DbNotCold => "db-not-cold",
+            ScopeCause::SidecarState => "sidecar-state",
+            ScopeCause::ImmutableOpen => "immutable-open",
+            ScopeCause::OpenedIdentity => "opened-identity",
+            ScopeCause::ReadGuardMoved => "read-guard-moved",
+            ScopeCause::HeapUnavailable => "heap-unavailable",
+            ScopeCause::StorageMissing => "storage-missing",
+            ScopeCause::ScopeArm => "scope-arm",
+            ScopeCause::HeapMissing => "heap-missing",
+            ScopeCause::ReadUnsupported => "read-unsupported",
+            ScopeCause::GuardUnavailable => "guard-unavailable",
+            ScopeCause::PagerUnavailable => "pager-unavailable",
+        }
+    }
+
+    fn code_shape_ok(code: &str) -> bool {
+        let mut chars = code.chars();
+        code.len() <= 40
+            && chars.next().is_some_and(|first| first.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    }
+
+    #[test]
+    fn every_variant_has_its_expected_code() {
+        let mut seen = HashSet::new();
+        for cause in ScopeCause::iter() {
+            let code = cause.code();
+            assert_eq!(code, expected(cause), "{cause:?}");
+            assert!(
+                code_shape_ok(code),
+                "{cause:?} code {code:?} is not kebab-case <= 40"
+            );
+            seen.insert(code);
+        }
+        assert_eq!(ScopeCause::iter().count(), RECORDED_VARIANTS);
+        assert_eq!(seen.len(), RECORDED_VARIANTS, "codes are not unique");
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn storage_and_write_errors_keep_their_scope_causes() {
+        assert_eq!(
+            PassiveReadError::from(EvidenceStorageError::ScopeUnavailable),
+            PassiveReadError::ScopeUnavailable(ScopeCause::StorageScope)
+        );
+        assert_eq!(
+            PassiveReadError::from(EvidenceStorageError::StorageUnavailable),
+            PassiveReadError::ScopeUnavailable(ScopeCause::StorageUnavailable)
+        );
+        assert_eq!(
+            PassiveReadError::from(EvidenceStorageError::StorageBusy),
+            PassiveReadError::StorageBusy
+        );
+        assert_eq!(
+            prepared_error(WriteError::ScopeUnavailable),
+            PassiveReadError::ScopeUnavailable(ScopeCause::WriteScope)
+        );
     }
 }

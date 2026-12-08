@@ -6,6 +6,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Release preflight requires a tag ref (0629):** the release workflow's first preflight step now refuses a run whose ref is not a tag; tag pushes and re-runs with `--ref vX.Y.Z` are unchanged.
+- **Change-evidence 503 cause (0629):** a 503 scope-unavailable from the change-evidence route now includes an additive causeCode naming the check that could not be completed; reasonCode is unchanged.
+
+### Fixed
+
+- **Default config template (0629):** on Unix the default config template is treated as host-controlled only when it is opened through directories outside the repository, decided from the opened handles and from repository roots bound when they are classified (a root confirmed absent is skipped, and a root found twice is bound once). A template that is refused, or whose repository root exists but cannot be resolved or bound, is still read, as repository config. A regular file, or a directory that is not a repository root, renamed into the accepted template path during the open is not detected and can keep host trust; a directory that is a repository root is still refused.
+
 ## [0.2.20] - 2026-12-07
 
 ### Added
