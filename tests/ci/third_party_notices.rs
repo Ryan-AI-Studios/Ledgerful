@@ -200,7 +200,6 @@ fn third_party_notices_have_no_unexplained_placeholder_copyright() {
 }
 
 #[test]
-#[ignore = "stale after any Cargo.lock change or version bump (the ledgerful row); run it after regenerating THIRD_PARTY_NOTICES (0625, 0630)"]
 fn third_party_notices_rows_exist_in_cargo_lock() {
     let notices = read(&repo_root().join("THIRD_PARTY_NOTICES"));
     let entries = notice_entries(&notices);
