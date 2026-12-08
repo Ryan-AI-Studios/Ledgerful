@@ -242,6 +242,11 @@ pub(crate) fn incremental_index_with(
 ) -> Result<super::IndexStats> {
     indexer.content_cache.clear();
     let start = Instant::now();
+    // 0628: the database snapshot comes first. A row that another writer
+    // (`watch`) adds or re-indexes after this point differs from its snapshot
+    // (or has none), so the revalidation in `remove_deleted_files` skips it even
+    // when discovery below no longer sees the file.
+    let existing_files = load_existing_files(&indexer.storage)?;
     let current_files = super::discovery::discover_files(indexer)?;
     #[cfg(test)]
     AFTER_DISCOVERY.with(|hook| {
@@ -249,8 +254,6 @@ pub(crate) fn incremental_index_with(
             hook();
         }
     });
-
-    let existing_files = load_existing_files(&indexer.storage)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
 
