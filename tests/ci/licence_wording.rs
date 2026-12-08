@@ -164,36 +164,38 @@ fn scan_reads_the_engine_sources() {
     );
 }
 
-/// The required `fmt` CI job runs a `git grep` twin of this guard so docs-only
-/// pull requests (which skip the Rust suites) are still checked. Keep the two
-/// in step: same roots, same exclusion, no ALLOWED entries the twin lacks.
+/// The required `fmt` CI job runs the same classifier as this test
+/// (`scripts/check-licence-wording.mjs`), so docs-only pull requests (which
+/// skip the Rust suites) are still checked and a late-NUL file cannot be
+/// prose for one guard and binary for the other.
 #[test]
-fn ci_fmt_job_runs_the_wording_twin_with_the_same_scope() {
+fn ci_fmt_job_runs_the_shared_licence_wording_guard() {
     let ci = include_str!("../../.github/workflows/ci.yml");
     let step = ci
         .lines()
-        .find(|line| line.contains("git grep") && line.contains("open[- ]source"))
-        .unwrap_or_else(|| panic!("ci.yml has no licence-wording git grep step"));
+        .find(|line| line.contains("node scripts/check-licence-wording.mjs"))
+        .unwrap_or_else(|| panic!("ci.yml has no shared licence-wording guard step"));
+    assert!(
+        step.trim_start().starts_with("run:"),
+        "the shared licence-wording guard must be the step's command: {step}"
+    );
+    let guard = include_str!("../../scripts/check-licence-wording.mjs");
     for root in ROOTS {
         assert!(
-            step.split_whitespace().any(|word| word == *root),
-            "ci.yml wording step does not scan `{root}`"
+            guard.contains(&format!("\"{root}\"")),
+            "scripts/check-licence-wording.mjs does not scan `{root}`"
         );
     }
     for (path, _) in EXCLUDED {
         assert!(
-            step.contains(&format!(":(exclude){path}")),
-            "ci.yml wording step does not exclude `{path}`"
+            guard.contains(&format!("\"{path}\"")),
+            "scripts/check-licence-wording.mjs does not exclude `{path}`"
         );
     }
-    assert!(
-        ALLOWED
-            .iter()
-            .all(|(path, _)| step.contains(&format!(":(exclude){path}"))),
-        "every ALLOWED path needs a matching `:(exclude)<path>` in the ci.yml wording step"
-    );
-    assert!(
-        step.contains(" -I "),
-        "the ci.yml step must skip binary files (-I)"
-    );
+    for (path, _) in ALLOWED {
+        assert!(
+            guard.contains(&format!("\"{path}\"")),
+            "scripts/check-licence-wording.mjs does not carry ALLOWED path `{path}`"
+        );
+    }
 }
