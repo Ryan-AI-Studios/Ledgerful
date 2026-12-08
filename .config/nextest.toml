@@ -66,3 +66,14 @@ filter = 'test(/^$/)'
 [[profile.slow.overrides]]
 test-group = "serial"
 filter = 'test(/^$/)'
+
+# 0628 TEMPORARY (reverted before the final head): show the output of the
+# record-only tests in the hosted logs.
+[[profile.ci.overrides]]
+filter = 'test(=state::cozo::migration_tests::backend_open_of_an_existing_store_is_byte_neutral) | test(=state::cozo::migration_tests::v2_to_v3_collision_across_chunks_keeps_the_greatest_row)'
+success-output = "immediate"
+
+[[profile.slow.overrides]]
+filter = 'test(=state::cozo::migration_tests::v2_to_v3_scale_probe__slow)'
+success-output = "immediate"
+retries = 0
