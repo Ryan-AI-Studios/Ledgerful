@@ -1,0 +1,458 @@
+//! 0628: the incremental deletion phase is one transaction (fault-injection tests).
+//!
+//! Every fixture is generated in a `tempfile` directory; nothing here opens a
+//! real `.ledgerful`. The fault is a connection-local `TEMP` trigger that
+//! raises inside the statement it guards, so these tests need no production
+//! seam and run unchanged on the code before and after the fix. A fault is not
+//! a process kill: these tests prove the deletion writes are one
+//! all-or-nothing unit and that the state survives a reopen; crash recovery of
+//! the journal is SQLite's guarantee.
+
+use super::*;
+use crate::config::model::Config;
+use crate::index::bindings::FileBinding;
+use camino::Utf8PathBuf;
+use rusqlite::Connection;
+use rusqlite::types::Value;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::Duration;
+
+const FAULT: &str = "zz_fault_0628";
+
+// ---- helpers -------------------------------------------------------------------
+
+/// On-disk ledger in its own tempdir (`StorageManager::init`: WAL, foreign keys on).
+fn disk_indexer(repo: &Path, db_dir: &Path) -> ProjectIndexer {
+    let storage = StorageManager::init(&db_dir.join("ledger.db")).expect("storage");
+    let root = Utf8PathBuf::from_path_buf(repo.to_path_buf()).expect("utf8 repo");
+    ProjectIndexer::new(storage, root, Config::default())
+}
+
+fn write(repo: &Path, rel: &str, body: &str) {
+    let full = repo.join(rel);
+    std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+    std::fs::write(full, body).expect("write");
+}
+
+fn foreign_keys(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .expect("PRAGMA foreign_keys")
+}
+
+fn body(name: &str) -> String {
+    format!(
+        "pub fn {name}_one() -> u32 {{\n    1\n}}\n\npub fn {name}_two() -> u32 {{\n    2\n}}\n"
+    )
+}
+
+/// A three-file repo, fully indexed, with dependents seeded on `seeded` files.
+fn fixture(seeded: &[&str]) -> (tempfile::TempDir, tempfile::TempDir, ProjectIndexer) {
+    let repo = tempfile::tempdir().expect("repo");
+    write(repo.path(), "src/a.rs", &body("a"));
+    write(repo.path(), "src/b.rs", &body("b"));
+    write(repo.path(), "src/c.rs", &body("c"));
+    let db = tempfile::tempdir().expect("db");
+    let mut indexer = disk_indexer(repo.path(), db.path());
+    full_index(&mut indexer).expect("full index");
+    for path in seeded {
+        seed_dependents(&indexer, path);
+    }
+    assert_eq!(
+        foreign_keys(indexer.storage.get_connection()),
+        1,
+        "the indexer connection runs with foreign keys on"
+    );
+    (repo, db, indexer)
+}
+
+fn file_id(indexer: &ProjectIndexer, path: &str) -> i64 {
+    indexer
+        .storage
+        .get_connection()
+        .query_row(
+            "SELECT id FROM project_files WHERE file_path = ?1",
+            [path],
+            |r| r.get(0),
+        )
+        .expect("file id")
+}
+
+/// Seeds `api_routes`, `test_mapping` and `file_bindings` rows tied to the file
+/// at `path` (its own symbol and file id, never `LIMIT 1` over the table).
+fn seed_dependents(indexer: &ProjectIndexer, path: &str) {
+    let conn = indexer.storage.get_connection();
+    let file = file_id(indexer, path);
+    let sym: i64 = conn
+        .query_row(
+            "SELECT id FROM project_symbols WHERE file_id = ?1 ORDER BY id LIMIT 1",
+            [file],
+            |r| r.get(0),
+        )
+        .expect("a symbol of the seeded file");
+    conn.execute(
+        "INSERT INTO api_routes (method, path_pattern, handler_symbol_id, handler_file_id, framework, last_indexed_at) \
+         VALUES ('GET', '/x', ?1, ?2, 'axum', 'now')",
+        [sym, file],
+    )
+    .expect("api route");
+    conn.execute(
+        "INSERT INTO test_mapping (test_symbol_id, test_file_id, tested_file_id, last_indexed_at) VALUES (?1, ?2, ?2, 'now')",
+        [sym, file],
+    )
+    .expect("test mapping");
+    row_helpers::replace_file_bindings(
+        conn,
+        file,
+        &[FileBinding {
+            bound_name: "HashMap".to_string(),
+            source_path: "std::collections::HashMap".to_string(),
+            binding_kind: "use".to_string(),
+            is_enumerable: true,
+            is_local: false,
+        }],
+    )
+    .expect("file binding");
+}
+
+/// Count of `api_routes`, `test_mapping` and `file_bindings` rows tied to `path`.
+fn dependent_rows(indexer: &ProjectIndexer, path: &str) -> i64 {
+    let conn = indexer.storage.get_connection();
+    let id = file_id(indexer, path);
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [id], |r| r.get(0)).expect("count") };
+    count("SELECT COUNT(*) FROM api_routes WHERE handler_file_id = ?1")
+        + count("SELECT COUNT(*) FROM test_mapping WHERE test_file_id = ?1 OR tested_file_id = ?1")
+        + count("SELECT COUNT(*) FROM file_bindings WHERE file_id = ?1")
+}
+
+fn row_cells(r: &rusqlite::Row<'_>, columns: usize, tag: &str) -> rusqlite::Result<String> {
+    let mut cells: Vec<Value> = Vec::with_capacity(columns);
+    for i in 0..columns {
+        cells.push(r.get::<_, Value>(i)?);
+    }
+    Ok(format!("{tag} {cells:?}"))
+}
+
+fn render_rows(conn: &Connection, sql: &str, param: Option<i64>, tag: &str) -> Vec<String> {
+    let mut stmt = conn.prepare(sql).expect("prepare dump");
+    let columns = stmt.column_count();
+    match param {
+        Some(p) => stmt
+            .query_map([p], |r| row_cells(r, columns, tag))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows"),
+        None => stmt
+            .query_map([], |r| row_cells(r, columns, tag))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows"),
+    }
+}
+
+/// Full row contents of every table `full_index` clears, each table's rows
+/// rendered and sorted in Rust (no `ORDER BY` assumption).
+fn dump_tables(indexer: &ProjectIndexer) -> Vec<(&'static str, Vec<String>)> {
+    let conn = indexer.storage.get_connection();
+    CLEARED_BY_FULL_INDEX
+        .iter()
+        .map(|table| {
+            let mut rows = render_rows(conn, &format!("SELECT * FROM {table}"), None, table);
+            rows.sort();
+            (*table, rows)
+        })
+        .collect()
+}
+
+/// Full rows of the symbols and seeded dependents tied to one file id, sorted.
+fn rows_of_file(indexer: &ProjectIndexer, file: i64) -> Vec<String> {
+    let conn = indexer.storage.get_connection();
+    let mut out = Vec::new();
+    for (tag, sql) in [
+        (
+            "project_symbols",
+            "SELECT * FROM project_symbols WHERE file_id = ?1",
+        ),
+        (
+            "api_routes",
+            "SELECT * FROM api_routes WHERE handler_file_id = ?1",
+        ),
+        (
+            "test_mapping",
+            "SELECT * FROM test_mapping WHERE test_file_id = ?1 OR tested_file_id = ?1",
+        ),
+        (
+            "file_bindings",
+            "SELECT * FROM file_bindings WHERE file_id = ?1",
+        ),
+    ] {
+        out.extend(render_rows(conn, sql, Some(file), tag));
+    }
+    out.sort();
+    out
+}
+
+fn status_of(indexer: &ProjectIndexer, path: &str) -> String {
+    indexer
+        .storage
+        .get_connection()
+        .query_row(
+            "SELECT parse_status FROM project_files WHERE file_path = ?1",
+            [path],
+            |r| r.get(0),
+        )
+        .expect("status")
+}
+
+type Inventory = (
+    BTreeSet<(String, String, Option<String>)>,
+    BTreeSet<(String, String, String, Option<i64>)>,
+);
+
+/// Semantic inventory (no ids, no timestamps), as `lifecycle.rs` tests use.
+fn inventory(indexer: &ProjectIndexer) -> Inventory {
+    let conn = indexer.storage.get_connection();
+    let mut stmt = conn
+        .prepare("SELECT file_path, parse_status, content_hash FROM project_files WHERE parse_status != 'DELETED'")
+        .expect("files");
+    let files = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("files")
+        .collect::<Result<_, _>>()
+        .expect("files");
+    let mut stmt = conn
+        .prepare(
+            "SELECT pf.file_path, ps.qualified_name, ps.symbol_kind, ps.line_start \
+             FROM project_symbols ps JOIN project_files pf ON pf.id = ps.file_id",
+        )
+        .expect("symbols");
+    let symbols = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .expect("symbols")
+        .collect::<Result<_, _>>()
+        .expect("symbols");
+    (files, symbols)
+}
+
+fn clean_inventory(repo: &Path) -> Inventory {
+    let db = tempfile::tempdir().expect("db");
+    let mut indexer = disk_indexer(repo, db.path());
+    full_index(&mut indexer).expect("clean build");
+    inventory(&indexer)
+}
+
+fn file_symbols(indexer: &ProjectIndexer, path: &str) -> BTreeSet<(String, String, Option<i64>)> {
+    inventory(indexer)
+        .1
+        .into_iter()
+        .filter(|(p, ..)| p == path)
+        .map(|(_, name, kind, line)| (name, kind, line))
+        .collect()
+}
+
+fn install_fault(indexer: &ProjectIndexer, trigger_sql: &str) {
+    indexer
+        .storage
+        .get_connection()
+        .execute_batch(trigger_sql)
+        .expect("install TEMP trigger");
+}
+
+fn fault_text<T: std::fmt::Debug>(id: &str, result: &Result<T>) -> String {
+    match result {
+        Ok(v) => panic!("{id}: the run must fail on the injected fault, it returned Ok({v:?})"),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+fn tombstone_fault(extra: &str) -> String {
+    format!(
+        "CREATE TEMP TRIGGER zz_f1 BEFORE UPDATE ON main.project_files \
+         WHEN NEW.parse_status = 'DELETED'{extra} BEGIN SELECT RAISE(ABORT, '{FAULT}'); END;"
+    )
+}
+
+// ---- tests (C1: red on the unfixed code except D3 and D7) -------------------------
+
+#[test]
+fn d1a_fault_at_tombstone_leaves_state_unchanged() {
+    let (repo, _db, mut indexer) = fixture(&["src/a.rs", "src/b.rs"]);
+    let s0 = dump_tables(&indexer);
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    install_fault(&indexer, &tombstone_fault(""));
+    let result = incremental_index(&mut indexer);
+    assert!(result.is_err(), "d1a: the run must fail");
+    let text = fault_text("d1a", &result);
+    assert!(
+        text.contains(FAULT),
+        "d1a: the failure must be the injected fault, got: {text}"
+    );
+    assert!(
+        dump_tables(&indexer) == s0,
+        "d1a: state after the fault must equal S0"
+    );
+}
+
+#[test]
+fn d1b_restored_file_after_reopen_has_its_symbols() {
+    let (repo, db, mut indexer) = fixture(&["src/a.rs", "src/b.rs"]);
+    let before = file_symbols(&indexer, "src/b.rs");
+    assert!(!before.is_empty(), "d1b: the fixture file has symbols");
+    let bytes = std::fs::read(repo.path().join("src/b.rs")).expect("read b");
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    install_fault(&indexer, &tombstone_fault(""));
+    let result = incremental_index(&mut indexer);
+    assert!(result.is_err(), "d1b: the run must fail");
+    let text = fault_text("d1b", &result);
+    assert!(
+        text.contains(FAULT),
+        "d1b: the failure must be the injected fault, got: {text}"
+    );
+    drop(indexer);
+
+    let mut reopened = disk_indexer(repo.path(), db.path());
+    std::fs::write(repo.path().join("src/b.rs"), &bytes).expect("restore b");
+    incremental_index(&mut reopened).expect("incremental after restore");
+    assert_eq!(
+        file_symbols(&reopened, "src/b.rs"),
+        before,
+        "d1b: restored file must have its S0 symbols"
+    );
+    assert!(
+        inventory(&reopened) == clean_inventory(repo.path()),
+        "d1b: inventory must equal a clean build"
+    );
+}
+
+#[test]
+fn d2_fault_between_dependent_deletes_leaves_state_unchanged() {
+    let (repo, _db, mut indexer) = fixture(&["src/a.rs", "src/b.rs"]);
+    assert!(
+        dependent_rows(&indexer, "src/b.rs") > 0,
+        "d2: the deleted file must have dependents before the fault"
+    );
+    let s0 = dump_tables(&indexer);
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    install_fault(
+        &indexer,
+        &format!(
+            "CREATE TEMP TRIGGER zz_f2 BEFORE DELETE ON main.project_symbols \
+             BEGIN SELECT RAISE(ABORT, '{FAULT}'); END;"
+        ),
+    );
+    let result = incremental_index(&mut indexer);
+    assert!(result.is_err(), "d2: the run must fail");
+    let text = fault_text("d2", &result);
+    assert!(
+        text.contains(FAULT),
+        "d2: the failure must be the injected fault, got: {text}"
+    );
+    assert!(
+        dump_tables(&indexer) == s0,
+        "d2: state after the mid-sequence fault must equal S0"
+    );
+}
+
+#[test]
+fn d3_unfaulted_delete_tombstones_and_removes_rows() {
+    let (repo, _db, mut indexer) = fixture(&["src/a.rs", "src/b.rs"]);
+    assert!(
+        dependent_rows(&indexer, "src/b.rs") > 0,
+        "d3: the deleted file must have dependents"
+    );
+    let b_id = file_id(&indexer, "src/b.rs");
+    let a_id = file_id(&indexer, "src/a.rs");
+    let sibling_before = rows_of_file(&indexer, a_id);
+    assert!(!sibling_before.is_empty(), "d3: the sibling has rows");
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    incremental_index(&mut indexer).expect("incremental");
+    assert_eq!(
+        status_of(&indexer, "src/b.rs"),
+        "DELETED",
+        "d3: the row is tombstoned"
+    );
+    assert!(
+        rows_of_file(&indexer, b_id).is_empty(),
+        "d3: symbols and dependents of the deleted file are gone"
+    );
+    assert!(
+        rows_of_file(&indexer, a_id) == sibling_before,
+        "d3: the sibling's rows are untouched"
+    );
+}
+
+#[test]
+fn d4_fault_on_second_deleted_file_leaves_both_unchanged() {
+    let (repo, _db, mut indexer) = fixture(&["src/a.rs", "src/b.rs", "src/c.rs"]);
+    let s0 = dump_tables(&indexer);
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    std::fs::remove_file(repo.path().join("src/c.rs")).expect("delete c");
+    install_fault(
+        &indexer,
+        &tombstone_fault(" AND NEW.file_path = 'src/c.rs'"),
+    );
+    let result = incremental_index(&mut indexer);
+    assert!(result.is_err(), "d4: the run must fail");
+    let text = fault_text("d4", &result);
+    assert!(
+        text.contains(FAULT),
+        "d4: the failure must be the injected fault, got: {text}"
+    );
+    assert!(
+        dump_tables(&indexer) == s0,
+        "d4: both deleted files must be unchanged after the fault"
+    );
+}
+
+#[test]
+fn d7_writer_contention_fails_cleanly_and_recovers() {
+    let (repo, db, mut indexer) = fixture(&["src/a.rs", "src/b.rs"]);
+    assert!(
+        dependent_rows(&indexer, "src/b.rs") > 0,
+        "d7: the deleted file must have dependents"
+    );
+    let s0 = dump_tables(&indexer);
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    let blocker = Connection::open(db.path().join("ledger.db")).expect("blocker");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("blocker takes the write lock");
+    indexer
+        .storage
+        .get_connection()
+        .busy_timeout(Duration::ZERO)
+        .expect("busy timeout zero");
+    let result = incremental_index(&mut indexer);
+    assert!(
+        result.is_err(),
+        "d7: the run must fail while another writer holds the lock"
+    );
+    let text = fault_text("d7", &result).to_lowercase();
+    assert!(
+        text.contains("locked"),
+        "d7: contention must surface as a lock error, got: {text}"
+    );
+    assert!(
+        dump_tables(&indexer) == s0,
+        "d7: a refused run must change nothing"
+    );
+    blocker
+        .execute_batch("ROLLBACK;")
+        .expect("blocker rollback");
+    drop(blocker);
+    indexer
+        .storage
+        .get_connection()
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout restored");
+    incremental_index(&mut indexer).expect("d7: the run must succeed once the writer is gone");
+    assert_eq!(
+        status_of(&indexer, "src/b.rs"),
+        "DELETED",
+        "d7: the run must succeed once the writer is gone"
+    );
+    assert!(
+        file_symbols(&indexer, "src/b.rs").is_empty(),
+        "d7: the deleted file has no symbols"
+    );
+}

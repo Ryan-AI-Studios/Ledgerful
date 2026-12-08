@@ -2938,3 +2938,7 @@ mod tests {
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod history_tests;
+
+/// 0628: incremental deletion is one transaction (fault-injection tests).
+#[cfg(test)]
+mod delete_tests;
