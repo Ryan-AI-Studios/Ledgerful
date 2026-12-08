@@ -1296,7 +1296,7 @@ fn current_rss(system: &mut sysinfo::System, pid: sysinfo::Pid) -> u64 {
 fn probe_id(i: usize) -> (String, &'static str) {
     let k = i % 50;
     let first_half = i % 4 < 2;
-    match (first_half, i % 2 == 0) {
+    match (first_half, i.is_multiple_of(2)) {
         (true, true) => (format!("src/d{k}/f{i}.rs"), "file"),
         (true, false) => (format!("d{k}::f{i}"), "symbol"),
         (false, true) => (format!("util/d{k}/f{i}.rs"), "file"),
