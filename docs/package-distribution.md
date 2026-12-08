@@ -10,7 +10,7 @@ How Ledgerful reaches package managers. Distribution only — no engine runtime,
 | `cargo binstall --git …` | Engine-ready | `[package.metadata.binstall]` in `Cargo.toml`; uses release assets |
 | Homebrew tap | Live | Formula (CLI), not cask; tap-first (not homebrew-core); auto-bumped on each release |
 | Scoop bucket | Live | 64-bit portable `.zip` only; auto-bumped on each release |
-| winget (`Ledgerful.Ledgerful`) | <!-- lf-floor:P-13 -->Live at **0.2.19** (manifests 2026-12-07); GitHub **v0.2.20** published, index may lag.<!-- /lf-floor:P-13 --> | `winget install Ledgerful.Ledgerful`; `WINGET_TOKEN` is set; subsequent tags bump via SHA-pinned `winget-releaser` |
+| winget (`Ledgerful.Ledgerful`) | <!-- lf-floor:P-13 -->Live at **0.2.20** (manifests 2026-12-08); GitHub **v0.2.20** published, index may lag.<!-- /lf-floor:P-13 --> | `winget install Ledgerful.Ledgerful`; `WINGET_TOKEN` is set; subsequent tags bump via SHA-pinned `winget-releaser` |
 | npm (`@ledgerful/mcp-server`) | Live | Independent wrapper version line; engine pin `ledgerfulEngineTag` (downloads release binary on install) |
 | crates.io `cargo install ledgerful` | **Not pursued** for distribution | Heavy native graph; prebuilt path preferred |
 
@@ -255,7 +255,7 @@ On each release, job `bump-manifests` (after `publish`):
 
 **Invariant:** the bump script reads hashes **only** from published `.sha256` files. It never recomputes hashes from archives.
 
-`WINGET_TOKEN` **is set**; `winget-releaser` opens version PRs on subsequent tags. If the secret is unset, the job notices (`::notice::` + step summary) and skips — that is a failure mode, not the current ops story. Package `Ledgerful.Ledgerful` is <!-- lf-floor:P-191 -->live on winget at **0.2.19** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, 2026-12-07). GitHub Release **v0.2.20** is published; do not claim winget 0.2.20 until that directory exists.<!-- /lf-floor:P-191 -->
+`WINGET_TOKEN` **is set**; `winget-releaser` opens version PRs on subsequent tags. If the secret is unset, the job notices (`::notice::` + step summary) and skips — that is a failure mode, not the current ops story. Package `Ledgerful.Ledgerful` is <!-- lf-floor:P-191 -->live on winget at **0.2.20** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, 2026-12-08). GitHub Release **v0.2.20** is published;<!-- /lf-floor:P-191 -->
 
 ### Local / CI fixture test
 
@@ -283,10 +283,10 @@ bash scripts/test-refresh-distribution-floors.sh
 
 ## winget
 
-- Identifier: `Ledgerful.Ledgerful` (accepted 2026-07-30; <!-- lf-floor:P-215 -->live on winget at **0.2.19**, manifests 2026-12-07<!-- /lf-floor:P-215 -->)
+- Identifier: `Ledgerful.Ledgerful` (accepted 2026-07-30; <!-- lf-floor:P-215 -->live on winget at **0.2.20**, manifests 2026-12-08<!-- /lf-floor:P-215 -->)
 - Install: `winget install Ledgerful.Ledgerful`
 - Prerequisite: the 0.2.17, 0.2.18 and 0.2.19 manifests declare `Microsoft.VCRedist.2015+.x64` as a package dependency, so `winget install` pulls the Visual C++ 2015+ x64 runtime. This is a property of the indexed winget package, not a claim about the portable ZIP.
-- Note: <!-- lf-floor:P-217 -->community index **0.2.19**. GitHub Release **v0.2.20** published 2026-12-07; do not claim 0.2.20 live until that directory exists.<!-- /lf-floor:P-217 --> History: 0.2.12 was [#430322](https://github.com/microsoft/winget-pkgs/pull/430322) **merged** 2026-09-06; 0.2.11 was [#423248](https://github.com/microsoft/winget-pkgs/pull/423248) merged 2026-08-26; leftover [#415913](https://github.com/microsoft/winget-pkgs/pull/415913) (0.2.8) **merged**; [#416853](https://github.com/microsoft/winget-pkgs/pull/416853) (0.2.9) **closed-superseded**. The community index can lag a merge by minutes–hours; do not invent a `winget search` result.
+- Note: <!-- lf-floor:P-217 -->community index **0.2.20**. GitHub Release **v0.2.20** published 2026-12-08;<!-- /lf-floor:P-217 --> History: 0.2.12 was [#430322](https://github.com/microsoft/winget-pkgs/pull/430322) **merged** 2026-09-06; 0.2.11 was [#423248](https://github.com/microsoft/winget-pkgs/pull/423248) merged 2026-08-26; leftover [#415913](https://github.com/microsoft/winget-pkgs/pull/415913) (0.2.8) **merged**; [#416853](https://github.com/microsoft/winget-pkgs/pull/416853) (0.2.9) **closed-superseded**. The community index can lag a merge by minutes–hours; do not invent a `winget search` result.
 - Action: `vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54` (tag v2, SHA-pinned)
 - Installer regex: portable `ledgerful-x86_64-pc-windows-msvc.zip`
 - Secret: `WINGET_TOKEN` (PAT that can open PRs against `microsoft/winget-pkgs` via fork) — **is set**. Upstream README at the pinned SHA says a classic PAT needs `public_repo` and `workflow` for fork sync of workflow files. Without `workflow`, sync can fail with `UpdateRef`, and the fork is synced by hand. This sentence does not claim the live secret's scopes.
