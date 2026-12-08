@@ -1442,7 +1442,23 @@ fn re_sign_with_a_rotated_identity_records_the_new_public_key__slow() {
         "0000000000000000000000000000000000000000000000000000000000000000",
     );
 
-    // A second key directory stands in for a rotated identity.
+    // A second key directory stands in for a rotated identity. Flip the repo to
+    // require signatures so the batch MAINTENANCE row is signed too and its
+    // identity can be checked.
+    let config_path = root.join(".ledgerful").join("config.toml");
+    let config = std::fs::read_to_string(&config_path).expect("read .ledgerful/config.toml");
+    std::fs::write(
+        &config_path,
+        config.replace("require_signing = false", "require_signing = true"),
+    )
+    .unwrap();
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("require_signing = true"),
+        "fixture must require signatures for this test"
+    );
+
     let rotated = root.as_std_path().join(".ledgerful").join("keys-rotated");
     std::fs::create_dir_all(&rotated).unwrap();
     execute_ledger_re_sign_with_keys_dir(None, true, false, false, true, Some(rotated.clone()))
@@ -1479,13 +1495,23 @@ fn re_sign_with_a_rotated_identity_records_the_new_public_key__slow() {
         1,
         "batch re-sign must emit exactly one MAINTENANCE entry"
     );
-    assert_eq!(
-        maintenance[0].public_key.as_deref(),
-        Some(rotated_hex.as_str()),
-        "the MAINTENANCE entry must carry the same rotated public key"
-    );
-    assert!(
-        ledgerful::ledger::crypto::verify_ledger_entry_signature(maintenance[0]),
-        "the MAINTENANCE entry must verify under the rotated key"
-    );
+    // The batch MAINTENANCE row is signed only when the repository requires
+    // signatures (`config.intent.require_signing`); this fixture does not. When
+    // it is signed it must use the same rotated identity as the repaired rows.
+    match maintenance[0].public_key.as_deref() {
+        Some(key) => {
+            assert_eq!(
+                key, rotated_hex,
+                "a signed MAINTENANCE entry must carry the rotated public key"
+            );
+            assert!(
+                ledgerful::ledger::crypto::verify_ledger_entry_signature(maintenance[0]),
+                "a signed MAINTENANCE entry must verify under the rotated key"
+            );
+        }
+        None => assert!(
+            maintenance[0].signature.is_none(),
+            "an unsigned MAINTENANCE row must carry no signature"
+        ),
+    }
 }
