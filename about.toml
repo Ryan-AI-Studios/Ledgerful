@@ -1,19 +1,33 @@
 # cargo-about configuration for THIRD_PARTY_NOTICES (pinned tool: cargo-about 0.9.2).
 #
-# Recipe (track 0625). THIRD_PARTY_NOTICES is only ever produced by these steps,
-# run from the repository root:
+# Recipe (tracks 0625 and 0630). THIRD_PARTY_NOTICES is only ever produced by these
+# steps, run from the repository root:
 #
 #   cargo fetch --locked     # network; only when the local registry cache is incomplete
-#   cargo about generate --frozen --fail --all-features about.hbs -o THIRD_PARTY_NOTICES
+#   cargo about generate --locked --fail --all-features about.hbs -o THIRD_PARTY_NOTICES
 #   node scripts/append-vis-network-notice.mjs
 #
 # - about.hbs is the unmodified template from `cargo about init` (0.9.2).
 # - --all-features matches the release build (release.yml builds with --all-features).
 # - --fail makes generation exit non-zero when a crate's licence cannot be resolved.
+# - --locked, not --frozen: the [[<crate>.clarify.git]] entries below fetch the upstream
+#   LICENSE from raw.githubusercontent.com, so regeneration needs the network. Under
+#   --frozen or --offline, or when a fetched file no longer matches its checksum,
+#   cargo-about only logs a warning, exits 0 and falls back to the generic licence text
+#   with its placeholder copyright line; --fail does not catch that. The guard
+#   third_party_notices_have_no_unexplained_placeholder_copyright in
+#   tests/ci/third_party_notices.rs does.
 # - The last step inserts the hand-maintained section for the vis-network
 #   JavaScript file the binary embeds (third_party/vis-network/NOTICES-SECTION.html);
 #   it is not a Cargo crate, so cargo-about cannot list it.
-# - Check afterwards: cargo nextest run --test ci --run-ignored only -E 'test(/third_party_notices/)'
+# - Residual placeholders: block2, objc2, objc2-encode, objc2-foundation, quadrature and
+#   rsqlite-vfs still show the generic copyright line, because their upstream publishes no
+#   copyright line that cargo-about can reach. RESIDUAL in tests/ci/third_party_notices.rs
+#   is the single list of the reasons.
+# - Check afterwards (the placeholder and vis-network tests run in every CI test job):
+#     cargo nextest run --test ci -E 'test(/third_party_notices/)'
+#   and the ignored rows test, which goes stale at every lock change:
+#     cargo nextest run --test ci --run-ignored only -E 'test(/third_party_notices_rows_exist_in_cargo_lock/)'
 
 # Dev-dependencies (test tooling such as trybuild, httpmock, rstest, stringmetrics)
 # never reach the release binary, so they are not listed.
@@ -62,3 +76,144 @@ license = "MIT"
 path = "LICENSE"
 license = "MIT"
 checksum = "4789210f4df8abc03fce1cddd9c2ba517f184840687f2815d741de282c1aa93a"
+
+# Upstream copyright lines (track 0630). Each entry below pins the upstream LICENSE by
+# sha-256. cargo-about fetches it from the repository's raw files at the commit named in
+# the crate's own .cargo_vcs_info.json, so the pinned commit moves only when the crate
+# version does; do not add override-git-commit. path is relative to the repository root.
+# The commits and copyright lines in the comments were read on 2026-12-07. A crate whose
+# upstream publishes no copyright line cargo-about can reach is not listed here (see the
+# residual note in the recipe above).
+
+# Byron/dua-cli at 2eeb1e88e7fbc2423b1b1d363be926731c94f82e:
+#   Copyright (c) 2019 Sebastian Thiel
+
+[dua-core.clarify]
+license = "MIT"
+
+[[dua-core.clarify.git]]
+path = "LICENSE"
+checksum = "61a0c6474f57e5e67c4c1aa5684d1acf5bd775f98ad3f888791117f9cf62b18c"
+
+# mikaelmello/inquire at 023440088395341392b6245d1601df23f44c1ce2:
+#   Copyright (c) 2021 Mikael Mello
+
+[inquire.clarify]
+license = "MIT"
+
+[[inquire.clarify.git]]
+path = "LICENSE"
+checksum = "f72340c0a3886a23409003bddfd1aeab6c64acd128582ef4436e1ad5ae2033c8"
+
+# messense/jieba-rs at d05cbcd758bf3891647c94a1a67391c5c73129af:
+#   Copyright (c) 2018 - 2019 messense
+#   Copyright (c) 2019 Paul Meng
+
+[jieba-macros.clarify]
+license = "MIT"
+
+[[jieba-macros.clarify.git]]
+path = "LICENSE"
+checksum = "92257c8d1c7a059fa02720b34fce017574a990bed14cee8f565597f4fbfb1f13"
+
+[jieba-rs.clarify]
+license = "MIT"
+
+[[jieba-rs.clarify.git]]
+path = "LICENSE"
+checksum = "92257c8d1c7a059fa02720b34fce017574a990bed14cee8f565597f4fbfb1f13"
+
+# quickwit-oss/tantivy, one LICENSE at four commits (identical bytes), which says:
+#   Copyright (c) 2018 by the project authors, as listed in the AUTHORS file.
+# ownedbytes: c6e77d27c605cb3cea1a933fa7d68632aeb7865e
+# tantivy-bitpacker, tantivy-common, tantivy-query-grammar, tantivy-sstable:
+#   50ac63df66084b8f77bfd067b81b5b8076b8a905
+# tantivy-columnar, tantivy-stacker: 67889269cae67063c372bc236b102d632a021568
+# tantivy-tokenizer-api:
+#   9e63fc508153ef770f9ff980c8fa2f11e8e2e6db
+
+[ownedbytes.clarify]
+license = "MIT"
+
+[[ownedbytes.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-bitpacker.clarify]
+license = "MIT"
+
+[[tantivy-bitpacker.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-columnar.clarify]
+license = "MIT"
+
+[[tantivy-columnar.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-common.clarify]
+license = "MIT"
+
+[[tantivy-common.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-query-grammar.clarify]
+license = "MIT"
+
+[[tantivy-query-grammar.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-sstable.clarify]
+license = "MIT"
+
+[[tantivy-sstable.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-stacker.clarify]
+license = "MIT"
+
+[[tantivy-stacker.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-tokenizer-api.clarify]
+license = "MIT"
+
+[[tantivy-tokenizer-api.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+# tree-sitter/tree-sitter-cpp at f41e1a044c8a84ea9fa8577fdd2eab92ec96de02:
+#   Copyright (c) 2014 Max Brunsfeld
+
+[tree-sitter-cpp.clarify]
+license = "MIT"
+
+[[tree-sitter-cpp.clarify.git]]
+path = "LICENSE"
+checksum = "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1"
+
+# tree-sitter/tree-sitter-java at 94703d5a6bed02b98e438d7cad1136c01a60ba2c:
+#   Copyright (c) 2017 Ayman Nadeem
+
+[tree-sitter-java.clarify]
+license = "MIT"
+
+[[tree-sitter-java.clarify.git]]
+path = "LICENSE"
+checksum = "52ed137b039cd9c46409bc22e89938af911c95b157feae2d040b51e6084369a7"
+
+# tree-sitter/tree-sitter-typescript at f975a621f4e7f532fe322e13c4f79495e0a7b2e7:
+#   Copyright (c) 2017 Max Brunsfeld
+
+[tree-sitter-typescript.clarify]
+license = "MIT"
+
+[[tree-sitter-typescript.clarify.git]]
+path = "LICENSE"
+checksum = "49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559"
