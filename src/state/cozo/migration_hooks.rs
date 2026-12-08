@@ -20,6 +20,10 @@ pub(super) enum Point {
     AfterNodes,
     /// After the edge rows were rewritten, before the version put.
     AfterEdges,
+    /// The open guard found the lock held (first attempt only).
+    GuardContended,
+    /// The open guard took the lock.
+    GuardHeld,
 }
 
 type Hook = Box<dyn FnMut(Point) -> miette::Result<()>>;

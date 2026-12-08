@@ -1,0 +1,138 @@
+//! 0628: one cross-process guard around every writable Cozo store open.
+//!
+//! A writable open writes before any migration code runs (the backend open,
+//! `setup_schema`'s check-then-create, then `migrate_cozo_schema`), so the
+//! guard is taken before `initialize_instance` and dropped when the open
+//! returns; a live `CozoStorage` never holds it.
+//!
+//! The lock is an exclusive `fs4` lock (`flock` on Unix, `LockFileEx` on
+//! Windows) on a sidecar file `<store file name>.open.lock` beside the store,
+//! never on the store itself: `LockFileEx` is a mandatory range lock and would
+//! block Cozo's own reads and writes. Production code never deletes, renames
+//! or truncates the sidecar, so two openers can never be split onto two files.
+//!
+//! **Scope.** The guarantee holds between `ledgerful` processes on one host
+//! whose state directory is on a local filesystem that gives every participant
+//! the same backing file and the same lock semantics. NFS, SMB/CIFS, WSL
+//! `DrvFS`, container bind mounts and FUSE are unsupported and best-effort: a
+//! lock can succeed there without excluding anyone else, and a Windows and a
+//! WSL process opening one store do not necessarily exclude each other. Hard
+//! links and bind mounts that give one file two unrelated paths are not
+//! resolved to one identity. A lock error other than contention is returned,
+//! never swallowed.
+
+use miette::{Result, miette};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Interval between two attempts on a held lock.
+pub(crate) const OPEN_GUARD_POLL: Duration = Duration::from_millis(50);
+/// The contention-poll budget: time spent polling a held lock. It does not
+/// bound opening the sidecar or any other filesystem call.
+pub(crate) const OPEN_GUARD_BUDGET: Duration = Duration::from_secs(60);
+
+/// Holds the exclusive lock on the sidecar until dropped.
+#[derive(Debug)]
+pub(crate) struct OpenGuard {
+    file: File,
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        // The handle closes right after, which releases the lock in any case.
+        let _ = fs4::fs_std::FileExt::unlock(&self.file);
+    }
+}
+
+/// One identity per store on one OS: the canonical store path when the file
+/// exists, else the canonical parent joined with the file name (an empty
+/// parent is the current directory).
+pub(crate) fn lock_identity(db_path: &Path) -> io::Result<PathBuf> {
+    if db_path.exists() {
+        return dunce::canonicalize(db_path);
+    }
+    let name = db_path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the store path has no file name",
+        )
+    })?;
+    let parent = match db_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Ok(dunce::canonicalize(parent)?.join(name))
+}
+
+/// The sidecar beside the store: `<store file name>.open.lock`.
+pub(crate) fn sidecar_path(identity: &Path) -> PathBuf {
+    let mut name = identity
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".open.lock");
+    identity.with_file_name(name)
+}
+
+/// The next sleep never overshoots the deadline.
+pub(crate) fn next_sleep(remaining: Duration, poll: Duration) -> Duration {
+    poll.min(remaining)
+}
+
+/// Take the guard for the store at `db_path`, polling a held lock every `poll`
+/// for at most `budget`.
+pub(crate) fn acquire(db_path: &Path, poll: Duration, budget: Duration) -> Result<OpenGuard> {
+    let identity = lock_identity(db_path).map_err(|err| {
+        miette!(
+            "cannot resolve the graph store path {} for its open guard: {err}",
+            db_path.display()
+        )
+    })?;
+    let sidecar = sidecar_path(&identity);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&sidecar)
+        .map_err(|err| {
+            miette!(
+                "cannot open the graph store guard {}: {err}",
+                sidecar.display()
+            )
+        })?;
+    let deadline = Instant::now() + budget;
+    let mut contended = false;
+    loop {
+        let locked = fs4::fs_std::FileExt::try_lock_exclusive(&file).map_err(|err| {
+            miette!(
+                "cannot lock the graph store guard {}: {err}",
+                sidecar.display()
+            )
+        })?;
+        if locked {
+            #[cfg(test)]
+            super::migration_hooks::fire(super::migration_hooks::Point::GuardHeld)?;
+            return Ok(OpenGuard { file });
+        }
+        if !contended {
+            contended = true;
+            #[cfg(test)]
+            super::migration_hooks::fire(super::migration_hooks::Point::GuardContended)?;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(miette!(
+                "the graph store guard {} is still held after {budget:?} of polling: another \
+                 ledgerful process may be opening, creating or upgrading this store. The \
+                 {budget:?} cover only the polling. The store must be on a local filesystem. A \
+                 very large graph can take longer than the polling window to upgrade; this \
+                 command changed nothing, so re-run it once the other process has finished.",
+                sidecar.display()
+            ));
+        }
+        std::thread::sleep(next_sleep(deadline - now, poll));
+    }
+}

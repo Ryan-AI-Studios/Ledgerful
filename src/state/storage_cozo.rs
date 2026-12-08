@@ -4,7 +4,7 @@ use serde_json::json;
 use std::path::Path;
 use tracing::debug;
 
-use crate::state::cozo::{init, queries};
+use crate::state::cozo::{init, open_guard, queries};
 
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
 
@@ -107,6 +107,18 @@ impl CozoStorage {
     }
 
     fn new_with_options(db_path: &Path, read_only: bool) -> Result<Self> {
+        // 0628: one cross-process guard for the whole writable open (initialize,
+        // setup_schema, migrate); dropped when this function returns. Read-only and
+        // in-memory opens take none.
+        let _guard = if !read_only && !db_path.as_os_str().is_empty() {
+            Some(open_guard::acquire(
+                db_path,
+                open_guard::OPEN_GUARD_POLL,
+                open_guard::OPEN_GUARD_BUDGET,
+            )?)
+        } else {
+            None
+        };
         let db = init::initialize_instance(db_path, read_only)?;
         let storage = Self {
             db,

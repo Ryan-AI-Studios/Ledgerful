@@ -1,4 +1,5 @@
 pub mod init;
+pub(crate) mod open_guard;
 pub mod queries;
 
 pub use init::*;

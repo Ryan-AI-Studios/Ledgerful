@@ -371,10 +371,19 @@ fn reference_dump(fx: &V2Fixture) -> Dump {
     dump(&st)
 }
 
+/// The error's message chain, joined. Never the rendered report, whose
+/// handler may wrap long lines.
+fn report_text(e: &miette::Report) -> String {
+    e.chain()
+        .map(|cause| cause.to_string())
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
 fn err_text<T>(result: miette::Result<T>) -> Option<String> {
     match result {
         Ok(_) => None,
-        Err(e) => Some(format!("{e:?}")),
+        Err(e) => Some(report_text(&e)),
     }
 }
 
@@ -849,6 +858,7 @@ fn v2_to_v3_collision_across_chunks_keeps_the_greatest_row() {
 enum Ev {
     ARead(u32),
     BRead(u32),
+    BContended,
     ADone(Result<(), String>),
     BDone(Result<(), String>),
 }
@@ -873,7 +883,7 @@ fn wait_for(rx: &mpsc::Receiver<Ev>, step: &str) -> Ev {
 fn open_result(path: &Path) -> Result<(), String> {
     CozoStorage::new(path)
         .map(|_| ())
-        .map_err(|err| format!("{err:?}"))
+        .map_err(|err| report_text(&err))
 }
 
 fn v2_on_disk(dir: &Path, fx: &V2Fixture) -> PathBuf {
@@ -919,9 +929,15 @@ fn stale_second_opener_does_not_remigrate() {
         std::thread::spawn(move || {
             let hook_ev = ev.clone();
             let _hook = migration_hooks::install(move |point| {
-                if let Point::VersionRead(v) = point {
-                    let _ = hook_ev.send(Ev::BRead(v));
-                    let _ = rel_b_rx.recv_timeout(HANG);
+                match point {
+                    Point::VersionRead(v) => {
+                        let _ = hook_ev.send(Ev::BRead(v));
+                        let _ = rel_b_rx.recv_timeout(HANG);
+                    }
+                    Point::GuardContended => {
+                        let _ = hook_ev.send(Ev::BContended);
+                    }
+                    _ => {}
                 }
                 Ok(())
             });
@@ -930,6 +946,7 @@ fn stale_second_opener_does_not_remigrate() {
     };
     let mut b_seen: Option<u32> = match wait_for(&ev_rx, "B reaches its next point") {
         Ev::BRead(v) => Some(v),
+        Ev::BContended => None,
         other => panic!("r1: unexpected event {other:?}"),
     };
 
@@ -938,6 +955,7 @@ fn stale_second_opener_does_not_remigrate() {
         match wait_for(&ev_rx, "A finishes") {
             Ev::ADone(result) => break result,
             Ev::BRead(v) => b_seen = Some(v),
+            Ev::BContended => {}
             other => panic!("r1: unexpected event {other:?}"),
         }
     };
@@ -946,6 +964,7 @@ fn stale_second_opener_does_not_remigrate() {
         match wait_for(&ev_rx, "B finishes") {
             Ev::BDone(result) => break result,
             Ev::BRead(v) => b_seen = Some(v),
+            Ev::BContended => {}
             other => panic!("r1: unexpected event {other:?}"),
         }
     };
@@ -970,6 +989,442 @@ fn stale_second_opener_does_not_remigrate() {
     assert!(
         got == reference_dump(&v2_standard()) && got.version == "3",
         "r1: stale second opener must leave exactly the migrated rows\n got: {got:?}"
+    );
+}
+
+// ---- C4: the open guard -----------------------------------------------------------
+
+fn sidecar_of(path: &Path) -> PathBuf {
+    let mut name = path.file_name().expect("file name").to_os_string();
+    name.push(".open.lock");
+    path.with_file_name(name)
+}
+
+/// A separate handle on the sidecar tries the lock: `Ok(false)` means another
+/// handle holds it. The probe's own lock is released when it returns.
+fn probe_lock(path: &Path) -> std::io::Result<bool> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sidecar_of(path))?;
+    fs4::fs_std::FileExt::try_lock_exclusive(&file)
+}
+
+type Seen = std::rc::Rc<std::cell::RefCell<Vec<Point>>>;
+
+/// Records every point fired on this thread.
+fn record_points() -> (Seen, migration_hooks::Installed) {
+    let seen: Seen = Default::default();
+    let sink = seen.clone();
+    let installed = migration_hooks::install(move |point| {
+        sink.borrow_mut().push(point);
+        Ok(())
+    });
+    (seen, installed)
+}
+
+fn is_guard_point(point: &Point) -> bool {
+    matches!(point, Point::GuardHeld | Point::GuardContended)
+}
+
+#[test]
+fn guard_is_held_across_initialization_and_migration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let probes: std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>> = Default::default();
+    let sink = probes.clone();
+    let probe_path = path.clone();
+    let _hook = migration_hooks::install(move |point| {
+        let tag = match point {
+            Point::GuardHeld => "held",
+            Point::VersionRead(_) => "version-read",
+            _ => return Ok(()),
+        };
+        let free = probe_lock(&probe_path).expect("probe the sidecar");
+        sink.borrow_mut().push((tag.to_string(), free));
+        Ok(())
+    });
+    CozoStorage::new(&path).expect("g1: open");
+    let probes = probes.borrow().clone();
+    assert_eq!(
+        probes,
+        vec![
+            ("held".to_string(), false),
+            ("version-read".to_string(), false)
+        ],
+        "g1: the guard must be held at GuardHeld and at VersionRead"
+    );
+}
+
+#[test]
+fn fresh_store_creation_is_guarded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    let facts: std::rc::Rc<std::cell::RefCell<Vec<(bool, bool)>>> = Default::default();
+    let sink = facts.clone();
+    let probe_path = path.clone();
+    let _hook = migration_hooks::install(move |point| {
+        if point == Point::GuardHeld {
+            sink.borrow_mut()
+                .push((probe_path.exists(), sidecar_of(&probe_path).exists()));
+        }
+        Ok(())
+    });
+    CozoStorage::new(&path).expect("g2: open");
+    assert_eq!(
+        facts.borrow().clone(),
+        vec![(false, true)],
+        "g2: the guard must be held, with its sidecar, before the store file exists"
+    );
+}
+
+#[test]
+fn guard_is_released_when_open_returns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    let st = CozoStorage::new(&path).expect("g3: open");
+    let names = dir_names(dir.path());
+    println!("g3: state directory after a writable open: {names:?}");
+    assert!(
+        probe_lock(&path).expect("probe"),
+        "g3: the guard must be free while the store is still open"
+    );
+    assert!(
+        sidecar_of(&path).exists(),
+        "g3: the sidecar must remain after the open"
+    );
+    assert!(
+        names.contains("ledger.cozo") && names.contains("ledger.cozo.open.lock"),
+        "g3: the store and its sidecar must exist, got {names:?}"
+    );
+    assert!(
+        names.iter().all(|name| name.starts_with("ledger.cozo")),
+        "g3: only the store, its sidecar and Cozo's own files may exist, got {names:?}"
+    );
+    drop(st);
+}
+
+#[test]
+fn v3_open_takes_the_guard_too() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    CozoStorage::new(&path).expect("first open").shutdown();
+    let (seen, _hook) = record_points();
+    CozoStorage::new(&path).expect("g4: second open");
+    assert!(
+        seen.borrow().contains(&Point::GuardHeld),
+        "g4: an open of a v3 store must take the guard, got {:?}",
+        seen.borrow()
+    );
+}
+
+#[test]
+fn read_only_open_takes_no_guard_and_creates_no_sidecar() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    CozoStorage::new(&path).expect("create").shutdown();
+    std::fs::remove_file(sidecar_of(&path)).expect("remove the sidecar (test only)");
+    let (seen, _hook) = record_points();
+    let reader = CozoStorage::new_read_only(&path).expect("g5: read-only open");
+    drop(reader);
+    assert!(
+        !seen.borrow().iter().any(is_guard_point),
+        "g5: a read-only open must take no guard, got {:?}",
+        seen.borrow()
+    );
+    assert!(
+        !sidecar_of(&path).exists(),
+        "g5: a read-only open must not create the sidecar"
+    );
+}
+
+#[test]
+fn lock_identity_is_one_per_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("x")).expect("mkdir x");
+    let canonical_dir = dunce::canonicalize(dir.path()).expect("canonical tempdir");
+    for exists in [false, true] {
+        if exists {
+            std::fs::write(dir.path().join("ledger.cozo"), b"").expect("store file");
+        }
+        let id = |p: PathBuf| super::open_guard::lock_identity(&p).expect("identity");
+        let base = id(dir.path().join("ledger.cozo"));
+        assert_eq!(
+            id(dir.path().join(".").join("ledger.cozo")),
+            base,
+            "g6a: `.` resolves (exists={exists})"
+        );
+        assert_eq!(
+            id(dir.path().join("x").join("..").join("ledger.cozo")),
+            base,
+            "g6a: `x/..` resolves (exists={exists})"
+        );
+        assert_eq!(
+            id(canonical_dir.join("ledger.cozo")),
+            base,
+            "g6a: raw and canonical temp dir spellings agree (exists={exists})"
+        );
+    }
+}
+
+#[test]
+fn sidecar_path_is_a_sibling_open_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("ledger.cozo");
+    let sidecar = super::open_guard::sidecar_path(&store);
+    assert_eq!(sidecar.parent(), store.parent(), "g6b: a sibling");
+    assert_eq!(
+        sidecar.file_name().and_then(|n| n.to_str()),
+        Some("ledger.cozo.open.lock"),
+        "g6b: named <store>.open.lock"
+    );
+    assert_ne!(sidecar, store, "g6b: never the store itself");
+}
+
+#[test]
+fn next_sleep_never_overshoots() {
+    let ms = Duration::from_millis;
+    let next = super::open_guard::next_sleep;
+    assert_eq!(
+        next(ms(10), ms(50)),
+        ms(10),
+        "g6c: capped by the remaining time"
+    );
+    assert_eq!(next(ms(1000), ms(50)), ms(50), "g6c: one poll interval");
+    assert_eq!(
+        next(Duration::ZERO, ms(50)),
+        Duration::ZERO,
+        "g6c: zero at the deadline"
+    );
+}
+
+#[test]
+fn acquire_release_acquire() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    let short = Duration::from_millis(100);
+    let first = super::open_guard::acquire(&path, Duration::from_millis(10), short)
+        .expect("g6d: first acquire");
+    drop(first);
+    let second = super::open_guard::acquire(&path, Duration::from_millis(10), short)
+        .expect("g6d: acquire after release");
+    drop(second);
+}
+
+#[test]
+fn contended_acquire_times_out_with_a_clear_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    let poll = Duration::from_millis(10);
+    let budget = Duration::from_millis(100);
+    let holder = super::open_guard::acquire(&path, poll, budget).expect("holder");
+    let text = err_text(super::open_guard::acquire(&path, poll, budget));
+    assert!(text.is_some(), "g6e: a held guard must time out");
+    let text = text.unwrap_or_default();
+    for needle in [
+        "ledger.cozo.open.lock",
+        "polling",
+        "local filesystem",
+        "re-run",
+    ] {
+        assert!(
+            text.contains(needle),
+            "g6e: the timeout must mention {needle:?}, got: {text}"
+        );
+    }
+    drop(holder);
+    super::open_guard::acquire(&path, poll, budget).expect("g6e: acquire after the holder drops");
+}
+
+#[test]
+fn same_process_second_handle_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(sidecar_of(&path))
+            .expect("open sidecar")
+    };
+    let x = open();
+    let y = open();
+    assert!(
+        fs4::fs_std::FileExt::try_lock_exclusive(&x).expect("lock x"),
+        "g6f: the first handle takes the lock"
+    );
+    assert!(
+        !fs4::fs_std::FileExt::try_lock_exclusive(&y).expect("try y"),
+        "g6f: a second handle in the same process must be refused on this OS"
+    );
+    fs4::fs_std::FileExt::unlock(&x).expect("unlock x");
+}
+
+#[derive(Debug)]
+enum GEv {
+    Contended,
+    Read(u32),
+    Done(Result<(), String>),
+}
+
+#[test]
+fn contended_opener_waits_for_the_holder_then_opens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let holder = super::open_guard::acquire(
+        &path,
+        super::open_guard::OPEN_GUARD_POLL,
+        super::open_guard::OPEN_GUARD_BUDGET,
+    )
+    .expect("the test thread holds the guard");
+    let (ev_tx, ev_rx) = mpsc::channel::<GEv>();
+    let worker = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let hook_ev = ev_tx.clone();
+            let _hook = migration_hooks::install(move |point| {
+                match point {
+                    Point::GuardContended => {
+                        let _ = hook_ev.send(GEv::Contended);
+                    }
+                    Point::VersionRead(v) => {
+                        let _ = hook_ev.send(GEv::Read(v));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+            let _ = ev_tx.send(GEv::Done(open_result(&path)));
+        })
+    };
+    let first = ev_rx
+        .recv_timeout(HANG)
+        .unwrap_or_else(|err| panic!("hang guard at step 'B contends': {err}"));
+    drop(holder);
+    let mut events = vec![first];
+    loop {
+        let ev = ev_rx
+            .recv_timeout(HANG)
+            .unwrap_or_else(|err| panic!("hang guard at step 'B finishes': {err}"));
+        let done = matches!(ev, GEv::Done(_));
+        events.push(ev);
+        if done {
+            break;
+        }
+    }
+    worker.join().expect("worker");
+    let rendered = format!("{events:?}");
+    assert!(
+        matches!(events.first(), Some(GEv::Contended)),
+        "g7: the opener must contend before it reads the version, got {rendered}"
+    );
+    let reads: Vec<u32> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            GEv::Read(v) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reads,
+        vec![2],
+        "g7: the opener starts from the stored version 2"
+    );
+    assert!(
+        matches!(events.last(), Some(GEv::Done(Ok(())))),
+        "g7: the open must succeed, got {rendered}"
+    );
+    let reader = CozoStorage::new_read_only(&path).expect("read-only reopen");
+    let got = dump(&reader);
+    assert!(
+        got == reference_dump(&v2_standard()) && got.version == "3",
+        "g7: the opener must leave exactly the migrated rows\n got: {got:?}"
+    );
+}
+
+#[test]
+fn waiter_times_out_while_the_holder_migrates_and_the_store_is_unharmed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
+    let (rel_tx, rel_rx) = mpsc::channel::<()>();
+    let _release = ReleaseOnDrop(vec![rel_tx.clone()]);
+    let holder = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let hook_ev = ev_tx.clone();
+            let _hook = migration_hooks::install(move |point| {
+                if let Point::VersionRead(v) = point {
+                    let _ = hook_ev.send(Ev::ARead(v));
+                    let _ = rel_rx.recv_timeout(HANG);
+                }
+                Ok(())
+            });
+            let _ = ev_tx.send(Ev::ADone(open_result(&path)));
+        })
+    };
+    match wait_for(&ev_rx, "A holds the guard mid-open") {
+        Ev::ARead(2) => {}
+        other => panic!("g8: unexpected event {other:?}"),
+    }
+    let text = err_text(super::open_guard::acquire(
+        &path,
+        Duration::from_millis(10),
+        Duration::from_millis(100),
+    ));
+    rel_tx.send(()).expect("release A");
+    let a_result = match wait_for(&ev_rx, "A finishes") {
+        Ev::ADone(result) => result,
+        other => panic!("g8: unexpected event {other:?}"),
+    };
+    holder.join().expect("holder thread");
+    assert!(text.is_some(), "g8: the waiter must time out");
+    let text = text.unwrap_or_default();
+    for needle in [
+        "ledger.cozo.open.lock",
+        "polling",
+        "local filesystem",
+        "re-run",
+    ] {
+        assert!(
+            text.contains(needle),
+            "g8: the timeout must mention {needle:?}, got: {text}"
+        );
+    }
+    assert!(a_result.is_ok(), "g8: the holder must finish: {a_result:?}");
+    let reader = CozoStorage::new_read_only(&path).expect("read-only reopen");
+    let got = dump(&reader);
+    assert!(
+        got == reference_dump(&v2_standard()) && got.version == "3",
+        "g8: the waiter must change nothing and the holder must finish\n got: {got:?}"
+    );
+}
+
+#[test]
+fn read_only_open_of_a_missing_path_is_characterized() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    let (seen, _hook) = record_points();
+    let outcome = match CozoStorage::new_read_only(&path) {
+        Ok(reader) => {
+            drop(reader);
+            "ok"
+        }
+        Err(_) => "err",
+    };
+    println!("g9: outcome={outcome} store_file_exists={}", path.exists());
+    assert!(
+        !seen.borrow().iter().any(is_guard_point),
+        "g9: a read-only open must take no guard, got {:?}",
+        seen.borrow()
+    );
+    assert!(
+        !sidecar_of(&path).exists(),
+        "g9: a read-only open must not create the sidecar"
     );
 }
 
