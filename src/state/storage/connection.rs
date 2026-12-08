@@ -245,7 +245,10 @@ impl StorageManager {
                 .parent()
                 .map(|p| p.join("ledger.cozo"))
                 .unwrap_or_default();
-            if cozo_path.exists() {
+            // 0628: any present entry, a dangling symlink included, goes through the
+            // resolver, which refuses a dangling link; only a missing entry means
+            // "no graph yet". `exists()` follows links and would skip a dangling one.
+            if std::fs::symlink_metadata(cozo_path.as_std_path()).is_ok() {
                 Some(crate::state::storage_cozo::CozoStorage::new_read_only(
                     cozo_path.as_std_path(),
                 )?)
