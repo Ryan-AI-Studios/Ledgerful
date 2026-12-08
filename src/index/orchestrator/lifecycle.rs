@@ -273,17 +273,14 @@ pub(crate) fn incremental_index_with(
         .cloned()
         .collect();
     deleted_paths.sort();
-    for relative in &deleted_paths {
-        // Match watch-delete: prune dependents + symbols, then mark file DELETED.
-        row_helpers::delete_file_symbols(&mut indexer.storage, relative)?;
-        indexer
-            .storage
-            .get_connection()
-            .execute(
-                "UPDATE project_files SET parse_status = 'DELETED' WHERE file_path = ?1",
-                [relative],
-            )
-            .into_diagnostic()?;
+    // Match watch-delete: prune dependents + symbols, then mark file DELETED,
+    // for every deleted path in one transaction.
+    let candidates: Vec<(String, ProjectFile)> = deleted_paths
+        .iter()
+        .filter_map(|p| existing_files.get(p).map(|f| (p.clone(), f.clone())))
+        .collect();
+    if !candidates.is_empty() {
+        remove_deleted_files(indexer, &candidates)?;
     }
 
     if files_to_reindex.is_empty() {
@@ -323,6 +320,58 @@ pub(crate) fn incremental_index_with(
         duration_ms: start.elapsed().as_millis() as u64,
         ..stats
     })
+}
+
+/// 0628: the whole deletion phase is one IMMEDIATE transaction (see upsert_batch) and
+/// each candidate is revalidated under the writer lock against the exact row the
+/// discovery snapshot saw: same row id, same status, same content hash, same index time.
+/// Discovery ran before the lock, so another writer (a running `watch`) may have
+/// re-indexed, replaced or already tombstoned a candidate since; such a candidate is
+/// skipped, never clobbered. A replacement that matches in all four columns is not
+/// detectable here and does not need to be: the file is gone from disk and the next
+/// incremental run evaluates it again. An error returns before commit and the dropped
+/// transaction rolls back.
+fn remove_deleted_files(
+    indexer: &mut ProjectIndexer,
+    candidates: &[(String, ProjectFile)],
+) -> Result<usize> {
+    let tx = indexer
+        .storage
+        .get_connection_mut()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .into_diagnostic()?;
+    let mut confirmed: Vec<&str> = Vec::new();
+    for (relative, seen) in candidates {
+        let now: Option<(i64, String, Option<String>, String)> = tx
+            .query_row(
+                "SELECT id, parse_status, content_hash, last_indexed_at FROM project_files WHERE file_path = ?1",
+                [relative],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .into_diagnostic()?;
+        if let Some((id, status, hash, indexed_at)) = now
+            && status != "DELETED"
+            && seen.id == Some(id)
+            && status == seen.parse_status
+            && hash == seen.content_hash
+            && indexed_at == seen.last_indexed_at
+        {
+            confirmed.push(relative.as_str());
+        }
+    }
+    if !confirmed.is_empty() {
+        row_helpers::delete_files_index_rows_on(&tx, &confirmed)?;
+        for relative in &confirmed {
+            tx.execute(
+                "UPDATE project_files SET parse_status = 'DELETED' WHERE file_path = ?1",
+                [relative],
+            )
+            .into_diagnostic()?;
+        }
+    }
+    tx.commit().into_diagnostic()?;
+    Ok(confirmed.len())
 }
 
 /// Best-effort opportunistic repo size for self-timing: sum of already-known

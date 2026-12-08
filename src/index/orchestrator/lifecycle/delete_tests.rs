@@ -456,3 +456,166 @@ fn d7_writer_contention_fails_cleanly_and_recovers() {
         "d7: the deleted file has no symbols"
     );
 }
+
+// ---- C2: revalidation under the writer lock (green-after-only) --------------------
+
+/// The discovery snapshot of `paths`, as `incremental_index_with` builds it.
+fn candidates_for(indexer: &ProjectIndexer, paths: &[&str]) -> Vec<(String, ProjectFile)> {
+    let existing = load_existing_files(&indexer.storage).expect("existing files");
+    paths
+        .iter()
+        .map(|p| {
+            let seen = existing.get(*p).expect("candidate in snapshot").clone();
+            (p.to_string(), seen)
+        })
+        .collect()
+}
+
+/// A second connection on the same ledger: another writer, no thread, no sleep.
+fn other_writer(db: &Path, sql: &str) {
+    let conn = Connection::open(db.join("ledger.db")).expect("second connection");
+    conn.execute_batch(sql).expect("other writer");
+}
+
+fn assert_purged(indexer: &ProjectIndexer, path: &str, file: i64, label: &str) {
+    assert_eq!(
+        status_of(indexer, path),
+        "DELETED",
+        "{label}: {path} must be tombstoned"
+    );
+    assert!(
+        rows_of_file(indexer, file).is_empty(),
+        "{label}: {path} must have no symbols and no dependents"
+    );
+}
+
+#[test]
+fn d5_candidate_changed_by_another_writer_is_not_deleted() {
+    let (repo, db, mut indexer) = fixture(&["src/b.rs", "src/c.rs"]);
+    let b_id = file_id(&indexer, "src/b.rs");
+    let c_id = file_id(&indexer, "src/c.rs");
+    let b_rows = rows_of_file(&indexer, b_id);
+    let b_status = status_of(&indexer, "src/b.rs");
+    assert!(
+        dependent_rows(&indexer, "src/b.rs") > 0,
+        "d5: src/b.rs must have dependents"
+    );
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    std::fs::remove_file(repo.path().join("src/c.rs")).expect("delete c");
+    let candidates = candidates_for(&indexer, &["src/b.rs", "src/c.rs"]);
+    other_writer(
+        db.path(),
+        "UPDATE project_files SET last_indexed_at = 'zz_other_writer_0628' WHERE file_path = 'src/b.rs';",
+    );
+    let removed = remove_deleted_files(&mut indexer, &candidates).expect("d5: deletion");
+    assert_eq!(removed, 1, "d5: only the unchanged candidate is removed");
+    assert_purged(&indexer, "src/c.rs", c_id, "d5");
+    assert_eq!(
+        status_of(&indexer, "src/b.rs"),
+        b_status,
+        "d5: the changed candidate keeps its status"
+    );
+    assert!(
+        rows_of_file(&indexer, b_id) == b_rows,
+        "d5: the changed candidate keeps its symbols and dependents"
+    );
+}
+
+#[test]
+fn d6_candidate_already_tombstoned_by_another_writer_is_skipped() {
+    let (repo, db, mut indexer) = fixture(&["src/b.rs", "src/c.rs"]);
+    let b_id = file_id(&indexer, "src/b.rs");
+    let c_id = file_id(&indexer, "src/c.rs");
+    let b_rows = rows_of_file(&indexer, b_id);
+    assert!(!b_rows.is_empty(), "d6: src/b.rs must have rows");
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    std::fs::remove_file(repo.path().join("src/c.rs")).expect("delete c");
+    let candidates = candidates_for(&indexer, &["src/b.rs", "src/c.rs"]);
+    other_writer(
+        db.path(),
+        "UPDATE project_files SET parse_status = 'DELETED' WHERE file_path = 'src/b.rs';",
+    );
+    let removed = remove_deleted_files(&mut indexer, &candidates).expect("d6: deletion");
+    assert_eq!(removed, 1, "d6: the tombstoned candidate is skipped");
+    assert_purged(&indexer, "src/c.rs", c_id, "d6");
+    assert!(
+        rows_of_file(&indexer, b_id) == b_rows,
+        "d6: the other writer owns the cleanup of the tombstoned row"
+    );
+}
+
+#[test]
+fn d8_replacement_row_with_same_hash_and_timestamp_is_not_deleted() {
+    let (repo, db, mut indexer) = fixture(&["src/b.rs", "src/c.rs"]);
+    let b_id = file_id(&indexer, "src/b.rs");
+    let c_id = file_id(&indexer, "src/c.rs");
+    let b_before = rows_of_file(&indexer, b_id);
+    let c_before = rows_of_file(&indexer, c_id);
+    assert!(
+        !b_before.is_empty() && !c_before.is_empty(),
+        "d8: both files must have rows before the call"
+    );
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    std::fs::remove_file(repo.path().join("src/c.rs")).expect("delete c");
+    let candidates = candidates_for(&indexer, &["src/b.rs", "src/c.rs"]);
+    other_writer(
+        db.path(),
+        "PRAGMA foreign_keys = OFF; UPDATE project_files SET id = id + 1000000 WHERE file_path = 'src/b.rs';",
+    );
+    let removed = remove_deleted_files(&mut indexer, &candidates).expect("d8: deletion");
+    assert_eq!(removed, 1, "d8: only src/c.rs is removed");
+    assert!(
+        rows_of_file(&indexer, b_id) == b_before,
+        "d8: the rows of the original src/b.rs id must be untouched"
+    );
+    assert_eq!(
+        status_of(&indexer, "src/b.rs"),
+        "OK",
+        "d8: the replacement row keeps its status"
+    );
+    assert_eq!(
+        file_id(&indexer, "src/b.rs"),
+        b_id + 1_000_000,
+        "d8: the replacement row keeps its new id"
+    );
+    assert!(
+        rows_of_file(&indexer, c_id).is_empty(),
+        "d8: src/c.rs must have no symbols and no dependents"
+    );
+    assert_eq!(
+        status_of(&indexer, "src/c.rs"),
+        "DELETED",
+        "d8: src/c.rs must be tombstoned"
+    );
+}
+
+#[test]
+fn d9_candidate_with_a_different_status_is_not_deleted() {
+    let (repo, db, mut indexer) = fixture(&["src/b.rs", "src/c.rs"]);
+    let b_id = file_id(&indexer, "src/b.rs");
+    let c_id = file_id(&indexer, "src/c.rs");
+    let b_rows = rows_of_file(&indexer, b_id);
+    assert!(!b_rows.is_empty(), "d9: src/b.rs must have rows");
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    std::fs::remove_file(repo.path().join("src/c.rs")).expect("delete c");
+    let candidates = candidates_for(&indexer, &["src/b.rs", "src/c.rs"]);
+    other_writer(
+        db.path(),
+        "UPDATE project_files SET parse_status = 'zz_status_0628' WHERE file_path = 'src/b.rs';",
+    );
+    let removed = remove_deleted_files(&mut indexer, &candidates).expect("d9: deletion");
+    assert_eq!(
+        removed, 1,
+        "d9: the candidate with another status is skipped"
+    );
+    assert_purged(&indexer, "src/c.rs", c_id, "d9");
+    assert_eq!(
+        status_of(&indexer, "src/b.rs"),
+        "zz_status_0628",
+        "d9: src/b.rs keeps the other writer's status"
+    );
+    assert!(
+        rows_of_file(&indexer, b_id) == b_rows,
+        "d9: src/b.rs keeps all its rows"
+    );
+}
