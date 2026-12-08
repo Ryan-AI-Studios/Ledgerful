@@ -126,6 +126,10 @@ impl CozoStorage {
             open_guard::resolve_store_path(db_path)?
         };
         let db_path = resolved.as_path();
+        #[cfg(test)]
+        crate::state::cozo::migration_hooks::fire(
+            crate::state::cozo::migration_hooks::Point::StoreResolved,
+        )?;
         // 0628: one cross-process guard for the whole writable open (initialize,
         // setup_schema, migrate); dropped when this function returns. Read-only and
         // in-memory opens take none.
@@ -377,9 +381,19 @@ impl CozoStorage {
         let (sender, payloads) = crossbeam::channel::bounded(1);
         let (results, receiver) = crossbeam::channel::bounded(1);
         let db = self.db.clone();
+        #[cfg(test)]
+        let exit_gate = crate::state::cozo::migration_hooks::take_worker_exit_gate();
         let worker = std::thread::Builder::new()
             .name("ledgerful-cozo-write-tx".to_string())
-            .spawn(move || db.run_multi_transaction(true, payloads, results))
+            .spawn(move || {
+                db.run_multi_transaction(true, payloads, results);
+                #[cfg(test)]
+                {
+                    if let Some(gate) = exit_gate {
+                        gate();
+                    }
+                }
+            })
             .map_err(|e| miette::miette!("cannot start the graph store write transaction: {e}"))?;
         Ok(WriteTxWorker {
             sender,

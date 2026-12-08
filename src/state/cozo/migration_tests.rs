@@ -2539,3 +2539,67 @@ fn aborted_migration_joins_its_worker_before_the_guard_is_released() {
         "wj2: an aborted migration must join its worker before the guard is released, saw {seen:?}"
     );
 }
+
+// ---- round 8: the guard outlives a held worker; one resolution for the guard ------
+
+#[test]
+fn held_worker_keeps_the_guard_until_it_exits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+    let a_path = path.clone();
+    let opener = std::thread::spawn(move || {
+        migration_hooks::set_worker_exit_gate(Box::new(move || {
+            let _ = release_rx.recv_timeout(HANG);
+        }));
+        migration_hooks::set_worker_exit_budget(Some(Duration::from_millis(300)));
+        let result = open_result(&a_path);
+        migration_hooks::set_worker_exit_budget(None);
+        let _ = done_tx.send(result);
+    });
+    let first = done_rx
+        .recv_timeout(HANG)
+        .expect("wh1: the first open returns");
+    let first = first.err().unwrap_or_else(|| "<opened>".to_string());
+    assert!(
+        first.contains("did not exit"),
+        "wh1: the open must fail naming the worker that did not exit, got {first:?}"
+    );
+    assert!(
+        !probe_lock(&path).expect("wh1: probe the sidecar"),
+        "wh1: a second opener must stay excluded while the held worker has not exited"
+    );
+    release_tx.send(()).expect("wh1: release the worker");
+    let second = open_result(&path);
+    assert!(
+        second.is_ok(),
+        "wh1: the second opener must proceed once the worker has exited, got {second:?}"
+    );
+    opener.join().expect("wh1: opener thread");
+}
+
+#[test]
+fn store_path_swapped_for_a_symlink_while_the_guard_is_taken_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    let other = dir.path().join("other.cozo");
+    drop(CozoStorage::new(&path).expect("rs1: create the store"));
+    drop(CozoStorage::new(&other).expect("rs1: create another store"));
+    let swap_path = path.clone();
+    let swap_target = other.clone();
+    let mut swapped = false;
+    let _hook = migration_hooks::install(move |point| {
+        if point == Point::StoreResolved && !swapped {
+            swapped = true;
+            std::fs::remove_file(&swap_path).expect("rs1: remove the store file");
+            file_symlink(&swap_target, &swap_path);
+        }
+        Ok(())
+    });
+    let text = err_text(CozoStorage::new(&path));
+    assert!(
+        text.as_deref().is_some_and(|t| t.contains("changed while")),
+        "rs1: an open whose store path became a symlink between resolution and locking must be refused, got {text:?}"
+    );
+}

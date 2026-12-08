@@ -293,6 +293,16 @@ pub(super) struct MigrationTx {
 /// reply is in. Only teardown is bounded: the commit itself is not.
 const WORKER_EXIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
+fn worker_exit_budget() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        if let Some(budget) = super::migration_hooks::worker_exit_budget_override() {
+            return budget;
+        }
+    }
+    WORKER_EXIT_BUDGET
+}
+
 /// Drop the sender, drain replies until the worker drops its result sender,
 /// then join the worker thread. Bounded by `WORKER_EXIT_BUDGET`: past it the
 /// worker is left running and an error is returned instead of hanging.
@@ -303,14 +313,15 @@ fn finish(tx: WriteTxWorker) -> Result<()> {
         worker,
     } = tx;
     drop(sender);
-    let deadline = std::time::Instant::now() + WORKER_EXIT_BUDGET;
+    let budget = worker_exit_budget();
+    let deadline = std::time::Instant::now() + budget;
     loop {
         match receiver.recv_deadline(deadline) {
             Ok(_) => continue,
             Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
             Err(crossbeam::channel::RecvTimeoutError::Timeout) => {
                 return Err(miette::miette!(
-                    "the graph store write transaction did not end within {WORKER_EXIT_BUDGET:?}"
+                    "the graph store write transaction did not end within {budget:?}"
                 ));
             }
         }
@@ -318,7 +329,7 @@ fn finish(tx: WriteTxWorker) -> Result<()> {
     while !worker.is_finished() {
         if std::time::Instant::now() >= deadline {
             return Err(miette::miette!(
-                "the graph store write transaction's worker did not exit within {WORKER_EXIT_BUDGET:?}"
+                "the graph store write transaction's worker did not exit within {budget:?}"
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
