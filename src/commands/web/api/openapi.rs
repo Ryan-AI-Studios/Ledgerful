@@ -230,4 +230,41 @@ mod tests {
             );
         }
     }
+
+    /// 0629: the evidence problem schema publishes `causeCode` as an optional string with no
+    /// enum; the four required properties are unchanged.
+    #[test]
+    fn evidence_problem_schema_publishes_an_optional_cause_code() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&generate_openapi_json()).expect("OpenAPI JSON parses");
+        let schema = &parsed["components"]["schemas"]["EvidenceProblemSchema"];
+        let cause = &schema["properties"]["causeCode"];
+        assert!(cause.is_object(), "causeCode missing: {schema}");
+        let is_string = match &cause["type"] {
+            serde_json::Value::String(kind) => kind == "string",
+            serde_json::Value::Array(kinds) => kinds.iter().any(|kind| kind == "string"),
+            _ => false,
+        };
+        assert!(is_string, "causeCode is not a string: {cause}");
+        assert!(
+            cause.get("enum").is_none(),
+            "causeCode must not be an enum: {cause}"
+        );
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required list")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        for key in ["type", "title", "status", "reasonCode"] {
+            assert!(
+                required.contains(&key),
+                "{key} must stay required: {required:?}"
+            );
+        }
+        assert!(
+            !required.contains(&"causeCode"),
+            "causeCode must be optional"
+        );
+    }
 }

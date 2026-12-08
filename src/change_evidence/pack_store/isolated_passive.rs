@@ -7,7 +7,7 @@ use super::{
         InputError, PagerError, PagerSource, Role, with_readonly_connection,
     },
     linux_capture::LinuxReadScope,
-    passive_db::PassiveReadError,
+    passive_db::{PassiveReadError, ScopeCause},
     published_snapshot::{
         SnapshotError, SnapshotValidator, ValidatedSnapshot, WAL_HEADER, verify_empty,
     },
@@ -207,7 +207,7 @@ fn snapshot_error(error: SnapshotError) -> GuardError {
 
 pub(super) fn guard_error(error: GuardError) -> PassiveReadError {
     match error {
-        GuardError::Unavailable => PassiveReadError::ScopeUnavailable,
+        GuardError::Unavailable => PassiveReadError::ScopeUnavailable(ScopeCause::GuardUnavailable),
         GuardError::Uninitialized => PassiveReadError::Uninitialized,
         GuardError::Busy => PassiveReadError::StorageBusy,
         GuardError::Deadline | GuardError::Budget => PassiveReadError::RequestBudget,
@@ -219,11 +219,31 @@ fn pager_error(error: PagerError<PassiveReadError>) -> PassiveReadError {
         PagerError::Input(InputError::Budget) | PagerError::Worker(WorkerError::Cancelled) => {
             PassiveReadError::RequestBudget
         }
-        PagerError::Input(InputError::Unavailable) => PassiveReadError::ScopeUnavailable,
+        PagerError::Input(InputError::Unavailable) => {
+            PassiveReadError::ScopeUnavailable(ScopeCause::PagerUnavailable)
+        }
         PagerError::Sqlite(error) => {
             crate::state::storage::change_evidence::sql_error(error).into()
         }
         PagerError::Worker(_) | PagerError::Retirement => PassiveReadError::Internal,
         PagerError::Query(error) => error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_and_pager_errors_keep_their_scope_causes() {
+        assert_eq!(
+            guard_error(GuardError::Unavailable),
+            PassiveReadError::ScopeUnavailable(ScopeCause::GuardUnavailable)
+        );
+        assert_eq!(guard_error(GuardError::Busy), PassiveReadError::StorageBusy);
+        assert_eq!(
+            pager_error(PagerError::Input(InputError::Unavailable)),
+            PassiveReadError::ScopeUnavailable(ScopeCause::PagerUnavailable)
+        );
     }
 }
