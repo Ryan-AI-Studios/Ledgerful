@@ -1,0 +1,67 @@
+//! 0628: test-only seam for the Cozo schema migration and its open guard.
+//!
+//! A thread-local, fallible hook fired at named points. Production builds do
+//! not compile this module (`#[cfg(test)]` in `mod.rs`), and the seam adds no
+//! behaviour: with no hook installed, `fire` returns `Ok(())`.
+//!
+//! **A hook must never call the store being migrated.** The migration's write
+//! transaction holds the instance's write lock, so a same-instance call from a
+//! hook would block forever. A hook may block on a channel (sequencing), return
+//! an error (fault injection) or open a *different* handle.
+
+use std::cell::RefCell;
+
+/// The observable points of an open and of a migration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Point {
+    /// After the plain schema-version read of `migrate_cozo_schema`.
+    VersionRead(u32),
+    /// After the node rows were rewritten.
+    AfterNodes,
+    /// After the edge rows were rewritten, before the version put.
+    AfterEdges,
+}
+
+type Hook = Box<dyn FnMut(Point) -> miette::Result<()>>;
+
+thread_local! {
+    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+}
+
+/// Run the installed hook, if any. The hook is taken out while it runs and put
+/// back afterwards, so a hook that panics leaves the slot empty.
+pub(super) fn fire(point: Point) -> miette::Result<()> {
+    let taken = HOOK.with(|slot| slot.borrow_mut().take());
+    let Some(mut hook) = taken else {
+        return Ok(());
+    };
+    let result = hook(point);
+    HOOK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(hook);
+        }
+    });
+    result
+}
+
+/// Clears this thread's hook when dropped.
+pub(super) struct Installed {
+    _private: (),
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        HOOK.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+/// Install `hook` for the current thread until the returned guard drops.
+pub(super) fn install(hook: impl FnMut(Point) -> miette::Result<()> + 'static) -> Installed {
+    HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    Installed { _private: () }
+}

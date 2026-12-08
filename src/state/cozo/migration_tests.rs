@@ -1,0 +1,1417 @@
+//! 0628: the Cozo v2 to v3 schema migration against partial, stale, lossy and
+//! ambiguous stores, and the open guard around it.
+//!
+//! Every store is in memory or under `tempfile::tempdir()`; nothing here opens
+//! a real `.ledgerful`. Fixtures are hand-built states, not captured stores.
+//! Two Cozo instances on one file in one process are not two processes: the
+//! cross-process claim of the guard rests on the `flock` / `LockFileEx`
+//! semantics of `fs4`.
+
+use super::migration_hooks::{self, Point};
+use super::queries::{CREATE_EDGE_TABLE, CREATE_FTS_INDEX, CREATE_NODE_TABLE};
+use crate::platform::urn::build_urn;
+use crate::state::graph_kinds::NodeKind;
+use crate::state::storage_cozo::CozoStorage;
+use cozo::{DataValue, DbInstance, JsonData, NamedRows, ScriptMutability, TransactionPayload};
+use serde_json::{Value as Json, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const FAULT: &str = "zz_fault_0628";
+const HANG: Duration = Duration::from_secs(60);
+/// `urn:ledgerful:` followed by U+10FFFF and `x`: it starts with the prefix
+/// but sorts after the bound the pinned planner derives for `starts_with`.
+const BOUNDARY: &str = "urn:ledgerful:\u{10FFFF}x";
+const PROBE_DEFAULT_NODES: usize = 2000;
+
+const PUT_NODES: &str = "?[id, label, category, risk_score, metadata] <- $batch :put node";
+const PUT_EDGES: &str =
+    "?[source, target, relation, confidence, provenance_id] <- $batch :put edge";
+const READ_NODES: &str = "?[id, label, category, risk_score, metadata] := *node{id, label, category, risk_score, metadata}";
+const READ_EDGES: &str = "?[source, target, relation, confidence, provenance_id] := *edge{source, target, relation, confidence, provenance_id}";
+
+// ---- fixtures --------------------------------------------------------------------
+
+type NodeIn = (String, String, String, f64, Json);
+type EdgeIn = (String, String, String, f64, String);
+
+#[derive(Clone, Debug, Default)]
+struct V2Fixture {
+    nodes: Vec<NodeIn>,
+    edges: Vec<EdgeIn>,
+}
+
+fn n(id: &str, label: &str, category: &str, risk: f64, meta: Json) -> NodeIn {
+    (
+        id.to_string(),
+        label.to_string(),
+        category.to_string(),
+        risk,
+        meta,
+    )
+}
+
+fn e(source: &str, target: &str, relation: &str, confidence: f64, prov: &str) -> EdgeIn {
+    (
+        source.to_string(),
+        target.to_string(),
+        relation.to_string(),
+        confidence,
+        prov.to_string(),
+    )
+}
+
+fn v2_standard() -> V2Fixture {
+    V2Fixture {
+        nodes: vec![
+            n("src/a.rs", "a.rs", "file", 0.25, json!({"lang": "rust"})),
+            n("src/b.rs", "b.rs", "file", 0.5, json!({})),
+            n("a::f", "f", "symbol", 1.0, json!({"kind": "fn"})),
+            n("a::g", "g", "code", 0.0, json!({})),
+        ],
+        edges: vec![
+            e("src/a.rs", "src/b.rs", "imports", 0.9, "prov-1"),
+            e("a::f", "a::g", "calls", 1.0, "prov-2"),
+            e("a::g", "a::f", "call", 0.5, ""),
+        ],
+    }
+}
+
+/// Round-4 finding 1: arrays and scalars are carried through unchanged; only
+/// objects gain `schema_version`.
+fn v2_non_object_metadata() -> V2Fixture {
+    V2Fixture {
+        nodes: vec![
+            n("n/arr.rs", "arr", "file", 0.1, json!(["x", 1])),
+            n("n/str.rs", "str", "file", 0.2, json!("s")),
+            n("n/num.rs", "num", "file", 0.3, json!(7)),
+            n("n/bool.rs", "bool", "file", 0.4, json!(true)),
+            n("n/obj.rs", "obj", "file", 0.5, json!({"k": "v"})),
+        ],
+        edges: Vec::new(),
+    }
+}
+
+/// Two rows normalizing to one URN (`src/a.rs` and `src\a.rs`; `a/s.rs` and
+/// `a\s.rs` as edge sources) with `fillers` rows whose keys sort between them
+/// (`/` is 0x2F, `\` is 0x5C), so the pair falls into different 200-row chunks.
+fn collide_fixture(fillers: usize) -> V2Fixture {
+    let mut nodes = vec![
+        n("src/a.rs", "slash", "file", 0.5, json!({})),
+        n("src\\a.rs", "backslash", "file", 0.5, json!({})),
+    ];
+    let mut edges = vec![
+        e("a/s.rs", "t.rs", "imports", 0.9, "prov-z"),
+        e("a\\s.rs", "t.rs", "imports", 0.1, "prov-a"),
+    ];
+    for i in 0..fillers {
+        nodes.push(n(&format!("src/f{i:03}.rs"), "f", "file", 0.0, json!({})));
+        edges.push(e(&format!("a/t{i:03}.rs"), "t.rs", "imports", 0.5, "p"));
+    }
+    V2Fixture { nodes, edges }
+}
+
+fn s(v: &str) -> DataValue {
+    DataValue::Str(v.into())
+}
+
+fn node_cells(row: &NodeIn) -> DataValue {
+    DataValue::List(Box::new(vec![
+        s(&row.0),
+        s(&row.1),
+        s(&row.2),
+        DataValue::from(row.3),
+        DataValue::Json(Box::new(JsonData(row.4.clone()))),
+    ]))
+}
+
+fn edge_cells(row: &EdgeIn) -> DataValue {
+    DataValue::List(Box::new(vec![
+        s(&row.0),
+        s(&row.1),
+        s(&row.2),
+        DataValue::from(row.3),
+        s(&row.4),
+    ]))
+}
+
+fn batch(rows: Vec<DataValue>) -> BTreeMap<String, DataValue> {
+    let mut params = BTreeMap::new();
+    params.insert("batch".to_string(), DataValue::List(Box::new(rows)));
+    params
+}
+
+fn put_nodes(st: &CozoStorage, nodes: &[NodeIn]) {
+    for chunk in nodes.chunks(5000) {
+        st.run_script_with_params(
+            PUT_NODES,
+            batch(chunk.iter().map(node_cells).collect()),
+            ScriptMutability::Mutable,
+        )
+        .expect("put nodes");
+    }
+}
+
+fn put_edges(st: &CozoStorage, edges: &[EdgeIn]) {
+    for chunk in edges.chunks(5000) {
+        st.run_script_with_params(
+            PUT_EDGES,
+            batch(chunk.iter().map(edge_cells).collect()),
+            ScriptMutability::Mutable,
+        )
+        .expect("put edges");
+    }
+}
+
+fn set_version(st: &CozoStorage, version: &str) {
+    st.run_script(&format!(
+        "?[key, value] <- [[\"cozo_schema_version\", \"{version}\"]] :put cozo_meta"
+    ))
+    .expect("put version");
+}
+
+fn seed_v2(st: &CozoStorage, fx: &V2Fixture) {
+    put_nodes(st, &fx.nodes);
+    put_edges(st, &fx.edges);
+    set_version(st, "2");
+}
+
+fn store_with(fx: &V2Fixture) -> CozoStorage {
+    let st = CozoStorage::new_in_memory().expect("in-memory store");
+    seed_v2(&st, fx);
+    st
+}
+
+// ---- dumps and the independent expectation ---------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+struct Dump {
+    nodes: Vec<NodeIn>,
+    edges: Vec<EdgeIn>,
+    version: String,
+}
+
+fn cell_str(v: &DataValue) -> String {
+    match v {
+        DataValue::Str(text) => text.to_string(),
+        other => panic!("expected a string cell, got {other:?}"),
+    }
+}
+
+fn cell_f64(v: &DataValue) -> f64 {
+    v.get_float()
+        .unwrap_or_else(|| panic!("expected a number cell, got {v:?}"))
+}
+
+fn cell_json(v: &DataValue) -> Json {
+    match v {
+        DataValue::Json(j) => j.0.clone(),
+        other => panic!("expected a JSON cell, got {other:?}"),
+    }
+}
+
+fn node_rows(rows: &NamedRows) -> Vec<NodeIn> {
+    let mut out: Vec<NodeIn> = rows
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                cell_str(&r[0]),
+                cell_str(&r[1]),
+                cell_str(&r[2]),
+                cell_f64(&r[3]),
+                cell_json(&r[4]),
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn edge_rows(rows: &NamedRows) -> Vec<EdgeIn> {
+    let mut out: Vec<EdgeIn> = rows
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                cell_str(&r[0]),
+                cell_str(&r[1]),
+                cell_str(&r[2]),
+                cell_f64(&r[3]),
+                cell_str(&r[4]),
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    out
+}
+
+fn dump(st: &CozoStorage) -> Dump {
+    let relations = st.get_relations().expect("relations");
+    let has = |name: &str| relations.iter().any(|r| r == name);
+    let nodes = if has("node") {
+        node_rows(&st.run_script(READ_NODES).expect("read nodes"))
+    } else {
+        Vec::new()
+    };
+    let edges = if has("edge") {
+        edge_rows(&st.run_script(READ_EDGES).expect("read edges"))
+    } else {
+        Vec::new()
+    };
+    let version = if has("cozo_meta") {
+        st.run_script("?[value] := *cozo_meta{key: \"cozo_schema_version\", value: value}")
+            .expect("read version")
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .map(cell_str)
+            .unwrap_or_else(|| "<no row>".to_string())
+    } else {
+        "<no cozo_meta>".to_string()
+    };
+    Dump {
+        nodes,
+        edges,
+        version,
+    }
+}
+
+fn node_kind(category: &str) -> NodeKind {
+    match category {
+        "symbol" | "code" => NodeKind::Symbol,
+        _ => NodeKind::File,
+    }
+}
+
+fn v3_meta(meta: &Json) -> Json {
+    let mut meta = meta.clone();
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("schema_version".to_string(), json!("v1"));
+    }
+    meta
+}
+
+fn node_order(a: &NodeIn, b: &NodeIn) -> std::cmp::Ordering {
+    a.1.cmp(&b.1)
+        .then_with(|| a.2.cmp(&b.2))
+        .then_with(|| a.3.total_cmp(&b.3))
+        .then_with(|| a.4.to_string().cmp(&b.4.to_string()))
+}
+
+fn edge_order(a: &EdgeIn, b: &EdgeIn) -> std::cmp::Ordering {
+    a.3.total_cmp(&b.3).then_with(|| a.4.cmp(&b.4))
+}
+
+/// The v3 rows of a v2 fixture, computed without `init.rs`: ids from
+/// `build_urn`, kinds and relations by the documented guesses, provenance
+/// verbatim, and for rows that collide on a new key the greatest converted row
+/// (`oracle_winner`, the page-size-independent rule of D-E).
+fn expected_v3(fx: &V2Fixture) -> Dump {
+    let mut nodes: BTreeMap<String, NodeIn> = BTreeMap::new();
+    for (id, label, category, risk, meta) in &fx.nodes {
+        let kind = node_kind(category);
+        let row = (
+            build_urn(kind, id),
+            label.clone(),
+            kind.to_string(),
+            *risk,
+            v3_meta(meta),
+        );
+        oracle_winner(&mut nodes, row.0.clone(), row, node_order);
+    }
+    let mut edges: BTreeMap<(String, String, String), EdgeIn> = BTreeMap::new();
+    for (source, target, relation, confidence, prov) in &fx.edges {
+        let calls = relation == "calls" || relation == "call";
+        let kind = if calls {
+            NodeKind::Symbol
+        } else {
+            NodeKind::File
+        };
+        let new_relation = if calls { "calls" } else { "depends_on" };
+        let row = (
+            build_urn(kind, source),
+            build_urn(kind, target),
+            new_relation.to_string(),
+            *confidence,
+            prov.clone(),
+        );
+        let key = (row.0.clone(), row.1.clone(), row.2.clone());
+        oracle_winner(&mut edges, key, row, edge_order);
+    }
+    Dump {
+        nodes: nodes.into_values().collect(),
+        edges: edges.into_values().collect(),
+        version: "3".to_string(),
+    }
+}
+
+/// Keep the greater of the row already at `key` and `row`.
+fn oracle_winner<K: Ord, R>(
+    map: &mut BTreeMap<K, R>,
+    key: K,
+    row: R,
+    order: fn(&R, &R) -> std::cmp::Ordering,
+) {
+    let keep_seen = map
+        .get(&key)
+        .is_some_and(|seen| order(seen, &row) != std::cmp::Ordering::Less);
+    if !keep_seen {
+        map.insert(key, row);
+    }
+}
+
+/// One uncontended migration of an identically seeded in-memory twin, by the
+/// code at this commit (P19).
+fn reference_dump(fx: &V2Fixture) -> Dump {
+    let st = store_with(fx);
+    st.migrate_cozo_schema().expect("reference migration");
+    dump(&st)
+}
+
+fn err_text<T>(result: miette::Result<T>) -> Option<String> {
+    match result {
+        Ok(_) => None,
+        Err(e) => Some(format!("{e:?}")),
+    }
+}
+
+// ---- on-disk shapes --------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    NodeId,
+    EdgeSource,
+    EdgeTarget,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Offender {
+    Clean,
+    LegacyNode,
+    Boundary(Place),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    MissingRelations { with_edge: bool },
+    V1,
+    NoMeta,
+}
+
+fn put_offender(st: &CozoStorage, offender: Offender) {
+    match offender {
+        Offender::Clean => {}
+        Offender::LegacyNode => put_nodes(
+            st,
+            &[n(
+                "urn:ledgerful:legacy.rs",
+                "legacy.rs",
+                "file",
+                0.0,
+                json!({}),
+            )],
+        ),
+        Offender::Boundary(Place::NodeId) => {
+            put_nodes(st, &[n(BOUNDARY, "boundary", "file", 0.0, json!({}))]);
+        }
+        Offender::Boundary(Place::EdgeSource) => {
+            put_edges(st, &[e(BOUNDARY, "src/b.rs", "imports", 1.0, "p")]);
+        }
+        Offender::Boundary(Place::EdgeTarget) => {
+            put_edges(st, &[e("src/a.rs", BOUNDARY, "owns", 1.0, "p")]);
+        }
+    }
+}
+
+const LEDGER_ENTRY_ROWS: &str = "?[id, tx_id, category, entry_type, entity_normalized, change_type, summary, reason, committed_at, is_breaking, verification_status, trace_id, signature, public_key, risk, related_tickets] <- [[1, \"tx-1\", \"BUGFIX\", \"COMMIT\", \"src/a.rs\", \"MODIFY\", \"s1\", \"r1\", \"2026-01-01T00:00:00Z\", false, \"none\", \"tr-1\", \"\", \"\", \"Low\", \"[]\"], [2, \"tx-2\", \"BUGFIX\", \"COMMIT\", \"src/b.rs\", \"MODIFY\", \"s2\", \"r2\", \"2026-01-02T00:00:00Z\", false, \"none\", \"tr-2\", \"\", \"\", \"Low\", \"[]\"]] :put ledger_entry";
+
+/// Builds an on-disk store: a fresh store through the public constructor, the
+/// standard v2 rows, the offender, then the shape. Returns the store path and
+/// the sorted relation list (the pre-state). The store is shut down.
+fn on_disk_store(dir: &Path, shape: Shape, offender: Offender) -> (PathBuf, Vec<String>) {
+    let path = dir.join("ledger.cozo");
+    let st = CozoStorage::new(&path).expect("fresh on-disk store");
+    seed_v2(&st, &v2_standard());
+    put_offender(&st, offender);
+    match shape {
+        Shape::MissingRelations { with_edge } => {
+            let mut gone = vec![
+                "service_roots",
+                "service_dependencies",
+                "ledger_link",
+                "project_symbol",
+                "ledger_entry",
+            ];
+            if !with_edge {
+                gone.push("edge");
+            }
+            for relation in gone {
+                st.run_script(&format!("::remove {relation}"))
+                    .expect("remove relation");
+            }
+        }
+        Shape::V1 => {
+            st.run_script(LEDGER_ENTRY_ROWS).expect("ledger rows");
+            set_version(&st, "1");
+        }
+        Shape::NoMeta => {
+            st.run_script("::remove cozo_meta")
+                .expect("remove cozo_meta");
+        }
+    }
+    let mut relations = st.get_relations().expect("relations");
+    relations.sort();
+    st.shutdown();
+    (path, relations)
+}
+
+fn store_bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).expect("read store file")
+}
+
+fn dir_names(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+fn assert_public_refusal(
+    label: &str,
+    dir: &Path,
+    path: &Path,
+    relations_before: &[String],
+    version_before: &str,
+) {
+    let before = store_bytes(path);
+    let text = err_text(CozoStorage::new(path));
+    assert!(
+        text.is_some(),
+        "{label}: the public open must refuse a pre-v3 store holding urn-shaped ids"
+    );
+    let text = text.unwrap_or_default();
+    assert!(
+        text.contains("refusing to migrate"),
+        "{label}: the refusal must say so, got: {text}"
+    );
+    assert!(
+        store_bytes(path) == before,
+        "{label}: the refused store file must be byte-identical"
+    );
+    let allowed: BTreeSet<String> = ["ledger.cozo", "ledger.cozo.open.lock"]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let names = dir_names(dir);
+    assert!(
+        names.is_subset(&allowed),
+        "{label}: no other file may be left beside the store, got {names:?}"
+    );
+    let reader = CozoStorage::new_read_only(path).expect("read-only reopen");
+    let mut relations = reader.get_relations().expect("relations");
+    relations.sort();
+    assert_eq!(
+        relations, relations_before,
+        "{label}: no relation may have been created or removed"
+    );
+    assert_eq!(
+        dump(&reader).version,
+        version_before,
+        "{label}: the version must be unchanged"
+    );
+}
+
+fn assert_refused(label: &str, st: &CozoStorage) {
+    let before = dump(st);
+    let text = err_text(st.migrate_cozo_schema());
+    assert!(
+        text.is_some(),
+        "{label}: a pre-v3 store holding urn-shaped ids must be refused"
+    );
+    let text = text.unwrap_or_default();
+    assert!(
+        text.contains("refusing to migrate"),
+        "{label}: the refusal must say so, got: {text}"
+    );
+    assert!(
+        dump(st) == before,
+        "{label}: a refused migration must leave the store unchanged"
+    );
+}
+
+fn urn_file(id: &str) -> String {
+    build_urn(NodeKind::File, id)
+}
+
+// ---- controls and reds of C3 ------------------------------------------------------
+
+#[test]
+fn v2_to_v3_single_pass_ids_and_relations() {
+    let fx = v2_standard();
+    let st = store_with(&fx);
+    st.migrate_cozo_schema().expect("migration");
+    let got = dump(&st);
+    let want = expected_v3(&fx);
+    let ids = |d: &Dump| d.nodes.iter().map(|r| r.0.clone()).collect::<Vec<_>>();
+    let keys = |d: &Dump| {
+        d.edges
+            .iter()
+            .map(|r| (r.0.clone(), r.1.clone(), r.2.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&got), ids(&want), "i3: node ids are the build_urn set");
+    assert_eq!(
+        keys(&got),
+        keys(&want),
+        "i3: edge keys are the expected set"
+    );
+    assert_eq!(got.version, "3", "i3: the version is 3");
+}
+
+#[test]
+fn v2_to_v3_preserves_full_row_contents() {
+    let fx = v2_standard();
+    let st = store_with(&fx);
+    st.migrate_cozo_schema().expect("migration");
+    let got = dump(&st);
+    let want = expected_v3(&fx);
+    assert!(
+        got == want,
+        "q1: migrated rows must equal the expected v3 rows\n got: {got:?}\nwant: {want:?}"
+    );
+}
+
+#[test]
+fn v2_to_v3_keeps_non_object_metadata() {
+    let fx = v2_non_object_metadata();
+    let st = store_with(&fx);
+    st.migrate_cozo_schema().expect("migration");
+    let got = dump(&st);
+    let want = expected_v3(&fx);
+    assert!(
+        got.nodes == want.nodes,
+        "nom: non-object metadata must be carried through and objects gain schema_version\n got: {:?}\nwant: {:?}",
+        got.nodes,
+        want.nodes
+    );
+}
+
+fn fault_at(point: Point, label: &str) {
+    let st = store_with(&v2_standard());
+    let before = dump(&st);
+    let _hook = migration_hooks::install(move |p| {
+        if p == point {
+            Err(miette::miette!("{FAULT}"))
+        } else {
+            Ok(())
+        }
+    });
+    let text = err_text(st.migrate_cozo_schema());
+    assert!(text.is_some(), "{label}: the migration must fail");
+    let text = text.unwrap_or_default();
+    assert!(
+        text.contains(FAULT),
+        "{label}: the failure must be the injected fault, got: {text}"
+    );
+    let after = dump(&st);
+    assert!(
+        after == before && after.version == "2",
+        "{label}: a failed migration must leave the v2 store unchanged\n got: {after:?}"
+    );
+}
+
+#[test]
+fn v2_to_v3_fault_after_nodes_leaves_v2_store_unchanged() {
+    fault_at(Point::AfterNodes, "a1a");
+}
+
+#[test]
+fn v2_to_v3_fault_after_edges_leaves_v2_store_unchanged() {
+    fault_at(Point::AfterEdges, "a1b");
+}
+
+#[test]
+fn refuses_graph_already_migrated_then_version_reset() {
+    let st = store_with(&v2_standard());
+    st.migrate_cozo_schema().expect("first migration");
+    set_version(&st, "2");
+    assert_refused("i1a", &st);
+}
+
+#[test]
+fn refuses_nodes_put_but_plain_not_removed() {
+    let fx = v2_standard();
+    let mut nodes = fx.nodes.clone();
+    nodes.extend(expected_v3(&fx).nodes);
+    let st = CozoStorage::new_in_memory().expect("store");
+    seed_v2(
+        &st,
+        &V2Fixture {
+            nodes,
+            edges: fx.edges.clone(),
+        },
+    );
+    assert_refused("i2a", &st);
+}
+
+#[test]
+fn refuses_urn_nodes_with_plain_and_urn_edges() {
+    let fx = v2_standard();
+    let want = expected_v3(&fx);
+    let mut edges = fx.edges.clone();
+    edges.extend(want.edges.clone());
+    let st = CozoStorage::new_in_memory().expect("store");
+    seed_v2(
+        &st,
+        &V2Fixture {
+            nodes: want.nodes,
+            edges,
+        },
+    );
+    assert_refused("i2b", &st);
+}
+
+#[test]
+fn refuses_edge_with_both_endpoints_urn_shaped() {
+    let st = store_with(&v2_standard());
+    put_edges(
+        &st,
+        &[e(
+            &urn_file("src/a.rs"),
+            &urn_file("src/b.rs"),
+            "owns",
+            1.0,
+            "p",
+        )],
+    );
+    assert_refused("i5", &st);
+}
+
+#[test]
+fn refuses_legacy_node_id_that_looks_like_a_urn() {
+    let st = store_with(&v2_standard());
+    put_offender(&st, Offender::LegacyNode);
+    assert_refused("amb", &st);
+}
+
+#[test]
+fn refuses_mixed_edge_source_urn_target_plain() {
+    let st = store_with(&v2_standard());
+    put_edges(
+        &st,
+        &[e(&urn_file("src/a.rs"), "src/b.rs", "imports", 1.0, "p")],
+    );
+    assert_refused("mx1", &st);
+}
+
+#[test]
+fn refuses_mixed_edge_target_urn_source_plain() {
+    let st = store_with(&v2_standard());
+    put_edges(
+        &st,
+        &[e("src/a.rs", &urn_file("src/b.rs"), "imports", 1.0, "p")],
+    );
+    assert_refused("mx2", &st);
+}
+
+#[test]
+fn public_open_refuses_missing_relations_store_byte_untouched() {
+    for with_edge in [true, false] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, relations) = on_disk_store(
+            dir.path(),
+            Shape::MissingRelations { with_edge },
+            Offender::LegacyNode,
+        );
+        assert_public_refusal("pub1", dir.path(), &path, &relations, "2");
+    }
+}
+
+#[test]
+fn public_open_refuses_v1_store_byte_untouched() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, relations) = on_disk_store(dir.path(), Shape::V1, Offender::LegacyNode);
+    assert_public_refusal("pub2", dir.path(), &path, &relations, "1");
+}
+
+#[test]
+fn public_open_refuses_store_without_cozo_meta_byte_untouched() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, relations) = on_disk_store(dir.path(), Shape::NoMeta, Offender::LegacyNode);
+    assert_public_refusal("pub3", dir.path(), &path, &relations, "<no cozo_meta>");
+}
+
+#[test]
+fn public_open_refuses_prefixed_id_at_the_unicode_boundary_byte_untouched() {
+    for place in [Place::NodeId, Place::EdgeSource, Place::EdgeTarget] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, relations) = on_disk_store(
+            dir.path(),
+            Shape::MissingRelations { with_edge: true },
+            Offender::Boundary(place),
+        );
+        assert_public_refusal("pub4", dir.path(), &path, &relations, "2");
+    }
+}
+
+#[test]
+fn backend_open_of_an_existing_store_is_byte_neutral() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = on_disk_store(
+        dir.path(),
+        Shape::MissingRelations { with_edge: true },
+        Offender::LegacyNode,
+    );
+    let before = store_bytes(&path);
+    let db = super::init::initialize_instance(&path, false).expect("backend open");
+    drop(db);
+    let after = store_bytes(&path);
+    println!(
+        "byt: bytes_before={} bytes_after={} equal={}",
+        before.len(),
+        after.len(),
+        before == after
+    );
+    assert!(
+        after == before,
+        "byt: the backend open alone must leave the store bytes unchanged"
+    );
+    assert!(
+        !dir.path().join("ledger.cozo-journal").exists(),
+        "byt: no journal may remain"
+    );
+}
+
+#[test]
+fn v1_store_without_urn_ids_still_migrates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = on_disk_store(dir.path(), Shape::V1, Offender::Clean);
+    let st = CozoStorage::new(&path).expect("v1ok: a clean v1 store must still migrate");
+    let got = dump(&st);
+    assert_eq!(got.version, "3", "v1ok: the version is 3");
+    let ids: Vec<String> = got.nodes.iter().map(|r| r.0.clone()).collect();
+    let want: Vec<String> = expected_v3(&v2_standard())
+        .nodes
+        .iter()
+        .map(|r| r.0.clone())
+        .collect();
+    assert_eq!(ids, want, "v1ok: node ids are the build_urn set");
+    let entries = st
+        .run_script("?[count(id)] := *ledger_entry{id}")
+        .expect("count ledger_entry");
+    let count = entries
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(DataValue::get_int);
+    assert_eq!(count, Some(2), "v1ok: ledger_entry keeps its two rows");
+}
+
+#[test]
+fn v2_to_v3_collision_across_chunks_keeps_the_greatest_row() {
+    let fx = collide_fixture(250);
+    let want = expected_v3(&fx);
+    let st = store_with(&fx);
+    st.migrate_cozo_schema().expect("migration");
+    let got = dump(&st);
+    let node_key = urn_file("src/a.rs");
+    let edge_key = urn_file("a/s.rs");
+    let node = got.nodes.iter().find(|r| r.0 == node_key);
+    let edge = got.edges.iter().find(|r| r.0 == edge_key);
+    let want_node = want.nodes.iter().find(|r| r.0 == node_key);
+    let want_edge = want.edges.iter().find(|r| r.0 == edge_key);
+    let label = node.map(|r| r.1.clone()).unwrap_or_default();
+    let confidence = edge.map(|r| r.3).unwrap_or(f64::NAN);
+    println!("col: kept node {node:?} and edge {edge:?}");
+    assert!(
+        got.nodes.len() == 251
+            && got.edges.len() == 251
+            && node.is_some()
+            && node == want_node
+            && edge.is_some()
+            && edge == want_edge,
+        "col: the greatest converted row must win a collision that spans 200-row chunks, got {label} and {confidence}"
+    );
+}
+
+// ---- R1: a stale second opener ---------------------------------------------------
+
+#[derive(Debug)]
+enum Ev {
+    ARead(u32),
+    BRead(u32),
+    ADone(Result<(), String>),
+    BDone(Result<(), String>),
+}
+
+/// Releases every blocked worker when dropped, so a failing assertion in the
+/// test thread never leaves a worker blocked in `recv`.
+struct ReleaseOnDrop(Vec<mpsc::Sender<()>>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        for sender in &self.0 {
+            let _ = sender.send(());
+        }
+    }
+}
+
+fn wait_for(rx: &mpsc::Receiver<Ev>, step: &str) -> Ev {
+    rx.recv_timeout(HANG)
+        .unwrap_or_else(|err| panic!("hang guard at step '{step}': {err}"))
+}
+
+fn open_result(path: &Path) -> Result<(), String> {
+    CozoStorage::new(path)
+        .map(|_| ())
+        .map_err(|err| format!("{err:?}"))
+}
+
+fn v2_on_disk(dir: &Path, fx: &V2Fixture) -> PathBuf {
+    let path = dir.join("ledger.cozo");
+    let st = CozoStorage::new(&path).expect("fresh on-disk store");
+    seed_v2(&st, fx);
+    st.shutdown();
+    path
+}
+
+#[test]
+fn stale_second_opener_does_not_remigrate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
+    let (rel_a_tx, rel_a_rx) = mpsc::channel::<()>();
+    let (rel_b_tx, rel_b_rx) = mpsc::channel::<()>();
+    let _release = ReleaseOnDrop(vec![rel_a_tx.clone(), rel_b_tx.clone()]);
+
+    let thread_a = {
+        let ev = ev_tx.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let hook_ev = ev.clone();
+            let _hook = migration_hooks::install(move |point| {
+                if let Point::VersionRead(v) = point {
+                    let _ = hook_ev.send(Ev::ARead(v));
+                    let _ = rel_a_rx.recv_timeout(HANG);
+                }
+                Ok(())
+            });
+            let _ = ev.send(Ev::ADone(open_result(&path)));
+        })
+    };
+    let a_seen = match wait_for(&ev_rx, "A reads the version") {
+        Ev::ARead(v) => v,
+        other => panic!("r1: unexpected event {other:?}"),
+    };
+
+    let thread_b = {
+        let ev = ev_tx.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let hook_ev = ev.clone();
+            let _hook = migration_hooks::install(move |point| {
+                if let Point::VersionRead(v) = point {
+                    let _ = hook_ev.send(Ev::BRead(v));
+                    let _ = rel_b_rx.recv_timeout(HANG);
+                }
+                Ok(())
+            });
+            let _ = ev.send(Ev::BDone(open_result(&path)));
+        })
+    };
+    let mut b_seen: Option<u32> = match wait_for(&ev_rx, "B reaches its next point") {
+        Ev::BRead(v) => Some(v),
+        other => panic!("r1: unexpected event {other:?}"),
+    };
+
+    rel_a_tx.send(()).expect("release A");
+    let a_result = loop {
+        match wait_for(&ev_rx, "A finishes") {
+            Ev::ADone(result) => break result,
+            Ev::BRead(v) => b_seen = Some(v),
+            other => panic!("r1: unexpected event {other:?}"),
+        }
+    };
+    rel_b_tx.send(()).expect("release B");
+    let b_result = loop {
+        match wait_for(&ev_rx, "B finishes") {
+            Ev::BDone(result) => break result,
+            Ev::BRead(v) => b_seen = Some(v),
+            other => panic!("r1: unexpected event {other:?}"),
+        }
+    };
+    thread_a.join().expect("thread A");
+    thread_b.join().expect("thread B");
+
+    assert_eq!(
+        b_seen,
+        Some(3),
+        "r1: the second opener must observe version 3 after the first finished"
+    );
+    assert_eq!(
+        a_seen, 2,
+        "r1: the first opener must have started from version 2"
+    );
+    assert!(
+        a_result.is_ok() && b_result.is_ok(),
+        "r1: both opens must succeed: {a_result:?} {b_result:?}"
+    );
+    let reader = CozoStorage::new_read_only(&path).expect("read-only reopen");
+    let got = dump(&reader);
+    assert!(
+        got == reference_dump(&v2_standard()) && got.version == "3",
+        "r1: stale second opener must leave exactly the migrated rows\n got: {got:?}"
+    );
+}
+
+// ---- PRB: the pinned multi-transaction protocol ----------------------------------
+
+fn first_col(rows: &NamedRows) -> Vec<String> {
+    let mut out: Vec<String> = rows.rows.iter().map(|r| cell_str(&r[0])).collect();
+    out.sort();
+    out
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+    out.sort();
+    out
+}
+
+fn plain_node(id: &str) -> NodeIn {
+    n(id, id, "file", 0.0, json!({}))
+}
+
+const LOW: &str = "?[id, label, category, risk_score, metadata] := *node{id, label, category, risk_score, metadata}, id < \"urn:ledgerful:\"\n:limit 3";
+const HIGH: &str = "?[id, label, category, risk_score, metadata] := *node{id, label, category, risk_score, metadata}, id >= \"urn:ledgerful;\"\n:limit 3";
+const PROBE_NODE: &str =
+    "?[id] := *node{id}, id >= \"urn:ledgerful:\", id < \"urn:ledgerful;\"\n:limit 1";
+const PROBE_SOURCE: &str = "?[source] := *edge{source}, source >= \"urn:ledgerful:\", source < \"urn:ledgerful;\"\n:limit 1";
+const PROBE_TARGET: &str = "?[target] := *edge{target}, target >= \"urn:ledgerful:\", target < \"urn:ledgerful;\"\n:limit 1";
+const EDGE_LOW: &str = "?[source, target, relation, confidence, provenance_id] := *edge{source, target, relation, confidence, provenance_id}, source < \"urn:ledgerful:\"\n:limit 3";
+const EDGE_HIGH: &str = "?[source, target, relation, confidence, provenance_id] := *edge{source, target, relation, confidence, provenance_id}, source >= \"urn:ledgerful;\"\n:limit 3";
+
+/// Drop the sender and wait until the worker has dropped its result sender,
+/// which it does only after the transaction itself was dropped.
+fn settle(tx: cozo::MultiTransaction) {
+    let cozo::MultiTransaction { sender, receiver } = tx;
+    drop(sender);
+    while receiver.recv_timeout(HANG).is_ok() {}
+}
+
+fn prb_engine(engine: &str, path: &Path) {
+    let db = DbInstance::new(engine, path, "").expect("prb: open");
+    for script in [CREATE_NODE_TABLE, CREATE_EDGE_TABLE, CREATE_FTS_INDEX] {
+        db.run_script(script, BTreeMap::new(), ScriptMutability::Mutable)
+            .expect("prb: schema");
+    }
+    let read_ids = |db: &DbInstance| {
+        first_col(
+            &db.run_script(
+                "?[id] := *node{id}",
+                BTreeMap::new(),
+                ScriptMutability::Immutable,
+            )
+            .expect("prb: read"),
+        )
+    };
+
+    // (a) read-your-writes inside a write transaction.
+    let tx = db.multi_transaction(true);
+    tx.run_script(PUT_NODES, batch(vec![node_cells(&plain_node("a"))]))
+        .expect("prb(a): put");
+    let seen = first_col(
+        &tx.run_script("?[id] := *node{id}", BTreeMap::new())
+            .expect("prb(a): read"),
+    );
+    assert_eq!(seen, strings(&["a"]), "prb(a) {engine}: read-your-writes");
+    // (b) a failed query leaves the transaction usable.
+    assert!(
+        tx.run_script("?[k] := *no_such_relation{k}", BTreeMap::new())
+            .is_err(),
+        "prb(b) {engine}: the bad query must fail"
+    );
+    let seen = first_col(
+        &tx.run_script("?[id] := *node{id}", BTreeMap::new())
+            .expect("prb(b): read after error"),
+    );
+    assert_eq!(seen, strings(&["a"]), "prb(b) {engine}: still usable");
+    // (c) commit through the channel returns the inner Ok.
+    tx.sender
+        .send(TransactionPayload::Commit)
+        .expect("prb(c): send commit");
+    let reply = tx.receiver.recv().expect("prb(c): reply");
+    assert!(reply.is_ok(), "prb(c) {engine}: commit reply must be Ok");
+    settle(tx);
+    assert_eq!(read_ids(&db), strings(&["a"]), "prb(c) {engine}: committed");
+
+    // (d) a dropped transaction rolls back.
+    let tx = db.multi_transaction(true);
+    tx.run_script(PUT_NODES, batch(vec![node_cells(&plain_node("d"))]))
+        .expect("prb(d): put");
+    settle(tx);
+    assert_eq!(
+        read_ids(&db),
+        strings(&["a"]),
+        "prb(d) {engine}: drop rolls back"
+    );
+    // (e) abort rolls back.
+    let tx = db.multi_transaction(true);
+    tx.run_script(PUT_NODES, batch(vec![node_cells(&plain_node("e"))]))
+        .expect("prb(e): put");
+    tx.abort().expect("prb(e): abort");
+    settle(tx);
+    assert_eq!(
+        read_ids(&db),
+        strings(&["a"]),
+        "prb(e) {engine}: abort rolls back"
+    );
+
+    // (f1) the script forms on an ordinary set.
+    let tx = db.multi_transaction(true);
+    let ordinary = [
+        "a",
+        "urn-legacy/x",
+        "urn:ledgerful:file:x",
+        "urn:other:y",
+        "util/z",
+    ];
+    let nodes: Vec<NodeIn> = ordinary.iter().copied().map(plain_node).collect();
+    tx.run_script(PUT_NODES, batch(nodes.iter().map(node_cells).collect()))
+        .expect("prb(f1): put nodes");
+    let edges: Vec<EdgeIn> = ordinary
+        .iter()
+        .map(|id| e(id, "t", "imports", 1.0, "p"))
+        .collect();
+    tx.run_script(PUT_EDGES, batch(edges.iter().map(edge_cells).collect()))
+        .expect("prb(f1): put edges");
+    let q = |script: &str| {
+        first_col(
+            &tx.run_script(script, BTreeMap::new())
+                .unwrap_or_else(|err| panic!("prb(f1): {script}: {err:?}")),
+        )
+    };
+    assert_eq!(
+        q(LOW),
+        strings(&["a", "urn-legacy/x"]),
+        "prb(f1) {engine}: low range"
+    );
+    assert_eq!(
+        q(HIGH),
+        strings(&["urn:other:y", "util/z"]),
+        "prb(f1) {engine}: high range"
+    );
+    assert_eq!(
+        q(PROBE_NODE),
+        strings(&["urn:ledgerful:file:x"]),
+        "prb(f1) {engine}: node probe"
+    );
+    assert_eq!(
+        q(PROBE_SOURCE),
+        strings(&["urn:ledgerful:file:x"]),
+        "prb(f1) {engine}: source probe"
+    );
+    assert_eq!(
+        q(EDGE_LOW),
+        strings(&["a", "urn-legacy/x"]),
+        "prb(f1) {engine}: edge low range"
+    );
+    assert_eq!(
+        q(EDGE_HIGH),
+        strings(&["urn:other:y", "util/z"]),
+        "prb(f1) {engine}: edge high range"
+    );
+    let mut ids = BTreeMap::new();
+    ids.insert(
+        "ids".to_string(),
+        DataValue::List(Box::new(vec![
+            DataValue::List(Box::new(vec![s("a")])),
+            DataValue::List(Box::new(vec![s("nope")])),
+        ])),
+    );
+    let joined = tx
+        .run_script(
+            "ids[id] <- $ids\n?[id, label, category, risk_score, metadata] := ids[id], *node{id, label, category, risk_score, metadata}",
+            ids,
+        )
+        .expect("prb(f1): join lookup");
+    assert_eq!(
+        first_col(&joined),
+        strings(&["a"]),
+        "prb(f1) {engine}: join lookup"
+    );
+    tx.run_script(
+        "?[id] <- $batch :rm node {id}",
+        batch(vec![DataValue::List(Box::new(vec![s("a")]))]),
+    )
+    .expect("prb(f1): rm node");
+    tx.run_script(
+        "old_edges[source, target, relation] <- $batch\n?[source, target, relation] := old_edges[source, target, relation], *edge{source, target, relation}\n:rm edge {source, target, relation}",
+        batch(vec![DataValue::List(Box::new(vec![s("a"), s("t"), s("imports")]))]),
+    )
+    .expect("prb(f1): rm edge");
+    assert!(
+        !q("?[id] := *node{id}").contains(&"a".to_string()),
+        "prb(f1) {engine}: rm node removed the row"
+    );
+    assert!(
+        !q("?[source] := *edge{source}").contains(&"a".to_string()),
+        "prb(f1) {engine}: rm edge removed the row"
+    );
+    tx.abort().expect("prb(f1): abort");
+    settle(tx);
+
+    // (f2) round-4 finding 3: the boundary id is the only row in the interval.
+    let tx = db.multi_transaction(true);
+    let boundary_set = ["a", "urn:ledgerful9x", "urn:ledgerful;x", BOUNDARY];
+    let nodes: Vec<NodeIn> = boundary_set.iter().copied().map(plain_node).collect();
+    tx.run_script(PUT_NODES, batch(nodes.iter().map(node_cells).collect()))
+        .expect("prb(f2): put nodes");
+    let mut edges: Vec<EdgeIn> = boundary_set
+        .iter()
+        .map(|id| e(id, "t", "imports", 1.0, "p"))
+        .collect();
+    edges.extend(
+        boundary_set
+            .iter()
+            .map(|id| e("s", id, "imports", 1.0, "p")),
+    );
+    tx.run_script(PUT_EDGES, batch(edges.iter().map(edge_cells).collect()))
+        .expect("prb(f2): put edges");
+    let q = |script: &str| {
+        first_col(
+            &tx.run_script(script, BTreeMap::new())
+                .unwrap_or_else(|err| panic!("prb(f2): {script}: {err:?}")),
+        )
+    };
+    assert_eq!(
+        q(PROBE_NODE),
+        strings(&[BOUNDARY]),
+        "prb(f2) {engine}: node probe"
+    );
+    assert_eq!(
+        q(PROBE_SOURCE),
+        strings(&[BOUNDARY]),
+        "prb(f2) {engine}: source probe"
+    );
+    assert_eq!(
+        q(PROBE_TARGET),
+        strings(&[BOUNDARY]),
+        "prb(f2) {engine}: target probe"
+    );
+    assert_eq!(
+        q(LOW),
+        strings(&["a", "urn:ledgerful9x"]),
+        "prb(f2) {engine}: low range"
+    );
+    assert_eq!(
+        q(HIGH),
+        strings(&["urn:ledgerful;x"]),
+        "prb(f2) {engine}: high range"
+    );
+    tx.abort().expect("prb(f2): abort");
+    settle(tx);
+
+    // (g) typed batches round-trip non-finite floats; a JSON batch cannot.
+    let tx = db.multi_transaction(true);
+    let odd = [
+        ("nan", f64::NAN),
+        ("pinf", f64::INFINITY),
+        ("ninf", f64::NEG_INFINITY),
+    ];
+    let nodes: Vec<NodeIn> = odd
+        .iter()
+        .map(|(id, v)| n(id, id, "file", *v, json!({})))
+        .collect();
+    tx.run_script(PUT_NODES, batch(nodes.iter().map(node_cells).collect()))
+        .expect("prb(g): typed nodes");
+    let edges: Vec<EdgeIn> = odd
+        .iter()
+        .map(|(id, v)| e(id, "t", "imports", *v, "p"))
+        .collect();
+    tx.run_script(PUT_EDGES, batch(edges.iter().map(edge_cells).collect()))
+        .expect("prb(g): typed edges");
+    let back = node_rows(
+        &tx.run_script(READ_NODES, BTreeMap::new())
+            .expect("prb(g): read"),
+    );
+    let risk = |id: &str| back.iter().find(|r| r.0 == id).map(|r| r.3).unwrap_or(0.0);
+    assert!(risk("nan").is_nan(), "prb(g) {engine}: NaN round-trips");
+    assert!(
+        risk("pinf").is_infinite() && risk("pinf") > 0.0,
+        "prb(g) {engine}: +inf round-trips"
+    );
+    assert!(
+        risk("ninf").is_infinite() && risk("ninf") < 0.0,
+        "prb(g) {engine}: -inf round-trips"
+    );
+    let back = edge_rows(
+        &tx.run_script(READ_EDGES, BTreeMap::new())
+            .expect("prb(g): read edges"),
+    );
+    assert!(
+        back.iter().any(|r| r.0 == "nan" && r.3.is_nan()),
+        "prb(g) {engine}: NaN confidence round-trips"
+    );
+    let mut json_batch = BTreeMap::new();
+    json_batch.insert(
+        "batch".to_string(),
+        DataValue::from(json!([["j", "j", "file", f64::NAN, {}]])),
+    );
+    assert!(
+        tx.run_script(PUT_NODES, json_batch).is_err(),
+        "prb(g) {engine}: a JSON batch turns NaN into null, which a Float column rejects"
+    );
+    tx.abort().expect("prb(g): abort");
+    settle(tx);
+}
+
+#[test]
+fn cozo_multi_transaction_protocol_probe() {
+    prb_engine("mem", Path::new(""));
+    let dir = tempfile::tempdir().expect("tempdir");
+    prb_engine("sqlite", &dir.path().join("prb.cozo"));
+}
+
+// ---- measurement (slow tier only) ------------------------------------------------
+
+fn current_rss(system: &mut sysinfo::System, pid: sysinfo::Pid) -> u64 {
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_memory(),
+    );
+    system.process(pid).map(|p| p.memory()).unwrap_or(0)
+}
+
+fn probe_id(i: usize) -> (String, &'static str) {
+    let k = i % 50;
+    let first_half = i % 4 < 2;
+    match (first_half, i % 2 == 0) {
+        (true, true) => (format!("src/d{k}/f{i}.rs"), "file"),
+        (true, false) => (format!("d{k}::f{i}"), "symbol"),
+        (false, true) => (format!("util/d{k}/f{i}.rs"), "file"),
+        (false, false) => (format!("web/d{k}/f{i}.rs"), "file"),
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn v2_to_v3_scale_probe__slow() {
+    let nodes_n: usize = std::env::var("LEDGERFUL_0628_PROBE_NODES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(PROBE_DEFAULT_NODES);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.cozo");
+    let ids: Vec<(String, &'static str)> = (0..nodes_n).map(probe_id).collect();
+    let mut nodes: Vec<NodeIn> = ids
+        .iter()
+        .map(|(id, category)| n(id, "n", category, 0.5, json!({"k": 1})))
+        .collect();
+    let mut edges: Vec<EdgeIn> = Vec::with_capacity(nodes_n * 3 + 4500);
+    for (i, (source, _)) in ids.iter().enumerate() {
+        for offset in [1, 7, 13] {
+            let target = &ids[(i + offset) % nodes_n].0;
+            edges.push(e(source, target, "imports", 0.5, "prov"));
+        }
+    }
+    for hub in 0..3 {
+        let source = format!("hub/h{hub}.rs");
+        nodes.push(n(&source, "hub", "file", 0.5, json!({})));
+        for k in 0..1500 {
+            let target = &ids[(hub * 1500 + k) % nodes_n].0;
+            edges.push(e(&source, target, "imports", 0.5, "prov"));
+        }
+    }
+    let (node_total, edge_total) = (nodes.len(), edges.len());
+    {
+        let fx = V2Fixture { nodes, edges };
+        let st = CozoStorage::new(&path).expect("fresh store");
+        seed_v2(&st, &fx);
+        st.shutdown();
+    }
+
+    let pid = sysinfo::Pid::from_u32(std::process::id());
+    let mut system = sysinfo::System::new();
+    let rss_before = current_rss(&mut system, pid);
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let sampler = std::thread::spawn(move || {
+        let mut system = sysinfo::System::new();
+        let mut peak = 0u64;
+        loop {
+            peak = peak.max(current_rss(&mut system, pid));
+            match stop_rx.recv_timeout(Duration::from_millis(25)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                _ => break peak,
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let st = CozoStorage::new(&path).expect("migration");
+    let wall_ms = started.elapsed().as_millis();
+    let _ = stop_tx.send(());
+    let peak = sampler.join().expect("sampler").max(rss_before);
+    let mb = |b: u64| b / (1024 * 1024);
+    let line = format!(
+        "scale-probe nodes={nodes_n} edges={edge_total} wall_ms={wall_ms} rss_before_mb={} rss_peak_mb={} growth_mb={} profile={}",
+        mb(rss_before),
+        mb(peak),
+        mb(peak.saturating_sub(rss_before)),
+        if cfg!(debug_assertions) {
+            "dev"
+        } else {
+            "release"
+        }
+    );
+    eprintln!("{line}");
+    println!("{line}");
+    if let Ok(out) = std::env::var("LEDGERFUL_0628_PROBE_OUT") {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(out)
+            .expect("probe output file");
+        writeln!(file, "{line}").expect("write probe line");
+    }
+    let count = |script: &str| {
+        st.run_script(script)
+            .expect("count")
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(DataValue::get_int)
+            .unwrap_or(-1)
+    };
+    assert_eq!(
+        count("?[count(id)] := *node{id}"),
+        node_total as i64,
+        "probe: node count unchanged"
+    );
+    assert_eq!(
+        count("?[count(source)] := *edge{source, target, relation}"),
+        edge_total as i64,
+        "probe: edge count unchanged"
+    );
+    assert_eq!(dump_version(&st), "3", "probe: version is 3");
+}
+
+fn dump_version(st: &CozoStorage) -> String {
+    st.run_script("?[value] := *cozo_meta{key: \"cozo_schema_version\", value: value}")
+        .expect("version")
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .map(cell_str)
+        .unwrap_or_default()
+}

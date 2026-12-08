@@ -99,6 +99,8 @@ pub fn migrate_cozo_schema(storage: &CozoStorage) -> Result<()> {
             }
         })
         .unwrap_or(1);
+    #[cfg(test)]
+    super::migration_hooks::fire(super::migration_hooks::Point::VersionRead(version))?;
 
     if version < 2 {
         info!("[migrate] Upgrading CozoDB schema from v1 to v2");
@@ -217,6 +219,8 @@ pub fn migrate_cozo_schema(storage: &CozoStorage) -> Result<()> {
             // Remove old nodes (only if they are different from new IDs)
             storage.remove_nodes_by_id(&old_ids)?;
         }
+        #[cfg(test)]
+        super::migration_hooks::fire(super::migration_hooks::Point::AfterNodes)?;
 
         // Migrate 'edge' table
         let edges = storage.run_script("?[source, target, relation, confidence, provenance_id] := *edge{source, target, relation, confidence, provenance_id}")?;
@@ -293,6 +297,8 @@ pub fn migrate_cozo_schema(storage: &CozoStorage) -> Result<()> {
             }
         }
 
+        #[cfg(test)]
+        super::migration_hooks::fire(super::migration_hooks::Point::AfterEdges)?;
         storage.run_script("?[key, value] <- [[\"cozo_schema_version\", \"3\"]] :put cozo_meta")?;
     }
 
