@@ -4973,14 +4973,17 @@ fn published_v0_2_17_docs_do_not_claim_an_unshipped_install() {
 #[test]
 fn readme_lists_the_live_package_manager_one_liners() {
     let readme = include_str!("../../README.md");
+    // Match the backtick-wrapped commands so a suffix typo such as
+    // `...-beta` cannot satisfy the pin.
     for snippet in REQUIRED_INSTALLATION_SNIPPETS {
+        let pinned = format!("`{snippet}`");
         assert!(
-            readme.contains(snippet),
-            "README.md is missing the live install snippet `{snippet}`"
+            readme.contains(&pinned),
+            "README.md is missing the live install snippet {pinned}"
         );
     }
     assert!(
-        readme.contains("winget install Ledgerful.Ledgerful"),
+        readme.contains("`winget install Ledgerful.Ledgerful`"),
         "README.md is missing the winget package id"
     );
 }

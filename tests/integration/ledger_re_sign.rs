@@ -1385,7 +1385,7 @@ fn re_sign_backup_failure_aborts_before_mutation__slow() {
 /// verify. The 2026-08 re-sign tests covered corruption, stale heads and backup
 /// failure, but never asserted which key a repaired row carries.
 #[test]
-#[serial(cwd)]
+#[serial(cwd, env)]
 #[allow(non_snake_case)]
 fn re_sign_with_a_rotated_identity_records_the_new_public_key__slow() {
     let _env_non_interactive = non_interactive();
@@ -1442,21 +1442,20 @@ fn re_sign_with_a_rotated_identity_records_the_new_public_key__slow() {
         "0000000000000000000000000000000000000000000000000000000000000000",
     );
 
-    // A second key directory stands in for a rotated identity. Flip the repo to
-    // require signatures so the batch MAINTENANCE row is signed too and its
-    // identity can be checked.
-    let config_path = root.join(".ledgerful").join("config.toml");
-    let config = std::fs::read_to_string(&config_path).expect("read .ledgerful/config.toml");
+    // A second key directory stands in for a rotated identity. Force
+    // signing-required mode so the batch MAINTENANCE row is signed too and its
+    // identity can be checked; assert the loaded config rather than the text.
     std::fs::write(
-        &config_path,
-        config.replace("require_signing = false", "require_signing = true"),
+        root.join(".ledgerful").join("config.toml"),
+        "[intent]\nrequire_signing = true\n",
     )
     .unwrap();
+    let config =
+        ledgerful::config::load::load_config(&ledgerful::state::layout::Layout::new(&root))
+            .unwrap();
     assert!(
-        std::fs::read_to_string(&config_path)
-            .unwrap()
-            .contains("require_signing = true"),
-        "fixture must require signatures for this test"
+        config.intent.require_signing,
+        "test must run with signing required"
     );
 
     let rotated = root.as_std_path().join(".ledgerful").join("keys-rotated");
@@ -1495,23 +1494,15 @@ fn re_sign_with_a_rotated_identity_records_the_new_public_key__slow() {
         1,
         "batch re-sign must emit exactly one MAINTENANCE entry"
     );
-    // The batch MAINTENANCE row is signed only when the repository requires
-    // signatures (`config.intent.require_signing`); this fixture does not. When
-    // it is signed it must use the same rotated identity as the repaired rows.
-    match maintenance[0].public_key.as_deref() {
-        Some(key) => {
-            assert_eq!(
-                key, rotated_hex,
-                "a signed MAINTENANCE entry must carry the rotated public key"
-            );
-            assert!(
-                ledgerful::ledger::crypto::verify_ledger_entry_signature(maintenance[0]),
-                "a signed MAINTENANCE entry must verify under the rotated key"
-            );
-        }
-        None => assert!(
-            maintenance[0].signature.is_none(),
-            "an unsigned MAINTENANCE row must carry no signature"
-        ),
-    }
+    // With require_signing = true the batch MAINTENANCE row is signed, and it
+    // must use the same rotated identity as the repaired rows.
+    assert_eq!(
+        maintenance[0].public_key.as_deref(),
+        Some(rotated_hex.as_str()),
+        "the signed MAINTENANCE entry must carry the rotated public key"
+    );
+    assert!(
+        ledgerful::ledger::crypto::verify_ledger_entry_signature(maintenance[0]),
+        "the MAINTENANCE entry must verify under the rotated key"
+    );
 }
