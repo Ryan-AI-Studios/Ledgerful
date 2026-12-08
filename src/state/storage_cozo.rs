@@ -134,7 +134,7 @@ impl CozoStorage {
         // 0628: one cross-process guard for the whole writable open (initialize,
         // setup_schema, migrate); dropped when this function returns. Read-only and
         // in-memory opens take none.
-        let _guard = if !read_only && !db_path.as_os_str().is_empty() {
+        let guard = if !read_only && !db_path.as_os_str().is_empty() {
             let guard = open_guard::acquire(
                 db_path,
                 open_guard::OPEN_GUARD_POLL,
@@ -157,6 +157,21 @@ impl CozoStorage {
         } else {
             None
         };
+        let opened = Self::open_resolved(db_path, read_only);
+        // 0628: a migration worker whose join timed out may still hold the store;
+        // the guard then outlives it instead of being released here.
+        let unjoined = init::take_unjoined_workers();
+        if let Some(guard) = guard {
+            if unjoined.is_empty() {
+                drop(guard);
+            } else {
+                open_guard::release_after_exit(guard, unjoined);
+            }
+        }
+        opened
+    }
+
+    fn open_resolved(db_path: &Path, read_only: bool) -> Result<Self> {
         let db = init::initialize_instance(db_path, read_only)?;
         let storage = Self {
             db,

@@ -116,6 +116,31 @@ pub(crate) fn sidecar_path(identity: &Path) -> PathBuf {
     identity.with_file_name(name)
 }
 
+/// A write-transaction worker that did not exit in time may still hold the
+/// store, so the guard must outlive it: a keeper thread joins the workers and
+/// only then drops the guard. If no thread can be started the guard is leaked
+/// and the lock lasts until the process exits. It is never released early.
+pub(crate) fn release_after_exit(guard: OpenGuard, workers: Vec<std::thread::JoinHandle<()>>) {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(guard)));
+    let held = std::sync::Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("ledgerful-cozo-guard-keeper".to_string())
+        .spawn(move || {
+            for worker in workers {
+                let _ = worker.join();
+            }
+            if let Ok(mut held) = held.lock() {
+                drop(held.take());
+            }
+        });
+    if spawned.is_err()
+        && let Ok(mut slot) = slot.lock()
+        && let Some(guard) = slot.take()
+    {
+        std::mem::forget(guard);
+    }
+}
+
 /// The next sleep never overshoots the deadline.
 pub(crate) fn next_sleep(remaining: Duration, poll: Duration) -> Duration {
     poll.min(remaining)

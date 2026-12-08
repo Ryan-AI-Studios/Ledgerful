@@ -303,9 +303,26 @@ fn worker_exit_budget() -> std::time::Duration {
     WORKER_EXIT_BUDGET
 }
 
+thread_local! {
+    /// Workers whose join timed out on this thread. The open that began them
+    /// takes them (`take_unjoined_workers`) and keeps its guard until they exit.
+    static UNJOINED_WORKERS: std::cell::RefCell<Vec<std::thread::JoinHandle<()>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The write-transaction workers on this thread that have not been joined.
+pub(crate) fn take_unjoined_workers() -> Vec<std::thread::JoinHandle<()>> {
+    UNJOINED_WORKERS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+}
+
+fn keep_unjoined(worker: std::thread::JoinHandle<()>) {
+    UNJOINED_WORKERS.with(|slot| slot.borrow_mut().push(worker));
+}
+
 /// Drop the sender, drain replies until the worker drops its result sender,
-/// then join the worker thread. Bounded by `WORKER_EXIT_BUDGET`: past it the
-/// worker is left running and an error is returned instead of hanging.
+/// then join the worker thread. Bounded by `WORKER_EXIT_BUDGET`: past it an
+/// error is returned instead of hanging, and the worker's handle is kept for
+/// the open on this thread, which then holds its guard until the worker exits.
 fn finish(tx: WriteTxWorker) -> Result<()> {
     let WriteTxWorker {
         sender,
@@ -320,6 +337,7 @@ fn finish(tx: WriteTxWorker) -> Result<()> {
             Ok(_) => continue,
             Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
             Err(crossbeam::channel::RecvTimeoutError::Timeout) => {
+                keep_unjoined(worker);
                 return Err(miette::miette!(
                     "the graph store write transaction did not end within {budget:?}"
                 ));
@@ -328,6 +346,7 @@ fn finish(tx: WriteTxWorker) -> Result<()> {
     }
     while !worker.is_finished() {
         if std::time::Instant::now() >= deadline {
+            keep_unjoined(worker);
             return Err(miette::miette!(
                 "the graph store write transaction's worker did not exit within {budget:?}"
             ));
