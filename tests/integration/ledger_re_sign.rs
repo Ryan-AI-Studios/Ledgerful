@@ -1379,3 +1379,113 @@ fn re_sign_backup_failure_aborts_before_mutation__slow() {
         .unwrap();
     assert_eq!(signature, "00");
 }
+
+/// A re-sign under a different key directory must record the rotated identity on
+/// both the repaired row and the batch MAINTENANCE entry, and the result must
+/// verify. The 2026-08 re-sign tests covered corruption, stale heads and backup
+/// failure, but never asserted which key a repaired row carries.
+#[test]
+#[serial(cwd)]
+#[allow(non_snake_case)]
+fn re_sign_with_a_rotated_identity_records_the_new_public_key__slow() {
+    let _env_non_interactive = non_interactive();
+    let (_dir, root, db_path) = setup_initialized_repo();
+    let _guard = DirGuard::from_utf8(&root);
+
+    let entity_path = root.join("src/main.rs");
+    std::fs::create_dir_all(entity_path.parent().unwrap()).unwrap();
+    std::fs::write(&entity_path, "").unwrap();
+
+    let install_keys = keys_dir(root.as_std_path());
+    let mut storage = StorageManager::init(db_path.as_std_path()).unwrap();
+    let mut tx_mgr = TransactionManager::new(&mut storage, root.clone().into(), Config::default());
+    let tx_id = tx_mgr
+        .start_change(TransactionRequest {
+            category: Category::Feature,
+            entity: "src/main.rs".to_string(),
+            planned_action: Some("rotated identity".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let committed_at = "2026-06-03T00:00:00Z";
+    let (sig, pub_key) = sign_v2_for_commit(
+        &install_keys,
+        &tx_id,
+        Category::Feature,
+        "rotated identity",
+        "reason",
+        committed_at,
+        "src/main.rs",
+    );
+    tx_mgr
+        .commit_change(
+            tx_id.clone(),
+            CommitRequest {
+                change_type: ChangeType::Modify,
+                summary: "rotated identity".to_string(),
+                reason: "reason".to_string(),
+                committed_at: Some(committed_at.to_string()),
+                signature: sig,
+                public_key: pub_key,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    drop(tx_mgr);
+    drop(storage);
+
+    corrupt_entry(
+        db_path.as_std_path(),
+        &tx_id,
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    );
+
+    // A second key directory stands in for a rotated identity.
+    let rotated = root.as_std_path().join(".ledgerful").join("keys-rotated");
+    std::fs::create_dir_all(&rotated).unwrap();
+    execute_ledger_re_sign_with_keys_dir(None, true, false, false, true, Some(rotated.clone()))
+        .unwrap();
+    let (_, rotated_verifying) =
+        ledgerful::ledger::crypto::get_or_create_keys_in(&rotated).unwrap();
+    let rotated_hex = hex::encode(rotated_verifying.to_bytes());
+
+    let verify_storage = StorageManager::open_read_only_sqlite_only(&Layout::new(&root)).unwrap();
+    let db = ledgerful::ledger::db::LedgerDb::new(verify_storage.get_connection());
+    let entries = db.get_all_committed_ledger_entries().unwrap();
+
+    let repaired = entries
+        .iter()
+        .find(|entry| entry.tx_id == tx_id)
+        .expect("repaired row must still exist");
+    assert_eq!(
+        repaired.public_key.as_deref(),
+        Some(rotated_hex.as_str()),
+        "re-sign must store the rotated public key on the repaired row"
+    );
+    assert!(
+        ledgerful::ledger::crypto::verify_ledger_entry_signature(repaired),
+        "repaired row must verify under the rotated key"
+    );
+
+    let maintenance: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.entry_type == ledgerful::ledger::types::EntryType::Maintenance)
+        .filter(|entry| entry.summary.contains("Chain segment break: re-sign"))
+        .collect();
+    assert_eq!(
+        maintenance.len(),
+        1,
+        "batch re-sign must emit exactly one MAINTENANCE entry"
+    );
+    assert_eq!(
+        maintenance[0].public_key.as_deref(),
+        Some(rotated_hex.as_str()),
+        "the MAINTENANCE entry must carry the same rotated public key"
+    );
+    assert!(
+        ledgerful::ledger::crypto::verify_ledger_entry_signature(maintenance[0]),
+        "the MAINTENANCE entry must verify under the rotated key"
+    );
+}
