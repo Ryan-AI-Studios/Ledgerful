@@ -66,14 +66,3 @@ filter = 'test(/^$/)'
 [[profile.slow.overrides]]
 test-group = "serial"
 filter = 'test(/^$/)'
-
-# 0628 TEMPORARY (reverted before the final head): show the output of the
-# record-only tests in the hosted logs.
-[[profile.ci.overrides]]
-filter = 'test(=state::cozo::migration_tests::guard_is_released_when_open_returns) | test(=state::cozo::migration_tests::read_only_open_of_a_missing_path_is_characterized) | test(=state::cozo::migration_tests::read_only_open_during_migration_sees_only_committed_state) | test(=state::cozo::migration_tests::read_only_queries_straddling_commit_are_each_pure) | test(=state::cozo::migration_tests::commit_refused_by_an_open_read_transaction_leaves_v2_and_retry_succeeds) | test(=cozo_refusal_recovery::refused_store_is_recovered_by_the_documented_procedure)'
-success-output = "immediate"
-
-[[profile.slow.overrides]]
-filter = 'test(=state::cozo::migration_tests::v2_to_v3_scale_probe__slow)'
-success-output = "immediate"
-retries = 0
