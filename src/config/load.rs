@@ -1083,4 +1083,25 @@ mod host_template_open_tests {
             "a regular file was bound as a root directory"
         );
     }
+
+    #[test]
+    fn open_host_template_binds_each_repository_root_once() {
+        let (_tmp, t, _roots) = fixture();
+        let repo = t.join("repo");
+        let conf = repo.join("conf");
+        // One checkout found twice (invocation and layout) plus a nested root.
+        let bound = RepoRoots::bind(vec![repo.clone(), conf.clone(), repo.clone(), repo.clone()])
+            .expect("bind roots");
+        assert_eq!(bound.held.len(), 2, "one held handle per distinct root");
+        assert_eq!(bound.paths.len(), 2, "one path per distinct root");
+        let mut ids = bound.ids();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 2, "the held handles name distinct directories");
+        assert!(open_host_template(&repo.join("cfg.toml"), &bound).is_none());
+        assert!(open_host_template(&conf.join("cfg.toml"), &bound).is_none());
+        let host = open_host_template(&t.join("host").join("cfg.toml"), &bound)
+            .expect("a template outside the roots stays host-controlled");
+        assert_eq!(read(host), "host");
+    }
 }
