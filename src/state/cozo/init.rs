@@ -792,6 +792,10 @@ pub(super) fn migrate_v2_to_v3(storage: &CozoStorage, page_rows: usize) -> Resul
 }
 
 pub fn initialize_instance(db_path: &Path, read_only: bool) -> Result<DbInstance> {
+    #[cfg(test)]
+    super::migration_hooks::fire(super::migration_hooks::Point::BackendOpen(
+        db_path.to_path_buf(),
+    ))?;
     let engine = if db_path.as_os_str().is_empty() {
         "mem"
     } else {

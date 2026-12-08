@@ -2408,3 +2408,134 @@ fn dump_version(st: &CozoStorage) -> String {
         .map(cell_str)
         .unwrap_or_default()
 }
+
+// ---- round 7: one resolved store path, and a joined worker ------------------------
+
+/// A file symlink on both OSes. A privilege error fails the test: it must not
+/// skip silently.
+fn file_symlink(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(target, link);
+    if let Err(err) = made {
+        panic!(
+            "creating the file symlink {} -> {} failed ({err}); this test needs file symlinks and fails instead of skipping",
+            link.display(),
+            target.display()
+        );
+    }
+}
+
+fn backend_paths(seen: &Seen) -> Vec<PathBuf> {
+    seen.borrow()
+        .iter()
+        .filter_map(|point| match point {
+            Point::BackendOpen(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn alias_open_through_a_file_symlink_uses_the_target_path_and_sidecar() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("ledger.cozo");
+    drop(CozoStorage::new(&target).expect("al1: create the store"));
+    let link = dir.path().join("alias.cozo");
+    file_symlink(&target, &link);
+    let canonical = dunce::canonicalize(&target).expect("al1: canonical target");
+    let (seen, hook) = record_points();
+    drop(CozoStorage::new(&link).expect("al1: writable open through the link"));
+    drop(CozoStorage::new(&target).expect("al1: writable open through the target"));
+    drop(CozoStorage::new_read_only(&link).expect("al1: read-only open through the link"));
+    drop(hook);
+    let paths = backend_paths(&seen);
+    assert_eq!(
+        paths,
+        vec![canonical.clone(), canonical.clone(), canonical],
+        "al1: the link, the target and a read-only open through the link must all open one backend path"
+    );
+    let names = dir_names(dir.path());
+    assert!(
+        names.contains("ledger.cozo.open.lock") && !names.contains("alias.cozo.open.lock"),
+        "al1: both spellings must share the target's sidecar, saw {names:?}"
+    );
+}
+
+#[test]
+fn dangling_store_symlink_is_refused_without_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("missing.cozo");
+    let link = dir.path().join("ledger.cozo");
+    file_symlink(&target, &link);
+    let before = dir_names(dir.path());
+    let writable = err_text(CozoStorage::new(&link));
+    let read_only = err_text(CozoStorage::new_read_only(&link));
+    let after = dir_names(dir.path());
+    for (mode, text) in [("writable", &writable), ("read-only", &read_only)] {
+        let text = text.as_deref().unwrap_or("<opened>");
+        assert!(
+            text.contains("symbolic link") && text.contains("refus"),
+            "al2: a {mode} open through a dangling symlink must be refused by name, got {text:?}"
+        );
+    }
+    assert!(
+        !target.exists(),
+        "al2: nothing may be created through the link"
+    );
+    assert_eq!(
+        after, before,
+        "al2: no store, journal or sidecar file may appear"
+    );
+}
+
+fn joined_before_released(seen: &[Point]) -> bool {
+    let joined = seen.iter().position(|p| *p == Point::WorkerJoined);
+    let released = seen.iter().position(|p| *p == Point::GuardReleased);
+    matches!((joined, released), (Some(j), Some(r)) if j < r)
+}
+
+#[test]
+fn migration_worker_is_joined_before_the_guard_is_released() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let (seen, _hook) = record_points();
+    drop(CozoStorage::new(&path).expect("wj1: the open migrates"));
+    let seen = seen.borrow().clone();
+    assert!(
+        seen.contains(&Point::BeforeCommit),
+        "wj1: the open must run the migration, saw {seen:?}"
+    );
+    assert!(
+        joined_before_released(&seen),
+        "wj1: the migration worker must be joined before the guard is released, saw {seen:?}"
+    );
+}
+
+#[test]
+fn aborted_migration_joins_its_worker_before_the_guard_is_released() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = v2_on_disk(dir.path(), &v2_standard());
+    let seen: Seen = Default::default();
+    let sink = seen.clone();
+    let _hook = migration_hooks::install(move |point| {
+        let fault = point == Point::AfterNodes;
+        sink.borrow_mut().push(point);
+        if fault {
+            Err(miette::miette!("{FAULT}"))
+        } else {
+            Ok(())
+        }
+    });
+    let text = err_text(CozoStorage::new(&path));
+    assert!(
+        text.as_deref().is_some_and(|t| t.contains(FAULT)),
+        "wj2: the open must fail on the injected fault, got {text:?}"
+    );
+    let seen = seen.borrow().clone();
+    assert!(
+        joined_before_released(&seen),
+        "wj2: an aborted migration must join its worker before the guard is released, saw {seen:?}"
+    );
+}

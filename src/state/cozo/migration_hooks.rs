@@ -28,6 +28,12 @@ pub(super) enum Point {
     TxVersionRead(u32),
     /// The version put is done; the commit is next.
     BeforeCommit,
+    /// The path `initialize_instance` hands to the backend.
+    BackendOpen(std::path::PathBuf),
+    /// The migration transaction's worker thread was joined.
+    WorkerJoined,
+    /// The open guard is about to unlock.
+    GuardReleased,
 }
 
 type Hook = Box<dyn FnMut(Point) -> miette::Result<()>>;

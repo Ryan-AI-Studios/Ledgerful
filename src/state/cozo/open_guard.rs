@@ -41,6 +41,8 @@ pub(crate) struct OpenGuard {
 
 impl Drop for OpenGuard {
     fn drop(&mut self) {
+        #[cfg(test)]
+        let _ = super::migration_hooks::fire(super::migration_hooks::Point::GuardReleased);
         // The handle closes right after, which releases the lock in any case.
         let _ = fs4::fs_std::FileExt::unlock(&self.file);
     }
