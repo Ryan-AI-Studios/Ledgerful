@@ -6,7 +6,7 @@ use tracing::{debug, info, warn};
 
 use crate::state::cozo::queries::*;
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
-use crate::state::storage_cozo::CozoStorage;
+use crate::state::storage_cozo::{CozoStorage, WriteTxWorker};
 use serde_json::json;
 
 pub mod setup_schema {
@@ -282,17 +282,53 @@ fn refuse_pre_v3_urn_shaped(storage: &CozoStorage) -> Result<()> {
 }
 
 /// The migration's one write transaction. Every exit other than `commit`
-/// aborts it on drop, and drop waits until the worker has released it.
+/// aborts it on drop. Both `commit` and drop join the worker thread before they
+/// return, so the open guard is never released while the worker still holds
+/// the instance or its SQLite handles.
 pub(super) struct MigrationTx {
-    tx: Option<MultiTransaction>,
+    tx: Option<WriteTxWorker>,
 }
 
-/// Drop the sender and wait until the worker has dropped its result sender,
-/// which it does only after the transaction itself was dropped.
-fn finish(tx: MultiTransaction) {
-    let MultiTransaction { sender, receiver } = tx;
+/// How long ending the transaction waits for the worker to exit once its last
+/// reply is in. Only teardown is bounded: the commit itself is not.
+const WORKER_EXIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Drop the sender, drain replies until the worker drops its result sender,
+/// then join the worker thread. Bounded by `WORKER_EXIT_BUDGET`: past it the
+/// worker is left running and an error is returned instead of hanging.
+fn finish(tx: WriteTxWorker) -> Result<()> {
+    let WriteTxWorker {
+        sender,
+        receiver,
+        worker,
+    } = tx;
     drop(sender);
-    while receiver.recv().is_ok() {}
+    let deadline = std::time::Instant::now() + WORKER_EXIT_BUDGET;
+    loop {
+        match receiver.recv_deadline(deadline) {
+            Ok(_) => continue,
+            Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam::channel::RecvTimeoutError::Timeout) => {
+                return Err(miette::miette!(
+                    "the graph store write transaction did not end within {WORKER_EXIT_BUDGET:?}"
+                ));
+            }
+        }
+    }
+    while !worker.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return Err(miette::miette!(
+                "the graph store write transaction's worker did not exit within {WORKER_EXIT_BUDGET:?}"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    worker
+        .join()
+        .map_err(|_| miette::miette!("the graph store write transaction's worker panicked"))?;
+    #[cfg(test)]
+    let _ = super::migration_hooks::fire(super::migration_hooks::Point::WorkerJoined);
+    Ok(())
 }
 
 impl MigrationTx {
@@ -307,7 +343,18 @@ impl MigrationTx {
             .tx
             .as_ref()
             .ok_or_else(|| miette::miette!("graph store migration transaction already ended"))?;
-        tx.run_script(script, params).map_err(|e| {
+        let reply = match tx
+            .sender
+            .send(TransactionPayload::Query((script.to_string(), params)))
+        {
+            Ok(()) => match tx.receiver.recv() {
+                Ok(Ok(rows)) => Ok(rows),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(e.to_string()),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        reply.map_err(|e| {
             miette::miette!("graph store migration query failed: {e}\nscript: {script}")
         })
     }
@@ -325,8 +372,8 @@ impl MigrationTx {
                 "graph store migration commit failed: the transaction is gone ({e})"
             )),
         };
-        finish(tx);
-        outcome
+        let finished = finish(tx);
+        outcome.and(finished)
     }
 }
 
@@ -347,10 +394,11 @@ impl MigrationTx {
 impl Drop for MigrationTx {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
-            if tx.sender.send(TransactionPayload::Abort).is_ok() {
-                let _ = tx.receiver.recv();
+            // `finish` drains the abort reply with the rest.
+            let _ = tx.sender.send(TransactionPayload::Abort);
+            if let Err(e) = finish(tx) {
+                warn!("graph store migration rollback: {e}");
             }
-            finish(tx);
         }
     }
 }

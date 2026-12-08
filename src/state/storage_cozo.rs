@@ -6,6 +6,15 @@ use tracing::debug;
 
 use crate::state::cozo::{init, open_guard, queries};
 
+/// 0628: one Cozo write transaction and the thread that runs it. The worker's
+/// clone of the instance, with its pooled SQLite handles, is dropped when its
+/// closure returns, so it is gone once `worker` has been joined.
+pub(crate) struct WriteTxWorker {
+    pub(crate) sender: crossbeam::channel::Sender<TransactionPayload>,
+    pub(crate) receiver: crossbeam::channel::Receiver<std::result::Result<NamedRows, cozo::Error>>,
+    pub(crate) worker: std::thread::JoinHandle<()>,
+}
+
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
 
 /// Parse Cozo `::columns` type text like `<F32; 768>` or `<F32;0>`.
@@ -360,9 +369,23 @@ impl CozoStorage {
     /// While it is open it holds the instance's write lock: any other call on
     /// this `CozoStorage` blocks until it ends, so all migration I/O goes
     /// through the returned handle.
-    pub(crate) fn begin_write_tx(&self) -> Result<MultiTransaction> {
+    /// 0628: a write transaction on a worker thread this crate spawns and can
+    /// join. Cozo's own `multi_transaction` runs the worker on the rayon pool,
+    /// where nobody can wait for it to drop its clone of the instance.
+    pub(crate) fn begin_write_tx(&self) -> Result<WriteTxWorker> {
         self.require_writable()?;
-        Ok(self.db.multi_transaction(true))
+        let (sender, payloads) = crossbeam::channel::bounded(1);
+        let (results, receiver) = crossbeam::channel::bounded(1);
+        let db = self.db.clone();
+        let worker = std::thread::Builder::new()
+            .name("ledgerful-cozo-write-tx".to_string())
+            .spawn(move || db.run_multi_transaction(true, payloads, results))
+            .map_err(|e| miette::miette!("cannot start the graph store write transaction: {e}"))?;
+        Ok(WriteTxWorker {
+            sender,
+            receiver,
+            worker,
+        })
     }
 
     fn require_writable(&self) -> Result<()> {
