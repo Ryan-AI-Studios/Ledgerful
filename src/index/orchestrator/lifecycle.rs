@@ -228,6 +228,14 @@ pub fn incremental_index(indexer: &mut ProjectIndexer) -> Result<super::IndexSta
     incremental_index_with(indexer, IndexRunOpts::default())
 }
 
+// 0628: test-only seam fired right after discovery in `incremental_index_with`,
+// so a test can play another writer (`watch`) at that exact point.
+#[cfg(test)]
+thread_local! {
+    static AFTER_DISCOVERY: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn incremental_index_with(
     indexer: &mut ProjectIndexer,
     opts: IndexRunOpts,
@@ -235,6 +243,12 @@ pub(crate) fn incremental_index_with(
     indexer.content_cache.clear();
     let start = Instant::now();
     let current_files = super::discovery::discover_files(indexer)?;
+    #[cfg(test)]
+    AFTER_DISCOVERY.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
 
     let existing_files = load_existing_files(&indexer.storage)?;
     let mut files_to_reindex = Vec::new();

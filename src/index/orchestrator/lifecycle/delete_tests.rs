@@ -619,3 +619,52 @@ fn d9_candidate_with_a_different_status_is_not_deleted() {
         "d9: src/b.rs keeps all its rows"
     );
 }
+
+// ---- d10: another writer between discovery and the snapshot ----------------------
+
+/// Clears the `AFTER_DISCOVERY` seam when dropped.
+struct AfterDiscovery;
+
+impl Drop for AfterDiscovery {
+    fn drop(&mut self) {
+        AFTER_DISCOVERY.with(|hook| {
+            hook.borrow_mut().take();
+        });
+    }
+}
+
+fn after_discovery_hook(hook: impl FnMut() + 'static) -> AfterDiscovery {
+    AFTER_DISCOVERY.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    AfterDiscovery
+}
+
+#[test]
+fn d10_row_indexed_by_watch_after_discovery_is_not_deleted() {
+    let (repo, db, mut indexer) = fixture(&["src/b.rs"]);
+    let b_id = file_id(&indexer, "src/b.rs");
+    let b_rows = rows_of_file(&indexer, b_id);
+    std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
+    let repo_path = repo.path().to_path_buf();
+    let db_path = db.path().to_path_buf();
+    let _hook = after_discovery_hook(move || {
+        // Discovery has missed src/b.rs; now it comes back with new content and
+        // `watch` re-indexes it before this run looks at the database.
+        write(&repo_path, "src/b.rs", &body("b_watch"));
+        other_writer(
+            &db_path,
+            "UPDATE project_files SET content_hash = 'zz_watch_0628', last_indexed_at = 'zz_watch_0628' WHERE file_path = 'src/b.rs';",
+        );
+    });
+    incremental_index(&mut indexer).expect("d10: incremental");
+    assert_ne!(
+        status_of(&indexer, "src/b.rs"),
+        "DELETED",
+        "d10: a row that watch indexed after discovery must not be tombstoned"
+    );
+    assert!(
+        rows_of_file(&indexer, b_id) == b_rows,
+        "d10: its symbols and dependents must be kept"
+    );
+}
