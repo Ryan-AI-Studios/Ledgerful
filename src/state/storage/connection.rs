@@ -406,6 +406,43 @@ mod tests {
     }
 
     #[test]
+    fn read_only_open_refuses_a_dangling_cozo_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let layout = Layout::new(root);
+        layout.ensure_state_dir().unwrap();
+        let db_path = layout.state_subdir().join("ledger.db");
+        drop(Connection::open(db_path.as_std_path()).unwrap());
+        let cozo = layout.state_subdir().join("ledger.cozo");
+        let target = layout.state_subdir().join("missing.cozo");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target.as_std_path(), cozo.as_std_path());
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target.as_std_path(), cozo.as_std_path());
+        if let Err(err) = made {
+            panic!(
+                "cs1: creating the file symlink failed ({err}); this test fails instead of skipping"
+            );
+        }
+        let text = match StorageManager::open_read_only(&layout) {
+            Ok(_) => "<opened>".to_string(),
+            Err(e) => e
+                .chain()
+                .map(|cause| cause.to_string())
+                .collect::<Vec<_>>()
+                .join(": "),
+        };
+        assert!(
+            text.contains("symbolic link"),
+            "cs1: a dangling ledger.cozo symlink must be refused, not treated as a missing graph, got {text:?}"
+        );
+        assert!(
+            !target.exists(),
+            "cs1: nothing may be created through the link"
+        );
+    }
+
+    #[test]
     fn read_only_fails_on_missing_db() {
         let tmp = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
