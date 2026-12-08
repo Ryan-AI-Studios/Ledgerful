@@ -129,7 +129,8 @@ checksum = "92257c8d1c7a059fa02720b34fce017574a990bed14cee8f565597f4fbfb1f13"
 # tantivy-bitpacker, tantivy-common, tantivy-query-grammar, tantivy-sstable:
 #   50ac63df66084b8f77bfd067b81b5b8076b8a905
 # tantivy-columnar, tantivy-stacker: 67889269cae67063c372bc236b102d632a021568
-# tantivy-tokenizer-api: 9e63fc508153ef770f9ff980c8fa2f11e8e2e6db
+# tantivy-tokenizer-api:
+#   9e63fc508153ef770f9ff980c8fa2f11e8e2e6db
 
 [ownedbytes.clarify]
 license = "MIT"
