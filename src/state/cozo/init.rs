@@ -865,8 +865,12 @@ pub(super) fn migrate_v2_to_v3(storage: &CozoStorage, page_rows: usize) -> Resul
     let tx = MigrationTx::begin(storage)?;
     match migrate_v2_to_v3_in(&tx, page_rows) {
         Ok(true) => tx.commit(),
-        // Already at v3: nothing written, roll back as the dropped tx did.
-        Ok(false) => tx.abort(),
+        // Already at v3: nothing written. Keep the `Drop` rollback, which only
+        // logs a teardown failure, as before this path had anything to report.
+        Ok(false) => {
+            drop(tx);
+            Ok(())
+        }
         Err(e) => combine_teardown(Err(e), tx.abort()),
     }
 }
