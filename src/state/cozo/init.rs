@@ -908,29 +908,6 @@ fn migrate_v2_to_v3_in(tx: &MigrationTx, page_rows: usize) -> Result<bool> {
     Ok(true)
 }
 
-#[cfg(test)]
-mod combine_teardown_tests {
-    use super::combine_teardown;
-
-    #[test]
-    fn combine_teardown_keeps_the_outcome_first_and_adds_the_teardown_error() {
-        assert!(combine_teardown(Ok(()), Ok(())).is_ok());
-        let only_teardown = combine_teardown(Ok(()), Err(miette::miette!("teardown timed out")));
-        assert_eq!(only_teardown.unwrap_err().to_string(), "teardown timed out");
-        let only_outcome = combine_teardown(Err(miette::miette!("commit failed")), Ok(()));
-        assert_eq!(only_outcome.unwrap_err().to_string(), "commit failed");
-        let both = combine_teardown(
-            Err(miette::miette!("commit failed")),
-            Err(miette::miette!("teardown timed out")),
-        )
-        .unwrap_err()
-        .to_string();
-        let first = both.find("commit failed").expect("outcome kept");
-        let second = both.find("teardown timed out").expect("teardown added");
-        assert!(first < second, "{both}");
-    }
-}
-
 pub fn initialize_instance(db_path: &Path, read_only: bool) -> Result<DbInstance> {
     #[cfg(test)]
     super::migration_hooks::fire(super::migration_hooks::Point::BackendOpen(
@@ -1004,4 +981,27 @@ pub fn initialize_instance(db_path: &Path, read_only: bool) -> Result<DbInstance
     }
 
     Ok(db)
+}
+
+#[cfg(test)]
+mod combine_teardown_tests {
+    use super::combine_teardown;
+
+    #[test]
+    fn combine_teardown_keeps_the_outcome_first_and_adds_the_teardown_error() {
+        assert!(combine_teardown(Ok(()), Ok(())).is_ok());
+        let only_teardown = combine_teardown(Ok(()), Err(miette::miette!("teardown timed out")));
+        assert_eq!(only_teardown.unwrap_err().to_string(), "teardown timed out");
+        let only_outcome = combine_teardown(Err(miette::miette!("commit failed")), Ok(()));
+        assert_eq!(only_outcome.unwrap_err().to_string(), "commit failed");
+        let both = combine_teardown(
+            Err(miette::miette!("commit failed")),
+            Err(miette::miette!("teardown timed out")),
+        )
+        .unwrap_err()
+        .to_string();
+        let first = both.find("commit failed").expect("outcome kept");
+        let second = both.find("teardown timed out").expect("teardown added");
+        assert!(first < second, "{both}");
+    }
 }
