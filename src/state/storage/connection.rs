@@ -245,7 +245,10 @@ impl StorageManager {
                 .parent()
                 .map(|p| p.join("ledger.cozo"))
                 .unwrap_or_default();
-            if cozo_path.exists() {
+            // 0628: any present entry, a dangling symlink included, goes through the
+            // resolver, which refuses a dangling link; only a missing entry means
+            // "no graph yet". `exists()` follows links and would skip a dangling one.
+            if std::fs::symlink_metadata(cozo_path.as_std_path()).is_ok() {
                 Some(crate::state::storage_cozo::CozoStorage::new_read_only(
                     cozo_path.as_std_path(),
                 )?)
@@ -403,6 +406,43 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, 0, "open_read_only should not run migrations");
+    }
+
+    #[test]
+    fn read_only_open_refuses_a_dangling_cozo_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let layout = Layout::new(root);
+        layout.ensure_state_dir().unwrap();
+        let db_path = layout.state_subdir().join("ledger.db");
+        drop(Connection::open(db_path.as_std_path()).unwrap());
+        let cozo = layout.state_subdir().join("ledger.cozo");
+        let target = layout.state_subdir().join("missing.cozo");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target.as_std_path(), cozo.as_std_path());
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target.as_std_path(), cozo.as_std_path());
+        if let Err(err) = made {
+            panic!(
+                "cs1: creating the file symlink failed ({err}); this test fails instead of skipping"
+            );
+        }
+        let text = match StorageManager::open_read_only(&layout) {
+            Ok(_) => "<opened>".to_string(),
+            Err(e) => e
+                .chain()
+                .map(|cause| cause.to_string())
+                .collect::<Vec<_>>()
+                .join(": "),
+        };
+        assert!(
+            text.contains("symbolic link"),
+            "cs1: a dangling ledger.cozo symlink must be refused, not treated as a missing graph, got {text:?}"
+        );
+        assert!(
+            !target.exists(),
+            "cs1: nothing may be created through the link"
+        );
     }
 
     #[test]

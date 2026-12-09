@@ -2417,6 +2417,169 @@ fn template_in_unrelated_home_repository_stays_host_config() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// 0629: the default config template open through the normal config load (Unix)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+const TEMPLATE_HOST_URL: &str = "http://model.test:18081";
+#[cfg(unix)]
+const TEMPLATE_REPO_URL: &str = "http://model.test:18082";
+
+/// A temp repository with `conf/cfg.toml` naming [`TEMPLATE_REPO_URL`] and, outside it,
+/// `host/cfg.toml` naming [`TEMPLATE_HOST_URL`] selected through `LEDGERFUL_DEFAULT_CONFIG`.
+/// The working directory is the repository root.
+#[cfg(unix)]
+struct TemplateLoad {
+    // Field order is drop order: restore the working directory and the selected template
+    // before the other environment guards and the temp directories.
+    _cwd: CwdGuard,
+    _selected: TempEnv,
+    _env: Vec<TempEnv>,
+    _home: tempfile::TempDir,
+    layout: crate::state::layout::Layout,
+    _repo: tempfile::TempDir,
+    outside: PathBuf,
+    _outside: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl TemplateLoad {
+    fn new() -> Self {
+        let (home, mut env) = user_home_with(None);
+        env.extend(isolate_cloud_env());
+        let outside_tmp = tempfile::tempdir().expect("outside");
+        let outside = outside_tmp
+            .path()
+            .canonicalize()
+            .expect("canonical outside");
+        std::fs::create_dir_all(outside.join("host")).expect("mkdir host");
+        std::fs::write(
+            outside.join("host").join("cfg.toml"),
+            local_model_toml(TEMPLATE_HOST_URL),
+        )
+        .expect("write host template");
+        let (repo, layout) = repo_layout(None);
+        let conf = layout.root.as_std_path().join("conf");
+        std::fs::create_dir_all(&conf).expect("mkdir conf");
+        std::fs::write(conf.join("cfg.toml"), local_model_toml(TEMPLATE_REPO_URL))
+            .expect("write repo template");
+        let selected = TempEnv::set(
+            "LEDGERFUL_DEFAULT_CONFIG",
+            &outside.join("host").join("cfg.toml").to_string_lossy(),
+        );
+        let cwd = CwdGuard::enter(layout.root.as_std_path());
+        Self {
+            _cwd: cwd,
+            _selected: selected,
+            _env: env,
+            _home: home,
+            layout,
+            _repo: repo,
+            outside,
+            _outside: outside_tmp,
+        }
+    }
+
+    fn load(&self) -> (crate::config::model::Config, Vec<String>) {
+        let ((config, _unknown), host_urls) =
+            crate::config::load::load_config_and_host_urls(&self.layout).expect("load config");
+        (config, host_urls)
+    }
+
+    /// Make the state directory a path that cannot be a directory; the config file below it
+    /// then does not exist, so the load reaches the default template.
+    fn state_dir_at(&mut self, path: PathBuf) {
+        self.layout.state_dir = camino::Utf8PathBuf::from_path_buf(path).expect("utf8 state dir");
+        assert!(
+            !self.layout.config_file().as_std_path().exists(),
+            "precondition: no repository config file"
+        );
+    }
+}
+
+/// A template refused at open time contributes no host origin and is still read, as
+/// repository configuration.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(env)]
+fn open_host_template_refusal_registers_no_host_origin() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = TemplateLoad::new();
+    let outside = fixture.outside.clone();
+    let conf = fixture.layout.root.as_std_path().join("conf");
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&ran);
+    crate::config::load::open_host_template_hook::set(move || {
+        std::fs::rename(outside.join("host"), outside.join("host.aside")).expect("move host aside");
+        std::os::unix::fs::symlink(&conf, outside.join("host")).expect("link host");
+        flag.store(true, Ordering::SeqCst);
+    });
+    let (config, host_urls) = fixture.load();
+    assert!(ran.load(Ordering::SeqCst), "the swap hook did not run");
+    assert!(
+        host_urls.is_empty(),
+        "a refused template registered host origins: {host_urls:?}"
+    );
+    assert_eq!(config.local_model.base_url, TEMPLATE_REPO_URL);
+}
+
+/// Control: a template outside the repository registers its model URL as a host origin.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(env)]
+fn open_host_template_acceptance_registers_the_host_origin() {
+    let fixture = TemplateLoad::new();
+    let (config, host_urls) = fixture.load();
+    assert_eq!(host_urls, vec![TEMPLATE_HOST_URL.to_string()]);
+    assert_eq!(config.local_model.base_url, TEMPLATE_HOST_URL);
+}
+
+/// A repository root that exists but cannot be held as a directory makes the roots
+/// indeterminate: the template contributes no host origin and is read as repository config.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(env)]
+fn open_host_template_indeterminate_root_registers_no_host_origin() {
+    let mut fixture = TemplateLoad::new();
+    let state_file = fixture.layout.root.as_std_path().join("state-file");
+    std::fs::write(&state_file, "x").expect("write state file");
+    fixture.state_dir_at(state_file);
+    let (config, host_urls) = fixture.load();
+    assert!(
+        host_urls.is_empty(),
+        "an indeterminate root still registered host origins: {host_urls:?}"
+    );
+    assert_eq!(config.local_model.base_url, TEMPLATE_HOST_URL);
+}
+
+/// A repository root whose resolution fails for a reason other than absence makes the
+/// roots indeterminate: the template contributes no host origin and is read as repository
+/// config.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(env)]
+fn open_host_template_unresolvable_root_registers_no_host_origin() {
+    let mut fixture = TemplateLoad::new();
+    let state_file = fixture.layout.root.as_std_path().join("state-file");
+    std::fs::write(&state_file, "x").expect("write state file");
+    let below_file = state_file.join("sub");
+    let err = std::fs::metadata(&below_file).expect_err("precondition: unresolvable root");
+    assert_ne!(
+        err.kind(),
+        std::io::ErrorKind::NotFound,
+        "precondition: the root must fail for a reason other than absence"
+    );
+    fixture.state_dir_at(below_file);
+    let (config, host_urls) = fixture.load();
+    assert!(
+        host_urls.is_empty(),
+        "an unresolvable root still registered host origins: {host_urls:?}"
+    );
+    assert_eq!(config.local_model.base_url, TEMPLATE_HOST_URL);
+}
+
 /// R5 (RED): a config load that started earlier but finishes later never
 /// republishes its older origin set. Load A (template naming X) starts, load B
 /// (template without X) starts and publishes, then A finishes: X stays

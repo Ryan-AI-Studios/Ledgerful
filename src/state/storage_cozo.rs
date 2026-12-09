@@ -4,7 +4,16 @@ use serde_json::json;
 use std::path::Path;
 use tracing::debug;
 
-use crate::state::cozo::{init, queries};
+use crate::state::cozo::{init, open_guard, queries};
+
+/// 0628: one Cozo write transaction and the thread that runs it. The worker's
+/// clone of the instance, with its pooled SQLite handles, is dropped when its
+/// closure returns, so it is gone once `worker` has been joined.
+pub(crate) struct WriteTxWorker {
+    pub(crate) sender: crossbeam::channel::Sender<TransactionPayload>,
+    pub(crate) receiver: crossbeam::channel::Receiver<std::result::Result<NamedRows, cozo::Error>>,
+    pub(crate) worker: std::thread::JoinHandle<()>,
+}
 
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
 
@@ -107,6 +116,62 @@ impl CozoStorage {
     }
 
     fn new_with_options(db_path: &Path, read_only: bool) -> Result<Self> {
+        let requested = db_path;
+        // 0628: resolve the store path once. The guard and the backend both use
+        // the resolved path, in every mode, so two spellings of one store share
+        // one sidecar and one SQLite file name (and with it one rollback journal);
+        // a dangling symlink is refused before anything is written.
+        let resolved = if db_path.as_os_str().is_empty() {
+            std::path::PathBuf::new()
+        } else {
+            open_guard::resolve_store_path(db_path)?
+        };
+        let db_path = resolved.as_path();
+        #[cfg(test)]
+        crate::state::cozo::migration_hooks::fire(
+            crate::state::cozo::migration_hooks::Point::StoreResolved,
+        )?;
+        // 0628: one cross-process guard for the whole writable open (initialize,
+        // setup_schema, migrate); dropped when this function returns. Read-only and
+        // in-memory opens take none.
+        let guard = if !read_only && !db_path.as_os_str().is_empty() {
+            let guard = open_guard::acquire(
+                db_path,
+                open_guard::OPEN_GUARD_POLL,
+                open_guard::OPEN_GUARD_BUDGET,
+            )?;
+            // 0628: the path must still resolve to the store the guard covers;
+            // if it changed meanwhile, refuse (the guard is released on return).
+            let again = open_guard::resolve_store_path(requested)?;
+            if again != resolved {
+                return Err(miette::miette!(
+                    "the graph store path {} changed while its open guard was being taken: it \
+                     resolved to {} and now resolves to {}. Refusing to open it; re-run the \
+                     command once the path is stable.",
+                    requested.display(),
+                    resolved.display(),
+                    again.display()
+                ));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let opened = Self::open_resolved(db_path, read_only);
+        // 0628: a migration worker whose join timed out may still hold the store;
+        // the guard then outlives it instead of being released here.
+        let unjoined = init::take_unjoined_workers();
+        if let Some(guard) = guard {
+            if unjoined.is_empty() {
+                drop(guard);
+            } else {
+                open_guard::release_after_exit(guard, unjoined);
+            }
+        }
+        opened
+    }
+
+    fn open_resolved(db_path: &Path, read_only: bool) -> Result<Self> {
         let db = init::initialize_instance(db_path, read_only)?;
         let storage = Self {
             db,
@@ -332,6 +397,39 @@ impl CozoStorage {
             return Ok(*count as usize);
         }
         Ok(0)
+    }
+
+    /// 0628: a write transaction on this instance for the v2 to v3 migration.
+    /// While it is open it holds the instance's write lock: any other call on
+    /// this `CozoStorage` blocks until it ends, so all migration I/O goes
+    /// through the returned handle.
+    /// 0628: a write transaction on a worker thread this crate spawns and can
+    /// join. Cozo's own `multi_transaction` runs the worker on the rayon pool,
+    /// where nobody can wait for it to drop its clone of the instance.
+    pub(crate) fn begin_write_tx(&self) -> Result<WriteTxWorker> {
+        self.require_writable()?;
+        let (sender, payloads) = crossbeam::channel::bounded(1);
+        let (results, receiver) = crossbeam::channel::bounded(1);
+        let db = self.db.clone();
+        #[cfg(test)]
+        let exit_gate = crate::state::cozo::migration_hooks::take_worker_exit_gate();
+        let worker = std::thread::Builder::new()
+            .name("ledgerful-cozo-write-tx".to_string())
+            .spawn(move || {
+                db.run_multi_transaction(true, payloads, results);
+                #[cfg(test)]
+                {
+                    if let Some(gate) = exit_gate {
+                        gate();
+                    }
+                }
+            })
+            .map_err(|e| miette::miette!("cannot start the graph store write transaction: {e}"))?;
+        Ok(WriteTxWorker {
+            sender,
+            receiver,
+            worker,
+        })
     }
 
     fn require_writable(&self) -> Result<()> {

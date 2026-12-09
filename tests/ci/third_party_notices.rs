@@ -1,14 +1,21 @@
-//! `THIRD_PARTY_NOTICES` evidence guard (track 0625).
+//! `THIRD_PARTY_NOTICES` guard (tracks 0625 and 0630).
 //!
-//! Both tests are `#[ignore]`d evidence tools: run them after regenerating the
-//! file with the recipe in `about.toml`
-//! (`cargo nextest run --test ci --run-ignored only -E 'test(/third_party_notices/)'`).
-//! They check that every crate the page lists is in `Cargo.lock`, and that the
-//! page carries the licence notices present in the vendored vis-network file
-//! that the binary embeds. They make no claim that the attribution is
-//! sufficient; that is an owner-level judgement.
+//! Default-tier tests (they run in every CI `test` job): the placeholder
+//! copyright check (`third_party_notices_have_no_unexplained_placeholder_copyright`,
+//! with its two characterization tests) and the vis-network attribution check
+//! (`third_party_notices_carry_vis_network_attribution`). They read only files
+//! of this repository.
+//!
+//! `third_party_notices_rows_exist_in_cargo_lock` stays `#[ignore]`d: it compares
+//! the page with `Cargo.lock`, so it goes stale at every version bump or
+//! dependency change. Run it after regenerating the file with the recipe in
+//! `about.toml`
+//! (`cargo nextest run --test ci --run-ignored only -E 'test(/third_party_notices_rows_exist_in_cargo_lock/)'`).
+//!
+//! None of these tests claims that the attribution is sufficient; that is an
+//! owner-level judgement.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -64,8 +71,136 @@ fn notice_entries(notices: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The line cargo-about falls back to when it finds no copyright line for a
+/// crate. The page HTML-escapes `<` and `>`, so this is the escaped spelling.
+const PLACEHOLDER_MARKER: &str = "Copyright (c) &lt;year&gt;";
+
+/// Opens each licence block of the page (`about.hbs`).
+const LICENSE_BLOCK: &str = "<li class=\"license\">";
+
+const OBJC2_REASON: &str = "upstream (madsmtm/objc2, at the crate's vcs commit) publishes only LICENSE.md, \
+     which states MIT licensing, names no copyright line and has no MIT text; \
+     clarifying with it would replace the MIT permission text, so the canonical MIT text is kept (0630)";
+
+/// Crates (by name) that still render the generic copyright line, with what
+/// the upstream file says. No holder is inferred here, and the Cargo `authors`
+/// field is not a copyright statement.
+const RESIDUAL: &[(&str, &str)] = &[
+    ("block2", OBJC2_REASON),
+    ("objc2", OBJC2_REASON),
+    ("objc2-encode", OBJC2_REASON),
+    ("objc2-foundation", OBJC2_REASON),
+    (
+        "quadrature",
+        "the package and the upstream tag 0.1.2 (commit 7eec9c4b) contain no licence file; \
+         the crate declares BSD-2-Clause; no copyright line exists to show (0630)",
+    ),
+    (
+        "rsqlite-vfs",
+        "upstream (Spxg/sqlite-wasm-rs at commit 1bb30978) has a root LICENSE with a copyright line, \
+         but the packaged manifest has no repository field, which cargo-about needs to fetch it; \
+         fixable by a dependency upgrade or a post-generation fragment, both out of scope (0630)",
+    ),
+];
+
+/// True when `text` holds the generic template copyright line.
+fn has_placeholder_copyright(text: &str) -> bool {
+    text.contains(PLACEHOLDER_MARKER)
+}
+
+/// Names of the crates listed under every licence block that holds the
+/// generic copyright line, and the number of licence blocks parsed.
+fn placeholder_crates(notices: &str) -> (BTreeSet<String>, usize) {
+    let mut names = BTreeSet::new();
+    let mut blocks = 0;
+    // The first chunk is the page head and the overview, not a licence block.
+    for block in notices.split(LICENSE_BLOCK).skip(1) {
+        blocks += 1;
+        if has_placeholder_copyright(block) {
+            names.extend(notice_entries(block).into_iter().map(|(name, _)| name));
+        }
+    }
+    (names, blocks)
+}
+
 #[test]
-#[ignore = "evidence tool, run after regenerating THIRD_PARTY_NOTICES (0625)"]
+fn placeholder_detector_flags_template_lines_only() {
+    assert!(has_placeholder_copyright(
+        "Copyright (c) &lt;year&gt; &lt;owner&gt; \n\nRedistribution and use"
+    ));
+    assert!(has_placeholder_copyright(
+        "Permission is hereby granted\nCopyright (c) &lt;year&gt; &lt;copyright holders&gt;\n"
+    ));
+    assert!(!has_placeholder_copyright(
+        "Copyright [yyyy] [name of copyright owner]"
+    ));
+    assert!(!has_placeholder_copyright(
+        "Copyright 2018 Maciej Hirsz &lt;email&gt;"
+    ));
+    assert!(!has_placeholder_copyright(
+        "Copyright (c) 2021 Mikael Mello"
+    ));
+}
+
+#[test]
+fn placeholder_crates_groups_names_by_block() {
+    let page = "<ul class=\"licenses-overview\">\n\
+         <li><a href=\"#MIT\">MIT License</a> (2)</li>\n\
+         <li class=\"license\">\n\
+         <li><a href=\" https://example.invalid/a \">alpha 1.0.0</a></li>\n\
+         <li><a href=\" https://example.invalid/b \">beta 2.0.0</a></li>\n\
+         <pre class=\"license-text\">Copyright (c) &lt;year&gt; &lt;owner&gt;</pre>\n\
+         <li class=\"license\">\n\
+         <li><a href=\" https://example.invalid/c \">gamma 3.0.0</a></li>\n\
+         <pre class=\"license-text\">Permission is hereby granted</pre>\n";
+    let (names, blocks) = placeholder_crates(page);
+    assert_eq!(blocks, 2);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(names, ["alpha", "beta"]);
+}
+
+#[test]
+fn third_party_notices_have_no_unexplained_placeholder_copyright() {
+    let notices = read(&repo_root().join("THIRD_PARTY_NOTICES"));
+    let (found, blocks) = placeholder_crates(&notices);
+    let entries = notice_entries(&notices);
+    assert!(
+        blocks >= 200,
+        "expected at least 200 licence blocks in THIRD_PARTY_NOTICES, parsed {blocks} \
+         (is it the stock cargo-about layout from about.hbs?)"
+    );
+    assert!(
+        entries.len() >= 500,
+        "expected at least 500 crate entries in THIRD_PARTY_NOTICES, parsed {} \
+         (is it the stock cargo-about layout from about.hbs?)",
+        entries.len()
+    );
+    let expected: BTreeSet<String> = RESIDUAL
+        .iter()
+        .map(|(name, _)| String::from(*name))
+        .collect();
+    assert_eq!(
+        expected.len(),
+        RESIDUAL.len(),
+        "RESIDUAL lists a crate name twice"
+    );
+    let unexpected: Vec<&str> = found.difference(&expected).map(String::as_str).collect();
+    let stale: Vec<&str> = expected.difference(&found).map(String::as_str).collect();
+    assert!(
+        unexpected.is_empty() && stale.is_empty(),
+        "placeholder copyright lines do not match RESIDUAL in tests/ci/third_party_notices.rs \
+         (regenerate with the recipe in about.toml, or fix the list):\n\
+         unexpected ({}): {:?}\n\
+         stale ({}): {:?}",
+        unexpected.len(),
+        unexpected,
+        stale.len(),
+        stale
+    );
+}
+
+#[test]
+#[ignore = "stale after any Cargo.lock change or version bump (the ledgerful row); run it after regenerating THIRD_PARTY_NOTICES (0625, 0630)"]
 fn third_party_notices_rows_exist_in_cargo_lock() {
     let notices = read(&repo_root().join("THIRD_PARTY_NOTICES"));
     let entries = notice_entries(&notices);
@@ -98,7 +233,6 @@ fn line_value<'a>(text: &'a str, prefix: &str) -> &'a str {
 }
 
 #[test]
-#[ignore = "evidence tool, run after regenerating THIRD_PARTY_NOTICES (0625)"]
 fn third_party_notices_carry_vis_network_attribution() {
     let root = repo_root();
     let vis_root = root.join("third_party").join("vis-network");

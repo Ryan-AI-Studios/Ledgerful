@@ -164,36 +164,71 @@ fn scan_reads_the_engine_sources() {
     );
 }
 
-/// The required `fmt` CI job runs a `git grep` twin of this guard so docs-only
-/// pull requests (which skip the Rust suites) are still checked. Keep the two
-/// in step: same roots, same exclusion, no ALLOWED entries the twin lacks.
+/// The required `fmt` CI job runs the same classifier as this test
+/// (`scripts/check-licence-wording.mjs`), so docs-only pull requests (which
+/// skip the Rust suites) are still checked and a late-NUL file cannot be
+/// prose for one guard and binary for the other. This test compares the
+/// script's reported scope with [`ROOTS`]/[`EXCLUDED`]/[`ALLOWED`] exactly, and
+/// checks that the script is the `fmt` job's own run step.
 #[test]
-fn ci_fmt_job_runs_the_wording_twin_with_the_same_scope() {
-    let ci = include_str!("../../.github/workflows/ci.yml");
-    let step = ci
+fn ci_fmt_job_runs_the_shared_licence_wording_guard() {
+    let script = repo_root()
+        .join("scripts")
+        .join("check-licence-wording.mjs");
+    let output = Command::new("node")
+        .arg(&script)
+        .arg("--scope")
+        .output()
+        .unwrap_or_else(|e| panic!("licence guard: cannot run node for {script:?}: {e}"));
+    assert!(
+        output.status.success(),
+        "licence guard scope probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut got: Vec<String> = String::from_utf8_lossy(&output.stdout)
         .lines()
-        .find(|line| line.contains("git grep") && line.contains("open[- ]source"))
-        .unwrap_or_else(|| panic!("ci.yml has no licence-wording git grep step"));
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut expected: Vec<String> = Vec::new();
     for root in ROOTS {
-        assert!(
-            step.split_whitespace().any(|word| word == *root),
-            "ci.yml wording step does not scan `{root}`"
-        );
+        expected.push(format!("root={root}"));
     }
     for (path, _) in EXCLUDED {
-        assert!(
-            step.contains(&format!(":(exclude){path}")),
-            "ci.yml wording step does not exclude `{path}`"
-        );
+        expected.push(format!("exclude={path}"));
     }
-    assert!(
-        ALLOWED
-            .iter()
-            .all(|(path, _)| step.contains(&format!(":(exclude){path}"))),
-        "every ALLOWED path needs a matching `:(exclude)<path>` in the ci.yml wording step"
+    for (path, _) in ALLOWED {
+        expected.push(format!("allow={path}"));
+    }
+    got.sort();
+    expected.sort();
+    assert_eq!(
+        got, expected,
+        "scripts/check-licence-wording.mjs scope drifted from this guard"
     );
+
+    let ci = include_str!("../../.github/workflows/ci.yml");
+    let lines: Vec<&str> = ci.lines().collect();
+    let fmt_start = lines
+        .iter()
+        .position(|line| *line == "  fmt:")
+        .unwrap_or_else(|| panic!("ci.yml has no `fmt:` job"));
+    let fmt_end = lines[fmt_start + 1..]
+        .iter()
+        .position(|line| {
+            line.starts_with("  ")
+                && !line.starts_with("    ")
+                && line.trim_end().ends_with(':')
+                && !line.trim().is_empty()
+        })
+        .map(|offset| fmt_start + 1 + offset)
+        .unwrap_or(lines.len());
+    let fmt_block = &lines[fmt_start..fmt_end];
     assert!(
-        step.contains(" -I "),
-        "the ci.yml step must skip binary files (-I)"
+        fmt_block
+            .iter()
+            .any(|line| line.trim() == "run: node scripts/check-licence-wording.mjs"),
+        "the `fmt` job must run `node scripts/check-licence-wording.mjs` as its own step"
     );
 }
