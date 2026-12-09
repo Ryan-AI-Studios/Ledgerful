@@ -186,7 +186,7 @@ path = "src/lib.rs"
 # feature `test-hooks`); dev-dependency features never reach release builds.
 ledgerful-ledger = { path = "crates/ledgerful-ledger", features = ["test-hooks"] }
 tempfile = "3"
-httpmock = "0.8.3"
+httpmock = "0.9.0"
 rstest = "0.27.0"
 serial_test = "3.5.0"
 proptest = "1"
