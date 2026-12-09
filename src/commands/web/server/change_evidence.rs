@@ -7,7 +7,9 @@ use crate::change_evidence::{
     http_worker::{DetachedResponse, WorkerContext, WorkerError},
     pack_store::{
         Observation,
-        passive_db::{PassiveReadError, PassiveSelection, ScopedExactPair, prove_live_checkout},
+        passive_db::{
+            PassiveReadError, PassiveSelection, ScopeCause, ScopedExactPair, prove_live_checkout,
+        },
     },
 };
 use crate::commands::web::{error::WebError, state::AppState};
@@ -26,6 +28,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -75,7 +78,7 @@ enum Problem {
     Disabled,
     Uninitialized,
     SchemaIncompatible,
-    ScopeUnavailable,
+    ScopeUnavailable(ScopeCause),
     StorageBusy,
     WorkerSaturated,
     RequestBudget,
@@ -84,46 +87,67 @@ enum Problem {
 
 impl Problem {
     fn response(self) -> Response {
-        let (status, body) = match self {
+        let (status, body): (StatusCode, Cow<'static, str>) = match self {
             Self::InvalidQuery => (
                 StatusCode::BAD_REQUEST,
-                r#"{"type":"about:blank","title":"Bad Request","status":400,"reasonCode":"invalid-query"}"#,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Bad Request","status":400,"reasonCode":"invalid-query"}"#,
+                ),
             ),
             Self::PairNotFound => (
                 StatusCode::NOT_FOUND,
-                r#"{"type":"about:blank","title":"Not Found","status":404,"reasonCode":"pair-not-found"}"#,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Not Found","status":404,"reasonCode":"pair-not-found"}"#,
+                ),
             ),
             Self::Disabled => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"disabled"}"#,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"disabled"}"#,
+                ),
             ),
             Self::Uninitialized => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"uninitialized"}"#,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"uninitialized"}"#,
+                ),
             ),
             Self::SchemaIncompatible => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"schema-incompatible"}"#,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"schema-incompatible"}"#,
+                ),
             ),
-            Self::ScopeUnavailable => (
+            Self::ScopeUnavailable(cause) => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"scope-unavailable"}"#,
+                Cow::Owned(format!(
+                    r#"{{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"scope-unavailable","causeCode":"{}"}}"#,
+                    cause.code()
+                )),
             ),
             Self::StorageBusy => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"storage-busy"}"#,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"storage-busy"}"#,
+                ),
             ),
             Self::WorkerSaturated => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"worker-saturated"}"#,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"worker-saturated"}"#,
+                ),
             ),
             Self::RequestBudget => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"request-budget"}"#,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"request-budget"}"#,
+                ),
             ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                r#"{"type":"about:blank","title":"Internal Server Error","status":500,"reasonCode":"evidence-internal"}"#,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Internal Server Error","status":500,"reasonCode":"evidence-internal"}"#,
+                ),
             ),
         };
         (
@@ -147,12 +171,33 @@ impl From<WorkerError> for Problem {
                 PassiveReadError::PairNotFound => Self::PairNotFound,
                 PassiveReadError::Uninitialized => Self::Uninitialized,
                 PassiveReadError::SchemaIncompatible => Self::SchemaIncompatible,
-                PassiveReadError::ScopeUnavailable => Self::ScopeUnavailable,
+                PassiveReadError::ScopeUnavailable(cause) => Self::ScopeUnavailable(cause),
                 PassiveReadError::StorageBusy => Self::StorageBusy,
                 PassiveReadError::RequestBudget => Self::RequestBudget,
                 PassiveReadError::Internal => Self::Internal,
             },
         }
+    }
+}
+
+fn scope_error(cause: ScopeCause) -> WorkerError {
+    WorkerError::PassiveRead(PassiveReadError::ScopeUnavailable(cause))
+}
+
+/// The cause of a failed pack-inventory confirmation: the one reason that names a changed
+/// inventory, otherwise the confirmation step itself. The pack store's reason is not forwarded.
+fn inventory_scope_cause(reason: &'static str) -> ScopeCause {
+    match reason {
+        "inventory-changed" => ScopeCause::InventoryChanged,
+        _ => ScopeCause::InventoryConfirm,
+    }
+}
+
+/// The cause of a failed local Git configuration confirmation, as for the inventory.
+fn git_config_scope_cause(reason: &'static str) -> ScopeCause {
+    match reason {
+        "git-config-changed" => ScopeCause::GitConfigChanged,
+        _ => ScopeCause::GitConfigConfirm,
     }
 }
 
@@ -165,6 +210,9 @@ struct EvidenceProblemSchema {
     title: String,
     status: u16,
     reason_code: String,
+    /// Diagnostic present only when reasonCode is scope-unavailable; an open-ended label that
+    /// must not be branched on.
+    cause_code: Option<String>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -328,7 +376,7 @@ pub(crate) async fn get_change_evidence(
         return Problem::Disabled.response();
     }
     let Some(origin) = state.change_evidence_origin else {
-        return Problem::ScopeUnavailable.response();
+        return Problem::ScopeUnavailable(ScopeCause::OriginUnset).response();
     };
     let layout = state.layout.clone();
     let worker = match state
@@ -374,10 +422,10 @@ fn read_response(
         RETAINED_PROOF_WORK_UNITS,
         &memory,
     )
-    .map_err(|_| WorkerError::PassiveRead(PassiveReadError::ScopeUnavailable))?;
+    .map_err(|_| scope_error(ScopeCause::OpenScope))?;
     observation
         .observe_local_git_config()
-        .map_err(|_| WorkerError::PassiveRead(PassiveReadError::ScopeUnavailable))?;
+        .map_err(|_| scope_error(ScopeCause::GitConfigObserve))?;
     let pair = match observation.observe_scoped_commit_pair(layout, origin, query.head, query.base)
     {
         Ok(pair) => pair,
@@ -409,10 +457,10 @@ fn read_response(
         .map_err(WorkerError::PassiveRead)?;
     observation
         .confirm_pack_inventory()
-        .map_err(|_| WorkerError::PassiveRead(PassiveReadError::ScopeUnavailable))?;
+        .map_err(|reason| scope_error(inventory_scope_cause(reason)))?;
     observation
         .confirm_local_git_config()
-        .map_err(|_| WorkerError::PassiveRead(PassiveReadError::ScopeUnavailable))?;
+        .map_err(|reason| scope_error(git_config_scope_cause(reason)))?;
     check()?;
     let history = match read.history {
         Some(Ok(history)) => Some(history),
@@ -819,6 +867,11 @@ mod tests {
             assert_eq!(message["reasonCode"], reason);
         }
         let raw = std::str::from_utf8(&bytes).unwrap();
+        assert_no_leak(raw);
+    }
+
+    /// The body never echoes the query, the scope or the verification section.
+    fn assert_no_leak(raw: &str) {
         for fragment in [
             "4826be00",
             "0123456789abcdef",
@@ -1002,7 +1055,7 @@ mod tests {
                 "schema-incompatible",
             ),
             (
-                WorkerError::PassiveRead(P::ScopeUnavailable),
+                WorkerError::PassiveRead(P::ScopeUnavailable(ScopeCause::OriginUnset)),
                 unavailable,
                 "scope-unavailable",
             ),
@@ -1098,5 +1151,281 @@ mod tests {
             .as_str()
             .unwrap_or_else(|| panic!("{body}"));
         assert_ne!(reason, "request-budget", "{status} {body}");
+    }
+
+    /// 0629: the origin-unset `scope-unavailable` body names its cause and adds no other key.
+    #[tokio::test]
+    async fn real_router_scope_unavailable_body_names_its_cause() {
+        let response = app(false, false)
+            .oneshot(request(QUERY, "localhost", true, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["reasonCode"], "scope-unavailable", "{body}");
+        assert_eq!(body["causeCode"], "origin-unset", "{body}");
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .expect("problem object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["causeCode", "reasonCode", "status", "title", "type"],
+            "{body}"
+        );
+    }
+
+    /// 0629: a worker whose scoped open fails answers the exact `scope-unavailable` body with
+    /// the `scope-open` cause. A non-repository-local state origin fails the open before any
+    /// filesystem access, so the cause is fixed on every platform.
+    #[tokio::test]
+    async fn evidence_route_scope_open_failure_names_its_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            AppState::new(
+                Layout::new(camino::Utf8Path::from_path(dir.path()).unwrap()),
+                TOKEN.to_owned(),
+                None,
+                None,
+                None,
+            )
+            .with_change_evidence(StateDirOrigin::EnvironmentOverride, false),
+        );
+        let response = Router::new()
+            .route(PATH, get(get_change_evidence))
+            .with_state(Arc::clone(&state))
+            .layer(Extension(EvidenceDeadline(
+                Instant::now() + Duration::from_secs(60),
+            )))
+            .layer(middleware::from_fn(response_boundary))
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{PATH}?{QUERY}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        let raw = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(
+            raw,
+            r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"scope-unavailable","causeCode":"scope-open"}"#
+        );
+        assert!(bytes.len() <= 512);
+        assert_no_leak(raw);
+        assert!(!raw.contains('/') && !raw.contains('\\'), "{raw}");
+    }
+
+    /// 0629: every problem body other than `scope-unavailable` is unchanged, byte for byte.
+    #[tokio::test]
+    async fn evidence_problem_bodies_other_than_scope_unavailable_are_unchanged() {
+        let cases = [
+            (
+                Problem::InvalidQuery,
+                StatusCode::BAD_REQUEST,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Bad Request","status":400,"reasonCode":"invalid-query"}"#,
+                ),
+            ),
+            (
+                Problem::PairNotFound,
+                StatusCode::NOT_FOUND,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Not Found","status":404,"reasonCode":"pair-not-found"}"#,
+                ),
+            ),
+            (
+                Problem::Disabled,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"disabled"}"#,
+                ),
+            ),
+            (
+                Problem::Uninitialized,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"uninitialized"}"#,
+                ),
+            ),
+            (
+                Problem::SchemaIncompatible,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"schema-incompatible"}"#,
+                ),
+            ),
+            (
+                Problem::StorageBusy,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"storage-busy"}"#,
+                ),
+            ),
+            (
+                Problem::WorkerSaturated,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"worker-saturated"}"#,
+                ),
+            ),
+            (
+                Problem::RequestBudget,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Service Unavailable","status":503,"reasonCode":"request-budget"}"#,
+                ),
+            ),
+            (
+                Problem::Internal,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Cow::Borrowed(
+                    r#"{"type":"about:blank","title":"Internal Server Error","status":500,"reasonCode":"evidence-internal"}"#,
+                ),
+            ),
+        ];
+        for (problem, status, body) in cases {
+            let response = problem.response();
+            assert_eq!(response.status(), status, "{body}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/problem+json"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 512)
+                .await
+                .unwrap();
+            assert_eq!(std::str::from_utf8(&bytes).unwrap(), body);
+        }
+    }
+
+    /// 0629: every cause reaches the response body through the problem mapping and the real
+    /// response boundary, with `reasonCode` unchanged.
+    #[tokio::test]
+    async fn every_scope_cause_reaches_the_response_body() {
+        use strum::IntoEnumIterator;
+        for cause in ScopeCause::iter() {
+            let router = Router::new()
+                .route(
+                    PATH,
+                    get(move || async move {
+                        Problem::from(WorkerError::PassiveRead(
+                            PassiveReadError::ScopeUnavailable(cause),
+                        ))
+                        .response()
+                    }),
+                )
+                .layer(middleware::from_fn(response_boundary));
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{PATH}?{QUERY}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 512)
+                .await
+                .unwrap();
+            let raw = std::str::from_utf8(&bytes).unwrap();
+            assert_no_leak(raw);
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["reasonCode"], "scope-unavailable", "{cause:?}");
+            assert_eq!(body["causeCode"], cause.code(), "{cause:?}");
+        }
+    }
+
+    /// 0629: the two confirmation reasons map to their dedicated causes; anything else is the
+    /// confirmation step's own cause.
+    #[test]
+    fn confirmation_mappings_pin_their_reasons_and_fallbacks() {
+        assert_eq!(
+            inventory_scope_cause("inventory-changed"),
+            ScopeCause::InventoryChanged
+        );
+        assert_eq!(
+            git_config_scope_cause("git-config-changed"),
+            ScopeCause::GitConfigChanged
+        );
+        for other in [
+            "",
+            "scope-path-cap",
+            "git-config-unobserved",
+            "git-config-changed",
+        ] {
+            assert_eq!(
+                inventory_scope_cause(other),
+                ScopeCause::InventoryConfirm,
+                "{other:?}"
+            );
+        }
+        for other in [
+            "",
+            "scope-path-cap",
+            "git-config-unobserved",
+            "inventory-changed",
+        ] {
+            assert_eq!(
+                git_config_scope_cause(other),
+                ScopeCause::GitConfigConfirm,
+                "{other:?}"
+            );
+        }
+    }
+
+    /// The text of one method of `src`, from its signature to the next method at the same
+    /// indentation; the signature must occur exactly once.
+    fn method_body<'a>(src: &'a str, signature: &str) -> &'a str {
+        assert_eq!(
+            src.matches(signature).count(),
+            1,
+            "{signature} moved or was renamed"
+        );
+        let start = src.find(signature).expect("signature");
+        let rest = &src[start + signature.len()..];
+        let end = ["\n    fn ", "\n    pub(crate) fn "]
+            .iter()
+            .filter_map(|next| rest.find(next))
+            .min()
+            .unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(!body.trim().is_empty(), "{signature} has an empty body");
+        body
+    }
+
+    /// 0629: the confirmation reasons mapped above still come from their producers, so a
+    /// renamed reason cannot silently turn the mapped causes into fallbacks.
+    #[test]
+    fn confirmation_reasons_still_come_from_their_producers() {
+        let src = include_str!("../../../change_evidence/pack_store.rs");
+        assert_eq!(
+            method_body(src, "fn confirm(")
+                .matches("return Err(\"inventory-changed\");")
+                .count(),
+            2
+        );
+        assert_eq!(
+            method_body(src, "fn confirm_local_git_config(")
+                .matches("return Err(\"git-config-changed\");")
+                .count(),
+            1
+        );
     }
 }

@@ -122,7 +122,10 @@ pub(crate) fn load_config_and_host_urls(layout: &Layout) -> Result<LoadedWithHos
 /// A host-controlled template is then opened without following a final link
 /// (a link is not host-controlled), the opened handle must be a regular file
 /// whose final path (Windows) is outside those roots, and the bytes are read
-/// from that same handle.
+/// from that same handle. On Unix the roots are bound when they are classified
+/// (a root confirmed absent is skipped) and the open walks the parent
+/// directories through no-follow handles, refusing a template reached through a
+/// bound root. A refused template is still read, as repository config.
 fn read_default_template(layout: &Layout) -> Result<(String, bool)> {
     let Some(selected) = crate::config::defaults::default_config_template_path() else {
         return Ok((crate::config::defaults::DEFAULT_CONFIG.to_string(), false));
@@ -136,7 +139,7 @@ fn read_default_template(layout: &Layout) -> Result<(String, bool)> {
         source,
     };
     let host_file = canonical_repo_roots(layout)
-        .filter(|roots| selected_outside_roots(selected, roots))
+        .filter(|roots| selected_outside_roots(selected, &roots.paths))
         .filter(|_| !same_repository_as_invocation(selected, layout))
         .and_then(|roots| open_host_template(selected, &roots));
     match host_file {
@@ -200,8 +203,10 @@ fn same_repository_as_invocation(selected: &std::path::Path, layout: &Layout) ->
 }
 
 /// Canonical work tree, state directory and repository work tree. `None`
-/// (fail closed) when one exists but cannot be resolved.
-fn canonical_repo_roots(layout: &Layout) -> Option<Vec<std::path::PathBuf>> {
+/// (fail closed) when one exists but cannot be resolved. On Unix every root is
+/// also bound (held handle and identity); a root that exists and cannot be bound
+/// is indeterminate. Only a root confirmed absent is skipped.
+fn canonical_repo_roots(layout: &Layout) -> Option<RepoRoots> {
     use crate::config::model::credentials::{CheckoutAt, PhysicalCheckout};
     let mut raw = vec![
         layout.root.as_std_path().to_path_buf(),
@@ -227,11 +232,69 @@ fn canonical_repo_roots(layout: &Layout) -> Option<Vec<std::path::PathBuf>> {
         match std::fs::canonicalize(&root) {
             Ok(canonical) => roots.push(canonical),
             // A missing directory cannot contain the existing template.
-            Err(_) if !root.exists() => {}
+            Err(_) if root_is_absent(&root) => {}
             Err(_) => return None,
         }
     }
-    Some(roots)
+    RepoRoots::bind(roots)
+}
+
+/// True only when `path` is confirmed absent (its metadata reports `NotFound`). Any other
+/// resolution error leaves the root indeterminate.
+fn root_is_absent(path: &std::path::Path) -> bool {
+    matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The canonical repository roots. On Unix each root is also held open and its `(dev, ino)`
+/// recorded when the roots are classified, so a later change of what a root pathname names
+/// cannot change the set the template open compares against.
+struct RepoRoots {
+    paths: Vec<std::path::PathBuf>,
+    #[cfg(unix)]
+    held: Vec<(std::fs::File, (u64, u64))>,
+}
+
+impl RepoRoots {
+    /// `None` (indeterminate) when a root that exists cannot be bound. The invocation and the
+    /// layout often find the same checkout, so each canonical root is bound once.
+    fn bind(mut paths: Vec<std::path::PathBuf>) -> Option<Self> {
+        paths.sort();
+        paths.dedup();
+        #[cfg(unix)]
+        {
+            let held = paths
+                .iter()
+                .map(|path| bind_root(path.as_path()))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Self { paths, held })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { paths })
+        }
+    }
+
+    /// The bound `(dev, ino)` of every root.
+    #[cfg(unix)]
+    fn ids(&self) -> Vec<(u64, u64)> {
+        self.held.iter().map(|(_, id)| *id).collect()
+    }
+}
+
+/// Open a canonical root as a directory without following a final link, keep the handle and
+/// check that the path still names the held identity.
+#[cfg(unix)]
+fn bind_root(path: &std::path::Path) -> Option<(std::fs::File, (u64, u64))> {
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::MetadataExt;
+
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY;
+    let dir = std::fs::File::from(open(path, flags, Mode::empty()).ok()?);
+    let held = dir.metadata().ok()?;
+    let named = std::fs::metadata(path).ok()?;
+    let id = (held.dev(), held.ino());
+    (id == (named.dev(), named.ino())).then_some((dir, id))
 }
 
 /// True when neither the selected path nor any ancestor of it resolves inside
@@ -256,21 +319,89 @@ fn selected_outside_roots(selected: &std::path::Path, roots: &[std::path::PathBu
 }
 
 /// Open a host template without following a final link and check the handle.
-fn open_host_template(
-    selected: &std::path::Path,
-    roots: &[std::path::PathBuf],
-) -> Option<std::fs::File> {
-    use crate::config::model::credentials::{
-        handle_final_path, handle_is_regular_file, open_no_follow,
-    };
+fn open_host_template(selected: &std::path::Path, roots: &RepoRoots) -> Option<std::fs::File> {
+    #[cfg(not(unix))]
+    use crate::config::model::credentials::open_no_follow;
+    use crate::config::model::credentials::{handle_final_path, handle_is_regular_file};
+    #[cfg(unix)]
+    let file = open_unix_host_template(selected, roots)?;
+    #[cfg(not(unix))]
     let file = open_no_follow(selected).ok()?;
     handle_is_regular_file(&file).ok()?;
     if let Some(final_path) = handle_final_path(&file)?
-        && roots.iter().any(|root| final_path.starts_with(root))
+        && roots.paths.iter().any(|root| final_path.starts_with(root))
     {
         return None;
     }
     Some(file)
+}
+
+/// Open the default config template on Unix and decide trust from the held handles.
+///
+/// The roots were bound when they were classified (`RepoRoots::bind`): each is held open and
+/// its `(dev, ino)` recorded, so a later change of what a root pathname names cannot change
+/// the identities compared here. The parent directory is resolved once for its names only;
+/// each directory is then opened with `openat` and no-follow flags starting at `/`, and every
+/// directory handle is compared with the bound identities. Any open error, an ancestry that
+/// cannot be resolved or a match with a root returns `None`, and the caller reads the file as
+/// repository configuration.
+///
+/// Limits: identity, not names, decides (so letter case and a bind mount of a root are
+/// covered). Not covered: a bind mount of a directory inside a root, the same-repository rule
+/// in `same_repository_as_invocation`, a root confirmed absent when the roots were bound (it is
+/// skipped, not bound), the path reads that found the roots, a held directory that is moved to
+/// another parent between the walk and the leaf open, and a regular file, or a directory that
+/// is not a bound root, renamed into the accepted path before it is opened (it can be opened and
+/// keep host trust). A directory on the path replaced by a link or by a bound root while this runs,
+/// or an ancestor that allows search but not read, makes the walk refuse; a refused template is
+/// still read, as repository configuration.
+#[cfg(unix)]
+fn open_unix_host_template(selected: &std::path::Path, roots: &RepoRoots) -> Option<std::fs::File> {
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    fn reaches_root(dir: &std::fs::File, root_ids: &[(u64, u64)]) -> Option<bool> {
+        let meta = dir.metadata().ok()?;
+        Some(root_ids.contains(&(meta.dev(), meta.ino())))
+    }
+
+    // Bound at classification; no root pathname is read here.
+    let root_ids = roots.ids();
+    let absolute = if selected.is_absolute() {
+        selected.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(selected)
+    };
+    let name = absolute.file_name()?.to_os_string();
+    // Names only; this resolution decides nothing.
+    let parent = std::fs::canonicalize(absolute.parent()?).ok()?;
+    #[cfg(test)]
+    open_host_template_hook::run();
+
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut parts = parent.components();
+    if parts.next() != Some(Component::RootDir) {
+        return None;
+    }
+    let mut held = std::fs::File::from(open(std::path::Path::new("/"), flags, Mode::empty()).ok()?);
+    if reaches_root(&held, &root_ids)? {
+        return None;
+    }
+    for part in parts {
+        let Component::Normal(part) = part else {
+            return None;
+        };
+        held = std::fs::File::from(openat(&held, part, flags, Mode::empty()).ok()?);
+        if reaches_root(&held, &root_ids)? {
+            return None;
+        }
+    }
+    let leaf = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+    Some(std::fs::File::from(
+        openat(&held, name.as_os_str(), leaf, Mode::empty()).ok()?,
+    ))
 }
 
 /// Decode project-local TOML bytes after the caller has admitted and decoded them.
@@ -768,5 +899,215 @@ x = 1
             ),
             "floor must not mask a user error: {error:?}"
         );
+    }
+}
+
+/// Test-only hook: runs once between the name resolution and the first open of the next
+/// default config template open on this thread.
+#[cfg(all(test, unix))]
+pub(crate) mod open_host_template_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` once, between name resolution and the first open of the next template open
+    /// on this thread.
+    pub(crate) fn set(hook: impl FnOnce() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod host_template_open_tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::TempDir;
+
+    /// `T/host/cfg.toml` ("host"), `T/repo/cfg.toml` and `T/repo/conf/cfg.toml` ("repo"); the
+    /// only root is `T/repo`.
+    fn fixture() -> (TempDir, PathBuf, Vec<PathBuf>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let t = tmp.path().canonicalize().expect("canonical temp");
+        std::fs::create_dir_all(t.join("host")).expect("mkdir host");
+        std::fs::create_dir_all(t.join("repo").join("conf")).expect("mkdir repo/conf");
+        std::fs::write(t.join("host").join("cfg.toml"), "host").expect("write host");
+        std::fs::write(t.join("repo").join("cfg.toml"), "repo").expect("write repo");
+        std::fs::write(t.join("repo").join("conf").join("cfg.toml"), "repo").expect("write conf");
+        let roots = vec![t.join("repo")];
+        (tmp, t, roots)
+    }
+
+    /// The one call every helper-level test makes.
+    fn open_with(selected: &Path, roots: &[PathBuf]) -> Option<std::fs::File> {
+        let bound = RepoRoots::bind(roots.to_vec())?;
+        open_host_template(selected, &bound)
+    }
+
+    fn read(mut file: std::fs::File) -> String {
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("read template");
+        text
+    }
+
+    /// Install `swap` as the hook and return a flag that proves it ran.
+    fn hook(swap: impl FnOnce() + 'static) -> Arc<AtomicBool> {
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        open_host_template_hook::set(move || {
+            swap();
+            flag.store(true, Ordering::SeqCst);
+        });
+        ran
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_parent_replaced_by_a_link_into_the_repository() {
+        let (_tmp, t, roots) = fixture();
+        let selected = t.join("host").join("cfg.toml");
+        let base = t.clone();
+        let ran = hook(move || {
+            std::fs::rename(base.join("host"), base.join("host.aside")).expect("move host aside");
+            symlink(base.join("repo").join("conf"), base.join("host")).expect("link host");
+        });
+        let opened = open_with(&selected, &roots);
+        assert!(ran.load(Ordering::SeqCst), "the swap hook did not run");
+        assert!(
+            opened.is_none(),
+            "a template reached through a parent replaced by a link into the repository was accepted"
+        );
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_parent_replaced_by_a_repository_directory() {
+        let (_tmp, t, roots) = fixture();
+        let selected = t.join("host").join("cfg.toml");
+        let base = t.clone();
+        let ran = hook(move || {
+            std::fs::rename(base.join("host"), base.join("host.aside")).expect("move host aside");
+            std::fs::rename(base.join("repo"), base.join("host")).expect("move repo to host");
+        });
+        let opened = open_with(&selected, &roots);
+        assert!(ran.load(Ordering::SeqCst), "the swap hook did not run");
+        assert!(
+            opened.is_none(),
+            "a template reached through a repository root directory was accepted"
+        );
+    }
+
+    #[test]
+    fn open_host_template_accepts_a_template_outside_the_roots() {
+        let (_tmp, t, roots) = fixture();
+        let opened = open_with(&t.join("host").join("cfg.toml"), &roots).expect("host template");
+        assert_eq!(read(opened), "host");
+    }
+
+    #[test]
+    fn open_host_template_accepts_a_template_below_a_linked_ancestor() {
+        let (_tmp, t, roots) = fixture();
+        std::fs::create_dir_all(t.join("real").join("host")).expect("mkdir real/host");
+        std::fs::write(t.join("real").join("host").join("cfg.toml"), "host").expect("write");
+        symlink(t.join("real"), t.join("alias")).expect("link alias");
+        let selected = t.join("alias").join("host").join("cfg.toml");
+        let opened = open_with(&selected, &roots).expect("template below a linked ancestor");
+        assert_eq!(read(opened), "host");
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_final_link() {
+        let (_tmp, t, roots) = fixture();
+        symlink(
+            t.join("host").join("cfg.toml"),
+            t.join("host").join("final"),
+        )
+        .expect("link");
+        assert!(open_with(&t.join("host").join("final"), &roots).is_none());
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_missing_path() {
+        let (_tmp, t, roots) = fixture();
+        assert!(open_with(&t.join("host").join("absent.toml"), &roots).is_none());
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_directory() {
+        let (_tmp, t, roots) = fixture();
+        assert!(open_with(&t.join("host"), &roots).is_none());
+    }
+
+    #[test]
+    fn open_host_template_refuses_an_unresolvable_ancestry() {
+        let (_tmp, t, roots) = fixture();
+        assert!(
+            !t.join("nodir").exists(),
+            "precondition: the parent must not exist"
+        );
+        assert!(open_with(&t.join("nodir").join("cfg.toml"), &roots).is_none());
+    }
+
+    #[test]
+    fn open_host_template_refuses_a_root_replaced_after_classification() {
+        let (_tmp, t, roots) = fixture();
+        let bound = RepoRoots::bind(roots).expect("bind");
+        std::fs::rename(t.join("repo"), t.join("repo.moved")).expect("move repo aside");
+        std::fs::create_dir(t.join("repo")).expect("new empty repo dir");
+        std::fs::rename(t.join("host"), t.join("host.aside")).expect("move host aside");
+        std::fs::rename(t.join("repo.moved"), t.join("host")).expect("move repo to host");
+        let selected = t.join("host").join("cfg.toml");
+        assert_eq!(
+            std::fs::read_to_string(&selected).expect("read moved template"),
+            "repo",
+            "precondition: the original repository now sits at the template's parent name"
+        );
+        assert!(
+            open_host_template(&selected, &bound).is_none(),
+            "a template in a root replaced after classification was accepted"
+        );
+    }
+
+    #[test]
+    fn open_host_template_refuses_an_indeterminate_root() {
+        let (_tmp, t, roots) = fixture();
+        assert!(
+            RepoRoots::bind(roots).is_some(),
+            "a directory root must bind"
+        );
+        assert!(
+            RepoRoots::bind(vec![t.join("host").join("cfg.toml")]).is_none(),
+            "a regular file was bound as a root directory"
+        );
+    }
+
+    #[test]
+    fn open_host_template_binds_each_repository_root_once() {
+        let (_tmp, t, _roots) = fixture();
+        let repo = t.join("repo");
+        let conf = repo.join("conf");
+        // One checkout found twice (invocation and layout) plus a nested root.
+        let bound = RepoRoots::bind(vec![repo.clone(), conf.clone(), repo.clone(), repo.clone()])
+            .expect("bind roots");
+        assert_eq!(bound.held.len(), 2, "one held handle per distinct root");
+        assert_eq!(bound.paths.len(), 2, "one path per distinct root");
+        let mut ids = bound.ids();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 2, "the held handles name distinct directories");
+        assert!(open_host_template(&repo.join("cfg.toml"), &bound).is_none());
+        assert!(open_host_template(&conf.join("cfg.toml"), &bound).is_none());
+        let host = open_host_template(&t.join("host").join("cfg.toml"), &bound)
+            .expect("a template outside the roots stays host-controlled");
+        assert_eq!(read(host), "host");
     }
 }

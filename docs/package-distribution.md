@@ -10,7 +10,7 @@ How Ledgerful reaches package managers. Distribution only — no engine runtime,
 | `cargo binstall --git …` | Engine-ready | `[package.metadata.binstall]` in `Cargo.toml`; uses release assets |
 | Homebrew tap | Live | Formula (CLI), not cask; tap-first (not homebrew-core); auto-bumped on each release |
 | Scoop bucket | Live | 64-bit portable `.zip` only; auto-bumped on each release |
-| winget (`Ledgerful.Ledgerful`) | <!-- lf-floor:P-13 -->Live at **0.2.19** (manifests 2026-11-30); GitHub **v0.2.19** published, index may lag.<!-- /lf-floor:P-13 --> | `winget install Ledgerful.Ledgerful`; `WINGET_TOKEN` is set; subsequent tags bump via SHA-pinned `winget-releaser` |
+| winget (`Ledgerful.Ledgerful`) | <!-- lf-floor:P-13 -->Live at **0.2.20** (manifests 2026-12-08); GitHub **v0.2.20** published, index may lag.<!-- /lf-floor:P-13 --> | `winget install Ledgerful.Ledgerful`; `WINGET_TOKEN` is set; subsequent tags bump via SHA-pinned `winget-releaser` |
 | npm (`@ledgerful/mcp-server`) | Live | Independent wrapper version line; engine pin `ledgerfulEngineTag` (downloads release binary on install) |
 | crates.io `cargo install ledgerful` | **Not pursued** for distribution | Heavy native graph; prebuilt path preferred |
 
@@ -55,7 +55,7 @@ Two gates keep half-executed releases from going unnoticed:
 
 | Gate | Script / workflow | When it fails |
 |---|---|---|
-| **A** (preflight) | `scripts/check-release-tag.sh` as first job in `release.yml` | Tag disagrees with `Cargo.toml` version, dated CHANGELOG **heading**, dated section **body empty**, or `mcp-server` `ledgerfulEngineTag` — **before any build** |
+| **A** (preflight) | `scripts/check-release-tag.sh` as first job in `release.yml` | Tag disagrees with `Cargo.toml` version, dated CHANGELOG **heading**, dated section **body empty**, or `mcp-server` `ledgerfulEngineTag` — **before any build**. The first step also refuses a run whose ref is not a tag. |
 | **B** (drift) | `scripts/check-release-state.sh` via `release-state.yml` (weekday schedule + `workflow_dispatch`) | (1) `Cargo.toml` version has a dated CHANGELOG section but no matching remote tag; (2) published `@ledgerful/mcp-server` `ledgerfulEngineTag` ≠ newest remote `vX.Y.Z` tag |
 
 Gate B is scheduled, not a PR gate — a short red window between a merged release commit and the tag push is expected. **Where to look for a red run:** Actions → *Release state*. A scheduled red has no pager; someone must watch that workflow.
@@ -127,6 +127,8 @@ gh workflow run release.yml --ref vX.Y.Z
 ```
 
 `GITHUB_REF_NAME` becomes the tag for Gate A and every `${GITHUB_REF_NAME#v}` step. There is **no** separate `tag` input (removed 0098 — a second source of truth would fight the preflight). A re-run embeds the frontend commit in `.github/frontend-pin.sha` at the tag; there is no input to embed another one (any other commit would not match the vendored CSP manifest). The embedded frontend SHA is recorded in the release body.
+
+Gate A refuses a run whose ref is a branch: pass the tag name to `--ref`, and use a tag name that no branch shares.
 
 ### Ops recovery — orphaned remote tag (Gate A red)
 
@@ -253,7 +255,7 @@ On each release, job `bump-manifests` (after `publish`):
 
 **Invariant:** the bump script reads hashes **only** from published `.sha256` files. It never recomputes hashes from archives.
 
-`WINGET_TOKEN` **is set**; `winget-releaser` opens version PRs on subsequent tags. If the secret is unset, the job notices (`::notice::` + step summary) and skips — that is a failure mode, not the current ops story. Package `Ledgerful.Ledgerful` is <!-- lf-floor:P-191 -->live on winget at **0.2.19** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, 2026-11-30). GitHub Release **v0.2.19** is published;<!-- /lf-floor:P-191 -->
+`WINGET_TOKEN` **is set**; `winget-releaser` opens version PRs on subsequent tags. If the secret is unset, the job notices (`::notice::` + step summary) and skips — that is a failure mode, not the current ops story. Package `Ledgerful.Ledgerful` is <!-- lf-floor:P-191 -->live on winget at **0.2.20** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, 2026-12-08). GitHub Release **v0.2.20** is published;<!-- /lf-floor:P-191 -->
 
 ### Local / CI fixture test
 
@@ -281,10 +283,10 @@ bash scripts/test-refresh-distribution-floors.sh
 
 ## winget
 
-- Identifier: `Ledgerful.Ledgerful` (accepted 2026-07-30; <!-- lf-floor:P-215 -->live on winget at **0.2.19**, manifests 2026-11-30<!-- /lf-floor:P-215 -->)
+- Identifier: `Ledgerful.Ledgerful` (accepted 2026-07-30; <!-- lf-floor:P-215 -->live on winget at **0.2.20**, manifests 2026-12-08<!-- /lf-floor:P-215 -->)
 - Install: `winget install Ledgerful.Ledgerful`
 - Prerequisite: the 0.2.17, 0.2.18 and 0.2.19 manifests declare `Microsoft.VCRedist.2015+.x64` as a package dependency, so `winget install` pulls the Visual C++ 2015+ x64 runtime. This is a property of the indexed winget package, not a claim about the portable ZIP.
-- Note: <!-- lf-floor:P-217 -->community index **0.2.19**. GitHub Release **v0.2.19** published 2026-11-30;<!-- /lf-floor:P-217 --> History: 0.2.12 was [#430322](https://github.com/microsoft/winget-pkgs/pull/430322) **merged** 2026-09-06; 0.2.11 was [#423248](https://github.com/microsoft/winget-pkgs/pull/423248) merged 2026-08-26; leftover [#415913](https://github.com/microsoft/winget-pkgs/pull/415913) (0.2.8) **merged**; [#416853](https://github.com/microsoft/winget-pkgs/pull/416853) (0.2.9) **closed-superseded**. The community index can lag a merge by minutes–hours; do not invent a `winget search` result.
+- Note: <!-- lf-floor:P-217 -->community index **0.2.20**. GitHub Release **v0.2.20** published 2026-12-08;<!-- /lf-floor:P-217 --> History: 0.2.12 was [#430322](https://github.com/microsoft/winget-pkgs/pull/430322) **merged** 2026-09-06; 0.2.11 was [#423248](https://github.com/microsoft/winget-pkgs/pull/423248) merged 2026-08-26; leftover [#415913](https://github.com/microsoft/winget-pkgs/pull/415913) (0.2.8) **merged**; [#416853](https://github.com/microsoft/winget-pkgs/pull/416853) (0.2.9) **closed-superseded**. The community index can lag a merge by minutes–hours; do not invent a `winget search` result.
 - Action: `vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54` (tag v2, SHA-pinned)
 - Installer regex: portable `ledgerful-x86_64-pc-windows-msvc.zip`
 - Secret: `WINGET_TOKEN` (PAT that can open PRs against `microsoft/winget-pkgs` via fork) — **is set**. Upstream README at the pinned SHA says a classic PAT needs `public_repo` and `workflow` for fork sync of workflow files. Without `workflow`, sync can fail with `UpdateRef`, and the fork is synced by hand. This sentence does not claim the live secret's scopes.

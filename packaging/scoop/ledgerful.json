@@ -1,5 +1,5 @@
 {
-  "version": "0.2.19",
+  "version": "0.2.20",
   "description": "Local-first change intelligence CLI for impact analysis and verification",
   "homepage": "https://github.com/Ryan-AI-Studios/Ledgerful",
   "license": {
@@ -8,8 +8,8 @@
   },
   "architecture": {
     "64bit": {
-      "url": "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.19/ledgerful-x86_64-pc-windows-msvc.zip",
-      "hash": "3ded149d7241ea0fc63635495ca09c9bcd2923bf790778cf08873f8ae7ffeb16"
+      "url": "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.20/ledgerful-x86_64-pc-windows-msvc.zip",
+      "hash": "9f03639f894afbe28aea2e7693b66e66d94472e47f7e323f75041572f567e30c"
     }
   },
   "bin": "ledgerful.exe",
