@@ -428,7 +428,11 @@ async fn discovery(
             let result = observation
                 .observe_local_git_config()
                 .map(|_| ())
-                .map_err(|_| PassiveReadError::ScopeUnavailable)
+                .map_err(|_| {
+                    PassiveReadError::ScopeUnavailable(
+                        crate::change_evidence::pack_store::passive_db::ScopeCause::GitConfigObserve,
+                    )
+                })
                 .and_then(|()| observation.read_passive_evidence(&layout, origin, &worker, None));
             let (capability, keys) = match result {
                 Ok(read) => {
