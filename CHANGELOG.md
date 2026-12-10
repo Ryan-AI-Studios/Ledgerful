@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Published macOS launch audit (0631):** the manual release audit verifies the Intel and Apple Silicon archives on native macOS 15 runners, including archive integrity, exact version and first initialization.
+
 - **Release preflight requires a tag ref (0629):** the release workflow's first preflight step now refuses a run whose ref is not a tag; tag pushes and re-runs with `--ref vX.Y.Z` are unchanged.
 - **Change-evidence 503 cause (0629):** a 503 scope-unavailable from the change-evidence route now includes an additive causeCode naming the check that could not be completed; reasonCode is unchanged.
 

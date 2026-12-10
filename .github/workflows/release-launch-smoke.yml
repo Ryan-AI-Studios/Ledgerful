@@ -30,6 +30,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Download the published Linux archive
         shell: bash
         env:
@@ -59,3 +61,101 @@ jobs:
           bash scripts/linux-launch-smoke.sh \
             release-assets/ledgerful-x86_64-unknown-linux-gnu.tar.gz \
             release-assets/ledgerful-x86_64-unknown-linux-gnu.tar.gz.sha256
+
+  macos-launch-smoke:
+    name: Native macOS launch smoke ${{ matrix.runner }} ${{ inputs.tag }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            asset: ledgerful-aarch64-apple-darwin
+            arch: arm64
+            runner-arch: ARM64
+          - runner: macos-15-intel
+            asset: ledgerful-x86_64-apple-darwin
+            arch: x86_64
+            runner-arch: X64
+    steps:
+      - name: Download the published macOS archive and checksum
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_REPO: ${{ github.repository }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
+            echo "error: refusing tag '${RELEASE_TAG}' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          release_sha="$(gh api "repos/${RELEASE_REPO}/commits/${RELEASE_TAG}" --jq .sha)"
+          [[ "$release_sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'sha=%s\n' "$release_sha" >> "$GITHUB_OUTPUT"
+          mkdir -p release-assets
+          gh release download "$RELEASE_TAG" --repo "$RELEASE_REPO" --dir release-assets \
+            --pattern "${ASSET}.tar.gz" --pattern "${ASSET}.tar.gz.sha256"
+      - name: Verify native launch and first init
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          ASSET: ${{ matrix.asset }}
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_RUNNER_ARCH: ${{ matrix.runner-arch }}
+          RUNNER_ARCH: ${{ runner.arch }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          set -euo pipefail
+          archive="release-assets/${ASSET}.tar.gz"
+          checksum="${archive}.sha256"
+          [[ -f "$archive" && -f "$checksum" ]]
+          expected="$(awk 'NR == 1 {print $1}' "$checksum")"
+          [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]
+          actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          [[ "$actual" == "$(printf '%s' "$expected" | tr 'A-F' 'a-f')" ]] || { echo 'error: checksum mismatch' >&2; exit 1; }
+          [[ "$RUNNER_ARCH" == "$EXPECTED_RUNNER_ARCH" && "$(uname -s)" == Darwin && "$(uname -m)" == "$EXPECTED_ARCH" ]] || {
+            echo 'error: runner is not the expected native architecture' >&2; exit 1;
+          }
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/extract" "$work/repo"
+          # Extract only the binary at the path produced by release.yml.
+          member="${ASSET}/ledgerful"
+          tar -tzf "$archive" > "$work/members"
+          [[ "$(grep -Fxc "$member" "$work/members")" == 1 ]] || {
+            echo 'error: expected one binary member' >&2; exit 1;
+          }
+          tar -xzf "$archive" -C "$work/extract" "$member"
+          bin="$work/extract/$member"
+          [[ -f "$bin" && ! -L "$bin" && -x "$bin" ]] || {
+            echo 'error: archive binary is not a regular executable' >&2; exit 1;
+          }
+          [[ "$(lipo -archs "$bin")" == "$EXPECTED_ARCH" ]] || {
+            echo 'error: binary is not a single-architecture native Mach-O' >&2; exit 1;
+          }
+          version="$("$bin" --version)"
+          [[ "$version" == "ledgerful ${RELEASE_TAG#v} (${RELEASE_SHA:0:12})" ]] || {
+            echo "error: unexpected version: $version" >&2; exit 1;
+          }
+          cd "$work/repo"
+          git init -q
+          git config user.email ci@ledgerful.invalid
+          git config user.name ci
+          printf 'fn main() {}\n' > m.rs
+          git add m.rs
+          git commit -qm init
+          "$bin" init --force
+          test -d .ledgerful/state
+          {
+            echo '### Native macOS release launch smoke: PASS'
+            printf -- '- Release tag: `%s`\n' "$RELEASE_TAG"
+            printf -- '- Release commit: `%s`\n' "$RELEASE_SHA"
+            printf -- '- Runner: `%s` (macOS `%s`, `%s`)\n' "$RUNNER_LABEL" "$(sw_vers -productVersion)" "$EXPECTED_ARCH"
+            printf -- '- Archive SHA-256: `%s`\n' "$actual"
+            echo '- Exact version, native launch, and first init: passed'
+          } >> "$GITHUB_STEP_SUMMARY"
