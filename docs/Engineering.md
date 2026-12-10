@@ -536,6 +536,7 @@ Results are written to `mutants.out/outcomes.json` and `mutants.out/mutants.log`
   CI uses the precompiled binary via `taiki-e/install-action@cargo-llvm-cov`
   rather than compiling `cargo-llvm-cov` from source.
 * **Mutation testing** — nightly at 04:00 UTC via the `schedule` trigger.
+  `.github/workflows/mutation.yml` runs independently from the main CI queue.
   CI uses the precompiled binary via `taiki-e/install-action@cargo-mutants`.
   The job is capped at 120 minutes and targets only `src/ledger/`,
   `src/impact/`, and `src/verify/` to keep runtime reasonable.

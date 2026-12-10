@@ -925,9 +925,18 @@ fn rust_toolchain_toml_pins_the_pr_path_channel() {
     let windows = include_str!("../../.github/workflows/windows-path-tests.yml");
     let release = include_str!("../../.github/workflows/release.yml");
     let smoke = include_str!("../../.github/workflows/smoke.yml");
-    // 11 = the original 9 pinned jobs + feature-builds + macos-check, which
-    // build the release's restricted MCP feature set and a macOS target.
-    assert_eq!(trimmed_line_count(ci, &needle), 11, "{needle} in ci.yml");
+    let mutation = include_str!("../../.github/workflows/mutation.yml");
+    assert_eq!(trimmed_line_count(ci, &needle), 10, "{needle} in ci.yml");
+    assert_eq!(
+        trimmed_line_count(mutation, &needle),
+        1,
+        "{needle} in mutation.yml"
+    );
+    assert_eq!(
+        trimmed_line_count(mutation, stable),
+        0,
+        "mutation.yml toolchain: stable"
+    );
     assert_eq!(
         trimmed_line_count(security, &needle),
         2,
@@ -3189,16 +3198,157 @@ fn advisory_assert_copy(
     );
 }
 
+// Validate workflow-level keys in their own scope so a job or step cannot spoof them.
+fn advisory_topology(ci: &serde_yaml::Value, mutation: &serde_yaml::Value) -> Result<(), String> {
+    let fail = |message: &str| Err(message.to_string());
+    if yaml_str(mutation, "name") != Some("Advisory Mutation") {
+        return fail("mutation workflow name");
+    }
+    let events = mutation
+        .get("on")
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or("mutation events")?;
+    if events.len() != 1 || !events.contains_key("schedule") {
+        return fail("mutation must have only the schedule event");
+    }
+    let schedule = events
+        .get("schedule")
+        .and_then(serde_yaml::Value::as_sequence)
+        .ok_or("mutation schedule")?;
+    if schedule.len() != 1
+        || yaml_str(&schedule[0], "cron") != Some("0 4 * * *")
+        || schedule[0].as_mapping().is_none_or(|m| m.len() != 1)
+    {
+        return fail("mutation cron");
+    }
+    let concurrency = mutation.get("concurrency").ok_or("mutation concurrency")?;
+    if yaml_str(concurrency, "group") != Some("advisory-mutation-main")
+        || concurrency
+            .get("cancel-in-progress")
+            .and_then(serde_yaml::Value::as_bool)
+            != Some(false)
+        || concurrency.as_mapping().is_none_or(|m| m.len() != 2)
+    {
+        return fail("mutation concurrency");
+    }
+    let permissions = mutation.get("permissions").ok_or("mutation permissions")?;
+    if yaml_str(permissions, "contents") != Some("read")
+        || permissions.as_mapping().is_none_or(|m| m.len() != 1)
+    {
+        return fail("mutation permissions");
+    }
+    let jobs = mutation
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or("mutation jobs")?;
+    if jobs.len() != 1 || !jobs.contains_key("mutation") || workflow_job(ci, "mutation").is_ok() {
+        return fail("mutation job placement");
+    }
+    let ci_concurrency = ci.get("concurrency").ok_or("CI concurrency")?;
+    if yaml_str(ci_concurrency, "group")
+        != Some("${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}")
+        || yaml_str(ci_concurrency, "cancel-in-progress")
+            != Some("${{ github.event_name == 'pull_request' }}")
+    {
+        return fail("CI concurrency");
+    }
+    let ci_events = ci
+        .get("on")
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or("CI events")?;
+    if !ci_events.contains_key("pull_request")
+        || !ci_events
+            .get("push")
+            .and_then(|p| p.get("branches"))
+            .and_then(serde_yaml::Value::as_sequence)
+            .is_some_and(|branches| branches.iter().any(|b| b.as_str() == Some("main")))
+        || !ci_events
+            .get("schedule")
+            .and_then(serde_yaml::Value::as_sequence)
+            .is_some_and(|s| {
+                s.iter()
+                    .any(|entry| yaml_str(entry, "cron") == Some("0 4 * * *"))
+            })
+    {
+        return fail("CI triggers");
+    }
+    for name in ["test", "test-slow"] {
+        let test = workflow_job(ci, name)?;
+        if test.get("if").is_some()
+            || yaml_str(test, "runs-on") != Some("${{ matrix.os }}")
+            || !test
+                .get("strategy")
+                .and_then(|s| s.get("matrix"))
+                .and_then(|m| m.get("os"))
+                .and_then(serde_yaml::Value::as_sequence)
+                .is_some_and(|os| os.iter().any(|v| v.as_str() == Some("windows-latest")))
+        {
+            return fail("scheduled Windows test matrix");
+        }
+    }
+    let search = workflow_job(ci, "search-perf")?;
+    if yaml_str(search, "if") != Some("github.event_name == 'schedule'")
+        || yaml_str(search, "runs-on") != Some("windows-latest")
+    {
+        return fail("scheduled Windows search performance");
+    }
+    Ok(())
+}
+
+#[test]
+fn advisory_mutation_has_an_independent_scheduled_queue() {
+    let ci_src = include_str!("../../.github/workflows/ci.yml");
+    let mutation_src = include_str!("../../.github/workflows/mutation.yml");
+    let ci = parse_workflow("ci.yml", ci_src);
+    let mutation = parse_workflow("mutation.yml", mutation_src);
+    assert_eq!(advisory_topology(&ci, &mutation), Ok(()));
+    for (from, to) in [
+        (
+            "  test:\n",
+            "  mutation:\n    runs-on: ubuntu-latest\n  test:\n",
+        ),
+        (
+            "  test:\n",
+            "  test:\n    if: github.event_name != 'schedule'\n",
+        ),
+        (
+            "  test-slow:\n",
+            "  test-slow:\n    if: github.event_name != 'schedule'\n",
+        ),
+    ] {
+        let changed = ci_src.replacen(from, to, 1);
+        assert_ne!(changed, ci_src, "fixture anchor {from}");
+        assert!(
+            advisory_topology(&parse_workflow("fixture", &changed), &mutation).is_err(),
+            "accepted CI mutation {from}"
+        );
+    }
+    for (from, to) in [
+        ("advisory-mutation-main", "CI-refs/heads/main"),
+        ("cancel-in-progress: false", "cancel-in-progress: true"),
+        ("0 4 * * *", "0 5 * * *"),
+        ("  schedule:", "  push:\n  schedule:"),
+    ] {
+        let changed = mutation_src.replacen(from, to, 1);
+        assert_ne!(changed, mutation_src, "fixture anchor {from}");
+        assert!(
+            advisory_topology(&ci, &parse_workflow("fixture", &changed)).is_err(),
+            "accepted {from} -> {to}"
+        );
+    }
+}
+
 #[test]
 fn advisory_jobs_keep_advisory_policy() {
     let ci = include_str!("../../.github/workflows/ci.yml");
-    for job in ["search-perf", "mutation"] {
-        let body = job_lines(ci, job);
+    let mutation_src = include_str!("../../.github/workflows/mutation.yml");
+    for (source, job) in [(ci, "search-perf"), (mutation_src, "mutation")] {
+        let body = job_lines(source, job);
         let header = format!("  {job}:");
         assert_eq!(
             body.first().copied(),
             Some(header.as_str()),
-            "ci.yml is missing job {job}"
+            "workflow is missing job {job}"
         );
         assert!(
             body.contains(&"    continue-on-error: true"),
@@ -3241,7 +3391,7 @@ fn advisory_jobs_keep_advisory_policy() {
         search.contains(&"    runs-on: windows-latest"),
         "search-perf must keep runs-on: windows-latest"
     );
-    let mutation = job_lines(ci, "mutation");
+    let mutation = job_lines(mutation_src, "mutation");
     assert!(
         mutation.contains(&"    if: github.event_name == 'schedule'"),
         "mutation must stay schedule-only"
@@ -3255,9 +3405,13 @@ fn advisory_jobs_keep_advisory_policy() {
 #[test]
 fn advisory_jobs_bind_every_step_to_a_timeout() {
     let ci = include_str!("../../.github/workflows/ci.yml");
-    for (job, floor) in [("search-perf", 9_usize), ("mutation", 7_usize)] {
-        let body = job_lines(ci, job);
-        assert!(!body.is_empty(), "ci.yml is missing job {job}");
+    let mutation = include_str!("../../.github/workflows/mutation.yml");
+    for (source, job, floor) in [
+        (ci, "search-perf", 9_usize),
+        (mutation, "mutation", 7_usize),
+    ] {
+        let body = job_lines(source, job);
+        assert!(!body.is_empty(), "workflow is missing job {job}");
         advisory_assert_step_timeouts(&body, job, floor);
     }
 }
@@ -3266,9 +3420,13 @@ fn advisory_jobs_bind_every_step_to_a_timeout() {
 fn advisory_warning_conditions_partition_the_failure_states() {
     let ci = include_str!("../../.github/workflows/ci.yml");
     let search_body = job_lines(ci, "search-perf");
-    let mutation_body = job_lines(ci, "mutation");
+    let mutation = include_str!("../../.github/workflows/mutation.yml");
+    let mutation_body = job_lines(mutation, "mutation");
     assert!(!search_body.is_empty(), "ci.yml is missing job search-perf");
-    assert!(!mutation_body.is_empty(), "ci.yml is missing job mutation");
+    assert!(
+        !mutation_body.is_empty(),
+        "mutation.yml is missing job mutation"
+    );
 
     // 0. The evaluator must model the runner's implicit `success()` and refuse anything
     //    outside the restricted grammar, or the table below proves nothing.
@@ -3479,9 +3637,9 @@ fn advisory_search_perf_warning_copy_is_pinned() {
 
 #[test]
 fn advisory_mutation_warning_copy_is_pinned() {
-    let ci = include_str!("../../.github/workflows/ci.yml");
+    let ci = include_str!("../../.github/workflows/mutation.yml");
     let body = job_lines(ci, "mutation");
-    assert!(!body.is_empty(), "ci.yml is missing job mutation");
+    assert!(!body.is_empty(), "mutation.yml is missing job mutation");
     advisory_assert_copy(&body, MUTATION_WARNING_COPY, "mutation", 3);
     assert!(
         !ci.contains(
