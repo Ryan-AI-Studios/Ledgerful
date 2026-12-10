@@ -2,7 +2,7 @@
 //!
 //! Every model HTTP agent and every model reachability probe is obtained from
 //! an [`AuthorizedTarget`], which only [`authorize`] can construct. The gate
-//! order is fixed: **offline Ã¢â€ â€™ origin Ã¢â€ â€™ probe Ã¢â€ â€™ request**. Under a truthy
+//! order is fixed: **offline → origin → probe → request**. Under a truthy
 //! `LEDGERFUL_NO_NETWORK`, [`authorize`] refuses before any DNS lookup or TCP
 //! connect, for every destination including endpoints labelled local (0614
 //! D2). The origin gate (0614 D1, [`authorize_origin`]) then decides whether
@@ -100,7 +100,7 @@ pub(crate) enum EgressRefusal {
     /// `LEDGERFUL_NO_NETWORK` is truthy.
     NoNetwork,
     /// The origin gate refused this destination/credential pair. Holds the
-    /// full `cloud_policy_forbidden: Ã¢â‚¬Â¦` text (origin only, never the URL).
+    /// full `cloud_policy_forbidden: …` text (origin only, never the URL).
     Origin(String),
 }
 
@@ -116,7 +116,7 @@ impl EgressRefusal {
 }
 
 impl fmt::Display for EgressRefusal {
-    /// The required-call error text (`cloud_policy_forbidden: Ã¢â‚¬Â¦`).
+    /// The required-call error text (`cloud_policy_forbidden: …`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EgressRefusal::NoNetwork => f.write_str(&model_network_disabled_error()),
@@ -635,7 +635,7 @@ struct ResolveJob {
     port: u16,
     deadline: Instant,
     reply: mpsc::SyncSender<Result<Vec<SocketAddr>, ProbeFailure>>,
-    _reservation: Reservation,
+    reservation: Reservation,
 }
 
 struct ResolverWorker {
@@ -677,8 +677,9 @@ impl ResolverPool {
                                 Ok(_) | Err(_) => Err(ProbeFailure::ResolutionFailed),
                             }
                         };
-                        // The caller may have expired. A disconnected response
-                        // never initiates a connection on this worker.
+                        // DNS has finished, so the worker is available before
+                        // the reply can wake the caller for another probe.
+                        drop(job.reservation);
                         let _ = job.reply.try_send(result);
                     }
                 })?;
@@ -711,7 +712,7 @@ impl ResolverPool {
                 port,
                 deadline,
                 reply,
-                _reservation: Reservation(Arc::clone(&worker.reserved)),
+                reservation: Reservation(Arc::clone(&worker.reserved)),
             };
             if worker.sender.try_send(job).is_err() {
                 disconnected += 1;
