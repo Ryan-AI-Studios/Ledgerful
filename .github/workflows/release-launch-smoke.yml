@@ -7,6 +7,7 @@ name: Release launch smoke
 # release that has already shipped, and to re-check one without retagging:
 #
 #   gh workflow run release-launch-smoke.yml --ref main -f tag=v0.2.19
+#   gh workflow run release-launch-smoke.yml --ref main -f tag=v0.2.20 -f binstall=true
 #
 # Background: v0.2.19's linux-x86_64 archive requires GLIBC 2.43 and fails on
 # Debian 12 (2.36) and Ubuntu 24.04 (2.39). See
@@ -196,7 +197,8 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
         with:
-          tool: cargo-binstall@1.29.0
+          # This action revision fixes the tool version and download checksums.
+          tool: cargo-binstall
       - name: Resolve release and fetch published archive and checksum
         id: release
         shell: pwsh

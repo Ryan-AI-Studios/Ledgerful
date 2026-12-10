@@ -67,6 +67,8 @@ New-Item -ItemType Directory -Path $install -ErrorAction Stop | Out-Null
 $version = $env:RELEASE_TAG.Substring(1)
 # No token is passed here: this is the public consumer path, with discovery disabled.
 Remove-Item Env:GH_TOKEN, Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+$installerVersion = cargo-binstall binstall -V
+if ($LASTEXITCODE -ne 0 -or $installerVersion -cne '1.29.0') { throw "Unexpected cargo-binstall version: $installerVersion" }
 cargo binstall --git 'https://github.com/Ryan-AI-Studios/Ledgerful' --rev $env:RELEASE_SHA --version "=$version" --targets $env:TARGET --disable-strategies 'quick-install,compile' --disable-telemetry --no-discover-github-token --no-confirm --install-path $install ledgerful
 if ($LASTEXITCODE -ne 0) { throw 'cargo binstall failed' }
 $installed = Join-Path $install $binary
@@ -75,13 +77,16 @@ $installedHash = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash.T
 if ($installedHash -cne $referenceHash) { throw 'Installed binary differs from verified archive member' }
 $actualVersion = & $installed --version
 if ($LASTEXITCODE -ne 0 -or $actualVersion -cne "ledgerful $version ($($env:RELEASE_SHA.Substring(0, 12)))") { throw "Unexpected installed version: $actualVersion" }
-@"
+$receipt = @"
 ### Native cargo-binstall release smoke: PASS
 - Runner: ``$($env:RUNNER_LABEL)`` ($($env:ACTUAL_RUNNER_ARCH))
 - Target: ``$($env:TARGET)``
+- Installer version: ``$installerVersion``
 - Release tag: ``$($env:RELEASE_TAG)``
 - Release commit: ``$($env:RELEASE_SHA)``
 - Verified archive SHA-256: ``$archiveHash``
 - Installed binary SHA-256: ``$installedHash`` (matches verified archive member)
 - Exact version and native launch: passed
-"@ | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+"@
+$receipt | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+Write-Output $receipt
