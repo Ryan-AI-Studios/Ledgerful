@@ -3,8 +3,8 @@
 # Untrusted PR code only runs here (scan). Workflow B posts the comment/check-run
 # and never checks out or executes PR code.
 #
-# Pin: Ryan-AI-Studios/ledgerful-action@a867acedfb80798c4d96bea9f68020b2f899b3bd
-# (Action PR #18 squash-merge SHA).
+# Pin: Ryan-AI-Studios/ledgerful-action@d8edf2bb3ab8e06d8a2b9d5c95e19298f0a30ae8
+# (Action PR #30 squash-merge SHA).
 # Engine binary: v0.2.14 + published Linux gnu sidecar.
 # Never reintroduce inline `./action`.
 
@@ -28,7 +28,7 @@ jobs:
       - name: Run Ledgerful PR risk scan
         id: ledgerful-scan
         # Pin ledgerful-action to a full commit SHA (no mutable tag yet).
-        uses: Ryan-AI-Studios/ledgerful-action@a867acedfb80798c4d96bea9f68020b2f899b3bd
+        uses: Ryan-AI-Studios/ledgerful-action@d8edf2bb3ab8e06d8a2b9d5c95e19298f0a30ae8
         with:
           ledgerful-version: v0.2.14
           # ledgerful-x86_64-unknown-linux-gnu.tar.gz from v0.2.14 published .sha256 sidecar
