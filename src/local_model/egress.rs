@@ -20,10 +20,10 @@
 //! ([`refuse_redirect`]) and follow same-origin redirects only on GET probes
 //! ([`get_same_origin`]).
 //!
-//! Names resolve through [`resolver`]: `localhost` statically to loopback,
-//! everything else through the system resolver; test builds additionally map
-//! hosts registered with
-//! `crate::test_support::provider_origins::TestProviderOrigins` to loopback.
+//! Model HTTP agents resolve names through [`resolver`]. Readiness probes
+//! resolve remote names through a bounded worker pool. Both map `localhost`
+//! statically to loopback and test builds also map registered test hosts to
+//! loopback.
 //!
 //! Loopback-only callers (the commit-msg hook's intent drafter, 0614 D3) use
 //! [`authorize_loopback`] instead: offline flag, then a verified loopback URL,
@@ -540,12 +540,24 @@ impl AuthorizedTarget {
     }
 
     /// TCP reachability probe (no HTTP) to the host and effective port the
-    /// gate authorized (never a re-parse of the raw URL), resolved through the
-    /// model resolver; first successful connect wins. Logs the origin only.
+    /// gate authorized. A bounded worker pool resolves remote names before
+    /// the connection attempts. The first successful connect wins.
     pub(crate) fn probe(&self, timeout: Duration) -> bool {
         #[cfg(test)]
         crate::util::network::record_probe_call();
-        let result = self.probe_with_deadline(timeout);
+        self.probe_using(timeout, resolver_pool, Instant::now, |addr, remaining| {
+            TcpStream::connect_timeout(addr, remaining).is_ok()
+        })
+    }
+
+    fn probe_using<'a>(
+        &self,
+        timeout: Duration,
+        pool: impl FnOnce() -> Result<&'a ResolverPool, ProbeFailure>,
+        now: impl FnMut() -> Instant,
+        connect: impl FnMut(&SocketAddr, Duration) -> bool,
+    ) -> bool {
+        let result = self.probe_with_deadline(timeout, pool, now, connect);
         match result {
             Ok(()) => {
                 tracing::debug!(endpoint = %self.label, origin = %self.origin, reachable = true, "model probe");
@@ -558,11 +570,15 @@ impl AuthorizedTarget {
         }
     }
 
-    fn probe_with_deadline(&self, timeout: Duration) -> Result<(), ProbeFailure> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(ProbeFailure::Deadline)?;
-        if Instant::now() >= deadline {
+    fn probe_with_deadline<'a>(
+        &self,
+        timeout: Duration,
+        pool: impl FnOnce() -> Result<&'a ResolverPool, ProbeFailure>,
+        mut now: impl FnMut() -> Instant,
+        connect: impl FnMut(&SocketAddr, Duration) -> bool,
+    ) -> Result<(), ProbeFailure> {
+        let deadline = now().checked_add(timeout).ok_or(ProbeFailure::Deadline)?;
+        if now() >= deadline {
             return Err(ProbeFailure::Deadline);
         }
         let addrs = match &self.host {
@@ -570,12 +586,10 @@ impl AuthorizedTarget {
             url::Host::Ipv6(ip) => vec![SocketAddr::from((*ip, self.port))],
             url::Host::Domain(domain) => match static_probe_host(domain, self.port) {
                 Some(addrs) => addrs,
-                None => resolver_pool()?.resolve(domain, self.port, deadline)?,
+                None => pool()?.resolve(domain, self.port, deadline)?,
             },
         };
-        connect_before_deadline(&addrs, deadline, Instant::now, |addr, remaining| {
-            TcpStream::connect_timeout(addr, remaining).is_ok()
-        })
+        connect_before_deadline(&addrs, deadline, now, connect)
     }
 }
 
@@ -743,39 +757,61 @@ impl ResolverPool {
     }
 }
 
-static RESOLVER_POOL: OnceLock<Option<ResolverPool>> = OnceLock::new();
-static RESOLVER_INITIALIZING: AtomicBool = AtomicBool::new(false);
+struct ResolverPoolCell {
+    pool: OnceLock<Option<ResolverPool>>,
+    initializing: AtomicBool,
+}
 
-fn resolver_pool() -> Result<&'static ResolverPool, ProbeFailure> {
-    if let Some(pool) = RESOLVER_POOL.get() {
-        return pool.as_ref().ok_or(ProbeFailure::ResolverUnavailable);
-    }
-    if RESOLVER_INITIALIZING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err(ProbeFailure::ResolverUnavailable);
-    }
-    // Release initialization ownership even if worker initialization panics.
-    struct InitGuard;
-    impl Drop for InitGuard {
-        fn drop(&mut self) {
-            RESOLVER_INITIALIZING.store(false, Ordering::Release);
+impl ResolverPoolCell {
+    const fn new() -> Self {
+        Self {
+            pool: OnceLock::new(),
+            initializing: AtomicBool::new(false),
         }
     }
-    let _guard = InitGuard;
-    // A prior initializer may have published just before this one acquired the flag.
-    if let Some(pool) = RESOLVER_POOL.get() {
-        return pool.as_ref().ok_or(ProbeFailure::ResolverUnavailable);
+
+    fn get_or_init(
+        &self,
+        initialize: impl FnOnce() -> Option<ResolverPool>,
+    ) -> Result<&ResolverPool, ProbeFailure> {
+        if let Some(pool) = self.pool.get() {
+            return pool.as_ref().ok_or(ProbeFailure::ResolverUnavailable);
+        }
+        if self
+            .initializing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(ProbeFailure::ResolverUnavailable);
+        }
+        // Release initialization ownership even if worker initialization panics.
+        struct InitGuard<'a>(&'a AtomicBool);
+        impl Drop for InitGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = InitGuard(&self.initializing);
+        // A prior initializer may have published just before this one acquired the flag.
+        if let Some(pool) = self.pool.get() {
+            return pool.as_ref().ok_or(ProbeFailure::ResolverUnavailable);
+        }
+        let _ = self.pool.set(initialize());
+        self.pool
+            .get()
+            .and_then(Option::as_ref)
+            .ok_or(ProbeFailure::ResolverUnavailable)
     }
-    let resolver: Arc<ResolverFn> =
-        Arc::new(|host, port| (host, port).to_socket_addrs().map(|addrs| addrs.collect()));
-    let pool = ResolverPool::new(PROBE_RESOLVER_WORKERS, resolver, Arc::new(|| {})).ok();
-    let _ = RESOLVER_POOL.set(pool);
-    RESOLVER_POOL
-        .get()
-        .and_then(Option::as_ref)
-        .ok_or(ProbeFailure::ResolverUnavailable)
+}
+
+static RESOLVER_POOL: ResolverPoolCell = ResolverPoolCell::new();
+
+fn resolver_pool() -> Result<&'static ResolverPool, ProbeFailure> {
+    RESOLVER_POOL.get_or_init(|| {
+        let resolver: Arc<ResolverFn> =
+            Arc::new(|host, port| (host, port).to_socket_addrs().map(|addrs| addrs.collect()));
+        ResolverPool::new(PROBE_RESOLVER_WORKERS, resolver, Arc::new(|| {})).ok()
+    })
 }
 
 fn connect_before_deadline(
@@ -950,8 +986,45 @@ impl AuthorizedLoopback {
 #[cfg(test)]
 mod probe_deadline_tests {
     use super::*;
+    use crate::test_support::log_capture::capture_thread;
+    use std::cell::Cell;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
+
+    const REMOTE_HOST: &str = "remote-readiness.invalid";
+    const REMOTE_PORT: u16 = 8443;
+    const PROBE_BUDGET: Duration = Duration::from_secs(60);
+
+    fn remote_target() -> AuthorizedTarget {
+        AuthorizedTarget {
+            host: url::Host::Domain(REMOTE_HOST.into()),
+            port: REMOTE_PORT,
+            origin: format!("https://{REMOTE_HOST}:{REMOTE_PORT}"),
+            label: "fixture".into(),
+        }
+    }
+
+    fn probe_test_pool(resolver: Arc<ResolverFn>) -> ResolverPool {
+        ResolverPool::new(1, resolver, Arc::new(|| {})).unwrap()
+    }
+
+    fn assert_probe_trace(logs: &str, target: &AuthorizedTarget, reason: Option<&str>) {
+        let mut events = logs.lines().filter(|line| line.contains("model probe"));
+        let event = events.next().expect("missing model probe trace");
+        assert!(events.next().is_none(), "{logs}");
+        assert!(
+            event.contains(&format!("origin={}", target.origin)),
+            "{logs}"
+        );
+        assert!(
+            event.contains(&format!("reachable={}", reason.is_none())),
+            "{logs}"
+        );
+        match reason {
+            Some(reason) => assert!(event.contains(&format!(r#"reason="{reason}""#)), "{logs}"),
+            None => assert!(!event.contains("reason="), "{logs}"),
+        }
+    }
 
     fn wait_until(mut predicate: impl FnMut() -> bool) {
         let limit = Instant::now() + Duration::from_secs(5);
@@ -987,7 +1060,6 @@ mod probe_deadline_tests {
 
     #[test]
     fn one_deadline_is_shared_across_addresses_and_zero_budget_skips_connect() {
-        use std::cell::Cell;
         let base = Instant::now();
         let deadline = base + Duration::from_millis(100);
         let now = Cell::new(base);
@@ -1025,6 +1097,154 @@ mod probe_deadline_tests {
             ),
             Err(ProbeFailure::Deadline)
         );
+    }
+
+    #[test]
+    fn cold_resolver_pool_contender_returns_before_initialization_finishes() {
+        let cell = ResolverPoolCell::new();
+        let cell = &cell;
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = mpsc::channel();
+            // The sender drops before the scope joins if an assertion unwinds.
+            let (release_tx, release_rx) = mpsc::channel();
+            let initializer = scope.spawn(move || {
+                cell.get_or_init(|| {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().ok()?;
+                    Some(ResolverPool { workers: vec![] })
+                })
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let (result_tx, result_rx) = mpsc::channel();
+            scope.spawn(move || {
+                let result = cell.get_or_init(|| panic!("contender initialized the pool"));
+                let _ = result_tx.send(result.map(|_| ()));
+            });
+            assert_eq!(
+                result_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Err(ProbeFailure::ResolverUnavailable)
+            );
+
+            release_tx.send(()).unwrap();
+            let published = initializer.join().unwrap().unwrap();
+            let cached = cell
+                .get_or_init(|| panic!("initialized pool was replaced"))
+                .unwrap();
+            assert!(std::ptr::eq(published, cached));
+        });
+    }
+
+    #[test]
+    fn panicking_resolver_pool_initializer_releases_ownership() {
+        let cell = ResolverPoolCell::new();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cell.get_or_init(|| panic!("fixture initializer failure"));
+        }));
+        assert!(failed.is_err());
+        assert!(
+            cell.get_or_init(|| Some(ResolverPool { workers: vec![] }))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn remote_probe_shares_one_budget_across_dns_and_tcp() {
+        let target = remote_target();
+        let addresses = [
+            SocketAddr::from(([192, 0, 2, 1], REMOTE_PORT)),
+            SocketAddr::from(([192, 0, 2, 2], REMOTE_PORT)),
+        ];
+        let expected_attempts = [
+            (addresses[0], Duration::from_secs(25)),
+            (addresses[1], Duration::from_secs(15)),
+        ];
+        for (dns_seconds, connects, expected_attempts, reason) in [
+            (35, true, expected_attempts.as_slice(), None),
+            (
+                35,
+                false,
+                expected_attempts.as_slice(),
+                Some("connect-failed"),
+            ),
+            (60, false, &[], Some("deadline")),
+        ] {
+            let base = Instant::now();
+            // The resolver publishes elapsed time before it replies to the caller.
+            let elapsed = Arc::new(AtomicUsize::new(0));
+            let dns_elapsed = Arc::clone(&elapsed);
+            let pool = ResolverPoolCell::new();
+            let mut attempts = Vec::new();
+            let (reachable, logs) = capture_thread(|| {
+                target.probe_using(
+                    PROBE_BUDGET,
+                    || {
+                        pool.get_or_init(|| {
+                            Some(probe_test_pool(Arc::new(move |host, port| {
+                                assert_eq!((host, port), (REMOTE_HOST, REMOTE_PORT));
+                                dns_elapsed.store(dns_seconds, Ordering::Relaxed);
+                                Ok(addresses.to_vec())
+                            })))
+                        })
+                    },
+                    || base + Duration::from_secs(elapsed.load(Ordering::Relaxed) as u64),
+                    |addr, remaining| {
+                        attempts.push((*addr, remaining));
+                        elapsed.fetch_add(10, Ordering::Relaxed);
+                        connects && *addr == addresses[1]
+                    },
+                )
+            });
+            assert_eq!(reachable, reason.is_none(), "{logs}");
+            assert_eq!(attempts.as_slice(), expected_attempts);
+            assert_probe_trace(&logs, &target, reason);
+        }
+    }
+
+    #[test]
+    fn remote_probe_logs_distinct_resolver_failures() {
+        let target = remote_target();
+        let check = |cell: &ResolverPoolCell, reason| {
+            let (reachable, logs) = capture_thread(|| {
+                target.probe_using(
+                    PROBE_BUDGET,
+                    || cell.get_or_init(|| panic!("cached resolver pool was replaced")),
+                    Instant::now,
+                    |_, _| panic!("probe connected after resolver failure"),
+                )
+            });
+            assert!(!reachable, "{logs}");
+            assert_probe_trace(&logs, &target, Some(reason));
+            assert!(!logs.contains("fixture resolver detail"), "{logs}");
+        };
+
+        let unavailable = ResolverPoolCell::new();
+        let attempted = Cell::new(false);
+        assert!(matches!(
+            unavailable.get_or_init(|| {
+                attempted.set(true);
+                None
+            }),
+            Err(ProbeFailure::ResolverUnavailable)
+        ));
+        assert!(attempted.get());
+        check(&unavailable, "resolver-unavailable");
+
+        let cell = ResolverPoolCell::new();
+        let pool = cell
+            .get_or_init(|| {
+                Some(probe_test_pool(Arc::new(|_, _| {
+                    Err(io::Error::other("fixture resolver detail"))
+                })))
+            })
+            .unwrap();
+        check(&cell, "resolution-failed");
+
+        // Hold the only reservation to exercise production saturation reporting.
+        let worker = &pool.workers[0];
+        assert!(!worker.reserved.swap(true, Ordering::AcqRel));
+        let _reservation = Reservation(Arc::clone(&worker.reserved));
+        check(&cell, "resolver-saturated");
     }
 
     #[test]
