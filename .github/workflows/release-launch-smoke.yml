@@ -19,6 +19,11 @@ on:
         description: "Published release tag to audit (e.g. v0.2.19)"
         required: true
         type: string
+      binstall:
+        description: "Also audit the native cargo-binstall consumer path"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -159,3 +164,71 @@ jobs:
             printf -- '- Archive SHA-256: `%s`\n' "$actual"
             echo '- Exact version, native launch, and first init: passed'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  binstall-smoke:
+    if: ${{ inputs.binstall }}
+    name: cargo-binstall ${{ matrix.target }} ${{ inputs.tag }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            runner-arch: X64
+            target: x86_64-unknown-linux-gnu
+            extension: tar.gz
+          - runner: windows-latest
+            runner-arch: X64
+            target: x86_64-pc-windows-msvc
+            extension: zip
+          - runner: macos-15
+            runner-arch: ARM64
+            target: aarch64-apple-darwin
+            extension: tar.gz
+          - runner: macos-15-intel
+            runner-arch: X64
+            target: x86_64-apple-darwin
+            extension: tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
+        with:
+          tool: cargo-binstall@1.29.0
+      - name: Resolve release and fetch published archive and checksum
+        id: release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+          EXTENSION: ${{ matrix.extension }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Require a canonical SemVer tag before using it in any request.
+          $semver = 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+          if ($env:RELEASE_TAG -cnotmatch "^$semver$") { throw 'Expected a canonical v-prefixed SemVer release tag' }
+          $repo = 'Ryan-AI-Studios/Ledgerful'
+          $release = gh release view $env:RELEASE_TAG --repo $repo --json tagName,isDraft | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $release.isDraft -or $release.tagName -cne $env:RELEASE_TAG) { throw 'Published release not found' }
+          $sha = gh api "repos/$repo/commits/$($env:RELEASE_TAG)" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Could not resolve release commit' }
+          $dir = Join-Path $env:RUNNER_TEMP 'binstall-audit'
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          $asset = "ledgerful-$($env:TARGET).$($env:EXTENSION)"
+          gh release download $env:RELEASE_TAG --repo $repo --dir $dir --pattern $asset --pattern "$asset.sha256"
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+      - name: Verify archive and installed executable
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          TARGET: ${{ matrix.target }}
+          EXTENSION: ${{ matrix.extension }}
+          EXPECTED_RUNNER_ARCH: ${{ matrix.runner-arch }}
+          ACTUAL_RUNNER_ARCH: ${{ runner.arch }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: ./scripts/binstall-launch-smoke.ps1
