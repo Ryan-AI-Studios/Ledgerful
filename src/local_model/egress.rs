@@ -40,8 +40,10 @@ use crate::local_model::cloud_policy::{
 };
 use std::fmt;
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 /// The credential a request to a model destination would carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,14 +545,37 @@ impl AuthorizedTarget {
     pub(crate) fn probe(&self, timeout: Duration) -> bool {
         #[cfg(test)]
         crate::util::network::record_probe_call();
+        let result = self.probe_with_deadline(timeout);
+        match result {
+            Ok(()) => {
+                tracing::debug!(endpoint = %self.label, origin = %self.origin, reachable = true, "model probe");
+                true
+            }
+            Err(reason) => {
+                tracing::debug!(endpoint = %self.label, origin = %self.origin, reachable = false, reason = reason.as_str(), "model probe");
+                false
+            }
+        }
+    }
+
+    fn probe_with_deadline(&self, timeout: Duration) -> Result<(), ProbeFailure> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(ProbeFailure::Deadline)?;
+        if Instant::now() >= deadline {
+            return Err(ProbeFailure::Deadline);
+        }
         let addrs = match &self.host {
             url::Host::Ipv4(ip) => vec![SocketAddr::from((*ip, self.port))],
             url::Host::Ipv6(ip) => vec![SocketAddr::from((*ip, self.port))],
-            url::Host::Domain(domain) => resolve_host_port(domain, self.port),
+            url::Host::Domain(domain) => match static_probe_host(domain, self.port) {
+                Some(addrs) => addrs,
+                None => resolver_pool()?.resolve(domain, self.port, deadline)?,
+            },
         };
-        let reachable = crate::util::network::connect_any(&addrs, timeout);
-        tracing::debug!(endpoint = %self.label, origin = %self.origin, reachable, "model probe");
-        reachable
+        connect_before_deadline(&addrs, deadline, Instant::now, |addr, remaining| {
+            TcpStream::connect_timeout(addr, remaining).is_ok()
+        })
     }
 }
 
@@ -566,23 +591,217 @@ fn static_localhost(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     })
 }
 
-/// Resolve `(host, port)` the way the reachability helpers always have
-/// (`(host, port).to_socket_addrs()`), plus static `localhost` and registered
-/// test hosts in tests.
-fn resolve_host_port(host: &str, port: u16) -> Vec<SocketAddr> {
-    if let Some(addrs) = static_localhost(host, port) {
-        return addrs;
-    }
-    #[cfg(test)]
-    {
-        if crate::test_support::provider_origins::is_test_host(host) {
-            return vec![SocketAddr::from(([127, 0, 0, 1], port))];
+// A worker can remain in the OS resolver after its caller times out. There are
+// at most this many workers per process, with one reserved job per worker and
+// no backlog. A saturated pool fails the readiness probe closed.
+const PROBE_RESOLVER_WORKERS: usize = 4;
+type ResolverFn = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static;
+type WorkerStart = dyn Fn() + Send + Sync + 'static;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeFailure {
+    Deadline,
+    ResolverSaturated,
+    ResolverUnavailable,
+    ResolutionFailed,
+    ConnectFailed,
+}
+
+impl ProbeFailure {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Deadline => "deadline",
+            Self::ResolverSaturated => "resolver-saturated",
+            Self::ResolverUnavailable => "resolver-unavailable",
+            Self::ResolutionFailed => "resolution-failed",
+            Self::ConnectFailed => "connect-failed",
         }
     }
-    (host, port)
-        .to_socket_addrs()
-        .map(|iter| iter.collect())
-        .unwrap_or_default()
+}
+
+fn static_probe_host(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    if let Some(addrs) = static_localhost(host, port) {
+        return Some(addrs);
+    }
+    #[cfg(test)]
+    if crate::test_support::provider_origins::is_test_host(host) {
+        return Some(vec![SocketAddr::from(([127, 0, 0, 1], port))]);
+    }
+    None
+}
+
+struct ResolveJob {
+    host: String,
+    port: u16,
+    deadline: Instant,
+    reply: mpsc::SyncSender<Result<Vec<SocketAddr>, ProbeFailure>>,
+    reservation: Reservation,
+}
+
+struct ResolverWorker {
+    reserved: Arc<AtomicBool>,
+    sender: mpsc::SyncSender<ResolveJob>,
+}
+
+struct ResolverPool {
+    workers: Vec<ResolverWorker>,
+}
+
+// The reservation spans queued dispatch and the blocking resolver call, even
+// if the request times out. It is also released if a resolver panics.
+struct Reservation(Arc<AtomicBool>);
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl ResolverPool {
+    fn new(count: usize, resolver: Arc<ResolverFn>, start: Arc<WorkerStart>) -> io::Result<Self> {
+        let mut workers = Vec::with_capacity(count);
+        for number in 0..count {
+            let (sender, receiver) = mpsc::sync_channel::<ResolveJob>(1);
+            let reserved = Arc::new(AtomicBool::new(false));
+            let resolver = Arc::clone(&resolver);
+            let start = Arc::clone(&start);
+            std::thread::Builder::new()
+                .name(format!("model-dns-{number}"))
+                .spawn(move || {
+                    start();
+                    while let Ok(job) = receiver.recv() {
+                        let result = if Instant::now() >= job.deadline {
+                            Err(ProbeFailure::Deadline)
+                        } else {
+                            match resolver(&job.host, job.port) {
+                                Ok(addrs) if !addrs.is_empty() => Ok(addrs),
+                                Ok(_) | Err(_) => Err(ProbeFailure::ResolutionFailed),
+                            }
+                        };
+                        // DNS has finished, so the worker is available before
+                        // the reply can wake the caller for another probe.
+                        drop(job.reservation);
+                        let _ = job.reply.try_send(result);
+                    }
+                })?;
+            workers.push(ResolverWorker { reserved, sender });
+        }
+        Ok(Self { workers })
+    }
+
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>, ProbeFailure> {
+        if Instant::now() >= deadline {
+            return Err(ProbeFailure::Deadline);
+        }
+        let mut disconnected = 0;
+        for worker in &self.workers {
+            if worker
+                .reserved
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let (reply, receiver) = mpsc::sync_channel(1);
+            let job = ResolveJob {
+                host: host.to_string(),
+                port,
+                deadline,
+                reply,
+                reservation: Reservation(Arc::clone(&worker.reserved)),
+            };
+            if worker.sender.try_send(job).is_err() {
+                disconnected += 1;
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ProbeFailure::Deadline);
+            }
+            let result = match receiver.recv_timeout(remaining) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(ProbeFailure::Deadline),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ProbeFailure::ResolverUnavailable);
+                }
+            };
+            return if Instant::now() >= deadline {
+                Err(ProbeFailure::Deadline)
+            } else {
+                result
+            };
+        }
+        if disconnected == self.workers.len() {
+            Err(ProbeFailure::ResolverUnavailable)
+        } else {
+            Err(ProbeFailure::ResolverSaturated)
+        }
+    }
+}
+
+static RESOLVER_POOL: OnceLock<Option<ResolverPool>> = OnceLock::new();
+static RESOLVER_INITIALIZING: AtomicBool = AtomicBool::new(false);
+
+fn resolver_pool() -> Result<&'static ResolverPool, ProbeFailure> {
+    if let Some(pool) = RESOLVER_POOL.get() {
+        return pool.as_ref().ok_or(ProbeFailure::ResolverUnavailable);
+    }
+    if RESOLVER_INITIALIZING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(ProbeFailure::ResolverUnavailable);
+    }
+    // Release initialization ownership even if worker initialization panics.
+    struct InitGuard;
+    impl Drop for InitGuard {
+        fn drop(&mut self) {
+            RESOLVER_INITIALIZING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = InitGuard;
+    // A prior initializer may have published just before this one acquired the flag.
+    if let Some(pool) = RESOLVER_POOL.get() {
+        return pool.as_ref().ok_or(ProbeFailure::ResolverUnavailable);
+    }
+    let resolver: Arc<ResolverFn> =
+        Arc::new(|host, port| (host, port).to_socket_addrs().map(|addrs| addrs.collect()));
+    let pool = ResolverPool::new(PROBE_RESOLVER_WORKERS, resolver, Arc::new(|| {})).ok();
+    let _ = RESOLVER_POOL.set(pool);
+    RESOLVER_POOL
+        .get()
+        .and_then(Option::as_ref)
+        .ok_or(ProbeFailure::ResolverUnavailable)
+}
+
+fn connect_before_deadline(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> bool,
+) -> Result<(), ProbeFailure> {
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Err(ProbeFailure::Deadline);
+        }
+        if connect(addr, remaining) {
+            return if now() < deadline {
+                Ok(())
+            } else {
+                Err(ProbeFailure::Deadline)
+            };
+        }
+    }
+    if now() >= deadline {
+        Err(ProbeFailure::Deadline)
+    } else {
+        Err(ProbeFailure::ConnectFailed)
+    }
 }
 
 /// Resolve a `host:port` net location for a model connection.
@@ -725,5 +944,238 @@ impl AuthorizedLoopback {
             .timeout_connect(remaining)
             .timeout(remaining)
             .build()
+    }
+}
+
+#[cfg(test)]
+mod probe_deadline_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Barrier, Mutex};
+
+    fn wait_until(mut predicate: impl FnMut() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !predicate() {
+            assert!(
+                Instant::now() < limit,
+                "fixture did not reach expected state"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn static_addresses_preserve_order_and_test_override() {
+        let expected = vec![
+            SocketAddr::from(([127, 0, 0, 1], 1234)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1234)),
+        ];
+        assert_eq!(static_probe_host("LOCALHOST", 1234), Some(expected));
+        assert_eq!(static_probe_host("example.invalid", 1234), None);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn registered_test_host_is_resolved_before_pool_dispatch() {
+        let _origins = crate::test_support::provider_origins::TestProviderOrigins::new()
+            .with_test_resolver("model.test");
+        assert_eq!(
+            static_probe_host("model.test", 777),
+            Some(vec![SocketAddr::from(([127, 0, 0, 1], 777))])
+        );
+    }
+
+    #[test]
+    fn one_deadline_is_shared_across_addresses_and_zero_budget_skips_connect() {
+        use std::cell::Cell;
+        let base = Instant::now();
+        let deadline = base + Duration::from_millis(100);
+        let now = Cell::new(base);
+        let calls = Cell::new(0);
+        let addresses = [
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            SocketAddr::from(([127, 0, 0, 1], 2)),
+        ];
+        let result = connect_before_deadline(
+            &addresses,
+            deadline,
+            || now.get(),
+            |_, remaining| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 0 {
+                    assert_eq!(remaining, Duration::from_millis(100));
+                    now.set(base + Duration::from_millis(80));
+                    false
+                } else {
+                    assert_eq!(remaining, Duration::from_millis(20));
+                    now.set(deadline);
+                    true
+                }
+            },
+        );
+        assert_eq!(result, Err(ProbeFailure::Deadline));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            connect_before_deadline(
+                &addresses,
+                base,
+                || base,
+                |_, _| panic!("expired probe connected")
+            ),
+            Err(ProbeFailure::Deadline)
+        );
+    }
+
+    #[test]
+    fn queued_expired_job_never_calls_resolver() {
+        let gate = Arc::new(Barrier::new(2));
+        let start_gate = Arc::clone(&gate);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let pool = Arc::new(
+            ResolverPool::new(
+                1,
+                Arc::new(move |_, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }),
+                Arc::new(move || {
+                    start_gate.wait();
+                }),
+            )
+            .unwrap(),
+        );
+        let worker_pool = Arc::clone(&pool);
+        let job = std::thread::spawn(move || {
+            worker_pool.resolve(
+                "test.invalid",
+                7,
+                Instant::now() + Duration::from_millis(100),
+            )
+        });
+        wait_until(|| pool.workers[0].reserved.load(Ordering::Acquire));
+        assert_eq!(job.join().unwrap(), Err(ProbeFailure::Deadline));
+        gate.wait();
+        wait_until(|| !pool.workers[0].reserved.load(Ordering::Acquire));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn saturation_is_bounded_late_results_discarded_and_slots_recover() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver_calls = Arc::clone(&calls);
+        let resolver_release = Arc::clone(&release_rx);
+        let pool = Arc::new(
+            ResolverPool::new(
+                2,
+                Arc::new(move |_, port| {
+                    resolver_calls.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(()).unwrap();
+                    resolver_release.lock().unwrap().recv().unwrap();
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+                }),
+                Arc::new(|| {}),
+            )
+            .unwrap(),
+        );
+        let mut jobs = Vec::new();
+        for _ in 0..2 {
+            let pool = Arc::clone(&pool);
+            jobs.push(std::thread::spawn(move || {
+                pool.resolve("test.invalid", 99, Instant::now() + Duration::from_secs(2))
+            }));
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        for _ in 0..100 {
+            assert_eq!(
+                pool.resolve("test.invalid", 99, Instant::now() + Duration::from_secs(1)),
+                Err(ProbeFailure::ResolverSaturated)
+            );
+        }
+        for job in jobs {
+            assert_eq!(job.join().unwrap(), Err(ProbeFailure::Deadline));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        wait_until(|| {
+            pool.workers
+                .iter()
+                .all(|w| !w.reserved.load(Ordering::Acquire))
+        });
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            pool.resolve("test.invalid", 99, Instant::now() + Duration::from_secs(5)),
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], 99))])
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn resolver_failure_is_distinct() {
+        let pool = ResolverPool::new(
+            1,
+            Arc::new(|_, _| Err(io::Error::other("fixture"))),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        assert_eq!(
+            pool.resolve("test.invalid", 99, Instant::now() + Duration::from_secs(5)),
+            Err(ProbeFailure::ResolutionFailed)
+        );
+    }
+
+    #[test]
+    fn empty_resolver_result_is_resolution_failure() {
+        let pool = ResolverPool::new(1, Arc::new(|_, _| Ok(Vec::new())), Arc::new(|| {})).unwrap();
+        assert_eq!(
+            pool.resolve("test.invalid", 99, Instant::now() + Duration::from_secs(5)),
+            Err(ProbeFailure::ResolutionFailed)
+        );
+    }
+
+    #[test]
+    fn disconnected_worker_releases_queued_reservation() {
+        let gate = Arc::new(Barrier::new(2));
+        let start_gate = Arc::clone(&gate);
+        let pool = Arc::new(
+            ResolverPool::new(
+                1,
+                Arc::new(|_, _| panic!("resolver must not be reached")),
+                Arc::new(move || {
+                    start_gate.wait();
+                    panic!("fixture worker failure");
+                }),
+            )
+            .unwrap(),
+        );
+        let worker_pool = Arc::clone(&pool);
+        let job = std::thread::spawn(move || {
+            worker_pool.resolve("test.invalid", 7, Instant::now() + Duration::from_secs(5))
+        });
+        wait_until(|| pool.workers[0].reserved.load(Ordering::Acquire));
+        gate.wait();
+        assert_eq!(job.join().unwrap(), Err(ProbeFailure::ResolverUnavailable));
+        wait_until(|| !pool.workers[0].reserved.load(Ordering::Acquire));
+        assert_eq!(
+            pool.resolve("test.invalid", 7, Instant::now() + Duration::from_secs(1)),
+            Err(ProbeFailure::ResolverUnavailable)
+        );
+    }
+
+    #[test]
+    fn native_loopback_probe_succeeds() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = AuthorizedTarget {
+            host: url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+            port: listener.local_addr().unwrap().port(),
+            origin: "http://127.0.0.1".into(),
+            label: "fixture".into(),
+        };
+        assert!(target.probe(Duration::from_secs(2)));
     }
 }
