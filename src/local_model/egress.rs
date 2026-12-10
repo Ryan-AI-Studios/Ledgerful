@@ -950,8 +950,8 @@ impl AuthorizedLoopback {
 #[cfg(test)]
 mod probe_deadline_tests {
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::{Barrier, Mutex};
 
     fn wait_until(mut predicate: impl FnMut() -> bool) {
         let limit = Instant::now() + Duration::from_secs(5);
@@ -1029,8 +1029,9 @@ mod probe_deadline_tests {
 
     #[test]
     fn queued_expired_job_never_calls_resolver() {
-        let gate = Arc::new(Barrier::new(2));
-        let start_gate = Arc::clone(&gate);
+        let (start_release, start_rx) = mpsc::channel::<()>();
+        let start_rx = Arc::new(Mutex::new(start_rx));
+        let worker_start_rx = Arc::clone(&start_rx);
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
         let pool = Arc::new(
@@ -1041,7 +1042,7 @@ mod probe_deadline_tests {
                     Ok(Vec::new())
                 }),
                 Arc::new(move || {
-                    start_gate.wait();
+                    let _ = worker_start_rx.lock().unwrap().recv();
                 }),
             )
             .unwrap(),
@@ -1056,7 +1057,7 @@ mod probe_deadline_tests {
         });
         wait_until(|| pool.workers[0].reserved.load(Ordering::Acquire));
         assert_eq!(job.join().unwrap(), Err(ProbeFailure::Deadline));
-        gate.wait();
+        drop(start_release);
         wait_until(|| !pool.workers[0].reserved.load(Ordering::Acquire));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
@@ -1140,14 +1141,15 @@ mod probe_deadline_tests {
 
     #[test]
     fn disconnected_worker_releases_queued_reservation() {
-        let gate = Arc::new(Barrier::new(2));
-        let start_gate = Arc::clone(&gate);
+        let (start_release, start_rx) = mpsc::channel::<()>();
+        let start_rx = Arc::new(Mutex::new(start_rx));
+        let worker_start_rx = Arc::clone(&start_rx);
         let pool = Arc::new(
             ResolverPool::new(
                 1,
                 Arc::new(|_, _| panic!("resolver must not be reached")),
                 Arc::new(move || {
-                    start_gate.wait();
+                    let _ = worker_start_rx.lock().unwrap().recv();
                     panic!("fixture worker failure");
                 }),
             )
@@ -1158,7 +1160,7 @@ mod probe_deadline_tests {
             worker_pool.resolve("test.invalid", 7, Instant::now() + Duration::from_secs(5))
         });
         wait_until(|| pool.workers[0].reserved.load(Ordering::Acquire));
-        gate.wait();
+        drop(start_release);
         assert_eq!(job.join().unwrap(), Err(ProbeFailure::ResolverUnavailable));
         wait_until(|| !pool.workers[0].reserved.load(Ordering::Acquire));
         assert_eq!(
