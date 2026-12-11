@@ -1,5 +1,5 @@
 use crate::config::model::LocalModelConfig;
-use crate::embed::client::embed_long_text;
+use crate::embed::client::{embed_long_text, is_embedding_backend_configured};
 use crate::embed::similarity::pairwise_cosine;
 use crate::embed::storage::load_candidates;
 use crate::impact::packet::StalenessTier;
@@ -621,7 +621,7 @@ pub fn query_docs(
     diff_text: &str,
     top_n: usize,
 ) -> Result<Vec<RetrievedChunk>, String> {
-    if config.base_url.is_empty() || diff_text.is_empty() {
+    if !is_embedding_backend_configured(config) || diff_text.is_empty() {
         return Ok(Vec::new());
     }
 

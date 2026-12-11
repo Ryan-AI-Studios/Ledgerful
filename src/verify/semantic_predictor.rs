@@ -1,5 +1,7 @@
 use crate::config::model::LocalModelConfig;
-use crate::embed::client::{embed_long_text, optional_embed_tcp_down};
+use crate::embed::client::{
+    embed_long_text, is_embedding_backend_configured, optional_embed_tcp_down,
+};
 use crate::embed::embed_and_store;
 use crate::embed::similarity::cosine_sim;
 use crate::impact::packet::ImpactPacket;
@@ -57,8 +59,10 @@ pub fn record_test_outcomes(
     outcomes: &[TestOutcome],
     diff_text: &str,
 ) -> Result<usize, String> {
-    if embed_config.base_url.is_empty() {
-        warn!("Semantic prediction: base_url is empty; skipping outcome recording");
+    if !is_embedding_backend_configured(embed_config) {
+        warn!(
+            "Semantic prediction: embedding backend is not configured; skipping outcome recording"
+        );
         return Ok(0);
     }
 

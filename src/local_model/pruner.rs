@@ -1,6 +1,6 @@
 use crate::config::model::LocalModelConfig;
 use crate::contracts::AffectedContract;
-use crate::embed::client::embed_long_text;
+use crate::embed::client::{embed_long_text, is_embedding_backend_configured};
 use crate::gemini::modes::GeminiMode;
 use crate::impact::packet::{
     AiInsight, ChangedFile, Hotspot, ImpactPacket, RelevantDecision, RiskLevel, TemporalCoupling,
@@ -280,7 +280,7 @@ pub fn query_relevant_chunks(
     min_similarity: f32,
     dedup_threshold: f32,
 ) -> Result<Vec<RankedChunk>, String> {
-    if config.base_url.is_empty() || top_k == 0 {
+    if !is_embedding_backend_configured(config) || top_k == 0 {
         return Ok(Vec::new());
     }
 
