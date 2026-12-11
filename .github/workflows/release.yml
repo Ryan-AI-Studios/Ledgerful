@@ -790,7 +790,7 @@ jobs:
             > "$work/receipt.json"
           package="$(node scripts/mcp-release-custody.cjs simulate "$RUNNER_TEMP/mcp-pack-artifact/$MCP_FILENAME" \
             "$RUNNER_TEMP/mcp-pins-artifact/mcp-verified-pins.json" "$work/receipt.json" "$work/approved")"
-          tar -xOzf "$package" -- package/package.json > "$work/package.json"
+          /usr/bin/tar -xOzf "$package" -- package/package.json > "$work/package.json"
           # Decision logic lives in scripts/npm-publish-decision.sh (unit-tested).
           # Exit 0=publish, 2=skip, 1=DoD-8 pin mismatch, 3=pin unreadable / bad input.
           # Real `npm publish` stays here — never inside the decision script.

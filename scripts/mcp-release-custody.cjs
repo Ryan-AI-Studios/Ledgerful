@@ -5,6 +5,7 @@ const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { systemTar } = require("../mcp-server/lib/system-tools");
 
 const PACKAGE = "@ledgerful/mcp-server";
 const PIN_PATH = "lib/engine-archive-pins.json";
@@ -126,13 +127,14 @@ function pinTag(bytes) {
 }
 
 function inspectTarball(archive, expectedPins, expectedPackage) {
-  const members = run("tar", ["-tzf", archive]).toString("utf8").trim().split(/\r?\n/);
+  const tar = systemTar();
+  const members = run(tar, ["-tzf", archive]).toString("utf8").trim().split(/\r?\n/);
   function readMember(name) {
     const member = "package/" + name;
     if (members.filter((entry) => entry === member).length !== 1) {
       throw new Error(`Expected exactly one packed ${name}`);
     }
-    return run("tar", ["-xOzf", archive, "--", member]);
+    return run(tar, ["-xOzf", archive, "--", member]);
   }
   const pins = readMember(PIN_PATH);
   if (!pins.equals(expectedPins)) {
