@@ -1,6 +1,7 @@
 use crate::config::model::Config;
 use crate::docs::chunker::{DocChunk, chunk_markdown};
 use crate::docs::crawler::crawl_docs;
+use crate::embed::client::is_embedding_backend_configured;
 use crate::embed::embed_and_store;
 use camino::Utf8Path;
 use rusqlite::Connection;
@@ -65,7 +66,7 @@ pub fn run_docs_index(
                     update_chunk(conn, chunk, &chunk_content_hash)?;
                     chunks_updated += 1;
 
-                    if !embed_config.base_url.is_empty() {
+                    if is_embedding_backend_configured(embed_config) {
                         let entity_id = format!("{}::{}", chunk.file_path, chunk.chunk_index);
                         embed_and_store(
                             embed_config,
@@ -81,7 +82,7 @@ pub fn run_docs_index(
                     insert_chunk(conn, chunk, &chunk_content_hash)?;
                     chunks_new += 1;
 
-                    if !embed_config.base_url.is_empty() {
+                    if is_embedding_backend_configured(embed_config) {
                         let entity_id = format!("{}::{}", chunk.file_path, chunk.chunk_index);
                         embed_and_store(
                             embed_config,

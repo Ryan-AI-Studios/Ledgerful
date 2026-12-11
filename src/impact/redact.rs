@@ -188,10 +188,9 @@ pub fn sanitize_prompt(prompt: &str, max_bytes: usize) -> SanitizeResult {
     // Truncate at paragraph boundary if needed
     let truncated = if sanitized.len() > max_bytes {
         // Try paragraph boundary (double newline) within the last 10% of allowed size
-        let search_start = (max_bytes as f64 * 0.9) as usize;
-        let search_end = max_bytes;
-        let search_region =
-            &sanitized[search_start.min(sanitized.len())..search_end.min(sanitized.len())];
+        let search_start = sanitized.floor_char_boundary((max_bytes as f64 * 0.9) as usize);
+        let search_end = sanitized.floor_char_boundary(max_bytes);
+        let search_region = &sanitized[search_start..search_end];
 
         if let Some(pos) = search_region.find("\n\n") {
             let cut_point = search_start + pos;
@@ -200,7 +199,7 @@ pub fn sanitize_prompt(prompt: &str, max_bytes: usize) -> SanitizeResult {
             let cut_point = search_start + pos;
             sanitized.truncate(cut_point);
         } else {
-            sanitized.truncate(max_bytes);
+            sanitized.truncate(search_end);
         }
         sanitized.push_str(&format!(
             "\n\n[TRUNCATED: original was {} bytes, showing first {} bytes]",
@@ -501,6 +500,16 @@ normal_setting = "hello"
         let result = sanitize_prompt(prompt, DEFAULT_MAX_BYTES);
         assert!(!result.truncated);
         assert_eq!(result.sanitized, prompt);
+    }
+
+    #[test]
+    fn prompt_truncation_respects_utf8_at_both_search_boundaries() {
+        let prompt = "🌿".repeat(300);
+        let result = sanitize_prompt(&prompt, 1001);
+        let (shown, marker) = result.sanitized.split_once("\n\n[TRUNCATED:").unwrap();
+        assert!(result.truncated);
+        assert_eq!(shown, &prompt[..1000]);
+        assert!(marker.contains("1200 bytes"));
     }
 
     #[test]

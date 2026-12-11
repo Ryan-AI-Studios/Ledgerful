@@ -13,7 +13,7 @@ pub fn embed_and_store(
     entity_id: &str,
     text: &str,
 ) -> Result<bool, String> {
-    if config.base_url.is_empty() {
+    if !client::is_embedding_backend_configured(config) {
         return Ok(false);
     }
 

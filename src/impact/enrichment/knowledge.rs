@@ -1,3 +1,4 @@
+use crate::embed::client::is_embedding_backend_configured;
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
 use crate::impact::packet::{ImpactPacket, RelevantDecision};
 use crate::retrieval::query::{compute_staleness, compute_staleness_tier, query_docs};
@@ -17,7 +18,7 @@ impl EnrichmentProvider for KnowledgeProvider {
         let lm_config = &context.config.local_model;
 
         // Skip if no embedding model configured
-        if lm_config.base_url.is_empty() {
+        if !is_embedding_backend_configured(lm_config) {
             return Ok(());
         }
 
@@ -49,9 +50,9 @@ impl EnrichmentProvider for KnowledgeProvider {
 
         // Truncate to reasonable query length
         let query_text = if query_text.len() > 2000 {
-            format!("{}...", &query_text[..2000])
+            format!("{}...", &query_text[..query_text.floor_char_boundary(2000)])
         } else {
-            query_text.clone()
+            query_text
         };
 
         let top_n = context.config.docs.retrieval_top_k;

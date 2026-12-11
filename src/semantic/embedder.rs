@@ -1,7 +1,5 @@
 use crate::config::model::LocalModelConfig;
-use crate::embed::client::{
-    MAX_BATCH_SIZE, embed_batch, embed_long_text, is_embedding_backend_configured,
-};
+use crate::embed::client::{embed_inputs, embed_long_text, is_embedding_backend_configured};
 use miette::Result;
 
 /// Error message when semantic embed is attempted without a configured backend.
@@ -34,38 +32,7 @@ impl SemanticEmbedder {
             return Err(miette::miette!("{}", EMBEDDING_NOT_CONFIGURED_MSG));
         }
 
-        let mut all_vectors = Vec::with_capacity(texts.len());
-        let url = self
-            .config
-            .embedding_url
-            .as_deref()
-            .unwrap_or(&self.config.base_url);
-
-        for chunk in texts.chunks(MAX_BATCH_SIZE) {
-            let batch_vectors = match embed_batch(
-                url,
-                &self.config.embedding_model,
-                chunk,
-                self.config.timeout_secs,
-            ) {
-                Ok(vecs) if vecs.len() == chunk.len() => vecs,
-                Ok(vecs) if vecs.is_empty() => {
-                    return Err(miette::miette!(
-                        "Embedding backend returned no vectors for a non-empty batch"
-                    ));
-                }
-                Ok(vecs) => {
-                    return Err(miette::miette!(
-                        "Embedding backend returned {} vectors for {} texts",
-                        vecs.len(),
-                        chunk.len()
-                    ));
-                }
-                Err(e) => return Err(miette::miette!(e)),
-            };
-            all_vectors.extend(batch_vectors);
-        }
-        Ok(all_vectors)
+        embed_inputs(&self.config, texts).map_err(|error| miette::miette!(error))
     }
 }
 
