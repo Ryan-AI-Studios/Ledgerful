@@ -357,10 +357,13 @@ fn execute_release_archive(ctx: &BinaryUpdateCtx) -> Result<String> {
     }
 
     let payload = extract_release_payload(archive, &archive_bytes, &dest)?;
-    replace_dest_bytes(&dest, &payload)?;
+    let recovery = replace_dest_bytes(&dest, &payload)?;
+    let recovery_notice = recovery.map_or_else(String::new, |path| {
+        format!("Previous executable saved at {}.\n", path.display())
+    });
 
     Ok(format!(
-        "{} Ledgerful updated successfully from GitHub Latest {tag}.\n",
+        "{} Ledgerful updated successfully from GitHub Latest {tag}.\n{recovery_notice}",
         "DONE".if_supports_color(Stream::Stdout, |s| s.style(Style::new().green().bold()))
     ))
 }
@@ -595,7 +598,7 @@ fn extract_unix_tarball_with_cap(
     ))
 }
 
-fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
+fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<PathBuf>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -606,7 +609,7 @@ fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
         fs::write(&sibling, payload).into_diagnostic()?;
         fs::set_permissions(&sibling, fs::Permissions::from_mode(0o755)).into_diagnostic()?;
         fs::rename(&sibling, dest).into_diagnostic()?;
-        Ok(())
+        Ok(None)
     }
     #[cfg(windows)]
     {

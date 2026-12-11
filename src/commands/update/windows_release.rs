@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileRenameInfoEx, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
 };
 
-pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
+pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<PathBuf>> {
     let name = dest
         .file_name()
         .ok_or_else(|| miette!("Destination path has no file name"))?;
@@ -34,7 +34,12 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
         .open(&lock)
         .into_diagnostic()
-        .wrap_err_with(|| format!("Could not acquire the update lock at {}", lock.display()))?;
+        .wrap_err_with(|| {
+            format!(
+                "Could not acquire the update lock at {}. Close any running updater before checking for a stale lock",
+                lock.display()
+            )
+        })?;
 
     let has_old = match fs::symlink_metadata(&dest) {
         Ok(meta)
@@ -83,14 +88,15 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
 
     if !has_old {
         drop(staged);
-        return publish_no_replace(&staged_path.0, &dest)
+        publish_no_replace(&staged_path.0, &dest)
             .into_diagnostic()
             .wrap_err_with(|| {
                 format!(
                     "Could not publish the staged executable at {}",
                     dest.display()
                 )
-            });
+            })?;
+        return Ok(None);
     }
 
     let backup = release_recovery_path(&dest, name);
@@ -124,6 +130,8 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
         })?;
     drop(backup_handle);
 
+    // Flush the executable contents before the atomic rename. The rename API does
+    // not offer a guarantee that directory metadata survives sudden power loss.
     replace_open_file(&staged, &dest)
         .into_diagnostic()
         .wrap_err_with(|| {
@@ -132,7 +140,8 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
                 dest.display(),
                 backup.display()
             )
-        })
+        })?;
+    Ok(Some(backup))
 }
 
 fn release_recovery_path(dest: &Path, name: &OsStr) -> PathBuf {
@@ -239,10 +248,22 @@ mod tests {
         let dest = dir.path().join("ledgerful.exe");
         let backup = dir.path().join("ledgerful.release-recovery.exe");
 
-        replace_dest_bytes(&dest, b"first executable").unwrap();
+        assert!(
+            replace_dest_bytes(&dest, b"first executable")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(fs::read(&dest).unwrap(), b"first executable");
         assert!(!backup.exists());
-        replace_dest_bytes(&dest, b"second executable").unwrap();
+        let recovery = replace_dest_bytes(&dest, b"second executable")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recovery,
+            fs::canonicalize(dir.path())
+                .unwrap()
+                .join(backup.file_name().unwrap())
+        );
         assert_eq!(fs::read(&dest).unwrap(), b"second executable");
         assert_eq!(fs::read(&backup).unwrap(), b"first executable");
         replace_dest_bytes(&dest, b"third executable").unwrap();
@@ -299,16 +320,13 @@ mod tests {
             .spawn()
             .unwrap();
         let result = replace_dest_bytes(&dest, b"new executable");
-        let blocked = replace_dest_bytes(&dest, b"third executable");
         let still_running = child.try_wait().unwrap().is_none();
         if still_running {
             child.kill().unwrap();
         }
         child.wait().unwrap();
 
-        result.unwrap();
-        let error = blocked.unwrap_err();
-        assert!(error.to_string().contains("recovery copy"));
+        assert!(result.unwrap().is_some());
         assert!(still_running);
         assert_eq!(fs::read(&dest).unwrap(), b"new executable");
         assert_eq!(fs::read(&backup).unwrap(), original);

@@ -448,6 +448,19 @@ ledgerful update --binary
 
 `ledgerful init` treats alias repair as best-effort.
 
+### Windows release updates
+
+Use a local installation filesystem that supports hard links and atomic replacement,
+such as NTFS. `ledgerful update --binary` reports where it saved the previous
+executable after replacing an existing release binary. That recovery executable
+survives ordinary startup and is kept until the next replacement. A fresh install
+does not create a recovery copy.
+
+If a visibly stale update lock remains after a crash, first close all update
+processes for that installation. Check that the path printed by the error is
+the installation's `.ledgerful.exe.update.lock` before removing that file and
+retrying the update.
+
 ## Release Assets
 
 Tagged releases publish these binary assets:
