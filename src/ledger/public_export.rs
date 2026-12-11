@@ -22,6 +22,7 @@ use crate::ledger::types::{ChainHead, LedgerEntry, VerificationStatus};
 use crate::state::storage::StorageManager;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, KeyInit, Mac};
+use ledgerful_ledger::crypto::read_or_create_export_key_file;
 use miette::{IntoDiagnostic, Result, miette};
 use owo_colors::{OwoColorize, Stream, Style};
 
@@ -271,70 +272,68 @@ fn get_bot_keys_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".ledgerful").join("keys"))
 }
 
+fn fresh_export_secret() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    use rand::Rng;
+    rand::rng().fill_bytes(&mut bytes);
+    bytes
+}
+
 fn get_or_create_bot_keys_in(keys_dir: &Path) -> Result<(SigningKey, VerifyingKey)> {
-    if !keys_dir.exists() {
-        fs::create_dir_all(keys_dir).into_diagnostic()?;
+    fs::create_dir_all(keys_dir).into_diagnostic()?;
+    let private_path = keys_dir.join(BOT_KEY_SEED_FILE);
+    let public_path = keys_dir.join(BOT_KEY_PUB_FILE);
+
+    // Preserve an existing published identity if its seed was removed.
+    match public_path.symlink_metadata() {
+        Ok(_) => match private_path.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(miette!(
+                    "The bot public key exists but its private seed is missing; restore the existing seed"
+                ));
+            }
+            Err(error) => return Err(error).into_diagnostic(),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).into_diagnostic(),
     }
 
-    let priv_path = keys_dir.join(BOT_KEY_SEED_FILE);
-    let pub_path = keys_dir.join(BOT_KEY_PUB_FILE);
-
-    if priv_path.exists() {
-        let priv_str = fs::read_to_string(&priv_path).into_diagnostic()?;
-        let priv_bytes = hex::decode(priv_str.trim()).into_diagnostic()?;
-        let priv_array: [u8; 32] = priv_bytes
-            .try_into()
-            .map_err(|_| miette!("Invalid bot private key size"))?;
-        let signing_key = SigningKey::from_bytes(&priv_array);
-        let verifying_key = if pub_path.exists() {
-            let pub_str = fs::read_to_string(&pub_path).into_diagnostic()?;
-            let pub_bytes = hex::decode(pub_str.trim()).into_diagnostic()?;
-            let pub_array: [u8; 32] = pub_bytes
-                .try_into()
-                .map_err(|_| miette!("Invalid bot public key size"))?;
-            VerifyingKey::from_bytes(&pub_array).into_diagnostic()?
-        } else {
-            let vk = signing_key.verifying_key();
-            fs::write(&pub_path, hex::encode(vk.to_bytes())).into_diagnostic()?;
-            vk
-        };
-
-        if signing_key.verifying_key().to_bytes() != verifying_key.to_bytes() {
-            return Err(miette!(
-                "Bot keypair mismatch: public key does not match private seed"
-            ));
-        }
-
-        Ok((signing_key, verifying_key))
-    } else {
-        let mut seed = [0u8; 32];
-        use rand::Rng;
-        rand::rng().fill_bytes(&mut seed);
-        let signing_key = SigningKey::from_bytes(&seed);
-        let verifying_key = signing_key.verifying_key();
-
-        fs::write(&priv_path, hex::encode(signing_key.to_bytes())).into_diagnostic()?;
-        fs::write(&pub_path, hex::encode(verifying_key.to_bytes())).into_diagnostic()?;
-
-        Ok((signing_key, verifying_key))
+    let private = read_or_create_export_key_file(keys_dir, BOT_KEY_SEED_FILE, true, || {
+        hex::encode(fresh_export_secret()).into_bytes()
+    })?;
+    let seed = decode_export_key(private, "private")?;
+    let signing_key = SigningKey::from_bytes(&seed);
+    let expected = signing_key.verifying_key();
+    let public = read_or_create_export_key_file(keys_dir, BOT_KEY_PUB_FILE, false, || {
+        hex::encode(expected.to_bytes()).into_bytes()
+    })?;
+    if decode_export_key(public, "public")? != expected.to_bytes() {
+        return Err(miette!(
+            "Bot keypair mismatch: public key does not match private seed"
+        ));
     }
+    Ok((signing_key, expected))
+}
+
+fn decode_export_key(bytes: Vec<u8>, kind: &str) -> Result<[u8; 32]> {
+    let hex = String::from_utf8(bytes).map_err(|_| miette!("Invalid bot {kind} key encoding"))?;
+    let decoded =
+        hex::decode(hex.trim()).map_err(|_| miette!("Invalid bot {kind} key encoding"))?;
+    decoded
+        .try_into()
+        .map_err(|_| miette!("Invalid bot {kind} key size"))
 }
 
 fn get_or_create_pseudonym_secret(keys_dir: &Path) -> Result<Vec<u8>> {
-    if !keys_dir.exists() {
-        fs::create_dir_all(keys_dir).into_diagnostic()?;
+    fs::create_dir_all(keys_dir).into_diagnostic()?;
+    let secret = read_or_create_export_key_file(keys_dir, PSEUDONYM_SECRET_FILE, true, || {
+        fresh_export_secret().to_vec()
+    })?;
+    if secret.is_empty() {
+        return Err(miette!("The public-export pseudonym secret is empty"));
     }
-
-    let secret_path = keys_dir.join(PSEUDONYM_SECRET_FILE);
-    if secret_path.exists() {
-        fs::read(&secret_path).into_diagnostic()
-    } else {
-        let mut secret = [0u8; 32];
-        use rand::Rng;
-        rand::rng().fill_bytes(&mut secret);
-        fs::write(&secret_path, secret.as_slice()).into_diagnostic()?;
-        Ok(secret.to_vec())
-    }
+    Ok(secret)
 }
 
 /// One published entry in `entries.ndjson`.
@@ -867,6 +866,129 @@ pub fn test_compute_author_pseudonym(secret: &[u8], author: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_export_initialization_preserves_one_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let keys = temp.path();
+        let barrier = std::sync::Barrier::new(4);
+        let identities = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let (_, public) = get_or_create_bot_keys_in(keys).unwrap();
+                        let pseudonym = get_or_create_pseudonym_secret(keys).unwrap();
+                        (public.to_bytes(), pseudonym)
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(identities.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(fs::read_dir(keys).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn export_bot_reuses_legacy_seed_and_refuses_mismatched_public_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let keys = temp.path();
+        let seed_path = keys.join(BOT_KEY_SEED_FILE);
+        let public_path = keys.join(BOT_KEY_PUB_FILE);
+        let legacy_seed = SigningKey::from_bytes(&[7; 32]);
+        fs::write(
+            &seed_path,
+            format!("{}\n", hex::encode(legacy_seed.to_bytes())),
+        )
+        .unwrap();
+        let (_, public) = get_or_create_bot_keys_in(keys).unwrap();
+        assert_eq!(public.to_bytes(), legacy_seed.verifying_key().to_bytes());
+
+        let mismatch = hex::encode(SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes());
+        fs::write(&public_path, &mismatch).unwrap();
+        assert!(
+            get_or_create_bot_keys_in(keys)
+                .unwrap_err()
+                .to_string()
+                .contains("Bot keypair mismatch")
+        );
+        assert_eq!(fs::read_to_string(public_path).unwrap(), mismatch);
+    }
+
+    #[test]
+    fn export_bot_refuses_to_change_an_orphaned_public_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let keys = temp.path();
+        let public = hex::encode(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes());
+        let public_path = keys.join(BOT_KEY_PUB_FILE);
+        fs::write(&public_path, &public).unwrap();
+        assert!(get_or_create_bot_keys_in(keys).is_err());
+        assert!(!keys.join(BOT_KEY_SEED_FILE).exists());
+        assert_eq!(fs::read_to_string(public_path).unwrap(), public);
+    }
+
+    #[test]
+    fn an_occupied_secret_slot_is_preserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let occupied = temp.path().join(PSEUDONYM_SECRET_FILE);
+        fs::create_dir(&occupied).unwrap();
+        assert!(get_or_create_pseudonym_secret(temp.path()).is_err());
+        assert!(occupied.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fresh_export_secrets_have_a_protected_current_user_dacl() {
+        let temp = tempfile::tempdir().unwrap();
+        get_or_create_bot_keys_in(temp.path()).unwrap();
+        get_or_create_pseudonym_secret(temp.path()).unwrap();
+        let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        for name in [BOT_KEY_SEED_FILE, PSEUDONYM_SECRET_FILE] {
+            let output = std::process::Command::new(&powershell)
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(
+                    r#"$ErrorActionPreference = 'Stop'
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = Get-Acl -LiteralPath $env:LEDGERFUL_TEST_EXPORT_KEY_PATH
+$rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid) {
+    exit 1
+}"#,
+                )
+                .env("LEDGERFUL_TEST_EXPORT_KEY_PATH", temp.path().join(name))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name} DACL was not restricted");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_secret_files_are_private_and_links_are_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let keys = temp.path();
+        get_or_create_bot_keys_in(keys).unwrap();
+        get_or_create_pseudonym_secret(keys).unwrap();
+        for name in [BOT_KEY_SEED_FILE, PSEUDONYM_SECRET_FILE] {
+            let path = keys.join(name);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            fs::remove_file(&path).unwrap();
+            let target = keys.join("absent");
+            symlink(&target, &path).unwrap();
+            assert!(read_or_create_export_key_file(keys, name, true, Vec::new).is_err());
+            assert!(!target.exists());
+            assert!(path.symlink_metadata().unwrap().is_symlink());
+        }
+    }
 
     #[test]
     fn public_entry_to_json_sorted_keys() {

@@ -27,6 +27,9 @@ tracing = "0.1"
 unicode-normalization = "0.1"
 uuid = { version = "1.26", features = ["v4", "serde"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
 [features]
 # Test seam (0625): exposes `crypto::fail_key_publication_for_tests`. Enabled only by the
 # root crate's [dev-dependencies]; never part of a release build.

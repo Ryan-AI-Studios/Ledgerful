@@ -406,6 +406,7 @@ fn cli_verify_assurance_live_refusal_does_not_spawn() {
     );
 }
 
+#[cfg(feature = "mcp")]
 #[test]
 fn mcp_verify_plan_assurance() {
     use ledgerful::commands::mcp::INVENTORY;
