@@ -93,16 +93,16 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
             });
     }
 
-    let backup = super::shadow_backup_path(&dest).ok_or_else(|| {
-        miette!(
-            "Could not determine the recovery path for {}",
-            dest.display()
-        )
-    })?;
+    let backup = release_recovery_path(&dest, name);
     let backup_stage = sibling(&parent, name, &format!(".{operation}.backup"));
     fs::hard_link(&dest, &backup_stage)
         .into_diagnostic()
-        .wrap_err_with(|| format!("Could not create a recovery copy of {}", dest.display()))?;
+        .wrap_err_with(|| {
+            format!(
+                "Could not create a recovery copy of {}; this update requires a filesystem that supports hard links",
+                dest.display()
+            )
+        })?;
     let backup_stage = Unpublished(backup_stage);
     let backup_handle = File::options()
         .access_mode(DELETE)
@@ -133,6 +133,19 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
                 backup.display()
             )
         })
+}
+
+fn release_recovery_path(dest: &Path, name: &OsStr) -> PathBuf {
+    // Ordinary startup removes legacy `<exe>.old.*.exe` files without the
+    // release-update lock. Keep this one backup until the next release update
+    // replaces it, including when an older binary starts after a failed update.
+    let mut backup_name = dest.file_stem().unwrap_or(name).to_os_string();
+    backup_name.push(".release-recovery");
+    if let Some(ext) = dest.extension() {
+        backup_name.push(".");
+        backup_name.push(ext);
+    }
+    dest.with_file_name(backup_name)
 }
 
 fn sibling(parent: &Path, name: &OsStr, suffix: &str) -> PathBuf {
@@ -224,7 +237,7 @@ mod tests {
     fn fresh_install_and_successive_updates_keep_complete_files() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("ledgerful.exe");
-        let backup = dir.path().join("ledgerful.old.exe");
+        let backup = dir.path().join("ledgerful.release-recovery.exe");
 
         replace_dest_bytes(&dest, b"first executable").unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"first executable");
@@ -242,13 +255,13 @@ mod tests {
     fn backup_conflict_leaves_destination_and_conflicting_directory_intact() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("ledgerful.exe");
-        let backup = dir.path().join("ledgerful.old.exe");
+        let backup = dir.path().join("ledgerful.release-recovery.exe");
         fs::write(&dest, b"original executable").unwrap();
         fs::create_dir(&backup).unwrap();
 
         let error = replace_dest_bytes(&dest, b"new executable").unwrap_err();
         assert!(error.to_string().contains("recovery copy"));
-        assert!(error.to_string().contains("ledgerful.old.exe"));
+        assert!(error.to_string().contains("ledgerful.release-recovery.exe"));
         assert_eq!(fs::read(&dest).unwrap(), b"original executable");
         assert!(backup.is_dir());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -272,7 +285,7 @@ mod tests {
     fn can_publish_over_a_live_image_and_leave_its_backup() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("ledgerful.exe");
-        let backup = dir.path().join("ledgerful.old.exe");
+        let backup = dir.path().join("ledgerful.release-recovery.exe");
         let native_cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32")
             .join("cmd.exe");

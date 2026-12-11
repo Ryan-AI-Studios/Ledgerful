@@ -20,3 +20,32 @@ fn update_dry_run_reports_available_version() {
     let result = execute_update(true, false, false, false, false, true, false);
     assert!(result.is_ok());
 }
+
+#[cfg(windows)]
+#[test]
+fn ordinary_startup_preserves_release_recovery_copy() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    let home = crate::common::synthetic_home(root);
+    let installed = root.join("ledgerful.exe");
+    let recovery = root.join("ledgerful.release-recovery.exe");
+    let legacy = root.join("ledgerful.old.exe");
+    fs::copy(env!("CARGO_BIN_EXE_ledgerful"), &installed).unwrap();
+    fs::write(&recovery, b"recovery witness").unwrap();
+    fs::write(&legacy, b"legacy cleanup witness").unwrap();
+
+    let mut command = std::process::Command::new(&installed);
+    crate::common::isolate_cli_env(&mut command, &home);
+    let output = command
+        .current_dir(root)
+        .args(["config", "schema", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !legacy.exists(),
+        "normal startup should run the legacy sweep"
+    );
+    assert_eq!(fs::read(&recovery).unwrap(), b"recovery witness");
+}
