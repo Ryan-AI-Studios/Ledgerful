@@ -8,6 +8,7 @@ const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { spawnFile } = require("./process");
 const { resolveTarget } = require("./platform");
+const { systemPowerShell, systemTar } = require("./system-tools");
 const pkg = require("../package.json");
 
 const GITHUB_RELEASES = "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download";
@@ -169,14 +170,14 @@ async function downloadVerifiedArchive(release, destination) {
 async function extractArchive(archivePath, destination, target) {
   fs.mkdirSync(destination);
   if (target.extension === ".zip") {
-    await spawnFile("powershell", [
+    await spawnFile(systemPowerShell(), [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
       "Expand-Archive -LiteralPath $env:LEDGERFUL_ARCHIVE_INPUT -DestinationPath $env:LEDGERFUL_ARCHIVE_OUTPUT -ErrorAction Stop"
     ], {
       env: { ...process.env, LEDGERFUL_ARCHIVE_INPUT: archivePath, LEDGERFUL_ARCHIVE_OUTPUT: destination }
     });
   } else {
-    await spawnFile("tar", ["-xzf", archivePath, "-C", destination]);
+    await spawnFile(systemTar(), ["-xzf", archivePath, "-C", destination]);
   }
 }
 

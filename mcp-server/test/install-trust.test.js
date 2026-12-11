@@ -9,6 +9,7 @@ const path = require("node:path");
 const test = require("node:test");
 const { ensureBinary, installFromRelease, installPath, resolveArchiveTrust } = require("../lib/install");
 const { resolveTarget } = require("../lib/platform");
+const { systemPowerShell, systemTar } = require("../lib/system-tools");
 const { ledgerfulEngineTag: tag } = require("../package.json");
 
 const target = resolveTarget("linux", "x64");
@@ -39,20 +40,41 @@ test("alternate tag and platform digest are explicit and segregate the cache", (
   assert.notEqual(installPath("cache", target, alternate), installPath("cache", target, { ...alternate, sha256: "b".repeat(64) }));
 });
 
-function fakeArchive(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ledgerful-test-"));
+test("archive extraction selects absolute system programs and rejects unqualified Windows roots", () => {
+  const env = { SystemRoot: "D:\\Windows", PATH: "C:\\project\\node_modules\\.bin" };
+  assert.equal(systemPowerShell(env), "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(systemTar("win32", env), "D:\\Windows\\System32\\tar.exe");
+  for (const SystemRoot of [undefined, "Windows", "C:Windows", "\\\\server\\Windows", "C:\\project\\..\\Windows", "C:\\Windows."]) {
+    assert.throws(() => systemPowerShell({ ...env, SystemRoot }), /normalized local Windows directory/);
+    assert.throws(() => systemTar("win32", { ...env, SystemRoot }), /normalized local Windows directory/);
+  }
+  assert.equal(systemTar("darwin", env), "/usr/bin/tar");
+  assert.match(systemTar("linux", env), /^\/(?:usr\/)?bin\/tar$/);
+});
+
+function fakeArchive(t, archiveTarget = resolveTarget(), prefix = "ledgerful-test-") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const payload = Buffer.from("synthetic test executable");
-  const packageDir = path.join(root, target.asset);
-  fs.mkdirSync(packageDir);
-  fs.writeFileSync(path.join(packageDir, target.binary), payload);
-  const file = path.join(root, target.archive);
-  execFileSync("tar", ["-czf", file, "-C", root, target.asset]);
+  const file = path.join(root, archiveTarget.archive);
+  if (archiveTarget.extension === ".zip") {
+    const input = path.join(root, archiveTarget.binary);
+    fs.writeFileSync(input, payload);
+    execFileSync(systemPowerShell(), ["-NoProfile", "-NonInteractive", "-Command",
+      "Compress-Archive -LiteralPath $env:TEST_ZIP_INPUT -DestinationPath $env:TEST_ZIP_OUTPUT -ErrorAction Stop"
+    ], { env: { ...process.env, TEST_ZIP_INPUT: input, TEST_ZIP_OUTPUT: file } });
+  } else {
+    const packageDir = path.join(root, archiveTarget.asset);
+    fs.mkdirSync(packageDir);
+    fs.writeFileSync(path.join(packageDir, archiveTarget.binary), payload);
+    execFileSync(systemTar(), ["-czf", file, "-C", root, archiveTarget.asset]);
+  }
   return { root, payload, archive: fs.readFileSync(file) };
 }
 
 test("archive bytes are checked before extraction and a mirror sidecar is never read", async (t) => {
-  const { root } = fakeArchive(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ledgerful-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const installDir = path.join(root, "cache");
   const requests = [];
   const previousFetch = global.fetch;
@@ -68,23 +90,24 @@ test("archive bytes are checked before extraction and a mirror sidecar is never 
 });
 
 test("concurrent installs publish a complete cache and corrupted binaries fail closed", async (t) => {
-  const { root, payload, archive } = fakeArchive(t);
-  const release = { tag, sha256: hash(archive), url: "https://mirror.invalid/" + target.archive };
-  const installDir = installPath(root, target, release);
+  const native = resolveTarget();
+  const { root, payload, archive } = fakeArchive(t, native);
+  const release = { tag, sha256: hash(archive), url: "https://mirror.invalid/" + native.archive };
+  const installDir = installPath(root, native, release);
   const previousFetch = global.fetch;
   t.after(() => { global.fetch = previousFetch; });
   global.fetch = async () => new Response(archive);
 
   const [first, second] = await Promise.all([
-    installFromRelease(target, release, installDir),
-    installFromRelease(target, release, installDir)
+    installFromRelease(native, release, installDir),
+    installFromRelease(native, release, installDir)
   ]);
   assert.equal(first, second);
   assert.deepEqual(fs.readFileSync(first), payload);
   global.fetch = async () => assert.fail("verified cache lookup must not fetch");
-  assert.equal(await installFromRelease(target, release, installDir), first);
+  assert.equal(await installFromRelease(native, release, installDir), first);
   fs.writeFileSync(first, "modified");
-  await assert.rejects(installFromRelease(target, release, installDir), /Invalid verified cache/);
+  await assert.rejects(installFromRelease(native, release, installDir), /Invalid verified cache/);
 });
 
 test("an unpinned source checkout fails before it can reuse an old-style cache", async (t) => {
@@ -108,16 +131,7 @@ test("an unpinned source checkout fails before it can reuse an old-style cache",
 
 test("a verified Windows ZIP supports literal paths with apostrophes", { skip: process.platform !== "win32" }, async (t) => {
   const windows = resolveTarget("win32", "x64");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ledgerful-test-'"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const payload = Buffer.from("synthetic Windows executable");
-  const input = path.join(root, windows.binary);
-  const zip = path.join(root, windows.archive);
-  fs.writeFileSync(input, payload);
-  execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command",
-    "Compress-Archive -LiteralPath $env:TEST_ZIP_INPUT -DestinationPath $env:TEST_ZIP_OUTPUT -ErrorAction Stop"
-  ], { env: { ...process.env, TEST_ZIP_INPUT: input, TEST_ZIP_OUTPUT: zip } });
-  const archive = fs.readFileSync(zip);
+  const { root, payload, archive } = fakeArchive(t, windows, "ledgerful-test-'");
   const previousFetch = global.fetch;
   t.after(() => { global.fetch = previousFetch; });
   global.fetch = async () => new Response(archive);
