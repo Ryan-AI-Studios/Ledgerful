@@ -25,7 +25,13 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.classify.outputs.rust }}
+      packaging: ${{ steps.classify.outputs.packaging }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify change-classifier behavior
+        run: node --test tests/ci/packaging-classifier.test.cjs
       - name: Classify rust vs docs-only
         id: classify
         shell: bash
@@ -49,6 +55,7 @@ jobs:
           # docs/examples/config.toml
           # 0573-runtime-exceptions-end
           echo "rust=true" >> "$GITHUB_OUTPUT"
+          echo "packaging=true" >> "$GITHUB_OUTPUT"
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             exit 0
           fi
@@ -59,12 +66,17 @@ jobs:
           if [ "$code" -ne 0 ]; then
             exit 0
           fi
+          # GitHub REST diff-entry.status enum; unrecognized values fail closed.
           files=$(printf '%s\n' "$body" | jq -s -e '
             if length == 0 then error("empty")
             elif (length == 1) and (.[0] | type) == "array" then .[0]
             elif all(type == "array") then add
             else error("not-arrays") end
-            | if all(type == "object" and has("filename")) then .
+            | if all(type == "object"
+                and (.filename | type == "string" and length > 0 and (contains("\n") | not) and (contains("\r") | not))
+                and (.status as $status | ($status | type) == "string" and (["added", "removed", "modified", "renamed", "copied", "changed", "unchanged"] | index($status)) != null)
+                and (.previous_filename | . == null or (type == "string" and (contains("\n") | not) and (contains("\r") | not))))
+              then .
               else error("not-entries") end
           ') || exit 0
           count=$(printf '%s\n' "$files" | jq 'length')
@@ -91,12 +103,18 @@ jobs:
             :
           else
             docs_only=1
+            packaging_changed=0
             while IFS= read -r path; do
+              case "$path" in
+                packaging/*|scripts/bump-manifests.ps1|scripts/bump-manifests.sh) packaging_changed=1 ;;
+              esac
               if ! is_cheap "$path" || is_exception "$path"; then
                 docs_only=0
-                break
               fi
             done < <(printf '%s\n' "$files" | jq -r '.[] | .filename, (.previous_filename // empty)')
+            if [ "$packaging_changed" -eq 0 ]; then
+              echo "packaging=false" >> "$GITHUB_OUTPUT"
+            fi
             if [ "$docs_only" -eq 1 ]; then
               echo "rust=false" >> "$GITHUB_OUTPUT"
             fi
@@ -248,23 +266,23 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Docs-only suite skip
-        if: needs.changes.outputs.rust != 'true'
+        if: needs.changes.outputs.rust != 'true' && needs.changes.outputs.packaging != 'true'
         shell: bash
         run: echo "Suite skipped as docs-only; this required check succeeded without compiling." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.packaging == 'true'
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.packaging == 'true'
         with:
           toolchain: 1.98.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.packaging == 'true'
         with:
           shared-key: nextest-${{ runner.os }}
           cache-workspace-crates: "true"
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.packaging == 'true'
         # Pin mainline v2 release SHA (not per-tool tags). Dependabot shallow-
         # clones cannot resolve diverged nextest/cargo-llvm-cov/cargo-mutants
         # convenience commits (error: no such commit).
@@ -294,6 +312,11 @@ jobs:
         if: needs.changes.outputs.rust == 'true' && runner.os != 'Windows'
         shell: bash
         run: cargo test --workspace --all-features --doc
+
+      - name: Run packaging manifest integration tests
+        if: needs.changes.outputs.rust != 'true' && needs.changes.outputs.packaging == 'true'
+        shell: bash
+        run: cargo nextest run --package ledgerful --test integration --all-features --profile ci --no-tests fail -E 'test(bump_manifests::)'
 
   test-slow:
     needs: changes
