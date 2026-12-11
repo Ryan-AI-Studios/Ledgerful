@@ -1,0 +1,35 @@
+{
+  "verified_utc": "2026-12-11T16:41:53.552415+00:00",
+  "bootstrap_sha256": "a0dfcc5d51c1ce4a66b541a3fff0afa97225ccc40456b21140bb2e2f113122e2",
+  "bootstrap_version": 14,
+  "metadata": {
+    "root": {
+      "version": 16,
+      "expires": "2027-04-22T19:27:31Z",
+      "sha256": "27aea7e372aa7864065174f0661784fcf8b0e28b1dbfebeada31a0f1fb19167f"
+    },
+    "timestamp": {
+      "version": 858,
+      "expires": "2026-12-17T19:21:24Z",
+      "sha256": "9f8b921e28c3370bb6e0dfc04610131bf6864e1802ccb6cc2d0ddfe8f408e3d5"
+    },
+    "snapshot": {
+      "version": 166,
+      "expires": "2036-10-04T08:51:19Z",
+      "sha256": "6d61405faa993ba3d07556b79d1e319627cdc06ff879a7b5700967dc25d1d224"
+    },
+    "targets": {
+      "version": 14,
+      "expires": "2036-05-09T09:00:52Z",
+      "sha256": "6a697f7f8908c8ab26c11786ecb490b54acec97fa8c802e399f065f8a0cc1acd"
+    }
+  },
+  "target_path": "trusted_root.json",
+  "target_length": 6787,
+  "target_hashes": {
+    "sha256": "6494e21ea73fa7ee769f85f57d5a3e6a08725eae1e38c755fc3517c9e6bc0b66"
+  },
+  "downloaded_sha256": "6494e21ea73fa7ee769f85f57d5a3e6a08725eae1e38c755fc3517c9e6bc0b66",
+  "matches_proof_embedded": true,
+  "consistent_snapshot": true
+}
