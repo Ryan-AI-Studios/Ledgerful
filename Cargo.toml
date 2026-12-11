@@ -40,6 +40,7 @@ pkg-fmt = "zip"
 bin-dir = "{ bin }{ binary-ext }"
 
 [dependencies]
+sigstore-verify = { version = "=0.18.0", default-features = false, features = ["aws-lc-rs"] }
 ledgerful-ledger = { path = "crates/ledgerful-ledger" }
 clap = { version = "4.6.6", features = ["derive"] }
 

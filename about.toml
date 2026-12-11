@@ -217,3 +217,12 @@ license = "MIT"
 [[tree-sitter-typescript.clarify.git]]
 path = "LICENSE"
 checksum = "49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559"
+
+# aws-lc-sys 0.45.0 combines the named component attributions and license
+# terms in its packaged LICENSE. Pin the full file to preserve those notices.
+[aws-lc-sys.clarify]
+license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
+
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
