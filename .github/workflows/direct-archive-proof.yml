@@ -2,9 +2,6 @@ name: Direct archive signature qualification
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - proof/direct-archive-trust-native
   pull_request:
     paths:
       - install/install.ps1
