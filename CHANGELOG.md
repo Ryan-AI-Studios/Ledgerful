@@ -8,12 +8,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Published package audit (0654):** the release audit can optionally install published archives with `cargo binstall` on native Linux x64, Windows x64, and both macOS architectures. The audit disables build and quick-install fallbacks and checks the installed binary against the checksummed release archive and requires an exact version match.
+
+- **Engine PR scan and report Action:** both workflows now pin the action revision that updates the bundled toolkit dependencies, including resolving Undici 6.29.2 and removing Busboy. The pinned Ledgerful binary and checksum are unchanged.
+
 - **Published macOS launch audit (0631):** the manual release audit verifies the Intel and Apple Silicon archives on native macOS 15 runners, including archive integrity, exact version and first initialization.
 
 - **Release preflight requires a tag ref (0629):** the release workflow's first preflight step now refuses a run whose ref is not a tag; tag pushes and re-runs with `--ref vX.Y.Z` are unchanged.
 - **Change-evidence 503 cause (0629):** a 503 scope-unavailable from the change-evidence route now includes an additive causeCode naming the check that could not be completed; reasonCode is unchanged.
 
 ### Fixed
+
+- **Remote model readiness probes (0637):** each authorized probe now uses one deadline for DNS and TCP connection attempts. Expired DNS work cannot start a later connection; the caller-facing boolean API is unchanged.
 
 - **Incremental index cleanup for legacy Windows paths:** deleting a source now removes its indexed symbols and related rows even when the index stores an older backslash spelling. If a deleted source has both spellings in the index, both rows are marked as deleted.
 
