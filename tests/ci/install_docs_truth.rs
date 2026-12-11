@@ -257,7 +257,7 @@ fn trimmed_line_count(source: &str, needle: &str) -> usize {
     source.lines().filter(|line| line.trim() == needle).count()
 }
 
-fn assert_job_level_rustup_toolchain(source: &str, file_label: &str, job: &str) {
+fn assert_job_level_rustup_toolchain(source: &str, file_label: &str, job: &str, channel: &str) {
     let body = job_lines(source, job);
     assert!(!body.is_empty(), "{file_label} is missing job {job}");
     let steps_at = body.iter().position(|line| *line == "    steps:");
@@ -272,10 +272,11 @@ fn assert_job_level_rustup_toolchain(source: &str, file_label: &str, job: &str) 
         env_at.is_some(),
         "{file_label} job {job} is missing a job-level env map before steps"
     );
-    let has_key = job_env_map_has_rustup_toolchain(source, job);
+    let expected = format!("      RUSTUP_TOOLCHAIN: {channel}");
+    let has_key = contiguous_job_env_lines(source, job).contains(&expected.as_str());
     assert!(
         has_key,
-        "{file_label} job {job} is missing job-level RUSTUP_TOOLCHAIN: stable before steps"
+        "{file_label} job {job} is missing job-level RUSTUP_TOOLCHAIN: {channel} before steps"
     );
 }
 
@@ -284,9 +285,16 @@ fn release_and_smoke_jobs_set_rustup_toolchain_before_steps() {
     let release = include_str!("../../.github/workflows/release.yml");
     let smoke = include_str!("../../.github/workflows/smoke.yml");
     for job in ["build", "mcp-package", "sbom"] {
-        assert_job_level_rustup_toolchain(release, "release.yml", job);
+        assert_job_level_rustup_toolchain(release, "release.yml", job, workspace_rust_channel());
     }
-    assert_job_level_rustup_toolchain(smoke, "smoke.yml", "install-smoke");
+    assert_job_level_rustup_toolchain(smoke, "smoke.yml", "install-smoke", "stable");
+}
+
+fn workspace_rust_channel() -> &'static str {
+    include_str!("../../rust-toolchain.toml")
+        .lines()
+        .find_map(quoted_channel_token)
+        .expect("rust-toolchain.toml must contain the workspace channel")
 }
 
 /// 0546: the Windows release exe must not import the MSVC runtime, because a clean
@@ -444,8 +452,9 @@ fn release_windows_leg_builds_with_static_crt_and_guards_imports() {
         "build job env must set RUSTFLAGS at job level so rust-cache keys on it"
     );
     assert!(
-        env_lines.contains(&JOB_RUSTUP_TOOLCHAIN_LINE),
-        "build job env must keep RUSTUP_TOOLCHAIN: stable contiguous with RUSTFLAGS"
+        env_lines
+            .contains(&format!("      RUSTUP_TOOLCHAIN: {}", workspace_rust_channel()).as_str()),
+        "build job env must keep the pinned RUSTUP_TOOLCHAIN contiguous with RUSTFLAGS"
     );
 
     let package_at = body
@@ -964,12 +973,12 @@ fn rust_toolchain_toml_pins_the_pr_path_channel() {
     );
     assert_eq!(
         trimmed_line_count(release, &needle),
-        0,
+        3,
         "{needle} in release.yml"
     );
     assert_eq!(
         trimmed_line_count(release, stable),
-        3,
+        0,
         "release.yml toolchain: stable"
     );
     assert_eq!(
@@ -1387,12 +1396,13 @@ fn embedded_dashboard_workflow_tests_its_own_export_and_cannot_publish() {
     );
     assert_eq!(job_needs(&test_job), ["web-export"]);
     let trimmed: Vec<&str> = test_job.iter().map(|line| line.trim()).collect();
+    let toolchain = format!("toolchain: {}", workspace_rust_channel());
     for literal in [
         "runs-on: ubuntu-latest",
         "contents: read",
         "artifact-ids: ${{ needs.web-export.outputs.artifact_id }}",
         "path: ../ledgerful-frontend/out",
-        "toolchain: stable",
+        toolchain.as_str(),
         "tool: nextest",
         "run: cargo nextest run --release --features embed-spa --lib --locked --no-tests=fail -E 'test(/commands::web::server::handlers::tests::embedded_/)'",
     ] {
@@ -1416,7 +1426,12 @@ fn embedded_dashboard_workflow_tests_its_own_export_and_cannot_publish() {
             .any(|line| line.contains("embedded_spa_handler_real_bundle_cache_and_next_miss")),
         "embed-spa-test must require the real-bundle test in the list"
     );
-    assert_job_level_rustup_toolchain(reusable, "embedded-dashboard.yml", "embed-spa-test");
+    assert_job_level_rustup_toolchain(
+        reusable,
+        "embedded-dashboard.yml",
+        "embed-spa-test",
+        workspace_rust_channel(),
+    );
 
     let code: String = reusable
         .lines()
