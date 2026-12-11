@@ -288,6 +288,22 @@ fn release_and_smoke_jobs_set_rustup_toolchain_before_steps() {
         assert_job_level_rustup_toolchain(release, "release.yml", job, workspace_rust_channel());
     }
     assert_job_level_rustup_toolchain(smoke, "smoke.yml", "install-smoke", "stable");
+
+    // Linux builds in its own container, not with the host action toolchain.
+    let image_prefix = format!("rust:{}-bookworm@sha256:", workspace_rust_channel());
+    let env_lines = contiguous_job_env_lines(release, "build");
+    let images: Vec<&str> = env_lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("      BASELINE_IMAGE: "))
+        .collect();
+    assert_eq!(images.len(), 1, "release build must set exactly one baseline image");
+    let digest = images[0]
+        .strip_prefix(&image_prefix)
+        .expect("Linux baseline image must use the workspace Rust channel and bookworm");
+    assert!(
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "Linux baseline image must retain a lowercase SHA-256 digest pin"
+    );
 }
 
 fn workspace_rust_channel() -> &'static str {
