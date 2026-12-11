@@ -8,6 +8,91 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
+#[tokio::test]
+async fn openapi_security_matches_router_for_every_documented_operation() {
+    let guard = temp_layout();
+    let code = generate_token();
+    let (url, token, handle) = spawn_server_with_handoff(
+        guard.layout(),
+        Some(HandoffCode {
+            code: code.clone(),
+            expires_at: Instant::now() + HANDOFF_TTL,
+        }),
+    )
+    .await;
+    let document: serde_json::Value =
+        serde_json::from_str(&ledgerful::commands::web::api::generate_openapi_json())
+            .expect("generated OpenAPI must parse");
+    let bearer = serde_json::json!([{"changeEvidenceBearer": []}]);
+    assert_eq!(document["security"], bearer);
+    assert_eq!(
+        document["components"]["securitySchemes"]["changeEvidenceBearer"]["scheme"],
+        "bearer"
+    );
+    let client = client();
+    let paths = document["paths"].as_object().expect("OpenAPI paths");
+    assert!(paths.contains_key("/api/events"), "SSE operation is absent");
+    let mut public_operations = Vec::new();
+    let mut protected_count = 0;
+    for (path, item) in paths {
+        for (method, operation) in item.as_object().expect("path item") {
+            if !matches!(method.as_str(), "get" | "post" | "put" | "patch" | "delete") {
+                continue;
+            }
+            let security = operation.get("security").unwrap_or(&document["security"]);
+            let path_and_method = (method.as_str(), path.as_str());
+            if matches!(
+                path_and_method,
+                ("get", "/health") | ("post", "/api/session/exchange")
+            ) {
+                assert_eq!(*security, serde_json::json!([]), "{method} {path}");
+                public_operations.push(path_and_method);
+                continue;
+            }
+            assert_eq!(*security, bearer, "{method} {path}");
+            let runtime_path = path.replace("{tx_id}", "placeholder");
+            let request = client.request(
+                reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).unwrap(),
+                format!("{url}{runtime_path}"),
+            );
+            let response = request.send().await.unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                403,
+                "documented bearer protection must match the router for {method} {path}"
+            );
+            protected_count += 1;
+        }
+    }
+    public_operations.sort_unstable();
+    assert_eq!(
+        public_operations,
+        [("get", "/health"), ("post", "/api/session/exchange")]
+    );
+    assert!(protected_count > 0);
+    assert_eq!(
+        client
+            .get(format!("{url}/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let exchange = client
+        .post(format!("{url}/api/session/exchange"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(format!(r#"{{"code":"{code}"}}"#))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchange.status(), 200);
+    let exchange: serde_json::Value =
+        serde_json::from_str(&exchange.text().await.unwrap()).unwrap();
+    assert_eq!(exchange["token"], token);
+    handle.abort();
+}
+
 struct LayoutGuard {
     _tmp: tempfile::TempDir,
     layout: Layout,
