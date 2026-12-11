@@ -24,6 +24,7 @@ pub fn run_docs_index(
 ) -> Result<DocsIndexSummary, String> {
     let docs_config = &config.docs;
     let embed_config = &config.local_model;
+    let embed_enabled = is_embedding_backend_configured(embed_config);
 
     if docs_config.include.is_empty() {
         info!("No doc paths configured in [docs].include - skipping doc index.");
@@ -57,43 +58,26 @@ pub fn run_docs_index(
 
             let existing = get_existing_chunk_hash(conn, &chunk.file_path, chunk.chunk_index);
 
-            match existing {
-                Some(existing_hash) if existing_hash == chunk_content_hash => {
-                    // Unchanged - skip
+            let entity_id = format!("{}::{}", chunk.file_path, chunk.chunk_index);
+            if existing.as_deref() == Some(chunk_content_hash.as_str()) {
+                if embed_enabled {
+                    embed_and_store(embed_config, conn, "doc_chunk", &entity_id, &chunk.content)?;
                 }
-                Some(_) => {
-                    // Content changed - update
-                    update_chunk(conn, chunk, &chunk_content_hash)?;
-                    chunks_updated += 1;
-
-                    if is_embedding_backend_configured(embed_config) {
-                        let entity_id = format!("{}::{}", chunk.file_path, chunk.chunk_index);
-                        embed_and_store(
-                            embed_config,
-                            conn,
-                            "doc_chunk",
-                            &entity_id,
-                            &chunk.content,
-                        )?;
-                    }
-                }
-                None => {
-                    // New chunk - insert
-                    insert_chunk(conn, chunk, &chunk_content_hash)?;
-                    chunks_new += 1;
-
-                    if is_embedding_backend_configured(embed_config) {
-                        let entity_id = format!("{}::{}", chunk.file_path, chunk.chunk_index);
-                        embed_and_store(
-                            embed_config,
-                            conn,
-                            "doc_chunk",
-                            &entity_id,
-                            &chunk.content,
-                        )?;
-                    }
-                }
+                continue;
             }
+
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            if embed_enabled {
+                embed_and_store(embed_config, &tx, "doc_chunk", &entity_id, &chunk.content)?;
+            }
+            if existing.is_some() {
+                update_chunk(&tx, chunk, &chunk_content_hash)?;
+                chunks_updated += 1;
+            } else {
+                insert_chunk(&tx, chunk, &chunk_content_hash)?;
+                chunks_new += 1;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
         }
     }
 
@@ -210,6 +194,7 @@ mod tests {
     use super::*;
     use crate::config::model::{DocsConfig, LocalModelConfig};
     use crate::state::migrations::get_migrations;
+    use httpmock::prelude::*;
     use std::fs;
     use tempfile::tempdir;
 
@@ -289,6 +274,65 @@ mod tests {
         let summary2 = run_docs_index(&config, root, &conn).unwrap();
         assert_eq!(summary2.chunks_new, 0, "Should not create new chunks");
         assert_eq!(summary2.chunks_updated, 0, "Should not update chunks");
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn warm_docs_reconcile_missing_embeddings_and_preserve_chunks_on_failure() {
+        let tmp = tempdir().unwrap();
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        let path = root.join("docs/guide.md");
+        let original = "Original document context. ".repeat(30);
+        fs::write(&path, format!("# Guide\n\n{original}\n")).unwrap();
+        let conn = setup_db();
+        let mut config = make_config(DocsConfig {
+            include: vec!["docs/".to_string()],
+            chunk_tokens: 512,
+            chunk_overlap: 0,
+            retrieval_top_k: 5,
+        });
+        let warm = run_docs_index(&config, root, &conn).unwrap();
+        assert!(warm.chunks_new > 0);
+        assert_eq!(crate::embed::storage::embedding_count(&conn).unwrap(), 0);
+
+        let valid = MockServer::start();
+        valid.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/v1/embeddings");
+            then.status(200)
+                .json_body(serde_json::json!({"data": [{"embedding": [1.0, 2.0]}]}));
+        });
+        config.local_model.embedding_url = Some(valid.base_url());
+        config.local_model.context_window = 8192;
+        let reconciled = run_docs_index(&config, root, &conn).unwrap();
+        assert_eq!(reconciled.chunks_new, 0);
+        assert_eq!(reconciled.chunks_updated, 0);
+        assert_eq!(
+            crate::embed::storage::embedding_count(&conn).unwrap(),
+            warm.chunks_new
+        );
+
+        fs::write(
+            &path,
+            format!("# Guide\n\n{}\n", "New context. ".repeat(30)),
+        )
+        .unwrap();
+        let invalid = MockServer::start();
+        invalid.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/v1/embeddings");
+            then.status(200).json_body(serde_json::json!({"data": []}));
+        });
+        config.local_model.embedding_url = Some(invalid.base_url());
+        assert!(run_docs_index(&config, root, &conn).is_err());
+        let previous: String = conn
+            .query_row("SELECT content FROM doc_chunks LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(previous.contains("Original document context."));
+        config.local_model.embedding_url = Some(valid.base_url());
+        let retried = run_docs_index(&config, root, &conn).unwrap();
+        assert!(retried.chunks_updated > 0);
     }
 
     #[test]
