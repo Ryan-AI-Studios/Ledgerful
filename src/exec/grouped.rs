@@ -308,13 +308,11 @@ fn stop_capture(
 fn wait_for_capture_cleanup(child: &mut dyn ChildWrapper, bound: Duration) -> io::Result<bool> {
     let started = Instant::now();
     loop {
-        #[cfg(unix)]
-        let status = native_child(child)?.try_wait()?;
-        // process-wrap 10.0.2 checks ActiveProcesses before returning a
-        // direct-child status for JobObjectChild::try_wait.
-        #[cfg(not(unix))]
-        let status = child.try_wait()?;
-        if status.is_some() {
+        #[cfg(windows)]
+        let job_empty = capture_job_is_empty(child)?;
+        #[cfg(not(windows))]
+        let job_empty = true;
+        if job_empty && native_child(child)?.try_wait()?.is_some() {
             return Ok(true);
         }
         let remaining = bound.saturating_sub(started.elapsed());
@@ -323,6 +321,39 @@ fn wait_for_capture_cleanup(child: &mut dyn ChildWrapper, bound: Duration) -> io
         }
         std::thread::sleep(Duration::from_millis(5).min(remaining));
     }
+}
+
+#[cfg(windows)]
+fn capture_job_is_empty(child: &dyn ChildWrapper) -> io::Result<bool> {
+    use std::any::Any;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject,
+    };
+
+    let job = (child as &dyn Any)
+        .downcast_ref::<JobObjectChild>()
+        .ok_or_else(|| io::Error::other("captured child has no Windows job wrapper"))?;
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // Query a fixed-size snapshot. The wrapper's try_wait drains completion
+    // messages, which can keep arriving while descendants create processes.
+    // SAFETY: The job borrow keeps the handle open and the writable buffer
+    // has the size and layout required by this information class.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let queried = unsafe {
+        QueryInformationJobObject(
+            job.job_handle().as_handle().as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if queried == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ActiveProcesses == 0)
 }
 
 #[cfg(unix)]
