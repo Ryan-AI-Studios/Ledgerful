@@ -1,0 +1,42 @@
+name: Updater trust product graph
+
+on:
+  push:
+    branches: [proof/updater-sigstore-product-graph]
+    paths:
+      - .github/workflows/updater-trust-product-graph.yml
+      - tests/fixtures/updater-trust-product-graph/**
+
+permissions:
+  contents: read
+
+env:
+  GRAPH_DRIVER: tests/fixtures/updater-trust-product-graph/hosted_product_graph.py
+
+jobs:
+  graph:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/proof/updater-sigstore-product-graph'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check proof branch and paths
+        run: python3 -B "$GRAPH_DRIVER" guard
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.98.1"
+      - name: Install the product graph checker
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny
+      - name: Resolve and inspect the locked product graph in runner scratch
+        run: python3 -B "$GRAPH_DRIVER" inspect
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: updater-trust-product-graph
+          path: ${{ runner.temp }}/updater-product-graph/evidence/
+          if-no-files-found: warn
