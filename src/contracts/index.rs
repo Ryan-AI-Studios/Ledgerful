@@ -1,5 +1,5 @@
 use crate::config::model::{ContractsConfig, LocalModelConfig};
-use crate::contracts::parser;
+use crate::contracts::parser::{self, ApiEndpoint};
 use crate::embed::embed_and_store;
 use camino::Utf8Path;
 use rusqlite::Connection;
@@ -78,9 +78,11 @@ pub fn index_contracts(
 
             if hash_matches {
                 summary.endpoints_skipped += 1;
+                reconcile_endpoint_embedding(embed_config, conn, spec_file, endpoint);
                 continue;
             }
 
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             let tags_str = if endpoint.tags.is_empty() {
                 String::new()
             } else {
@@ -88,7 +90,7 @@ pub fn index_contracts(
             };
 
             if let Some((id, _)) = existing {
-                conn.execute(
+                tx.execute(
                     "UPDATE api_endpoints SET summary = ?1, description = ?2, tags = ?3, content_hash = ?4 WHERE id = ?5",
                     rusqlite::params![
                         endpoint.summary,
@@ -99,8 +101,14 @@ pub fn index_contracts(
                     ],
                 )
                 .map_err(|e| e.to_string())?;
+                let entity_id = format!("{}::{}::{}", spec_file, endpoint.method, endpoint.path);
+                tx.execute(
+                    "DELETE FROM embeddings WHERE entity_type = 'api_endpoint' AND entity_id = ?1",
+                    [entity_id],
+                )
+                .map_err(|e| e.to_string())?;
             } else {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO api_endpoints (spec_path, method, path, summary, description, tags, content_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     rusqlite::params![
                         spec_file,
@@ -114,19 +122,11 @@ pub fn index_contracts(
                 )
                 .map_err(|e| e.to_string())?;
             }
+            tx.commit().map_err(|e| e.to_string())?;
 
             summary.endpoints_new += 1;
 
-            let entity_id = format!("{}::{}::{}", spec_file, endpoint.method, endpoint.path);
-            if let Err(e) = embed_and_store(
-                embed_config,
-                conn,
-                "api_endpoint",
-                &entity_id,
-                &endpoint.embed_text,
-            ) {
-                warn!("Failed to embed endpoint {}: {}", entity_id, e);
-            }
+            reconcile_endpoint_embedding(embed_config, conn, spec_file, endpoint);
         }
     }
 
@@ -183,10 +183,29 @@ pub fn index_contracts(
     Ok(summary)
 }
 
+fn reconcile_endpoint_embedding(
+    config: &LocalModelConfig,
+    conn: &Connection,
+    spec_file: &str,
+    endpoint: &ApiEndpoint,
+) {
+    let entity_id = format!("{}::{}::{}", spec_file, endpoint.method, endpoint.path);
+    if let Err(e) = embed_and_store(
+        config,
+        conn,
+        "api_endpoint",
+        &entity_id,
+        &endpoint.embed_text,
+    ) {
+        warn!("Failed to embed endpoint {}: {}", entity_id, e);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::migrations::get_migrations;
+    use httpmock::prelude::*;
     use rusqlite::Connection;
     use std::path::Path;
 
@@ -293,6 +312,46 @@ mod tests {
         assert_eq!(result2.endpoints_new, 0);
         assert_eq!(result2.endpoints_skipped, 3);
         assert_eq!(result2.endpoints_deleted, 0);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn unchanged_endpoints_retry_missing_embeddings() {
+        let conn = setup_db();
+        let tmp = tempfile::tempdir().unwrap();
+        write_oai3_spec(tmp.path(), "openapi.json");
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        let config = ContractsConfig {
+            spec_paths: vec!["openapi.json".to_string()],
+            ..Default::default()
+        };
+        let server = MockServer::start();
+        let invalid = server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/v1/embeddings");
+            then.status(200).json_body(serde_json::json!({"data": []}));
+        });
+        let embed_config = LocalModelConfig {
+            embedding_url: Some(server.base_url()),
+            context_window: 8192,
+            ..LocalModelConfig::default()
+        };
+        assert_eq!(
+            index_contracts(&config, &conn, &embed_config, root)
+                .unwrap()
+                .endpoints_new,
+            3
+        );
+        assert_eq!(crate::embed::storage::embedding_count(&conn).unwrap(), 0);
+        let mut invalid = invalid;
+        invalid.delete();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/v1/embeddings");
+            then.status(200)
+                .json_body(serde_json::json!({"data": [{"embedding": [1.0, 2.0]}]}));
+        });
+        let summary = index_contracts(&config, &conn, &embed_config, root).unwrap();
+        assert_eq!(summary.endpoints_skipped, 3);
+        assert_eq!(crate::embed::storage::embedding_count(&conn).unwrap(), 3);
     }
 
     #[test]

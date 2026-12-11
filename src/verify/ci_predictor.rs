@@ -1,5 +1,7 @@
 use crate::config::model::LocalModelConfig;
-use crate::embed::client::{embed_long_text, optional_embed_tcp_down};
+use crate::embed::client::{
+    embed_long_text, is_embedding_backend_configured, optional_embed_tcp_down,
+};
 use crate::embed::embed_and_store;
 use crate::verify::semantic_predictor::TestStatus;
 use rusqlite::Connection;
@@ -23,8 +25,8 @@ pub fn record_ci_outcomes(
     outcomes: &[CIJobOutcome],
     diff_text: &str,
 ) -> Result<usize, String> {
-    if embed_config.base_url.is_empty() {
-        warn!("CI prediction: base_url is empty; skipping outcome recording");
+    if !is_embedding_backend_configured(embed_config) {
+        warn!("CI prediction: embedding backend is not configured; skipping outcome recording");
         return Ok(0);
     }
 
