@@ -13,6 +13,7 @@ use camino::Utf8Path;
 use indicatif::{ProgressBar, ProgressStyle};
 use miette::{IntoDiagnostic, Result};
 use rusqlite::OptionalExtension;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::sync::Arc;
@@ -254,6 +255,36 @@ pub(crate) fn incremental_index_with(
             hook();
         }
     });
+    let existing_paths: Vec<_> = existing_files
+        .iter()
+        .map(|file| {
+            let raw_path = file.file_path.as_str();
+            let relative = if raw_path.contains('\\') {
+                Cow::Owned(raw_path.replace('\\', "/"))
+            } else {
+                Cow::Borrowed(raw_path)
+            };
+            (relative, file)
+        })
+        .collect();
+    let mut representatives: HashMap<&str, &ProjectFile> = HashMap::new();
+    for (relative, file) in &existing_paths {
+        let relative = relative.as_ref();
+        let file = *file;
+        let is_canonical = file.file_path == relative;
+        representatives
+            .entry(relative)
+            .and_modify(|current| {
+                // The canonical spelling wins. Among legacy spellings, use
+                // the first raw path in lexical order.
+                if is_canonical
+                    || (current.file_path != relative && file.file_path < current.file_path)
+                {
+                    *current = file;
+                }
+            })
+            .or_insert(file);
+    }
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -264,7 +295,7 @@ pub(crate) fn incremental_index_with(
             .to_string()
             .replace('\\', "/");
         current_relatives.insert(relative.clone());
-        if let Some(existing) = existing_files.get(&relative) {
+        if let Some(existing) = representatives.get(relative.as_str()) {
             match crate::util::fs::read_to_string_with_encoding(file_path.as_std_path()) {
                 Ok(content) => {
                     let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
@@ -284,18 +315,19 @@ pub(crate) fn incremental_index_with(
     // Reconcile deletions for **code** sources only. Enrichment rows (docs, CI,
     // .env.example, …) are stored outside supported-extension discovery and must
     // not be treated as worktree removals on light-path incremental refresh.
-    let mut deleted_paths: Vec<String> = existing_files
-        .keys()
-        .filter(|path| !current_relatives.contains(*path) && is_supported_code_source_path(path))
-        .cloned()
+    let mut deleted: Vec<_> = existing_paths
+        .iter()
+        .filter(|(relative, _)| {
+            !current_relatives.contains(relative.as_ref())
+                && is_supported_code_source_path(relative)
+        })
         .collect();
-    deleted_paths.sort();
+    deleted.sort_unstable_by(|(left_key, left), (right_key, right)| {
+        (left_key, &left.file_path).cmp(&(right_key, &right.file_path))
+    });
     // Match watch-delete: prune dependents + symbols, then mark file DELETED,
     // for every deleted path in one transaction.
-    let candidates: Vec<(String, ProjectFile)> = deleted_paths
-        .iter()
-        .filter_map(|p| existing_files.get(p).map(|f| (p.clone(), f.clone())))
-        .collect();
+    let candidates: Vec<_> = deleted.into_iter().map(|(_, file)| *file).collect();
     if !candidates.is_empty() {
         remove_deleted_files(indexer, &candidates)?;
     }
@@ -350,7 +382,7 @@ pub(crate) fn incremental_index_with(
 /// transaction rolls back.
 fn remove_deleted_files(
     indexer: &mut ProjectIndexer,
-    candidates: &[(String, ProjectFile)],
+    candidates: &[&ProjectFile],
 ) -> Result<usize> {
     let tx = indexer
         .storage
@@ -358,11 +390,12 @@ fn remove_deleted_files(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .into_diagnostic()?;
     let mut confirmed: Vec<&str> = Vec::new();
-    for (relative, seen) in candidates {
+    for seen in candidates {
+        let raw_path = seen.file_path.as_str();
         let now: Option<(i64, String, Option<String>, String)> = tx
             .query_row(
                 "SELECT id, parse_status, content_hash, last_indexed_at FROM project_files WHERE file_path = ?1",
-                [relative],
+                [raw_path],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
@@ -374,15 +407,15 @@ fn remove_deleted_files(
             && hash == seen.content_hash
             && indexed_at == seen.last_indexed_at
         {
-            confirmed.push(relative.as_str());
+            confirmed.push(raw_path);
         }
     }
     if !confirmed.is_empty() {
         row_helpers::delete_files_index_rows_on(&tx, &confirmed)?;
-        for relative in &confirmed {
+        for raw_path in &confirmed {
             tx.execute(
                 "UPDATE project_files SET parse_status = 'DELETED' WHERE file_path = ?1",
-                [relative],
+                [raw_path],
             )
             .into_diagnostic()?;
         }
@@ -1033,7 +1066,7 @@ fn is_supported_code_source_path(relative_path: &str) -> bool {
     super::SUPPORTED_EXTENSIONS.contains(&ext) && !super::BINARY_EXTENSIONS.contains(&ext)
 }
 
-pub fn load_existing_files(storage: &StorageManager) -> Result<HashMap<String, ProjectFile>> {
+fn load_existing_files(storage: &StorageManager) -> Result<Vec<ProjectFile>> {
     let conn = storage.get_connection();
     let mut stmt = conn.prepare("SELECT id, file_path, language, content_hash, git_blob_oid, file_size, mtime_ns, parser_version, parse_status, last_indexed_at FROM project_files WHERE parse_status != 'DELETED'").into_diagnostic()?;
     let rows = stmt
@@ -1051,18 +1084,8 @@ pub fn load_existing_files(storage: &StorageManager) -> Result<HashMap<String, P
                 last_indexed_at: row.get(9)?,
             })
         })
-        .into_diagnostic()?
-        .collect::<Result<Vec<_>, _>>()
         .into_diagnostic()?;
-    Ok(rows
-        .into_iter()
-        .map(|mut pf| {
-            // Normalize so Windows backslash rows still match discovery paths.
-            pf.file_path = pf.file_path.replace('\\', "/");
-            let key = pf.file_path.clone();
-            (key, pf)
-        })
-        .collect())
+    rows.collect::<Result<Vec<_>, _>>().into_diagnostic()
 }
 
 fn create_progress_bar(total: usize) -> ProgressBar {

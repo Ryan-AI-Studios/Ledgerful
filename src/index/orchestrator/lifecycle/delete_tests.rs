@@ -460,13 +460,14 @@ fn d7_writer_contention_fails_cleanly_and_recovers() {
 // ---- C2: revalidation under the writer lock (green-after-only) --------------------
 
 /// The discovery snapshot of `paths`, as `incremental_index_with` builds it.
-fn candidates_for(indexer: &ProjectIndexer, paths: &[&str]) -> Vec<(String, ProjectFile)> {
-    let existing = load_existing_files(&indexer.storage).expect("existing files");
+fn candidates_for<'a>(existing: &'a [ProjectFile], paths: &[&str]) -> Vec<&'a ProjectFile> {
     paths
         .iter()
         .map(|p| {
-            let seen = existing.get(*p).expect("candidate in snapshot").clone();
-            (p.to_string(), seen)
+            existing
+                .iter()
+                .find(|seen| seen.file_path == *p)
+                .expect("candidate in snapshot")
         })
         .collect()
 }
@@ -502,7 +503,8 @@ fn d5_candidate_changed_by_another_writer_is_not_deleted() {
     );
     std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
     std::fs::remove_file(repo.path().join("src/c.rs")).expect("delete c");
-    let candidates = candidates_for(&indexer, &["src/b.rs", "src/c.rs"]);
+    let snapshot = load_existing_files(&indexer.storage).expect("existing files");
+    let candidates = candidates_for(&snapshot, &["src/b.rs", "src/c.rs"]);
     other_writer(
         db.path(),
         "UPDATE project_files SET last_indexed_at = 'zz_other_writer_0628' WHERE file_path = 'src/b.rs';",
@@ -530,7 +532,8 @@ fn d6_candidate_already_tombstoned_by_another_writer_is_skipped() {
     assert!(!b_rows.is_empty(), "d6: src/b.rs must have rows");
     std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
     std::fs::remove_file(repo.path().join("src/c.rs")).expect("delete c");
-    let candidates = candidates_for(&indexer, &["src/b.rs", "src/c.rs"]);
+    let snapshot = load_existing_files(&indexer.storage).expect("existing files");
+    let candidates = candidates_for(&snapshot, &["src/b.rs", "src/c.rs"]);
     other_writer(
         db.path(),
         "UPDATE project_files SET parse_status = 'DELETED' WHERE file_path = 'src/b.rs';",
@@ -557,7 +560,8 @@ fn d8_replacement_row_with_same_hash_and_timestamp_is_not_deleted() {
     );
     std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
     std::fs::remove_file(repo.path().join("src/c.rs")).expect("delete c");
-    let candidates = candidates_for(&indexer, &["src/b.rs", "src/c.rs"]);
+    let snapshot = load_existing_files(&indexer.storage).expect("existing files");
+    let candidates = candidates_for(&snapshot, &["src/b.rs", "src/c.rs"]);
     other_writer(
         db.path(),
         "PRAGMA foreign_keys = OFF; UPDATE project_files SET id = id + 1000000 WHERE file_path = 'src/b.rs';",
@@ -598,7 +602,8 @@ fn d9_candidate_with_a_different_status_is_not_deleted() {
     assert!(!b_rows.is_empty(), "d9: src/b.rs must have rows");
     std::fs::remove_file(repo.path().join("src/b.rs")).expect("delete b");
     std::fs::remove_file(repo.path().join("src/c.rs")).expect("delete c");
-    let candidates = candidates_for(&indexer, &["src/b.rs", "src/c.rs"]);
+    let snapshot = load_existing_files(&indexer.storage).expect("existing files");
+    let candidates = candidates_for(&snapshot, &["src/b.rs", "src/c.rs"]);
     other_writer(
         db.path(),
         "UPDATE project_files SET parse_status = 'zz_status_0628' WHERE file_path = 'src/b.rs';",
@@ -667,4 +672,202 @@ fn d10_row_indexed_by_watch_after_discovery_is_not_deleted() {
         rows_of_file(&indexer, b_id) == b_rows,
         "d10: its symbols and dependents must be kept"
     );
+}
+
+// ---- 0657: legacy spellings of stored paths --------------------------------------
+
+const CANONICAL_B: &str = "src/b.rs";
+const LEGACY_B: &str = r"src\b.rs";
+
+fn rename_stored_path(indexer: &ProjectIndexer, old: &str, raw: &str) -> i64 {
+    let id = file_id(indexer, old);
+    let updated = indexer
+        .storage
+        .get_connection()
+        .execute(
+            "UPDATE project_files SET file_path = ?1 WHERE file_path = ?2",
+            [raw, old],
+        )
+        .expect("rename stored path");
+    assert_eq!(updated, 1);
+    assert_eq!(file_id(indexer, raw), id);
+    id
+}
+
+fn seed_alias(indexer: &ProjectIndexer, original: &str, raw: &str) -> i64 {
+    let conn = indexer.storage.get_connection();
+    let inserted = conn
+        .execute(
+            "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at) \
+             SELECT ?1, language, content_hash, file_size, last_indexed_at \
+             FROM project_files WHERE file_path = ?2",
+            [raw, original],
+        )
+        .expect("insert stored alias");
+    assert_eq!(inserted, 1);
+    let id = file_id(indexer, raw);
+    assert_ne!(id, file_id(indexer, original));
+    conn.execute(
+        "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, last_indexed_at) \
+         VALUES (?1, 'legacy_alias_symbol', 'legacy_alias_symbol', 'function', 'now')",
+        [id],
+    )
+    .expect("insert alias symbol");
+    seed_dependents(indexer, raw);
+    id
+}
+
+fn assert_incremental_preserves_rows(indexer: &mut ProjectIndexer, raw_paths: &[&str]) {
+    let before = dump_tables(indexer);
+    for raw in raw_paths {
+        assert_eq!(status_of(indexer, raw), "OK");
+        assert_eq!(dependent_rows(indexer, raw), 3);
+    }
+    let stats = incremental_index(indexer).expect("incremental");
+    assert_eq!(stats.files_indexed, 0, "incremental run must not reparse");
+    assert_eq!(dump_tables(indexer), before);
+}
+
+fn set_distinct_hash(indexer: &ProjectIndexer, raw: &str) {
+    let updated = indexer
+        .storage
+        .get_connection()
+        .execute(
+            "UPDATE project_files SET content_hash = 'different_fixture_hash' WHERE file_path = ?1",
+            [raw],
+        )
+        .expect("change stored hash");
+    assert_eq!(updated, 1);
+}
+
+#[test]
+fn legacy_backslash_only_absent_tombstones_raw_row() {
+    let (repo, _db, mut indexer) = fixture(&[CANONICAL_B]);
+    let id = rename_stored_path(&indexer, CANONICAL_B, LEGACY_B);
+    assert_eq!(dependent_rows(&indexer, LEGACY_B), 3);
+    std::fs::remove_file(repo.path().join(CANONICAL_B)).expect("delete b");
+
+    incremental_index(&mut indexer).expect("incremental");
+
+    assert_purged(&indexer, LEGACY_B, id, "backslash-only deletion");
+    assert_eq!(file_id(&indexer, LEGACY_B), id);
+    let canonical: i64 = indexer
+        .storage
+        .get_connection()
+        .query_row(
+            "SELECT COUNT(*) FROM project_files WHERE file_path = ?1",
+            [CANONICAL_B],
+            |row| row.get(0),
+        )
+        .expect("count canonical rows");
+    assert_eq!(canonical, 0);
+}
+
+#[test]
+fn legacy_aliases_absent_tombstone_both_raw_rows() {
+    let (repo, _db, mut indexer) = fixture(&[CANONICAL_B]);
+    let canonical_id = file_id(&indexer, CANONICAL_B);
+    let legacy_id = seed_alias(&indexer, CANONICAL_B, LEGACY_B);
+    assert_eq!(dependent_rows(&indexer, CANONICAL_B), 3);
+    assert_eq!(dependent_rows(&indexer, LEGACY_B), 3);
+    std::fs::remove_file(repo.path().join(CANONICAL_B)).expect("delete b");
+
+    incremental_index(&mut indexer).expect("incremental");
+
+    for (raw, id) in [(CANONICAL_B, canonical_id), (LEGACY_B, legacy_id)] {
+        assert_purged(&indexer, raw, id, "absent aliases");
+        assert_eq!(file_id(&indexer, raw), id);
+    }
+}
+
+#[test]
+fn legacy_present_path_preserves_active_rows() {
+    let (_repo, _db, mut indexer) = fixture(&[CANONICAL_B]);
+    rename_stored_path(&indexer, CANONICAL_B, LEGACY_B);
+    assert_incremental_preserves_rows(&mut indexer, &[LEGACY_B]);
+
+    seed_alias(&indexer, LEGACY_B, CANONICAL_B);
+    set_distinct_hash(&indexer, LEGACY_B);
+    assert_incremental_preserves_rows(&mut indexer, &[CANONICAL_B, LEGACY_B]);
+
+    let canonical = "src/nested/d.rs";
+    let first = r"src/nested\d.rs";
+    let second = r"src\nested/d.rs";
+    for (original, added) in [(first, second), (second, first)] {
+        let (repo, _db, mut indexer) = fixture(&[]);
+        write(repo.path(), canonical, &body("d"));
+        incremental_index(&mut indexer).expect("index nested source");
+        rename_stored_path(&indexer, canonical, original);
+        seed_dependents(&indexer, original);
+        seed_alias(&indexer, original, added);
+        set_distinct_hash(&indexer, second);
+        assert_incremental_preserves_rows(&mut indexer, &[first, second]);
+    }
+}
+
+#[test]
+fn legacy_unsupported_enrichment_survives_incremental_deletion() {
+    let (repo, _db, mut indexer) = fixture(&[CANONICAL_B]);
+    let raw = r"src\b.md";
+    rename_stored_path(&indexer, CANONICAL_B, raw);
+    std::fs::remove_file(repo.path().join(CANONICAL_B)).expect("delete b");
+
+    assert_incremental_preserves_rows(&mut indexer, &[raw]);
+}
+
+#[test]
+fn legacy_candidate_changed_after_discovery_is_skipped() {
+    let (repo, db, mut indexer) = fixture(&[CANONICAL_B]);
+    let canonical_id = file_id(&indexer, CANONICAL_B);
+    let legacy_id = seed_alias(&indexer, CANONICAL_B, LEGACY_B);
+    let legacy_rows = rows_of_file(&indexer, legacy_id);
+    std::fs::remove_file(repo.path().join(CANONICAL_B)).expect("delete b");
+    let db_path = db.path().to_path_buf();
+    let updated_at = "changed_after_discovery_0657";
+    let _hook = after_discovery_hook(move || {
+        other_writer(
+            &db_path,
+            &format!(
+                "UPDATE project_files SET last_indexed_at = '{updated_at}' WHERE file_path = '{LEGACY_B}';"
+            ),
+        );
+    });
+
+    incremental_index(&mut indexer).expect("incremental");
+
+    assert_purged(&indexer, CANONICAL_B, canonical_id, "changed alias");
+    assert_eq!(file_id(&indexer, LEGACY_B), legacy_id);
+    assert_eq!(status_of(&indexer, LEGACY_B), "OK");
+    let indexed_at: String = indexer
+        .storage
+        .get_connection()
+        .query_row(
+            "SELECT last_indexed_at FROM project_files WHERE file_path = ?1",
+            [LEGACY_B],
+            |row| row.get(0),
+        )
+        .expect("legacy row timestamp");
+    assert_eq!(indexed_at, updated_at);
+    assert_eq!(rows_of_file(&indexer, legacy_id), legacy_rows);
+}
+
+#[test]
+fn legacy_alias_tombstone_fault_rolls_back_both_rows() {
+    let (repo, _db, mut indexer) = fixture(&[CANONICAL_B]);
+    seed_alias(&indexer, CANONICAL_B, LEGACY_B);
+    let before = dump_tables(&indexer);
+    std::fs::remove_file(repo.path().join(CANONICAL_B)).expect("delete b");
+    install_fault(
+        &indexer,
+        &tombstone_fault(&format!(
+            " AND NEW.file_path = '{LEGACY_B}' AND EXISTS (SELECT 1 FROM main.project_files \
+             WHERE file_path = '{CANONICAL_B}' AND parse_status = 'DELETED')"
+        )),
+    );
+
+    let result = incremental_index(&mut indexer);
+
+    let text = fault_text("legacy alias rollback", &result);
+    assert!(text.contains(FAULT), "expected injected fault, got: {text}");
+    assert_eq!(dump_tables(&indexer), before);
 }
