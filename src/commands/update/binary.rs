@@ -244,16 +244,27 @@ fn execute_engine_cargo(ctx: &BinaryUpdateCtx, engine_root: &Path) -> Result<Str
     }
 
     #[cfg(windows)]
-    let bin_path = if ctx.force_unlock {
-        let (root, destination) = windows_cargo_install_target(&bin_path)?;
-        // Pin Cargo's output before stopping any process. Its configured root
-        // and target can otherwise send the executable to a different path.
-        cmd.arg("--root").arg(root);
-        cmd.args(["--bin", "ledgerful", "--target", "host-tuple"]);
-        crate::platform::process_policy::force_unlock_processes(&destination)?;
-        destination
-    } else {
-        bin_path
+    let (bin_path, _update_lock) = {
+        let destination = if ctx.force_unlock {
+            windows_cargo_install_target(&bin_path)?.1
+        } else {
+            bin_path
+        };
+        let (locked_destination, lock) = windows_release::lock_destination(&destination)?;
+        if ctx.force_unlock {
+            let (root, verified_destination) = windows_cargo_install_target(&locked_destination)?;
+            if verified_destination != destination || locked_destination != destination {
+                return Err(miette!(
+                    "Cargo force-unlock destination changed before locking"
+                ));
+            }
+            // Pin Cargo's output before stopping any process. Its configured root
+            // and target can otherwise send the executable to a different path.
+            cmd.arg("--root").arg(root);
+            cmd.args(["--bin", "ledgerful", "--target", "host-tuple"]);
+            crate::platform::process_policy::force_unlock_processes(&locked_destination)?;
+        }
+        (locked_destination, lock)
     };
 
     let header = format!(
@@ -730,6 +741,29 @@ mod tests {
         fs::write(&portable, b"portable executable").unwrap();
         assert!(windows_cargo_install_target(&portable).is_err());
         assert!(windows_cargo_install_target(Path::new("bin/ledgerful.exe")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cargo_update_honors_the_release_destination_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        engine_fixture(temp.path());
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let dest = bin.join("ledgerful.exe");
+        fs::write(&dest, b"installed executable").unwrap();
+        let (_, release_lock) = windows_release::lock_destination(&dest).unwrap();
+        let mut ctx = release_ctx(temp.path(), &dest, "unused", "unused");
+
+        for force_unlock in [false, true] {
+            ctx.force_unlock = force_unlock;
+            let error = execute_engine_cargo(&ctx, temp.path()).unwrap_err();
+            assert!(error.to_string().contains("update lock"), "{error:?}");
+            assert_eq!(fs::read(&dest).unwrap(), b"installed executable");
+            assert!(!bin.join("ledgerful.old.exe").exists());
+        }
+        drop(release_lock);
+        assert!(windows_release::lock_destination(&dest).is_ok());
     }
 
     fn engine_fixture(root: &Path) {

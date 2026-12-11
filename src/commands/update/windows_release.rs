@@ -15,11 +15,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileRenameInfoEx, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
 };
 
-pub(super) fn replace_dest_bytes(
-    destination: &Path,
-    payload: &[u8],
-    force_unlock: bool,
-) -> Result<Option<PathBuf>> {
+/// Return the destination with a resolved parent and an exclusive lock handle.
+/// Keep the handle through publication or recovery.
+pub(super) fn lock_destination(destination: &Path) -> Result<(PathBuf, File)> {
     let name = destination
         .file_name()
         .ok_or_else(|| miette!("Destination path has no file name"))?;
@@ -30,7 +28,7 @@ pub(super) fn replace_dest_bytes(
     let parent = fs::canonicalize(parent).into_diagnostic()?;
     let dest = parent.join(name);
     let lock = sibling(&parent, name, ".update.lock");
-    let _lock = File::options()
+    let handle = File::options()
         .write(true)
         .access_mode(GENERIC_WRITE | DELETE)
         .create_new(true)
@@ -44,6 +42,21 @@ pub(super) fn replace_dest_bytes(
                 lock.display()
             )
         })?;
+    Ok((dest, handle))
+}
+
+pub(super) fn replace_dest_bytes(
+    destination: &Path,
+    payload: &[u8],
+    force_unlock: bool,
+) -> Result<Option<PathBuf>> {
+    let (dest, _lock) = lock_destination(destination)?;
+    let name = dest
+        .file_name()
+        .ok_or_else(|| miette!("Destination path has no file name"))?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| miette!("Destination path has no parent"))?;
 
     let has_old = match fs::symlink_metadata(&dest) {
         Ok(meta)
@@ -62,7 +75,7 @@ pub(super) fn replace_dest_bytes(
     };
 
     let operation = uuid::Uuid::new_v4().simple().to_string();
-    let stage = sibling(&parent, name, &format!(".{operation}.new"));
+    let stage = sibling(parent, name, &format!(".{operation}.new"));
     let staged = File::options()
         .write(true)
         .access_mode(GENERIC_WRITE | DELETE)
@@ -115,7 +128,7 @@ pub(super) fn replace_dest_bytes(
     }
 
     let backup = release_recovery_path(&dest, name);
-    let backup_stage = sibling(&parent, name, &format!(".{operation}.backup"));
+    let backup_stage = sibling(parent, name, &format!(".{operation}.backup"));
     fs::hard_link(&dest, &backup_stage)
         .into_diagnostic()
         .wrap_err_with(|| {
