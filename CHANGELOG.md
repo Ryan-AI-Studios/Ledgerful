@@ -6,6 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Audit the full Linux release executable and verify it contains the embedded dependency list.
+
+### Changed
+
+- Carry forward the dashboard, embedding, Windows updater, direct installer, and MCP changes documented in the [unpublished v0.2.22 cut](#0222---2026-12-11).
+
 ## [0.2.22] - 2026-12-11
 
 ### Fixed
