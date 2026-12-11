@@ -1,7 +1,7 @@
 //! `update --binary`: Latest archive for release installs; cargo for engine dogfood.
 
 use crate::commands::release::pins::{
-    GITHUB_API_BASE, GITHUB_API_VERSION, GITHUB_OWNER_REPO, parse_release_tag_name,
+    GITHUB_API_BASE, GITHUB_API_VERSION, GITHUB_OWNER_REPO, parse_release_tag_name, parse_ver,
 };
 use crate::platform::is_ledgerful_engine_worktree;
 use crate::util::network::network_disabled_from_env;
@@ -16,6 +16,9 @@ use std::process::Command;
 use std::time::Duration;
 use tracing::info;
 
+#[path = "release_signature.rs"]
+mod release_signature;
+
 #[cfg(windows)]
 #[path = "windows_release.rs"]
 mod windows_release;
@@ -29,6 +32,7 @@ pub(crate) const ARCHIVE_MAC_ARM: &str = "ledgerful-aarch64-apple-darwin.tar.gz"
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SIDECAR_BYTES: u64 = 8 * 1024;
+const MAX_BUNDLE_BYTES: u64 = 64 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 80 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 150 * 1024 * 1024;
 const GITHUB_DOWNLOAD_BASE: &str = "https://github.com";
@@ -40,6 +44,9 @@ pub(crate) enum BinaryUpdateMode {
     EngineCargo { root: PathBuf },
     ReleaseArchive,
 }
+
+#[cfg(test)]
+type TestBundleVerifier = fn(&str, &str, &[u8]) -> Result<()>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct BinaryUpdateCtx {
@@ -53,6 +60,8 @@ pub(crate) struct BinaryUpdateCtx {
     pub layout_root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub target_triple: Option<String>,
+    #[cfg(test)]
+    test_bundle_verifier: Option<TestBundleVerifier>,
 }
 
 impl BinaryUpdateCtx {
@@ -68,6 +77,8 @@ impl BinaryUpdateCtx {
             layout_root: None,
             cwd: None,
             target_triple: None,
+            #[cfg(test)]
+            test_bundle_verifier: None,
         }
     }
 }
@@ -411,6 +422,20 @@ fn execute_release_archive(ctx: &BinaryUpdateCtx) -> Result<String> {
         ));
     }
 
+    let bundle =
+        http_get_bytes(&format!("{archive_url}.bundle"), MAX_BUNDLE_BYTES).map_err(|e| {
+            miette!(
+                "Failed to download {archive}.bundle ({e}). Destination left unchanged.\nSee {}",
+                latest_page_url()
+            )
+        })?;
+    let verify_bundle = release_signature::verify_release_bundle;
+    #[cfg(test)]
+    let verify_bundle = ctx.test_bundle_verifier.unwrap_or(verify_bundle);
+    verify_bundle(&tag, &actual, &bundle).map_err(|error| {
+        miette!("Published release signature verification failed for {archive} ({error}). Destination left unchanged.")
+    })?;
+
     let payload = extract_release_payload(archive, &archive_bytes, &dest)?;
     let recovery = replace_dest_bytes(&dest, &payload, ctx.force_unlock)?;
     let recovery_notice = recovery.map_or_else(String::new, |path| {
@@ -435,21 +460,23 @@ fn release_dry_run(ctx: &BinaryUpdateCtx, archive: &str, display_path: &str) -> 
             let archive_url =
                 format!("{download_base}/{GITHUB_OWNER_REPO}/releases/download/{tag}/{archive}");
             Ok(format!(
-                "{prefix} from GitHub Latest {tag}:\n  {archive_url}\n  {archive_url}.sha256\n"
+                "{prefix} from GitHub Latest {tag}:\n  {archive_url}\n  {archive_url}.sha256\n  {archive_url}.bundle\n"
             ))
         }
-        Err(_) => Ok(format!(
-            "{prefix} from GitHub Latest:\n  {}\n  {}\n  {}.sha256\n  {}\n  {}.sha256\n  {}\n  {}.sha256\n  {}\n  {}.sha256\n",
-            latest_page_url(),
-            ARCHIVE_WINDOWS,
-            ARCHIVE_WINDOWS,
-            ARCHIVE_LINUX,
-            ARCHIVE_LINUX,
-            ARCHIVE_MAC_X64,
-            ARCHIVE_MAC_X64,
-            ARCHIVE_MAC_ARM,
-            ARCHIVE_MAC_ARM
-        )),
+        Err(_) => {
+            let mut plan = format!("{prefix} from GitHub Latest:\n  {}\n", latest_page_url());
+            for archive in [
+                ARCHIVE_WINDOWS,
+                ARCHIVE_LINUX,
+                ARCHIVE_MAC_X64,
+                ARCHIVE_MAC_ARM,
+            ] {
+                plan.push_str(&format!(
+                    "  {archive}\n  {archive}.sha256\n  {archive}.bundle\n"
+                ));
+            }
+            Ok(plan)
+        }
     }
 }
 
@@ -466,7 +493,15 @@ fn fetch_latest_tag(api_base: &str) -> Result<String, String> {
         api_base.trim_end_matches('/')
     );
     let json = github_get_json(&agent, &url)?;
-    parse_release_tag_name(&json).ok_or_else(|| "empty tag_name".to_string())
+    let tag = parse_release_tag_name(&json).ok_or_else(|| "empty tag_name".to_string())?;
+    // The release cut uses numeric X.Y.Z. Require its canonical v-prefixed
+    // form before using the tag in a download URL or certificate URI.
+    if !parse_ver(&tag)
+        .is_some_and(|(major, minor, patch)| tag == format!("v{major}.{minor}.{patch}"))
+    {
+        return Err("expected a canonical vMAJOR.MINOR.PATCH tag_name".to_string());
+    }
+    Ok(tag)
 }
 
 fn github_get_json(agent: &ureq::Agent, url: &str) -> Result<serde_json::Value, String> {
@@ -824,6 +859,7 @@ mod tests {
             layout_root: Some(tmp.to_path_buf()),
             cwd: Some(tmp.to_path_buf()),
             target_triple: Some("x86_64-pc-windows-msvc".to_string()),
+            test_bundle_verifier: None,
         }
     }
 
@@ -838,6 +874,27 @@ mod tests {
                 .body(format!(
                     r#"{{"tag_name":"{tag}","target_commitish":"main"}}"#
                 ));
+        })
+    }
+
+    // Synthetic archives have no release signature. Only the success fixtures
+    // inject this verifier, which still checks the requested tag and digest.
+    fn verify_synthetic_bundle(tag: &str, digest: &str, bundle: &[u8]) -> Result<()> {
+        assert_eq!(tag, "v0.2.12");
+        assert_eq!(bundle, digest.as_bytes());
+        Ok(())
+    }
+
+    fn mock_synthetic_bundle<'a>(
+        server: &'a httpmock::MockServer,
+        archive: &str,
+        digest: &str,
+    ) -> httpmock::Mock<'a> {
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path(format!(
+                "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{archive}.bundle"
+            ));
+            then.status(200).body(digest);
         })
     }
 
@@ -871,6 +928,7 @@ mod tests {
             layout_root: Some(tmp.path().to_path_buf()),
             cwd: Some(tmp.path().to_path_buf()),
             target_triple: None,
+            test_bundle_verifier: None,
         };
         let out = execute_binary_update_impl(&ctx).expect("engine dry-run");
         assert!(
@@ -901,6 +959,7 @@ mod tests {
             layout_root: Some(tmp.path().to_path_buf()),
             cwd: Some(sub),
             target_triple: None,
+            test_bundle_verifier: None,
         };
         assert!(matches!(
             binary_update_mode(tmp.path(), &tmp.path().join("src").join("commands")),
@@ -952,6 +1011,7 @@ mod tests {
             out.contains(&format!("{ARCHIVE_WINDOWS}.sha256")),
             "dry-run must name sidecar URL: {out}"
         );
+        assert!(out.contains(&format!("{ARCHIVE_WINDOWS}.bundle")), "{out}");
         assert!(
             !out.contains("/download/main/"),
             "must not use target_commitish: {out}"
@@ -1095,6 +1155,7 @@ mod tests {
         let api = httpmock::MockServer::start();
         let download = httpmock::MockServer::start();
         let latest = mock_latest(&api, "v0.2.12");
+        let bundle = mock_synthetic_bundle(&download, ARCHIVE_WINDOWS, &hash);
         download.mock(|when, then| {
             when.method(httpmock::Method::GET).path(format!(
                 "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{ARCHIVE_WINDOWS}.sha256"
@@ -1107,11 +1168,13 @@ mod tests {
             ));
             then.status(200).body(zip);
         });
-        let ctx = release_ctx(tmp.path(), &dest, &api.base_url(), &download.base_url());
+        let mut ctx = release_ctx(tmp.path(), &dest, &api.base_url(), &download.base_url());
+        ctx.test_bundle_verifier = Some(verify_synthetic_bundle);
         let out = execute_binary_update_impl(&ctx).expect("live replace");
         assert!(out.contains("v0.2.12"), "{out}");
         assert_eq!(fs::read(&dest).unwrap(), payload);
         latest.assert_calls(1);
+        bundle.assert_calls(1);
     }
 
     #[cfg(any(feature = "export", feature = "web", feature = "sync"))]
@@ -1124,6 +1187,7 @@ mod tests {
         let zip = fixture_zip(b"payload");
         let server = httpmock::MockServer::start();
         let _latest = mock_latest(&server, "v0.2.12");
+        let bundle = mock_synthetic_bundle(&server, ARCHIVE_WINDOWS, "unused");
         server.mock(|when, then| {
             when.method(httpmock::Method::GET).path(format!(
                 "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{ARCHIVE_WINDOWS}.sha256"
@@ -1155,6 +1219,67 @@ mod tests {
         );
         assert_eq!(fs::read(&dest).unwrap(), b"untouched");
         assert!(!sentinel.exists(), "hash mismatch must not invoke cargo");
+        bundle.assert_calls(0);
+    }
+
+    #[test]
+    #[serial(env)]
+    fn update_binary_release_refuses_unverified_bundle_before_extraction() {
+        for (status, body, reason) in [
+            (404, Vec::new(), "HTTP 404"),
+            (200, vec![b' '; MAX_BUNDLE_BYTES as usize + 1], "exceeds"),
+            (200, b"{".to_vec(), "Invalid Sigstore bundle"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dest = tmp.path().join("ledgerful");
+            fs::write(&dest, b"untouched").unwrap();
+            // The checksum matches, but reaching extraction would report a
+            // tar error instead of the expected bundle refusal.
+            let archive = b"not a tar archive";
+            let server = httpmock::MockServer::start();
+            let _latest = mock_latest(&server, "v0.2.12");
+            let prefix = format!("/{GITHUB_OWNER_REPO}/releases/download/v0.2.12/{ARCHIVE_LINUX}");
+            server.mock(|when, then| {
+                when.method(httpmock::Method::GET).path(&prefix);
+                then.status(200).body(archive);
+            });
+            server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("{prefix}.sha256"));
+                then.status(200).body(sha256_hex(archive));
+            });
+            let bundle = server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("{prefix}.bundle"));
+                then.status(status).body(body);
+            });
+            let mut ctx =
+                linux_release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+            ctx.force_unlock = true;
+            let err = execute_binary_update_impl(&ctx).expect_err("unverified bundle");
+            assert!(err.to_string().contains(reason), "{err:?}");
+            assert_eq!(fs::read(&dest).unwrap(), b"untouched");
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+            bundle.assert_calls(1);
+        }
+    }
+
+    #[test]
+    #[serial(env)]
+    fn update_binary_release_rejects_noncanonical_latest_tag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("ledgerful");
+        fs::write(&dest, b"untouched").unwrap();
+        let server = httpmock::MockServer::start();
+        let latest = mock_latest(&server, "v0.2.12%2Fother");
+        let ctx = linux_release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        let error = execute_binary_update_impl(&ctx).expect_err("invalid release tag");
+        assert!(
+            error.to_string().contains("expected a canonical"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"untouched");
+        latest.assert_calls(1);
     }
 
     #[cfg(any(feature = "export", feature = "web", feature = "sync"))]
@@ -1168,6 +1293,7 @@ mod tests {
         let hash = sha256_hex(&zip);
         let server = httpmock::MockServer::start();
         let _latest = mock_latest(&server, "v0.2.12");
+        let bundle = mock_synthetic_bundle(&server, ARCHIVE_WINDOWS, &hash);
         server.mock(|when, then| {
             when.method(httpmock::Method::GET).path(format!(
                 "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{ARCHIVE_WINDOWS}.sha256"
@@ -1186,10 +1312,12 @@ mod tests {
             "LEDGERFUL_TEST_CARGO_COMMAND",
             stub.to_str().expect("utf8 stub"),
         );
-        let ctx = release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        let mut ctx = release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        ctx.test_bundle_verifier = Some(verify_synthetic_bundle);
         execute_binary_update_impl(&ctx).expect("release path");
         assert!(!sentinel.exists(), "release path must not invoke cargo");
         assert_eq!(fs::read(&dest).unwrap(), b"new-exe");
+        bundle.assert_calls(1);
     }
 
     #[test]
@@ -1315,6 +1443,7 @@ mod tests {
         let api = httpmock::MockServer::start();
         let download = httpmock::MockServer::start();
         let latest = mock_latest(&api, "v0.2.12");
+        let bundle = mock_synthetic_bundle(&download, ARCHIVE_LINUX, &hash);
         download.mock(|when, then| {
             when.method(httpmock::Method::GET).path(format!(
                 "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{ARCHIVE_LINUX}.sha256"
@@ -1327,11 +1456,13 @@ mod tests {
             ));
             then.status(200).body(tarball);
         });
-        let ctx = linux_release_ctx(tmp.path(), &dest, &api.base_url(), &download.base_url());
+        let mut ctx = linux_release_ctx(tmp.path(), &dest, &api.base_url(), &download.base_url());
+        ctx.test_bundle_verifier = Some(verify_synthetic_bundle);
         let out = execute_binary_update_impl(&ctx).expect("unix extract with extras");
         assert!(out.contains("v0.2.12"), "{out}");
         assert_eq!(fs::read(&dest).unwrap(), payload);
         latest.assert_calls(1);
+        bundle.assert_calls(1);
     }
 
     #[test]
