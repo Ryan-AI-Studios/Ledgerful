@@ -4,7 +4,7 @@
 # and never checks out or executes PR code.
 #
 # Pin: Ryan-AI-Studios/ledgerful-action@d7afeda5f3e1022065f42a52810ed8a93e1cac4f
-# (Action PR #30 squash-merge SHA).
+# (Action PR #32 squash-merge SHA).
 # Engine binary: v0.2.14 + published Linux gnu sidecar.
 # Never reintroduce inline `./action`.
 
