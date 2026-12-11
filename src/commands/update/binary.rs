@@ -353,10 +353,7 @@ fn execute_release_archive(ctx: &BinaryUpdateCtx) -> Result<String> {
     }
 
     let payload = extract_release_payload(archive, &archive_bytes, &dest)?;
-    if ctx.force_unlock {
-        crate::platform::process_policy::force_unlock_processes(&dest)?;
-    }
-    let recovery = replace_dest_bytes(&dest, &payload)?;
+    let recovery = replace_dest_bytes(&dest, &payload, ctx.force_unlock)?;
     let recovery_notice = recovery.map_or_else(String::new, |path| {
         format!("Previous executable saved at {}.\n", path.display())
     });
@@ -597,7 +594,9 @@ fn extract_unix_tarball_with_cap(
     ))
 }
 
-fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<PathBuf>> {
+fn replace_dest_bytes(dest: &Path, payload: &[u8], force_unlock: bool) -> Result<Option<PathBuf>> {
+    #[cfg(not(windows))]
+    let _ = force_unlock;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -612,7 +611,7 @@ fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<PathBuf>> {
     }
     #[cfg(windows)]
     {
-        windows_release::replace_dest_bytes(dest, payload)
+        windows_release::replace_dest_bytes(dest, payload, force_unlock)
     }
     #[cfg(not(any(unix, windows)))]
     {
