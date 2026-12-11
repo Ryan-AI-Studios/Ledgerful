@@ -1284,6 +1284,117 @@ mod tests {
 
     #[cfg(any(feature = "export", feature = "web", feature = "sync"))]
     #[test]
+    #[ignore = "requires separately staged v0.2.21 native and alternate signed archive fixtures"]
+    #[serial(env)]
+    fn update_binary_release_installs_native_and_refuses_cross_target_signed_archive() {
+        fn fixture(path: &Path, limit: u64) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            fs::File::open(path)
+                .unwrap()
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert!(!bytes.is_empty() && bytes.len() as u64 <= limit);
+            bytes
+        }
+
+        fn run_update(
+            work: &Path,
+            dest: &Path,
+            asset: &str,
+            archive: Vec<u8>,
+            signature: Vec<u8>,
+        ) -> Result<String> {
+            let server = httpmock::MockServer::start();
+            let latest = mock_latest(&server, "v0.2.21");
+            let asset_path = format!("/{GITHUB_OWNER_REPO}/releases/download/v0.2.21/{asset}");
+            let digest = sha256_hex(&archive);
+            let sidecar = server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("{asset_path}.sha256"));
+                then.status(200).body(format!("{digest}  {asset}\n"));
+            });
+            let download = server.mock(|when, then| {
+                when.method(httpmock::Method::GET).path(&asset_path);
+                then.status(200).body(archive);
+            });
+            let bundle = server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("{asset_path}.bundle"));
+                then.status(200).body(signature);
+            });
+            let mut ctx = release_ctx(work, dest, &server.base_url(), &server.base_url());
+            ctx.target_triple = None;
+            let result = execute_binary_update_impl(&ctx);
+            latest.assert_calls(1);
+            sidecar.assert_calls(1);
+            download.assert_calls(1);
+            bundle.assert_calls(1);
+            result
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join(if cfg!(windows) {
+            "ledgerful.exe"
+        } else {
+            "ledgerful"
+        });
+        fs::write(&dest, b"previous installed bytes").unwrap();
+        let native =
+            archive_name_for_triple(host_target_triple()).expect("supported native target");
+        let native_path = PathBuf::from(env::var_os("LEDGERFUL_TEST_RELEASE_ARCHIVE").unwrap());
+        let native_bundle = PathBuf::from(env::var_os("LEDGERFUL_TEST_RELEASE_BUNDLE").unwrap());
+        let payload_digest = env::var("LEDGERFUL_TEST_RELEASE_PAYLOAD_SHA256").unwrap();
+        assert_eq!(
+            native_path.file_name().and_then(std::ffi::OsStr::to_str),
+            Some(native)
+        );
+        let out = run_update(
+            tmp.path(),
+            &dest,
+            native,
+            fixture(&native_path, MAX_ARCHIVE_BYTES),
+            fixture(&native_bundle, MAX_BUNDLE_BYTES),
+        )
+        .expect("install the native signed fixture through the release route");
+        assert!(out.contains("v0.2.21"), "{out}");
+        assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), payload_digest);
+
+        let alternate =
+            PathBuf::from(env::var_os("LEDGERFUL_TEST_ALTERNATE_RELEASE_ARCHIVE").unwrap());
+        let alternate_bundle =
+            PathBuf::from(env::var_os("LEDGERFUL_TEST_ALTERNATE_RELEASE_BUNDLE").unwrap());
+        let alternate_name = alternate
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap();
+        assert!([ARCHIVE_LINUX, ARCHIVE_MAC_X64, ARCHIVE_MAC_ARM].contains(&alternate_name));
+        assert_ne!(native, alternate_name);
+        // Keep the alternate's byte-for-byte signed pair, including its real
+        // digest, but serve it from the native asset URL. The signer check
+        // succeeds, then native archive structure must prevent replacement.
+        let err = run_update(
+            tmp.path(),
+            &dest,
+            native,
+            fixture(&alternate, MAX_ARCHIVE_BYTES),
+            fixture(&alternate_bundle, MAX_BUNDLE_BYTES),
+        )
+        .expect_err("reject a validly signed archive for another target");
+        let expected = if native == ARCHIVE_WINDOWS {
+            "Failed to open Latest zip".to_string()
+        } else {
+            format!(
+                "Latest tarball is missing {}",
+                unix_tar_member(native.strip_suffix(".tar.gz").unwrap())
+            )
+        };
+        assert!(err.to_string().contains(&expected), "{err:?}");
+        assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), payload_digest);
+    }
+
+    #[cfg(any(feature = "export", feature = "web", feature = "sync"))]
+    #[test]
     #[serial(env)]
     fn update_binary_release_does_not_call_cargo() {
         let tmp = tempfile::tempdir().unwrap();
