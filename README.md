@@ -77,6 +77,8 @@ Verification passed
 
 ## Install
 
+The direct Windows, macOS, and Linux scripts require stable [Cosign v3.1.3 or newer](https://docs.sigstore.dev/cosign/system_config/installation/) on `PATH` from a trusted installation channel.
+
 **Windows** (PowerShell):
 ```powershell
 iwr https://raw.githubusercontent.com/Ryan-AI-Studios/Ledgerful/main/install/install.ps1 -UseB | iex

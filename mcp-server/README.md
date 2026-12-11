@@ -96,17 +96,28 @@ The tool table is cross-checked against `src/commands/mcp/manifest.rs`.
 
 | Variable | Purpose |
 |---|---|
-| `LEDGERFUL_MCP_BIN_OVERRIDE` | Use a local Ledgerful/Ledgerful binary instead of downloading a release asset. Useful for CI and development. |
+| `LEDGERFUL_MCP_BIN_OVERRIDE` | Use a trusted local Ledgerful binary instead of downloading a release asset. Useful for CI and development. |
 | `LEDGERFUL_MCP_CACHE_DIR` | Override the binary cache directory. |
-| `LEDGERFUL_MCP_RELEASE_TAG` | Download from a specific GitHub release tag instead of `latest`. |
-| `LEDGERFUL_MCP_RELEASE_BASE_URL` | Override the complete GitHub release asset base URL. |
+| `LEDGERFUL_MCP_RELEASE_TAG` | Select a different engine release tag. An alternate tag requires `LEDGERFUL_MCP_RELEASE_SHA256`. |
+| `LEDGERFUL_MCP_RELEASE_SHA256` | Trusted SHA-256 for the selected alternate tag's archive on this platform. Obtain it independently of the download mirror. |
+| `LEDGERFUL_MCP_RELEASE_BASE_URL` | Use a mirror for the archive bytes. The same digest checks apply. |
 | `LEDGERFUL_MCP_SKIP_DOWNLOAD=1` | Skip the best-effort postinstall download. First run will still need a binary or override. |
+
+The published npm tarball carries verified archive digests for the default
+engine tag. The installer checks the digest before extraction and does not use
+a mirror's checksum file. Source checkouts need a trusted local binary override
+or an alternate release tag with its trusted digest.
+
+Cache entries are isolated by wrapper version, engine tag, target and archive
+digest. The wrapper checks the executable against the local verification receipt
+before reuse. Keep the cache directory writable only by users you trust.
 
 ## Troubleshooting
 
 - Unsupported platform: the loader supports `linux:x64`, `win32:x64`,
   `darwin:x64`, and `darwin:arm64`.
-- Download failure: check that the GitHub release has the expected archive and
-  adjacent `.sha256` file, or set `LEDGERFUL_MCP_BIN_OVERRIDE`.
-- Checksum mismatch: the loader refuses to execute the downloaded archive. Clear
-  the cache and verify the release asset was not replaced.
+- Download failure: check that the release or mirror has the expected archive, or
+  set `LEDGERFUL_MCP_BIN_OVERRIDE` to a trusted local executable.
+- Checksum mismatch: verify that the archive matches the packaged or explicitly
+  trusted digest. A different mirror cannot authorize different bytes.
+- Invalid verified cache: remove the cache entry named in the error and retry.

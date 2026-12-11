@@ -12,6 +12,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Validate embedding response identity, count, and vector dimensions before indexing. Preserve character boundaries in long input and respect embedding-only endpoint configuration.
 - Stage complete Windows release updates before replacing the installed executable and retain the previous executable for recovery. Force-unlock checks the exact running installation and serializes replacement.
 - Verify the downloaded update's Sigstore bundle against the Ledgerful release workflow and requested tag before extraction or replacement.
+- Require stable Cosign v3.1.3 or newer for direct archive installs. Verify the tag-specific release signer before extraction and make source builds an explicit choice.
+- Verify MCP engine downloads against packaged platform pins. Custom tags require a trusted SHA-256. GitHub Releases and npm publish the verified wrapper tarball.
 - Require a per-run capability and the advertised loopback origin before the visualizer sends graph data. Create public export keys with private permissions from the outset.
 - Bound command capture after the direct child exits and report effective usage consent in the dashboard.
 - Run the packaging tests for packaging-only pull requests and use the workspace Rust version for release builds.
