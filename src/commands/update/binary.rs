@@ -230,14 +230,14 @@ fn execute_engine_cargo(ctx: &BinaryUpdateCtx, engine_root: &Path) -> Result<Str
         ));
     }
 
-    if ctx.force_unlock {
-        crate::platform::process_policy::force_unlock_processes()?;
-    }
-
     if fs::metadata(engine_root.join("Cargo.toml")).is_err() {
         return Err(miette!(
             "Engine cargo update requires Cargo.toml in the resolved engine worktree."
         ));
+    }
+
+    if ctx.force_unlock {
+        crate::platform::process_policy::force_unlock_processes(&bin_path)?;
     }
 
     let header = format!(
@@ -298,10 +298,6 @@ fn execute_release_archive(ctx: &BinaryUpdateCtx) -> Result<String> {
         return release_dry_run(ctx, archive, &display_path);
     }
 
-    if ctx.force_unlock {
-        crate::platform::process_policy::force_unlock_processes()?;
-    }
-
     if network_disabled_from_env() {
         return Err(miette!(
             "Network disabled (LEDGERFUL_NO_NETWORK). Cannot download Latest.\nSee {}",
@@ -357,6 +353,9 @@ fn execute_release_archive(ctx: &BinaryUpdateCtx) -> Result<String> {
     }
 
     let payload = extract_release_payload(archive, &archive_bytes, &dest)?;
+    if ctx.force_unlock {
+        crate::platform::process_policy::force_unlock_processes(&dest)?;
+    }
     let recovery = replace_dest_bytes(&dest, &payload)?;
     let recovery_notice = recovery.map_or_else(String::new, |path| {
         format!("Previous executable saved at {}.\n", path.display())
@@ -1042,7 +1041,10 @@ mod tests {
             "LEDGERFUL_TEST_CARGO_COMMAND",
             stub.to_str().expect("utf8 stub"),
         );
-        let ctx = release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        let mut ctx = release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        // Windows force-unlock rejects this foreign destination. The archive
+        // error must still be reported because no unlock should be attempted.
+        ctx.force_unlock = true;
         let err = execute_binary_update_impl(&ctx).expect_err("mismatch");
         let msg = format!("{err:?}");
         assert!(
