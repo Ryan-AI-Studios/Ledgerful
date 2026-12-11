@@ -1,0 +1,182 @@
+name: Proof of MCP engine trust and artifact custody
+
+on:
+  push:
+    branches: [proof/mcp-engine-trust-native]
+
+permissions:
+  contents: read
+
+env:
+  PROOF_DIR: .github/proofs/mcp-engine-trust
+  TAG: v0.2.21
+  RELEASE_BASE: https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.21
+  ROOT_SOURCE: https://raw.githubusercontent.com/sigstore/sigstore-rust/a8e4012003b7a8eb0de0f82ee6cf085723b1875f/crates/sigstore-trust-root/src/trusted_root.json
+  ROOT_SHA256: 6494e21ea73fa7ee769f85f57d5a3e6a08725eae1e38c755fc3517c9e6bc0b66
+  WRAPPER_TREE: 25368e89d9c505f827c3ec5d4d8a562997d76ec1
+  CUSTODY_BLOB: 6cb371d285414beed8636bb269a25a8109fb190c
+
+jobs:
+  produce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      approved_id: ${{ steps.approved.outputs.artifact-id }}
+      decoy_id: ${{ steps.decoy.outputs.artifact-id }}
+      pins_id: ${{ steps.pins.outputs.artifact-id }}
+      wrapper_file: ${{ steps.pack.outputs.wrapper_file }}
+      wrapper_version: ${{ steps.pack.outputs.wrapper_version }}
+      wrapper_sha256: ${{ steps.pack.outputs.wrapper_sha256 }}
+      wrapper_integrity: ${{ steps.pack.outputs.wrapper_integrity }}
+      pins_sha256: ${{ steps.pack.outputs.pins_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.3
+      - name: Pack candidate pins and verify the exact tarball against signed archive pins
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD:mcp-server)" = "$WRAPPER_TREE"
+          test "$(git rev-parse HEAD:scripts/mcp-release-custody.cjs)" = "$CUSTODY_BLOB"
+          test -z "$(git status --porcelain -- mcp-server scripts/mcp-release-custody.cjs)"
+          work="$(mktemp -d "$RUNNER_TEMP/mcp-engine-trust.XXXXXXXX")"
+          mkdir "$work/inputs" "$work/decoy"
+          expected_pins="$PROOF_DIR/expected-pins.json"
+          mapfile -t names < <(jq -r '.archives | keys[]' "$expected_pins")
+          test "${#names[@]}" -eq 4
+          download() {
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --max-time 90 --max-filesize "$3" --retry 2 "$1" --output "$2"
+          }
+          for name in "${names[@]}"; do
+            download "$RELEASE_BASE/$name" "$work/inputs/$name" 83886080
+            download "$RELEASE_BASE/$name.sha256" "$work/inputs/$name.sha256" 8192
+          done
+          node scripts/mcp-release-custody.cjs candidate "$work/inputs" "$TAG" "$work/candidate.json"
+          npm_cli="$(readlink -f "$(command -v npm)")"
+          test "$(basename "$npm_cli")" = npm-cli.js
+          node scripts/mcp-release-custody.cjs pack mcp-server "$work/candidate.json" "$work/packed" "$npm_cli"
+          for name in "${names[@]}"; do
+            download "$RELEASE_BASE/$name.bundle" "$work/inputs/$name.bundle" 65536
+          done
+          download "$ROOT_SOURCE" "$work/trusted_root.json" 65536
+          printf '%s  %s\n' "$ROOT_SHA256" "$work/trusted_root.json" | sha256sum --check
+          node scripts/mcp-release-custody.cjs prepare "$work/inputs" "$TAG" "$(command -v cosign)" \
+            "$work/trusted_root.json" "$work/pins.json"
+          cmp "$expected_pins" "$work/pins.json"
+          receipt="$work/packed/receipt.json"
+          filename="$(jq -er '.file | select(test("^ledgerful-mcp-server-[0-9]+\\.[0-9]+\\.[0-9]+\\.tgz$"))' "$receipt")"
+          node scripts/mcp-release-custody.cjs simulate "$work/packed/$filename" "$work/pins.json" \
+            "$receipt" "$work/approved"
+          approved="$work/approved/$filename"
+          cp "$approved" "$work/decoy/$filename"
+          printf 'altered transfer' >> "$work/decoy/$filename"
+          integrity="sha512-$(openssl dgst -sha512 -binary "$approved" | openssl base64 -A)"
+          {
+            jq -r '"wrapper_file=\(.file)\nwrapper_version=\(.version)\nwrapper_sha256=\(.sha256)\npins_sha256=\(.pinsSha256)"' "$receipt"
+            printf 'wrapper_integrity=%s\n' "$integrity"
+            printf 'approved_path=%s\ndecoy_path=%s\npins_path=%s\n' "$approved" "$work/decoy/$filename" "$work/pins.json"
+          } >> "$GITHUB_OUTPUT"
+      - id: approved
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: approved-mcp-package
+          path: ${{ steps.pack.outputs.approved_path }}
+          if-no-files-found: error
+          retention-days: 3
+      - id: decoy
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: altered-mcp-package
+          path: ${{ steps.pack.outputs.decoy_path }}
+          if-no-files-found: error
+          retention-days: 3
+      - id: pins
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-mcp-pins
+          path: ${{ steps.pack.outputs.pins_path }}
+          if-no-files-found: error
+          retention-days: 3
+
+  native:
+    needs: produce
+    name: Native MCP (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux:x64
+          - runner: windows-2025
+            target: win32:x64
+          - runner: macos-15-intel
+            target: darwin:x64
+          - runner: macos-15
+            target: darwin:arm64
+    env:
+      APPROVED_ID: ${{ needs.produce.outputs.approved_id }}
+      DECOY_ID: ${{ needs.produce.outputs.decoy_id }}
+      PINS_ID: ${{ needs.produce.outputs.pins_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 18.18.0
+          package-manager-cache: false
+      - name: Reject an empty artifact selector before any artifact download
+        shell: bash
+        run: |
+          set -euo pipefail
+          valid_ids() {
+            local id
+            for id in "$@"; do
+              [[ "$id" =~ ^[1-9][0-9]*$ ]] || return 1
+            done
+          }
+          if valid_ids "$APPROVED_ID" "" || valid_ids "$APPROVED_ID" invalid || valid_ids "$APPROVED_ID" 0; then
+            exit 1
+          fi
+          valid_ids "$APPROVED_ID" "$DECOY_ID" "$PINS_ID"
+          test "$APPROVED_ID" != "$DECOY_ID"
+          test "$APPROVED_ID" != "$PINS_ID"
+          test "$PINS_ID" != "$DECOY_ID"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.produce.outputs.approved_id }}
+          path: ${{ runner.temp }}/approved-package
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.produce.outputs.decoy_id }}
+          path: ${{ runner.temp }}/decoy-package
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.produce.outputs.pins_id }}
+          path: ${{ runner.temp }}/approved-pins
+      - name: Verify artifact custody and exercise the packaged native installer
+        shell: bash
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+          WRAPPER_FILE: ${{ needs.produce.outputs.wrapper_file }}
+          WRAPPER_VERSION: ${{ needs.produce.outputs.wrapper_version }}
+          WRAPPER_SHA: ${{ needs.produce.outputs.wrapper_sha256 }}
+          WRAPPER_INTEGRITY: ${{ needs.produce.outputs.wrapper_integrity }}
+          PINS_SHA: ${{ needs.produce.outputs.pins_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = v18.18.0
+          node "$PROOF_DIR/native.cjs"
