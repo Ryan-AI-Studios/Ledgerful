@@ -1,7 +1,7 @@
 use crate::config::model::LocalModelConfig;
 use crate::embed::client::{embed_long_text, is_embedding_backend_configured};
-use crate::embed::similarity::pairwise_cosine;
-use crate::embed::storage::load_candidates;
+use crate::embed::similarity::{cosine_sim, pairwise_cosine};
+use crate::embed::storage::{content_hash, decode_vector, load_candidates};
 use crate::impact::packet::StalenessTier;
 use chrono::NaiveDate;
 use rusqlite::Connection;
@@ -434,49 +434,24 @@ pub fn retrieve_top_k(
     if k == 0 {
         return Ok(Vec::new());
     }
+    // Over-fetch up to three times the requested size for the reranker.
+    let limit = k.saturating_mul(3);
+    if entity_type == "doc_chunk" {
+        return retrieve_doc_chunks(conn, query_vec, model_name, limit);
+    }
 
     let candidates = load_candidates(conn, entity_type, model_name)?;
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let scores = pairwise_cosine(query_vec, &candidates);
-
-    // Over-fetch: top k*3 for reranker
-    let overfetch = (k * 3).min(scores.len());
-    let top_scores: Vec<_> = scores.into_iter().take(overfetch).collect();
-
-    let mut results = Vec::with_capacity(top_scores.len());
-    for (entity_id, similarity) in top_scores {
-        if entity_type == "doc_chunk" {
-            if let Ok(Some((content, heading, file_path))) = resolve_doc_chunk(conn, &entity_id) {
-                results.push(RetrievedChunk {
-                    entity_id,
-                    similarity,
-                    content,
-                    heading,
-                    file_path,
-                });
-            }
-        } else {
-            results.push(RetrievedChunk {
-                entity_id,
-                similarity,
-                content: String::new(),
-                heading: None,
-                file_path: String::new(),
-            });
-        }
-    }
-
-    results.sort_unstable_by(|a, b| {
-        b.similarity
-            .partial_cmp(&a.similarity)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.entity_id.cmp(&b.entity_id))
-    });
-
-    Ok(results)
+    Ok(pairwise_cosine(query_vec, &candidates)
+        .into_iter()
+        .take(limit)
+        .map(|(entity_id, similarity)| RetrievedChunk {
+            entity_id,
+            similarity,
+            content: String::new(),
+            heading: None,
+            file_path: String::new(),
+        })
+        .collect())
 }
 
 /// Compute the staleness (age in days) of an ADR file.
@@ -586,33 +561,75 @@ pub fn compute_staleness_tier(days: u32, threshold_days: u32) -> Option<Stalenes
     }
 }
 
-fn resolve_doc_chunk(
+fn retrieve_doc_chunks(
     conn: &Connection,
-    entity_id: &str,
-) -> Result<Option<(String, Option<String>, String)>, String> {
-    let (file_path, chunk_index) = entity_id
-        .rsplit_once("::")
-        .ok_or_else(|| format!("Invalid entity_id format: {entity_id}"))?;
+    query_vec: &[f32],
+    model_name: &str,
+    limit: usize,
+) -> Result<Vec<RetrievedChunk>, String> {
+    let mut scores: Vec<(String, f32, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT entity_id, vector, content_hash FROM embeddings
+                 WHERE entity_type = 'doc_chunk' AND model_name = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([model_name]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let vector: Vec<u8> = row.get(1).map_err(|e| e.to_string())?;
+            if let Ok(similarity) = cosine_sim(query_vec, &decode_vector(&vector)?) {
+                let entity_id = row.get(0).map_err(|e| e.to_string())?;
+                let hash = row.get(2).map_err(|e| e.to_string())?;
+                scores.push((entity_id, similarity, hash));
+            }
+        }
+    }
+    if scores.is_empty() {
+        return Ok(Vec::new());
+    }
+    scores.sort_unstable_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
-    let chunk_index: i64 = chunk_index
-        .parse::<i64>()
-        .map_err(|_| format!("Invalid chunk_index in entity_id: {entity_id}"))?;
-
-    let row: Option<(String, Option<String>, String)> = conn
-        .query_row(
+    let mut stmt = conn
+        .prepare(
             "SELECT content, heading, file_path FROM doc_chunks WHERE file_path = ?1 AND chunk_index = ?2",
-            rusqlite::params![file_path, chunk_index],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                ))
-            },
         )
-        .ok();
-
-    Ok(row)
+        .map_err(|e| e.to_string())?;
+    let mut results = Vec::new();
+    for (entity_id, similarity, hash) in scores {
+        let Some((file_path, chunk_index)) = entity_id.rsplit_once("::") else {
+            continue;
+        };
+        let Ok(chunk_index) = chunk_index.parse::<i64>() else {
+            continue;
+        };
+        let row = stmt.query_row(rusqlite::params![file_path, chunk_index], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        });
+        let Ok((content, heading, file_path)) = row else {
+            continue;
+        };
+        // Compare to the hash read alongside the scored vector. The chunk
+        // may have changed or disappeared since ranking.
+        if content_hash(&content) != hash {
+            continue;
+        }
+        results.push(RetrievedChunk {
+            entity_id,
+            similarity,
+            content,
+            heading,
+            file_path,
+        });
+        if results.len() == limit {
+            break;
+        }
+    }
+    Ok(results)
 }
 
 pub fn query_docs(
@@ -684,24 +701,30 @@ mod tests {
 
         // Insert embeddings with known similarity profile
         // Query: [1.0, 0.0, 0.0] — closer to vectors with high first component
-        let store_embedding = |entity_id: &str, vec: Vec<f32>| {
-            let blob: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
-            conn.execute(
-                "INSERT INTO embeddings (entity_type, entity_id, content_hash, model_name, dimensions, vector) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![
-                    "doc_chunk",
-                    entity_id,
-                    format!("hash-{entity_id}"),
-                    "test-model",
-                    3_i64,
-                    blob,
-                ],
-            ).unwrap();
+        let store_embedding = |path: &str, content: &str, vector: &[f32]| {
+            crate::embed::storage::upsert_embedding(
+                &conn,
+                "doc_chunk",
+                &format!("{path}::0"),
+                content,
+                "test-model",
+                vector,
+                3,
+            )
+            .unwrap();
         };
 
-        store_embedding("docs/a.md::0", vec![0.9_f32, 0.1, 0.1]); // High similarity
-        store_embedding("docs/b.md::0", vec![0.5, 0.5, 0.5]); // Medium
-        store_embedding("docs/c.md::0", vec![0.1, 0.9, 0.0]); // Low
+        store_embedding(
+            "docs/a.md",
+            "some content about getting started",
+            &[0.9, 0.1, 0.1],
+        );
+        store_embedding(
+            "docs/b.md",
+            "api endpoint definition here",
+            &[0.5, 0.5, 0.5],
+        );
+        store_embedding("docs/c.md", "test framework and runners", &[0.1, 0.9, 0.0]);
 
         let query = vec![1.0_f32, 0.0, 0.0];
         let results = retrieve_top_k(&conn, &query, "doc_chunk", "test-model", 3).unwrap();
@@ -729,23 +752,38 @@ mod tests {
     fn retrieve_top_k_overfetches_for_reranker() {
         let conn = setup_db();
 
-        // Insert 5 chunks + embeddings
+        // Insert 5 chunks and embeddings, including 3 old-model vectors with stale content.
         for i in 0..5 {
+            let content = format!("content {i}");
             conn.execute(
                 "INSERT INTO doc_chunks (file_path, chunk_index, heading, content, token_count) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![format!("docs/{i}.md"), 0_i64, format!("H{i}"), format!("content {i}"), 10_i64],
+                rusqlite::params![format!("docs/{i}.md"), 0_i64, format!("H{i}"), content, 10_i64],
             ).unwrap();
 
             let entity_id = format!("docs/{i}.md::0");
             let val = 1.0 - (i as f32 * 0.15);
-            let blob: Vec<u8> = [val, 0.1_f32, 0.1]
-                .iter()
-                .flat_map(|f| f.to_le_bytes())
-                .collect();
-            conn.execute(
-                "INSERT INTO embeddings (entity_type, entity_id, content_hash, model_name, dimensions, vector) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params!["doc_chunk", &entity_id, format!("hash-{i}"), "test-model", 3_i64, blob],
-            ).unwrap();
+            let vector = [val, 0.1, 0.1];
+            crate::embed::storage::upsert_embedding(
+                &conn,
+                "doc_chunk",
+                &entity_id,
+                &content,
+                "test-model",
+                &vector,
+                3,
+            )
+            .unwrap();
+            let old_content = if i < 3 { "prior content" } else { &content };
+            crate::embed::storage::upsert_embedding(
+                &conn,
+                "doc_chunk",
+                &entity_id,
+                old_content,
+                "old-model",
+                &vector,
+                3,
+            )
+            .unwrap();
         }
 
         let query = vec![1.0_f32, 0.0, 0.0];
@@ -754,6 +792,19 @@ mod tests {
         // k=2, overfetch = 6 or min(6,5)=5. Returns all 5 sorted.
         assert_eq!(results.len(), 5);
         assert!(results[0].similarity >= results[1].similarity);
+        let limited = retrieve_top_k(&conn, &query, "doc_chunk", "test-model", 1).unwrap();
+        let ids: Vec<_> = limited
+            .iter()
+            .map(|result| result.entity_id.as_str())
+            .collect();
+        assert_eq!(ids, ["docs/0.md::0", "docs/1.md::0", "docs/2.md::0"]);
+
+        let switched = retrieve_top_k(&conn, &query, "doc_chunk", "old-model", 1).unwrap();
+        let ids: Vec<_> = switched
+            .iter()
+            .map(|result| result.entity_id.as_str())
+            .collect();
+        assert_eq!(ids, ["docs/3.md::0", "docs/4.md::0"]);
     }
 
     #[test]

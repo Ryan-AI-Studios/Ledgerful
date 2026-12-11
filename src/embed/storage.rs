@@ -4,6 +4,17 @@ pub fn content_hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
+pub(crate) fn decode_vector(blob: &[u8]) -> Result<Vec<f32>, String> {
+    let (floats, remainder) = blob.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err("Corrupt vector blob: length not a multiple of 4".to_string());
+    }
+    Ok(floats
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect())
+}
+
 pub fn upsert_embedding(
     conn: &Connection,
     entity_type: &str,
@@ -82,21 +93,7 @@ pub fn load_embedding(
         )
         .ok();
 
-    match vector_blob {
-        Some(blob) => {
-            if blob.len() % 4 != 0 {
-                return Err("Corrupt vector blob: length not a multiple of 4".to_string());
-            }
-            let floats: Vec<f32> = blob
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| f32::from_le_bytes(*chunk))
-                .collect();
-            Ok(Some(floats))
-        }
-        None => Ok(None),
-    }
+    vector_blob.as_deref().map(decode_vector).transpose()
 }
 
 pub fn embedding_count(conn: &Connection) -> Result<usize, String> {
@@ -128,16 +125,7 @@ pub fn load_candidates(
     let mut candidates = Vec::new();
     for row in rows {
         let (entity_id, blob) = row.map_err(|e| e.to_string())?;
-        if blob.len() % 4 != 0 {
-            return Err("Corrupt vector blob: length not a multiple of 4".to_string());
-        }
-        let floats: Vec<f32> = blob
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect();
-        candidates.push((entity_id, floats));
+        candidates.push((entity_id, decode_vector(&blob)?));
     }
 
     Ok(candidates)

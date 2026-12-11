@@ -2,7 +2,7 @@ use crate::config::model::Config;
 use crate::docs::chunker::{DocChunk, chunk_markdown};
 use crate::docs::crawler::crawl_docs;
 use crate::embed::client::is_embedding_backend_configured;
-use crate::embed::embed_and_store;
+use crate::embed::{embed_and_store, storage::content_hash};
 use camino::Utf8Path;
 use rusqlite::Connection;
 use std::collections::HashSet;
@@ -70,6 +70,11 @@ pub fn run_docs_index(
             if embed_enabled {
                 embed_and_store(embed_config, &tx, "doc_chunk", &entity_id, &chunk.content)?;
             }
+            tx.execute(
+                "DELETE FROM embeddings WHERE entity_type = 'doc_chunk' AND entity_id = ?1 AND content_hash != ?2",
+                rusqlite::params![entity_id, chunk_content_hash],
+            )
+            .map_err(|e| e.to_string())?;
             if existing.is_some() {
                 update_chunk(&tx, chunk, &chunk_content_hash)?;
                 chunks_updated += 1;
@@ -90,10 +95,6 @@ pub fn run_docs_index(
         chunks_updated,
         chunks_deleted,
     })
-}
-
-fn content_hash(text: &str) -> String {
-    blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
 fn get_existing_chunk_hash(
@@ -311,6 +312,8 @@ mod tests {
             crate::embed::storage::embedding_count(&conn).unwrap(),
             warm.chunks_new
         );
+        let previous_model = config.local_model.embedding_model.clone();
+        config.local_model.embedding_model = "switched-test-model".to_string();
 
         fs::write(
             &path,
@@ -330,9 +333,79 @@ mod tests {
             })
             .unwrap();
         assert!(previous.contains("Original document context."));
+        assert_eq!(
+            crate::embed::storage::load_candidates(&conn, "doc_chunk", &previous_model)
+                .unwrap()
+                .len(),
+            warm.chunks_new
+        );
         config.local_model.embedding_url = Some(valid.base_url());
         let retried = run_docs_index(&config, root, &conn).unwrap();
         assert!(retried.chunks_updated > 0);
+        assert!(
+            crate::embed::storage::load_candidates(&conn, "doc_chunk", &previous_model)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            crate::embed::storage::load_candidates(&conn, "doc_chunk", "switched-test-model")
+                .unwrap()
+                .len(),
+            retried.chunks_updated
+        );
+    }
+
+    #[test]
+    fn changed_chunk_invalidates_all_stale_models_with_embeddings_disabled() {
+        use crate::embed::storage::{load_embedding, upsert_embedding};
+
+        let tmp = tempdir().unwrap();
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        let config = make_config(DocsConfig {
+            include: vec!["docs/".to_string()],
+            chunk_tokens: 512,
+            chunk_overlap: 0,
+            retrieval_top_k: 5,
+        });
+        let conn = setup_db();
+        let path = root.join("docs/guide.md");
+        fs::write(&path, format!("# Guide\n\n{}\n", "Before. ".repeat(30))).unwrap();
+        assert_eq!(run_docs_index(&config, root, &conn).unwrap().chunks_new, 1);
+        let (entity_id, content): (String, String) = conn
+            .query_row(
+                "SELECT file_path || '::' || chunk_index, content FROM doc_chunks",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        for model in ["model-a", "model-b"] {
+            upsert_embedding(&conn, "doc_chunk", &entity_id, &content, model, &[1.0], 1).unwrap();
+        }
+        assert_eq!(
+            run_docs_index(&config, root, &conn).unwrap().chunks_updated,
+            0
+        );
+        for model in ["model-a", "model-b"] {
+            assert!(
+                load_embedding(&conn, "doc_chunk", &entity_id, model)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        fs::write(&path, format!("# Guide\n\n{}\n", "After. ".repeat(30))).unwrap();
+        assert_eq!(
+            run_docs_index(&config, root, &conn).unwrap().chunks_updated,
+            1
+        );
+        for model in ["model-a", "model-b"] {
+            assert!(
+                load_embedding(&conn, "doc_chunk", &entity_id, model)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
