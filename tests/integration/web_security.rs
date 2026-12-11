@@ -172,15 +172,14 @@ async fn config_reports_effective_usage_consent_without_changing_it() {
     let guard = temp_layout();
     let (url, token, handle) = spawn_server(guard.layout()).await;
 
-    let initial: serde_json::Value = client()
+    let initial = client()
         .get(format!("{url}/api/config"))
         .bearer_auth(&token)
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(initial.status(), reqwest::StatusCode::OK);
+    let initial: serde_json::Value = serde_json::from_str(&initial.text().await.unwrap()).unwrap();
     assert_eq!(initial["telemetry"], "disabled");
     assert!(!usage_path.exists());
 
@@ -197,7 +196,8 @@ async fn config_reports_effective_usage_consent_without_changing_it() {
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let value: serde_json::Value = response.json().await.unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&response.text().await.unwrap()).unwrap();
         let expected = if cfg!(feature = "usage-metrics") {
             expected_with_usage
         } else {
