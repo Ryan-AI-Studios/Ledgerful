@@ -296,12 +296,19 @@ fn release_and_smoke_jobs_set_rustup_toolchain_before_steps() {
         .iter()
         .filter_map(|line| line.strip_prefix("      BASELINE_IMAGE: "))
         .collect();
-    assert_eq!(images.len(), 1, "release build must set exactly one baseline image");
+    assert_eq!(
+        images.len(),
+        1,
+        "release build must set exactly one baseline image"
+    );
     let digest = images[0]
         .strip_prefix(&image_prefix)
         .expect("Linux baseline image must use the workspace Rust channel and bookworm");
     assert!(
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
         "Linux baseline image must retain a lowercase SHA-256 digest pin"
     );
 }
