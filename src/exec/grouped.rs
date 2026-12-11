@@ -149,6 +149,8 @@ pub fn spawn_wait_grouped_captured(
         drop((stdout_pipe, stderr_pipe));
         let cleanup = stop_capture(
             child,
+            started,
+            timeout,
             #[cfg(unix)]
             reaper,
         );
@@ -166,11 +168,15 @@ pub fn spawn_wait_grouped_captured(
     let captured = (|| -> io::Result<Option<ExitStatus>> {
         while started.elapsed() < timeout {
             let stdout_progress = stdout.pump(&mut stdout_pipe, max_output_bytes)?;
+            if started.elapsed() >= timeout {
+                break;
+            }
             let stderr_progress = stderr.pump(&mut stderr_pipe, max_output_bytes)?;
             // Keep the Unix leader waitable while pipes are open. Reaping it
             // here would let an empty process group's numeric ID be recycled
             // before timeout cleanup signals the group.
-            if stdout_pipe.is_none()
+            if started.elapsed() < timeout
+                && stdout_pipe.is_none()
                 && stderr_pipe.is_none()
                 && let Some(status) = native_child(child.as_mut())?.try_wait()?
             {
@@ -188,19 +194,37 @@ pub fn spawn_wait_grouped_captured(
     let pipes_open = stdout_pipe.is_some() || stderr_pipe.is_some();
     drop((stdout_pipe, stderr_pipe));
     match captured {
-        Ok(Some(status)) => {
-            // Keep the previous Windows job-empty grace within the total
-            // deadline. Windows jobs have a stable handle after child exit.
+        Ok(Some(status)) if started.elapsed() < timeout => {
+            // Windows can still inspect the owned job after the native child
+            // has exited. Retain the existing best-effort grace within the
+            // shared deadline for descendants that have closed both pipes.
             #[cfg(windows)]
-            let _ = wait_for_capture_cleanup(
+            if let Err(error) = wait_for_capture_cleanup(
                 child.as_mut(),
                 REAP_GRACE.min(timeout.saturating_sub(started.elapsed())),
-            );
+            ) {
+                tracing::warn!(%error, "Failed to check captured Windows job cleanup");
+            }
             Ok(CapturedGrouped {
                 status,
                 stdout: stdout.text(),
                 stderr: stderr.text(),
                 truncated: stdout.truncated || stderr.truncated,
+            })
+        }
+        Ok(Some(_)) => {
+            // try_wait reaped the Unix leader. Its numeric group ID may
+            // already be reused, so this branch must not signal that group.
+            let detail = "direct child exit observed after the capture deadline".to_owned();
+            #[cfg(windows)]
+            let detail = std::iter::once(detail)
+                .chain(stop_capture(child, started, timeout))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(GroupedProcessError::Timeout {
+                timeout,
+                detail,
+                stderr: stderr.text(),
             })
         }
         Ok(None) => {
@@ -210,6 +234,8 @@ pub fn spawn_wait_grouped_captured(
             }
             details.extend(stop_capture(
                 child,
+                started,
+                timeout,
                 #[cfg(unix)]
                 reaper,
             ));
@@ -227,6 +253,8 @@ pub fn spawn_wait_grouped_captured(
             }
             let cleanup = stop_capture(
                 child,
+                started,
+                timeout,
                 #[cfg(unix)]
                 reaper,
             );
@@ -248,15 +276,18 @@ fn native_child(child: &mut dyn ChildWrapper) -> io::Result<&mut std::process::C
 
 fn stop_capture(
     mut child: Box<dyn ChildWrapper>,
+    started: Instant,
+    timeout: Duration,
     #[cfg(unix)] reaper: std::sync::mpsc::Sender<Box<dyn ChildWrapper>>,
 ) -> Vec<String> {
     let mut details = Vec::new();
     if let Err(error) = child.start_kill() {
         details.push(format!("process-group kill failed ({error:?})"));
     }
-    // A bounded cleanup grace is distinct from the output deadline. It never
-    // waits for more output or for a detached writer to close a pipe.
-    match wait_for_capture_cleanup(child.as_mut(), Duration::from_millis(100)) {
+    // Reap an already exited child immediately. Any waiting uses the time
+    // remaining on the original deadline and never waits for pipe writers.
+    let remaining = timeout.saturating_sub(started.elapsed());
+    match wait_for_capture_cleanup(child.as_mut(), remaining.min(Duration::from_millis(100))) {
         Ok(true) => {}
         Ok(false) => {
             #[cfg(unix)]
@@ -264,8 +295,10 @@ fn stop_capture(
                 Ok(()) => details.push("direct child handed to the capture reaper".to_owned()),
                 Err(_) => details.push("capture reaper unavailable".to_owned()),
             }
-            #[cfg(not(unix))]
-            details.push("job cleanup did not finish before its deadline".to_owned());
+            #[cfg(windows)]
+            details.push("Windows job emptiness was not observed before the deadline".to_owned());
+            #[cfg(not(any(unix, windows)))]
+            details.push("direct child exit was not observed before the deadline".to_owned());
         }
         Err(error) => details.push(format!("process reap failed ({error:?})")),
     }
@@ -277,6 +310,8 @@ fn wait_for_capture_cleanup(child: &mut dyn ChildWrapper, bound: Duration) -> io
     loop {
         #[cfg(unix)]
         let status = native_child(child)?.try_wait()?;
+        // process-wrap 10.0.2 checks ActiveProcesses before returning a
+        // direct-child status for JobObjectChild::try_wait.
         #[cfg(not(unix))]
         let status = child.try_wait()?;
         if status.is_some() {
@@ -558,8 +593,43 @@ mod tests {
                     .unwrap();
             }
             Ok("descendant") => std::thread::sleep(Duration::from_secs(30)),
+            #[cfg(windows)]
+            Ok("quiet-parent") => {
+                let _descendant = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", INHERITED_CAPTURE_PIPE_TEST, "--nocapture"])
+                    .env(INHERITED_CAPTURE_PIPE_FIXTURE, "quiet-descendant")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+            }
+            #[cfg(windows)]
+            Ok("quiet-descendant") => {
+                std::thread::sleep(Duration::from_millis(700));
+                let marker = std::env::var_os("LEDGERFUL_TEST_CAPTURE_QUIET_MARKER").unwrap();
+                std::fs::write(marker, "quiet descendant finished").unwrap();
+            }
             _ => {}
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_waits_for_job_member_without_captured_output_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("quiet-descendant-finished");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", INHERITED_CAPTURE_PIPE_TEST, "--nocapture"])
+            .env(INHERITED_CAPTURE_PIPE_FIXTURE, "quiet-parent")
+            .env("LEDGERFUL_TEST_CAPTURE_QUIET_MARKER", &marker);
+        let output = spawn_wait_grouped_captured(command, Duration::from_secs(10), 1024)
+            .expect("capture quiet fixture");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap(),
+            "quiet descendant finished"
+        );
     }
 
     #[test]
