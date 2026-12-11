@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Ryan-AI-Studios/ledgerful-action
-          ref: d8edf2bb3ab8e06d8a2b9d5c95e19298f0a30ae8
+          ref: d7afeda5f3e1022065f42a52810ed8a93e1cac4f
           path: reporter-schema
           persist-credentials: false
 
@@ -114,8 +114,8 @@ jobs:
           printf '%s  ledgerful-pr-report.json\n' "$REPORT_SHA" | sha256sum --check --status
 
       - name: Post risk summary
-        # Same action pin as Workflow A (d8edf2bb3ab8e06d8a2b9d5c95e19298f0a30ae8).
-        uses: Ryan-AI-Studios/ledgerful-action@d8edf2bb3ab8e06d8a2b9d5c95e19298f0a30ae8
+        # Same action pin as Workflow A (d7afeda5f3e1022065f42a52810ed8a93e1cac4f).
+        uses: Ryan-AI-Studios/ledgerful-action@d7afeda5f3e1022065f42a52810ed8a93e1cac4f
         with:
           github-token: ${{ github.token }}
           report-path: ledgerful-pr-report.json
