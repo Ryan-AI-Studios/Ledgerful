@@ -13,6 +13,9 @@ ledgerful verify
 
 ## One-Line Install
 
+Direct archive installs require stable Cosign v3.1.3 or newer on `PATH`. Install it through a trusted
+package manager or follow the [Sigstore installation guide](https://docs.sigstore.dev/cosign/system_config/installation/).
+
 Windows PowerShell:
 
 ```powershell
@@ -25,7 +28,10 @@ macOS or Linux:
 curl -fsSL https://raw.githubusercontent.com/Ryan-AI-Studios/Ledgerful/main/install/install.sh | sh
 ```
 
-The installer tries to download a prebuilt GitHub release binary first. If no release asset exists for the platform, it falls back to a source build. That source build does not embed the dashboard:
+The installer resolves a release tag, downloads the archive and its Sigstore bundle,
+and verifies the tagged Ledgerful release workflow before extracting. Missing assets,
+missing Cosign, or a signature error stop installation. To build from source explicitly,
+use the following command. A source build does not embed the dashboard.
 
 ```bash
 cargo install --git https://github.com/Ryan-AI-Studios/Ledgerful --branch main --locked --bin ledgerful
@@ -169,7 +175,7 @@ For release binaries:
 - `git` should be installed for normal Ledgerful operation.
 - `gemini` is optional and only needed for `ledgerful ask`.
 
-For source fallback:
+For explicit source builds:
 
 - Rust/Cargo must be installed from <https://rustup.rs>.
 

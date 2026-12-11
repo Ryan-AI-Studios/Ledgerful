@@ -20,7 +20,69 @@ has_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
 
-install_from_release() {
+download_release_file() {
+  if has_cmd curl; then
+    curl -fsSL "$1" -o "$2"
+  else
+    wget -q "$1" -O "$2"
+  fi
+}
+
+resolve_release_tag() {
+  if [ "$VERSION" = latest ]; then
+    releases_url="https://github.com/$REPO/releases"
+    if has_cmd curl; then
+      headers="$(curl -fsSI "$releases_url/latest")" || return 1
+    else
+      # A stopped redirect intentionally yields a nonzero wget exit.
+      headers="$(wget --spider --server-response --max-redirect=0 "$releases_url/latest" 2>&1)" || :
+    fi
+    location="$(printf '%s\n' "$headers" | awk '
+      tolower($1) ~ /^http\// { status = $2 }
+      tolower($1) == "location:" { sub(/\r$/, "", $2); location = $2; count++ }
+      END { if (status == 302 && count == 1) print location }
+    ')"
+    case "$location" in
+      "$releases_url/tag/"*) VERSION="${location#"$releases_url/tag/"}" ;;
+      *) return 1 ;;
+    esac
+  fi
+  case "$VERSION" in *[!A-Za-z0-9.+-]*) return 1 ;; esac
+  printf '%s\n' "$VERSION" | grep -Exq 'v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?'
+}
+
+check_cosign_version() {
+  version_output="$("$1" version)" || return 1
+  printf '%s\n' "$version_output" | awk '
+    /^GitVersion:/ {
+      count++
+      version = $0
+      sub(/^GitVersion:[[:blank:]]+v/, "", version)
+      sub(/[[:space:]]+$/, "", version)
+      if (version !~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$/) next
+      sub(/\+.*/, "", version)
+      split(version, parts, ".")
+      supported = parts[1] > 3 || (parts[1] == 3 && (parts[2] > 1 || (parts[2] == 1 && parts[3] >= 3)))
+    }
+    END { exit !(count == 1 && supported) }
+  '
+}
+
+install_from_release() (
+  if [ "$REPO" != "Ryan-AI-Studios/Ledgerful" ]; then
+    printf '%s\n' 'Direct archive verification is available for Ryan-AI-Studios/Ledgerful releases.' >&2
+    exit 1
+  fi
+  cosign_path="$(command -v cosign)" || cosign_path=""
+  case "$cosign_path" in /*) ;; *) cosign_path="" ;; esac
+  if [ ! -f "$cosign_path" ] || [ ! -x "$cosign_path" ] || ! check_cosign_version "$cosign_path"; then
+    printf '%s\n' 'Direct Ledgerful archives require stable Cosign v3.1.3 or newer on PATH. Install it through a trusted package manager or follow https://docs.sigstore.dev/cosign/system_config/installation/, then rerun.' >&2
+    exit 1
+  fi
+  if ! has_cmd curl && ! has_cmd wget; then
+    printf '%s\n' 'Direct Ledgerful archives require curl or wget.' >&2
+    exit 1
+  fi
   os="$(uname -s)"
   arch="$(uname -m)"
 
@@ -28,40 +90,61 @@ install_from_release() {
     Linux:x86_64) asset="ledgerful-x86_64-unknown-linux-gnu.tar.gz" ;;
     Darwin:x86_64) asset="ledgerful-x86_64-apple-darwin.tar.gz" ;;
     Darwin:arm64) asset="ledgerful-aarch64-apple-darwin.tar.gz" ;;
-    *) return 1 ;;
+    *) printf '%s\n' 'No direct Ledgerful archive is available for this platform.' >&2; exit 1 ;;
   esac
 
-  tag_path="latest/download"
-  if [ "$VERSION" != "latest" ]; then
-    tag_path="download/$VERSION"
+  if ! resolve_release_tag; then
+    printf '%s\n' 'Could not resolve a Ledgerful release tag. Retry or use LEDGERFUL_VERSION=vX.Y.Z.' >&2
+    exit 1
   fi
 
-  url="https://github.com/$REPO/releases/$tag_path/$asset"
-  tmp_dir="$(mktemp -d)"
+  url="https://github.com/$REPO/releases/download/$VERSION/$asset"
+  signer="https://github.com/Ryan-AI-Studios/Ledgerful/.github/workflows/release.yml@refs/tags/$VERSION"
+  tmp_dir="$(umask 077; mktemp -d)" || exit 1
+  trap 'rm -rf "$tmp_dir"' 0
+  trap 'exit 1' HUP INT TERM
   archive="$tmp_dir/$asset"
-  mkdir -p "$INSTALL_DIR/bin"
+  bundle="$archive.bundle"
 
   step "Downloading $url"
-  if has_cmd curl; then
-    curl -fsSL "$url" -o "$archive"
-  elif has_cmd wget; then
-    wget -q "$url" -O "$archive"
-  else
-    return 1
+  if ! download_release_file "$url" "$archive" || ! download_release_file "$url.bundle" "$bundle"; then
+    printf '%s\n' "Could not download the archive and verification bundle for $VERSION ($asset)." >&2
+    exit 1
+  fi
+  if ! "$cosign_path" verify-blob --bundle "$bundle" --certificate-identity "$signer" \
+    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "$archive"; then
+    printf '%s\n' "Ledgerful signature verification failed for $VERSION ($asset)." >&2
+    exit 1
   fi
 
-  tar -xzf "$archive" -C "$tmp_dir"
-  bin_path="$(find "$tmp_dir" -type f -name ledgerful | head -n 1)"
-  if [ -z "$bin_path" ]; then
-    return 1
+  parent="${asset%.tar.gz}"
+  member="$parent/ledgerful"
+  # Read listings first so a failed tar command cannot masquerade as a partial listing.
+  tar -tzf "$archive" > "$tmp_dir/members" || exit 1
+  tar -tvzf "$archive" > "$tmp_dir/types" || exit 1
+  if ! awk -v member="$member" -v parent="$parent" '
+    $0 == member { files++ }
+    $0 == parent || $0 == parent "/" { parents++ }
+    END { exit !(files == 1 && parents == 1) }
+  ' "$tmp_dir/members" || ! awk -v member="$member" -v parent="$parent" '
+    substr($0, 1, 1) == "-" && $NF == member { files++ }
+    substr($0, 1, 1) == "d" && ($NF == parent || $NF == parent "/") { parents++ }
+    END { exit !(files == 1 && parents == 1) }
+  ' "$tmp_dir/types"; then
+    printf '%s\n' "Verified release archive did not contain one regular $member under its real directory." >&2
+    exit 1
   fi
+  # Stream only the verified executable. No archive-supplied path is created.
+  bin_path="$tmp_dir/ledgerful"
+  tar -xOzf "$archive" -- "$member" > "$bin_path" || exit 1
+  [ -s "$bin_path" ] || exit 1
 
-  for name in ledgerful ledgerful ldg; do
-    cp "$bin_path" "$INSTALL_DIR/bin/$name"
-    chmod +x "$INSTALL_DIR/bin/$name"
+  mkdir -p "$INSTALL_DIR/bin" || exit 1
+  for name in ledgerful ldg; do
+    cp "$bin_path" "$INSTALL_DIR/bin/$name" || exit 1
+    chmod +x "$INSTALL_DIR/bin/$name" || exit 1
   done
-  rm -rf "$tmp_dir"
-}
+)
 
 install_from_cargo() {
   echo "Source build does not embed the dashboard. ledgerful web needs --spa-dir, or use a GitHub release asset."
@@ -154,10 +237,7 @@ EOF
 if [ "$BUILD_FROM_SOURCE" = "1" ]; then
   install_from_cargo
 else
-  if ! install_from_release; then
-    step "Release install failed; falling back to cargo install"
-    install_from_cargo
-  fi
+  install_from_release
 fi
 
 install_default_config

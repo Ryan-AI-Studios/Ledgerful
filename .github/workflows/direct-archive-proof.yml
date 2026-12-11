@@ -1,0 +1,50 @@
+name: Direct archive signature qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - proof/direct-archive-trust-native
+  pull_request:
+    paths:
+      - install/install.ps1
+      - install/install.sh
+      - tests/ci/direct_archive_proof.py
+      - .github/workflows/direct-archive-proof.yml
+
+permissions:
+  contents: read
+
+jobs:
+  direct-archive:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.3
+      - name: Verify the direct installer and reject invalid release evidence
+        shell: bash
+        env:
+          PROOF_TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            python tests/ci/direct_archive_proof.py
+          else
+            python3 tests/ci/direct_archive_proof.py
+          fi
