@@ -1,7 +1,7 @@
 # Workflow B — Ledgerful PR Report (engine dogfood)
 # Track 0068 / 0047 / 0086: runs in base-repo context on workflow_run completion.
 # Downloads Workflow A's artifact and posts PR comment / check-run.
-# NEVER checks out or executes PR code. pull_request_target-with-checkout is forbidden.
+# Checks out only the trusted workflow revision and treats the report as data.
 
 name: Ledgerful PR Report
 
@@ -10,24 +10,112 @@ on:
     workflows: [Ledgerful PR Scan]
     types: [completed]
 
-permissions:
-  pull-requests: write
-  checks: write
+permissions: {}
 
 jobs:
-  post:
+  validate:
+    if: >-
+      github.repository == 'Ryan-AI-Studios/Ledgerful' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      report-id: ${{ steps.admitted.outputs.artifact-id }}
+      report-sha: ${{ steps.bind.outputs.report-sha }}
     steps:
-      - name: Download the PR scan artifact
+      - name: Check out the trusted reporter revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: reporter-source
+          persist-credentials: false
+
+      - name: Check out the pinned report schema
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Ryan-AI-Studios/ledgerful-action
+          ref: d7afeda5f3e1022065f42a52810ed8a93e1cac4f
+          path: reporter-schema
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      # Unassociated fork runs fail closed without reaching the advisory poster.
+      - name: Identify the exact completed scan attempt artifact
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node reporter-source/scripts/bind-pr-report.mjs identify
+
+      - name: Download the identified PR scan artifact
+        if: steps.source.outputs.artifact-id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ledgerful-pr-report
+          artifact-ids: ${{ steps.source.outputs.artifact-id }}
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/ledgerful-scan-input
+
+      - name: Bind the report to the completed run and current PR
+        id: bind
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_ARTIFACT_ID: ${{ steps.source.outputs.artifact-id }}
+        run: >-
+          node reporter-source/scripts/bind-pr-report.mjs admit
+          "$RUNNER_TEMP/ledgerful-scan-input/ledgerful-pr-report.json"
+          ledgerful-pr-report.json
+          reporter-schema/src/schema.ts
+
+      - name: Transfer only the admitted report
+        id: admitted
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ledgerful-admitted-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ledgerful-pr-report.json
+          if-no-files-found: error
+          retention-days: 1
+
+  post:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      checks: write
+    steps:
+      - name: Require the admitted report coordinates
+        env:
+          REPORT_ID: ${{ needs.validate.outputs.report-id }}
+          REPORT_SHA: ${{ needs.validate.outputs.report-sha }}
+        run: |
+          [[ "$REPORT_ID" =~ ^[1-9][0-9]*$ && "$REPORT_SHA" =~ ^[a-f0-9]{64}$ ]]
+
+      - name: Download only the admitted report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.validate.outputs.report-id }}
+
+      - name: Check the admitted report bytes
+        env:
+          REPORT_SHA: ${{ needs.validate.outputs.report-sha }}
+        run: |
+          test -f ledgerful-pr-report.json
+          test ! -L ledgerful-pr-report.json
+          printf '%s  ledgerful-pr-report.json\n' "$REPORT_SHA" | sha256sum --check --status
 
       - name: Post risk summary
-        # Same action pin as Workflow A (d8edf2bb3ab8e06d8a2b9d5c95e19298f0a30ae8).
-        uses: Ryan-AI-Studios/ledgerful-action@d8edf2bb3ab8e06d8a2b9d5c95e19298f0a30ae8
+        # Same action pin as Workflow A (d7afeda5f3e1022065f42a52810ed8a93e1cac4f).
+        uses: Ryan-AI-Studios/ledgerful-action@d7afeda5f3e1022065f42a52810ed8a93e1cac4f
         with:
           github-token: ${{ github.token }}
           report-path: ledgerful-pr-report.json

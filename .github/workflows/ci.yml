@@ -12,6 +12,8 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Keep pending protected pushes and scheduled runs in the same serial queue.
+  queue: ${{ github.event_name == 'pull_request' && 'single' || 'max' }}
 
 permissions:
   contents: read
@@ -32,6 +34,8 @@ jobs:
           persist-credentials: false
       - name: Verify change-classifier behavior
         run: node --test tests/ci/packaging-classifier.test.cjs
+      - name: Verify PR report identity and artifact custody
+        run: node --test scripts/bind-pr-report.test.mjs
       - name: Classify rust vs docs-only
         id: classify
         shell: bash
@@ -467,7 +471,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: No-network grep (public export)
