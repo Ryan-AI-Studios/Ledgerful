@@ -1,9 +1,8 @@
 //! Inert, pre-initialization pinned SQLite build-profile check.
+use super::sqlite_profile::{SOURCE_ID, VERSION_NUMBER};
 use rusqlite::ffi;
 use std::ffi::CStr;
 
-const SOURCE: &[u8] =
-    b"2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
 const OPTIONS: &[&[u8]] = &[
     b"ATOMIC_INTRINSICS=1",
     b"DEFAULT_AUTOVACUUM",
@@ -78,8 +77,8 @@ pub(super) fn matches_before_initialization() -> bool {
         }
         let source = ffi::sqlite3_sourceid();
         if source.is_null()
-            || CStr::from_ptr(source).to_bytes() != SOURCE
-            || ffi::sqlite3_libversion_number() != 3_054_001
+            || CStr::from_ptr(source) != SOURCE_ID
+            || ffi::sqlite3_libversion_number() != VERSION_NUMBER
             || ffi::sqlite3_threadsafe() != 1
         {
             return false;
