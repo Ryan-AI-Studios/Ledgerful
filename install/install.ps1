@@ -32,30 +32,112 @@ function Add-UserPath($PathToAdd) {
     }
 }
 
+function Resolve-ReleaseTag {
+    $tag = $Version
+    if ($tag -ceq "latest") {
+        Add-Type -AssemblyName System.Net.Http
+        $handler = [System.Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $client = [System.Net.Http.HttpClient]::new($handler)
+        try {
+            $releases = "https://github.com/$Repo/releases"
+            $response = $client.GetAsync("$releases/latest").GetAwaiter().GetResult()
+            try {
+                $location = $response.Headers.Location
+                $prefix = "$releases/tag/"
+                if ([int]$response.StatusCode -ne 302 -or $null -eq $location -or
+                    -not $location.OriginalString.StartsWith($prefix, [StringComparison]::Ordinal)) {
+                    throw "Could not resolve the latest Ledgerful release. Retry or use -Version vX.Y.Z."
+                }
+                $tag = $location.OriginalString.Substring($prefix.Length)
+            } finally {
+                $response.Dispose()
+            }
+        } finally {
+            $client.Dispose()
+        }
+    }
+    if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?\z') {
+        throw "An exact Ledgerful release tag is required. Use -Version vX.Y.Z."
+    }
+    return $tag
+}
+
 function Install-FromRelease {
-    $binDir = Join-Path $InstallDir "bin"
-    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-
+    if ($Repo -cne "Ryan-AI-Studios/Ledgerful") {
+        throw "Direct archive verification is available for Ryan-AI-Studios/Ledgerful releases."
+    }
+    $cosign = Get-Command cosign -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    $installedVersion = $null
+    if ($cosign) {
+        try {
+            $versionLines = @(& $cosign.Path version | Where-Object { $_ -cmatch '^GitVersion:' })
+            if ($LASTEXITCODE -eq 0 -and $versionLines.Count -eq 1 -and
+                $versionLines[0] -cmatch '\AGitVersion:[ \t]+v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?[ \t]*\z') {
+                [void][Version]::TryParse($Matches[1], [ref]$installedVersion)
+            }
+        } catch {
+            $installedVersion = $null
+        }
+    }
+    if ($null -eq $installedVersion -or $installedVersion -lt [Version]'3.1.3') {
+        throw "Direct Ledgerful archives require stable Cosign v3.1.3 or newer on PATH. Install it through a trusted package manager or follow https://docs.sigstore.dev/cosign/system_config/installation/, then rerun."
+    }
+    $tag = Resolve-ReleaseTag
     $asset = "ledgerful-x86_64-pc-windows-msvc.zip"
-    $tagPath = if ($Version -eq "latest") { "latest/download" } else { "download/$Version" }
-    $url = "https://github.com/$Repo/releases/$tagPath/$asset"
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "ledgerful-$([System.Guid]::NewGuid()).zip"
-    $extractDir = Join-Path ([System.IO.Path]::GetTempPath()) "ledgerful-$([System.Guid]::NewGuid())"
-
-    Write-Step "Downloading $url"
-    Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
-    Expand-Archive -Path $tmp -DestinationPath $extractDir -Force
-
-    $exe = Get-ChildItem -Path $extractDir -Recurse -Filter "ledgerful.exe" | Select-Object -First 1
-    if (-not $exe) {
-        throw "Release archive did not contain ledgerful.exe"
+    $url = "https://github.com/$Repo/releases/download/$tag/$asset"
+    $signer = "https://github.com/Ryan-AI-Studios/Ledgerful/.github/workflows/release.yml@refs/tags/$tag"
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "ledgerful-$([Guid]::NewGuid())"
+    if (Test-Path -LiteralPath $scratch) {
+        throw "Could not allocate a new directory for verifying the Ledgerful release."
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $identity.User, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"))
+    } finally {
+        $identity.Dispose()
+    }
+    if ($PSVersionTable.PSEdition -eq "Desktop") {
+        [IO.Directory]::CreateDirectory($scratch, $acl) | Out-Null
+    } else {
+        [IO.FileSystemAclExtensions]::CreateDirectory($acl, $scratch) | Out-Null
     }
 
-    foreach ($name in @("ledgerful.exe")) {
-        Copy-Item -Path $exe.FullName -Destination (Join-Path $binDir $name) -Force
+    try {
+        $archive = Join-Path $scratch $asset
+        $bundle = "$archive.bundle"
+        $extractDir = Join-Path $scratch "extracted"
+        Write-Step "Downloading $url"
+        Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+        Invoke-WebRequest -Uri "$url.bundle" -OutFile $bundle -UseBasicParsing
+        # Hold the ZIP against writers, replacement and deletion through expansion.
+        $archiveRead = [IO.File]::Open($archive, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $verifyArgs = @("verify-blob", "--bundle", $bundle, "--certificate-identity", $signer,
+                "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", $archive)
+            & $cosign.Path @verifyArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "Ledgerful signature verification failed for $tag ($asset)."
+            }
+            Expand-Archive -LiteralPath $archive -DestinationPath $extractDir
+        } finally {
+            $archiveRead.Dispose()
+        }
+
+        $exe = Join-Path $extractDir "ledgerful.exe"
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Verified release archive did not contain ledgerful.exe."
+        }
+        $binDir = Join-Path $InstallDir "bin"
+        New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+        Copy-Item -LiteralPath $exe -Destination (Join-Path $binDir "ledgerful.exe") -Force
+    } finally {
+        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 function Install-FromCargo {
@@ -152,18 +234,11 @@ context_window = 128000
 }
 
 $binDir = Join-Path $InstallDir "bin"
-New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
 if ($BuildFromSource) {
     Install-FromCargo
 } else {
-    try {
-        Install-FromRelease
-    } catch {
-        Write-Step "Release install failed: $($_.Exception.Message)"
-        Write-Step "Falling back to cargo install"
-        Install-FromCargo
-    }
+    Install-FromRelease
 }
 
 Install-DefaultConfig
