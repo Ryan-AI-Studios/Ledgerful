@@ -14,24 +14,24 @@
 class Ledgerful < Formula
   desc "Local-first change intelligence CLI for impact analysis and verification"
   homepage "https://github.com/Ryan-AI-Studios/Ledgerful"
-  version "0.2.20"
+  version "0.2.21"
   license :cannot_represent
 
   on_macos do
     on_arm do
-      url "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.20/ledgerful-aarch64-apple-darwin.tar.gz"
-      sha256 "c78276ad81cd9f0715e2c752fdcedab2878a3ee6c8a37e55b64c23569f430c31"
+      url "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.21/ledgerful-aarch64-apple-darwin.tar.gz"
+      sha256 "d5d58161d52cb226e19e27877e622e9d56807e9381e44ae8ec51a829097292f5"
     end
     on_intel do
-      url "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.20/ledgerful-x86_64-apple-darwin.tar.gz"
-      sha256 "d1a0a972b2665cdf13ad1275ecddaa1843f99be091b7aa08a808446554d403e5"
+      url "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.21/ledgerful-x86_64-apple-darwin.tar.gz"
+      sha256 "182b418286d02f255dcabff57421b0d3deba8bfd6ab73915fbb5129b3e588452"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.20/ledgerful-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "f37bb0dc5309fa521a19393df8c830b2e502c5f89b392b7c2ef2a629e462ab39"
+      url "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.21/ledgerful-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "94f90997651480dea484ca3f0b8d0e78dc0b068b8035778628243a5f2c8c5a4e"
     end
   end
 
