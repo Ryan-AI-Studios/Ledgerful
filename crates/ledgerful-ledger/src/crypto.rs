@@ -387,8 +387,17 @@ fn require_regular_file(path: &Path) -> Result<(), CryptoError> {
 ///
 /// `AlreadyExists` comes back as `CryptoError::Io` so callers can adopt the winner.
 fn write_new_key_file(path: &Path, bytes: &[u8], secret: bool) -> Result<(), CryptoError> {
+    publish_key_file(path, bytes, secret, false)
+}
+
+fn publish_key_file(
+    path: &Path,
+    bytes: &[u8],
+    secret: bool,
+    private_before_write: bool,
+) -> Result<(), CryptoError> {
     key_write_hook(path, KeyWriteStage::BeforeCreate);
-    let staged = stage_key_file(path, bytes, secret)?;
+    let staged = stage_key_file(path, bytes, secret, private_before_write)?;
     key_write_hook(path, KeyWriteStage::Staged);
     let linked = link_no_replace(&staged, path);
     remove_staged(&staged);
@@ -424,7 +433,7 @@ fn remove_staged(staged: &Path) {
 /// link at `path` is replaced, its target is never written.
 fn replace_key_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     key_write_hook(path, KeyWriteStage::BeforeCreate);
-    let staged = stage_key_file(path, bytes, false)?;
+    let staged = stage_key_file(path, bytes, false, false)?;
     key_write_hook(path, KeyWriteStage::Staged);
     let renamed = fs::rename(&staged, path);
     if renamed.is_err() {
@@ -434,7 +443,27 @@ fn replace_key_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Open a brand-new file for writing; user-only from the first instant on Unix when `secret`.
-fn open_new_key_file(path: &Path, secret: bool) -> std::io::Result<fs::File> {
+#[cfg(windows)]
+mod windows_acl;
+
+fn open_new_key_file(
+    path: &Path,
+    secret: bool,
+    protected_export: bool,
+) -> std::io::Result<fs::File> {
+    #[cfg(windows)]
+    if protected_export {
+        return windows_acl::create_user_only_file(path);
+    }
+    #[cfg(not(any(unix, windows)))]
+    if protected_export {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Private export key permissions are unsupported on this platform",
+        ));
+    }
+    #[cfg(unix)]
+    let _ = protected_export;
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -449,7 +478,12 @@ fn open_new_key_file(path: &Path, secret: bool) -> std::io::Result<fs::File> {
 
 /// Write `bytes` into a new, uniquely named temp file next to `path` and sync it.
 /// Returns the temp path; on any failure the temp file is removed.
-fn stage_key_file(path: &Path, bytes: &[u8], secret: bool) -> std::io::Result<PathBuf> {
+fn stage_key_file(
+    path: &Path,
+    bytes: &[u8],
+    secret: bool,
+    private_before_write: bool,
+) -> std::io::Result<PathBuf> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -463,7 +497,7 @@ fn stage_key_file(path: &Path, bytes: &[u8], secret: bool) -> std::io::Result<Pa
     let (staged, mut file) = loop {
         let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
-        match open_new_key_file(&candidate, secret) {
+        match open_new_key_file(&candidate, secret, private_before_write) {
             Ok(file) => break (candidate, file),
             // A leftover from a crashed run with a reused pid: try the next name.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
@@ -481,6 +515,97 @@ fn stage_key_file(path: &Path, bytes: &[u8], secret: bool) -> std::io::Result<Pa
             Err(e)
         }
     }
+}
+
+/// Reuse an existing regular export key file or publish a fully written new one.
+///
+/// The path must name a single member of an existing key directory. A concurrent
+/// creator adopts the published winner. Fresh private files start at 0600 on Unix
+/// and require a protected current-user DACL before storing bytes on Windows.
+/// Existing Windows ACLs are preserved to avoid re-exposing or locking out legacy
+/// identities. The nominated key directory and its ancestors are trusted.
+pub fn read_or_create_export_key_file(
+    keys_dir: &Path,
+    file_name: &str,
+    secret: bool,
+    generate: impl FnOnce() -> Vec<u8>,
+) -> Result<Vec<u8>, CryptoError> {
+    let path = keys_dir.join(file_name);
+    if !file_name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        || path.file_name().and_then(|name| name.to_str()) != Some(file_name)
+        || path.parent() != Some(keys_dir)
+    {
+        return Err(CryptoError::PathEscape {
+            path,
+            root: keys_dir.to_path_buf(),
+        });
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(_) => read_export_key_file(&path, secret),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let bytes = generate();
+            match publish_key_file(&path, &bytes, secret, secret) {
+                Ok(()) => Ok(bytes),
+                Err(error) if is_already_exists(&error) => read_export_key_file(&path, secret),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn export_regular_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
+fn read_export_key_file(path: &Path, secret: bool) -> Result<Vec<u8>, CryptoError> {
+    use std::io::Read;
+
+    let slot = fs::symlink_metadata(path)?;
+    let occupied = || CryptoError::KeyPathOccupied {
+        path: path.to_path_buf(),
+    };
+    if !export_regular_file(&slot) {
+        return Err(occupied());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !export_regular_file(&opened) {
+        return Err(occupied());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if (opened.dev(), opened.ino()) != (slot.dev(), slot.ino()) {
+            return Err(occupied());
+        }
+        if secret && opened.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Publish `staged` under `path` without replacing anything there (a hard link).

@@ -80,13 +80,12 @@ pub(in crate::change_evidence::pack_store) fn open_architecture_wal_reader(
 
 #[cfg(windows)]
 fn qualified_windows_wal_profile() -> bool {
+    use crate::change_evidence::sqlite_profile::{SOURCE_ID, VERSION_NUMBER};
     use std::ffi::CStr;
-    const QUALIFIED_SOURCE: &CStr =
-        c"2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
     // SAFETY: SQLite exposes its process-lifetime, NUL-terminated source ID.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let source = unsafe { CStr::from_ptr(rusqlite::ffi::sqlite3_sourceid()) };
-    source == QUALIFIED_SOURCE && rusqlite::version_number() == 3_054_001
+    source == SOURCE_ID && rusqlite::version_number() == VERSION_NUMBER
 }
 
 /// Retain a read handle on the same native identity as the contained entry.

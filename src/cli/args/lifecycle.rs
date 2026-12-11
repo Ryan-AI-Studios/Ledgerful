@@ -61,7 +61,7 @@ pub struct UpdateArgs {
     /// Skip confirmation prompts
     #[arg(long, short)]
     pub force: bool,
-    /// Force unlock CozoDB by terminating other running Ledgerful processes
+    /// On Windows binary updates, stop verified processes from this Ledgerful installation
     #[arg(long = "force-unlock")]
     pub force_unlock: bool,
     /// Accepted on `update --migrate` and unused (`IndexArgs.fast` stays false). Index `--fast` is a different command.

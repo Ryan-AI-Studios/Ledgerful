@@ -1382,10 +1382,16 @@ pub(crate) async fn config_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, WebError> {
     let layout = state.layout.clone();
-    let config =
-        tokio::task::spawn_blocking(move || load_ledger_config(&layout).unwrap_or_default())
-            .await
-            .map_err(|e| WebError::Internal(format!("Background task failed: {}", e)))?;
+    let (config, telemetry) = tokio::task::spawn_blocking(move || {
+        let config = load_ledger_config(&layout).unwrap_or_default();
+        #[cfg(feature = "usage-metrics")]
+        let enabled = crate::commands::usage::is_usage_enabled();
+        #[cfg(not(feature = "usage-metrics"))]
+        let enabled = false;
+        (config, if enabled { "enabled" } else { "disabled" })
+    })
+    .await
+    .map_err(|e| WebError::Internal(format!("Background task failed: {}", e)))?;
 
     let llm_backend = if config.local_model.base_url.is_empty() {
         "none".to_string()
@@ -1405,7 +1411,7 @@ pub(crate) async fn config_handler(
         signing_key: "Ed25519 · configured".to_string(),
         llm_backend,
         polling_interval: "30s".to_string(),
-        telemetry: "disabled".to_string(),
+        telemetry: telemetry.to_string(),
         version: format!("ledgerful {}", env!("CARGO_PKG_VERSION")),
     }))
 }

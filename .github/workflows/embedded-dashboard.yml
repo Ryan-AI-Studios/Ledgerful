@@ -125,8 +125,8 @@ jobs:
   # Tests the exact export web-export uploaded in this run (downloaded by its artifact id, not
   # rebuilt; a Windows build tested on Linux). It is the only job that runs the cfg-gated
   # release-mode embedded tests (handlers.rs: cfg(all(not(debug_assertions), feature = "embed-spa"))),
-  # so every caller that waits for web-build waits for them. `stable` is the toolchain release.yml
-  # builds the embedded binary with.
+  # so every caller that waits for web-build waits for them. The workspace-pinned Rust version
+  # is also the toolchain release.yml uses to build the embedded binary.
   embed-spa-test:
     name: Release-mode embedded dashboard tests
     needs: web-export
@@ -135,7 +135,7 @@ jobs:
     permissions:
       contents: read
     env:
-      RUSTUP_TOOLCHAIN: stable
+      RUSTUP_TOOLCHAIN: 1.98.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,7 +158,7 @@ jobs:
           path: ../ledgerful-frontend/out
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: stable
+          toolchain: 1.98.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Install cargo-nextest
         # Pin mainline v2 release SHA (not per-tool tags), as in ci.yml.

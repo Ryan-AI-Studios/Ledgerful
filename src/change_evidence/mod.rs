@@ -40,6 +40,11 @@ pub(crate) mod passive_startup;
 mod root_ignore;
 mod root_ignore_matcher;
 pub(crate) mod scope;
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+mod sqlite_profile;
 mod tracked_attributes;
 pub(crate) mod tree_index;
 

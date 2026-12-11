@@ -40,6 +40,7 @@ pkg-fmt = "zip"
 bin-dir = "{ bin }{ binary-ext }"
 
 [dependencies]
+sigstore-verify = { version = "=0.18.0", default-features = false, features = ["aws-lc-rs"] }
 ledgerful-ledger = { path = "crates/ledgerful-ledger" }
 clap = { version = "4.6.6", features = ["derive"] }
 
@@ -148,7 +149,7 @@ dirs = "7.0.0"
 which = "8.0.6"
 jsonc-parser = { version = "0.32.4", features = ["serde", "serde_json"] }
 utoipa = { version = "6.0.0", features = ["axum_extras"], optional = true }
-process-wrap = { version = "10.0.1", features = ["std", "job-object", "process-group"] }
+process-wrap = { version = "~11.0.0", features = ["std", "job-object", "process-group", "tracing"] }
 unicode-normalization = "0.1"
 shlex = "2.0.1"
 

@@ -60,13 +60,13 @@ scoop install ledgerful
 
 ### winget
 
-Package accepted on winget (2026-07-30); <!-- lf-floor:I-57 -->community index is live at **0.2.20** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, 2026-12-11). GitHub Release **v0.2.21** is published; do not claim winget 0.2.21 until that directory exists.<!-- /lf-floor:I-57 --> History: 0.2.12 was [#430322](https://github.com/microsoft/winget-pkgs/pull/430322) merged 2026-09-06.
+Package accepted on winget (2026-07-30); <!-- lf-floor:I-57 -->community index is live at **0.2.21** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, 2026-12-11). GitHub Release **v0.2.21** is published;<!-- /lf-floor:I-57 --> History: 0.2.12 was [#430322](https://github.com/microsoft/winget-pkgs/pull/430322) merged 2026-09-06.
 
 ```powershell
 winget install Ledgerful.Ledgerful
 ```
 
-`winget install` also pulls the dependency the indexed manifests declare: `Microsoft.VCRedist.2015+.x64` appears in the 0.2.17, 0.2.18 and 0.2.19 manifests, so the Visual C++ 2015+ x64 runtime is installed alongside Ledgerful. That is a property of the indexed winget package, not a claim about the portable ZIP.
+The 0.2.17, 0.2.18 and 0.2.19 WinGet manifests declared `Microsoft.VCRedist.2015+.x64` as a dependency. The [0.2.21 WinGet manifest](https://github.com/microsoft/winget-pkgs/pull/503659) lists zero package dependencies.
 
 The community index can lag a merge by minutes–hours. History: 0.2.11 was [#423248](https://github.com/microsoft/winget-pkgs/pull/423248) merged 2026-08-26; leftover PRs [#415913](https://github.com/microsoft/winget-pkgs/pull/415913) (0.2.8, merged) and [#416853](https://github.com/microsoft/winget-pkgs/pull/416853) (0.2.9, closed-superseded) are not current lag of Latest. Architecture and secrets: [package-distribution.md](package-distribution.md).
 
@@ -431,6 +431,10 @@ steps (embeddings, rerank, AI enrichment) are skipped, and `doctor` reports the
 completion model as `unreachable` with that reason. This section describes
 model traffic; other features (for example the doctor release check) keep their
 own documented handling of the variable.
+Usage metrics have a separate opt-in. If enabled with `ledgerful usage enable`,
+their periodic telemetry flush can use the network even while
+`LEDGERFUL_NO_NETWORK` is set. Use `ledgerful usage status` to check consent
+and `ledgerful usage disable` to turn it off.
 
 ## Compatibility alias repair
 
@@ -447,6 +451,14 @@ ledgerful update --binary
 ```
 
 `ledgerful init` treats alias repair as best-effort.
+
+## Binary release updates
+
+`ledgerful update --binary` checks the published SHA-256 and verifies the
+archive's Sigstore bundle before extraction. The bundle must identify the
+Ledgerful release workflow and the tag resolved from GitHub Latest. If verification fails, the
+installed executable stays in place. A dry run prints the bundle location
+without fetching the archive or bundle.
 
 ### Windows release updates
 

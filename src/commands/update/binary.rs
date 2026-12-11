@@ -1,7 +1,7 @@
 //! `update --binary`: Latest archive for release installs; cargo for engine dogfood.
 
 use crate::commands::release::pins::{
-    GITHUB_API_BASE, GITHUB_API_VERSION, GITHUB_OWNER_REPO, parse_release_tag_name,
+    GITHUB_API_BASE, GITHUB_API_VERSION, GITHUB_OWNER_REPO, parse_release_tag_name, parse_ver,
 };
 use crate::platform::is_ledgerful_engine_worktree;
 use crate::util::network::network_disabled_from_env;
@@ -16,6 +16,9 @@ use std::process::Command;
 use std::time::Duration;
 use tracing::info;
 
+#[path = "release_signature.rs"]
+mod release_signature;
+
 #[cfg(windows)]
 #[path = "windows_release.rs"]
 mod windows_release;
@@ -29,6 +32,7 @@ pub(crate) const ARCHIVE_MAC_ARM: &str = "ledgerful-aarch64-apple-darwin.tar.gz"
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SIDECAR_BYTES: u64 = 8 * 1024;
+const MAX_BUNDLE_BYTES: u64 = 64 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 80 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 150 * 1024 * 1024;
 const GITHUB_DOWNLOAD_BASE: &str = "https://github.com";
@@ -40,6 +44,9 @@ pub(crate) enum BinaryUpdateMode {
     EngineCargo { root: PathBuf },
     ReleaseArchive,
 }
+
+#[cfg(test)]
+type TestBundleVerifier = fn(&str, &str, &[u8]) -> Result<()>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct BinaryUpdateCtx {
@@ -53,6 +60,8 @@ pub(crate) struct BinaryUpdateCtx {
     pub layout_root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub target_triple: Option<String>,
+    #[cfg(test)]
+    test_bundle_verifier: Option<TestBundleVerifier>,
 }
 
 impl BinaryUpdateCtx {
@@ -68,6 +77,8 @@ impl BinaryUpdateCtx {
             layout_root: None,
             cwd: None,
             target_triple: None,
+            #[cfg(test)]
+            test_bundle_verifier: None,
         }
     }
 }
@@ -230,15 +241,42 @@ fn execute_engine_cargo(ctx: &BinaryUpdateCtx, engine_root: &Path) -> Result<Str
         ));
     }
 
-    if ctx.force_unlock {
-        crate::platform::process_policy::force_unlock_processes()?;
-    }
-
     if fs::metadata(engine_root.join("Cargo.toml")).is_err() {
         return Err(miette!(
             "Engine cargo update requires Cargo.toml in the resolved engine worktree."
         ));
     }
+
+    let mut cmd = cargo_install_command();
+    cmd.current_dir(engine_root);
+    cmd.args(["install", "--path", "."]);
+    if ctx.force {
+        cmd.arg("--force");
+    }
+
+    #[cfg(windows)]
+    let (bin_path, _update_lock) = {
+        let destination = if ctx.force_unlock {
+            windows_cargo_install_target(&bin_path)?.1
+        } else {
+            bin_path
+        };
+        let (locked_destination, lock) = windows_release::lock_destination(&destination)?;
+        if ctx.force_unlock {
+            let (root, verified_destination) = windows_cargo_install_target(&locked_destination)?;
+            if verified_destination != destination || locked_destination != destination {
+                return Err(miette!(
+                    "Cargo force-unlock destination changed before locking"
+                ));
+            }
+            // Pin Cargo's output before stopping any process. Its configured root
+            // and target can otherwise send the executable to a different path.
+            cmd.arg("--root").arg(root);
+            cmd.args(["--bin", "ledgerful", "--target", "host-tuple"]);
+            crate::platform::process_policy::force_unlock_processes(&locked_destination)?;
+        }
+        (locked_destination, lock)
+    };
 
     let header = format!(
         "Replacing {} with current source build...\n",
@@ -259,34 +297,66 @@ fn execute_engine_cargo(ctx: &BinaryUpdateCtx, engine_root: &Path) -> Result<Str
 
     let old_path_opt = shadow_copy_path(&bin_path);
 
-    let mut cmd = cargo_install_command();
-    cmd.current_dir(engine_root);
-    cmd.args(["install", "--path", "."]);
-    if ctx.force {
-        cmd.arg("--force");
-    }
-
-    let status = cmd.status().into_diagnostic()?;
-
-    if status.success() {
-        let mut rest = format!(
-            "{} Ledgerful updated successfully.\n",
-            "DONE".if_supports_color(Stream::Stdout, |s| s.style(Style::new().green().bold()))
-        );
-        if let Some(old_path) = old_path_opt {
-            info!("Stale binary moved to: {}", old_path.display());
-            rest.push_str(&format!(
-                "{} Stale binary will be cleaned up on next startup.\n",
-                "INFO:".if_supports_color(Stream::Stdout, |s| s.style(Style::new().blue().bold()))
+    let installed = cmd.status().into_diagnostic().and_then(|status| {
+        if !status.success() {
+            return Err(miette!("Update failed. See above for errors."));
+        }
+        #[cfg(windows)]
+        if ctx.force_unlock && !bin_path.is_file() {
+            return Err(miette!(
+                "Cargo did not install the executable at {}",
+                bin_path.display()
             ));
         }
-        Ok(rest)
-    } else {
-        if let Some(old_path) = old_path_opt {
-            let _ = fs::rename(old_path, bin_path);
+        Ok(())
+    });
+    if let Err(error) = installed {
+        if let Some(old_path) = old_path_opt
+            && let Err(restore) = fs::rename(&old_path, &bin_path)
+        {
+            return Err(error.wrap_err(format!(
+                "Could not restore {} ({restore}). Recovery path is {}",
+                bin_path.display(),
+                old_path.display()
+            )));
         }
-        Err(miette!("Update failed. See above for errors."))
+        return Err(error);
     }
+
+    let mut rest = format!(
+        "{} Ledgerful updated successfully.\n",
+        "DONE".if_supports_color(Stream::Stdout, |s| s.style(Style::new().green().bold()))
+    );
+    if let Some(old_path) = old_path_opt {
+        info!("Stale binary moved to: {}", old_path.display());
+        rest.push_str(&format!(
+            "{} Stale binary will be cleaned up on next startup.\n",
+            "INFO:".if_supports_color(Stream::Stdout, |s| s.style(Style::new().blue().bold()))
+        ));
+    }
+    Ok(rest)
+}
+
+#[cfg(windows)]
+fn windows_cargo_install_target(executable: &Path) -> Result<(PathBuf, PathBuf)> {
+    let invalid_destination = || {
+        miette!(
+            "Cargo force-unlock requires an existing absolute <root>\\bin\\ledgerful.exe installation"
+        )
+    };
+    if !executable.is_absolute() {
+        return Err(invalid_destination());
+    }
+    let destination = fs::canonicalize(executable).map_err(|_| invalid_destination())?;
+    let root = destination
+        .parent()
+        .and_then(Path::parent)
+        .filter(|root| root.join("bin").join("ledgerful.exe") == destination)
+        .ok_or_else(invalid_destination)?;
+    if !destination.is_file() {
+        return Err(invalid_destination());
+    }
+    Ok((root.to_path_buf(), destination))
 }
 
 fn execute_release_archive(ctx: &BinaryUpdateCtx) -> Result<String> {
@@ -296,10 +366,6 @@ fn execute_release_archive(ctx: &BinaryUpdateCtx) -> Result<String> {
 
     if ctx.dry_run {
         return release_dry_run(ctx, archive, &display_path);
-    }
-
-    if ctx.force_unlock {
-        crate::platform::process_policy::force_unlock_processes()?;
     }
 
     if network_disabled_from_env() {
@@ -356,8 +422,22 @@ fn execute_release_archive(ctx: &BinaryUpdateCtx) -> Result<String> {
         ));
     }
 
+    let bundle =
+        http_get_bytes(&format!("{archive_url}.bundle"), MAX_BUNDLE_BYTES).map_err(|e| {
+            miette!(
+                "Failed to download {archive}.bundle ({e}). Destination left unchanged.\nSee {}",
+                latest_page_url()
+            )
+        })?;
+    let verify_bundle = release_signature::verify_release_bundle;
+    #[cfg(test)]
+    let verify_bundle = ctx.test_bundle_verifier.unwrap_or(verify_bundle);
+    verify_bundle(&tag, &actual, &bundle).map_err(|error| {
+        miette!("Published release signature verification failed for {archive} ({error}). Destination left unchanged.")
+    })?;
+
     let payload = extract_release_payload(archive, &archive_bytes, &dest)?;
-    let recovery = replace_dest_bytes(&dest, &payload)?;
+    let recovery = replace_dest_bytes(&dest, &payload, ctx.force_unlock)?;
     let recovery_notice = recovery.map_or_else(String::new, |path| {
         format!("Previous executable saved at {}.\n", path.display())
     });
@@ -380,21 +460,23 @@ fn release_dry_run(ctx: &BinaryUpdateCtx, archive: &str, display_path: &str) -> 
             let archive_url =
                 format!("{download_base}/{GITHUB_OWNER_REPO}/releases/download/{tag}/{archive}");
             Ok(format!(
-                "{prefix} from GitHub Latest {tag}:\n  {archive_url}\n  {archive_url}.sha256\n"
+                "{prefix} from GitHub Latest {tag}:\n  {archive_url}\n  {archive_url}.sha256\n  {archive_url}.bundle\n"
             ))
         }
-        Err(_) => Ok(format!(
-            "{prefix} from GitHub Latest:\n  {}\n  {}\n  {}.sha256\n  {}\n  {}.sha256\n  {}\n  {}.sha256\n  {}\n  {}.sha256\n",
-            latest_page_url(),
-            ARCHIVE_WINDOWS,
-            ARCHIVE_WINDOWS,
-            ARCHIVE_LINUX,
-            ARCHIVE_LINUX,
-            ARCHIVE_MAC_X64,
-            ARCHIVE_MAC_X64,
-            ARCHIVE_MAC_ARM,
-            ARCHIVE_MAC_ARM
-        )),
+        Err(_) => {
+            let mut plan = format!("{prefix} from GitHub Latest:\n  {}\n", latest_page_url());
+            for archive in [
+                ARCHIVE_WINDOWS,
+                ARCHIVE_LINUX,
+                ARCHIVE_MAC_X64,
+                ARCHIVE_MAC_ARM,
+            ] {
+                plan.push_str(&format!(
+                    "  {archive}\n  {archive}.sha256\n  {archive}.bundle\n"
+                ));
+            }
+            Ok(plan)
+        }
     }
 }
 
@@ -411,7 +493,15 @@ fn fetch_latest_tag(api_base: &str) -> Result<String, String> {
         api_base.trim_end_matches('/')
     );
     let json = github_get_json(&agent, &url)?;
-    parse_release_tag_name(&json).ok_or_else(|| "empty tag_name".to_string())
+    let tag = parse_release_tag_name(&json).ok_or_else(|| "empty tag_name".to_string())?;
+    // The release cut uses numeric X.Y.Z. Require its canonical v-prefixed
+    // form before using the tag in a download URL or certificate URI.
+    if !parse_ver(&tag)
+        .is_some_and(|(major, minor, patch)| tag == format!("v{major}.{minor}.{patch}"))
+    {
+        return Err("expected a canonical vMAJOR.MINOR.PATCH tag_name".to_string());
+    }
+    Ok(tag)
 }
 
 fn github_get_json(agent: &ureq::Agent, url: &str) -> Result<serde_json::Value, String> {
@@ -598,7 +688,9 @@ fn extract_unix_tarball_with_cap(
     ))
 }
 
-fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<PathBuf>> {
+fn replace_dest_bytes(dest: &Path, payload: &[u8], force_unlock: bool) -> Result<Option<PathBuf>> {
+    #[cfg(not(windows))]
+    let _ = force_unlock;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -613,7 +705,7 @@ fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<PathBuf>> {
     }
     #[cfg(windows)]
     {
-        windows_release::replace_dest_bytes(dest, payload)
+        windows_release::replace_dest_bytes(dest, payload, force_unlock)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -664,6 +756,50 @@ mod tests {
         ));
     }
     use env_guard::TempEnv;
+
+    #[cfg(windows)]
+    #[test]
+    fn cargo_force_unlock_requires_an_existing_cargo_bin_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let executable = bin.join("ledgerful.exe");
+        assert!(windows_cargo_install_target(&executable).is_err());
+        fs::write(&executable, b"installed executable").unwrap();
+        assert_eq!(
+            windows_cargo_install_target(&executable).unwrap(),
+            (root.clone(), executable)
+        );
+
+        let portable = root.join("ledgerful.exe");
+        fs::write(&portable, b"portable executable").unwrap();
+        assert!(windows_cargo_install_target(&portable).is_err());
+        assert!(windows_cargo_install_target(Path::new("bin/ledgerful.exe")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cargo_update_honors_the_release_destination_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        engine_fixture(temp.path());
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let dest = bin.join("ledgerful.exe");
+        fs::write(&dest, b"installed executable").unwrap();
+        let (_, release_lock) = windows_release::lock_destination(&dest).unwrap();
+        let mut ctx = release_ctx(temp.path(), &dest, "unused", "unused");
+
+        for force_unlock in [false, true] {
+            ctx.force_unlock = force_unlock;
+            let error = execute_engine_cargo(&ctx, temp.path()).unwrap_err();
+            assert!(error.to_string().contains("update lock"), "{error:?}");
+            assert_eq!(fs::read(&dest).unwrap(), b"installed executable");
+            assert!(!bin.join("ledgerful.old.exe").exists());
+        }
+        drop(release_lock);
+        assert!(windows_release::lock_destination(&dest).is_ok());
+    }
 
     fn engine_fixture(root: &Path) {
         fs::create_dir_all(root.join("src").join("cli").join("args")).unwrap();
@@ -723,6 +859,7 @@ mod tests {
             layout_root: Some(tmp.to_path_buf()),
             cwd: Some(tmp.to_path_buf()),
             target_triple: Some("x86_64-pc-windows-msvc".to_string()),
+            test_bundle_verifier: None,
         }
     }
 
@@ -737,6 +874,27 @@ mod tests {
                 .body(format!(
                     r#"{{"tag_name":"{tag}","target_commitish":"main"}}"#
                 ));
+        })
+    }
+
+    // Synthetic archives have no release signature. Only the success fixtures
+    // inject this verifier, which still checks the requested tag and digest.
+    fn verify_synthetic_bundle(tag: &str, digest: &str, bundle: &[u8]) -> Result<()> {
+        assert_eq!(tag, "v0.2.12");
+        assert_eq!(bundle, digest.as_bytes());
+        Ok(())
+    }
+
+    fn mock_synthetic_bundle<'a>(
+        server: &'a httpmock::MockServer,
+        archive: &str,
+        digest: &str,
+    ) -> httpmock::Mock<'a> {
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path(format!(
+                "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{archive}.bundle"
+            ));
+            then.status(200).body(digest);
         })
     }
 
@@ -770,6 +928,7 @@ mod tests {
             layout_root: Some(tmp.path().to_path_buf()),
             cwd: Some(tmp.path().to_path_buf()),
             target_triple: None,
+            test_bundle_verifier: None,
         };
         let out = execute_binary_update_impl(&ctx).expect("engine dry-run");
         assert!(
@@ -800,6 +959,7 @@ mod tests {
             layout_root: Some(tmp.path().to_path_buf()),
             cwd: Some(sub),
             target_triple: None,
+            test_bundle_verifier: None,
         };
         assert!(matches!(
             binary_update_mode(tmp.path(), &tmp.path().join("src").join("commands")),
@@ -851,6 +1011,7 @@ mod tests {
             out.contains(&format!("{ARCHIVE_WINDOWS}.sha256")),
             "dry-run must name sidecar URL: {out}"
         );
+        assert!(out.contains(&format!("{ARCHIVE_WINDOWS}.bundle")), "{out}");
         assert!(
             !out.contains("/download/main/"),
             "must not use target_commitish: {out}"
@@ -994,6 +1155,7 @@ mod tests {
         let api = httpmock::MockServer::start();
         let download = httpmock::MockServer::start();
         let latest = mock_latest(&api, "v0.2.12");
+        let bundle = mock_synthetic_bundle(&download, ARCHIVE_WINDOWS, &hash);
         download.mock(|when, then| {
             when.method(httpmock::Method::GET).path(format!(
                 "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{ARCHIVE_WINDOWS}.sha256"
@@ -1006,11 +1168,13 @@ mod tests {
             ));
             then.status(200).body(zip);
         });
-        let ctx = release_ctx(tmp.path(), &dest, &api.base_url(), &download.base_url());
+        let mut ctx = release_ctx(tmp.path(), &dest, &api.base_url(), &download.base_url());
+        ctx.test_bundle_verifier = Some(verify_synthetic_bundle);
         let out = execute_binary_update_impl(&ctx).expect("live replace");
         assert!(out.contains("v0.2.12"), "{out}");
         assert_eq!(fs::read(&dest).unwrap(), payload);
         latest.assert_calls(1);
+        bundle.assert_calls(1);
     }
 
     #[cfg(any(feature = "export", feature = "web", feature = "sync"))]
@@ -1023,6 +1187,7 @@ mod tests {
         let zip = fixture_zip(b"payload");
         let server = httpmock::MockServer::start();
         let _latest = mock_latest(&server, "v0.2.12");
+        let bundle = mock_synthetic_bundle(&server, ARCHIVE_WINDOWS, "unused");
         server.mock(|when, then| {
             when.method(httpmock::Method::GET).path(format!(
                 "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{ARCHIVE_WINDOWS}.sha256"
@@ -1042,7 +1207,10 @@ mod tests {
             "LEDGERFUL_TEST_CARGO_COMMAND",
             stub.to_str().expect("utf8 stub"),
         );
-        let ctx = release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        let mut ctx = release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        // Windows force-unlock rejects this foreign destination. The archive
+        // error must still be reported because no unlock should be attempted.
+        ctx.force_unlock = true;
         let err = execute_binary_update_impl(&ctx).expect_err("mismatch");
         let msg = format!("{err:?}");
         assert!(
@@ -1051,6 +1219,178 @@ mod tests {
         );
         assert_eq!(fs::read(&dest).unwrap(), b"untouched");
         assert!(!sentinel.exists(), "hash mismatch must not invoke cargo");
+        bundle.assert_calls(0);
+    }
+
+    #[test]
+    #[serial(env)]
+    fn update_binary_release_refuses_unverified_bundle_before_extraction() {
+        for (status, body, reason) in [
+            (404, Vec::new(), "HTTP 404"),
+            (200, vec![b' '; MAX_BUNDLE_BYTES as usize + 1], "exceeds"),
+            (200, b"{".to_vec(), "Invalid Sigstore bundle"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dest = tmp.path().join("ledgerful");
+            fs::write(&dest, b"untouched").unwrap();
+            // The checksum matches, but reaching extraction would report a
+            // tar error instead of the expected bundle refusal.
+            let archive = b"not a tar archive";
+            let server = httpmock::MockServer::start();
+            let _latest = mock_latest(&server, "v0.2.12");
+            let prefix = format!("/{GITHUB_OWNER_REPO}/releases/download/v0.2.12/{ARCHIVE_LINUX}");
+            server.mock(|when, then| {
+                when.method(httpmock::Method::GET).path(&prefix);
+                then.status(200).body(archive);
+            });
+            server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("{prefix}.sha256"));
+                then.status(200).body(sha256_hex(archive));
+            });
+            let bundle = server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("{prefix}.bundle"));
+                then.status(status).body(body);
+            });
+            let mut ctx =
+                linux_release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+            ctx.force_unlock = true;
+            let err = execute_binary_update_impl(&ctx).expect_err("unverified bundle");
+            assert!(err.to_string().contains(reason), "{err:?}");
+            assert_eq!(fs::read(&dest).unwrap(), b"untouched");
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+            bundle.assert_calls(1);
+        }
+    }
+
+    #[test]
+    #[serial(env)]
+    fn update_binary_release_rejects_noncanonical_latest_tag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("ledgerful");
+        fs::write(&dest, b"untouched").unwrap();
+        let server = httpmock::MockServer::start();
+        let latest = mock_latest(&server, "v0.2.12%2Fother");
+        let ctx = linux_release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        let error = execute_binary_update_impl(&ctx).expect_err("invalid release tag");
+        assert!(
+            error.to_string().contains("expected a canonical"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"untouched");
+        latest.assert_calls(1);
+    }
+
+    #[cfg(any(feature = "export", feature = "web", feature = "sync"))]
+    #[test]
+    #[ignore = "requires separately staged v0.2.21 native and alternate signed archive fixtures"]
+    #[serial(env)]
+    fn update_binary_release_installs_native_and_refuses_cross_target_signed_archive() {
+        fn fixture(path: &Path, limit: u64) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            fs::File::open(path)
+                .unwrap()
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert!(!bytes.is_empty() && bytes.len() as u64 <= limit);
+            bytes
+        }
+
+        fn run_update(
+            work: &Path,
+            dest: &Path,
+            asset: &str,
+            archive: Vec<u8>,
+            signature: Vec<u8>,
+        ) -> Result<String> {
+            let server = httpmock::MockServer::start();
+            let latest = mock_latest(&server, "v0.2.21");
+            let asset_path = format!("/{GITHUB_OWNER_REPO}/releases/download/v0.2.21/{asset}");
+            let digest = sha256_hex(&archive);
+            let sidecar = server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("{asset_path}.sha256"));
+                then.status(200).body(format!("{digest}  {asset}\n"));
+            });
+            let download = server.mock(|when, then| {
+                when.method(httpmock::Method::GET).path(&asset_path);
+                then.status(200).body(archive);
+            });
+            let bundle = server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("{asset_path}.bundle"));
+                then.status(200).body(signature);
+            });
+            let mut ctx = release_ctx(work, dest, &server.base_url(), &server.base_url());
+            ctx.target_triple = None;
+            let result = execute_binary_update_impl(&ctx);
+            latest.assert_calls(1);
+            sidecar.assert_calls(1);
+            download.assert_calls(1);
+            bundle.assert_calls(1);
+            result
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join(if cfg!(windows) {
+            "ledgerful.exe"
+        } else {
+            "ledgerful"
+        });
+        fs::write(&dest, b"previous installed bytes").unwrap();
+        let native =
+            archive_name_for_triple(host_target_triple()).expect("supported native target");
+        let native_path = PathBuf::from(env::var_os("LEDGERFUL_TEST_RELEASE_ARCHIVE").unwrap());
+        let native_bundle = PathBuf::from(env::var_os("LEDGERFUL_TEST_RELEASE_BUNDLE").unwrap());
+        let payload_digest = env::var("LEDGERFUL_TEST_RELEASE_PAYLOAD_SHA256").unwrap();
+        assert_eq!(
+            native_path.file_name().and_then(std::ffi::OsStr::to_str),
+            Some(native)
+        );
+        let out = run_update(
+            tmp.path(),
+            &dest,
+            native,
+            fixture(&native_path, MAX_ARCHIVE_BYTES),
+            fixture(&native_bundle, MAX_BUNDLE_BYTES),
+        )
+        .expect("install the native signed fixture through the release route");
+        assert!(out.contains("v0.2.21"), "{out}");
+        assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), payload_digest);
+
+        let alternate =
+            PathBuf::from(env::var_os("LEDGERFUL_TEST_ALTERNATE_RELEASE_ARCHIVE").unwrap());
+        let alternate_bundle =
+            PathBuf::from(env::var_os("LEDGERFUL_TEST_ALTERNATE_RELEASE_BUNDLE").unwrap());
+        let alternate_name = alternate
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap();
+        assert!([ARCHIVE_LINUX, ARCHIVE_MAC_X64, ARCHIVE_MAC_ARM].contains(&alternate_name));
+        assert_ne!(native, alternate_name);
+        // Keep the alternate's byte-for-byte signed pair, including its real
+        // digest, but serve it from the native asset URL. The signer check
+        // succeeds, then native archive structure must prevent replacement.
+        let err = run_update(
+            tmp.path(),
+            &dest,
+            native,
+            fixture(&alternate, MAX_ARCHIVE_BYTES),
+            fixture(&alternate_bundle, MAX_BUNDLE_BYTES),
+        )
+        .expect_err("reject a validly signed archive for another target");
+        let expected = if native == ARCHIVE_WINDOWS {
+            "Failed to open Latest zip".to_string()
+        } else {
+            format!(
+                "Latest tarball is missing {}",
+                unix_tar_member(native.strip_suffix(".tar.gz").unwrap())
+            )
+        };
+        assert!(err.to_string().contains(&expected), "{err:?}");
+        assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), payload_digest);
     }
 
     #[cfg(any(feature = "export", feature = "web", feature = "sync"))]
@@ -1064,6 +1404,7 @@ mod tests {
         let hash = sha256_hex(&zip);
         let server = httpmock::MockServer::start();
         let _latest = mock_latest(&server, "v0.2.12");
+        let bundle = mock_synthetic_bundle(&server, ARCHIVE_WINDOWS, &hash);
         server.mock(|when, then| {
             when.method(httpmock::Method::GET).path(format!(
                 "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{ARCHIVE_WINDOWS}.sha256"
@@ -1082,10 +1423,12 @@ mod tests {
             "LEDGERFUL_TEST_CARGO_COMMAND",
             stub.to_str().expect("utf8 stub"),
         );
-        let ctx = release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        let mut ctx = release_ctx(tmp.path(), &dest, &server.base_url(), &server.base_url());
+        ctx.test_bundle_verifier = Some(verify_synthetic_bundle);
         execute_binary_update_impl(&ctx).expect("release path");
         assert!(!sentinel.exists(), "release path must not invoke cargo");
         assert_eq!(fs::read(&dest).unwrap(), b"new-exe");
+        bundle.assert_calls(1);
     }
 
     #[test]
@@ -1211,6 +1554,7 @@ mod tests {
         let api = httpmock::MockServer::start();
         let download = httpmock::MockServer::start();
         let latest = mock_latest(&api, "v0.2.12");
+        let bundle = mock_synthetic_bundle(&download, ARCHIVE_LINUX, &hash);
         download.mock(|when, then| {
             when.method(httpmock::Method::GET).path(format!(
                 "/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.12/{ARCHIVE_LINUX}.sha256"
@@ -1223,11 +1567,13 @@ mod tests {
             ));
             then.status(200).body(tarball);
         });
-        let ctx = linux_release_ctx(tmp.path(), &dest, &api.base_url(), &download.base_url());
+        let mut ctx = linux_release_ctx(tmp.path(), &dest, &api.base_url(), &download.base_url());
+        ctx.test_bundle_verifier = Some(verify_synthetic_bundle);
         let out = execute_binary_update_impl(&ctx).expect("unix extract with extras");
         assert!(out.contains("v0.2.12"), "{out}");
         assert_eq!(fs::read(&dest).unwrap(), payload);
         latest.assert_calls(1);
+        bundle.assert_calls(1);
     }
 
     #[test]
