@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.22] - 2026-12-11
+
 ### Fixed
 
 - Declare bearer authentication on the dashboard OpenAPI operations that require it and identify the two public bootstrap routes.
