@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.21] - 2026-12-11
+
 ### Changed
 
 - **Published package audit (0654):** the release audit can optionally install published archives with `cargo binstall` on native Linux x64, Windows x64, and both macOS architectures. The audit disables build and quick-install fallbacks and checks the installed binary against the checksummed release archive and requires an exact version match.

@@ -6,7 +6,7 @@
     "license": {
       "name": ""
     },
-    "version": "0.2.20"
+    "version": "0.2.21"
   },
   "paths": {
     "/api/change-evidence": {
