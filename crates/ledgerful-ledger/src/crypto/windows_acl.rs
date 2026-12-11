@@ -28,6 +28,7 @@ struct UserAcl(*mut ACL);
 impl Drop for UserAcl {
     fn drop(&mut self) {
         // SAFETY: SetEntriesInAclW returns a buffer owned by the caller and freed with LocalFree.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { LocalFree(self.0.cast()) };
     }
 }
@@ -52,13 +53,16 @@ pub(super) fn create_user_only_file(path: &Path) -> io::Result<File> {
 
     let mut token: HANDLE = null_mut();
     // SAFETY: The output points to a HANDLE and GetCurrentProcess returns a valid pseudo-handle.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: On success OpenProcessToken transfers a real token handle to the caller.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
     let mut length = 0;
     // SAFETY: The null buffer requests the required size without writing token information.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     if unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut length) }
         == 0
     {
@@ -76,6 +80,7 @@ pub(super) fn create_user_only_file(path: &Path) -> io::Result<File> {
     let mut user = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
     // SAFETY: `user` is aligned and has at least `length` writable bytes. On success the SID
     // belongs to this buffer, which stays live until the access entry has been copied.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let acl = unsafe {
         if GetTokenInformation(
             token.as_raw_handle(),
@@ -114,6 +119,7 @@ pub(super) fn create_user_only_file(path: &Path) -> io::Result<File> {
     };
     // SAFETY: All pointers are to initialized storage after their API succeeds, and the ACL,
     // descriptor and terminated path remain alive through the synchronous CREATE_NEW call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let file = unsafe {
         if InitializeSecurityDescriptor(descriptor_ptr, SECURITY_DESCRIPTOR_REVISION) == 0
             || SetSecurityDescriptorDacl(descriptor_ptr, 1, acl.0, 0) == 0
@@ -138,6 +144,7 @@ pub(super) fn create_user_only_file(path: &Path) -> io::Result<File> {
     };
     let mut volume_flags = 0;
     // SAFETY: `file` stays open and the only requested output is a writable DWORD.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let volume_read = unsafe {
         GetVolumeInformationByHandleW(
             file.as_raw_handle(),
