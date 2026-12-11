@@ -1,0 +1,29 @@
+name: Embedding freshness proof
+on:
+  push:
+    branches: [proof/document-embedding-freshness]
+permissions:
+  contents: read
+jobs:
+  document-embeddings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          shared-key: nextest-${{ runner.os }}
+          cache-workspace-crates: 'true'
+          save-if: 'false'
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
+        with:
+          tool: nextest
+      - name: Run document index, retrieval, and storage tests
+        run: >-
+          cargo nextest run --locked --lib --all-features --profile ci
+          -E 'test(/^docs::index::tests::/) + test(/^retrieval::query::tests::/) + test(/^embed::storage::tests::/)'
