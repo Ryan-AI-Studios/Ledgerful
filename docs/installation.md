@@ -431,6 +431,10 @@ steps (embeddings, rerank, AI enrichment) are skipped, and `doctor` reports the
 completion model as `unreachable` with that reason. This section describes
 model traffic; other features (for example the doctor release check) keep their
 own documented handling of the variable.
+Usage metrics have a separate opt-in. If enabled with `ledgerful usage enable`,
+their periodic telemetry flush can use the network even while
+`LEDGERFUL_NO_NETWORK` is set. Use `ledgerful usage status` to check consent
+and `ledgerful usage disable` to turn it off.
 
 ## Compatibility alias repair
 

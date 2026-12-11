@@ -157,6 +157,59 @@ fn port_from_url(url: &str) -> u16 {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn config_reports_effective_usage_consent_without_changing_it() {
+    use crate::common::TempEnv;
+
+    let home = tempfile::tempdir().unwrap();
+    let home_path = home.path().to_str().unwrap();
+    let _profile = TempEnv::set("USERPROFILE", home_path);
+    let _home = TempEnv::set("HOME", home_path);
+    let config_dir = home.path().join(".ledgerful").join("usage");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let usage_path = config_dir.join("config.toml");
+    let guard = temp_layout();
+    let (url, token, handle) = spawn_server(guard.layout()).await;
+
+    let initial: serde_json::Value = client()
+        .get(format!("{url}/api/config"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["telemetry"], "disabled");
+    assert!(!usage_path.exists());
+
+    for (persisted, expected_with_usage) in [
+        ("enabled = false\n", "disabled"),
+        ("enabled = true\nanonymous_id = \"private-id\"\n", "enabled"),
+        ("enabled = invalid\n", "disabled"),
+    ] {
+        std::fs::write(&usage_path, persisted).unwrap();
+        let response = client()
+            .get(format!("{url}/api/config"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let value: serde_json::Value = response.json().await.unwrap();
+        let expected = if cfg!(feature = "usage-metrics") {
+            expected_with_usage
+        } else {
+            "disabled"
+        };
+        assert_eq!(value["telemetry"], expected);
+        assert!(!value.to_string().contains("private-id"));
+        assert_eq!(std::fs::read_to_string(&usage_path).unwrap(), persisted);
+    }
+    handle.abort();
+}
+
 fn client() -> reqwest::Client {
     reqwest::Client::new()
 }

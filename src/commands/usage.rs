@@ -180,6 +180,13 @@ fn load_config() -> UsageConfig {
     }
 }
 
+/// Return the same opt-in state used by the usage hook without recording
+/// counters, contacting the collector, or exposing the anonymous identifier.
+#[cfg(feature = "web")]
+pub(crate) fn is_usage_enabled() -> bool {
+    load_config().enabled
+}
+
 fn save_config(config: &UsageConfig) -> Result<()> {
     let dir = usage_config_dir()?;
     fs::create_dir_all(dir.as_std_path())
