@@ -5,7 +5,7 @@ const { spawn } = require("node:child_process");
 const { ensureBinary } = require("../lib/install");
 
 async function main() {
-  const binary = await ensureBinary({ quiet: false });
+  const binary = await ensureBinary();
   const child = spawn(binary, ["mcp", ...process.argv.slice(2)], {
     stdio: "inherit",
     windowsHide: true

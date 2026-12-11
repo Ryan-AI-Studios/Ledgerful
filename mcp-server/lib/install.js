@@ -4,20 +4,19 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { Readable, Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 const { spawnFile } = require("./process");
 const { resolveTarget } = require("./platform");
+const pkg = require("../package.json");
 
-const OWNER = "Ryan-AI-Studios";
-const REPO = "Ledgerful";
+const GITHUB_RELEASES = "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download";
+const MAX_ARCHIVE_BYTES = 80 * 1024 * 1024;
+const MAX_BINARY_BYTES = 150 * 1024 * 1024;
+const RECEIPT = "verified.json";
 
 function packageVersion() {
-  const packageJson = require("../package.json");
-  return packageJson.version;
-}
-
-function engineReleaseTag() {
-  const packageJson = require("../package.json");
-  return packageJson.ledgerfulEngineTag || `v${packageVersion()}`;
+  return pkg.version;
 }
 
 function cacheRoot() {
@@ -33,119 +32,201 @@ function cacheRoot() {
   return path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "ledgerful-mcp-server");
 }
 
-function releaseBaseUrl() {
-  if (process.env.LEDGERFUL_MCP_RELEASE_BASE_URL) {
-    return process.env.LEDGERFUL_MCP_RELEASE_BASE_URL.replace(/\/+$/, "");
+function configuredTag(env) {
+  const tag = env.LEDGERFUL_MCP_RELEASE_TAG ?? pkg.ledgerfulEngineTag;
+  if (typeof tag !== "string" || !tag || tag.trim() !== tag || /[\u0000-\u001f\u007f]/.test(tag) ||
+      tag === "." || tag === "..") {
+    throw new Error("Invalid Ledgerful release tag");
   }
-  if (process.env.LEDGERFUL_MCP_RELEASE_TAG) {
-    return `https://github.com/${OWNER}/${REPO}/releases/download/${process.env.LEDGERFUL_MCP_RELEASE_TAG}`;
-  }
-  return `https://github.com/${OWNER}/${REPO}/releases/download/${engineReleaseTag()}`;
+  return tag;
 }
 
-function parseChecksum(text) {
-  const match = text.match(/\b([a-fA-F0-9]{64})\b/);
-  if (!match) {
-    throw new Error("checksum file did not contain a SHA-256 digest");
+function releaseBaseUrl(tag = configuredTag(process.env), env = process.env) {
+  const base = env.LEDGERFUL_MCP_RELEASE_BASE_URL;
+  if (base === undefined) {
+    return `${GITHUB_RELEASES}/${encodeURIComponent(tag)}`;
   }
-  return match[1].toLowerCase();
+  const url = new URL(base);
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error("Release mirror must be an HTTP or HTTPS base URL without credentials, query or fragment");
+  }
+  return url.href.replace(/\/+$/, "");
 }
 
-function sha256File(filePath) {
+function isSha256(value) {
+  return typeof value === "string" && value.length === 64 && /^[0-9a-f]+$/i.test(value);
+}
+
+function resolveArchiveTrust(target, env, manifest) {
+  const tag = configuredTag(env);
+  const supplied = env.LEDGERFUL_MCP_RELEASE_SHA256;
+  let sha256;
+  if (tag !== pkg.ledgerfulEngineTag) {
+    if (!isSha256(supplied)) {
+      throw new Error("An alternate release tag requires LEDGERFUL_MCP_RELEASE_SHA256 from a trusted source for this platform");
+    }
+    sha256 = supplied.toLowerCase();
+  } else {
+    if (!manifest || manifest.tag !== tag || !Object.hasOwn(manifest.archives ?? {}, target.archive) ||
+        !isSha256(manifest.archives[target.archive])) {
+      throw new Error(`No packaged SHA-256 for ${tag} and ${target.archive}; use an official package or a trusted local binary override`);
+    }
+    sha256 = manifest.archives[target.archive].toLowerCase();
+    if (supplied !== undefined && (!isSha256(supplied) || supplied.toLowerCase() !== sha256)) {
+      throw new Error("The supplied SHA-256 differs from the package-pinned digest");
+    }
+  }
+  return { tag, sha256, url: `${releaseBaseUrl(tag, env)}/${target.archive}` };
+}
+
+function readPackagedPins() {
+  const file = path.join(__dirname, "engine-archive-pins.json");
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function installPath(root, target, release) {
+  const key = crypto.createHash("sha256").update(JSON.stringify([release.tag, target.archive, release.sha256])).digest("hex");
+  return path.join(root, "verified-v1", pkg.version, target.asset, key);
+}
+
+async function sha256File(file) {
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.size === 0 || stat.size > MAX_BINARY_BYTES) {
+    throw new Error("Cached or extracted executable has invalid type or size");
+  }
   const hash = crypto.createHash("sha256");
-  hash.update(fs.readFileSync(filePath));
+  for await (const chunk of fs.createReadStream(file)) {
+    hash.update(chunk);
+  }
   return hash.digest("hex");
 }
 
-async function downloadToFile(url, destination) {
-  const response = await fetch(url, {
-    headers: {
-      "user-agent": `ledgerful-mcp-server/${packageVersion()}`
+async function readCache(installDir, target, release) {
+  try {
+    if (!fs.lstatSync(installDir).isDirectory()) {
+      throw new Error("expected a regular cache directory");
     }
-  });
-  if (!response.ok) {
-    throw new Error(`download failed for ${url}: HTTP ${response.status}`);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
   }
-  const buffer = Buffer.from(await response.arrayBuffer());
-  fs.mkdirSync(path.dirname(destination), { recursive: true });
-  fs.writeFileSync(destination, buffer);
+
+  try {
+    const receiptPath = path.join(installDir, RECEIPT);
+    const receiptStat = fs.lstatSync(receiptPath);
+    if (!receiptStat.isFile() || receiptStat.size > 8192) {
+      throw new Error("invalid verification receipt");
+    }
+    const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+    const binary = path.join(installDir, target.binary);
+    if (receipt.tag !== release.tag || receipt.archive !== target.archive ||
+        receipt.archiveSha256 !== release.sha256 || !isSha256(receipt.binarySha256) ||
+        receipt.binarySha256 !== await sha256File(binary)) {
+      throw new Error("verification receipt or executable digest mismatch");
+    }
+    fs.accessSync(binary, fs.constants.X_OK);
+    return binary;
+  } catch (error) {
+    throw new Error(`Invalid verified cache at ${installDir}; remove this cache entry and retry`, { cause: error });
+  }
 }
 
-function findBinary(root, binaryName) {
-  const entries = fs.readdirSync(root, { withFileTypes: true });
-  for (const entry of entries) {
-    const fullPath = path.join(root, entry.name);
-    if (entry.isDirectory()) {
-      const nested = findBinary(fullPath, binaryName);
-      if (nested) {
-        return nested;
-      }
-    } else if (entry.name === binaryName) {
-      return fullPath;
-    }
+async function downloadVerifiedArchive(release, destination) {
+  const response = await fetch(release.url, {
+    headers: { "user-agent": `ledgerful-mcp-server/${packageVersion()}` },
+    signal: AbortSignal.timeout(120_000)
+  });
+  if (!response.ok || !response.body) {
+    throw new Error(`archive download failed: HTTP ${response.status}`);
   }
-  return null;
+  let size = 0;
+  const hash = crypto.createHash("sha256");
+  await pipeline(Readable.fromWeb(response.body), new Transform({
+    transform(chunk, encoding, callback) {
+      size += chunk.length;
+      if (size > MAX_ARCHIVE_BYTES) {
+        callback(new Error("Release archive exceeds the download size cap"));
+        return;
+      }
+      hash.update(chunk);
+      callback(null, chunk);
+    }
+  }), fs.createWriteStream(destination, { flags: "wx", mode: 0o600 }));
+  if (!size || hash.digest("hex") !== release.sha256) {
+    throw new Error("Release archive SHA-256 does not match its trusted digest");
+  }
 }
 
 async function extractArchive(archivePath, destination, target) {
-  fs.rmSync(destination, { recursive: true, force: true });
-  fs.mkdirSync(destination, { recursive: true });
+  fs.mkdirSync(destination);
   if (target.extension === ".zip") {
     await spawnFile("powershell", [
-      "-NoLogo",
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-Command",
-      `Expand-Archive -LiteralPath '${archivePath}' -DestinationPath '${destination}' -Force`
-    ]);
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+      "Expand-Archive -LiteralPath $env:LEDGERFUL_ARCHIVE_INPUT -DestinationPath $env:LEDGERFUL_ARCHIVE_OUTPUT -ErrorAction Stop"
+    ], {
+      env: { ...process.env, LEDGERFUL_ARCHIVE_INPUT: archivePath, LEDGERFUL_ARCHIVE_OUTPUT: destination }
+    });
   } else {
     await spawnFile("tar", ["-xzf", archivePath, "-C", destination]);
   }
 }
 
-async function installFromRelease(target, installDir, options = {}) {
-  const baseUrl = releaseBaseUrl();
-  const archiveUrl = `${baseUrl}/${target.archive}`;
-  const checksumUrl = `${archiveUrl}.sha256`;
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ledgerful-mcp-"));
+async function installFromRelease(target, release, installDir) {
+  const existing = await readCache(installDir, target, release);
+  if (existing) {
+    return existing;
+  }
+  const parent = path.dirname(installDir);
+  fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const temp = fs.mkdtempSync(path.join(parent, ".stage-"));
   try {
-    const archivePath = path.join(tempDir, target.archive);
-    const checksumPath = `${archivePath}.sha256`;
-    await downloadToFile(archiveUrl, archivePath);
-    await downloadToFile(checksumUrl, checksumPath);
-
-    const expected = parseChecksum(fs.readFileSync(checksumPath, "utf8"));
-    const actual = sha256File(archivePath);
-    if (actual !== expected) {
-      throw new Error(`checksum mismatch for ${target.archive}: expected ${expected}, got ${actual}`);
-    }
-
-    const extractDir = path.join(tempDir, "extract");
-    await extractArchive(archivePath, extractDir, target);
-    const extractedBinary = findBinary(extractDir, target.binary);
-    if (!extractedBinary) {
-      throw new Error(`archive ${target.archive} did not contain ${target.binary}`);
-    }
-
-    fs.mkdirSync(installDir, { recursive: true });
-    const installedBinary = path.join(installDir, target.binary);
-    fs.copyFileSync(extractedBinary, installedBinary);
+    const archive = path.join(temp, target.archive);
+    await downloadVerifiedArchive(release, archive);
+    const extract = path.join(temp, "extract");
+    await extractArchive(archive, extract, target);
+    const extractedBinary = target.extension === ".zip"
+      ? path.join(extract, target.binary)
+      : path.join(extract, target.asset, target.binary);
+    const binarySha256 = await sha256File(extractedBinary);
+    const prepared = path.join(temp, "ready");
+    fs.mkdirSync(prepared, { mode: 0o700 });
+    const binary = path.join(prepared, target.binary);
+    fs.copyFileSync(extractedBinary, binary, fs.constants.COPYFILE_EXCL);
     if (process.platform !== "win32") {
-      fs.chmodSync(installedBinary, 0o755);
+      fs.chmodSync(binary, 0o700);
     }
-    return installedBinary;
-  } catch (error) {
-    if (!options.quiet) {
-      console.error(`ledgerful-mcp: ${error.message}`);
+    fs.writeFileSync(path.join(prepared, RECEIPT), JSON.stringify({
+      tag: release.tag, archive: target.archive, archiveSha256: release.sha256, binarySha256
+    }), { flag: "wx", mode: 0o600 });
+    try {
+      fs.renameSync(prepared, installDir);
+    } catch (error) {
+      // Another process may have finished the same verified installation first.
+      if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(error.code)) {
+        throw error;
+      }
+      const concurrent = await readCache(installDir, target, release);
+      if (concurrent) {
+        return concurrent;
+      }
+      throw error;
     }
-    throw error;
+    return path.join(installDir, target.binary);
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    fs.rmSync(temp, { recursive: true, force: true });
   }
 }
 
-async function ensureBinary(options = {}) {
+async function ensureBinary() {
   if (process.env.LEDGERFUL_MCP_BIN_OVERRIDE) {
     const override = path.resolve(process.env.LEDGERFUL_MCP_BIN_OVERRIDE);
     if (!fs.existsSync(override)) {
@@ -153,22 +234,11 @@ async function ensureBinary(options = {}) {
     }
     return override;
   }
-
   const target = resolveTarget();
-  const installDir = path.join(cacheRoot(), packageVersion(), target.asset);
-  const binaryPath = path.join(installDir, target.binary);
-  if (fs.existsSync(binaryPath)) {
-    return binaryPath;
-  }
-  return installFromRelease(target, installDir, options);
+  const env = process.env;
+  const manifest = configuredTag(env) === pkg.ledgerfulEngineTag ? readPackagedPins() : null;
+  const release = resolveArchiveTrust(target, env, manifest);
+  return installFromRelease(target, release, installPath(cacheRoot(), target, release));
 }
 
-module.exports = {
-  cacheRoot,
-  ensureBinary,
-  installFromRelease,
-  packageVersion,
-  parseChecksum,
-  releaseBaseUrl,
-  sha256File
-};
+module.exports = { ensureBinary, installFromRelease, installPath, releaseBaseUrl, resolveArchiveTrust };
