@@ -6,7 +6,7 @@ How Ledgerful reaches package managers. Distribution only — no engine runtime,
 
 | Channel | Status | Notes |
 |---|---|---|
-| One-line installer (`install/install.{ps1,sh}`) | Live | Downloads release zip/tar.gz + checksum verify |
+| One-line installer (`install/install.{ps1,sh}`) | Live | Requires stable Cosign v3.1.3 or newer. Verifies the selected tag’s release signature before extracting. |
 | `cargo binstall --git …` | Engine-ready | `[package.metadata.binstall]` in `Cargo.toml`; uses release assets |
 | Homebrew tap | Live | Formula (CLI), not cask; tap-first (not homebrew-core); auto-bumped on each release |
 | Scoop bucket | Live | 64-bit portable `.zip` only; auto-bumped on each release |
@@ -23,6 +23,7 @@ Published by `.github/workflows/release.yml` on tags `v*`:
 - `ledgerful-x86_64-apple-darwin.tar.gz` — nested binary
 - `ledgerful-aarch64-apple-darwin.tar.gz` — nested binary
 - Matching `*.sha256` sidecars (authoritative hashes for manifests)
+- Matching `*.bundle` Sigstore signatures for direct archive verification
 
 Homebrew stages the archive’s top-level `ledgerful-{target}/` directory as
 `buildpath`, so the formula install looks for a direct child `ledgerful` first
