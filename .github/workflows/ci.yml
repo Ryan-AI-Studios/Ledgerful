@@ -170,6 +170,8 @@ jobs:
           npm test
       - name: Build export without mcp
         run: cargo build --locked --no-default-features --features export
+      - name: Check dashboard usage status without telemetry support
+        run: cargo test --locked --no-default-features --features web --test integration -- web_security::config_reports_effective_usage_consent_without_changing_it --exact
 
   # macOS is a release target but has no compile gate. A macOS-only scope-owner
   # break reached a release this way. Keep this required.
