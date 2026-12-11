@@ -57,6 +57,9 @@ CLI
 - `ask` invokes the configured backend (local, Gemini, Ollama Cloud, or OpenRouter) for analysis, suggestions, and narrative reporting.
 - `dead-code` reports heuristic high-confidence dead-code *candidates* via graph reachability + git inactivity (not proof of dead code). Default output omits `tests.rs` and exact `#[cfg(test)]` helpers. A stacked exact `#[cfg(test)]` still encloses.
 - `viz-server` serves a WebSocket-fed arc diagram of the Knowledge Graph.
+  Use `viz-server --open` or open the session link printed in the terminal.
+  The link authorizes graph access for that server run, so keep it private.
+  The WebSocket also requires the exact loopback origin shown in the link.
 - `ledger` manages the transactional provenance ledger (start, commit, search, audit, re-sign, graph).
 - `gate` manages observe/enforce mode transitions with signed audit entries.
   Enforce lifecycle integrity (trail retention on promote failure, HEAD-covered
