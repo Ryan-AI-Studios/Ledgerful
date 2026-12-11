@@ -15,18 +15,20 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileRenameInfoEx, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
 };
 
-pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<PathBuf>> {
-    let name = dest
+/// Return the destination with a resolved parent and an exclusive lock handle.
+/// Keep the handle through publication or recovery.
+pub(super) fn lock_destination(destination: &Path) -> Result<(PathBuf, File)> {
+    let name = destination
         .file_name()
         .ok_or_else(|| miette!("Destination path has no file name"))?;
-    let parent = dest
+    let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let parent = fs::canonicalize(parent).into_diagnostic()?;
     let dest = parent.join(name);
     let lock = sibling(&parent, name, ".update.lock");
-    let _lock = File::options()
+    let handle = File::options()
         .write(true)
         .access_mode(GENERIC_WRITE | DELETE)
         .create_new(true)
@@ -40,6 +42,21 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<P
                 lock.display()
             )
         })?;
+    Ok((dest, handle))
+}
+
+pub(super) fn replace_dest_bytes(
+    destination: &Path,
+    payload: &[u8],
+    force_unlock: bool,
+) -> Result<Option<PathBuf>> {
+    let (dest, _lock) = lock_destination(destination)?;
+    let name = dest
+        .file_name()
+        .ok_or_else(|| miette!("Destination path has no file name"))?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| miette!("Destination path has no parent"))?;
 
     let has_old = match fs::symlink_metadata(&dest) {
         Ok(meta)
@@ -58,7 +75,7 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<P
     };
 
     let operation = uuid::Uuid::new_v4().simple().to_string();
-    let stage = sibling(&parent, name, &format!(".{operation}.new"));
+    let stage = sibling(parent, name, &format!(".{operation}.new"));
     let staged = File::options()
         .write(true)
         .access_mode(GENERIC_WRITE | DELETE)
@@ -86,6 +103,17 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<P
             )
         })?;
 
+    // Stop peers only after this updater owns the release lock and has a
+    // complete staged binary. Verify the same directory entry we will replace.
+    if force_unlock {
+        let unlock_destination = if destination.is_absolute() {
+            &dest
+        } else {
+            destination
+        };
+        crate::platform::process_policy::force_unlock_processes(unlock_destination)?;
+    }
+
     if !has_old {
         drop(staged);
         publish_no_replace(&staged_path.0, &dest)
@@ -100,7 +128,7 @@ pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<Option<P
     }
 
     let backup = release_recovery_path(&dest, name);
-    let backup_stage = sibling(&parent, name, &format!(".{operation}.backup"));
+    let backup_stage = sibling(parent, name, &format!(".{operation}.backup"));
     fs::hard_link(&dest, &backup_stage)
         .into_diagnostic()
         .wrap_err_with(|| {
@@ -249,13 +277,13 @@ mod tests {
         let backup = dir.path().join("ledgerful.release-recovery.exe");
 
         assert!(
-            replace_dest_bytes(&dest, b"first executable")
+            replace_dest_bytes(&dest, b"first executable", false)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(fs::read(&dest).unwrap(), b"first executable");
         assert!(!backup.exists());
-        let recovery = replace_dest_bytes(&dest, b"second executable")
+        let recovery = replace_dest_bytes(&dest, b"second executable", false)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -266,7 +294,7 @@ mod tests {
         );
         assert_eq!(fs::read(&dest).unwrap(), b"second executable");
         assert_eq!(fs::read(&backup).unwrap(), b"first executable");
-        replace_dest_bytes(&dest, b"third executable").unwrap();
+        replace_dest_bytes(&dest, b"third executable", false).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"third executable");
         assert_eq!(fs::read(&backup).unwrap(), b"second executable");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -280,7 +308,7 @@ mod tests {
         fs::write(&dest, b"original executable").unwrap();
         fs::create_dir(&backup).unwrap();
 
-        let error = replace_dest_bytes(&dest, b"new executable").unwrap_err();
+        let error = replace_dest_bytes(&dest, b"new executable", false).unwrap_err();
         assert!(error.to_string().contains("recovery copy"));
         assert!(error.to_string().contains("ledgerful.release-recovery.exe"));
         assert_eq!(fs::read(&dest).unwrap(), b"original executable");
@@ -296,7 +324,9 @@ mod tests {
         fs::write(&dest, b"original executable").unwrap();
         fs::write(&lock, b"other operation").unwrap();
 
-        let error = replace_dest_bytes(&dest, b"new executable").unwrap_err();
+        // Force-unlock would reject this foreign destination if attempted
+        // before acquiring the lock.
+        let error = replace_dest_bytes(&dest, b"new executable", true).unwrap_err();
         assert!(error.to_string().contains("update lock"));
         assert_eq!(fs::read(&dest).unwrap(), b"original executable");
         assert_eq!(fs::read(&lock).unwrap(), b"other operation");
@@ -319,7 +349,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let result = replace_dest_bytes(&dest, b"new executable");
+        let result = replace_dest_bytes(&dest, b"new executable", false);
         let still_running = child.try_wait().unwrap().is_none();
         if still_running {
             child.kill().unwrap();
@@ -330,7 +360,7 @@ mod tests {
         assert!(still_running);
         assert_eq!(fs::read(&dest).unwrap(), b"new executable");
         assert_eq!(fs::read(&backup).unwrap(), original);
-        replace_dest_bytes(&dest, b"third executable").unwrap();
+        replace_dest_bytes(&dest, b"third executable", false).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"third executable");
         assert_eq!(fs::read(&backup).unwrap(), b"new executable");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
