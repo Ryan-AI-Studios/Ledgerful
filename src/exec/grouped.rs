@@ -5,6 +5,8 @@
 //! child is a process-group leader; on Windows it runs in a Job Object. Timeout
 //! kills the whole group so grandchildren do not leak.
 
+#[cfg(unix)]
+use nix::libc;
 use process_wrap::std::*;
 use std::io;
 use std::process::{Command, ExitStatus};
