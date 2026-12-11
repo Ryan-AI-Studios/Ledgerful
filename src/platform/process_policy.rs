@@ -1,6 +1,6 @@
 use miette::{Diagnostic, Result};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use thiserror::Error;
 
 /// Built-in toolchain allowlist used by [`ProcessPolicy::default`] and
@@ -242,13 +242,8 @@ pub fn merge_process_policy(
 }
 
 #[cfg(windows)]
-pub fn force_unlock_processes(destination: &Path) -> Result<()> {
+pub fn force_unlock_processes(destination: &std::path::Path) -> Result<()> {
     windows_unlock::force_unlock(destination)
-}
-
-#[cfg(not(windows))]
-pub fn force_unlock_processes(_destination: &Path) -> Result<()> {
-    Ok(())
 }
 
 #[cfg(windows)]

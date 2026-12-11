@@ -236,9 +236,25 @@ fn execute_engine_cargo(ctx: &BinaryUpdateCtx, engine_root: &Path) -> Result<Str
         ));
     }
 
-    if ctx.force_unlock {
-        crate::platform::process_policy::force_unlock_processes(&bin_path)?;
+    let mut cmd = cargo_install_command();
+    cmd.current_dir(engine_root);
+    cmd.args(["install", "--path", "."]);
+    if ctx.force {
+        cmd.arg("--force");
     }
+
+    #[cfg(windows)]
+    let bin_path = if ctx.force_unlock {
+        let (root, destination) = windows_cargo_install_target(&bin_path)?;
+        // Pin Cargo's output before stopping any process. Its configured root
+        // and target can otherwise send the executable to a different path.
+        cmd.arg("--root").arg(root);
+        cmd.args(["--bin", "ledgerful", "--target", "host-tuple"]);
+        crate::platform::process_policy::force_unlock_processes(&destination)?;
+        destination
+    } else {
+        bin_path
+    };
 
     let header = format!(
         "Replacing {} with current source build...\n",
@@ -259,34 +275,66 @@ fn execute_engine_cargo(ctx: &BinaryUpdateCtx, engine_root: &Path) -> Result<Str
 
     let old_path_opt = shadow_copy_path(&bin_path);
 
-    let mut cmd = cargo_install_command();
-    cmd.current_dir(engine_root);
-    cmd.args(["install", "--path", "."]);
-    if ctx.force {
-        cmd.arg("--force");
-    }
-
-    let status = cmd.status().into_diagnostic()?;
-
-    if status.success() {
-        let mut rest = format!(
-            "{} Ledgerful updated successfully.\n",
-            "DONE".if_supports_color(Stream::Stdout, |s| s.style(Style::new().green().bold()))
-        );
-        if let Some(old_path) = old_path_opt {
-            info!("Stale binary moved to: {}", old_path.display());
-            rest.push_str(&format!(
-                "{} Stale binary will be cleaned up on next startup.\n",
-                "INFO:".if_supports_color(Stream::Stdout, |s| s.style(Style::new().blue().bold()))
+    let installed = cmd.status().into_diagnostic().and_then(|status| {
+        if !status.success() {
+            return Err(miette!("Update failed. See above for errors."));
+        }
+        #[cfg(windows)]
+        if ctx.force_unlock && !bin_path.is_file() {
+            return Err(miette!(
+                "Cargo did not install the executable at {}",
+                bin_path.display()
             ));
         }
-        Ok(rest)
-    } else {
-        if let Some(old_path) = old_path_opt {
-            let _ = fs::rename(old_path, bin_path);
+        Ok(())
+    });
+    if let Err(error) = installed {
+        if let Some(old_path) = old_path_opt
+            && let Err(restore) = fs::rename(&old_path, &bin_path)
+        {
+            return Err(error.wrap_err(format!(
+                "Could not restore {} ({restore}). Recovery path is {}",
+                bin_path.display(),
+                old_path.display()
+            )));
         }
-        Err(miette!("Update failed. See above for errors."))
+        return Err(error);
     }
+
+    let mut rest = format!(
+        "{} Ledgerful updated successfully.\n",
+        "DONE".if_supports_color(Stream::Stdout, |s| s.style(Style::new().green().bold()))
+    );
+    if let Some(old_path) = old_path_opt {
+        info!("Stale binary moved to: {}", old_path.display());
+        rest.push_str(&format!(
+            "{} Stale binary will be cleaned up on next startup.\n",
+            "INFO:".if_supports_color(Stream::Stdout, |s| s.style(Style::new().blue().bold()))
+        ));
+    }
+    Ok(rest)
+}
+
+#[cfg(windows)]
+fn windows_cargo_install_target(executable: &Path) -> Result<(PathBuf, PathBuf)> {
+    let invalid_destination = || {
+        miette!(
+            "Cargo force-unlock requires an existing absolute <root>\\bin\\ledgerful.exe installation"
+        )
+    };
+    if !executable.is_absolute() {
+        return Err(invalid_destination());
+    }
+    let destination = fs::canonicalize(executable).map_err(|_| invalid_destination())?;
+    let root = destination
+        .parent()
+        .and_then(Path::parent)
+        .filter(|root| root.join("bin").join("ledgerful.exe") == destination)
+        .ok_or_else(invalid_destination)?;
+    if !destination.is_file() {
+        return Err(invalid_destination());
+    }
+    Ok((root.to_path_buf(), destination))
 }
 
 fn execute_release_archive(ctx: &BinaryUpdateCtx) -> Result<String> {
@@ -662,6 +710,27 @@ mod tests {
         ));
     }
     use env_guard::TempEnv;
+
+    #[cfg(windows)]
+    #[test]
+    fn cargo_force_unlock_requires_an_existing_cargo_bin_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let executable = bin.join("ledgerful.exe");
+        assert!(windows_cargo_install_target(&executable).is_err());
+        fs::write(&executable, b"installed executable").unwrap();
+        assert_eq!(
+            windows_cargo_install_target(&executable).unwrap(),
+            (root.clone(), executable)
+        );
+
+        let portable = root.join("ledgerful.exe");
+        fs::write(&portable, b"portable executable").unwrap();
+        assert!(windows_cargo_install_target(&portable).is_err());
+        assert!(windows_cargo_install_target(Path::new("bin/ledgerful.exe")).is_err());
+    }
 
     fn engine_fixture(root: &Path) {
         fs::create_dir_all(root.join("src").join("cli").join("args")).unwrap();
