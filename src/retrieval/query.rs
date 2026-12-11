@@ -567,43 +567,68 @@ fn retrieve_doc_chunks(
     model_name: &str,
     limit: usize,
 ) -> Result<Vec<RetrievedChunk>, String> {
-    // Read the text and its vector from one snapshot. Scan doc keys and look
-    // up the embedding by its full unique key, including the active model.
+    let mut scores: Vec<(String, f32, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT entity_id, vector, content_hash FROM embeddings
+                 WHERE entity_type = 'doc_chunk' AND model_name = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([model_name]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let vector: Vec<u8> = row.get(1).map_err(|e| e.to_string())?;
+            if let Ok(similarity) = cosine_sim(query_vec, &decode_vector(&vector)?) {
+                let entity_id = row.get(0).map_err(|e| e.to_string())?;
+                let hash = row.get(2).map_err(|e| e.to_string())?;
+                scores.push((entity_id, similarity, hash));
+            }
+        }
+    }
+    if scores.is_empty() {
+        return Ok(Vec::new());
+    }
+    scores.sort_unstable_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
     let mut stmt = conn
         .prepare(
-            "SELECT e.entity_id, e.content_hash, e.vector, d.content, d.heading, d.file_path
-             FROM doc_chunks d CROSS JOIN embeddings e
-             WHERE e.entity_type = 'doc_chunk' AND e.entity_id = d.file_path || '::' || d.chunk_index
-               AND e.model_name = ?1",
+            "SELECT content, heading, file_path FROM doc_chunks WHERE file_path = ?1 AND chunk_index = ?2",
         )
         .map_err(|e| e.to_string())?;
-    let mut rows = stmt.query([model_name]).map_err(|e| e.to_string())?;
     let mut results = Vec::new();
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        let hash: String = row.get(1).map_err(|e| e.to_string())?;
-        let content: String = row.get(3).map_err(|e| e.to_string())?;
+    for (entity_id, similarity, hash) in scores {
+        let Some((file_path, chunk_index)) = entity_id.rsplit_once("::") else {
+            continue;
+        };
+        let Ok(chunk_index) = chunk_index.parse::<i64>() else {
+            continue;
+        };
+        let row = stmt.query_row(rusqlite::params![file_path, chunk_index], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        });
+        let Ok((content, heading, file_path)) = row else {
+            continue;
+        };
+        // Compare to the hash read alongside the scored vector. The chunk
+        // may have changed or disappeared since ranking.
         if content_hash(&content) != hash {
             continue;
         }
-        let vector: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
-        if let Ok(similarity) = cosine_sim(query_vec, &decode_vector(&vector)?) {
-            results.push(RetrievedChunk {
-                entity_id: row.get(0).map_err(|e| e.to_string())?,
-                similarity,
-                content,
-                heading: row.get(4).map_err(|e| e.to_string())?,
-                file_path: row.get(5).map_err(|e| e.to_string())?,
-            });
+        results.push(RetrievedChunk {
+            entity_id,
+            similarity,
+            content,
+            heading,
+            file_path,
+        });
+        if results.len() == limit {
+            break;
         }
     }
-    results.sort_unstable_by(|a, b| {
-        b.similarity
-            .partial_cmp(&a.similarity)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.entity_id.cmp(&b.entity_id))
-    });
-    results.truncate(limit);
-
     Ok(results)
 }
 
@@ -767,6 +792,12 @@ mod tests {
         // k=2, overfetch = 6 or min(6,5)=5. Returns all 5 sorted.
         assert_eq!(results.len(), 5);
         assert!(results[0].similarity >= results[1].similarity);
+        let limited = retrieve_top_k(&conn, &query, "doc_chunk", "test-model", 1).unwrap();
+        let ids: Vec<_> = limited
+            .iter()
+            .map(|result| result.entity_id.as_str())
+            .collect();
+        assert_eq!(ids, ["docs/0.md::0", "docs/1.md::0", "docs/2.md::0"]);
 
         let switched = retrieve_top_k(&conn, &query, "doc_chunk", "old-model", 1).unwrap();
         let ids: Vec<_> = switched
