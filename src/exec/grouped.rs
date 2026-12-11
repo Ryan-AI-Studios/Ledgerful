@@ -608,6 +608,17 @@ mod tests {
     const INHERITED_CAPTURE_PIPE_TEST: &str =
         "exec::grouped::tests::inherited_capture_pipe_fixture";
 
+    fn capture_fixture_command(mode: &'static str) -> Command {
+        // Relaunch this test executable with only the named fixture enabled.
+        // nosemgrep: rust.lang.security.current-exe.current-exe
+        let executable = std::env::current_exe().unwrap();
+        let mut command = Command::new(executable);
+        command
+            .args(["--exact", INHERITED_CAPTURE_PIPE_TEST, "--nocapture"])
+            .env(INHERITED_CAPTURE_PIPE_FIXTURE, mode);
+        command
+    }
+
     #[test]
     #[allow(
         clippy::zombie_processes,
@@ -619,18 +630,12 @@ mod tests {
                 eprintln!("direct-child-exiting {}", std::process::id());
                 // The fixture's descendant inherits both output handles and
                 // stays in the process group after this direct parent exits.
-                let _descendant = Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", INHERITED_CAPTURE_PIPE_TEST, "--nocapture"])
-                    .env(INHERITED_CAPTURE_PIPE_FIXTURE, "descendant")
-                    .spawn()
-                    .unwrap();
+                let _descendant = capture_fixture_command("descendant").spawn().unwrap();
             }
             Ok("descendant") => std::thread::sleep(Duration::from_secs(30)),
             #[cfg(windows)]
             Ok("quiet-parent") => {
-                let _descendant = Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", INHERITED_CAPTURE_PIPE_TEST, "--nocapture"])
-                    .env(INHERITED_CAPTURE_PIPE_FIXTURE, "quiet-descendant")
+                let _descendant = capture_fixture_command("quiet-descendant")
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .spawn()
@@ -651,11 +656,8 @@ mod tests {
     fn capture_waits_for_job_member_without_captured_output_handles() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("quiet-descendant-finished");
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--exact", INHERITED_CAPTURE_PIPE_TEST, "--nocapture"])
-            .env(INHERITED_CAPTURE_PIPE_FIXTURE, "quiet-parent")
-            .env("LEDGERFUL_TEST_CAPTURE_QUIET_MARKER", &marker);
+        let mut command = capture_fixture_command("quiet-parent");
+        command.env("LEDGERFUL_TEST_CAPTURE_QUIET_MARKER", &marker);
         let output = spawn_wait_grouped_captured(command, Duration::from_secs(10), 1024)
             .expect("capture quiet fixture");
         assert!(output.status.success(), "{output:?}");
@@ -667,10 +669,7 @@ mod tests {
 
     #[test]
     fn capture_deadline_covers_descendant_holding_pipes_after_direct_exit() {
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--exact", INHERITED_CAPTURE_PIPE_TEST, "--nocapture"])
-            .env(INHERITED_CAPTURE_PIPE_FIXTURE, "parent");
+        let command = capture_fixture_command("parent");
         let timeout = Duration::from_secs(10);
         let start = Instant::now();
         let error = spawn_wait_grouped_captured(command, timeout, 1024 * 1024).unwrap_err();
