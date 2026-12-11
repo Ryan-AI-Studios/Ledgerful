@@ -45,7 +45,7 @@
         <h2>Overview of licenses:</h2>
         <ul class="licenses-overview">
             <li><a href="#Apache-2.0">Apache License 2.0</a> (525)</li>
-            <li><a href="#MIT">MIT License</a> (197)</li>
+            <li><a href="#MIT">MIT License</a> (198)</li>
             <li><a href="#ISC">ISC License</a> (24)</li>
             <li><a href="#Unicode-3.0">Unicode License v3</a> (20)</li>
             <li><a href="#BSD-3-Clause">BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License</a> (15)</li>
@@ -12238,7 +12238,7 @@ limitations under the License.
                     <li><a href=" https://github.com/taiki-e/portable-atomic ">portable-atomic 1.13.1</a></li>
                     <li><a href=" https://github.com/dtolnay/prettyplease ">prettyplease 0.2.37</a></li>
                     <li><a href=" https://github.com/dtolnay/proc-macro2 ">proc-macro2 1.0.107</a></li>
-                    <li><a href=" https://github.com/watchexec/process-wrap ">process-wrap 10.0.2</a></li>
+                    <li><a href=" https://github.com/watchexec/process-wrap ">process-wrap 11.0.0</a></li>
                     <li><a href=" https://github.com/dtolnay/quote ">quote 1.0.47</a></li>
                     <li><a href=" https://github.com/r-efi/r-efi ">r-efi 5.3.0</a></li>
                     <li><a href=" https://github.com/r-efi/r-efi ">r-efi 6.0.0</a></li>
@@ -14796,7 +14796,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.Apache License
                 <h3 id="MIT">MIT License</h3>
                 <h4>Used by:</h4>
                 <ul class="license-used-by">
-                    <li><a href=" https://github.com/katharostech/cfg_aliases ">cfg_aliases 0.2.1</a></li>
+                    <li><a href=" https://github.com/katharostech/cfg_aliases ">cfg_aliases 0.2.2</a></li>
                 </ul>
                 <pre class="license-text"># 3rd Party Notices
 
@@ -17061,7 +17061,7 @@ SOFTWARE.
                 <h3 id="MIT">MIT License</h3>
                 <h4>Used by:</h4>
                 <ul class="license-used-by">
-                    <li><a href=" https://github.com/katharostech/cfg_aliases ">cfg_aliases 0.2.1</a></li>
+                    <li><a href=" https://github.com/katharostech/cfg_aliases ">cfg_aliases 0.2.2</a></li>
                 </ul>
                 <pre class="license-text">MIT License
 
@@ -17921,6 +17921,7 @@ THE SOFTWARE.
                 <h4>Used by:</h4>
                 <ul class="license-used-by">
                     <li><a href=" https://github.com/nix-rust/nix ">nix 0.31.3</a></li>
+                    <li><a href=" https://github.com/nix-rust/nix ">nix 0.32.0</a></li>
                 </ul>
                 <pre class="license-text">The MIT License (MIT)
 
