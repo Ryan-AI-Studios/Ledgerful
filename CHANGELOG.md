@@ -6,6 +6,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Declare bearer authentication on the dashboard OpenAPI operations that require it and identify the two public bootstrap routes.
+- Validate embedding response identity, count, and vector dimensions before indexing. Preserve character boundaries in long input and respect embedding-only endpoint configuration.
+- Stage complete Windows release updates before replacing the installed executable and retain the previous executable for recovery. Force-unlock checks the exact running installation and serializes replacement.
+- Verify the downloaded update's Sigstore bundle against the Ledgerful release workflow and requested tag before extraction or replacement.
+- Require a per-run capability and the advertised loopback origin before the visualizer sends graph data. Create public export keys with private permissions from the outset.
+- Bound command capture after the direct child exits and report effective usage consent in the dashboard.
+- Run the packaging tests for packaging-only pull requests and use the workspace Rust version for release builds.
+
 ## [0.2.21] - 2026-12-11
 
 ### Changed

@@ -452,6 +452,14 @@ ledgerful update --binary
 
 `ledgerful init` treats alias repair as best-effort.
 
+## Binary release updates
+
+`ledgerful update --binary` checks the published SHA-256 and verifies the
+archive's Sigstore bundle before extraction. The bundle must identify the
+Ledgerful release workflow and the requested tag. If verification fails, the
+installed executable stays in place. A dry run prints the bundle location
+without fetching the archive or bundle.
+
 ### Windows release updates
 
 Use a local installation filesystem that supports hard links and atomic replacement,
