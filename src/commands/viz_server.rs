@@ -313,6 +313,10 @@ fn build_snapshot_message(snap: &GraphSnapshot) -> String {
     .to_string()
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "Tungstenite requires the handshake callback to return an unboxed HTTP response"
+)]
 async fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
