@@ -131,8 +131,11 @@ jobs:
           if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Expected a native x64 runner' }
           $proof = Join-Path $env:RUNNER_TEMP ('ledgerful-scoop-' + [guid]::NewGuid())
           $env:SCOOP = Join-Path $env:GITHUB_WORKSPACE 'proof-scoop'
+          $env:SCOOP_GLOBAL = Join-Path $proof 'global'
           $env:SCOOP_CACHE = Join-Path $proof 'cache'
           $env:XDG_CONFIG_HOME = Join-Path $proof 'config'
+          # The official bootstrap creates shims before the CLI enumerates commands.
+          New-Item -ItemType Directory -Path (Join-Path $env:SCOOP 'shims') | Out-Null
           $scoopRepo = Join-Path $env:SCOOP 'apps/scoop/current'
           $bucket = Join-Path $env:SCOOP 'buckets/ledgerful-proof'
           if ((git -C $scoopRepo rev-parse HEAD) -cne $env:SCOOP_SHA) { throw 'Scoop commit mismatch' }
