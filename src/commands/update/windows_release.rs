@@ -1,0 +1,307 @@
+//! Publish a complete release executable without vacating the Windows install path.
+
+use miette::{IntoDiagnostic, Result, WrapErr, miette};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::mem::{offset_of, size_of};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_RENAME_INFO,
+    FileRenameInfoEx, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
+};
+
+pub(super) fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
+    let name = dest
+        .file_name()
+        .ok_or_else(|| miette!("Destination path has no file name"))?;
+    let parent = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent).into_diagnostic()?;
+    let dest = parent.join(name);
+    let lock = sibling(&parent, name, ".update.lock");
+    let _lock = File::options()
+        .write(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(&lock)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("Could not acquire the update lock at {}", lock.display()))?;
+
+    let has_old = match fs::symlink_metadata(&dest) {
+        Ok(meta)
+            if meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 =>
+        {
+            true
+        }
+        Ok(_) => {
+            return Err(miette!(
+                "Update destination is not a regular file: {}",
+                dest.display()
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).into_diagnostic(),
+    };
+
+    let operation = uuid::Uuid::new_v4().simple().to_string();
+    let stage = sibling(&parent, name, &format!(".{operation}.new"));
+    let staged = File::options()
+        .write(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .share_mode(0)
+        .open(&stage)
+        .into_diagnostic()
+        .wrap_err_with(|| {
+            format!(
+                "Could not create the staged executable at {}",
+                stage.display()
+            )
+        })?;
+    // Drop the handle before the cleanup guard tries to remove an unpublished file.
+    let staged_path = Unpublished(stage);
+    let mut staged = staged;
+    staged
+        .write_all(payload)
+        .and_then(|()| staged.sync_all())
+        .into_diagnostic()
+        .wrap_err_with(|| {
+            format!(
+                "Could not flush the staged executable at {}",
+                staged_path.0.display()
+            )
+        })?;
+
+    if !has_old {
+        drop(staged);
+        return publish_no_replace(&staged_path.0, &dest)
+            .into_diagnostic()
+            .wrap_err_with(|| {
+                format!(
+                    "Could not publish the staged executable at {}",
+                    dest.display()
+                )
+            });
+    }
+
+    let backup = super::shadow_backup_path(&dest).ok_or_else(|| {
+        miette!(
+            "Could not determine the recovery path for {}",
+            dest.display()
+        )
+    })?;
+    let backup_stage = sibling(&parent, name, &format!(".{operation}.backup"));
+    fs::hard_link(&dest, &backup_stage)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("Could not create a recovery copy of {}", dest.display()))?;
+    let backup_stage = Unpublished(backup_stage);
+    let backup_handle = File::options()
+        .access_mode(DELETE)
+        .open(&backup_stage.0)
+        .into_diagnostic()
+        .wrap_err_with(|| {
+            format!(
+                "Could not open the recovery copy at {}",
+                backup_stage.0.display()
+            )
+        })?;
+    replace_open_file(&backup_handle, &backup)
+        .into_diagnostic()
+        .wrap_err_with(|| {
+            format!(
+                "Could not preserve the recovery copy at {}. If an earlier executable is still running, close it and retry",
+                backup.display()
+            )
+        })?;
+    drop(backup_handle);
+
+    replace_open_file(&staged, &dest)
+        .into_diagnostic()
+        .wrap_err_with(|| {
+            format!(
+                "Could not replace {}. The previous executable is available at {}",
+                dest.display(),
+                backup.display()
+            )
+        })
+}
+
+fn sibling(parent: &Path, name: &OsStr, suffix: &str) -> PathBuf {
+    let mut sibling = OsString::from(".");
+    sibling.push(name);
+    sibling.push(suffix);
+    parent.join(sibling)
+}
+
+struct Unpublished(PathBuf);
+
+impl Drop for Unpublished {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_file(&self.0)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %self.0.display(), %error, "Could not clean up updater staging file");
+        }
+    }
+}
+
+fn publish_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: Both absolute paths are NUL-terminated and live for the call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let success = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn replace_open_file(source: &File, destination: &Path) -> io::Result<()> {
+    // FILE_RENAME_INFO flags for FileRenameInfoEx; windows-sys exposes these
+    // constants under a WindowsProgramming feature the updater does not need.
+    const REPLACE_IF_EXISTS: u32 = 0x1;
+    const POSIX_SEMANTICS: u32 = 0x2;
+    let name: Vec<u16> = destination.as_os_str().encode_wide().collect();
+    let name_bytes = name.len() * size_of::<u16>();
+    let name_offset = offset_of!(FILE_RENAME_INFO, FileName);
+    let buffer_size =
+        (name_offset + name_bytes + size_of::<u16>()).max(size_of::<FILE_RENAME_INFO>());
+    // FILE_RENAME_INFO has a variable-length UTF-16 tail. Allocate a zeroed,
+    // pointer-aligned buffer including a trailing NUL outside FileNameLength.
+    let mut storage = vec![0_usize; buffer_size.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: The aligned allocation holds the fixed fields and the full name.
+    // The source has DELETE access and the buffer stays live for the synchronous call.
+    // POSIX semantics lets a mapped executable keep its existing image after the rename.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let success = unsafe {
+        (*info).Anonymous.Flags = REPLACE_IF_EXISTS | POSIX_SEMANTICS;
+        (*info).FileNameLength = name_bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            info.cast::<u8>().add(name_offset).cast(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            source.as_raw_handle(),
+            FileRenameInfoEx,
+            info.cast(),
+            buffer_size as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn fresh_install_and_successive_updates_keep_complete_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ledgerful.exe");
+        let backup = dir.path().join("ledgerful.old.exe");
+
+        replace_dest_bytes(&dest, b"first executable").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"first executable");
+        assert!(!backup.exists());
+        replace_dest_bytes(&dest, b"second executable").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"second executable");
+        assert_eq!(fs::read(&backup).unwrap(), b"first executable");
+        replace_dest_bytes(&dest, b"third executable").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"third executable");
+        assert_eq!(fs::read(&backup).unwrap(), b"second executable");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn backup_conflict_leaves_destination_and_conflicting_directory_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ledgerful.exe");
+        let backup = dir.path().join("ledgerful.old.exe");
+        fs::write(&dest, b"original executable").unwrap();
+        fs::create_dir(&backup).unwrap();
+
+        let error = replace_dest_bytes(&dest, b"new executable").unwrap_err();
+        assert!(error.to_string().contains("recovery copy"));
+        assert!(error.to_string().contains("ledgerful.old.exe"));
+        assert_eq!(fs::read(&dest).unwrap(), b"original executable");
+        assert!(backup.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn update_lock_preserves_a_destination_owned_by_another_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ledgerful.exe");
+        let lock = dir.path().join(".ledgerful.exe.update.lock");
+        fs::write(&dest, b"original executable").unwrap();
+        fs::write(&lock, b"other operation").unwrap();
+
+        let error = replace_dest_bytes(&dest, b"new executable").unwrap_err();
+        assert!(error.to_string().contains("update lock"));
+        assert_eq!(fs::read(&dest).unwrap(), b"original executable");
+        assert_eq!(fs::read(&lock).unwrap(), b"other operation");
+    }
+
+    #[test]
+    fn can_publish_over_a_live_image_and_leave_its_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ledgerful.exe");
+        let backup = dir.path().join("ledgerful.old.exe");
+        let native_cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        fs::copy(native_cmd, &dest).unwrap();
+        let original = fs::read(&dest).unwrap();
+        let mut child = Command::new(&dest)
+            .args(["/D", "/Q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let result = replace_dest_bytes(&dest, b"new executable");
+        let blocked = replace_dest_bytes(&dest, b"third executable");
+        let still_running = child.try_wait().unwrap().is_none();
+        if still_running {
+            child.kill().unwrap();
+        }
+        child.wait().unwrap();
+
+        result.unwrap();
+        let error = blocked.unwrap_err();
+        assert!(error.to_string().contains("recovery copy"));
+        assert!(still_running);
+        assert_eq!(fs::read(&dest).unwrap(), b"new executable");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        replace_dest_bytes(&dest, b"third executable").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"third executable");
+        assert_eq!(fs::read(&backup).unwrap(), b"new executable");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}

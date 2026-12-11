@@ -16,6 +16,10 @@ use std::process::Command;
 use std::time::Duration;
 use tracing::info;
 
+#[cfg(windows)]
+#[path = "windows_release.rs"]
+mod windows_release;
+
 /// Same names as 0201 `ARCHIVE_*` (copy; do not mutate pins).
 pub(crate) const ARCHIVE_WINDOWS: &str = "ledgerful-x86_64-pc-windows-msvc.zip";
 pub(crate) const ARCHIVE_LINUX: &str = "ledgerful-x86_64-unknown-linux-gnu.tar.gz";
@@ -604,16 +608,16 @@ fn replace_dest_bytes(dest: &Path, payload: &[u8]) -> Result<()> {
         fs::rename(&sibling, dest).into_diagnostic()?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let old = shadow_copy_path(dest);
-        if let Err(e) = fs::write(dest, payload) {
-            if let Some(old_path) = old {
-                let _ = fs::rename(old_path, dest);
-            }
-            return Err(e).into_diagnostic();
-        }
-        Ok(())
+        windows_release::replace_dest_bytes(dest, payload)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dest, payload);
+        Err(miette!(
+            "Binary replacement is unsupported on this platform"
+        ))
     }
 }
 
@@ -626,17 +630,22 @@ fn cargo_install_command() -> Command {
 }
 
 fn shadow_copy_path(bin_path: &Path) -> Option<PathBuf> {
-    let mut old_path = bin_path.to_path_buf();
-    let stem = bin_path.file_stem()?.to_string_lossy();
-    match bin_path.extension() {
-        Some(ext) => old_path.set_file_name(format!("{stem}.old.{}", ext.to_string_lossy())),
-        None => old_path.set_file_name(format!("{stem}.old")),
-    }
+    let old_path = shadow_backup_path(bin_path)?;
     if fs::rename(bin_path, &old_path).is_ok() {
         Some(old_path)
     } else {
         None
     }
+}
+
+fn shadow_backup_path(bin_path: &Path) -> Option<PathBuf> {
+    let mut name = bin_path.file_stem()?.to_os_string();
+    name.push(".old");
+    if let Some(ext) = bin_path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    Some(bin_path.with_file_name(name))
 }
 
 #[cfg(test)]
