@@ -66,7 +66,7 @@ Package accepted on winget (2026-07-30); <!-- lf-floor:I-57 -->community index i
 winget install Ledgerful.Ledgerful
 ```
 
-`winget install` also pulls the dependency the indexed manifests declare: `Microsoft.VCRedist.2015+.x64` appears in the 0.2.17, 0.2.18 and 0.2.19 manifests, so the Visual C++ 2015+ x64 runtime is installed alongside Ledgerful. That is a property of the indexed winget package, not a claim about the portable ZIP.
+The 0.2.17, 0.2.18 and 0.2.19 WinGet manifests declared `Microsoft.VCRedist.2015+.x64` as a dependency. The [0.2.21 WinGet manifest](https://github.com/microsoft/winget-pkgs/pull/503659) lists zero package dependencies.
 
 The community index can lag a merge by minutes–hours. History: 0.2.11 was [#423248](https://github.com/microsoft/winget-pkgs/pull/423248) merged 2026-08-26; leftover PRs [#415913](https://github.com/microsoft/winget-pkgs/pull/415913) (0.2.8, merged) and [#416853](https://github.com/microsoft/winget-pkgs/pull/416853) (0.2.9, closed-superseded) are not current lag of Latest. Architecture and secrets: [package-distribution.md](package-distribution.md).
 
@@ -456,7 +456,7 @@ ledgerful update --binary
 
 `ledgerful update --binary` checks the published SHA-256 and verifies the
 archive's Sigstore bundle before extraction. The bundle must identify the
-Ledgerful release workflow and the requested tag. If verification fails, the
+Ledgerful release workflow and the tag resolved from GitHub Latest. If verification fails, the
 installed executable stays in place. A dry run prints the bundle location
 without fetching the archive or bundle.
 

@@ -285,7 +285,7 @@ bash scripts/test-refresh-distribution-floors.sh
 
 - Identifier: `Ledgerful.Ledgerful` (accepted 2026-07-30; <!-- lf-floor:P-215 -->live on winget at **0.2.21**, manifests 2026-12-11<!-- /lf-floor:P-215 -->)
 - Install: `winget install Ledgerful.Ledgerful`
-- Prerequisite: the 0.2.17, 0.2.18 and 0.2.19 manifests declare `Microsoft.VCRedist.2015+.x64` as a package dependency, so `winget install` pulls the Visual C++ 2015+ x64 runtime. This is a property of the indexed winget package, not a claim about the portable ZIP.
+- The 0.2.17, 0.2.18 and 0.2.19 manifests declared `Microsoft.VCRedist.2015+.x64` as a dependency. The [0.2.21 WinGet manifest](https://github.com/microsoft/winget-pkgs/pull/503659) lists zero package dependencies.
 - Note: <!-- lf-floor:P-217 -->community index **0.2.21**. GitHub Release **v0.2.21** published 2026-12-11;<!-- /lf-floor:P-217 --> History: 0.2.12 was [#430322](https://github.com/microsoft/winget-pkgs/pull/430322) **merged** 2026-09-06; 0.2.11 was [#423248](https://github.com/microsoft/winget-pkgs/pull/423248) merged 2026-08-26; leftover [#415913](https://github.com/microsoft/winget-pkgs/pull/415913) (0.2.8) **merged**; [#416853](https://github.com/microsoft/winget-pkgs/pull/416853) (0.2.9) **closed-superseded**. The community index can lag a merge by minutes–hours; do not invent a `winget search` result.
 - Action: `vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54` (tag v2, SHA-pinned)
 - Installer regex: portable `ledgerful-x86_64-pc-windows-msvc.zip`
