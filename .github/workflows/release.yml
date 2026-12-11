@@ -751,6 +751,19 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
           # cache intentionally off — publish job must not depend on npm cache state
+      - name: Require exact npm custody artifact IDs
+        shell: bash
+        env:
+          MCP_PACK_ARTIFACT_ID: ${{ needs.mcp-package.outputs.artifact_id }}
+          MCP_PINS_ARTIFACT_ID: ${{ needs.sign.outputs.verified_pins_artifact_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$MCP_PACK_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ||
+                ! "$MCP_PINS_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ||
+                "$MCP_PACK_ARTIFACT_ID" == "$MCP_PINS_ARTIFACT_ID" ]]; then
+            echo 'Cannot identify both exact npm custody artifacts' >&2
+            exit 1
+          fi
       - name: Download the exact packed npm artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -801,7 +814,13 @@ jobs:
                 echo "error: unexpected decision '${decision}' for skip exit 2" >&2
                 exit 1
               fi
-              echo "decision=skip — re-dispatch safe, not publishing"
+              registered_integrity="$(npm view "@ledgerful/mcp-server@${MCP_VERSION}" dist.integrity --json | jq -er 'select(type == "string")')"
+              approved_integrity="sha512-$(openssl dgst -sha512 -binary "$package" | openssl base64 -A)"
+              if [ "$registered_integrity" != "$approved_integrity" ]; then
+                echo 'The published npm version does not match the approved tarball' >&2
+                exit 1
+              fi
+              echo "decision=skip — the registry already contains the approved tarball"
               exit 0
               ;;
             1|3)
