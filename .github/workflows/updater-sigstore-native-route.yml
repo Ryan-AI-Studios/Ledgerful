@@ -1,0 +1,55 @@
+name: Signed native updater route proof
+
+on:
+  push:
+    branches: [proof/updater-sigstore-native-route]
+    paths:
+      - .github/workflows/updater-sigstore-native-route.yml
+      - tests/fixtures/updater-sigstore-native-route/**
+
+permissions:
+  contents: read
+
+jobs:
+  native-route:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/proof/updater-sigstore-native-route'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            python: python3
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            python: python
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            python: python3
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            python: python3
+    env:
+      PROOF_PYTHON: ${{ matrix.python }}
+      PROOF_TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.98.1"
+      - name: Verify the signed route against the native target
+        run: '"$PROOF_PYTHON" -B tests/fixtures/updater-sigstore-native-route/hosted_native.py "$PROOF_TARGET"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: updater-native-route-${{ matrix.target }}
+          path: ${{ runner.temp }}/updater-native-route/evidence/
+          if-no-files-found: warn
