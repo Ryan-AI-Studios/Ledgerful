@@ -76,7 +76,7 @@ pub(crate) use crate::commands::web::types::{
         trends_handler,
         sync_status_handler
     ),
-    modifiers(&ChangeEvidenceSecurity),
+    modifiers(&DashboardSecurity),
     components(schemas(
         UserSession,
         SessionExchangeRequest,
@@ -143,17 +143,40 @@ pub(crate) use crate::commands::web::types::{
 pub struct ApiDoc;
 
 #[cfg(any(test, feature = "openapi", feature = "web"))]
-struct ChangeEvidenceSecurity;
+struct DashboardSecurity;
 
 #[cfg(any(test, feature = "openapi", feature = "web"))]
-impl utoipa::Modify for ChangeEvidenceSecurity {
+impl utoipa::Modify for DashboardSecurity {
     fn modify(&self, api: &mut utoipa::openapi::OpenApi) {
-        use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
+        use utoipa::openapi::security::{
+            Http, HttpAuthScheme, SecurityRequirement, SecurityScheme,
+        };
         if let Some(components) = &mut api.components {
             components.add_security_scheme(
                 "changeEvidenceBearer",
                 SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
             );
+        }
+        api.security = Some(vec![SecurityRequirement::new(
+            "changeEvidenceBearer",
+            Vec::<String>::new(),
+        )]);
+        // These operations are registered outside the dashboard bearer middleware.
+        if let Some(operation) = api
+            .paths
+            .paths
+            .get_mut("/health")
+            .and_then(|path| path.get.as_mut())
+        {
+            operation.security = Some(Vec::new());
+        }
+        if let Some(operation) = api
+            .paths
+            .paths
+            .get_mut("/api/session/exchange")
+            .and_then(|path| path.post.as_mut())
+        {
+            operation.security = Some(Vec::new());
         }
     }
 }
