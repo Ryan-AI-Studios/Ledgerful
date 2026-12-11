@@ -802,7 +802,8 @@
           "429": {
             "description": "Auth-failure rate limit exceeded"
           }
-        }
+        },
+        "security": []
       }
     },
     "/api/snapshot": {
@@ -1020,7 +1021,8 @@
               }
             }
           }
-        }
+        },
+        "security": []
       }
     }
   },
@@ -3733,6 +3735,11 @@
     {
       "name": "sync",
       "description": "Local M0 sync state"
+    }
+  ],
+  "security": [
+    {
+      "changeEvidenceBearer": []
     }
   ]
 }
