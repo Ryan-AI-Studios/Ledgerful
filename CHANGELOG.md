@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.21] - 2026-12-11
+
 ### Changed
 
 - **Published macOS launch audit (0631):** the manual release audit verifies the Intel and Apple Silicon archives on native macOS 15 runners, including archive integrity, exact version and first initialization.
