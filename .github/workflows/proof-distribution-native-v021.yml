@@ -1,0 +1,202 @@
+name: Proof of native v0.2.21 package installs
+
+on:
+  push:
+    branches: [proof/distribution-native-v021]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: v0.2.21
+  RELEASE_SHA: 621153209a3cdc16672fa680dfc95573e083699e
+  RELEASE_BASE: https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.21
+  LEDGERFUL_NO_NETWORK: "1"
+
+jobs:
+  homebrew:
+    name: Homebrew (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            archive: ledgerful-aarch64-apple-darwin.tar.gz
+            sha256: d5d58161d52cb226e19e27877e622e9d56807e9381e44ae8ec51a829097292f5
+          - runner: macos-15-intel
+            arch: x86_64
+            archive: ledgerful-x86_64-apple-darwin.tar.gz
+            sha256: 182b418286d02f255dcabff57421b0d3deba8bfd6ab73915fbb5129b3e588452
+    env:
+      TAP_SHA: 44e13adcb898f050b0af0b4cb44b257764b226a9
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      ARCHIVE: ${{ matrix.archive }}
+      SHA256: ${{ matrix.sha256 }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - name: Install pinned formula with Homebrew and launch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          work="$(mktemp -d "$RUNNER_TEMP/ledgerful-brew.XXXXXXXX")"
+          export HOMEBREW_CACHE="$work/cache"
+          export HOMEBREW_TEMP="$work/temp"
+          export HOMEBREW_USER_CONFIG_HOME="$work/config"
+          mkdir -p "$HOMEBREW_CACHE" "$HOMEBREW_TEMP" "$HOMEBREW_USER_CONFIG_HOME" "$work/repo"
+          brew --version
+          tap=Ryan-AI-Studios/tap
+          formula="$tap/ledgerful"
+          url="$RELEASE_BASE/$ARCHIVE"
+
+          brew tap "$tap" https://github.com/Ryan-AI-Studios/homebrew-tap.git
+          tap_path="$(brew --repository "$tap")"
+          git -C "$tap_path" fetch --depth=1 origin "$TAP_SHA"
+          git -C "$tap_path" checkout --detach FETCH_HEAD
+          test "$(git -C "$tap_path" rev-parse HEAD)" = "$TAP_SHA"
+          test -z "$(git -C "$tap_path" status --porcelain)"
+          brew trust --formula "$formula"
+
+          brew info --json=v2 "$formula" > "$work/formula.json"
+          jq -e --arg version "${RELEASE_TAG#v}" --arg url "$url" --arg hash "$SHA256" '
+            .formulae | length == 1 and
+            (.[0].versions.stable == $version and .[0].urls.stable.url == $url and .[0].urls.stable.checksum == $hash)
+          ' "$work/formula.json"
+          curl --fail --silent --show-error --location --max-time 60 "$url.sha256" -o "$work/published.sha256"
+          test "$(awk 'NR == 1 { print $1 }' "$work/published.sha256")" = "$SHA256"
+          if brew --prefix --installed "$formula"; then
+            echo "::error::Ledgerful was already installed before the proof"
+            exit 1
+          fi
+
+          brew install "$formula"
+          test "$(git -C "$tap_path" rev-parse HEAD)" = "$TAP_SHA"
+          cached="$(brew --cache --build-from-source "$formula")"
+          test -f "$cached"
+          actual="$(shasum -a 256 "$cached" | awk '{print $1}')"
+          test "$actual" = "$SHA256"
+
+          bin="$(brew --prefix --installed "$formula")/bin/ledgerful"
+          test -x "$bin"
+          test "$(lipo -archs "$bin")" = "$EXPECTED_ARCH"
+          version="$("$bin" --version)"
+          test "$version" = "ledgerful ${RELEASE_TAG#v} (${RELEASE_SHA:0:12})"
+          cd "$work/repo"
+          git init -q
+          git -c user.name=ci -c user.email=ci@ledgerful.invalid commit --allow-empty -qm init
+          "$bin" init --force
+          test -d .ledgerful/state
+          {
+            echo '### Homebrew native install and launch passed'
+            printf -- '- Tap commit: %s\n- Architecture: %s\n- Cached archive SHA-256: %s\n- Executable: %s\n- Version: %s\n' \
+              "$TAP_SHA" "$EXPECTED_ARCH" "$actual" "$bin" "$version"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  scoop:
+    name: Scoop (x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      SCOOP_SHA: e6aa3b366bdee8ed138c1e0f7b85192ebdd35d0f
+      BUCKET_SHA: 268f2efc4af9ba6f7b134599ed729a7ba205d043
+      ARCHIVE: ledgerful-x86_64-pc-windows-msvc.zip
+      SHA256: fbf9494bf3e2b0a8fe2a407585053d160135f218401827d82cb2e89e4194987e
+    steps:
+      - name: Check out Scoop v0.6.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ScoopInstaller/Scoop
+          ref: ${{ env.SCOOP_SHA }}
+          path: proof-scoop/apps/scoop/current
+          persist-credentials: false
+
+      - name: Check out the pinned public bucket directly in the isolated Scoop root
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Ryan-AI-Studios/scoop-bucket
+          ref: ${{ env.BUCKET_SHA }}
+          path: proof-scoop/buckets/ledgerful-proof
+          persist-credentials: false
+
+      - name: Install pinned manifest with Scoop and launch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Expected a native x64 runner' }
+          $proof = Join-Path $env:RUNNER_TEMP ('ledgerful-scoop-' + [guid]::NewGuid())
+          $env:SCOOP = Join-Path $env:GITHUB_WORKSPACE 'proof-scoop'
+          $env:SCOOP_CACHE = Join-Path $proof 'cache'
+          $env:XDG_CONFIG_HOME = Join-Path $proof 'config'
+          $scoopRepo = Join-Path $env:SCOOP 'apps/scoop/current'
+          $bucket = Join-Path $env:SCOOP 'buckets/ledgerful-proof'
+          if ((git -C $scoopRepo rev-parse HEAD) -cne $env:SCOOP_SHA) { throw 'Scoop commit mismatch' }
+          if ((git -C $bucket rev-parse HEAD) -cne $env:BUCKET_SHA) { throw 'Bucket commit mismatch' }
+          if (git -C $bucket status --porcelain) { throw 'Bucket checkout is dirty' }
+          $scoop = Join-Path $scoopRepo 'bin/scoop.ps1'
+          & $scoop --version
+
+          $url = "$env:RELEASE_BASE/$env:ARCHIVE"
+          $manifest = Get-Content -LiteralPath (Join-Path $bucket 'ledgerful.json') -Raw | ConvertFrom-Json
+          $target = $manifest.architecture.'64bit'
+          if ($manifest.version -cne $env:RELEASE_TAG.Substring(1) -or
+              $target.url -cne $url -or $target.hash -cne $env:SHA256 -or
+              $manifest.bin -cne 'ledgerful.exe') {
+            throw 'Pinned manifest did not select the exact Windows release asset'
+          }
+          $sidecar = Invoke-WebRequest -Uri "$url.sha256" -TimeoutSec 60
+          $sidecarText = if ($sidecar.Content -is [byte[]]) {
+            [Text.Encoding]::UTF8.GetString($sidecar.Content)
+          } else { [string]$sidecar.Content }
+          if (($sidecarText.Trim() -split '\s+')[0] -cne $env:SHA256) {
+            throw 'Public release checksum differs from the expected asset'
+          }
+
+          # Scoop handles exit codes from its own native tooling.
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $scoop install ledgerful-proof/ledgerful --arch 64bit --no-update-scoop
+          if ($LASTEXITCODE -ne 0) { throw 'Scoop install failed' }
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git -C $scoopRepo rev-parse HEAD) -cne $env:SCOOP_SHA -or
+              (git -C $bucket rev-parse HEAD) -cne $env:BUCKET_SHA) {
+            throw 'Scoop or bucket revision changed during installation'
+          }
+          # Scoop v0.6.0 keys its fresh cache by the first seven hex digits of the URL's SHA-256.
+          $urlBytes = [Text.Encoding]::UTF8.GetBytes($url)
+          $urlKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($urlBytes)).Substring(0, 7).ToLowerInvariant()
+          $archive = Join-Path $env:SCOOP_CACHE "ledgerful#$($manifest.version)#$urlKey.zip"
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -cne $env:SHA256) { throw "Scoop cache SHA-256 mismatch: $actual" }
+
+          $prefix = & $scoop prefix ledgerful
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the Scoop prefix' }
+          $expectedPrefix = Join-Path $env:SCOOP 'apps/ledgerful/current'
+          if ((Resolve-Path -LiteralPath $prefix).Path -ne (Resolve-Path -LiteralPath $expectedPrefix).Path) {
+            throw "Scoop resolved an unexpected installation: $prefix"
+          }
+          $bin = Join-Path $prefix 'ledgerful.exe'
+          $expectedVersion = "ledgerful $($manifest.version) ($($env:RELEASE_SHA.Substring(0, 12)))"
+          $version = & $bin --version
+          if ($version -cne $expectedVersion) { throw "Unexpected installed version: $version" }
+          $shim = Join-Path $env:SCOOP 'shims/ledgerful.exe'
+          if ((& $shim --version) -cne $expectedVersion) { throw 'Scoop shim version mismatch' }
+          $repo = Join-Path $proof 'repo'
+          New-Item -ItemType Directory -Path $repo | Out-Null
+          Set-Location -LiteralPath $repo
+          git init -q
+          git -c user.name=ci -c user.email=ci@ledgerful.invalid commit --allow-empty -qm init
+          & $bin init --force
+          if (!(Test-Path -LiteralPath '.ledgerful/state' -PathType Container)) { throw 'Init did not create the state directory' }
+          @(
+            '### Scoop native install and launch passed'
+            "- Bucket commit: $env:BUCKET_SHA"
+            "- Scoop commit: $env:SCOOP_SHA"
+            "- Cached archive SHA-256: $actual"
+            "- Executable: $bin"
+            "- Version: $version"
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
