@@ -27,6 +27,8 @@ fn ordinary_startup_preserves_release_recovery_copy() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     setup_git_repo(root);
+    fs::write(root.join("README.md"), "Windows update recovery fixture\n").unwrap();
+    git_add_and_commit(root, "initial");
     let home = crate::common::synthetic_home(root);
     let installed = root.join("ledgerful.exe");
     let recovery = root.join("ledgerful.release-recovery.exe");
@@ -39,7 +41,8 @@ fn ordinary_startup_preserves_release_recovery_copy() {
     crate::common::isolate_cli_env(&mut command, &home);
     let output = command
         .current_dir(root)
-        .args(["config", "schema", "--json"])
+        .env("LEDGERFUL_NO_NETWORK", "1")
+        .arg("init")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
