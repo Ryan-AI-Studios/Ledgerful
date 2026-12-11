@@ -1,5 +1,6 @@
 //! Allocation admission for scoped work using the pinned stock SQLite heap.
 use super::buffer::{MemoryBudget, MemoryLimit, Reservation};
+use super::sqlite_profile::{SOURCE_ID, VERSION_NUMBER};
 use rusqlite::ffi;
 use std::cell::Cell;
 use std::ffi::{CStr, c_int, c_void};
@@ -12,8 +13,6 @@ use std::time::Instant;
 // Allowance used by the native Linux x86_64 glibc feasibility control. This
 // meters low-level SQLite allocations, including full reallocations, not RSS.
 const ALLOCATION_OVERHEAD: usize = 4096 + 64;
-const SOURCE_ID: &CStr =
-    c"2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum NativeHeapRefusal {
@@ -292,7 +291,7 @@ pub(super) unsafe fn prepare_before_sqlite() -> Result<PreparedHeap, HeapInstall
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let accepted = unsafe {
         let source = ffi::sqlite3_sourceid();
-        ffi::sqlite3_libversion_number() == 3_054_001
+        ffi::sqlite3_libversion_number() == VERSION_NUMBER
             && ffi::sqlite3_threadsafe() == 1
             && !source.is_null()
             && CStr::from_ptr(source) == SOURCE_ID
