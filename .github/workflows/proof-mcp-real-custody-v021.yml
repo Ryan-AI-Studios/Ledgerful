@@ -1,0 +1,116 @@
+name: Proof of real v0.2.21 MCP tarball custody
+
+on:
+  push:
+    branches: [proof/mcp-real-custody-v021]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: v0.2.21
+  RELEASE_BASE: https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.21
+  ROOT_COPY: https://raw.githubusercontent.com/sigstore/sigstore-rust/a8e4012003b7a8eb0de0f82ee6cf085723b1875f/crates/sigstore-trust-root/src/trusted_root.json
+  ROOT_SHA256: 6494e21ea73fa7ee769f85f57d5a3e6a08725eae1e38c755fc3517c9e6bc0b66
+  WRAPPER_TREE: acd2ed18c2b779eceb178694331b1244d857edad
+  PROOF_DIR: .github/proofs/mcp-real-custody
+
+jobs:
+  verify-and-pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 18.18.0
+          package-manager-cache: false
+
+      - name: Provision the producer's pinned Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.3
+
+      - name: Verify real archives and pack the protected wrapper offline
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(node --version)" = v18.18.0
+          test "$(git rev-parse HEAD:mcp-server)" = "$WRAPPER_TREE"
+          test -z "$(git status --porcelain -- mcp-server)"
+          npm_cli="$(readlink -f "$(command -v npm)")"
+          test "$(basename "$npm_cli")" = npm-cli.js
+          echo "Node $(node --version), npm $(npm --version)"
+          cosign version
+
+          work="$(mktemp -d "$RUNNER_TEMP/ledgerful-mcp-custody.XXXXXXXX")"
+          mkdir "$work/inputs"
+          download() {
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --max-time 90 --max-filesize "$3" --retry 2 "$1" --output "$2"
+          }
+          download "$ROOT_COPY" "$work/trusted_root.json" 65536
+          printf '%s  %s\n' "$ROOT_SHA256" "$work/trusted_root.json" | sha256sum --check
+
+          expected_pins="$PROOF_DIR/expected-pins.json"
+          test "$(jq -r .tag "$expected_pins")" = "$RELEASE_TAG"
+          while IFS= read -r name; do
+            download "$RELEASE_BASE/$name" "$work/inputs/$name" 83886080
+            download "$RELEASE_BASE/$name.sha256" "$work/inputs/$name.sha256" 8192
+            download "$RELEASE_BASE/$name.bundle" "$work/inputs/$name.bundle" 65536
+          done < <(jq -r '.archives | keys[]' "$expected_pins")
+
+          node "$PROOF_DIR/custody.js" prepare "$work/inputs" "$RELEASE_TAG" "$(command -v cosign)" \
+            "$work/trusted_root.json" "$work/pins.json"
+          cmp "$expected_pins" "$work/pins.json"
+          node "$PROOF_DIR/custody.js" pack "$GITHUB_WORKSPACE/mcp-server" "$work/pins.json" \
+            "$work/pack" "$npm_cli"
+
+          receipt="$work/pack/receipt.json"
+          archive="$(jq -er '.file | select(test("^ledgerful-mcp-server-[0-9]+\\.[0-9]+\\.[0-9]+\\.tgz$"))' "$receipt")"
+          archive_sha="$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$receipt")"
+          pins_sha="$(jq -er '.pinsSha256 | select(test("^[0-9a-f]{64}$"))' "$receipt")"
+          wrapper_version="$(jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$receipt")"
+          mkdir "$work/transfer"
+          install -m 0444 "$work/pack/$archive" "$work/transfer/$archive"
+          # Transfer only the tarball. Pass the independently held receipt fields through step outputs.
+          {
+            printf 'work=%s\narchive=%s\n' "$work" "$archive"
+            printf 'archive-sha=%s\npins-sha=%s\nwrapper-version=%s\n' "$archive_sha" "$pins_sha" "$wrapper_version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Approve the exact transferred bytes and record digests
+        shell: bash
+        env:
+          WORK: ${{ steps.pack.outputs.work }}
+          ARCHIVE: ${{ steps.pack.outputs.archive }}
+          ARCHIVE_SHA: ${{ steps.pack.outputs.archive-sha }}
+          PINS_SHA: ${{ steps.pack.outputs.pins-sha }}
+          WRAPPER_VERSION: ${{ steps.pack.outputs.wrapper-version }}
+        run: |
+          set -euo pipefail
+          umask 077
+          expected_pins="$PROOF_DIR/expected-pins.json"
+          printf '%s  %s\n' "$PINS_SHA" "$expected_pins" | sha256sum --check
+          printf '%s  %s\n' "$ARCHIVE_SHA" "$WORK/transfer/$ARCHIVE" | sha256sum --check
+          jq -n --arg name '@ledgerful/mcp-server' --arg version "$WRAPPER_VERSION" \
+            --arg file "$ARCHIVE" --arg tag "$RELEASE_TAG" --arg sha256 "$ARCHIVE_SHA" --arg pinsSha256 "$PINS_SHA" \
+            '{name: $name, version: $version, file: $file, tag: $tag, sha256: $sha256, pinsSha256: $pinsSha256}' \
+            > "$WORK/approval-receipt.json"
+
+          node "$PROOF_DIR/custody.js" simulate "$WORK/transfer/$ARCHIVE" "$expected_pins" \
+            "$WORK/approval-receipt.json" "$WORK/approved"
+          cmp "$WORK/transfer/$ARCHIVE" "$WORK/approved/$ARCHIVE"
+          {
+            echo '### Real signed archives and exact tarball custody passed'
+            printf -- '- Engine release: %s\n- Wrapper tree: %s\n- Node: %s\n- npm: %s\n' \
+              "$RELEASE_TAG" "$WRAPPER_TREE" "$(node --version)" "$(npm --version)"
+            jq -r '.archives | to_entries[] | "- Verified " + .key + ": " + .value' "$expected_pins"
+            printf -- '- Sigstore trusted root SHA-256: %s\n- Packaged pins SHA-256: %s\n- %s SHA-256: %s\n' \
+              "$ROOT_SHA256" "$PINS_SHA" "$ARCHIVE" "$ARCHIVE_SHA"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

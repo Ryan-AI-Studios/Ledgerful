@@ -1,0 +1,9 @@
+{
+  "tag": "v0.2.21",
+  "archives": {
+    "ledgerful-aarch64-apple-darwin.tar.gz": "d5d58161d52cb226e19e27877e622e9d56807e9381e44ae8ec51a829097292f5",
+    "ledgerful-x86_64-apple-darwin.tar.gz": "182b418286d02f255dcabff57421b0d3deba8bfd6ab73915fbb5129b3e588452",
+    "ledgerful-x86_64-pc-windows-msvc.zip": "fbf9494bf3e2b0a8fe2a407585053d160135f218401827d82cb2e89e4194987e",
+    "ledgerful-x86_64-unknown-linux-gnu.tar.gz": "94f90997651480dea484ca3f0b8d0e78dc0b068b8035778628243a5f2c8c5a4e"
+  }
+}
