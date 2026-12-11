@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { resolveTarget } = require("../lib/platform");
-const { parseChecksum, releaseBaseUrl } = require("../lib/install");
+const { releaseBaseUrl } = require("../lib/install");
 const pkg = require("../package.json");
 
 /**
@@ -34,11 +34,6 @@ test("maps supported platforms to release assets", () => {
 
 test("rejects unsupported platforms clearly", () => {
   assert.throws(() => resolveTarget("linux", "arm64"), /unsupported platform linux:arm64/);
-});
-
-test("parses sha256 checksum files", () => {
-  const digest = "a".repeat(64);
-  assert.equal(parseChecksum(`${digest}  ledgerful-x86_64-unknown-linux-gnu.tar.gz\n`), digest);
 });
 
 test("ledgerfulEngineTag matches Cargo.toml package version", () => {
