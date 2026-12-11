@@ -13,8 +13,8 @@ env:
   RELEASE_BASE: https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.21
   ROOT_SOURCE: https://raw.githubusercontent.com/sigstore/sigstore-rust/a8e4012003b7a8eb0de0f82ee6cf085723b1875f/crates/sigstore-trust-root/src/trusted_root.json
   ROOT_SHA256: 6494e21ea73fa7ee769f85f57d5a3e6a08725eae1e38c755fc3517c9e6bc0b66
-  WRAPPER_TREE: 25368e89d9c505f827c3ec5d4d8a562997d76ec1
-  CUSTODY_BLOB: 6cb371d285414beed8636bb269a25a8109fb190c
+  WRAPPER_TREE: 739c42de03ea6e247b9d2af00d767fe3810c6052
+  CUSTODY_BLOB: 1ecfacdec8cb7747701b33e2aa9170ee580eef55
 
 jobs:
   produce:

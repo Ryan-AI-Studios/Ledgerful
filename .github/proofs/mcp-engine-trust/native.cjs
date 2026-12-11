@@ -7,6 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { Readable } = require("node:stream");
 const { digest, simulate } = require("../../../scripts/mcp-release-custody.cjs");
+const { systemPowerShell, systemTar } = require("../../../mcp-server/lib/system-tools");
 
 const PROOF = __dirname;
 const RELEASE = "https://github.com/Ryan-AI-Studios/Ledgerful/releases/download/v0.2.21";
@@ -31,11 +32,11 @@ function fixture(target, scratch) {
   fs.writeFileSync(binary, content);
   const archive = path.join(scratch, "fixture" + target.extension);
   if (target.extension === ".zip") {
-    execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+    execFileSync(systemPowerShell(), ["-NoProfile", "-NonInteractive", "-Command",
       "Compress-Archive -LiteralPath $env:PROOF_BINARY -DestinationPath $env:PROOF_ARCHIVE -ErrorAction Stop"
     ], { env: { ...process.env, PROOF_BINARY: binary, PROOF_ARCHIVE: archive } });
   } else {
-    execFileSync("tar", ["-czf", archive, "-C", root, target.asset]);
+    execFileSync(systemTar(), ["-czf", archive, "-C", root, target.asset]);
   }
   return { archive, content };
 }
@@ -67,7 +68,7 @@ async function run() {
 
   const unpack = path.join(scratch, "wrapper");
   fs.mkdirSync(unpack);
-  execFileSync("tar", ["-xzf", approved, "-C", unpack], { timeout: 30_000 });
+  execFileSync(systemTar(), ["-xzf", approved, "-C", unpack], { timeout: 30_000 });
   const { ensureBinary } = require(path.join(unpack, "package", "lib", "install.js"));
   const { resolveTarget } = require(path.join(unpack, "package", "lib", "platform.js"));
   const target = resolveTarget();
