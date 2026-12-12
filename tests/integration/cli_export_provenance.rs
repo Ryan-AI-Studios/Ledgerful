@@ -1,13 +1,58 @@
-use crate::common::{DirGuard, git_add_and_commit, setup_git_repo};
+use crate::common::{
+    git_add_and_commit, isolate_cli_env, isolated_command, setup_git_repo, synthetic_home,
+};
 use ledgerful::commands::init::execute_init;
 use ledgerful::config::model::Config;
 use ledgerful::ledger::{Category, CommitRequest, TransactionManager, TransactionRequest};
 use ledgerful::state::storage::StorageManager;
 use std::fs;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
 use tempfile::tempdir;
 
-fn seed_three_commits(root: &std::path::Path) -> [String; 3] {
+const FIXTURE_ROOT_ENV: &str = "LEDGERFUL_TEST_PROVENANCE_FIXTURE_ROOT";
+const FIXTURE_IDS: &str = ".ledgerful/export-provenance-fixture-ids.json";
+
+fn seed_three_commits(root: &Path) -> [String; 3] {
+    // Init discovers cwd, and transaction signing resolves its keys from the
+    // process home. Run both in the same fixture-local process.
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    isolate_cli_env(&mut child, &synthetic_home(root));
+    let output = child
+        .args([
+            "--ignored",
+            "--exact",
+            "cli_export_provenance::seed_provenance_fixture_child",
+        ])
+        .current_dir(root)
+        .env(FIXTURE_ROOT_ENV, root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "provenance fixture seeding failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&fs::read(root.join(FIXTURE_IDS)).unwrap()).unwrap()
+}
+
+#[test]
+#[ignore = "isolated fixture seeding subprocess only"]
+fn seed_provenance_fixture_child() {
+    let Some(expected_root) = std::env::var_os(FIXTURE_ROOT_ENV) else {
+        return;
+    };
+    let root = std::env::current_dir().unwrap();
+    assert_eq!(
+        fs::canonicalize(&root).unwrap(),
+        fs::canonicalize(expected_root).unwrap()
+    );
+    let ids = seed_three_commits_in_child(&root);
+    fs::write(root.join(FIXTURE_IDS), serde_json::to_vec(&ids).unwrap()).unwrap();
+}
+
+fn seed_three_commits_in_child(root: &Path) -> [String; 3] {
     setup_git_repo(root);
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("src/a.rs"), "fn a() {}").unwrap();
@@ -15,7 +60,6 @@ fn seed_three_commits(root: &std::path::Path) -> [String; 3] {
     fs::write(root.join("src/c.rs"), "fn c() {}").unwrap();
     git_add_and_commit(root, "initial");
 
-    let _guard = DirGuard::new(root);
     execute_init(false, false).unwrap();
 
     let db_path = root.join(".ledgerful/state/ledger.db");
@@ -51,24 +95,22 @@ fn seed_three_commits(root: &std::path::Path) -> [String; 3] {
     [ids[0].clone(), ids[1].clone(), ids[2].clone()]
 }
 
+fn run_export(root: &Path, args: &[&str]) -> Output {
+    isolated_command(env!("CARGO_BIN_EXE_ledgerful"), &synthetic_home(root))
+        .args(["ledger", "export-provenance"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn export_provenance_limit_is_bare_array() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let _ids = seed_three_commits(root);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
-        .args([
-            "ledger",
-            "export-provenance",
-            "--limit",
-            "2",
-            "--offset",
-            "0",
-        ])
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let output = run_export(root, &["--limit", "2", "--offset", "0"]);
     assert!(
         output.status.success(),
         "{:?}",
@@ -86,11 +128,7 @@ fn export_provenance_truncated_stderr() {
     let root = tmp.path();
     let _ids = seed_three_commits(root);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
-        .args(["ledger", "export-provenance", "--limit", "2"])
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let output = run_export(root, &["--limit", "2"]);
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -105,11 +143,7 @@ fn export_provenance_page_is_oldest_first() {
     let root = tmp.path();
     let ids = seed_three_commits(root);
 
-    let full = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
-        .args(["ledger", "export-provenance"])
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let full = run_export(root, &[]);
     assert!(
         full.status.success(),
         "{:?}",
@@ -119,18 +153,7 @@ fn export_provenance_page_is_oldest_first() {
     let full_rows = full_json.as_array().expect("full array");
     assert!(full_rows.len() >= 3);
 
-    let page = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
-        .args([
-            "ledger",
-            "export-provenance",
-            "--limit",
-            "2",
-            "--offset",
-            "0",
-        ])
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let page = run_export(root, &["--limit", "2", "--offset", "0"]);
     assert!(page.status.success());
     let page_json: serde_json::Value = serde_json::from_slice(&page.stdout).unwrap();
     let page_rows = page_json.as_array().expect("page array");
@@ -140,18 +163,7 @@ fn export_provenance_page_is_oldest_first() {
     assert_eq!(page_rows[0]["committed_at"], full_rows[0]["committed_at"]);
     assert_ne!(page_rows[0]["tx_id"], ids[2]);
 
-    let offset_page = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
-        .args([
-            "ledger",
-            "export-provenance",
-            "--limit",
-            "1",
-            "--offset",
-            "1",
-        ])
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let offset_page = run_export(root, &["--limit", "1", "--offset", "1"]);
     assert!(
         offset_page.status.success(),
         "{:?}",
@@ -169,11 +181,7 @@ fn export_provenance_limit_zero_refused() {
     let root = tmp.path();
     let _ids = seed_three_commits(root);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
-        .args(["ledger", "export-provenance", "--limit", "0"])
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let output = run_export(root, &["--limit", "0"]);
     assert!(!output.status.success(), "limit 0 must refuse");
     assert!(
         output.stdout.is_empty(),
