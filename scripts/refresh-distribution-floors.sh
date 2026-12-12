@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Refresh dated winget-index / GitHub-Latest claim sites in distribution docs.
 #
-# Production reads remotes only (R2). --fixtures-dir is test-only.
+# Remote reads establish current facts (R2). --check can use marked PR IDs as lookup seeds.
+# --fixtures-dir is test-only.
 # Never calls `winget search`. Never reads Cargo.toml or packaging/ as the
 # current-claim source.
 # WINGET_PR_URL can carry the current release job submission before search indexes it.
@@ -153,60 +154,105 @@ canonical_winget_pr() {
     esac
     seen=$((seen + 1))
   done <<< "$files"
-  [[ "$seen" == "$file_count" && "$version_manifest" == 1 &&
-     "$installer" == 1 && "$default_locale" == 1 ]]
+  # GitHub metadata and file-list reads can briefly disagree after creation.
+  [[ "$seen" == "$file_count" ]] || return 3
+  [[ "$version_manifest" == 1 && "$installer" == 1 && "$default_locale" == 1 ]]
+}
+
+documented_winget_prs() {
+  # Only the four PR-bearing fact sites can seed an authoritative look-up.
+  local site
+  parse_prs "$(
+    extract_site "$INSTALL_MD" I-57
+    for site in P-13 P-191 P-217; do
+      extract_site "$PKG_MD" "$site"
+    done
+  )" | tr ',' '\n'
 }
 
 current_winget_prs() {
   local version="$1"
   local expected_title="New version: ${WINGET_PACKAGE} version ${version}"
   local url_pattern='^https://github\.com/microsoft/winget-pkgs/pull/([1-9][0-9]*)$'
-  local hint='' verified_hint='' rc
+  local hint='' hint_rc=0 verified=' '
   if [[ -n "${WINGET_PR_URL:-}" ]]; then
     if [[ "$WINGET_PR_URL" =~ $url_pattern ]]; then
       hint="${BASH_REMATCH[1]}"
       if canonical_winget_pr "$hint" "$version"; then
-        verified_hint="$hint"
-        printf '%s\n' "$verified_hint"
+        verified+="${hint} "
+        printf '%s\n' "$hint"
       else
-        rc=$?
-        if [[ "$rc" == 2 ]]; then
-          echo 'error: failed to verify the WinGet Releaser pull request' >&2
-          return "$rc"
-        fi
-        echo 'warning: WinGet Releaser pull request is outside the current release claims' >&2
+        hint_rc=$?
       fi
     else
       echo 'warning: ignoring a malformed WinGet Releaser pull request URL' >&2
     fi
   fi
 
-  # Search can lag creation. Preserve the verified handoff and only add indexed
-  # results whose authoritative metadata and files prove the same release scope.
-  local candidates number title
-  if ! candidates="$(gh_cmd pr list --repo "$WINGET_REPO" \
+  # An exact checked URL or a verified ID from the docs bridges search lag.
+  # An unverified hint remains eligible for another read through search.
+  local rows candidates number title rc lookup_failed=0
+  if ! rows="$(gh_cmd pr list --repo "$WINGET_REPO" \
     --search "$WINGET_PACKAGE $version in:title" --state open --author "$WINGET_AUTHOR" \
     --limit 50 --json number,title --jq '.[] | [.number, .title] | @tsv')"; then
-    if [[ -n "$verified_hint" ]]; then
-      echo 'warning: WinGet search unavailable; using the verified release submission' >&2
-      return 0
-    fi
-    return 1
+    rows=''
+    lookup_failed=1
   fi
-  while IFS=$'\t' read -r number title; do
-    if [[ ! "$number" =~ ^[1-9][0-9]*$ || "$number" == "$hint" || "$title" != "$expected_title" ]]; then
+  candidates="$(
+    if [[ "$MODE" == check ]]; then
+      documented_winget_prs
+    fi
+    while IFS=$'\t' read -r number title; do
+      if [[ "$title" == "$expected_title" ]]; then
+        printf '%s\n' "$number"
+      fi
+    done <<< "$rows"
+  )"
+  while IFS= read -r number; do
+    if [[ ! "$number" =~ ^[1-9][0-9]*$ || "$verified" == *" $number "* ]]; then
       continue
     fi
     if canonical_winget_pr "$number" "$version"; then
+      verified+="${number} "
       printf '%s\n' "$number"
+      if [[ "$number" == "$hint" ]]; then
+        hint_rc=0
+      fi
     else
       rc=$?
-      if [[ "$rc" == 2 ]]; then
-        echo 'error: failed to verify an indexed WinGet pull request' >&2
-        return "$rc"
+      if [[ "$number" == "$hint" ]]; then
+        hint_rc="$rc"
+      elif [[ "$rc" -ge 2 ]]; then
+        lookup_failed=1
       fi
     fi
-  done <<< "$candidates"
+  done <<< "$(printf '%s\n' "$candidates" | sorted_unique_nums)"
+
+  # Give a directly reported PR another read when its facts were unavailable or
+  # inconsistent and the search did not verify it.
+  if [[ "$hint_rc" -ge 2 ]]; then
+    if canonical_winget_pr "$hint" "$version"; then
+      verified+="${hint} "
+      printf '%s\n' "$hint"
+      hint_rc=0
+    else
+      hint_rc=$?
+      if [[ "$hint_rc" -ge 2 ]]; then
+        echo 'error: failed to verify the WinGet Releaser pull request' >&2
+        return "$hint_rc"
+      fi
+    fi
+  fi
+  if [[ "$hint_rc" == 1 ]]; then
+    echo 'warning: WinGet Releaser pull request is outside the current release claims' >&2
+  fi
+  if [[ "$lookup_failed" == 1 ]]; then
+    if [[ "$verified" == ' ' ]]; then
+      echo 'error: unable to verify the open WinGet release submissions' >&2
+      return 2
+    fi
+    echo 'warning: WinGet lookup incomplete; using the verified release submissions' >&2
+  fi
 }
 
 load_facts() {
@@ -399,7 +445,8 @@ parse_tag() {
 }
 
 parse_prs() {
-  printf '%s' "$1" | grep -oE '#[0-9]+' | tr -d '#' | sorted_unique_nums | paste -sd, -
+  { printf '%s' "$1" | grep -oE '#[0-9]+' || [[ "$?" == 1 ]]; } |
+    tr -d '#' | sorted_unique_nums | paste -sd, -
 }
 
 check_site() {

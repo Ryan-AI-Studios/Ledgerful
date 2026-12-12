@@ -153,27 +153,66 @@ cat > "${TMP}/mock-bin/gh" <<'EOF'
 set -euo pipefail
 prefix="manifests/l/Ledgerful/Ledgerful/0.2.24/Ledgerful.Ledgerful"
 title="New version: Ledgerful.Ledgerful version"
+repo="microsoft/winget-pkgs"
+printf '%s\n' "$*" >> "$WINGET_READ_LOG"
+
+search_rows() {
+  local number
+  for number in "$@"; do
+    printf '%s\t%s 0.2.24\n' "$number" "$title"
+  done
+}
+
+pr_metadata() {
+  printf '%s\t%s\t%s 0.2.24\t%s\t%s\t%s\t%s\n' \
+    "$1" "$2" "$title" "$3" "$4" "$5" "$6"
+}
+
+manifest_files() {
+  printf '%s\n' "$prefix.yaml" "$prefix.installer.yaml" "$prefix.locale.en-US.yaml" "$@"
+}
+
+owner="Ryan-AI-Studios"
 case "$*" in
   "api repos/Ryan-AI-Studios/Ledgerful/releases/latest "*) printf 'v0.2.24\n' ;;
-  "api --paginate repos/microsoft/winget-pkgs/contents/manifests/l/Ledgerful/Ledgerful "*)
+  "api --paginate repos/$repo/contents/manifests/l/Ledgerful/Ledgerful "*)
     printf '0.2.21\n0.2.9\n'
     ;;
-  "pr list --repo microsoft/winget-pkgs "*)
+  "pr list --repo $repo "*)
     printf '504094\t%s 0.2.23\n' "$title"
-    if [[ "$WINGET_SCENARIO" == "indexed" ]]; then
-      printf '%s\t%s 0.2.24\n' 504272 "$title" 504273 "$title" 504274 "$title" 504275 "$title"
+    case "$WINGET_SCENARIO" in
+      indexed) search_rows 504272 504273 504274 504275 ;;
+      transient-indexed) search_rows 504272 ;;
+      indexed-api-fail) search_rows 504272 504276 ;;
+      unverified-indexed) search_rows 504276 ;;
+      distinct) search_rows 504277 504272 504272 504278 504279 504280 ;;
+      search-error) exit 90 ;;
+    esac
+    ;;
+  "api repos/$repo/pulls/504272 "*)
+    [[ "$WINGET_SCENARIO" != direct-metadata-fail ]] || exit 90
+    pr_metadata 504272 open "$owner" "$repo" true 3
+    ;;
+  "api repos/$repo/pulls/504273 "*) pr_metadata 504273 open other-contributor "$repo" true 3 ;;
+  "api repos/$repo/pulls/504274 "*) pr_metadata 504274 open "$owner" "$repo" true 4 ;;
+  "api repos/$repo/pulls/504275 "*) pr_metadata 504275 closed "$owner" "$repo" true 3 ;;
+  "api repos/$repo/pulls/504276 "*) exit 90 ;;
+  "api repos/$repo/pulls/504277 "*) pr_metadata 504277 open "$owner" "$repo" true 4 ;;
+  "api repos/$repo/pulls/504278 "*) pr_metadata 504278 open "$owner" other/winget-pkgs true 3 ;;
+  "api repos/$repo/pulls/504279 "*) pr_metadata 504279 open "$owner" "$repo" false 3 ;;
+  "api repos/$repo/pulls/504280 "*) pr_metadata 504280 open "$owner" "$repo" true 4 ;;
+  "api --paginate repos/$repo/pulls/504272/files?per_page=100 "*)
+    [[ "$WINGET_SCENARIO" != direct-files-fail ]] || exit 90
+    if [[ "$WINGET_SCENARIO" == transient-* &&
+          "$(grep -Fc '/pulls/504272/files?' "$WINGET_READ_LOG")" == 1 ]]; then
+      printf '%s\n' "$prefix.yaml" "$prefix.installer.yaml"
+    else
+      manifest_files
     fi
     ;;
-  "api repos/microsoft/winget-pkgs/pulls/504272 "*) printf '504272\topen\t%s 0.2.24\tRyan-AI-Studios\tmicrosoft/winget-pkgs\ttrue\t3\n' "$title" ;;
-  "api repos/microsoft/winget-pkgs/pulls/504273 "*) printf '504273\topen\t%s 0.2.24\tother-contributor\tmicrosoft/winget-pkgs\ttrue\t3\n' "$title" ;;
-  "api repos/microsoft/winget-pkgs/pulls/504274 "*) printf '504274\topen\t%s 0.2.24\tRyan-AI-Studios\tmicrosoft/winget-pkgs\ttrue\t4\n' "$title" ;;
-  "api repos/microsoft/winget-pkgs/pulls/504275 "*) printf '504275\tclosed\t%s 0.2.24\tRyan-AI-Studios\tmicrosoft/winget-pkgs\ttrue\t3\n' "$title" ;;
-  "api --paginate repos/microsoft/winget-pkgs/pulls/504272/files?per_page=100 "*)
-    printf '%s\n' "$prefix.yaml" "$prefix.installer.yaml" "$prefix.locale.en-US.yaml"
-    ;;
-  "api --paginate repos/microsoft/winget-pkgs/pulls/504274/files?per_page=100 "*)
-    printf '%s\n' "$prefix.yaml" "$prefix.installer.yaml" "$prefix.locale.en-US.yaml" "README.md"
-    ;;
+  "api --paginate repos/$repo/pulls/504274/files?per_page=100 "*) manifest_files 'README.md' ;;
+  "api --paginate repos/$repo/pulls/504277/files?per_page=100 "*) manifest_files "$prefix.locale.fr-FR.yaml" ;;
+  "api --paginate repos/$repo/pulls/504280/files?per_page=100 "*) manifest_files ;;
   *) echo "unexpected gh fixture call: $*" >&2; exit 91 ;;
 esac
 EOF
@@ -181,18 +220,22 @@ chmod +x "${TMP}/mock-bin/gh"
 
 run_remote_fixture() {
   local docs="$1" scenario="$2" url="$3" mode="$4"
+  local read_log="${docs}/gh-read.log"
+  : > "$read_log"
   PATH="${TMP}/mock-bin:$PATH" WINGET_SCENARIO="$scenario" WINGET_PR_URL="$url" \
-    bash "$SCRIPT" "$mode" --docs-dir "$docs"
+    WINGET_READ_LOG="$read_log" bash "$SCRIPT" "$mode" --docs-dir "$docs"
 }
 
 current_url="https://github.com/microsoft/winget-pkgs/pull/504272"
 seed_docs "${TMP}/handoff"
 if run_remote_fixture "${TMP}/handoff" lag "$current_url" --write \
   && grep -Fq 'Open version PR #504272.' "${TMP}/handoff/installation.md" \
+  && run_remote_fixture "${TMP}/handoff" lag '' --check \
+  && [[ "$(grep -Fc '/pulls/504272 --jq' "${TMP}/handoff/gh-read.log")" == 1 ]] \
   && run_remote_fixture "${TMP}/handoff" indexed '' --check; then
-  assert_pass "exact submission bridges search lag and agrees once indexed"
+  assert_pass "lagging search agrees with separately verified docs and the indexed check"
 else
-  assert_fail "exact submission bridges search lag and agrees once indexed"
+  assert_fail "lagging search agrees with separately verified docs and the indexed check"
 fi
 
 seed_docs "${TMP}/wrong-files"
@@ -211,6 +254,70 @@ if run_remote_fixture "${TMP}/no-output" lag '' --write \
   assert_pass "missing or malformed handoff does not revive a superseded PR"
 else
   assert_fail "missing or malformed handoff does not revive a superseded PR"
+fi
+
+# An unsafe or stale doc seed cannot become a fact by appearing between markers.
+sed 's/Open version PR #504272\./Open version PR #504275./' \
+  "${TMP}/handoff/installation.md" > "${TMP}/handoff/closed-version.md"
+printf '\nOutside a fact site #504276.\n' >> "${TMP}/handoff/closed-version.md"
+mv "${TMP}/handoff/closed-version.md" "${TMP}/handoff/installation.md"
+if run_remote_fixture "${TMP}/handoff" lag '' --check; then
+  assert_fail "a closed documented PR fails the lag-window check"
+elif grep -Fq '/pulls/504275 --jq' "${TMP}/handoff/gh-read.log" \
+  && ! grep -Fq '/pulls/504276 --jq' "${TMP}/handoff/gh-read.log"; then
+  assert_pass "a closed documented PR fails the lag-window check and unmarked IDs are ignored"
+else
+  assert_fail "a closed documented PR fails the lag-window check and unmarked IDs are ignored"
+fi
+
+for scenario in transient-indexed transient-lag; do
+  seed_docs "${TMP}/$scenario"
+  if run_remote_fixture "${TMP}/$scenario" "$scenario" "$current_url" --write \
+    && grep -Fq 'Open version PR #504272.' "${TMP}/$scenario/installation.md" \
+    && [[ "$(grep -Fc '/pulls/504272/files?' "${TMP}/$scenario/gh-read.log")" == 2 ]]; then
+    assert_pass "$scenario recovers an incoherent first manifest roster"
+  else
+    assert_fail "$scenario recovers an incoherent first manifest roster"
+  fi
+done
+
+for scenario in direct-metadata-fail direct-files-fail; do
+  seed_docs "${TMP}/$scenario"
+  if run_remote_fixture "${TMP}/$scenario" "$scenario" "$current_url" --write; then
+    assert_fail "$scenario fails closed"
+  elif cmp -s "$REPO_ROOT/docs/installation.md" "${TMP}/$scenario/installation.md"; then
+    assert_pass "$scenario fails closed before writing"
+  else
+    assert_fail "$scenario fails closed before writing"
+  fi
+done
+
+for scenario in indexed-api-fail search-error; do
+  seed_docs "${TMP}/$scenario"
+  if run_remote_fixture "${TMP}/$scenario" "$scenario" "$current_url" --write \
+    && grep -Fq 'Open version PR #504272.' "${TMP}/$scenario/installation.md" \
+    && run_remote_fixture "${TMP}/$scenario" "$scenario" '' --check; then
+    assert_pass "$scenario preserves verified write and check claims"
+  else
+    assert_fail "$scenario preserves verified write and check claims"
+  fi
+done
+
+seed_docs "${TMP}/unverified-indexed"
+if run_remote_fixture "${TMP}/unverified-indexed" unverified-indexed '' --write; then
+  assert_fail "unverifiable search candidate fails without independent evidence"
+else
+  assert_pass "unverifiable search candidate fails without independent evidence"
+fi
+
+seed_docs "${TMP}/distinct"
+if run_remote_fixture "${TMP}/distinct" distinct "$current_url" --write \
+  && grep -Fq 'Open version PRs #504272, #504277.' "${TMP}/distinct/installation.md" \
+  && [[ "$(grep -Fc '/pulls/504272 --jq' "${TMP}/distinct/gh-read.log")" == 1 ]] \
+  && run_remote_fixture "${TMP}/distinct" distinct '' --check; then
+  assert_pass "valid locale and distinct submissions preserved with invalid base and count excluded"
+else
+  assert_fail "valid locale and distinct submissions preserved with invalid base and count excluded"
 fi
 
 echo ""
