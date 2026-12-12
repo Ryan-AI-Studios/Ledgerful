@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.24] - 2026-12-12
+
 ### Fixed
 
 - Extract the MCP npm wrapper's verified Windows engine ZIP using the .NET Framework overload supported by Windows PowerShell.
