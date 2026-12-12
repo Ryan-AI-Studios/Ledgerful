@@ -2,16 +2,11 @@
 //! empty arms (agy-B-01 / agy-M-03). Doctor never writes the cookie. Session
 //! writes only when `configChecklist` has gated/empty rows (0301).
 
-use crate::common::{
-    DirGuard, git_add_and_commit, isolated_command, non_interactive, setup_git_repo,
-};
-use ledgerful::commands::init::execute_init;
+use crate::common::{git_add_and_commit, isolated_command, setup_git_repo};
 use ledgerful::state::layout::Layout;
 use ledgerful::state::storage::StorageManager;
-use serial_test::serial;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use tempfile::tempdir;
 
 const MARKER: &str = "Already shown this session.";
@@ -36,9 +31,11 @@ fn init_cli_repo() -> tempfile::TempDir {
     setup_git_repo(root);
     fs::write(root.join("README.md"), "hi").unwrap();
     git_add_and_commit(root, "init");
-    let _guard = DirGuard::new(root);
-    let _env = non_interactive();
-    execute_init(false, false).unwrap();
+    let (stdout, stderr, code) = run_cli_ni(root, &["init"]);
+    assert_eq!(
+        code, 0,
+        "ledgerful init failed (code {code}): stderr={stderr} stdout={stdout}"
+    );
     tmp
 }
 
@@ -47,9 +44,12 @@ fn run_cli_ni(dir: &Path, args: &[&str]) -> (String, String, i32) {
 }
 
 fn run_cli_ni_env(dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> (String, String, i32) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ledgerful"));
+    let home = dir.join(".ledgerful/test-home");
+    fs::create_dir_all(&home).expect("create isolated child home");
+    let mut cmd = isolated_command(env!("CARGO_BIN_EXE_ledgerful"), &home);
     cmd.args(args)
         .current_dir(dir)
+        .env_remove("LEDGERFUL_SESSION_ID")
         .env("LEDGERFUL_NON_INTERACTIVE", "1");
     for (k, v) in extra {
         cmd.env(k, v);
@@ -123,7 +123,6 @@ fn session_notice_not_written_by_doctor() {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_second_human_services_collapses() {
     let tmp = init_cli_repo();
     let root = tmp.path();
@@ -151,7 +150,6 @@ fn session_notice_second_human_services_collapses() {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_second_json_keeps_message() {
     let tmp = init_cli_repo();
     let root = tmp.path();
@@ -175,7 +173,6 @@ fn session_notice_second_json_keeps_message() {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_observability_coverage_human_collapses() {
     let tmp = init_cli_repo();
     let root = tmp.path();
@@ -204,7 +201,6 @@ fn session_notice_observability_coverage_human_collapses() {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_observability_coverage_json_keeps_message() {
     let tmp = init_cli_repo();
     let root = tmp.path();
@@ -229,7 +225,6 @@ fn session_notice_observability_coverage_json_keeps_message() {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_cross_command_services_then_surfaces() {
     let tmp = init_cli_repo();
     let root = tmp.path();
@@ -257,7 +252,6 @@ fn session_notice_cross_command_services_then_surfaces() {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_surfaces_next_unchanged() {
     let tmp = init_cli_repo();
     let root = tmp.path();
@@ -292,7 +286,6 @@ fn session_notice_surfaces_next_unchanged() {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_services_specific_gate_collapses() {
     let tmp = init_cli_repo();
     let root = tmp.path();
@@ -323,7 +316,6 @@ fn session_notice_services_specific_gate_collapses() {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_env_id_isolates() {
     let tmp = init_cli_repo();
     let root = tmp.path();
