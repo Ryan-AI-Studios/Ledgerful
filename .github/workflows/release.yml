@@ -956,7 +956,9 @@ jobs:
   # RELEASE_CUT_TOKEN cannot push .github/ — this job never stages workflows.
   sync-engine-packaging:
     name: Sync engine packaging templates
-    needs: bump-manifests
+    needs: [bump-manifests, winget-release]
+    # Wait for submission without making packaging depend on WinGet success.
+    if: ${{ !cancelled() && needs.bump-manifests.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -976,6 +978,7 @@ jobs:
         env:
           RELEASE_CUT_TOKEN: ${{ secrets.RELEASE_CUT_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINGET_PR_URL: ${{ needs.winget-release.outputs.pr-url }}
         run: |
           set -euo pipefail
           chmod +x scripts/require-secret.sh scripts/refresh-distribution-floors.sh
@@ -1223,6 +1226,8 @@ jobs:
     needs: publish
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      pr-url: ${{ steps.submit.outputs.pr-url }}
     permissions:
       contents: read
     steps:
@@ -1244,6 +1249,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: WinGet Releaser
+        id: submit
         if: steps.winget_token.outputs.present == 'true'
         uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:

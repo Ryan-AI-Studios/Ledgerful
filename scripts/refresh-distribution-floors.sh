@@ -4,6 +4,7 @@
 # Production reads remotes only (R2). --fixtures-dir is test-only.
 # Never calls `winget search`. Never reads Cargo.toml or packaging/ as the
 # current-claim source.
+# WINGET_PR_URL can carry the current release job submission before search indexes it.
 #
 # Usage:
 #   scripts/refresh-distribution-floors.sh --write
@@ -14,6 +15,10 @@ set -euo pipefail
 MODE=""
 DOCS_DIR="docs"
 FIXTURES_DIR=""
+WINGET_REPO="microsoft/winget-pkgs"
+WINGET_AUTHOR="Ryan-AI-Studios"
+WINGET_PACKAGE="Ledgerful.Ledgerful"
+WINGET_MANIFESTS="manifests/l/Ledgerful/Ledgerful"
 
 usage() {
   cat <<'EOF'
@@ -116,6 +121,94 @@ gh_cmd() {
   gh "$@"
 }
 
+canonical_winget_pr() {
+  local number="$1" version="$2"
+  local metadata files
+  local actual_number state title author base default_target file_count
+  if ! metadata="$(gh_cmd api "repos/${WINGET_REPO}/pulls/${number}" \
+    --jq '[.number, .state, .title, .user.login, .base.repo.full_name, (.base.ref == .base.repo.default_branch), .changed_files] | @tsv')"; then
+    return 2
+  fi
+  IFS=$'\t' read -r actual_number state title author base default_target file_count <<< "$metadata"
+  if [[ "$actual_number" != "$number" || "$state" != 'open' ||
+        "$title" != "New version: ${WINGET_PACKAGE} version ${version}" ||
+        "$author" != "$WINGET_AUTHOR" || "$base" != "$WINGET_REPO" || "$default_target" != true ]]; then
+    return 1
+  fi
+  if ! files="$(gh_cmd api --paginate "repos/${WINGET_REPO}/pulls/${number}/files?per_page=100" \
+    --jq '.[].filename')"; then
+    return 2
+  fi
+  local prefix="${WINGET_MANIFESTS}/${version}/${WINGET_PACKAGE}"
+  local path seen=0 version_manifest=0 installer=0 default_locale=0
+  while IFS= read -r path; do
+    case "$path" in
+      "${prefix}.yaml") version_manifest=1 ;;
+      "${prefix}.installer.yaml") installer=1 ;;
+      "${prefix}.locale.en-US.yaml") default_locale=1 ;;
+      "${prefix}.locale."*.yaml)
+        [[ "${path#"${prefix}.locale."}" =~ ^[A-Za-z0-9-]+\.yaml$ ]] || return 1
+        ;;
+      *) return 1 ;;
+    esac
+    seen=$((seen + 1))
+  done <<< "$files"
+  [[ "$seen" == "$file_count" && "$version_manifest" == 1 &&
+     "$installer" == 1 && "$default_locale" == 1 ]]
+}
+
+current_winget_prs() {
+  local version="$1"
+  local expected_title="New version: ${WINGET_PACKAGE} version ${version}"
+  local url_pattern='^https://github\.com/microsoft/winget-pkgs/pull/([1-9][0-9]*)$'
+  local hint='' verified_hint='' rc
+  if [[ -n "${WINGET_PR_URL:-}" ]]; then
+    if [[ "$WINGET_PR_URL" =~ $url_pattern ]]; then
+      hint="${BASH_REMATCH[1]}"
+      if canonical_winget_pr "$hint" "$version"; then
+        verified_hint="$hint"
+        printf '%s\n' "$verified_hint"
+      else
+        rc=$?
+        if [[ "$rc" == 2 ]]; then
+          echo 'error: failed to verify the WinGet Releaser pull request' >&2
+          return "$rc"
+        fi
+        echo 'warning: WinGet Releaser pull request is outside the current release claims' >&2
+      fi
+    else
+      echo 'warning: ignoring a malformed WinGet Releaser pull request URL' >&2
+    fi
+  fi
+
+  # Search can lag creation. Preserve the verified handoff and only add indexed
+  # results whose authoritative metadata and files prove the same release scope.
+  local candidates number title
+  if ! candidates="$(gh_cmd pr list --repo "$WINGET_REPO" \
+    --search "$WINGET_PACKAGE $version in:title" --state open --author "$WINGET_AUTHOR" \
+    --limit 50 --json number,title --jq '.[] | [.number, .title] | @tsv')"; then
+    if [[ -n "$verified_hint" ]]; then
+      echo 'warning: WinGet search unavailable; using the verified release submission' >&2
+      return 0
+    fi
+    return 1
+  fi
+  while IFS=$'\t' read -r number title; do
+    if [[ ! "$number" =~ ^[1-9][0-9]*$ || "$number" == "$hint" || "$title" != "$expected_title" ]]; then
+      continue
+    fi
+    if canonical_winget_pr "$number" "$version"; then
+      printf '%s\n' "$number"
+    else
+      rc=$?
+      if [[ "$rc" == 2 ]]; then
+        echo 'error: failed to verify an indexed WinGet pull request' >&2
+        return "$rc"
+      fi
+    fi
+  done <<< "$candidates"
+}
+
 load_facts() {
   if [[ -n "$FIXTURES_DIR" ]]; then
     if [[ ! -d "$FIXTURES_DIR" ]]; then
@@ -132,8 +225,8 @@ load_facts() {
     fi
   else
     FACT_TAG="$(gh_cmd api repos/Ryan-AI-Studios/Ledgerful/releases/latest --jq .tag_name)"
-    FACT_INDEX="$(gh_cmd api --paginate 'repos/microsoft/winget-pkgs/contents/manifests/l/Ledgerful/Ledgerful' --jq '.[].name' | newest_semver)"
-    FACT_PRS="$(gh_cmd pr list --repo microsoft/winget-pkgs --search 'Ledgerful.Ledgerful' --state open --limit 50 --json number --jq '.[].number' | sorted_unique_nums | paste -sd, -)"
+    FACT_INDEX="$(gh_cmd api --paginate "repos/${WINGET_REPO}/contents/${WINGET_MANIFESTS}" --jq '.[].name' | newest_semver)"
+    FACT_PRS="$(current_winget_prs "${FACT_TAG#[vV]}" | sorted_unique_nums | paste -sd, -)"
     FACT_DATE="$(utc_date)"
   fi
   FACT_TAG="${FACT_TAG#v}"

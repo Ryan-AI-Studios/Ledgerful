@@ -144,6 +144,75 @@ else
   assert_fail "multi-pr write"
 fi
 
+# --- exact release submit handoff and authoritative fallback -----------------
+# The mock returns gh's query projections. Include stale search rows that
+# disagree with their authoritative metadata or do not belong to this release.
+mkdir -p "${TMP}/mock-bin"
+cat > "${TMP}/mock-bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+prefix="manifests/l/Ledgerful/Ledgerful/0.2.24/Ledgerful.Ledgerful"
+title="New version: Ledgerful.Ledgerful version"
+case "$*" in
+  "api repos/Ryan-AI-Studios/Ledgerful/releases/latest "*) printf 'v0.2.24\n' ;;
+  "api --paginate repos/microsoft/winget-pkgs/contents/manifests/l/Ledgerful/Ledgerful "*)
+    printf '0.2.21\n0.2.9\n'
+    ;;
+  "pr list --repo microsoft/winget-pkgs "*)
+    printf '504094\t%s 0.2.23\n' "$title"
+    if [[ "$WINGET_SCENARIO" == "indexed" ]]; then
+      printf '%s\t%s 0.2.24\n' 504272 "$title" 504273 "$title" 504274 "$title" 504275 "$title"
+    fi
+    ;;
+  "api repos/microsoft/winget-pkgs/pulls/504272 "*) printf '504272\topen\t%s 0.2.24\tRyan-AI-Studios\tmicrosoft/winget-pkgs\ttrue\t3\n' "$title" ;;
+  "api repos/microsoft/winget-pkgs/pulls/504273 "*) printf '504273\topen\t%s 0.2.24\tother-contributor\tmicrosoft/winget-pkgs\ttrue\t3\n' "$title" ;;
+  "api repos/microsoft/winget-pkgs/pulls/504274 "*) printf '504274\topen\t%s 0.2.24\tRyan-AI-Studios\tmicrosoft/winget-pkgs\ttrue\t4\n' "$title" ;;
+  "api repos/microsoft/winget-pkgs/pulls/504275 "*) printf '504275\tclosed\t%s 0.2.24\tRyan-AI-Studios\tmicrosoft/winget-pkgs\ttrue\t3\n' "$title" ;;
+  "api --paginate repos/microsoft/winget-pkgs/pulls/504272/files?per_page=100 "*)
+    printf '%s\n' "$prefix.yaml" "$prefix.installer.yaml" "$prefix.locale.en-US.yaml"
+    ;;
+  "api --paginate repos/microsoft/winget-pkgs/pulls/504274/files?per_page=100 "*)
+    printf '%s\n' "$prefix.yaml" "$prefix.installer.yaml" "$prefix.locale.en-US.yaml" "README.md"
+    ;;
+  *) echo "unexpected gh fixture call: $*" >&2; exit 91 ;;
+esac
+EOF
+chmod +x "${TMP}/mock-bin/gh"
+
+run_remote_fixture() {
+  local docs="$1" scenario="$2" url="$3" mode="$4"
+  PATH="${TMP}/mock-bin:$PATH" WINGET_SCENARIO="$scenario" WINGET_PR_URL="$url" \
+    bash "$SCRIPT" "$mode" --docs-dir "$docs"
+}
+
+current_url="https://github.com/microsoft/winget-pkgs/pull/504272"
+seed_docs "${TMP}/handoff"
+if run_remote_fixture "${TMP}/handoff" lag "$current_url" --write \
+  && grep -Fq 'Open version PR #504272.' "${TMP}/handoff/installation.md" \
+  && run_remote_fixture "${TMP}/handoff" indexed '' --check; then
+  assert_pass "exact submission bridges search lag and agrees once indexed"
+else
+  assert_fail "exact submission bridges search lag and agrees once indexed"
+fi
+
+seed_docs "${TMP}/wrong-files"
+if run_remote_fixture "${TMP}/wrong-files" indexed "${current_url%/*}/504274" --write \
+  && grep -Fq 'Open version PR #504272.' "${TMP}/wrong-files/installation.md" \
+  && run_remote_fixture "${TMP}/wrong-files" indexed '' --check; then
+  assert_pass "wrong manifest scope, wrong author and closed results cannot displace current submission"
+else
+  assert_fail "wrong manifest scope, wrong author and closed results cannot displace current submission"
+fi
+
+seed_docs "${TMP}/no-output"
+if run_remote_fixture "${TMP}/no-output" lag '' --write \
+  && run_remote_fixture "${TMP}/no-output" lag 'https://elsewhere.invalid/microsoft/winget-pkgs/pull/504272' --check \
+  && ! grep -Fq 'Open version PR' "${TMP}/no-output/installation.md"; then
+  assert_pass "missing or malformed handoff does not revive a superseded PR"
+else
+  assert_fail "missing or malformed handoff does not revive a superseded PR"
+fi
+
 echo ""
 echo "refresh-distribution-floors tests: ${pass} passed, ${fail} failed"
 if [[ "$fail" -ne 0 ]]; then
