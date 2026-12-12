@@ -1,7 +1,7 @@
 {
   "name": "@ledgerful/mcp-server",
-  "version": "0.1.32",
-  "ledgerfulEngineTag": "v0.2.23",
+  "version": "0.1.33",
+  "ledgerfulEngineTag": "v0.2.24",
   "description": "Ledgerful MCP stdio server wrapper for AI coding agents",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
