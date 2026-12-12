@@ -1,17 +1,11 @@
-use crate::common::{DirGuard, TempEnv, git_add_and_commit, run_cli, setup_git_repo};
-use ledgerful::commands::config::{
-    execute_config_schema, execute_config_verify, execute_config_view,
-};
-use ledgerful::commands::init::execute_init;
+use crate::common::{TempEnv, git_add_and_commit, run_cli, run_cli_isolated, setup_git_repo};
 use serde_json::Value;
 use serial_test::serial;
 use std::fs;
 use std::process::Command;
 use tempfile::tempdir;
 
-#[test]
-#[allow(non_snake_case)]
-fn test_config_verify_default__slow() {
+fn assert_isolated_config_command_succeeds(subcommand: &str) {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
 
@@ -19,46 +13,35 @@ fn test_config_verify_default__slow() {
     fs::write(root.join("dummy.txt"), "content").unwrap();
     git_add_and_commit(root, "initial");
 
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    let (stdout, stderr, code) = run_cli_isolated(root, &["init"]);
+    assert_eq!(
+        code, 0,
+        "ledgerful init failed (code {code}): stderr={stderr} stdout={stdout}"
+    );
 
-    // execute_config_verify uses Layout::new(cwd), so cwd must be the repo root
-    let result = execute_config_verify(false, None, false);
-    assert!(result.is_ok());
+    let (stdout, stderr, code) = run_cli_isolated(root, &["config", subcommand]);
+    assert_eq!(
+        code, 0,
+        "ledgerful config {subcommand} failed (code {code}): stderr={stderr} stdout={stdout}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn test_config_verify_default__slow() {
+    assert_isolated_config_command_succeeds("verify");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn test_config_view_shows_values__slow() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-
-    setup_git_repo(root);
-    fs::write(root.join("dummy.txt"), "content").unwrap();
-    git_add_and_commit(root, "initial");
-
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
-
-    let result = execute_config_view(false, None, None);
-    assert!(result.is_ok());
+    assert_isolated_config_command_succeeds("view");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn test_config_schema_output__slow() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-
-    setup_git_repo(root);
-    fs::write(root.join("dummy.txt"), "content").unwrap();
-    git_add_and_commit(root, "initial");
-
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
-
-    let result = execute_config_schema(false);
-    assert!(result.is_ok());
+    assert_isolated_config_command_succeeds("schema");
 }
 
 /// 0131 DoD-2 end-to-end: `config schema` human + JSON empty wiring (not only
