@@ -23,8 +23,7 @@ fn audit_returns_entity_list() {
 
     // Audit with limit 5, no entity filter, not json, no unaudited.
     // CLI defaults map to (None, false, 5, 0, false, None).
-    let (stdout, stderr, code) =
-        run_cli_isolated(root, &["ledger", "audit", "--limit", "5"]);
+    let (stdout, stderr, code) = run_cli_isolated(root, &["ledger", "audit", "--limit", "5"]);
     assert_eq!(
         code, 0,
         "ledgerful ledger audit failed (code {code}): stderr={stderr} stdout={stdout}"
