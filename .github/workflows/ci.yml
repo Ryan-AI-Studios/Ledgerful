@@ -275,6 +275,10 @@ jobs:
         run: echo "Suite skipped as docs-only; this required check succeeded without compiling." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.packaging == 'true'
+      - name: Verify MCP archive trust on Windows
+        if: runner.os == 'Windows' && needs.changes.outputs.rust == 'true'
+        working-directory: mcp-server
+        run: node --test test/install-trust.test.js
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.packaging == 'true'
         with:

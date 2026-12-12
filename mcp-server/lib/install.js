@@ -170,9 +170,14 @@ async function downloadVerifiedArchive(release, destination) {
 async function extractArchive(archivePath, destination, target) {
   fs.mkdirSync(destination);
   if (target.extension === ".zip") {
+    // Bind to the Windows PowerShell/.NET Framework overload directly.
+    const extractZip = [
+      "$ErrorActionPreference = 'Stop'",
+      "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+      "[System.IO.Compression.ZipFile]::ExtractToDirectory($env:LEDGERFUL_ARCHIVE_INPUT, $env:LEDGERFUL_ARCHIVE_OUTPUT)"
+    ].join("\n");
     await spawnFile(systemPowerShell(), [
-      "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-      "Expand-Archive -LiteralPath $env:LEDGERFUL_ARCHIVE_INPUT -DestinationPath $env:LEDGERFUL_ARCHIVE_OUTPUT -ErrorAction Stop"
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", extractZip
     ], {
       env: { ...process.env, LEDGERFUL_ARCHIVE_INPUT: archivePath, LEDGERFUL_ARCHIVE_OUTPUT: destination }
     });
