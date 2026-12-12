@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.23] - 2026-12-12
+
 ### Fixed
 
 - Audit the full Linux release executable and verify it contains the embedded dependency list.
