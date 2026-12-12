@@ -153,7 +153,7 @@ jobs:
       - name: Install cargo-auditable + cargo-audit
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          tool: cargo-auditable,cargo-audit
+          tool: cargo-auditable,cargo-audit@0.23.0
       - name: Build Linux on the pinned glibc baseline
         if: matrix.asset == 'ledgerful-x86_64-unknown-linux-gnu'
         shell: bash
@@ -242,7 +242,14 @@ jobs:
           else
             bin="target/release/${{ matrix.binary }}"
           fi
-          cargo audit bin "$bin"
+          if [ "$RUNNER_OS" = Linux ]; then
+            # The complete release ELF can exceed cargo-audit's default 100 MiB input limit.
+            printf 'Auditing %s bytes in %s\n' "$(wc -c < "$bin")" "$bin"
+            readelf --wide --sections "$bin" | grep -F ' .dep-v0 '
+            cargo audit bin --max-binary-size 134217728 "$bin"
+          else
+            cargo audit bin "$bin"
+          fi
       - name: Package Unix
         if: matrix.archive == 'tar'
         shell: bash
