@@ -1,6 +1,4 @@
-use crate::common::{DirGuard, git_add_and_commit, setup_git_repo};
-use ledgerful::commands::init::execute_init;
-use ledgerful::commands::ledger_audit::execute_ledger_audit;
+use crate::common::{git_add_and_commit, run_cli_isolated, setup_git_repo};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -15,12 +13,22 @@ fn audit_returns_entity_list() {
     fs::write(root.join("dummy.txt"), "content").unwrap();
     git_add_and_commit(root, "initial");
 
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    // CLI defaults match execute_init(false, false): observe mode, no force,
+    // and no operator pack. The child runs in the fixture root.
+    let (init_stdout, init_stderr, init_code) = run_cli_isolated(root, &["init"]);
+    assert_eq!(
+        init_code, 0,
+        "ledgerful init failed (code {init_code}): stderr={init_stderr} stdout={init_stdout}"
+    );
 
-    // Audit with limit 5, no entity filter, not json, no unaudited
-    let result = execute_ledger_audit(None, false, 5, 0, false, None);
-    assert!(result.is_ok());
+    // Audit with limit 5, no entity filter, not json, no unaudited.
+    // CLI defaults map to (None, false, 5, 0, false, None).
+    let (stdout, stderr, code) =
+        run_cli_isolated(root, &["ledger", "audit", "--limit", "5"]);
+    assert_eq!(
+        code, 0,
+        "ledgerful ledger audit failed (code {code}): stderr={stderr} stdout={stdout}"
+    );
 }
 
 #[test]
@@ -36,8 +44,13 @@ fn audit_entity_related_returns_related_entities() {
     fs::write(root.join("src/cli/helpers.rs"), "fn helper() {}").unwrap();
     git_add_and_commit(root, "initial");
 
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    // CLI defaults match execute_init(false, false): observe mode, no force,
+    // and no operator pack. The child runs in the fixture root.
+    let (init_stdout, init_stderr, init_code) = run_cli_isolated(root, &["init"]);
+    assert_eq!(
+        init_code, 0,
+        "ledgerful init failed (code {init_code}): stderr={init_stderr} stdout={init_stdout}"
+    );
 
     let db_path = root.join(".ledgerful/state/ledger.db");
     let mut storage = ledgerful::state::storage::StorageManager::init(&db_path).unwrap();
@@ -90,16 +103,16 @@ fn audit_entity_related_returns_related_entities() {
     drop(manager);
     drop(storage);
 
-    // Audit dispatch.rs
-    let result = execute_ledger_audit(
-        Some("src/cli/dispatch.rs".to_string()),
-        false,
-        5,
-        0,
-        false,
-        None,
+    // Audit dispatch.rs: positional entity, default false/0/false/None values,
+    // and explicit limit 5 preserve the previous API arguments.
+    let (stdout, stderr, code) = run_cli_isolated(
+        root,
+        &["ledger", "audit", "src/cli/dispatch.rs", "--limit", "5"],
     );
-    assert!(result.is_ok());
+    assert_eq!(
+        code, 0,
+        "ledgerful ledger audit failed (code {code}): stderr={stderr} stdout={stdout}"
+    );
 }
 
 fn run_bin(root: &Path, args: &[&str]) -> (String, String, i32) {
