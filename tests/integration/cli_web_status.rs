@@ -3,29 +3,22 @@
 //! `get_layout()` requires a git repo. `LEDGERFUL_STATE_DIR` (absolute)
 //! is the state directory so PID files never land on the engine tree.
 
-use crate::common::{DirGuard, TempEnv, non_interactive, setup_git_repo};
-use serial_test::serial;
+use crate::common::{isolated_command, setup_git_repo};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use tempfile::tempdir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_ledgerful");
 
-fn run_web_status(cwd: &Path, state_dir: &Path, json: bool) -> std::process::Output {
-    let mut cmd = Command::new(BINARY);
+fn run_web_status(cwd: &Path, home: &Path, state_dir: &Path, json: bool) -> std::process::Output {
+    let mut cmd = isolated_command(BINARY, home);
     cmd.args(["web", "status"]);
     if json {
         cmd.arg("--json");
     }
     cmd.current_dir(cwd)
         .env("LEDGERFUL_NON_INTERACTIVE", "1")
-        .env(
-            "LEDGERFUL_STATE_DIR",
-            state_dir
-                .to_str()
-                .expect("LEDGERFUL_STATE_DIR must be UTF-8"),
-        )
+        .env("LEDGERFUL_STATE_DIR", state_dir)
         .output()
         .expect("failed to run ledgerful web status")
 }
@@ -49,14 +42,10 @@ fn fixture() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
 }
 
 #[test]
-#[serial(env, cwd)]
 fn web_status_json_no_pid_file() {
-    let _ni = non_interactive();
     let (home, work, state) = fixture();
-    let _home = TempEnv::set("USERPROFILE", home.path().to_str().expect("utf8 home"));
-    let _cwd = DirGuard::new(work.path());
 
-    let first = run_web_status(work.path(), state.path(), true);
+    let first = run_web_status(work.path(), home.path(), state.path(), true);
     assert!(
         first.status.success(),
         "stderr={}",
@@ -79,40 +68,36 @@ fn web_status_json_no_pid_file() {
         "pidFile {pid_file} must live under temp state {state_utf}"
     );
 
-    let second = run_web_status(work.path(), state.path(), true);
+    let second = run_web_status(work.path(), home.path(), state.path(), true);
     assert_eq!(first.stdout, second.stdout, "two dumps identical");
     assert!(!stdout.contains('\n') || stdout.ends_with('\n'));
     assert_eq!(stdout.chars().filter(|c| *c == '\n').count(), 1);
 
-    let human = run_web_status(work.path(), state.path(), false);
+    let human = run_web_status(work.path(), home.path(), state.path(), false);
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(human_out.contains("no PID file at"));
     assert!(human_out.contains("Next: ledgerful web start"));
 }
 
 #[test]
-#[serial(env, cwd)]
 fn web_status_json_stale_and_reused_and_invalid() {
-    let _ni = non_interactive();
     let (home, work, state) = fixture();
-    let _home = TempEnv::set("USERPROFILE", home.path().to_str().expect("utf8 home"));
-    let _cwd = DirGuard::new(work.path());
 
     write_pid(state.path(), &u32::MAX.to_string());
-    let stale = run_web_status(work.path(), state.path(), true);
+    let stale = run_web_status(work.path(), home.path(), state.path(), true);
     assert!(stale.status.success());
     let parsed: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&stale.stdout).trim()).unwrap();
     assert_eq!(parsed["state"], "stalePid");
     assert_eq!(parsed["pid"], u32::MAX);
     assert_eq!(parsed["next"], "ledgerful web start");
-    let human = run_web_status(work.path(), state.path(), false);
+    let human = run_web_status(work.path(), home.path(), state.path(), false);
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(human_out.contains("stale PID"));
     assert!(human_out.contains("Next: ledgerful web start"));
 
     write_pid(state.path(), &std::process::id().to_string());
-    let reused = run_web_status(work.path(), state.path(), true);
+    let reused = run_web_status(work.path(), home.path(), state.path(), true);
     assert!(reused.status.success());
     let parsed: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&reused.stdout).trim()).unwrap();
@@ -121,12 +106,12 @@ fn web_status_json_stale_and_reused_and_invalid() {
         "test-runner PID must be reusedPid, not running: {parsed}"
     );
     assert_eq!(parsed["pid"], std::process::id());
-    let human = run_web_status(work.path(), state.path(), false);
+    let human = run_web_status(work.path(), home.path(), state.path(), false);
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(human_out.contains("reused PID"));
 
     write_pid(state.path(), "not-a-pid");
-    let invalid = run_web_status(work.path(), state.path(), true);
+    let invalid = run_web_status(work.path(), home.path(), state.path(), true);
     assert!(!invalid.status.success(), "invalid PID must fail closed");
     assert!(
         invalid.stdout.is_empty(),
