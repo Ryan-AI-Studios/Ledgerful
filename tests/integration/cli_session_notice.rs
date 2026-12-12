@@ -3,7 +3,7 @@
 //! writes only when `configChecklist` has gated/empty rows (0301).
 
 use crate::common::{
-    DirGuard, git_add_and_commit, isolated_command, non_interactive, run_cli, setup_git_repo,
+    DirGuard, git_add_and_commit, isolated_command, non_interactive, setup_git_repo,
 };
 use ledgerful::commands::init::execute_init;
 use ledgerful::state::layout::Layout;
@@ -62,11 +62,12 @@ fn run_cli_ni_env(dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> (String,
     )
 }
 
-fn run_no_cookie_json(dir: &Path, home: &Path, command: &str) -> (String, String, i32) {
+fn run_cli_without_session_id(dir: &Path, home: &Path, args: &[&str]) -> (String, String, i32) {
     let output = isolated_command(env!("CARGO_BIN_EXE_ledgerful"), home)
-        .args([command, "--json"])
+        .args(args)
         .current_dir(dir)
         .env_remove("LEDGERFUL_SESSION_ID")
+        .env_remove("LEDGERFUL_NON_INTERACTIVE")
         .output()
         .expect("failed to run ledgerful");
     (
@@ -88,7 +89,8 @@ fn session_notice_not_written_by_session() {
     let layout = Layout::new(root.to_string_lossy().as_ref());
     let home = tempdir().expect("isolated child home");
     for _ in 0..2 {
-        let (stdout, stderr, code) = run_no_cookie_json(root, home.path(), "session");
+        let (stdout, stderr, code) =
+            run_cli_without_session_id(root, home.path(), &["session", "--json"]);
         assert_eq!(code, 0, "stderr={stderr}");
         let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("session json");
         assert_eq!(json["kind"], "session");
@@ -107,7 +109,8 @@ fn session_notice_not_written_by_doctor() {
     let layout = Layout::new(root.to_string_lossy().as_ref());
     let home = tempdir().expect("isolated child home");
     for _ in 0..2 {
-        let (stdout, stderr, code) = run_no_cookie_json(root, home.path(), "doctor");
+        let (stdout, stderr, code) =
+            run_cli_without_session_id(root, home.path(), &["doctor", "--json"]);
         assert_eq!(code, 0, "stderr={stderr}");
         let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("doctor json");
         assert_eq!(json["schemaVersion"], 1);
@@ -371,15 +374,14 @@ fn insert_http_route(root: &Path) {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_human_does_not_write_cookie_when_gaps() {
     let tmp = init_repo();
     let root = tmp.path();
     insert_http_route(root);
     let layout = Layout::new(root.to_string_lossy().as_ref());
-    let _guard = DirGuard::new(root);
+    let home = tempdir().expect("isolated child home");
 
-    let (stdout, stderr, code) = run_cli(root, &["session"]);
+    let (stdout, stderr, code) = run_cli_without_session_id(root, home.path(), &["session"]);
     assert_eq!(code, 0, "stderr={stderr}");
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
@@ -393,7 +395,8 @@ fn session_human_does_not_write_cookie_when_gaps() {
         "human session must not write cli-session.json on a gap fixture"
     );
 
-    let (stdout, stderr, code) = run_cli(root, &["session", "--json"]);
+    let (stdout, stderr, code) =
+        run_cli_without_session_id(root, home.path(), &["session", "--json"]);
     assert_eq!(code, 0, "stderr={stderr}");
     let json = parse_json(&stdout);
     assert_eq!(json["kind"], "session");
