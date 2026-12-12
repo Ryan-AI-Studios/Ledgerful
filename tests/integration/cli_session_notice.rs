@@ -3,7 +3,7 @@
 //! writes only when `configChecklist` has gated/empty rows (0301).
 
 use crate::common::{
-    DirGuard, git_add_and_commit, non_interactive, run_cli, run_cli_isolated, setup_git_repo,
+    DirGuard, git_add_and_commit, isolated_command, non_interactive, run_cli, setup_git_repo,
 };
 use ledgerful::commands::init::execute_init;
 use ledgerful::state::layout::Layout;
@@ -62,20 +62,33 @@ fn run_cli_ni_env(dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> (String,
     )
 }
 
+fn run_no_cookie_json(dir: &Path, home: &Path, command: &str) -> (String, String, i32) {
+    let output = isolated_command(env!("CARGO_BIN_EXE_ledgerful"), home)
+        .args([command, "--json"])
+        .current_dir(dir)
+        .env_remove("LEDGERFUL_SESSION_ID")
+        .output()
+        .expect("failed to run ledgerful");
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.code().unwrap_or(-1),
+    )
+}
+
 fn parse_json(stdout: &str) -> serde_json::Value {
     serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("stdout was not JSON: {e}\n{stdout}"))
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_not_written_by_session() {
     let tmp = init_repo();
     let root = tmp.path();
     let layout = Layout::new(root.to_string_lossy().as_ref());
-    let _guard = DirGuard::new(root);
+    let home = tempdir().expect("isolated child home");
     for _ in 0..2 {
-        let (stdout, stderr, code) = run_cli(root, &["session", "--json"]);
+        let (stdout, stderr, code) = run_no_cookie_json(root, home.path(), "session");
         assert_eq!(code, 0, "stderr={stderr}");
         let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("session json");
         assert_eq!(json["kind"], "session");
@@ -88,14 +101,13 @@ fn session_notice_not_written_by_session() {
 }
 
 #[test]
-#[serial(cwd)]
 fn session_notice_not_written_by_doctor() {
     let tmp = init_repo();
     let root = tmp.path();
     let layout = Layout::new(root.to_string_lossy().as_ref());
-    let _guard = DirGuard::new(root);
+    let home = tempdir().expect("isolated child home");
     for _ in 0..2 {
-        let (stdout, stderr, code) = run_cli_isolated(root, &["doctor", "--json"]);
+        let (stdout, stderr, code) = run_no_cookie_json(root, home.path(), "doctor");
         assert_eq!(code, 0, "stderr={stderr}");
         let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("doctor json");
         assert_eq!(json["schemaVersion"], 1);
