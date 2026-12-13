@@ -1,6 +1,8 @@
 use crate::common::{git_add_and_commit, run_cli_isolated, setup_git_repo};
 use ledgerful::state::layout::Layout;
-use ledgerful::state::reports::{LatestImpactReport, read_latest_impact_report};
+use ledgerful::state::reports::{
+    LATEST_IMPACT_REPORT, LatestImpactReport, read_latest_impact_report,
+};
 use std::fs;
 use tempfile::tempdir;
 
@@ -66,8 +68,16 @@ fn test_scan_dirty_tree_does_not_write_tombstone() {
     // Now dirty the tree again and run scan without --impact. The existing
     // impact report must be left unchanged.
     fs::write(root.join("file.rs"), "fn hello() { /* dirty again */ }").unwrap();
+    let report_path = layout.reports_dir().join(LATEST_IMPACT_REPORT);
+    let report_bytes_before_scan = fs::read(&report_path).expect("impact report should exist");
     let (_out, err, code) = run_cli_isolated(root, &["scan"]);
     assert_eq!(code, 0, "scan failed: {err}");
+
+    let report_bytes_after_scan = fs::read(&report_path).expect("impact report should remain");
+    assert_eq!(
+        report_bytes_after_scan, report_bytes_before_scan,
+        "dirty-tree scan without --impact must preserve the exact impact report bytes"
+    );
 
     let new_report = read_latest_impact_report(&layout).unwrap().unwrap();
     match new_report {
