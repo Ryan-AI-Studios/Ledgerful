@@ -387,8 +387,10 @@ mod tests {
             result.matches.sort_by(|left, right| {
                 (&left.path, left.line_number).cmp(&(&right.path, right.line_number))
             });
-            assert_eq!(result.matches.len(), 4 * expected_paths.len());
-            for (hits, path) in result.matches.chunks_exact(4).zip(expected_paths) {
+            let (hit_groups, remainder) = result.matches.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert_eq!(hit_groups.len(), expected_paths.len());
+            for (hits, path) in hit_groups.iter().zip(expected_paths) {
                 assert!(hits.iter().all(|hit| hit.path == path));
                 assert_eq!(
                     hits.iter().map(|hit| hit.line_number).collect::<Vec<_>>(),
