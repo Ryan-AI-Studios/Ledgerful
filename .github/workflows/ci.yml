@@ -176,7 +176,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the restricted MCP package feature set
         run: cargo build --locked --no-default-features --features mcp,export
       # The release runs this wrapper's smoke test against the restricted
@@ -205,7 +205,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Type-check macOS with all features
         run: cargo check --locked --all-features
 
@@ -231,7 +231,7 @@ jobs:
         with:
           toolchain: 1.98.1
           components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.rust == 'true'
       - name: cargo clippy
         if: needs.changes.outputs.rust == 'true'
@@ -254,7 +254,7 @@ jobs:
         with:
           toolchain: 1.98.1
           components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.rust == 'true'
       - name: cargo clippy
         if: needs.changes.outputs.rust == 'true'
@@ -283,7 +283,7 @@ jobs:
         if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.packaging == 'true'
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.packaging == 'true'
         with:
           shared-key: nextest-${{ runner.os }}
@@ -345,7 +345,7 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.rust == 'true'
         with:
           shared-key: nextest-${{ runner.os }}
@@ -380,7 +380,7 @@ jobs:
         timeout-minutes: 15
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 15
         with:
           # Save dependency artifacts even when the build fails or times out.
@@ -456,7 +456,7 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.rust == 'true'
       - name: Install cargo-deny and cargo-audit
         if: needs.changes.outputs.rust == 'true'
