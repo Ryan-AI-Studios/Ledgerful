@@ -1,7 +1,5 @@
-use crate::common::{git_add_and_commit, non_interactive, run_cli, setup_git_repo};
-use ledgerful::commands::init::execute_init;
+use crate::common::{git_add_and_commit, run_cli_isolated_env, setup_git_repo};
 use serde_json::Value;
-use serial_test::serial;
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
@@ -10,14 +8,19 @@ fn init_repo(root: &Path) {
     setup_git_repo(root);
     fs::write(root.join("dummy.txt"), "content").unwrap();
     git_add_and_commit(root, "initial");
-    let _guard = crate::common::DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    let (out, err, code) = run_cli(root, &["init"]);
+    assert_eq!(
+        code, 0,
+        "ledgerful init failed (code {code}): stderr={err} stdout={out}"
+    );
+}
+
+fn run_cli(root: &Path, args: &[&str]) -> (String, String, i32) {
+    run_cli_isolated_env(root, args, &[("LEDGERFUL_NON_INTERACTIVE", "1")])
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_stack_empty_human_names_register_rule_and_validator() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
@@ -87,9 +90,7 @@ fn ledger_stack_empty_human_names_register_rule_and_validator() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_stack_empty_json_envelope() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
@@ -132,9 +133,7 @@ fn ledger_stack_empty_json_envelope() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_stack_help_names_sections_and_empty_next() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
@@ -168,9 +167,7 @@ fn ledger_stack_help_names_sections_and_empty_next() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_stack_populated_omits_next_keeps_mappings_honesty() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
@@ -221,9 +218,7 @@ fn ledger_stack_populated_omits_next_keeps_mappings_honesty() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_stack_json_enforcement_enabled_tracks_config() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
@@ -239,9 +234,7 @@ fn ledger_stack_json_enforcement_enabled_tracks_config() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_stack_category_filter_drives_empty_and_next() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
@@ -315,9 +308,7 @@ fn register_forbidden_term(root: &Path) {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_stack_populated_default_config_is_not_blocking() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
     register_forbidden_term(tmp.path());
@@ -349,9 +340,7 @@ fn ledger_stack_populated_default_config_is_not_blocking() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_stack_enforcement_on_observe_is_still_not_blocking() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
     register_forbidden_term(tmp.path());
@@ -384,9 +373,7 @@ fn ledger_stack_enforcement_on_observe_is_still_not_blocking() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_stack_enforcement_on_and_gate_enforce_is_blocking() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
     register_forbidden_term(tmp.path());
