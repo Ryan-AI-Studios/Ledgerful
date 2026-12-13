@@ -1,13 +1,10 @@
-use crate::common::{DirGuard, git_add_and_commit, setup_git_repo};
-use ledgerful::commands::scan::execute_scan;
+use crate::common::{git_add_and_commit, run_cli_isolated, setup_git_repo};
 use ledgerful::state::layout::Layout;
 use ledgerful::state::reports::{LatestImpactReport, read_latest_impact_report};
-use serial_test::serial;
 use std::fs;
 use tempfile::tempdir;
 
 #[test]
-#[serial(cwd)]
 fn test_scan_clean_tree_writes_tombstone() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -16,9 +13,8 @@ fn test_scan_clean_tree_writes_tombstone() {
     fs::write(root.join("file.txt"), "hello").unwrap();
     git_add_and_commit(root, "initial");
 
-    let _guard = DirGuard::new(root);
-
-    execute_scan(false, false, false, None, None, None, None).unwrap();
+    let (_out, err, code) = run_cli_isolated(root, &["scan"]);
+    assert_eq!(code, 0, "scan failed: {err}");
 
     let layout = Layout::new(root.to_str().unwrap());
     let report = read_latest_impact_report(&layout).unwrap();
@@ -40,7 +36,6 @@ fn test_scan_clean_tree_writes_tombstone() {
 }
 
 #[test]
-#[serial(cwd)]
 fn test_scan_dirty_tree_does_not_write_tombstone() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -51,13 +46,13 @@ fn test_scan_dirty_tree_does_not_write_tombstone() {
     fs::write(root.join("file.rs"), "fn hello() {}").unwrap();
     git_add_and_commit(root, "initial");
 
-    let _guard = DirGuard::new(root);
     let layout = Layout::new(root.to_str().unwrap());
 
     // Pre-populate with a full packet by making the tree dirty and running
     // scan --impact.
     fs::write(root.join("file.rs"), "fn hello() { /* dirty */ }").unwrap();
-    crate::common::execute_scan_impact_unbounded().unwrap();
+    let (_out, err, code) = run_cli_isolated(root, &["scan", "--impact", "--timeout", "0"]);
+    assert_eq!(code, 0, "scan --impact --timeout 0 failed: {err}");
     let original_report = read_latest_impact_report(&layout)
         .unwrap()
         .expect("impact report should exist");
@@ -71,7 +66,8 @@ fn test_scan_dirty_tree_does_not_write_tombstone() {
     // Now dirty the tree again and run scan without --impact. The existing
     // impact report must be left unchanged.
     fs::write(root.join("file.rs"), "fn hello() { /* dirty again */ }").unwrap();
-    execute_scan(false, false, false, None, None, None, None).unwrap();
+    let (_out, err, code) = run_cli_isolated(root, &["scan"]);
+    assert_eq!(code, 0, "scan failed: {err}");
 
     let new_report = read_latest_impact_report(&layout).unwrap().unwrap();
     match new_report {
