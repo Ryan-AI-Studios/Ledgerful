@@ -14,6 +14,9 @@ pub const REGEX_CANDIDATE_CAP: usize = 5000;
 /// Max trigram candidates the definition-witness walk will consider.
 pub const WITNESS_FILE_CAP: usize = 256;
 
+const LINE_PREVIEW_MAX_BYTES: usize = 1000;
+const PREVIEW_OMISSION: &str = "…";
+
 /// How [`RegexFilter`] selects candidate paths before line-level matching.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RegexCandidateSource {
@@ -37,6 +40,16 @@ pub struct RegexSearchResult {
     pub matches: Vec<RegexMatch>,
     /// True when the candidate list hit [`REGEX_CANDIDATE_CAP`].
     pub candidates_truncated: bool,
+}
+
+pub(crate) struct DetailedRegexMatch {
+    pub(crate) hit: RegexMatch,
+    pub(crate) is_long_line: bool,
+}
+
+pub(crate) struct DetailedRegexSearchResult {
+    pub(crate) matches: Vec<DetailedRegexMatch>,
+    pub(crate) candidates_truncated: bool,
 }
 
 pub struct RegexFilter<'a> {
@@ -63,6 +76,21 @@ impl<'a> RegexFilter<'a> {
         limit: usize,
         source: RegexCandidateSource,
     ) -> Result<RegexSearchResult> {
+        let result = self.search_with_details(root, pattern, limit, source)?;
+        Ok(RegexSearchResult {
+            matches: result.matches.into_iter().map(|m| m.hit).collect(),
+            candidates_truncated: result.candidates_truncated,
+        })
+    }
+
+    /// Keep the original normalized line length classification for hybrid retrieval.
+    pub(crate) fn search_with_details(
+        &self,
+        root: &Utf8Path,
+        pattern: &str,
+        limit: usize,
+        source: RegexCandidateSource,
+    ) -> Result<DetailedRegexSearchResult> {
         let regex = Regex::new(pattern).into_diagnostic()?;
         let candidates = self.candidate_paths(pattern, source)?;
 
@@ -87,27 +115,31 @@ impl<'a> RegexFilter<'a> {
                 let clean_content = strip_control_characters(&content);
 
                 for (idx, line) in clean_content.lines().enumerate() {
-                    if line.len() > 1000 {
-                        // Skip very long lines
+                    let Some(span) = regex.find(line) else {
                         continue;
-                    }
-
-                    if regex.is_match(line) {
-                        matches.push(RegexMatch {
+                    };
+                    let is_long_line = line.len() > LINE_PREVIEW_MAX_BYTES;
+                    let content = if is_long_line {
+                        long_line_preview(line, span)
+                    } else {
+                        line.trim().to_string()
+                    };
+                    matches.push(DetailedRegexMatch {
+                        hit: RegexMatch {
                             path: path_str.clone(),
                             line_number: idx + 1,
-                            content: line.trim().to_string(),
-                        });
-
-                        if matches.len() >= limit {
-                            break;
-                        }
+                            content,
+                        },
+                        is_long_line,
+                    });
+                    if matches.len() >= limit {
+                        break;
                     }
                 }
             }
         }
 
-        Ok(RegexSearchResult {
+        Ok(DetailedRegexSearchResult {
             matches,
             candidates_truncated,
         })
@@ -117,9 +149,9 @@ impl<'a> RegexFilter<'a> {
     ///
     /// At most [`WITNESS_FILE_CAP`] candidate paths are considered. An
     /// ineligible extension still consumes a slot and is not read. Line
-    /// handling matches [`Self::search_with`]: UTF-8 normalization, control
-    /// stripping, and the 1000-byte skip. This does not change the
-    /// match limit of [`Self::search_with`].
+    /// handling shares UTF-8 normalization and control stripping with
+    /// [`Self::search_with`]. The witness scanner separately requires lines
+    /// of at most 1000 bytes. The ordinary search limit is independent.
     pub(crate) fn definition_witness(
         &self,
         root: &Utf8Path,
@@ -165,6 +197,53 @@ impl<'a> RegexFilter<'a> {
     }
 }
 
+/// Keep the first match, or its prefix if it is too wide for the preview.
+/// An empty match provides the same context anchor without selecting any text.
+fn long_line_preview(line: &str, span: regex::Match<'_>) -> String {
+    let edge_budget = LINE_PREVIEW_MAX_BYTES - PREVIEW_OMISSION.len();
+    let interior_budget = edge_budget - PREVIEW_OMISSION.len();
+    let (start, end) = if span.len() <= interior_budget {
+        let left_context = (interior_budget - span.len()) / 2;
+        let start = span
+            .start()
+            .saturating_sub(left_context)
+            .min(line.len() - interior_budget);
+        let end = start + interior_budget;
+        // When context reaches an edge, use that marker's bytes on the other side.
+        if start == 0 {
+            (0, edge_budget)
+        } else if end == line.len() {
+            (line.len() - edge_budget, line.len())
+        } else {
+            (start, end)
+        }
+    } else if span.end() <= edge_budget {
+        (0, edge_budget)
+    } else if line.len() - span.start() <= edge_budget {
+        (line.len() - edge_budget, line.len())
+    } else {
+        let budget = if span.start() == 0 {
+            edge_budget
+        } else {
+            interior_budget
+        };
+        (span.start(), span.start() + budget)
+    };
+
+    // Round inward. A complete regex span already lies on character boundaries.
+    let start = line.ceil_char_boundary(start);
+    let end = line.floor_char_boundary(end);
+    let mut preview = String::with_capacity(LINE_PREVIEW_MAX_BYTES);
+    if start > 0 {
+        preview.push_str(PREVIEW_OMISSION);
+    }
+    preview.push_str(&line[start..end]);
+    if end < line.len() {
+        preview.push_str(PREVIEW_OMISSION);
+    }
+    preview
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +257,10 @@ mod tests {
     }
 
     fn index_doc(engine: &TantivySearchEngine, path: &str, content: &str) {
+        index_doc_copies(engine, path, content, 1);
+    }
+
+    fn index_doc_copies(engine: &TantivySearchEngine, path: &str, content: &str, copies: usize) {
         let schema = engine.schema();
         let path_field = schema.get_field("path").expect("path field");
         let content_field = schema.get_field("content").expect("content field");
@@ -195,7 +278,9 @@ mod tests {
         doc.add_text(content_field, content);
         doc.add_u64(line_count_field, 1);
         doc.add_text(trigrams_field, &tgrams_str);
-        writer.add_document(doc).expect("add_document");
+        for _ in 0..copies {
+            writer.add_document(doc.clone()).expect("add_document");
+        }
         writer.commit().expect("commit");
         engine.reload_reader().expect("reload_reader");
     }
@@ -266,6 +351,191 @@ mod tests {
             matches.iter().any(|m| m.path == file_rel),
             "empty queryable trigrams must use AllPaths: {matches:?}"
         );
+    }
+
+    #[test]
+    fn regex_filter_finds_long_lines_preserving_scope_coordinates_and_limit() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = make_engine(&dir);
+        let root = Utf8Path::from_path(dir.path()).expect("utf8 root");
+        let indexed = format!(
+            "needle{}needle\r\n{}needle{}\nno match\r\n  needle  \n{}needle",
+            "a".repeat(1_500),
+            "b".repeat(997),
+            "c".repeat(1_500),
+            "d".repeat(1_500)
+        );
+        std::fs::write(root.join("indexed.txt"), &indexed).expect("write indexed");
+        index_doc(&engine, "indexed.txt", &indexed);
+        index_doc(&engine, "indexed.txt", &indexed);
+        std::fs::write(root.join("stale.txt"), &indexed).expect("write stale");
+        index_doc(&engine, "stale.txt", "unrelated indexed content");
+        std::fs::write(root.join("unindexed.txt"), &indexed).expect("write unindexed");
+        let filter = RegexFilter::new(&engine);
+
+        for (source, expected_paths) in [
+            (RegexCandidateSource::Auto, vec!["indexed.txt"]),
+            (
+                RegexCandidateSource::AllPaths,
+                vec!["indexed.txt", "stale.txt"],
+            ),
+        ] {
+            let mut result = filter
+                .search_with(root, "needle", 100, source)
+                .expect("search long lines");
+            assert!(!result.candidates_truncated);
+            result.matches.sort_by(|left, right| {
+                (&left.path, left.line_number).cmp(&(&right.path, right.line_number))
+            });
+            assert_eq!(result.matches.len(), 4 * expected_paths.len());
+            for (hits, path) in result.matches.chunks_exact(4).zip(expected_paths) {
+                assert!(hits.iter().all(|hit| hit.path == path));
+                assert_eq!(
+                    hits.iter().map(|hit| hit.line_number).collect::<Vec<_>>(),
+                    [1, 2, 4, 5]
+                );
+                assert!(hits.iter().all(|hit| hit.content.len() <= 1000));
+                assert!(hits[0].content.starts_with("needle"));
+                assert!(hits[0].content.ends_with('…'));
+                assert_eq!(hits[0].content.matches("needle").count(), 1);
+                assert!(hits[1].content.starts_with('…') && hits[1].content.ends_with('…'));
+                assert!(hits[1].content.contains("bneedlec"));
+                assert_eq!(hits[2].content, "needle");
+                assert!(hits[3].content.starts_with('…'));
+                assert!(hits[3].content.ends_with("needle"));
+            }
+        }
+
+        let limited = filter.search(root, "needle", 1).expect("limited search");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].line_number, 1);
+        assert!(
+            filter
+                .search(root, "^missing$", 10)
+                .expect("no match")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn regex_filter_keeps_whitespace_in_long_matches_and_trims_short_lines() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = make_engine(&dir);
+        let root = Utf8Path::from_path(dir.path()).expect("utf8 root");
+        let short = format!(" \tneedle{}", "x".repeat(992));
+        let long = format!("{short}x");
+        assert_eq!((short.len(), long.len()), (1000, 1001));
+        let body = format!("{short}\n{long}");
+        std::fs::write(root.join("whitespace.txt"), &body).expect("write fixture");
+        index_doc(&engine, "whitespace.txt", &body);
+
+        let matches = RegexFilter::new(&engine)
+            .search(root, r"^[ \t]+needle", 10)
+            .expect("search whitespace");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].content, short.trim());
+        assert_eq!(matches[1].content.len(), 1000);
+        assert!(matches[1].content.starts_with(" \tneedle"));
+        assert!(matches[1].content.ends_with('…'));
+    }
+
+    #[test]
+    fn regex_filter_centers_on_the_first_zero_width_match() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = make_engine(&dir);
+        let root = Utf8Path::from_path(dir.path()).expect("utf8 root");
+        let body = format!("{}needle{}", " ".repeat(1_300), " ".repeat(1_300));
+        std::fs::write(root.join("anchors.txt"), &body).expect("write fixture");
+        index_doc(&engine, "anchors.txt", &body);
+        let filter = RegexFilter::new(&engine);
+
+        for (pattern, expected) in [
+            ("^", format!("{}…", " ".repeat(997))),
+            ("$", format!("…{}", " ".repeat(997))),
+            (
+                r"\b",
+                format!("…{}needle{}…", " ".repeat(497), " ".repeat(491)),
+            ),
+            ("^|needle", format!("{}…", " ".repeat(997))),
+        ] {
+            let result = filter
+                .search_with(root, pattern, 10, RegexCandidateSource::AllPaths)
+                .expect("search anchor");
+            assert_eq!(result.matches.len(), 1, "{pattern}");
+            assert_eq!(result.matches[0].content, expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn regex_filter_respects_marker_budget_and_utf8_boundaries() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = make_engine(&dir);
+        let root = Utf8Path::from_path(dir.path()).expect("utf8 root");
+        let marker_limited = format!(
+            "{}{}z{}",
+            "x".repeat(1_200),
+            "q".repeat(994),
+            "y".repeat(1_200)
+        );
+        let near_edge = format!("x{}z{}", "q".repeat(994), "y".repeat(1_200));
+        let unicode = format!("{}token{}", "🙂".repeat(500), "é".repeat(500));
+        let body = format!("{marker_limited}\n{near_edge}\n{unicode}");
+        std::fs::write(root.join("markers.txt"), &body).expect("write fixture");
+        index_doc(&engine, "markers.txt", &body);
+        let filter = RegexFilter::new(&engine);
+
+        let matches = filter
+            .search(root, "q{994}z", 10)
+            .expect("search long spans");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].content, format!("…{}…", "q".repeat(994)));
+        assert_eq!(matches[1].content, format!("x{}zy…", "q".repeat(994)));
+
+        let matches = filter.search(root, "token", 10).expect("search unicode");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches[0].content,
+            format!("…{}token{}…", "🙂".repeat(123), "é".repeat(247))
+        );
+        assert!(matches[0].content.len() <= 1000);
+    }
+
+    #[test]
+    fn regex_filter_bounds_preview_for_multi_megabyte_logical_line() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = make_engine(&dir);
+        let root = Utf8Path::from_path(dir.path()).expect("utf8 root");
+        let body = format!("{} needle", "x".repeat(2 * 1024 * 1024));
+        std::fs::write(root.join("huge.txt"), &body).expect("write fixture");
+        index_doc(&engine, "huge.txt", "needle");
+
+        let matches = RegexFilter::new(&engine)
+            .search(root, "needle$", 10)
+            .expect("search multi-megabyte line");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, "huge.txt");
+        assert_eq!(matches[0].line_number, 1);
+        assert_eq!(matches[0].content, format!("…{} needle", "x".repeat(990)));
+    }
+
+    #[test]
+    fn regex_filter_signals_candidate_cap_with_or_without_matches() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = make_engine(&dir);
+        let root = Utf8Path::from_path(dir.path()).expect("utf8 root");
+        let body = format!("{} needle", "x".repeat(1_200));
+        std::fs::write(root.join("candidate.txt"), &body).expect("write fixture");
+        // Saturate the candidate list without creating thousands of files to scan.
+        index_doc_copies(&engine, "candidate.txt", "needle", REGEX_CANDIDATE_CAP);
+        let filter = RegexFilter::new(&engine);
+
+        for (pattern, expected_hits) in [("needle$", 1), ("^missing$", 0)] {
+            let result = filter
+                .search_with(root, pattern, 10, RegexCandidateSource::AllPaths)
+                .expect("search capped candidates");
+            assert!(result.candidates_truncated, "{pattern}");
+            assert_eq!(result.matches.len(), expected_hits, "{pattern}");
+        }
     }
 
     #[test]

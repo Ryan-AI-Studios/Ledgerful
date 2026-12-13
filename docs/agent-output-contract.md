@@ -1567,21 +1567,32 @@ that frame first.
 | `query` | string | Echo of the search query |
 | `mode` | string | Requested/selected engine: `bm25` \| `regex` \| `semantic` \| `hybrid`. Fuzzy fallback **keeps parent mode**; per-hit source is `results[].kind` (`fuzzy_match`) |
 | `limit` | number | Requested limit |
-| `truncated` | bool | `true` when overfetch shows more hits than `limit` |
+| `truncated` | bool | `true` when more hits are available than `limit`, or when the regex candidate cap is reached and the regex search has hits. Clipping a preview leaves this flag unchanged. |
 | `resultCount` | number | `results.len()` |
 | `results` | array | Match hits only — **not** status/readiness meta |
 | `results[].kind` | string | `bm25_match` \| `regex_match` \| `fuzzy_match` \| `insight` |
 | `results[].path` | string | Repo-relative path with `/` (Windows `\\` is normalized on emit) |
 | `results[].line` | number \| **omitted** | Present only when known — never JSON `null` |
 | `results[].score` | number \| **omitted** | Same omit policy as `line` |
-| `results[].content` | string | **Plain** preview snippet. When the window is cut mid-identifier, the dangling ident is walked back. Agents pin `path` + `line`; `content` is not the source of truth. |
+| `results[].content` | string | Plain preview snippet. The indexed snippet window walks back a dangling identifier. Use `path` and `line` to locate the original source. |
 | `results[].engine` | string \| **omitted** | Per-row source on `--semantic` mix hits only: `semantic` \| `bm25`. **Not** a second copy of envelope `mode`. Omit on BM25/regex/hybrid (including semantic fallthrough). `--json-lines` does not carry this key. |
 | `results[].previewUnavailableReason` | string \| **omitted** | Envelope-only (0425). Why an `insight` hit has no preview: `fileUnreadable` \| `symbolNotInFile` \| `previewWindowEmpty`. Set from the preview branch, not `content.is_empty()`. `--json-lines` frozen (no new BridgeRecord keys). |
 | `searchIndexStatus` | object \| **omitted** | Empty-index / FTS-rebuild honesty (`state`, `documentCount`, optional `remediation` / `error`) |
 | `semantic` | object \| **omitted** | On `--semantic` paths: readiness fields + optional `error` |
 | `fallbackUsed` | string \| **omitted** | When hybrid empty path used identifier-literal AllPaths fallback and produced ≥1 hit: `"identifier_literal"`. `schemaVersion` stays **1**; kind vocabulary unchanged (`regex_match` for those hits) |
 
-Identifier-likely hybrid places one definition witness first when the walk finds one among the first 256 trigram candidates, on a line of at most 1000 bytes. Hybrid results then order by score descending, then path ascending, then line ascending, with a missing line last. A definition that appears only after candidate 256, or only on a skipped longer line, is not seated, and that miss does not set `truncated`. `score` stays the hybrid score, so a later row can score higher than the witness. No new field. `schemaVersion` stays 1.
+Regex matches against the full normalized line before trimming. On lines
+longer than 1000 UTF-8 bytes, the preview shows up to 1000 bytes around the
+first match, including `…` for omitted text. When both regex and BM25 find
+the same long line, hybrid search displays the regex preview.
+
+Identifier-likely hybrid places one definition witness first when the walk
+finds one among the first 256 trigram candidates, on a line of at most 1000
+bytes. Definitions outside that scope can appear as ordinary hits. The
+witness search limit leaves `truncated` unchanged. The remaining results
+are ordered by descending score, then ascending path and line, with missing
+lines last. The witness retains its hybrid score, so a later row can score
+higher. `schemaVersion` stays 1.
 
 **Empty results:** full envelope with `results: []`, `resultCount: 0`, exit **0**.
 
