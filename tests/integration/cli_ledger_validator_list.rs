@@ -1,7 +1,5 @@
-use crate::common::{git_add_and_commit, non_interactive, run_cli, setup_git_repo};
-use ledgerful::commands::init::execute_init;
+use crate::common::{git_add_and_commit, run_cli_isolated_env, setup_git_repo};
 use serde_json::Value;
-use serial_test::serial;
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
@@ -10,14 +8,21 @@ fn init_repo(root: &Path) {
     setup_git_repo(root);
     fs::write(root.join("dummy.txt"), "content").unwrap();
     git_add_and_commit(root, "initial");
-    let _guard = crate::common::DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    // CLI defaults match execute_init(false, false): observe mode, no force,
+    // and no operator pack. The child runs in the fixture root.
+    let (out, err, code) = run_cli(root, &["init"]);
+    assert_eq!(
+        code, 0,
+        "ledgerful init failed (code {code}): stderr={err} stdout={out}"
+    );
+}
+
+fn run_cli(root: &Path, args: &[&str]) -> (String, String, i32) {
+    run_cli_isolated_env(root, args, &[("LEDGERFUL_NON_INTERACTIVE", "1")])
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_validator_list_empty_human_names_zero_and_next() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
@@ -43,9 +48,7 @@ fn ledger_validator_list_empty_human_names_zero_and_next() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_validator_list_empty_json_is_bare_array() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
@@ -64,9 +67,7 @@ fn ledger_validator_list_empty_json_is_bare_array() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_validator_list_populated_shows_args_dash_and_counts() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
@@ -122,9 +123,7 @@ fn ledger_validator_list_populated_shows_args_dash_and_counts() {
 }
 
 #[test]
-#[serial(cwd)]
 fn ledger_validator_list_disable_then_shows_enabled_false() {
-    let _ni = non_interactive();
     let tmp = tempdir().unwrap();
     init_repo(tmp.path());
 
