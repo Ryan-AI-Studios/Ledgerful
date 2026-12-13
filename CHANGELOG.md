@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Find regex matches on long lines and show a bounded preview of the match in regex and hybrid search.
+
 ## [0.2.24] - 2026-12-12
 
 ### Fixed

@@ -912,3 +912,169 @@ fn search_json_pretty_has_internal_newlines() {
     let env: serde_json::Value = serde_json::from_str(stdout.trim()).expect("pretty parse");
     assert_eq!(env["schemaVersion"], 1);
 }
+
+/// 0678: long-line matching, previews and result truncation across CLI modes.
+#[test]
+fn search_long_lines_cli_formats_and_limits() {
+    use crate::common::{git_add_and_commit, run_cli_isolated_env};
+    use serde_json::Value;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    let needle = "LfLongProbe0678";
+    let long_line = format!("// {} {needle}", "a".repeat(1500));
+    fs::write(
+        root.join("long_lines.rs"),
+        format!("{long_line}\n{long_line}\n// {needle}\n"),
+    )
+    .unwrap();
+    git_add_and_commit(root, "long-line fixture");
+
+    let run = |args: &[&str]| {
+        let (out, err, code) = run_cli_isolated_env(
+            root,
+            args,
+            &[("LEDGERFUL_NO_NETWORK", "1"), ("NO_COLOR", "1")],
+        );
+        assert_eq!(code, 0, "stderr={err}; stdout={out}");
+        out
+    };
+
+    let help = run(&["search", "--help"]);
+    for flag in [
+        "--regex",
+        "--hybrid",
+        "--semantic",
+        "--limit",
+        "--index",
+        "--auto-index",
+        "--json",
+        "--json-lines",
+    ] {
+        assert!(
+            help.split_whitespace().any(|word| word == flag),
+            "missing {flag}: {help}"
+        );
+    }
+
+    // Initial indexing is shared by the following independent search processes.
+    run(&["search", needle, "--index", "--regex", "--json"]);
+    for (flags, mode) in [
+        (vec!["--regex"], "regex"),
+        (vec![], "hybrid"),
+        (vec!["--hybrid"], "hybrid"),
+    ] {
+        let mut args = vec!["search", needle, "--json", "--limit", "100"];
+        args.extend(flags.iter().copied());
+        let out = run(&args);
+        let env: Value = serde_json::from_str(&out).expect("JSON envelope");
+        assert_eq!(env["schemaVersion"], 1);
+        assert_eq!(env["mode"], mode);
+        assert_eq!(env["truncated"], false, "clipping is not truncation: {out}");
+        assert_eq!(env["resultCount"], 3, "{out}");
+        let hits = env["results"].as_array().expect("results");
+        for line in 1..=3 {
+            let matching: Vec<_> = hits
+                .iter()
+                .filter(|hit| hit["path"] == "long_lines.rs" && hit["line"] == line)
+                .collect();
+            assert_eq!(matching.len(), 1, "one hit per source line: {out}");
+            let hit = matching[0];
+            assert_eq!(hit["kind"], "regex_match", "{hit}");
+            let content = hit["content"].as_str().expect("content");
+            assert!(content.contains(needle), "late match missing: {hit}");
+            if line < 3 {
+                assert!(content.starts_with('…'), "omitted prefix: {hit}");
+                assert!(content.len() <= 1000, "preview byte budget: {hit}");
+            } else if mode == "regex" {
+                assert_eq!(content, format!("// {needle}"), "short-line control");
+            }
+        }
+
+        let mut limited = vec!["search", needle, "--json", "--limit", "1"];
+        limited.extend(flags.iter().copied());
+        let out = run(&limited);
+        let env: Value = serde_json::from_str(&out).expect("limited envelope");
+        assert_eq!(env["resultCount"], 1, "{out}");
+        assert_eq!(env["truncated"], true, "extra results: {out}");
+    }
+
+    let out = run(&["search", "NoSuchProbe0678", "--regex", "--json"]);
+    let env: Value = serde_json::from_str(&out).expect("empty envelope");
+    assert_eq!(env["resultCount"], 0);
+    assert_eq!(env["truncated"], false);
+
+    let out = run(&["search", needle, "--regex", "--limit", "100"]);
+    assert!(out.contains("long_lines.rs:1:"), "human coordinates: {out}");
+    assert!(out.contains('…'), "human omission marker: {out}");
+    assert!(out.contains(needle), "human preview: {out}");
+
+    let out = run(&[
+        "search",
+        needle,
+        "--regex",
+        "--json-lines",
+        "--limit",
+        "100",
+    ]);
+    let records: Vec<Value> = out
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("bridge record"))
+        .collect();
+    let hit = records
+        .iter()
+        .find(|record| {
+            record["record_kind"] == "regex_match"
+                && record["payload"]["memory_id"] == "long_lines.rs::1"
+        })
+        .expect("long-line bridge hit");
+    let record_keys = [
+        "bridge_version",
+        "direction",
+        "timestamp",
+        "parent_hash",
+        "project_id",
+        "session_id",
+        "tx_id",
+        "record_kind",
+        "payload",
+        "privacy",
+    ];
+    assert_eq!(
+        hit.as_object().expect("bridge object").len(),
+        record_keys.len()
+    );
+    assert!(
+        record_keys.iter().all(|key| hit.get(*key).is_some()),
+        "{hit}"
+    );
+    assert_eq!(hit["bridge_version"], "0.3");
+    for key in ["parent_hash", "session_id", "tx_id"] {
+        assert!(hit[key].is_null(), "{hit}");
+    }
+    let payload = &hit["payload"];
+    let payload_keys = ["type", "memory_id", "relevance", "content"];
+    assert_eq!(
+        payload.as_object().expect("bridge payload").len(),
+        payload_keys.len()
+    );
+    assert!(
+        payload_keys.iter().all(|key| payload.get(*key).is_some()),
+        "{payload}"
+    );
+    assert_eq!(payload["type"], "Insight");
+    let content = payload["content"].as_str().expect("bridge content");
+    let preview = content
+        .strip_prefix("long_lines.rs:1: ")
+        .expect("bridge path and line");
+    assert!(
+        preview.starts_with('…') && preview.contains(needle),
+        "{payload}"
+    );
+    assert!(
+        preview.len() <= 1000,
+        "bridge preview byte budget: {payload}"
+    );
+}

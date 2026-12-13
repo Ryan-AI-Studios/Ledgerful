@@ -1,8 +1,10 @@
 //! Retrieve / present / fallback helpers for `ledgerful search`.
 
 use super::{HitEmit, SearchArgs, SearchCollector};
+use crate::search::regex_filter::DetailedRegexMatch;
 use crate::search::{
-    RegexCandidateSource, RegexFilter, RegexMatch, RegexSearchResult, TantivySearchEngine,
+    RegexCandidateSource, RegexFilter, RegexMatch, RegexSearchResult, SearchResult,
+    TantivySearchEngine,
 };
 use camino::Utf8Path;
 use miette::Result;
@@ -151,6 +153,7 @@ pub(crate) struct HybridRow {
     pub highlight_ranges: Vec<(usize, usize)>,
     pub score: Option<f32>,
     pub is_regex: bool,
+    is_long_regex: bool,
 }
 
 /// Existing +5 / +15 regex boost. `.d.ts` is 15 because it ends with `.ts`.
@@ -224,6 +227,56 @@ pub(crate) fn sort_hybrid_rows(rows: &mut [HybridRow]) {
     });
 }
 
+fn merge_hybrid_rows(
+    bm25_results: Vec<SearchResult>,
+    regex_matches: Vec<DetailedRegexMatch>,
+) -> Vec<HybridRow> {
+    let mut merged = std::collections::HashMap::new();
+    for r in bm25_results {
+        // Seed plain content. Apply emphasis only when printing human output.
+        merged.insert(
+            (r.path.clone(), r.line_number),
+            HybridRow {
+                path: r.path,
+                line_number: r.line_number,
+                content: r.snippet.unwrap_or_default(),
+                highlight_ranges: r.highlight_ranges.unwrap_or_default(),
+                score: Some(r.score),
+                is_regex: false,
+                is_long_regex: false,
+            },
+        );
+    }
+
+    for DetailedRegexMatch { hit, is_long_line } in regex_matches {
+        let key = (hit.path.clone(), Some(hit.line_number));
+        let boost = code_extension_boost(&hit.path);
+        if let Some(existing) = merged.get_mut(&key) {
+            existing.score = Some(existing.score.unwrap_or(0.0) + boost);
+            existing.is_regex = true;
+            if is_long_line {
+                existing.content = hit.content;
+                existing.highlight_ranges.clear();
+                existing.is_long_regex = true;
+            }
+        } else {
+            merged.insert(
+                key,
+                HybridRow {
+                    path: hit.path,
+                    line_number: Some(hit.line_number),
+                    content: hit.content,
+                    highlight_ranges: Vec::new(),
+                    score: Some(boost),
+                    is_regex: true,
+                    is_long_regex: is_long_line,
+                },
+            );
+        }
+    }
+    merged.into_values().collect()
+}
+
 /// Sort, move or insert the witness at index 0, then truncate.
 /// `truncated` is decided from the seated length (and the existing regex
 /// candidate-cap signal) before truncation.
@@ -252,6 +305,7 @@ pub(crate) fn seat_definition_witness(
                     highlight_ranges: Vec::new(),
                     score: Some(code_extension_boost(&key_path)),
                     is_regex: true,
+                    is_long_regex: false,
                 },
             );
         }
@@ -286,65 +340,13 @@ pub(crate) fn perform_search(
         } else {
             args.query.clone()
         };
-        let regex_result = filter
-            .search_with(root, &regex_pattern, overfetch, RegexCandidateSource::Auto)
-            .ok();
-        let regex_candidates_truncated = regex_result
-            .as_ref()
-            .map(|r| r.candidates_truncated)
-            .unwrap_or(false);
-        let regex_matches = regex_result
-            .as_ref()
-            .map(|r| r.matches.clone())
+        let (regex_matches, regex_candidates_truncated) = filter
+            .search_with_details(root, &regex_pattern, overfetch, RegexCandidateSource::Auto)
+            .map(|r| (r.matches, r.candidates_truncated))
             .unwrap_or_default();
         let regex_had_hits = !regex_matches.is_empty();
         let bm25_results = engine.search(&args.query, overfetch).unwrap_or_default();
-
-        let mut merged: std::collections::HashMap<(String, Option<usize>), HybridRow> =
-            std::collections::HashMap::new();
-
-        for r in bm25_results {
-            // Seed from plain fragment (not pre-rendered highlighted). Emphasis
-            // is applied only on the human path; machine content stays plain (DoD-5).
-            let content = r.snippet.clone().unwrap_or_default();
-            let highlight_ranges = r.highlight_ranges.unwrap_or_default();
-            merged.insert(
-                (r.path.clone(), r.line_number),
-                HybridRow {
-                    path: r.path,
-                    line_number: r.line_number,
-                    content,
-                    highlight_ranges,
-                    score: Some(r.score),
-                    is_regex: false,
-                },
-            );
-        }
-
-        for m in regex_matches {
-            let key = (m.path.clone(), Some(m.line_number));
-            let boost = code_extension_boost(&m.path);
-            if let Some(existing) = merged.get_mut(&key) {
-                // Boost existing BM25 score
-                let current_score = existing.score.unwrap_or(0.0);
-                existing.score = Some(current_score + boost);
-                existing.is_regex = true;
-            } else {
-                merged.insert(
-                    key,
-                    HybridRow {
-                        path: m.path,
-                        line_number: Some(m.line_number),
-                        content: m.content,
-                        highlight_ranges: Vec::new(),
-                        score: Some(boost),
-                        is_regex: true,
-                    },
-                );
-            }
-        }
-
-        let merged_results: Vec<HybridRow> = merged.into_values().collect();
+        let merged_results = merge_hybrid_rows(bm25_results, regex_matches);
         let witness = if is_identifier_likely(&args.query) {
             filter
                 .definition_witness(root, &args.query)
@@ -471,6 +473,11 @@ pub(crate) fn perform_search(
                         // Apply emphasis at print time via if_supports_color (0131 colour
                         // gate). Under NO_COLOR / non-TTY, escapes are suppressed.
                         let display = emphasize_snippet(&res.content, &res.highlight_ranges);
+                        let display = if res.is_long_regex {
+                            display.as_str()
+                        } else {
+                            display.trim()
+                        };
                         println!(
                             "{} {}{} {}",
                             source_label,
@@ -481,7 +488,7 @@ pub(crate) fn perform_search(
                             )
                             .if_supports_color(Stream::Stdout, |s| s.bold()),
                             score_info.if_supports_color(Stream::Stdout, |s| s.yellow()),
-                            display.trim()
+                            display
                         );
                     }
                     if truncated {
@@ -546,7 +553,7 @@ pub(crate) fn perform_search(
                         m.line_number
                             .to_string()
                             .if_supports_color(Stream::Stdout, |s| s.yellow()),
-                        m.content.trim()
+                        m.content
                     );
                 }
                 if truncated {
@@ -686,7 +693,7 @@ fn emit_regex_style_hits(
                 m.line_number
                     .to_string()
                     .if_supports_color(Stream::Stdout, |s| s.yellow()),
-                m.content.trim()
+                m.content
             );
         }
         if truncated {
@@ -930,7 +937,7 @@ mod tokenize_interleave_tests {
 }
 
 #[cfg(test)]
-mod identifier_fallback_tests {
+mod hybrid_regex_tests {
     use super::*;
     use crate::search::trigram::extract_trigrams;
     use tantivy::schema::TantivyDocument;
@@ -968,7 +975,7 @@ mod identifier_fallback_tests {
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join("src")).expect("mkdir");
         let file_rel = "src/miss.rs";
-        let live = "fn verify_step_key() { /* live */ }";
+        let live = format!("{} verify_step_key /* live */", "x".repeat(1_500));
         let indexed = "fn totally_unrelated_helper() {}";
         std::fs::write(root.join(file_rel), live).expect("write live");
         index_doc(&engine, file_rel, indexed);
@@ -984,21 +991,79 @@ mod identifier_fallback_tests {
         let recovered = try_identifier_literal_fallback(&filter, root_utf8, "verify_step_key", 10)
             .expect("fallback ok")
             .expect("fallback must produce hits");
-        assert!(
-            !recovered.matches.is_empty(),
-            "AllPaths literal fallback must find live identifier"
-        );
-        assert_eq!(recovered.matches[0].path, file_rel);
-        assert!(
-            recovered.matches[0].content.contains("verify_step_key"),
-            "hit content must reflect live file"
-        );
+        assert_eq!(recovered.matches.len(), 1);
+        let hit = &recovered.matches[0];
+        assert_eq!(hit.path, file_rel);
+        assert_eq!(hit.line_number, 1);
+        assert!(hit.content.starts_with('…'));
+        assert!(hit.content.ends_with("verify_step_key /* live */"));
+        assert!(hit.content.len() <= 1000);
+        assert!(!recovered.candidates_truncated);
 
         assert!(
             try_identifier_literal_fallback(&filter, root_utf8, "hello world", 10)
                 .expect("ok")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn hybrid_long_collision_uses_regex_preview_and_keeps_witness_priority() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_create_for_write(dir.path()).expect("engine");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8 root");
+        let long = format!("{} verify_step_key", "x".repeat(1_500));
+        let paths = [
+            ("long.rs", long.as_str()),
+            ("short.rs", "fn verify_step_key() {"),
+        ];
+        for (path, live) in paths {
+            std::fs::write(root.join(path), live).expect("write live");
+            index_doc(&engine, path, "verify_step_key");
+        }
+        let regex = RegexFilter::new(&engine)
+            .search_with_details(root, "verify_step_key", 10, RegexCandidateSource::Auto)
+            .expect("regex hits");
+        let bm25 = paths
+            .into_iter()
+            .zip([30.0, 10.0])
+            .map(|((path, _), score)| SearchResult {
+                path: path.to_string(),
+                line_number: Some(1),
+                line_count: 1,
+                score,
+                snippet: Some("  indexed snippet  ".to_string()),
+                highlight_ranges: Some(vec![(2, 9)]),
+            })
+            .collect();
+        let witness = WitnessSeat {
+            path: "short.rs".to_string(),
+            line: 1,
+            content: "fn verify_step_key() {".to_string(),
+        };
+        let (rows, truncated) = seat_definition_witness(
+            merge_hybrid_rows(bm25, regex.matches),
+            Some(&witness),
+            2,
+            regex.candidates_truncated,
+            true,
+        );
+        assert!(!truncated);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].path, "short.rs");
+        assert_eq!(rows[0].line_number, Some(1));
+        assert_eq!(rows[0].score, Some(25.0));
+        assert!(rows[0].is_regex);
+        assert_eq!(rows[0].content, "  indexed snippet  ");
+        assert_eq!(rows[0].highlight_ranges, [(2, 9)]);
+        assert_eq!(rows[1].path, "long.rs");
+        assert_eq!(rows[1].line_number, Some(1));
+        assert_eq!(rows[1].score, Some(45.0));
+        assert!(rows[1].is_regex);
+        assert!(rows[1].content.starts_with('…'));
+        assert!(rows[1].content.ends_with("verify_step_key"));
+        assert!(rows[1].content.len() <= 1000);
+        assert!(rows[1].highlight_ranges.is_empty());
     }
 
     #[test]
@@ -1024,6 +1089,7 @@ mod definition_seat_tests {
             highlight_ranges: Vec::new(),
             score: Some(score),
             is_regex,
+            is_long_regex: false,
         }
     }
 
@@ -1149,6 +1215,27 @@ mod definition_seat_tests {
         assert!(rows.iter().all(|row| row.path != "c.js"));
         assert_eq!(rows[1].path, "a.js");
         assert_eq!(rows[2].path, "b.js");
+    }
+
+    #[test]
+    fn hybrid_at_candidate_cap_sets_truncated_only_with_regex_hits() {
+        let (_, truncated) = seat_definition_witness(
+            vec![row("short.js", Some(1), 3.0, false)],
+            None,
+            2,
+            true,
+            false,
+        );
+        assert!(!truncated);
+
+        let (_, truncated) = seat_definition_witness(
+            vec![row("long.js", Some(1), 15.0, true)],
+            None,
+            2,
+            true,
+            true,
+        );
+        assert!(truncated);
     }
 
     #[test]
