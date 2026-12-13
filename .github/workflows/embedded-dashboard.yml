@@ -45,7 +45,7 @@ jobs:
       # Node 24 is explicit and deterministic (0087). Do NOT switch to
       # node-version-file: package.json — resolving engines ranges can float the
       # build Node version (the failure class 0087 spent three tag attempts on).
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Pin and manifest guard unit tests
