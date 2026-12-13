@@ -1099,7 +1099,7 @@ fn smoke_yml_installs_without_building_the_spa() {
         "CARGO_NET_RETRY",
         "3d3c42e5aac5ba805825da76410c181273ba90b1",
         "683b588c487a69d01f6c6ddf40f036ff682cc2c8",
-        "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+        RUST_CACHE_PIN,
         "toolchain: stable",
     ];
     let missing: Vec<&str> = required
@@ -2853,7 +2853,7 @@ const CACHE_COMMENT_LINES: &[&str] = &[
     "          # prunes workspace crates, so what a failed build saves is dependencies.",
 ];
 
-const RUST_CACHE_PIN: &str = "6323deb102c322ba6fcbdcafc7e3dddab59af2b6";
+const RUST_CACHE_PIN: &str = "d1527c8f67ef9af357290475d4af4b0fab8f12e0";
 
 fn advisory_step_if(body: &[&str], header: &str) -> Option<String> {
     step_lines(body, header)
