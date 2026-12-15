@@ -100,6 +100,20 @@ impl<'a> Work<'a> {
         self.remaining.map(|_| ()).ok_or("work-cap")
     }
 
+    pub(crate) fn try_charge(&mut self, amount: usize) -> PackResult<bool> {
+        if self.interrupt.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+            return Err("deadline");
+        }
+        let Some(remaining) = self
+            .remaining
+            .and_then(|remaining| remaining.checked_sub(amount))
+        else {
+            return Ok(false);
+        };
+        self.remaining = Some(remaining);
+        Ok(true)
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn lend_native(&mut self, units: usize) -> PackResult<Work<'a>> {
         self.charge(units)?;
@@ -601,6 +615,23 @@ mod tests {
         let mut work = Work::new(deadline, &cancelled, 10, &memory);
         cancelled.store(true, Ordering::Release);
         assert_eq!(work.reserve(1, 0), Err("deadline"));
+    }
+
+    #[test]
+    fn try_charge_refuses_exhaustion_without_poisoning_work() {
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let memory = MemoryBudget::new(8);
+        let mut work = Work::new(deadline, &cancelled, 10, &memory);
+        assert_eq!(work.try_charge(11), Ok(false));
+        assert_eq!(work.try_charge(6), Ok(true));
+        assert_eq!(work.try_charge(5), Ok(false));
+        assert_eq!(work.charge(4), Ok(()));
+        assert_eq!(work.charge(1), Err("work-cap"));
+
+        let mut work = Work::new(deadline, &cancelled, 5, &memory);
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(work.try_charge(1), Err("deadline"));
     }
 
     #[test]

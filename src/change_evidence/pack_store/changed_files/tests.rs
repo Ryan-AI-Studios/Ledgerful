@@ -1,6 +1,6 @@
 use super::{
-    ChangedFileCompleteness, ChangedFileKind, ChangedFileLimits, ChangedFilesError, Observation,
-    TreePaths,
+    ChangedFileCompleteness, ChangedFileInput, ChangedFileKind, ChangedFileLimits,
+    ChangedFilesError, Observation, TreePaths,
 };
 use crate::change_evidence::{buffer::MemoryBudget, git::exact_oid};
 use std::{
@@ -74,13 +74,36 @@ fn observed(
     bytes: usize,
     work_units: usize,
 ) -> Result<BTreeMap<String, (ChangedFileKind, Counts)>, ChangedFilesError> {
+    observed_with(
+        root,
+        base,
+        head,
+        bytes,
+        bytes,
+        work_units,
+        ChangedFileLimits {
+            rows: 100,
+            path_bytes: 100 * 1024,
+        },
+    )
+}
+
+fn observed_with(
+    root: &Path,
+    base: &str,
+    head: &str,
+    read_bytes: usize,
+    memory_bytes: usize,
+    work_units: usize,
+    limits: ChangedFileLimits,
+) -> Result<BTreeMap<String, (ChangedFileKind, Counts)>, ChangedFilesError> {
     let interrupted = AtomicBool::new(false);
-    let memory = MemoryBudget::new(bytes);
+    let memory = MemoryBudget::new(memory_bytes);
     let mut observation = Observation::open(
         root,
         Instant::now() + Duration::from_secs(60),
         &interrupted,
-        bytes,
+        read_bytes,
         work_units,
         &memory,
     )
@@ -88,10 +111,7 @@ fn observed(
     let changed = observation.observe_changed_files(
         exact_oid(head.as_bytes()).unwrap(),
         exact_oid(base.as_bytes()).unwrap(),
-        ChangedFileLimits {
-            rows: 100,
-            path_bytes: 100 * 1024,
-        },
+        limits,
     )?;
     let files: BTreeMap<String, (ChangedFileKind, Counts)> = changed
         .files()
@@ -492,14 +512,6 @@ fn changed_file_identical_blob_rows_match_git_numstat() {
         "renames/edited_old.txt",
         b"e1\ne2\ne3\ne4\ne5\ne6\ne7\ne8\n",
     );
-    write_bytes(&root, "link-target.tmp", b"targets/a");
-    let link_blob = git(&root, &["hash-object", "-w", "link-target.tmp"]);
-    fs::remove_file(root.join("link-target.tmp")).unwrap();
-    let link_entry = format!("120000,{link_blob},links/current");
-    git(
-        &root,
-        &["update-index", "--add", "--cacheinfo", link_entry.as_str()],
-    );
     git(
         &root,
         &[
@@ -539,14 +551,6 @@ fn changed_file_identical_blob_rows_match_git_numstat() {
         b"e1\ne2\ne3\nchanged\ne5\ne6\ne7\ne8\n",
     );
     git(&root, &["add", "--", "renames/edited_new.txt"]);
-    write_bytes(&root, "link-target.tmp", b"targets/b");
-    let link_blob = git(&root, &["hash-object", "-w", "link-target.tmp"]);
-    fs::remove_file(root.join("link-target.tmp")).unwrap();
-    let link_entry = format!("120000,{link_blob},links/current");
-    git(
-        &root,
-        &["update-index", "--add", "--cacheinfo", link_entry.as_str()],
-    );
     git(&root, &["commit", "--quiet", "-m", "head"]);
     let head = head_hex(&root);
 
@@ -578,9 +582,39 @@ fn changed_file_identical_blob_rows_match_git_numstat() {
         rows["renames/edited_new.txt"],
         (ChangedFileKind::Added, (Some(8), Some(0), Some(false)))
     );
+}
+
+#[test]
+fn symlink_tree_mode_is_withheld() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    write_bytes(&root, "link-target.tmp", b"targets/a");
+    let link_blob = git(&root, &["hash-object", "-w", "link-target.tmp"]);
+    fs::remove_file(root.join("link-target.tmp")).unwrap();
+    let link_entry = format!("120000,{link_blob},links/current");
+    git(
+        &root,
+        &["update-index", "--add", "--cacheinfo", link_entry.as_str()],
+    );
+    write_bytes(&root, "tracked.txt", b"base\n");
+    git(&root, &["add", "--", "tracked.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    git(&root, &["update-index", "--force-remove", "links/current"]);
+    write_bytes(&root, "tracked.txt", b"head\n");
+    git(&root, &["add", "--", "tracked.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
     assert_eq!(
-        rows["links/current"],
-        (ChangedFileKind::Modified, (Some(1), Some(1), Some(false)))
+        observed(&root, &base, &head, 4 * 1024 * 1024, 10 * 1024 * 1024).err(),
+        Some(ChangedFilesError::Withheld(
+            ChangedFileInput::ParentTree,
+            "unsupported-tree-mode"
+        ))
     );
 }
 
@@ -758,4 +792,293 @@ fn oversized_blob_still_withholds_the_observation() {
         observed(&root, &base, &head, 32 * 1024 * 1024, 256 * 1024 * 1024).err(),
         Some(ChangedFilesError::Budget("declared-size-cap"))
     );
+}
+
+#[test]
+fn many_changed_files_with_a_small_memory_budget_still_project_unmeasured_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    let mut old = String::new();
+    let mut new = String::new();
+    for _ in 0..400 {
+        old.push_str("a\n");
+        new.push_str("b\n");
+    }
+    let old = old.into_bytes();
+    let new = new.into_bytes();
+    const FILE_COUNT: usize = 1200;
+    for index in 0..FILE_COUNT {
+        write_bytes(&root, &format!("files/{index:03}.txt"), &old);
+    }
+    git(&root, &["add", "--", "files"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    for index in 0..FILE_COUNT {
+        write_bytes(&root, &format!("files/{index:03}.txt"), &new);
+    }
+    git(&root, &["add", "--", "files"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let limits = ChangedFileLimits {
+        rows: 100,
+        path_bytes: 100 * 1024,
+    };
+    let base_used = {
+        let interrupted = AtomicBool::new(false);
+        let memory = MemoryBudget::new(32 * 1024 * 1024);
+        let mut observation = Observation::open(
+            &root,
+            Instant::now() + Duration::from_secs(60),
+            &interrupted,
+            32 * 1024 * 1024,
+            256 * 1024 * 1024,
+            &memory,
+        )
+        .unwrap();
+        let pair = observation
+            .observe_commit_pair(
+                exact_oid(head.as_bytes()).unwrap(),
+                exact_oid(base.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        let old_tree = observation
+            .walk_verified_tree(pair.parent_tree, TreePaths::ChangedFiles)
+            .unwrap();
+        let new_tree = observation
+            .walk_verified_tree(pair.head_tree, TreePaths::ChangedFiles)
+            .unwrap();
+        let (mut changes, _table) =
+            super::reserve_table(old_tree.files() + new_tree.files(), &mut observation.work)
+                .unwrap();
+        let _rewrites =
+            super::collect(&old_tree, &new_tree, &mut changes, &mut observation.work).unwrap();
+        assert_eq!(changes.len(), FILE_COUNT);
+        memory.limit() - memory.remaining()
+    };
+    let project_rows = limits.rows.min(super::MAX_ROWS).min(FILE_COUNT);
+    let headroom = project_rows * std::mem::size_of::<super::ChangedFile<'static>>() + 6 * 1024;
+    let memory_bytes = base_used + headroom;
+
+    let rows = observed_with(
+        &root,
+        &base,
+        &head,
+        32 * 1024 * 1024,
+        memory_bytes,
+        256 * 1024 * 1024,
+        limits,
+    )
+    .unwrap();
+    let expected: Vec<String> = (0..project_rows)
+        .map(|index| format!("files/{index:03}.txt"))
+        .collect();
+    let actual: Vec<String> = rows.keys().cloned().collect();
+    assert_eq!(actual, expected);
+    assert_eq!(rows.len(), project_rows);
+    assert!(rows.values().all(|(kind, counts)| {
+        *kind == ChangedFileKind::Modified && *counts == (None, None, None)
+    }));
+}
+
+#[test]
+fn low_remaining_work_yields_unmeasured_rows_and_later_charge_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    write_bytes(&root, "base.txt", b"base\n");
+    git(&root, &["add", "--", "base.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    let big = vec![b'a'; 8 * 1024 * 1024];
+    write_bytes(&root, "big.txt", &big);
+    git(&root, &["add", "--", "big.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let interrupted = AtomicBool::new(false);
+    let memory = MemoryBudget::new(16 * 1024 * 1024);
+    let mut observation = Observation::open(
+        &root,
+        Instant::now() + Duration::from_secs(60),
+        &interrupted,
+        32 * 1024 * 1024,
+        20 * 1024 * 1024,
+        &memory,
+    )
+    .unwrap();
+    let changed = observation
+        .observe_changed_files(
+            exact_oid(head.as_bytes()).unwrap(),
+            exact_oid(base.as_bytes()).unwrap(),
+            ChangedFileLimits {
+                rows: 100,
+                path_bytes: 100 * 1024,
+            },
+        )
+        .unwrap();
+    let rows: BTreeMap<String, (ChangedFileKind, Counts)> = changed
+        .files()
+        .iter()
+        .map(|file| {
+            (
+                file.path().to_owned(),
+                (file.kind, (file.additions, file.deletions, file.is_binary)),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows["big.txt"],
+        (ChangedFileKind::Added, (None, None, None))
+    );
+    drop(changed);
+    assert!(observation.work.charge(1).is_ok());
+}
+
+#[test]
+fn two_mib_old_and_larger_new_blob_verify_under_a_tight_memory_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    let old = vec![b'a'; 2 * 1024 * 1024];
+    write_bytes(&root, "large.txt", &old);
+    git(&root, &["add", "--", "large.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    let new = vec![b'b'; 3 * 1024 * 1024];
+    write_bytes(&root, "large.txt", &new);
+    git(&root, &["add", "--", "large.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let rows = observed_with(
+        &root,
+        &base,
+        &head,
+        16 * 1024 * 1024,
+        5 * 1024 * 1024,
+        64 * 1024 * 1024,
+        ChangedFileLimits {
+            rows: 100,
+            path_bytes: 100 * 1024,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rows["large.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+}
+
+#[test]
+fn oversized_text_pairs_leave_later_rows_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    write_bytes(&root, "a.txt", b"0123456789");
+    write_bytes(&root, "b.txt", b"abcdefghij");
+    write_bytes(&root, "c.txt", b"x\n");
+    git(&root, &["add", "--", "a.txt", "b.txt", "c.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    let big_a = vec![b'a'; 8 * 1024 * 1024];
+    let big_b = vec![b'b'; 8 * 1024 * 1024 - 20];
+    write_bytes(&root, "a.txt", &big_a);
+    write_bytes(&root, "b.txt", &big_b);
+    write_bytes(&root, "c.txt", b"y\n");
+    git(&root, &["add", "--", "a.txt", "b.txt", "c.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let rows = observed(&root, &base, &head, 32 * 1024 * 1024, 256 * 1024 * 1024).unwrap();
+    assert_eq!(
+        rows["a.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert_eq!(
+        rows["b.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert_eq!(
+        rows["c.txt"],
+        (ChangedFileKind::Modified, (Some(1), Some(1), Some(false)))
+    );
+}
+
+#[test]
+fn oversized_binary_old_to_small_text_new_reports_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    let mut binary = vec![b'a'; 3 * 1024 * 1024];
+    binary[0] = 0;
+    write_bytes(&root, "big_new.bin", b"small\n");
+    write_bytes(&root, "big_old.bin", &binary);
+    git(&root, &["add", "--", "big_new.bin", "big_old.bin"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    write_bytes(&root, "big_new.bin", &binary);
+    write_bytes(&root, "big_old.bin", b"small\n");
+    git(&root, &["add", "--", "big_new.bin", "big_old.bin"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let rows = observed(&root, &base, &head, 32 * 1024 * 1024, 256 * 1024 * 1024).unwrap();
+    assert_eq!(
+        rows["big_new.bin"],
+        (ChangedFileKind::Modified, (None, None, Some(true)))
+    );
+    assert_eq!(
+        rows["big_old.bin"],
+        (ChangedFileKind::Modified, (None, None, Some(true)))
+    );
+}
+
+#[test]
+fn rows_beyond_the_path_bytes_limit_are_not_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    let old = vec![b'a'; 200 * 1024];
+    let new = vec![b'b'; 200 * 1024];
+    for index in 0..10 {
+        write_bytes(&root, &format!("files/{index}.txt"), &old);
+    }
+    git(&root, &["add", "--", "files"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    for index in 0..10 {
+        write_bytes(&root, &format!("files/{index}.txt"), &new);
+    }
+    git(&root, &["add", "--", "files"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let rows = observed_with(
+        &root,
+        &base,
+        &head,
+        32 * 1024 * 1024,
+        32 * 1024 * 1024,
+        10 * 1024 * 1024,
+        ChangedFileLimits {
+            rows: 100,
+            path_bytes: 1,
+        },
+    )
+    .unwrap();
+    assert!(rows.is_empty());
 }

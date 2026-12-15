@@ -6,7 +6,7 @@ use gix::diff::blob::{Algorithm, Diff, InternedInput};
 pub(super) const STATS_PAIR_BYTES: usize = 2 * 1024 * 1024;
 const STATS_SIDE_LINES: u64 = 100_000;
 pub(super) const STATS_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const BINARY_PROBE_BYTES: usize = 8000;
+pub(super) const BINARY_PROBE_BYTES: usize = 8000;
 // An allowance for the interner, token and diff tables, not an allocator measurement.
 const SCRATCH_BYTES_PER_LINE: u64 = 64;
 
@@ -88,18 +88,33 @@ pub(super) fn identical(blob: &[u8]) -> LineStats {
     }
 }
 
-pub(super) fn modified(old: &[u8], new: &[u8], work: &mut Work<'_>) -> PackResult<LineStats> {
-    if is_binary(old) || is_binary(new) {
-        return Ok(LineStats::binary());
-    }
+fn diff_lines(old: &[u8], new: &[u8]) -> Option<(u64, u64)> {
     if old.len().saturating_add(new.len()) > STATS_PAIR_BYTES {
-        return Ok(LineStats::UNMEASURED);
+        return None;
     }
     let lines_old = count_lines(old);
     let lines_new = count_lines(new);
     if lines_old > STATS_SIDE_LINES || lines_new > STATS_SIDE_LINES {
-        return Ok(LineStats::UNMEASURED);
+        return None;
     }
+    Some((lines_old, lines_new))
+}
+
+pub(super) fn diff_estimate(old: &[u8], new: &[u8]) -> Option<usize> {
+    let (lines_old, lines_new) = match diff_lines(old, new) {
+        Some(lines) => lines,
+        None => return None,
+    };
+    usize::try_from(SCRATCH_BYTES_PER_LINE * (lines_old + lines_new)).ok()
+}
+
+pub(super) fn modified(old: &[u8], new: &[u8], work: &mut Work<'_>) -> PackResult<LineStats> {
+    if is_binary(old) || is_binary(new) {
+        return Ok(LineStats::binary());
+    }
+    let Some((lines_old, lines_new)) = diff_lines(old, new) else {
+        return Ok(LineStats::UNMEASURED);
+    };
     let Ok(estimate) = usize::try_from(SCRATCH_BYTES_PER_LINE * (lines_old + lines_new)) else {
         return Ok(LineStats::UNMEASURED);
     };
@@ -130,6 +145,14 @@ impl StatsBudget {
         }
     }
 
+    pub(super) fn has_row(&self) -> bool {
+        self.rows > 0
+    }
+
+    pub(super) fn can_admit(&self, blob_bytes: usize) -> bool {
+        self.bytes.checked_sub(blob_bytes).is_some()
+    }
+
     pub(super) fn take_row(&mut self) -> bool {
         let Some(remaining) = self.rows.checked_sub(1) else {
             return false;
@@ -150,8 +173,8 @@ impl StatsBudget {
 #[cfg(test)]
 mod tests {
     use super::{
-        LineStats, STATS_TOTAL_BYTES, StatsBudget, added, count_lines, deleted, identical,
-        is_binary, modified,
+        LineStats, STATS_TOTAL_BYTES, StatsBudget, added, count_lines, deleted, diff_estimate,
+        identical, is_binary, modified,
     };
     use crate::change_evidence::buffer::MemoryBudget;
     use crate::change_evidence::pack::Work;
@@ -321,16 +344,34 @@ mod tests {
     #[test]
     fn stats_budget_refuses_past_its_rows_and_bytes() {
         let mut budget = StatsBudget::new(2);
+        assert!(budget.has_row());
+        assert!(budget.can_admit(STATS_TOTAL_BYTES));
+        assert!(!budget.can_admit(STATS_TOTAL_BYTES + 1));
         assert!(budget.take_row());
         assert!(budget.take_row());
+        assert!(!budget.has_row());
         assert!(!budget.take_row());
         assert!(budget.admit(STATS_TOTAL_BYTES));
         assert!(!budget.admit(1));
 
         let mut budget = StatsBudget::new(2);
+        assert!(budget.can_admit(STATS_TOTAL_BYTES - 1));
+        assert!(!budget.can_admit(2));
         assert!(budget.admit(STATS_TOTAL_BYTES - 1));
         assert!(!budget.admit(2));
+        assert!(!budget.can_admit(2));
+        assert!(budget.can_admit(1));
         assert!(budget.admit(1));
         assert!(!budget.admit(1));
+    }
+
+    #[test]
+    fn diff_estimate_checks_bytes_and_lines_without_charging() {
+        assert_eq!(diff_estimate(b"a\n", b"b\n"), Some(128));
+        let too_long = numbered_lines(100_001, &[]);
+        assert_eq!(diff_estimate(&too_long, b"b\n"), None);
+        let over_bytes = vec![b'a'; 1_100_000];
+        let other_bytes = vec![b'b'; 1_100_000];
+        assert_eq!(diff_estimate(&over_bytes, &other_bytes), None);
     }
 }
