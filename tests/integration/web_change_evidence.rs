@@ -341,6 +341,15 @@ fn query(scope: &str, head: &str, base: &str) -> String {
     format!("/api/change-evidence?repoScope={scope}&head={head}&base={base}")
 }
 
+fn git_row<'a>(packet: &'a Value, path: &str) -> &'a Value {
+    packet["git"]["files"]
+        .as_array()
+        .expect("git rows")
+        .iter()
+        .find(|row| row["path"] == path)
+        .unwrap_or_else(|| panic!("no git row for {path}"))
+}
+
 #[test]
 fn protected_change_evidence_does_not_create_a_missing_store() {
     let checkout = Checkout::new();
@@ -446,6 +455,22 @@ fn ordinary_prepared_pair_transitions_from_incomparable_to_comparable__slow() {
     assert_eq!(ack["status"], "recorded");
     let daemon = Daemon::start(&checkout, false);
     let packet = daemon.get(&selected, true, None).evidence(200);
+    let row = git_row(&packet, "src/lib.rs");
+    assert_eq!(row["additions"], 1);
+    assert_eq!(row["deletions"], 1);
+    assert_eq!(row["isBinary"], false);
+    let row = git_row(&packet, "src/calls.rs");
+    assert_eq!(row["additions"], 1);
+    assert_eq!(row["deletions"], 1);
+    assert_eq!(row["isBinary"], false);
+    let row = git_row(&packet, "src/add.rs");
+    assert_eq!(row["additions"], 1);
+    assert_eq!(row["deletions"], 0);
+    assert_eq!(row["isBinary"], false);
+    let row = git_row(&packet, "src/remove.rs");
+    assert_eq!(row["additions"], 0);
+    assert_eq!(row["deletions"], 1);
+    assert_eq!(row["isBinary"], false);
     assert_eq!(packet["head"], head);
     assert_eq!(packet["base"], base);
     assert_eq!(packet["repoScope"], scope);
@@ -576,5 +601,8 @@ fn prepared_head_with_an_unsupported_name_preserves_safe_git_rows__slow() {
     let rows = git["files"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["path"], "docs/summary.md");
+    assert_eq!(rows[0]["additions"], 1);
+    assert_eq!(rows[0]["deletions"], 0);
+    assert_eq!(rows[0]["isBinary"], false);
     assert_ne!(body["comparison"]["status"], "comparable");
 }

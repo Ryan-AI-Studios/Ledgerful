@@ -9,6 +9,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Find regex matches on long lines and show a bounded preview of the match in regex and hybrid search.
+- Report line additions, deletions and binary status for each changed file in prepared change evidence. Evidence prepared earlier keeps null counts until it is prepared again.
 
 ## [0.2.24] - 2026-12-12
 

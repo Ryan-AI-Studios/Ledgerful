@@ -235,3 +235,52 @@ fn partial_git_reason_preserves_existing_payloads_and_round_trips_new_ones() {
     assert_eq!(serde_json::to_string(&parsed).unwrap(), new);
     parsed.check().unwrap();
 }
+
+#[test]
+fn prepared_rows_with_null_counts_round_trip_byte_identically() {
+    let payload = r#"{"status":"ready","files":[{"kind":"modified","path":"src/a.rs","additions":null,"deletions":null,"isBinary":null}],"total":1,"omitted":0}"#;
+    let parsed: PreparedGit = serde_json::from_str(payload).unwrap();
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), payload);
+    parsed.check().unwrap();
+}
+
+#[test]
+fn prepared_rows_with_line_counts_round_trip_and_pass_check() {
+    let payload = r#"{"status":"ready","files":[{"kind":"modified","path":"src/a.rs","additions":3,"deletions":1,"isBinary":false},{"kind":"added","path":"img/logo.png","additions":null,"deletions":null,"isBinary":true},{"kind":"rewrite","path":"docs/new.md","oldPath":"docs/old.md","additions":0,"deletions":0,"isBinary":false}],"total":3,"omitted":0}"#;
+    let parsed: PreparedGit = serde_json::from_str(payload).unwrap();
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), payload);
+    parsed.check().unwrap();
+}
+
+#[test]
+fn prepared_numeric_counts_stay_far_below_the_payload_cap() {
+    let mut null_rows = Vec::new();
+    let mut counted_rows = Vec::new();
+    for index in 0..100 {
+        null_rows.push(format!(
+            r#"{{"kind":"modified","path":"src/file{index:03}.rs","additions":null,"deletions":null,"isBinary":null}}"#
+        ));
+        counted_rows.push(format!(
+            r#"{{"kind":"modified","path":"src/file{index:03}.rs","additions":4294967295,"deletions":4294967295,"isBinary":false}}"#
+        ));
+    }
+    let null_payload = format!(
+        r#"{{"status":"ready","files":[{}],"total":100,"omitted":0}}"#,
+        null_rows.join(",")
+    );
+    let counted_payload = format!(
+        r#"{{"status":"ready","files":[{}],"total":100,"omitted":0}}"#,
+        counted_rows.join(",")
+    );
+
+    let null_parsed: PreparedGit = serde_json::from_str(&null_payload).unwrap();
+    assert_eq!(serde_json::to_string(&null_parsed).unwrap(), null_payload);
+    null_parsed.check().unwrap();
+    let counted_parsed: PreparedGit = serde_json::from_str(&counted_payload).unwrap();
+    assert_eq!(
+        serde_json::to_string(&counted_parsed).unwrap(),
+        counted_payload
+    );
+    counted_parsed.check().unwrap();
+    assert!(counted_payload.len() - null_payload.len() < 4096);
+}
