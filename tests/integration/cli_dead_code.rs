@@ -1,7 +1,6 @@
 use crate::common::{DirGuard, git_add_and_commit, run_cli, setup_git_repo};
 use ledgerful::commands::dead_code::execute_dead_code;
 use ledgerful::commands::init::execute_init;
-use serial_test::serial;
 use std::fs;
 use tempfile::tempdir;
 
@@ -402,7 +401,6 @@ fn seed_dead_code_fixture(symbol_count: usize) {
 /// 0363: dyn trait-impl `analyze` is not Unreachable; unused free fn still is;
 /// unused trait-impl `name` stays Unreachable when this fixture has no `.name()` calls.
 #[test]
-#[serial(cwd)]
 #[allow(non_snake_case)]
 fn dead_code_trait_impl_analyze_not_unreachable_unused_stays__slow() {
     let tmp = tempdir().unwrap();
@@ -411,8 +409,12 @@ fn dead_code_trait_impl_analyze_not_unreachable_unused_stays__slow() {
     fs::write(root.join("dummy.txt"), "content").unwrap();
     git_add_and_commit(root, "initial");
 
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    let root_str = root.to_str().expect("utf-8 temp path");
+    let (init_stdout, init_stderr, init_code) = run_cli(root, &["-C", root_str, "init"]);
+    assert_eq!(
+        init_code, 0,
+        "init failed stdout={init_stdout} stderr={init_stderr}"
+    );
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(
         root.join("src").join("main.rs"),
@@ -520,7 +522,6 @@ fn main() {
 
 /// 0363 / agy O-02: indexed file whose callables all drop below threshold.
 #[test]
-#[serial(cwd)]
 #[allow(non_snake_case)]
 fn dead_code_explain_indexed_empty_findings_copy__slow() {
     let tmp = tempdir().unwrap();
@@ -529,8 +530,12 @@ fn dead_code_explain_indexed_empty_findings_copy__slow() {
     fs::write(root.join("dummy.txt"), "content").unwrap();
     git_add_and_commit(root, "initial");
 
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    let root_str = root.to_str().expect("utf-8 temp path");
+    let (init_stdout, init_stderr, init_code) = run_cli(root, &["-C", root_str, "init"]);
+    assert_eq!(
+        init_code, 0,
+        "init failed stdout={init_stdout} stderr={init_stderr}"
+    );
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(
         root.join("src").join("main.rs"),

@@ -1,4 +1,4 @@
-use crate::common::{TempEnv, run_cli, setup_git_repo};
+use crate::common::{run_cli, setup_git_repo};
 use std::fs;
 use tempfile::tempdir;
 
@@ -27,9 +27,7 @@ fn release_pins_non_engine_skipped_exit_2() {
 
 /// T1 / DoD-4: engine + LEDGERFUL_NO_NETWORK → unverified, exit 2 (no sockets).
 #[test]
-#[serial_test::serial(env)]
 fn release_pins_no_network_unverified_exit_2() {
-    let _g = TempEnv::set("LEDGERFUL_NO_NETWORK", "1");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ledgerful"))
         .args(["release", "pins", "--json"])
