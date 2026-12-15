@@ -129,6 +129,7 @@ pub(super) fn modified(
     };
     let input = InternedInput::new(old, new);
     let diff = Diff::compute(Algorithm::Myers, &input);
+    work.charge(0)?;
     Ok(LineStats::text(
         u64::from(diff.count_additions()),
         u64::from(diff.count_removals()),
@@ -170,6 +171,16 @@ impl StatsBudget {
         };
         self.bytes = remaining;
         true
+    }
+
+    pub(super) fn try_admit(&mut self, blob_bytes: usize) -> bool {
+        if !self.has_row() || !self.can_admit(blob_bytes) {
+            return false;
+        }
+        if !self.take_row() {
+            return false;
+        }
+        self.admit(blob_bytes)
     }
 }
 
@@ -367,6 +378,14 @@ mod tests {
         assert!(budget.can_admit(1));
         assert!(budget.admit(1));
         assert!(!budget.admit(1));
+
+        let mut budget = StatsBudget::new(1);
+        assert!(budget.try_admit(4));
+        assert!(!budget.try_admit(1));
+        let mut budget = StatsBudget::new(2);
+        assert!(!budget.try_admit(STATS_TOTAL_BYTES + 1));
+        assert!(budget.try_admit(STATS_TOTAL_BYTES));
+        assert!(!budget.try_admit(1));
     }
 
     #[test]

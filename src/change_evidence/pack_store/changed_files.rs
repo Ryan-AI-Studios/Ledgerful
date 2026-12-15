@@ -1,20 +1,38 @@
 //! Exact path changes between two admitted immutable Git trees.
+use super::super::contained::ReadBudget;
+use super::super::git::read_loose;
 use super::super::tree_index::{
     TreeFile, TreeIndexWalk, TreePaths, copy_path, diff_path_cmp, is_evidence_path,
 };
 use super::{MAX_TRACKED_BLOB_BYTES, Observation, PackResult, Reservation, ReservedBytes, Work};
 use gix::{ObjectId, objs::Kind};
 use std::cmp::Ordering;
+use std::time::{Duration, Instant};
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests;
 
 mod line_stats;
 
-use line_stats::{BINARY_PROBE_BYTES, LineStats, STATS_PAIR_BYTES, StatsBudget};
+use line_stats::{BINARY_PROBE_BYTES, LineStats, STATS_PAIR_BYTES, STATS_TOTAL_BYTES, StatsBudget};
 
 const MAX_ROWS: usize = 100;
 const MAX_PATH_BYTES: usize = 256 * 1024;
+
+/// Skip the optional count pass unless at least this much time remains before
+/// the observation deadline. The production capture phase allows 30 s
+/// (`capture_budget::CAPTURE_DURATION`) and the web request budget is 3.5 s;
+/// 2 s is a small fraction of the capture phase and still leaves most of a
+/// short request budget untouched.
+const OPTIONAL_STATS_MARGIN: Duration = Duration::from_secs(2);
+/// Once started, the optional count pass stops after this much time. It is an
+/// eighth of the margin, so the pass leaves the remaining preparation well
+/// inside the margin.
+const OPTIONAL_STATS_SLICE: Duration = Duration::from_millis(250);
+/// Work allowance for the detached local work counter used by the optional
+/// pass. It is derived from the existing total stats byte cap so all reads and
+/// diff preflights in one pass are bounded without touching `self.work`.
+const OPTIONAL_STATS_WORK_UNITS: usize = 8 * STATS_TOTAL_BYTES;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ChangedFileLimits {
@@ -55,10 +73,6 @@ fn admitted_path<'a>(path: &'a ReservedBytes<'_>) -> &'a str {
 
 fn projectable_path(path: &[u8]) -> bool {
     std::str::from_utf8(path).is_ok_and(is_evidence_path)
-}
-
-fn held_bytes<'b>(held: &'b ReservedBytes<'_>) -> &'b [u8] {
-    held.as_ref()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -155,247 +169,303 @@ impl<'a> Observation<'a> {
             work_result(reserve_table(old.files() + new.files(), &mut self.work))?;
         let rewrites_unresolved = work_result(collect(&old, &new, &mut changes, &mut self.work))?;
         work_result(self.work.charge(changes.len()))?;
-        let max_rows = limits.rows.min(MAX_ROWS);
-        let measure = measure_stats && work_result(stats_table_budget(max_rows, &self.work))?;
-        let mut budget = StatsBudget::new(if measure { max_rows } else { 0 });
-        let mut stats = [LineStats::UNMEASURED; MAX_ROWS];
-        let mut stats_len = 0usize;
+        let mut measurement = Measurement::new(measure_stats, limits.rows.min(MAX_ROWS));
         let mut gate = ProjectionGate::new(limits);
         for entry in &changes {
             let Some(change) = entry else { continue };
-            if measure && !gate.is_limited() {
+            let slot = if measurement.enabled {
                 let (admitted, bytes) = change_projection(*change);
-                if admitted && gate.admit(bytes) {
-                    let measured = self.verify_changed_objects(*change, Some(&mut budget))?;
-                    if let Some(slot) = stats.get_mut(stats_len) {
-                        *slot = measured;
-                    }
-                    stats_len = stats_len.saturating_add(1);
-                    continue;
-                }
-            }
-            self.verify_changed_objects(*change, None)?;
+                if admitted { gate.admit(bytes) } else { None }
+            } else {
+                None
+            };
+            self.verify_changed_objects(*change, slot, &mut measurement)?;
         }
-        let stats_slice = match stats.get(..stats_len) {
-            Some(slice) => slice,
-            None => &[],
-        };
         checked(
             ChangedFileInput::PackInventory,
             self.confirm_pack_inventory(),
         )?;
-        work_result(project(
+        let mut files = work_result(project(
             &changes,
-            stats_slice,
             rewrites_unresolved,
             new.has_unsupported_checkout_path(),
             limits,
             &mut self.work,
-        ))
+        ))?;
+        if measurement.enabled {
+            self.measure_optional_pairs(&measurement.candidates, &mut measurement.rows);
+            for (file, measured) in files.files.iter_mut().zip(measurement.rows.iter()) {
+                file.additions = measured.additions();
+                file.deletions = measured.deletions();
+                file.is_binary = measured.binary_flag();
+            }
+        }
+        Ok(files)
     }
 
     fn verify_changed_objects(
         &mut self,
         change: Change<'_>,
-        budget: Option<&mut StatsBudget>,
-    ) -> DiffResult<LineStats> {
-        let budget = match budget {
-            Some(budget) if budget.has_row() => Some(budget),
-            _ => None,
-        };
-        let mut old = match change {
-            Change::Deleted(old) | Change::Modified(old, _) | Change::Rewrite(old, _) => {
-                Some(checked(
-                    ChangedFileInput::ParentFile,
-                    self.object(old.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
-                )?)
-            }
-            Change::Added(_) => None,
-        };
-        let content_changed =
-            matches!(change, Change::Modified(source, file) if source.id != file.id);
-        let mut old_binary = false;
+        slot: Option<usize>,
+        measurement: &mut Measurement,
+    ) -> DiffResult<()> {
+        let content_changed = matches!(change, Change::Modified(old, new) if old.id != new.id);
         let mut old_len = 0usize;
-        let mut old_missing = false;
-        if budget.is_some() {
-            if let Some(held) = old.as_ref() {
-                let bytes = held_bytes(held);
-                old_len = bytes.len();
-                old_binary = line_stats::is_binary(bytes);
-            }
-            if content_changed {
-                let budget_cannot_admit = budget
-                    .as_ref()
-                    .is_some_and(|budget| !budget.can_admit(old_len));
-                if old_binary
-                    || old_len == 0
-                    || old_len > STATS_PAIR_BYTES
-                    || self.work.memory_remaining() < old_len
-                    || budget_cannot_admit
-                {
-                    old_missing = old.take().is_some();
-                }
-            }
-        } else {
-            old_missing = old.take().is_some();
-        }
-        let mut old_released_for_retry = false;
-        let new = match change {
-            Change::Added(file) => Some(checked(
-                ChangedFileInput::HeadFile,
-                self.object(file.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
-            )?),
-            Change::Modified(source, file) if source.id != file.id => {
-                let packs_were_pending = self.packs.is_none();
-                let snapshot = (self.work.snapshot(), self.io.snapshot());
-                let first = self.object(file.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES);
-                match first {
-                    Ok(held) => Some(held),
-                    Err(reason)
-                        if matches!(reason, "memory-cap" | "allocation") && old.is_some() =>
-                    {
-                        self.work.restore(snapshot.0);
-                        self.io.restore(snapshot.1);
-                        if packs_were_pending {
-                            self.packs = None;
-                        }
-                        drop(old.take());
-                        old_released_for_retry = true;
-                        Some(checked(
-                            ChangedFileInput::HeadFile,
-                            self.object(file.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
-                        )?)
-                    }
-                    Err(reason) => {
-                        return Err(checked_error(ChangedFileInput::HeadFile, reason));
-                    }
-                }
-            }
-            _ => None,
-        };
-        let Some(budget) = budget else {
-            return Ok(LineStats::UNMEASURED);
-        };
-        if old_released_for_retry {
-            return Ok(LineStats::UNMEASURED);
-        }
-        if content_changed {
-            let (new_len, new_binary) = match new.as_ref() {
-                Some(held) => {
-                    let bytes = held_bytes(held);
-                    (bytes.len(), line_stats::is_binary(bytes))
-                }
-                None => (0, false),
-            };
-            if old_binary || new_binary {
-                let probe = old_len.min(BINARY_PROBE_BYTES) + new_len.min(BINARY_PROBE_BYTES);
-                if !work_result(admit_measurement(&self.work, budget, probe))? {
-                    return Ok(LineStats::UNMEASURED);
-                }
-                return Ok(LineStats::binary());
-            }
-            if old_missing {
-                return Ok(LineStats::UNMEASURED);
-            }
-            let (Some(old_held), Some(new_held)) = (old.as_ref(), new.as_ref()) else {
-                return Ok(LineStats::UNMEASURED);
-            };
-            let old_bytes = held_bytes(old_held);
-            let new_bytes = held_bytes(new_held);
-            let total = old_len.saturating_add(new_len);
-            if total > STATS_PAIR_BYTES || !work_result(can_measure(&self.work, &*budget, total))? {
-                return Ok(LineStats::UNMEASURED);
-            }
-            let Some(lines) = line_stats::pair_lines(old_bytes, new_bytes) else {
-                return Ok(LineStats::UNMEASURED);
-            };
-            let Some(estimate) = lines.estimate() else {
-                return Ok(LineStats::UNMEASURED);
-            };
-            if work_result(self.work.read_limit(estimate, 0))? != estimate {
-                return Ok(LineStats::UNMEASURED);
-            }
-            if !work_result(admit_measurement(&self.work, budget, total))? {
-                return Ok(LineStats::UNMEASURED);
-            }
-            return Ok(work_result(line_stats::modified(
-                old_bytes,
-                new_bytes,
-                lines,
-                &mut self.work,
-            ))?);
-        }
-        let measured = match change {
-            Change::Added(_) => match new.as_ref() {
-                Some(new) => {
-                    let bytes = held_bytes(new);
-                    let len = bytes.len();
-                    let binary = line_stats::is_binary(bytes);
-                    let charge = if binary {
-                        len.min(BINARY_PROBE_BYTES)
-                    } else {
-                        len
-                    };
-                    if !work_result(admit_measurement(&self.work, budget, charge))? {
-                        return Ok(LineStats::UNMEASURED);
-                    }
-                    line_stats::added(bytes, binary)
-                }
-                None => return Ok(LineStats::UNMEASURED),
-            },
-            Change::Deleted(_) => match old.as_ref() {
-                Some(old) => {
-                    let bytes = held_bytes(old);
+        let mut old_binary = false;
+        if let Change::Deleted(old_file)
+        | Change::Modified(old_file, _)
+        | Change::Rewrite(old_file, _) = change
+        {
+            let old = checked(
+                ChangedFileInput::ParentFile,
+                self.object(old_file.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
+            )?;
+            let bytes = old.as_ref();
+            old_len = bytes.len();
+            old_binary = line_stats::is_binary(bytes);
+            match change {
+                Change::Deleted(_) => {
                     let charge = if old_binary {
                         old_len.min(BINARY_PROBE_BYTES)
                     } else {
                         old_len
                     };
-                    if !work_result(admit_measurement(&self.work, budget, charge))? {
-                        return Ok(LineStats::UNMEASURED);
-                    }
-                    line_stats::deleted(bytes, old_binary)
+                    measurement.inline(slot, charge, || line_stats::deleted(bytes, old_binary));
                 }
-                None => return Ok(LineStats::UNMEASURED),
-            },
-            Change::Rewrite(..) | Change::Modified(..) => {
-                if old.is_none() {
-                    return Ok(LineStats::UNMEASURED);
+                Change::Rewrite(..) => {
+                    let probe = old_len.min(BINARY_PROBE_BYTES);
+                    measurement.inline(slot, probe, || line_stats::identical(old_binary));
                 }
-                let probe = old_len.min(BINARY_PROBE_BYTES);
-                if !work_result(admit_measurement(&self.work, budget, probe))? {
-                    return Ok(LineStats::UNMEASURED);
+                Change::Modified(..) if !content_changed => {
+                    let probe = old_len.min(BINARY_PROBE_BYTES);
+                    measurement.inline(slot, probe, || line_stats::identical(old_binary));
                 }
-                line_stats::identical(old_binary)
+                _ => {}
             }
+        }
+        match change {
+            Change::Added(file) => {
+                let new = checked(
+                    ChangedFileInput::HeadFile,
+                    self.object(file.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
+                )?;
+                let bytes = new.as_ref();
+                let new_len = bytes.len();
+                let new_binary = line_stats::is_binary(bytes);
+                let charge = if new_binary {
+                    new_len.min(BINARY_PROBE_BYTES)
+                } else {
+                    new_len
+                };
+                measurement.inline(slot, charge, || line_stats::added(bytes, new_binary));
+            }
+            Change::Modified(source, file) if content_changed => {
+                let new = checked(
+                    ChangedFileInput::HeadFile,
+                    self.object(file.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
+                )?;
+                let bytes = new.as_ref();
+                let new_len = bytes.len();
+                let new_binary = line_stats::is_binary(bytes);
+                if measurement.enabled {
+                    if old_binary || new_binary {
+                        let charge =
+                            old_len.min(BINARY_PROBE_BYTES) + new_len.min(BINARY_PROBE_BYTES);
+                        measurement.inline(slot, charge, || LineStats::binary());
+                    } else if old_len.saturating_add(new_len) <= STATS_PAIR_BYTES {
+                        measurement.record_candidate(slot, source.id, file.id, old_len, new_len);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn measure_optional_pairs(
+        &self,
+        candidates: &[Option<PairCandidate>; MAX_ROWS],
+        stats: &mut [LineStats; MAX_ROWS],
+    ) {
+        let _ = self.run_optional_stats_pass(candidates, stats);
+    }
+
+    fn run_optional_stats_pass(
+        &self,
+        candidates: &[Option<PairCandidate>; MAX_ROWS],
+        stats: &mut [LineStats; MAX_ROWS],
+    ) -> PackResult<()> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        {
+            if optional_stats_test_hook::fail() {
+                return Err("injected-optional-stats-failure");
+            }
+        }
+        let now = optional_stats_now();
+        let deadline = self.io.deadline();
+        let Some(time_left) = deadline.checked_duration_since(now) else {
+            return Ok(());
         };
-        Ok(measured)
+        if time_left <= OPTIONAL_STATS_MARGIN {
+            return Ok(());
+        }
+        let started = now;
+        let interrupted = self.work.interrupted();
+        let memory = self.work.memory_budget();
+        let mut work = Work::new(deadline, interrupted, OPTIONAL_STATS_WORK_UNITS, memory);
+        let mut io = ReadBudget::new(STATS_TOTAL_BYTES, deadline, interrupted);
+        let mut budget = StatsBudget::new(MAX_ROWS);
+        // The pass owns its local work, read budget and stats budget; no
+        // shared observation counter or cache is mutated.
+        for candidate in candidates.iter().flatten() {
+            let current = optional_stats_now();
+            if current >= deadline
+                || current.saturating_duration_since(started) >= OPTIONAL_STATS_SLICE
+            {
+                break;
+            }
+            let total = candidate.old_len.saturating_add(candidate.new_len);
+            if total > STATS_PAIR_BYTES || !budget.has_row() || !budget.can_admit(total) {
+                continue;
+            }
+            if self.work.memory_remaining() < total {
+                continue;
+            }
+            let Some(measured) = self.measure_optional_pair(candidate, &mut work, &mut io, started)
+            else {
+                continue;
+            };
+            if !budget.try_admit(total) {
+                continue;
+            }
+            if let Some(slot) = stats.get_mut(candidate.row) {
+                *slot = measured;
+            }
+        }
+        Ok(())
+    }
+
+    fn measure_optional_pair(
+        &self,
+        candidate: &PairCandidate,
+        work: &mut Work<'a>,
+        io: &mut ReadBudget<'_>,
+        started: Instant,
+    ) -> Option<LineStats> {
+        let old = self.optional_object(candidate.old, work, io).ok()?;
+        if optional_stats_now().saturating_duration_since(started) >= OPTIONAL_STATS_SLICE {
+            return None;
+        }
+        let new = self.optional_object(candidate.new, work, io).ok()?;
+        if optional_stats_now().saturating_duration_since(started) >= OPTIONAL_STATS_SLICE {
+            return None;
+        }
+        let old_bytes = old.as_ref();
+        let new_bytes = new.as_ref();
+        if old_bytes.len() != candidate.old_len || new_bytes.len() != candidate.new_len {
+            return None;
+        }
+        if line_stats::is_binary(old_bytes) || line_stats::is_binary(new_bytes) {
+            return None;
+        }
+        let lines = line_stats::pair_lines(old_bytes, new_bytes)?;
+        let estimate = lines.estimate()?;
+        if self.work.memory_remaining() < estimate {
+            return None;
+        }
+        match line_stats::modified(old_bytes, new_bytes, lines, work) {
+            Ok(measured) if measured != LineStats::UNMEASURED => Some(measured),
+            _ => None,
+        }
+    }
+
+    fn optional_object(
+        &self,
+        id: ObjectId,
+        work: &mut Work<'a>,
+        io: &mut ReadBudget<'_>,
+    ) -> PackResult<ReservedBytes<'a>> {
+        match read_loose(&self.root, id, Kind::Blob, MAX_TRACKED_BLOB_BYTES, work, io) {
+            Err("missing-loose-object") => {}
+            result => return result,
+        }
+        match &self.packs {
+            Some(Ok(packs)) => packs.object(id, Kind::Blob, Some(MAX_TRACKED_BLOB_BYTES), work),
+            Some(Err(error)) => Err(*error),
+            None => Err("missing-loose-object"),
+        }
     }
 }
 
-fn can_measure(work: &Work<'_>, budget: &StatsBudget, bytes: usize) -> PackResult<bool> {
-    Ok(budget.has_row() && budget.can_admit(bytes) && work.has_optional_work(bytes)?)
+#[derive(Clone, Copy)]
+struct PairCandidate {
+    row: usize,
+    old: ObjectId,
+    new: ObjectId,
+    old_len: usize,
+    new_len: usize,
 }
 
-fn admit_measurement(work: &Work<'_>, budget: &mut StatsBudget, bytes: usize) -> PackResult<bool> {
-    if !can_measure(work, budget, bytes)? {
-        return Ok(false);
+struct Measurement {
+    enabled: bool,
+    budget: StatsBudget,
+    rows: [LineStats; MAX_ROWS],
+    candidates: [Option<PairCandidate>; MAX_ROWS],
+}
+
+impl Measurement {
+    fn new(enabled: bool, rows: usize) -> Self {
+        Self {
+            enabled,
+            budget: StatsBudget::new(if enabled { rows } else { 0 }),
+            rows: [LineStats::UNMEASURED; MAX_ROWS],
+            candidates: [None; MAX_ROWS],
+        }
     }
-    if !budget.take_row() {
-        return Ok(false);
+
+    fn inline(&mut self, slot: Option<usize>, bytes: usize, stats: impl FnOnce() -> LineStats) {
+        if !self.enabled {
+            return;
+        }
+        let Some(slot) = slot else { return };
+        if slot >= MAX_ROWS || !self.budget.try_admit(bytes) {
+            return;
+        }
+        let measured = stats();
+        if let Some(row) = self.rows.get_mut(slot) {
+            *row = measured;
+        }
     }
-    if !budget.admit(bytes) {
-        return Ok(false);
+
+    fn record_candidate(
+        &mut self,
+        slot: Option<usize>,
+        old: ObjectId,
+        new: ObjectId,
+        old_len: usize,
+        new_len: usize,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let Some(row) = slot else { return };
+        if row >= MAX_ROWS {
+            return;
+        }
+        if let Some(entry) = self.candidates.get_mut(row) {
+            *entry = Some(PairCandidate {
+                row,
+                old,
+                new,
+                old_len,
+                new_len,
+            });
+        }
     }
-    Ok(true)
 }
 
 fn checked<T>(input: ChangedFileInput, result: PackResult<T>) -> DiffResult<T> {
-    result.map_err(|reason| checked_error(input, reason))
-}
-
-fn checked_error(input: ChangedFileInput, reason: &'static str) -> ChangedFilesError {
-    match reason {
+    result.map_err(|reason| match reason {
         "deadline"
         | "work-cap"
         | "memory-cap"
@@ -413,18 +483,11 @@ fn checked_error(input: ChangedFileInput, reason: &'static str) -> ChangedFilesE
         | "pack-cap"
         | "index-entry-cap" => ChangedFilesError::Budget(reason),
         _ => ChangedFilesError::Withheld(input, reason),
-    }
+    })
 }
 
 fn work_result<T>(result: PackResult<T>) -> DiffResult<T> {
     result.map_err(ChangedFilesError::Budget)
-}
-
-fn stats_table_budget(rows: usize, work: &Work<'_>) -> PackResult<bool> {
-    let Some(size) = rows.checked_mul(size_of::<LineStats>()) else {
-        return Ok(false);
-    };
-    Ok(work.has_optional_work(size)? && work.memory_remaining() >= size)
 }
 
 fn reserve_table<'a, T>(
@@ -584,18 +647,19 @@ impl ProjectionGate {
         }
     }
 
-    fn admit(&mut self, bytes: usize) -> bool {
+    fn admit(&mut self, bytes: usize) -> Option<usize> {
         if self.limited || self.rows >= self.row_limit {
             self.limited = true;
-            return false;
+            return None;
         }
         let Some(remaining) = self.path_bytes.checked_sub(bytes) else {
             self.limited = true;
-            return false;
+            return None;
         };
         self.path_bytes = remaining;
+        let slot = self.rows;
         self.rows += 1;
-        true
+        Some(slot)
     }
 
     fn is_limited(&self) -> bool {
@@ -605,7 +669,6 @@ impl ProjectionGate {
 
 fn project<'a>(
     changes: &[Option<Change<'_>>],
-    stats: &[LineStats],
     rewrites_unresolved: bool,
     head_has_unsupported_checkout_path: bool,
     limits: ChangedFileLimits,
@@ -629,20 +692,16 @@ fn project<'a>(
             paths_omitted = true;
             continue;
         }
-        if !gate.admit(bytes) {
+        if gate.admit(bytes).is_none() {
             continue;
         }
-        let measured = stats
-            .get(files.len())
-            .copied()
-            .unwrap_or(LineStats::UNMEASURED);
         files.push(ChangedFile {
             kind,
             path: copy_path(&[], path, work)?,
             old_path: old.map(|path| copy_path(&[], path, work)).transpose()?,
-            additions: measured.additions(),
-            deletions: measured.deletions(),
-            is_binary: measured.binary_flag(),
+            additions: None,
+            deletions: None,
+            is_binary: None,
         });
     }
     let projection_limited = gate.is_limited();
@@ -669,4 +728,44 @@ fn project<'a>(
         head_has_unsupported_checkout_path,
         _table: table,
     })
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod optional_stats_test_hook {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    thread_local! {
+        static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+        static FAIL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn set_now(now: Option<Instant>) {
+        NOW.with(|slot| slot.set(now));
+    }
+
+    pub(super) fn now() -> Instant {
+        NOW.with(|slot| match slot.get() {
+            Some(now) => now,
+            None => Instant::now(),
+        })
+    }
+
+    pub(super) fn set_fail(fail: bool) {
+        FAIL.with(|slot| slot.set(fail));
+    }
+
+    pub(super) fn fail() -> bool {
+        FAIL.with(|slot| slot.get())
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+fn optional_stats_now() -> Instant {
+    optional_stats_test_hook::now()
+}
+
+#[cfg(not(all(test, any(windows, target_os = "linux"))))]
+fn optional_stats_now() -> Instant {
+    Instant::now()
 }

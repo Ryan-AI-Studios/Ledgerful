@@ -209,6 +209,104 @@ fn counts_only(map: BTreeMap<String, (ChangedFileKind, Counts)>) -> BTreeMap<Str
         .collect()
 }
 
+fn shapes_only(
+    map: &BTreeMap<String, (ChangedFileKind, Counts)>,
+) -> BTreeMap<String, ChangedFileKind> {
+    map.iter()
+        .map(|(path, (kind, _))| (path.clone(), *kind))
+        .collect()
+}
+
+struct ObservedBudgets {
+    rows: BTreeMap<String, (ChangedFileKind, Counts)>,
+    work_remaining: Option<usize>,
+    read_remaining: usize,
+    memory_remaining: usize,
+}
+
+fn observed_with_budgets(
+    root: &Path,
+    base: &str,
+    head: &str,
+    read_bytes: usize,
+    memory_bytes: usize,
+    work_units: usize,
+    limits: ChangedFileLimits,
+    measured: bool,
+) -> Result<ObservedBudgets, ChangedFilesError> {
+    let interrupted = AtomicBool::new(false);
+    let memory = MemoryBudget::new(memory_bytes);
+    let mut observation = Observation::open(
+        root,
+        Instant::now() + Duration::from_secs(60),
+        &interrupted,
+        read_bytes,
+        work_units,
+        &memory,
+    )
+    .unwrap();
+    let head = exact_oid(head.as_bytes()).unwrap();
+    let base = exact_oid(base.as_bytes()).unwrap();
+    let changed = if measured {
+        observation.observe_changed_files(head, base, limits)?
+    } else {
+        observation.observe_changed_files_unmeasured(head, base, limits)?
+    };
+    let rows: BTreeMap<String, (ChangedFileKind, Counts)> = changed
+        .files()
+        .iter()
+        .map(|file| {
+            (
+                file.path().to_owned(),
+                (file.kind, (file.additions, file.deletions, file.is_binary)),
+            )
+        })
+        .collect();
+    Ok(ObservedBudgets {
+        rows,
+        work_remaining: observation.work.remaining_units(),
+        read_remaining: observation.io.remaining_units(),
+        memory_remaining: memory.remaining(),
+    })
+}
+
+fn measurable_pair_repo() -> (tempfile::TempDir, PathBuf, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+    write_bytes(&root, "keep.txt", b"one\ntwo\nthree\n");
+    write_bytes(&root, "drop.txt", b"gone\n");
+    write_bytes(&root, "bin.dat", b"\0old\n");
+    git(&root, &["add", "--", "keep.txt", "drop.txt", "bin.dat"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    write_bytes(&root, "keep.txt", b"one\nTWO\nthree\nfour\n");
+    write_bytes(&root, "bin.dat", b"plain\n");
+    fs::remove_file(root.join("drop.txt")).unwrap();
+    write_bytes(&root, "added.txt", b"new1\nnew2\n");
+    git(
+        &root,
+        &["add", "--", "keep.txt", "drop.txt", "bin.dat", "added.txt"],
+    );
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+    (dir, root, base, head)
+}
+
+fn rows_from(changed: &super::ChangedFiles<'_>) -> BTreeMap<String, (ChangedFileKind, Counts)> {
+    changed
+        .files()
+        .iter()
+        .map(|file| {
+            (
+                file.path().to_owned(),
+                (file.kind, (file.additions, file.deletions, file.is_binary)),
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn changed_files_omit_only_changes_with_unrepresentable_paths() {
     let dir = tempfile::tempdir().unwrap();
@@ -927,7 +1025,7 @@ fn many_changed_files_with_a_small_memory_budget_still_project_unmeasured_rows()
 }
 
 #[test]
-fn low_remaining_work_yields_unmeasured_rows_and_later_charge_succeeds() {
+fn low_remaining_work_still_measures_inline_added_without_spending_shared_work() {
     let dir = tempfile::tempdir().unwrap();
     let root = physical_root(&dir);
     init_repo(&root);
@@ -976,7 +1074,7 @@ fn low_remaining_work_yields_unmeasured_rows_and_later_charge_succeeds() {
         .collect();
     assert_eq!(
         rows["big.txt"],
-        (ChangedFileKind::Added, (None, None, None))
+        (ChangedFileKind::Added, (Some(1), Some(0), Some(false)))
     );
     drop(changed);
     assert!(observation.work.charge(1).is_ok());
@@ -1186,7 +1284,7 @@ fn added_large_files_succeed_without_stats_spending_shared_work() {
     .unwrap();
     assert_eq!(measured_remaining, unmeasured_remaining);
     assert_eq!(measured_remaining, Some(4 * 1024 * 1024));
-    assert_eq!(measured_rows, unmeasured_rows);
+    assert_eq!(shapes_only(&measured_rows), shapes_only(&unmeasured_rows));
     assert_eq!(
         measured_rows["a.txt"],
         (ChangedFileKind::Added, (Some(1), Some(0), Some(false)))
@@ -1195,57 +1293,23 @@ fn added_large_files_succeed_without_stats_spending_shared_work() {
         measured_rows["b.txt"],
         (ChangedFileKind::Added, (Some(1), Some(0), Some(false)))
     );
+    assert_eq!(
+        unmeasured_rows["a.txt"],
+        (ChangedFileKind::Added, (None, None, None))
+    );
 }
 
 #[test]
-fn modified_pair_with_tight_memory_and_work_matches_unmeasured_remaining_work() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = physical_root(&dir);
-    init_repo(&root);
-
-    let old = vec![b'a'; 2 * 1024 * 1024];
-    write_bytes(&root, "large.txt", &old);
-    git(&root, &["add", "--", "large.txt"]);
-    git(&root, &["commit", "--quiet", "-m", "base"]);
-    let base = head_hex(&root);
-
-    let new = vec![b'b'; 3 * 1024 * 1024];
-    write_bytes(&root, "large.txt", &new);
-    git(&root, &["add", "--", "large.txt"]);
-    git(&root, &["commit", "--quiet", "-m", "head"]);
-    let head = head_hex(&root);
-
+fn measurement_preserves_shared_budgets_for_measurable_pairs() {
+    let (_dir, root, base, head) = measurable_pair_repo();
     let limits = ChangedFileLimits {
         rows: 100,
         path_bytes: 100 * 1024,
     };
-    const HUGE_WORK: usize = 256 * 1024 * 1024;
-    let read_bytes = 16 * 1024 * 1024;
-    let memory_bytes = 5 * 1024 * 1024;
-    let (_, baseline_remaining) = observed_with_work(
-        &root,
-        &base,
-        &head,
-        read_bytes,
-        memory_bytes,
-        HUGE_WORK,
-        limits,
-        false,
-    )
-    .unwrap();
-    let work_units = HUGE_WORK - baseline_remaining.unwrap();
-    let (unmeasured_rows, unmeasured_remaining) = observed_with_work(
-        &root,
-        &base,
-        &head,
-        read_bytes,
-        memory_bytes,
-        work_units,
-        limits,
-        false,
-    )
-    .unwrap();
-    let (measured_rows, measured_remaining) = observed_with_work(
+    let read_bytes = 4 * 1024 * 1024;
+    let memory_bytes = 16 * 1024 * 1024;
+    let work_units = 32 * 1024 * 1024;
+    let measured = observed_with_budgets(
         &root,
         &base,
         &head,
@@ -1256,11 +1320,171 @@ fn modified_pair_with_tight_memory_and_work_matches_unmeasured_remaining_work() 
         true,
     )
     .unwrap();
-    assert_eq!(measured_remaining, unmeasured_remaining);
-    assert_eq!(measured_remaining, Some(0));
-    assert_eq!(measured_rows, unmeasured_rows);
+    let unmeasured = observed_with_budgets(
+        &root,
+        &base,
+        &head,
+        read_bytes,
+        memory_bytes,
+        work_units,
+        limits,
+        false,
+    )
+    .unwrap();
+    assert_eq!(shapes_only(&measured.rows), shapes_only(&unmeasured.rows));
+    assert_eq!(measured.work_remaining, unmeasured.work_remaining);
+    assert!(measured.work_remaining.is_some());
+    assert_eq!(measured.read_remaining, unmeasured.read_remaining);
+    assert_eq!(measured.memory_remaining, unmeasured.memory_remaining);
     assert_eq!(
-        measured_rows["large.txt"],
+        measured.rows["keep.txt"],
+        (ChangedFileKind::Modified, (Some(2), Some(1), Some(false)))
+    );
+    assert_eq!(
+        unmeasured.rows["keep.txt"],
         (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert_eq!(
+        measured.rows["added.txt"],
+        (ChangedFileKind::Added, (Some(2), Some(0), Some(false)))
+    );
+    assert_eq!(
+        measured.rows["drop.txt"],
+        (ChangedFileKind::Deleted, (Some(0), Some(1), Some(false)))
+    );
+    assert_eq!(
+        measured.rows["bin.dat"],
+        (ChangedFileKind::Modified, (None, None, Some(true)))
+    );
+    assert!(
+        unmeasured
+            .rows
+            .values()
+            .all(|(_, counts)| *counts == (None, None, None))
+    );
+}
+
+#[test]
+fn expired_or_nearly_expired_deadline_skips_optional_pairs_without_error() {
+    let (_dir, root, base, head) = measurable_pair_repo();
+    let limits = ChangedFileLimits {
+        rows: 100,
+        path_bytes: 100 * 1024,
+    };
+    let reference = observed_with_budgets(
+        &root,
+        &base,
+        &head,
+        4 * 1024 * 1024,
+        16 * 1024 * 1024,
+        32 * 1024 * 1024,
+        limits,
+        false,
+    )
+    .unwrap();
+    let interrupted = AtomicBool::new(false);
+    let memory = MemoryBudget::new(16 * 1024 * 1024);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let head = exact_oid(head.as_bytes()).unwrap();
+    let base = exact_oid(base.as_bytes()).unwrap();
+    for clock in [
+        deadline + Duration::from_secs(1),
+        deadline - Duration::from_millis(500),
+    ] {
+        let mut observation = Observation::open(
+            &root,
+            deadline,
+            &interrupted,
+            4 * 1024 * 1024,
+            32 * 1024 * 1024,
+            &memory,
+        )
+        .unwrap();
+        super::optional_stats_test_hook::set_now(Some(clock));
+        let result = observation.observe_changed_files(head, base, limits);
+        super::optional_stats_test_hook::set_now(None);
+        let changed = result.unwrap();
+        let rows = rows_from(&changed);
+        assert_eq!(shapes_only(&rows), shapes_only(&reference.rows));
+        assert_eq!(
+            rows["keep.txt"],
+            (ChangedFileKind::Modified, (None, None, None))
+        );
+        assert_eq!(
+            rows["added.txt"],
+            (ChangedFileKind::Added, (Some(2), Some(0), Some(false)))
+        );
+    }
+}
+
+#[test]
+fn injected_optional_stats_failure_leaves_pairs_unmeasured_and_observation_ok() {
+    let (_dir, root, base, head) = measurable_pair_repo();
+    let limits = ChangedFileLimits {
+        rows: 100,
+        path_bytes: 100 * 1024,
+    };
+    let interrupted = AtomicBool::new(false);
+    let memory = MemoryBudget::new(16 * 1024 * 1024);
+    let mut observation = Observation::open(
+        &root,
+        Instant::now() + Duration::from_secs(60),
+        &interrupted,
+        4 * 1024 * 1024,
+        32 * 1024 * 1024,
+        &memory,
+    )
+    .unwrap();
+    let head = exact_oid(head.as_bytes()).unwrap();
+    let base = exact_oid(base.as_bytes()).unwrap();
+    super::optional_stats_test_hook::set_fail(true);
+    let result = observation.observe_changed_files(head, base, limits);
+    super::optional_stats_test_hook::set_fail(false);
+    let changed = result.unwrap();
+    let rows = rows_from(&changed);
+    assert_eq!(
+        rows["keep.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert_eq!(
+        rows["added.txt"],
+        (ChangedFileKind::Added, (Some(2), Some(0), Some(false)))
+    );
+}
+
+#[test]
+fn empty_to_text_and_text_to_empty_pairs_match_git_numstat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    write_bytes(&root, "empty_to_text.txt", b"");
+    write_bytes(&root, "text_to_empty.txt", b"one\ntwo\nthree\n");
+    git(
+        &root,
+        &["add", "--", "empty_to_text.txt", "text_to_empty.txt"],
+    );
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    write_bytes(&root, "empty_to_text.txt", b"hello\nworld\n");
+    write_bytes(&root, "text_to_empty.txt", b"");
+    git(
+        &root,
+        &["add", "--", "empty_to_text.txt", "text_to_empty.txt"],
+    );
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let expected = numstat_oracle(&root, &base, &head, "--no-renames");
+    let actual = observed(&root, &base, &head, 4 * 1024 * 1024, 10 * 1024 * 1024).unwrap();
+    assert_eq!(counts_only(actual.clone()), expected);
+    assert_eq!(
+        actual["empty_to_text.txt"],
+        (ChangedFileKind::Modified, (Some(2), Some(0), Some(false)))
+    );
+    assert_eq!(
+        actual["text_to_empty.txt"],
+        (ChangedFileKind::Modified, (Some(0), Some(3), Some(false)))
     );
 }
