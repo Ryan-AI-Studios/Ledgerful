@@ -9,6 +9,8 @@ use std::cmp::Ordering;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests;
 
+mod line_stats;
+
 const MAX_ROWS: usize = 100;
 const MAX_PATH_BYTES: usize = 256 * 1024;
 
