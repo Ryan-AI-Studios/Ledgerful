@@ -58,6 +58,10 @@ impl<'a> Work<'a> {
         self.interrupt
     }
 
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.remaining.is_none_or(|remaining| remaining == 0)
+    }
+
     #[cfg(test)]
     pub(crate) fn remaining_units(&self) -> Option<usize> {
         self.remaining

@@ -17,6 +17,8 @@ fn git_bytes(root: &Path, args: &[&str]) -> Vec<u8> {
         .current_dir(root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("missing-fixture-config"))
+        .env("XDG_CONFIG_HOME", root.join("missing-fixture-xdg-config"))
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -65,7 +67,64 @@ fn head_hex(root: &Path) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 
+fn loose_object_path(root: &Path, hex: &str) -> PathBuf {
+    let (fanout, leaf) = hex.split_at(2);
+    root.join(".git").join("objects").join(fanout).join(leaf)
+}
+
+struct OptionalStatsHook;
+
+impl OptionalStatsHook {
+    fn pinned() -> Self {
+        super::optional_stats_test_hook::reset();
+        super::optional_stats_test_hook::set_clock(Some(Instant::now()), Duration::ZERO);
+        super::optional_stats_test_hook::set_slice(Some(Duration::from_secs(3600)));
+        Self
+    }
+
+    fn failing() -> Self {
+        let guard = Self::pinned();
+        super::optional_stats_test_hook::set_fail(true);
+        guard
+    }
+}
+
+impl Drop for OptionalStatsHook {
+    fn drop(&mut self) {
+        super::optional_stats_test_hook::reset();
+    }
+}
+
 type Counts = (Option<u64>, Option<u64>, Option<bool>);
+type ObservedRows = BTreeMap<String, (ChangedFileKind, Counts)>;
+type ObservedWork = (ObservedRows, Option<usize>);
+
+#[derive(Clone, Copy)]
+struct ObserveOptions {
+    read_bytes: usize,
+    memory_bytes: usize,
+    work_units: usize,
+    limits: ChangedFileLimits,
+    measured: bool,
+}
+
+impl ObserveOptions {
+    fn new(
+        read_bytes: usize,
+        memory_bytes: usize,
+        work_units: usize,
+        limits: ChangedFileLimits,
+        measured: bool,
+    ) -> Self {
+        Self {
+            read_bytes,
+            memory_bytes,
+            work_units,
+            limits,
+            measured,
+        }
+    }
+}
 
 fn observed(
     root: &Path,
@@ -73,7 +132,7 @@ fn observed(
     head: &str,
     bytes: usize,
     work_units: usize,
-) -> Result<BTreeMap<String, (ChangedFileKind, Counts)>, ChangedFilesError> {
+) -> Result<ObservedRows, ChangedFilesError> {
     observed_with(
         root,
         base,
@@ -96,7 +155,7 @@ fn observed_with(
     memory_bytes: usize,
     work_units: usize,
     limits: ChangedFileLimits,
-) -> Result<BTreeMap<String, (ChangedFileKind, Counts)>, ChangedFilesError> {
+) -> Result<ObservedRows, ChangedFilesError> {
     let interrupted = AtomicBool::new(false);
     let memory = MemoryBudget::new(memory_bytes);
     let mut observation = Observation::open(
@@ -113,7 +172,7 @@ fn observed_with(
         exact_oid(base.as_bytes()).unwrap(),
         limits,
     )?;
-    let files: BTreeMap<String, (ChangedFileKind, Counts)> = changed
+    let files: ObservedRows = changed
         .files()
         .iter()
         .map(|file| {
@@ -130,32 +189,28 @@ fn observed_with_work(
     root: &Path,
     base: &str,
     head: &str,
-    read_bytes: usize,
-    memory_bytes: usize,
-    work_units: usize,
-    limits: ChangedFileLimits,
-    measured: bool,
-) -> Result<(BTreeMap<String, (ChangedFileKind, Counts)>, Option<usize>), ChangedFilesError> {
+    options: ObserveOptions,
+) -> Result<ObservedWork, ChangedFilesError> {
     let interrupted = AtomicBool::new(false);
-    let memory = MemoryBudget::new(memory_bytes);
+    let memory = MemoryBudget::new(options.memory_bytes);
     let mut observation = Observation::open(
         root,
         Instant::now() + Duration::from_secs(60),
         &interrupted,
-        read_bytes,
-        work_units,
+        options.read_bytes,
+        options.work_units,
         &memory,
     )
     .unwrap();
     let head = exact_oid(head.as_bytes()).unwrap();
     let base = exact_oid(base.as_bytes()).unwrap();
-    let changed = if measured {
-        observation.observe_changed_files(head, base, limits)?
+    let changed = if options.measured {
+        observation.observe_changed_files(head, base, options.limits)?
     } else {
-        observation.observe_changed_files_unmeasured(head, base, limits)?
+        observation.observe_changed_files_unmeasured(head, base, options.limits)?
     };
     let remaining = observation.work.remaining_units();
-    let files: BTreeMap<String, (ChangedFileKind, Counts)> = changed
+    let files: ObservedRows = changed
         .files()
         .iter()
         .map(|file| {
@@ -203,22 +258,20 @@ fn numstat_oracle(
     rows
 }
 
-fn counts_only(map: BTreeMap<String, (ChangedFileKind, Counts)>) -> BTreeMap<String, Counts> {
+fn counts_only(map: ObservedRows) -> BTreeMap<String, Counts> {
     map.into_iter()
         .map(|(path, (_, counts))| (path, counts))
         .collect()
 }
 
-fn shapes_only(
-    map: &BTreeMap<String, (ChangedFileKind, Counts)>,
-) -> BTreeMap<String, ChangedFileKind> {
+fn shapes_only(map: &ObservedRows) -> BTreeMap<String, ChangedFileKind> {
     map.iter()
         .map(|(path, (kind, _))| (path.clone(), *kind))
         .collect()
 }
 
 struct ObservedBudgets {
-    rows: BTreeMap<String, (ChangedFileKind, Counts)>,
+    rows: ObservedRows,
     work_remaining: Option<usize>,
     read_remaining: usize,
     memory_remaining: usize,
@@ -228,31 +281,27 @@ fn observed_with_budgets(
     root: &Path,
     base: &str,
     head: &str,
-    read_bytes: usize,
-    memory_bytes: usize,
-    work_units: usize,
-    limits: ChangedFileLimits,
-    measured: bool,
+    options: ObserveOptions,
 ) -> Result<ObservedBudgets, ChangedFilesError> {
     let interrupted = AtomicBool::new(false);
-    let memory = MemoryBudget::new(memory_bytes);
+    let memory = MemoryBudget::new(options.memory_bytes);
     let mut observation = Observation::open(
         root,
         Instant::now() + Duration::from_secs(60),
         &interrupted,
-        read_bytes,
-        work_units,
+        options.read_bytes,
+        options.work_units,
         &memory,
     )
     .unwrap();
     let head = exact_oid(head.as_bytes()).unwrap();
     let base = exact_oid(base.as_bytes()).unwrap();
-    let changed = if measured {
-        observation.observe_changed_files(head, base, limits)?
+    let changed = if options.measured {
+        observation.observe_changed_files(head, base, options.limits)?
     } else {
-        observation.observe_changed_files_unmeasured(head, base, limits)?
+        observation.observe_changed_files_unmeasured(head, base, options.limits)?
     };
-    let rows: BTreeMap<String, (ChangedFileKind, Counts)> = changed
+    let rows: ObservedRows = changed
         .files()
         .iter()
         .map(|file| {
@@ -294,7 +343,7 @@ fn measurable_pair_repo() -> (tempfile::TempDir, PathBuf, String, String) {
     (dir, root, base, head)
 }
 
-fn rows_from(changed: &super::ChangedFiles<'_>) -> BTreeMap<String, (ChangedFileKind, Counts)> {
+fn rows_from(changed: &super::ChangedFiles<'_>) -> ObservedRows {
     changed
         .files()
         .iter()
@@ -545,6 +594,7 @@ fn changed_file_line_counts_match_git_numstat_for_text() {
     let head = head_hex(&root);
 
     let expected = numstat_oracle(&root, &base, &head, "--no-renames");
+    let _hook = OptionalStatsHook::pinned();
     let actual =
         counts_only(observed(&root, &base, &head, 4 * 1024 * 1024, 10 * 1024 * 1024).unwrap());
     assert_eq!(actual, expected);
@@ -621,6 +671,7 @@ fn changed_file_binary_rows_match_git_numstat() {
     let head = head_hex(&root);
 
     let expected = numstat_oracle(&root, &base, &head, "--no-renames");
+    let _hook = OptionalStatsHook::pinned();
     let actual =
         counts_only(observed(&root, &base, &head, 4 * 1024 * 1024, 10 * 1024 * 1024).unwrap());
     assert_eq!(actual, expected);
@@ -806,6 +857,7 @@ fn changed_file_pair_over_the_diff_byte_cap_is_unmeasured_but_projected() {
     git(&root, &["commit", "--quiet", "-m", "head"]);
     let head = head_hex(&root);
 
+    let _hook = OptionalStatsHook::pinned();
     let rows = observed(&root, &base, &head, 32 * 1024 * 1024, 256 * 1024 * 1024).unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(
@@ -868,6 +920,7 @@ fn changed_file_pair_at_and_over_the_line_cap() {
     git(&root, &["commit", "--quiet", "-m", "head"]);
     let head = head_hex(&root);
 
+    let _hook = OptionalStatsHook::pinned();
     let rows = observed(&root, &base, &head, 32 * 1024 * 1024, 256 * 1024 * 1024).unwrap();
     let expected = numstat_oracle(&root, &base, &head, "--no-renames");
     let at_cap = rows["lines/at_cap.txt"];
@@ -1062,7 +1115,7 @@ fn low_remaining_work_still_measures_inline_added_without_spending_shared_work()
             },
         )
         .unwrap();
-    let rows: BTreeMap<String, (ChangedFileKind, Counts)> = changed
+    let rows: ObservedRows = changed
         .files()
         .iter()
         .map(|file| {
@@ -1139,6 +1192,7 @@ fn oversized_text_pairs_leave_later_rows_measured() {
     git(&root, &["commit", "--quiet", "-m", "head"]);
     let head = head_hex(&root);
 
+    let _hook = OptionalStatsHook::pinned();
     let rows = observed(&root, &base, &head, 32 * 1024 * 1024, 256 * 1024 * 1024).unwrap();
     assert_eq!(
         rows["a.txt"],
@@ -1207,6 +1261,7 @@ fn rows_beyond_the_path_bytes_limit_are_not_measured() {
     git(&root, &["commit", "--quiet", "-m", "head"]);
     let head = head_hex(&root);
 
+    let _hook = OptionalStatsHook::pinned();
     let rows = observed_with(
         &root,
         &base,
@@ -1221,6 +1276,51 @@ fn rows_beyond_the_path_bytes_limit_are_not_measured() {
     )
     .unwrap();
     assert!(rows.is_empty());
+    assert_eq!(super::optional_stats_test_hook::queued_candidates(), 0);
+    assert_eq!(super::optional_stats_test_hook::inline_measured(), 0);
+}
+
+#[test]
+fn unprojectable_large_paths_do_not_consume_the_measurement_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    write_bytes(&root, "base.txt", b"base\n");
+    git(&root, &["add", "--", "base.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    let large = vec![b'a'; 2 * 1024 * 1024];
+    for index in 0..9 {
+        write_bytes(&root, &format!("bad path/{index}.bin"), &large);
+    }
+    write_bytes(&root, "zz_added.txt", b"one\ntwo\n");
+    git(&root, &["add", "--", "bad path", "zz_added.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let _hook = OptionalStatsHook::pinned();
+    let rows = observed_with(
+        &root,
+        &base,
+        &head,
+        32 * 1024 * 1024,
+        32 * 1024 * 1024,
+        256 * 1024 * 1024,
+        ChangedFileLimits {
+            rows: 100,
+            path_bytes: 100 * 1024,
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows["zz_added.txt"],
+        (ChangedFileKind::Added, (Some(2), Some(0), Some(false)))
+    );
+    assert_eq!(super::optional_stats_test_hook::queued_candidates(), 0);
+    assert_eq!(super::optional_stats_test_hook::inline_measured(), 1);
 }
 
 #[test]
@@ -1251,11 +1351,7 @@ fn added_large_files_succeed_without_stats_spending_shared_work() {
         &root,
         &base,
         &head,
-        32 * 1024 * 1024,
-        32 * 1024 * 1024,
-        HUGE_WORK,
-        limits,
-        false,
+        ObserveOptions::new(32 * 1024 * 1024, 32 * 1024 * 1024, HUGE_WORK, limits, false),
     )
     .unwrap();
     let baseline_spent = HUGE_WORK - baseline_remaining.unwrap();
@@ -1264,22 +1360,20 @@ fn added_large_files_succeed_without_stats_spending_shared_work() {
         &root,
         &base,
         &head,
-        32 * 1024 * 1024,
-        32 * 1024 * 1024,
-        work_units,
-        limits,
-        false,
+        ObserveOptions::new(
+            32 * 1024 * 1024,
+            32 * 1024 * 1024,
+            work_units,
+            limits,
+            false,
+        ),
     )
     .unwrap();
     let (measured_rows, measured_remaining) = observed_with_work(
         &root,
         &base,
         &head,
-        32 * 1024 * 1024,
-        32 * 1024 * 1024,
-        work_units,
-        limits,
-        true,
+        ObserveOptions::new(32 * 1024 * 1024, 32 * 1024 * 1024, work_units, limits, true),
     )
     .unwrap();
     assert_eq!(measured_remaining, unmeasured_remaining);
@@ -1309,26 +1403,19 @@ fn measurement_preserves_shared_budgets_for_measurable_pairs() {
     let read_bytes = 4 * 1024 * 1024;
     let memory_bytes = 16 * 1024 * 1024;
     let work_units = 32 * 1024 * 1024;
+    let _hook = OptionalStatsHook::pinned();
     let measured = observed_with_budgets(
         &root,
         &base,
         &head,
-        read_bytes,
-        memory_bytes,
-        work_units,
-        limits,
-        true,
+        ObserveOptions::new(read_bytes, memory_bytes, work_units, limits, true),
     )
     .unwrap();
     let unmeasured = observed_with_budgets(
         &root,
         &base,
         &head,
-        read_bytes,
-        memory_bytes,
-        work_units,
-        limits,
-        false,
+        ObserveOptions::new(read_bytes, memory_bytes, work_units, limits, false),
     )
     .unwrap();
     assert_eq!(shapes_only(&measured.rows), shapes_only(&unmeasured.rows));
@@ -1375,11 +1462,13 @@ fn expired_or_nearly_expired_deadline_skips_optional_pairs_without_error() {
         &root,
         &base,
         &head,
-        4 * 1024 * 1024,
-        16 * 1024 * 1024,
-        32 * 1024 * 1024,
-        limits,
-        false,
+        ObserveOptions::new(
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            limits,
+            false,
+        ),
     )
     .unwrap();
     let interrupted = AtomicBool::new(false);
@@ -1387,6 +1476,7 @@ fn expired_or_nearly_expired_deadline_skips_optional_pairs_without_error() {
     let deadline = Instant::now() + Duration::from_secs(60);
     let head = exact_oid(head.as_bytes()).unwrap();
     let base = exact_oid(base.as_bytes()).unwrap();
+    let _hook = OptionalStatsHook::pinned();
     for clock in [
         deadline + Duration::from_secs(1),
         deadline - Duration::from_millis(500),
@@ -1400,9 +1490,8 @@ fn expired_or_nearly_expired_deadline_skips_optional_pairs_without_error() {
             &memory,
         )
         .unwrap();
-        super::optional_stats_test_hook::set_now(Some(clock));
+        super::optional_stats_test_hook::set_clock(Some(clock), Duration::ZERO);
         let result = observation.observe_changed_files(head, base, limits);
-        super::optional_stats_test_hook::set_now(None);
         let changed = result.unwrap();
         let rows = rows_from(&changed);
         assert_eq!(shapes_only(&rows), shapes_only(&reference.rows));
@@ -1437,9 +1526,8 @@ fn injected_optional_stats_failure_leaves_pairs_unmeasured_and_observation_ok() 
     .unwrap();
     let head = exact_oid(head.as_bytes()).unwrap();
     let base = exact_oid(base.as_bytes()).unwrap();
-    super::optional_stats_test_hook::set_fail(true);
+    let _hook = OptionalStatsHook::failing();
     let result = observation.observe_changed_files(head, base, limits);
-    super::optional_stats_test_hook::set_fail(false);
     let changed = result.unwrap();
     let rows = rows_from(&changed);
     assert_eq!(
@@ -1477,6 +1565,7 @@ fn empty_to_text_and_text_to_empty_pairs_match_git_numstat() {
     let head = head_hex(&root);
 
     let expected = numstat_oracle(&root, &base, &head, "--no-renames");
+    let _hook = OptionalStatsHook::pinned();
     let actual = observed(&root, &base, &head, 4 * 1024 * 1024, 10 * 1024 * 1024).unwrap();
     assert_eq!(counts_only(actual.clone()), expected);
     assert_eq!(
@@ -1487,4 +1576,73 @@ fn empty_to_text_and_text_to_empty_pairs_match_git_numstat() {
         actual["text_to_empty.txt"],
         (ChangedFileKind::Modified, (Some(0), Some(3), Some(false)))
     );
+}
+
+#[test]
+fn optional_stats_slice_expiry_leaves_remaining_pairs_unmeasured_with_ok_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    write_bytes(&root, "a.txt", b"one\ntwo\n");
+    write_bytes(&root, "b.txt", b"x\ny\nz\n");
+    write_bytes(&root, "c.txt", b"c1\nc2\n");
+    git(&root, &["add", "--", "a.txt", "b.txt", "c.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    write_bytes(&root, "a.txt", b"one\nTWO\nthree\n");
+    write_bytes(&root, "b.txt", b"x\ny\nz\nw\n");
+    write_bytes(&root, "c.txt", b"c1\nC2\n");
+    git(&root, &["add", "--", "a.txt", "b.txt", "c.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+    let expected = numstat_oracle(&root, &base, &head, "--no-renames");
+
+    let _hook = OptionalStatsHook::pinned();
+    super::optional_stats_test_hook::set_slice(None);
+    super::optional_stats_test_hook::set_clock(
+        Some(Instant::now() + Duration::from_secs(50)),
+        Duration::from_millis(40),
+    );
+    let rows = observed(&root, &base, &head, 4 * 1024 * 1024, 10 * 1024 * 1024).unwrap();
+    assert_eq!(rows["a.txt"].1, expected["a.txt"]);
+    assert_eq!(rows["b.txt"].1, expected["b.txt"]);
+    assert_eq!(
+        rows["c.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+}
+
+#[test]
+fn packed_modified_pairs_are_measured_with_counts_matching_git_numstat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    write_bytes(&root, "text/keep.txt", b"a\nb\nc\nd\n");
+    write_bytes(&root, "text/other.txt", b"one\ntwo\nthree\n");
+    git(&root, &["add", "--", "text"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    write_bytes(&root, "text/keep.txt", b"a\nB\nc\nd\ne\n");
+    write_bytes(&root, "text/other.txt", b"one\n2\nthree\nfour\nfive\n");
+    git(&root, &["add", "--", "text"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let old_id = git(&root, &["rev-parse", &format!("{base}:text/keep.txt")]);
+    let new_id = git(&root, &["rev-parse", &format!("{head}:text/keep.txt")]);
+    git(&root, &["repack", "-a", "-d", "--quiet"]);
+    git(&root, &["prune-packed"]);
+    assert!(!loose_object_path(&root, &old_id).exists());
+    assert!(!loose_object_path(&root, &new_id).exists());
+
+    let expected = numstat_oracle(&root, &base, &head, "--no-renames");
+    let _hook = OptionalStatsHook::pinned();
+    let actual =
+        counts_only(observed(&root, &base, &head, 4 * 1024 * 1024, 10 * 1024 * 1024).unwrap());
+    assert_eq!(actual, expected);
+    assert_eq!(actual["text/keep.txt"], (Some(2), Some(1), Some(false)));
 }

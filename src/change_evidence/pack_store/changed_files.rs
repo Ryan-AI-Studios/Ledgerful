@@ -7,6 +7,7 @@ use super::super::tree_index::{
 use super::{MAX_TRACKED_BLOB_BYTES, Observation, PackResult, Reservation, ReservedBytes, Work};
 use gix::{ObjectId, objs::Kind};
 use std::cmp::Ordering;
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::{Duration, Instant};
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -173,7 +174,7 @@ impl<'a> Observation<'a> {
         let mut gate = ProjectionGate::new(limits);
         for entry in &changes {
             let Some(change) = entry else { continue };
-            let slot = if measurement.enabled {
+            let slot = if measurement.enabled && !gate.is_limited() {
                 let (admitted, bytes) = change_projection(*change);
                 if admitted { gate.admit(bytes) } else { None }
             } else {
@@ -193,7 +194,11 @@ impl<'a> Observation<'a> {
             &mut self.work,
         ))?;
         if measurement.enabled {
-            self.measure_optional_pairs(&measurement.candidates, &mut measurement.rows);
+            self.measure_optional_pairs(
+                &measurement.candidates,
+                &mut measurement.rows,
+                &mut measurement.budget,
+            );
             for (file, measured) in files.files.iter_mut().zip(measurement.rows.iter()) {
                 file.additions = measured.additions();
                 file.deletions = measured.deletions();
@@ -210,6 +215,7 @@ impl<'a> Observation<'a> {
         measurement: &mut Measurement,
     ) -> DiffResult<()> {
         let content_changed = matches!(change, Change::Modified(old, new) if old.id != new.id);
+        let measure_slot = measurement.enabled && slot.is_some();
         let mut old_len = 0usize;
         let mut old_binary = false;
         if let Change::Deleted(old_file)
@@ -222,7 +228,9 @@ impl<'a> Observation<'a> {
             )?;
             let bytes = old.as_ref();
             old_len = bytes.len();
-            old_binary = line_stats::is_binary(bytes);
+            if measure_slot {
+                old_binary = line_stats::is_binary(bytes);
+            }
             match change {
                 Change::Deleted(_) => {
                     let charge = if old_binary {
@@ -251,7 +259,7 @@ impl<'a> Observation<'a> {
                 )?;
                 let bytes = new.as_ref();
                 let new_len = bytes.len();
-                let new_binary = line_stats::is_binary(bytes);
+                let new_binary = measure_slot && line_stats::is_binary(bytes);
                 let charge = if new_binary {
                     new_len.min(BINARY_PROBE_BYTES)
                 } else {
@@ -266,12 +274,12 @@ impl<'a> Observation<'a> {
                 )?;
                 let bytes = new.as_ref();
                 let new_len = bytes.len();
-                let new_binary = line_stats::is_binary(bytes);
-                if measurement.enabled {
+                if measure_slot {
+                    let new_binary = line_stats::is_binary(bytes);
                     if old_binary || new_binary {
                         let charge =
                             old_len.min(BINARY_PROBE_BYTES) + new_len.min(BINARY_PROBE_BYTES);
-                        measurement.inline(slot, charge, || LineStats::binary());
+                        measurement.inline(slot, charge, LineStats::binary);
                     } else if old_len.saturating_add(new_len) <= STATS_PAIR_BYTES {
                         measurement.record_candidate(slot, source.id, file.id, old_len, new_len);
                     }
@@ -286,14 +294,16 @@ impl<'a> Observation<'a> {
         &self,
         candidates: &[Option<PairCandidate>; MAX_ROWS],
         stats: &mut [LineStats; MAX_ROWS],
+        budget: &mut StatsBudget,
     ) {
-        let _ = self.run_optional_stats_pass(candidates, stats);
+        let _ = self.run_optional_stats_pass(candidates, stats, budget);
     }
 
     fn run_optional_stats_pass(
         &self,
         candidates: &[Option<PairCandidate>; MAX_ROWS],
         stats: &mut [LineStats; MAX_ROWS],
+        budget: &mut StatsBudget,
     ) -> PackResult<()> {
         #[cfg(all(test, any(windows, target_os = "linux")))]
         {
@@ -310,17 +320,26 @@ impl<'a> Observation<'a> {
             return Ok(());
         }
         let started = now;
+        let slice = optional_stats_slice();
+        let slice_deadline = started
+            .checked_add(slice)
+            .map_or(deadline, |limit| limit.min(deadline));
         let interrupted = self.work.interrupted();
         let memory = self.work.memory_budget();
-        let mut work = Work::new(deadline, interrupted, OPTIONAL_STATS_WORK_UNITS, memory);
-        let mut io = ReadBudget::new(STATS_TOTAL_BYTES, deadline, interrupted);
-        let mut budget = StatsBudget::new(MAX_ROWS);
-        // The pass owns its local work, read budget and stats budget; no
-        // shared observation counter or cache is mutated.
+        let mut work = Work::new(
+            slice_deadline,
+            interrupted,
+            OPTIONAL_STATS_WORK_UNITS,
+            memory,
+        );
+        let mut io = ReadBudget::new(STATS_TOTAL_BYTES, slice_deadline, interrupted);
+        // The pass owns its local work and read budget; the stats budget is
+        // shared with inline rows, and no observation counter is mutated.
         for candidate in candidates.iter().flatten() {
             let current = optional_stats_now();
-            if current >= deadline
-                || current.saturating_duration_since(started) >= OPTIONAL_STATS_SLICE
+            if interrupted.load(AtomicOrdering::Acquire)
+                || work.is_exhausted()
+                || current >= slice_deadline
             {
                 break;
             }
@@ -331,7 +350,8 @@ impl<'a> Observation<'a> {
             if self.work.memory_remaining() < total {
                 continue;
             }
-            let Some(measured) = self.measure_optional_pair(candidate, &mut work, &mut io, started)
+            let Some(measured) =
+                self.measure_optional_pair(candidate, &mut work, &mut io, slice_deadline)
             else {
                 continue;
             };
@@ -350,14 +370,14 @@ impl<'a> Observation<'a> {
         candidate: &PairCandidate,
         work: &mut Work<'a>,
         io: &mut ReadBudget<'_>,
-        started: Instant,
+        slice_deadline: Instant,
     ) -> Option<LineStats> {
         let old = self.optional_object(candidate.old, work, io).ok()?;
-        if optional_stats_now().saturating_duration_since(started) >= OPTIONAL_STATS_SLICE {
+        if optional_stats_now() >= slice_deadline {
             return None;
         }
         let new = self.optional_object(candidate.new, work, io).ok()?;
-        if optional_stats_now().saturating_duration_since(started) >= OPTIONAL_STATS_SLICE {
+        if optional_stats_now() >= slice_deadline {
             return None;
         }
         let old_bytes = old.as_ref();
@@ -369,10 +389,6 @@ impl<'a> Observation<'a> {
             return None;
         }
         let lines = line_stats::pair_lines(old_bytes, new_bytes)?;
-        let estimate = lines.estimate()?;
-        if self.work.memory_remaining() < estimate {
-            return None;
-        }
         match line_stats::modified(old_bytes, new_bytes, lines, work) {
             Ok(measured) if measured != LineStats::UNMEASURED => Some(measured),
             _ => None,
@@ -434,6 +450,8 @@ impl Measurement {
         let measured = stats();
         if let Some(row) = self.rows.get_mut(slot) {
             *row = measured;
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            optional_stats_test_hook::record_inline_measured();
         }
     }
 
@@ -460,6 +478,8 @@ impl Measurement {
                 old_len,
                 new_len,
             });
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            optional_stats_test_hook::record_queued_candidate();
         }
     }
 }
@@ -733,20 +753,42 @@ fn project<'a>(
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod optional_stats_test_hook {
     use std::cell::Cell;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     thread_local! {
         static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+        static CLOCK_STEP: Cell<Duration> = const { Cell::new(Duration::ZERO) };
         static FAIL: Cell<bool> = const { Cell::new(false) };
+        static SLICE: Cell<Option<Duration>> = const { Cell::new(None) };
+        static QUEUED_CANDIDATES: Cell<usize> = const { Cell::new(0) };
+        static INLINE_MEASURED: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub(super) fn set_now(now: Option<Instant>) {
+    pub(super) fn reset() {
+        NOW.with(|slot| slot.set(None));
+        CLOCK_STEP.with(|slot| slot.set(Duration::ZERO));
+        FAIL.with(|slot| slot.set(false));
+        SLICE.with(|slot| slot.set(None));
+        QUEUED_CANDIDATES.with(|slot| slot.set(0));
+        INLINE_MEASURED.with(|slot| slot.set(0));
+    }
+
+    pub(super) fn set_clock(now: Option<Instant>, step: Duration) {
         NOW.with(|slot| slot.set(now));
+        CLOCK_STEP.with(|slot| slot.set(step));
     }
 
     pub(super) fn now() -> Instant {
         NOW.with(|slot| match slot.get() {
-            Some(now) => now,
+            Some(now) => {
+                let step = CLOCK_STEP.with(|step| step.get());
+                if !step.is_zero()
+                    && let Some(next) = now.checked_add(step)
+                {
+                    slot.set(Some(next));
+                }
+                now
+            }
             None => Instant::now(),
         })
     }
@@ -758,6 +800,30 @@ mod optional_stats_test_hook {
     pub(super) fn fail() -> bool {
         FAIL.with(|slot| slot.get())
     }
+
+    pub(super) fn set_slice(slice: Option<Duration>) {
+        SLICE.with(|slot| slot.set(slice));
+    }
+
+    pub(super) fn slice() -> Option<Duration> {
+        SLICE.with(|slot| slot.get())
+    }
+
+    pub(super) fn record_queued_candidate() {
+        QUEUED_CANDIDATES.with(|slot| slot.set(slot.get().saturating_add(1)));
+    }
+
+    pub(super) fn queued_candidates() -> usize {
+        QUEUED_CANDIDATES.with(|slot| slot.get())
+    }
+
+    pub(super) fn record_inline_measured() {
+        INLINE_MEASURED.with(|slot| slot.set(slot.get().saturating_add(1)));
+    }
+
+    pub(super) fn inline_measured() -> usize {
+        INLINE_MEASURED.with(|slot| slot.get())
+    }
 }
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -768,4 +834,14 @@ fn optional_stats_now() -> Instant {
 #[cfg(not(all(test, any(windows, target_os = "linux"))))]
 fn optional_stats_now() -> Instant {
     Instant::now()
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+fn optional_stats_slice() -> Duration {
+    optional_stats_test_hook::slice().unwrap_or(OPTIONAL_STATS_SLICE)
+}
+
+#[cfg(not(all(test, any(windows, target_os = "linux"))))]
+fn optional_stats_slice() -> Duration {
+    OPTIONAL_STATS_SLICE
 }
