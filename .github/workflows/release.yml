@@ -686,13 +686,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          owner="${{ github.repository_owner }}"
-          # Binary provenance + SBOM attestation for each release archive + MCP package.
-          # gh attestation verify checks all attestation types by default (provenance + SBOM).
+          source_sha="$(git rev-parse HEAD)"
+          verify_args=(
+            --repo "$GITHUB_REPOSITORY"
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+            --source-ref "$GITHUB_REF"
+            --source-digest "$source_sha"
+          )
           for bin in dist/*.tar.gz dist/*.zip dist/*.tgz; do
             [ -f "$bin" ] || continue
-            gh attestation verify "$bin" --owner "$owner"
+            gh attestation verify "$bin" "${verify_args[@]}" --predicate-type https://slsa.dev/provenance/v1
+            gh attestation verify "$bin" "${verify_args[@]}" --predicate-type https://cyclonedx.org/bom
           done
       - name: Verify GitHub attestations (private repo fallback)
         if: github.event.repository.visibility != 'public' && github.event.repository.visibility != 'internal'
