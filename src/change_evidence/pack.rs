@@ -27,6 +27,11 @@ const MAX_MEMORY: usize = 48 * 1024 * 1024;
 const HASH_BYTES: usize = 20;
 const CHUNK: usize = 4_096;
 
+#[derive(Clone, Copy)]
+pub(crate) struct WorkSnapshot {
+    remaining: Option<usize>,
+}
+
 pub(crate) struct Work<'a> {
     deadline: Instant,
     interrupt: &'a AtomicBool,
@@ -49,9 +54,36 @@ impl<'a> Work<'a> {
         }
     }
 
-    fn memory_remaining(&self) -> usize {
+    pub(crate) fn memory_remaining(&self) -> usize {
         let held = self.memory.limit() - self.memory.remaining();
         self.memory.limit().min(MAX_MEMORY).saturating_sub(held)
+    }
+
+    /// Capture only the remaining counter for a speculative fetch. Restoring a
+    /// snapshot taken after work was exhausted keeps it exhausted, and neither
+    /// operation can change the deadline or interrupt flag.
+    pub(crate) fn snapshot(&self) -> WorkSnapshot {
+        WorkSnapshot {
+            remaining: self.remaining,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: WorkSnapshot) {
+        self.remaining = snapshot.remaining;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_units(&self) -> Option<usize> {
+        self.remaining
+    }
+
+    /// Observe deadline and interruption like `charge`, but only compare the
+    /// remaining counter. Optional stats must not reduce the shared work budget.
+    pub(crate) fn has_optional_work(&self, amount: usize) -> PackResult<bool> {
+        if self.interrupt.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+            return Err("deadline");
+        }
+        Ok(self.remaining.is_some_and(|remaining| remaining >= amount))
     }
 
     pub(super) fn memory_budget(&self) -> &'a MemoryBudget {
@@ -98,20 +130,6 @@ impl<'a> Work<'a> {
             .remaining
             .and_then(|remaining| remaining.checked_sub(amount));
         self.remaining.map(|_| ()).ok_or("work-cap")
-    }
-
-    pub(crate) fn try_charge(&mut self, amount: usize) -> PackResult<bool> {
-        if self.interrupt.load(Ordering::Acquire) || Instant::now() >= self.deadline {
-            return Err("deadline");
-        }
-        let Some(remaining) = self
-            .remaining
-            .and_then(|remaining| remaining.checked_sub(amount))
-        else {
-            return Ok(false);
-        };
-        self.remaining = Some(remaining);
-        Ok(true)
     }
 
     #[cfg(target_os = "linux")]
@@ -618,20 +636,48 @@ mod tests {
     }
 
     #[test]
-    fn try_charge_refuses_exhaustion_without_poisoning_work() {
+    fn optional_work_check_observes_deadline_without_reducing_remaining() {
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let memory = MemoryBudget::new(8);
+        let work = Work::new(deadline, &cancelled, 10, &memory);
+        assert_eq!(work.has_optional_work(11), Ok(false));
+        assert_eq!(work.remaining_units(), Some(10));
+        assert_eq!(work.has_optional_work(10), Ok(true));
+        assert_eq!(work.remaining_units(), Some(10));
+        let mut poisoned = Work::new(deadline, &cancelled, 10, &memory);
+        assert_eq!(poisoned.charge(11), Err("work-cap"));
+        assert_eq!(poisoned.has_optional_work(0), Ok(false));
+        assert_eq!(poisoned.remaining_units(), None);
+        let expired_cancelled = AtomicBool::new(false);
+        let expired = Work::new(Instant::now(), &expired_cancelled, 10, &memory);
+        assert_eq!(expired.has_optional_work(1), Err("deadline"));
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(work.has_optional_work(1), Err("deadline"));
+    }
+
+    #[test]
+    fn snapshot_restores_counter_without_unpoisoning_or_extending_deadline() {
         let cancelled = AtomicBool::new(false);
         let deadline = Instant::now() + Duration::from_secs(3);
         let memory = MemoryBudget::new(8);
         let mut work = Work::new(deadline, &cancelled, 10, &memory);
-        assert_eq!(work.try_charge(11), Ok(false));
-        assert_eq!(work.try_charge(6), Ok(true));
-        assert_eq!(work.try_charge(5), Ok(false));
-        assert_eq!(work.charge(4), Ok(()));
+        let snapshot = work.snapshot();
+        assert_eq!(work.charge(11), Err("work-cap"));
+        work.restore(snapshot);
+        assert_eq!(work.charge(10), Ok(()));
         assert_eq!(work.charge(1), Err("work-cap"));
 
-        let mut work = Work::new(deadline, &cancelled, 5, &memory);
-        cancelled.store(true, Ordering::Release);
-        assert_eq!(work.try_charge(1), Err("deadline"));
+        let mut poisoned = Work::new(deadline, &cancelled, 10, &memory);
+        assert_eq!(poisoned.charge(11), Err("work-cap"));
+        let poisoned_snapshot = poisoned.snapshot();
+        poisoned.restore(poisoned_snapshot);
+        assert_eq!(poisoned.charge(0), Err("work-cap"));
+
+        let mut expired = Work::new(Instant::now(), &cancelled, 10, &memory);
+        let expired_snapshot = expired.snapshot();
+        expired.restore(expired_snapshot);
+        assert_eq!(expired.charge(0), Err("deadline"));
     }
 
     #[test]

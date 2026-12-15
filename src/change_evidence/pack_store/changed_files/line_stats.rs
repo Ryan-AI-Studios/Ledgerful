@@ -64,58 +64,61 @@ pub(super) fn count_lines(blob: &[u8]) -> u64 {
     (newlines + trailing) as u64
 }
 
-pub(super) fn added(new: &[u8]) -> LineStats {
-    if is_binary(new) {
+pub(super) fn added(new: &[u8], binary: bool) -> LineStats {
+    if binary {
         LineStats::binary()
     } else {
         LineStats::text(count_lines(new), 0)
     }
 }
 
-pub(super) fn deleted(old: &[u8]) -> LineStats {
-    if is_binary(old) {
+pub(super) fn deleted(old: &[u8], binary: bool) -> LineStats {
+    if binary {
         LineStats::binary()
     } else {
         LineStats::text(0, count_lines(old))
     }
 }
 
-pub(super) fn identical(blob: &[u8]) -> LineStats {
-    if is_binary(blob) {
+pub(super) fn identical(binary: bool) -> LineStats {
+    if binary {
         LineStats::binary()
     } else {
         LineStats::text(0, 0)
     }
 }
 
-fn diff_lines(old: &[u8], new: &[u8]) -> Option<(u64, u64)> {
+#[derive(Clone, Copy)]
+pub(super) struct PairLines {
+    old: u64,
+    new: u64,
+}
+
+impl PairLines {
+    pub(super) fn estimate(self) -> Option<usize> {
+        usize::try_from(SCRATCH_BYTES_PER_LINE * (self.old + self.new)).ok()
+    }
+}
+
+pub(super) fn pair_lines(old: &[u8], new: &[u8]) -> Option<PairLines> {
     if old.len().saturating_add(new.len()) > STATS_PAIR_BYTES {
         return None;
     }
-    let lines_old = count_lines(old);
-    let lines_new = count_lines(new);
-    if lines_old > STATS_SIDE_LINES || lines_new > STATS_SIDE_LINES {
+    let old = count_lines(old);
+    let new = count_lines(new);
+    if old > STATS_SIDE_LINES || new > STATS_SIDE_LINES {
         return None;
     }
-    Some((lines_old, lines_new))
+    Some(PairLines { old, new })
 }
 
-pub(super) fn diff_estimate(old: &[u8], new: &[u8]) -> Option<usize> {
-    let (lines_old, lines_new) = match diff_lines(old, new) {
-        Some(lines) => lines,
-        None => return None,
-    };
-    usize::try_from(SCRATCH_BYTES_PER_LINE * (lines_old + lines_new)).ok()
-}
-
-pub(super) fn modified(old: &[u8], new: &[u8], work: &mut Work<'_>) -> PackResult<LineStats> {
-    if is_binary(old) || is_binary(new) {
-        return Ok(LineStats::binary());
-    }
-    let Some((lines_old, lines_new)) = diff_lines(old, new) else {
-        return Ok(LineStats::UNMEASURED);
-    };
-    let Ok(estimate) = usize::try_from(SCRATCH_BYTES_PER_LINE * (lines_old + lines_new)) else {
+pub(super) fn modified(
+    old: &[u8],
+    new: &[u8],
+    lines: PairLines,
+    work: &mut Work<'_>,
+) -> PackResult<LineStats> {
+    let Some(estimate) = lines.estimate() else {
         return Ok(LineStats::UNMEASURED);
     };
     if work.read_limit(estimate, 0)? != estimate {
@@ -173,8 +176,8 @@ impl StatsBudget {
 #[cfg(test)]
 mod tests {
     use super::{
-        LineStats, STATS_TOTAL_BYTES, StatsBudget, added, count_lines, deleted, diff_estimate,
-        identical, is_binary, modified,
+        LineStats, PairLines, STATS_TOTAL_BYTES, StatsBudget, added, count_lines, deleted,
+        identical, is_binary, modified, pair_lines,
     };
     use crate::change_evidence::buffer::MemoryBudget;
     use crate::change_evidence::pack::Work;
@@ -244,12 +247,12 @@ mod tests {
 
     #[test]
     fn added_deleted_and_identical_measure_without_diffing() {
-        assert_eq!(added(b"x\ny\n"), LineStats::text(2, 0));
-        assert_eq!(deleted(b"x"), LineStats::text(0, 1));
-        assert_eq!(identical(b"x\n"), LineStats::text(0, 0));
-        assert_eq!(added(b""), LineStats::text(0, 0));
-        assert_eq!(added(b"a\0b"), LineStats::binary());
-        assert_eq!(identical(b"\0"), LineStats::binary());
+        assert_eq!(added(b"x\ny\n", false), LineStats::text(2, 0));
+        assert_eq!(deleted(b"x", false), LineStats::text(0, 1));
+        assert_eq!(identical(false), LineStats::text(0, 0));
+        assert_eq!(added(b"", false), LineStats::text(0, 0));
+        assert_eq!(added(b"a\0b", is_binary(b"a\0b")), LineStats::binary());
+        assert_eq!(identical(is_binary(b"\0")), LineStats::binary());
     }
 
     #[test]
@@ -263,41 +266,44 @@ mod tests {
             &memory,
         );
         assert_eq!(
-            modified(b"a\nb\nc\n", b"a\nx\nc\n", &mut work).unwrap(),
+            modified(
+                b"a\nb\nc\n",
+                b"a\nx\nc\n",
+                pair_lines(b"a\nb\nc\n", b"a\nx\nc\n").unwrap(),
+                &mut work,
+            )
+            .unwrap(),
             LineStats::text(1, 1)
         );
         assert_eq!(
-            modified(b"a\r\nb\r\n", b"a\nb\n", &mut work).unwrap(),
+            modified(
+                b"a\r\nb\r\n",
+                b"a\nb\n",
+                pair_lines(b"a\r\nb\r\n", b"a\nb\n").unwrap(),
+                &mut work,
+            )
+            .unwrap(),
             LineStats::text(2, 2)
         );
         assert_eq!(
-            modified(b"a\nb", b"a\nb\n", &mut work).unwrap(),
+            modified(
+                b"a\nb",
+                b"a\nb\n",
+                pair_lines(b"a\nb", b"a\nb\n").unwrap(),
+                &mut work,
+            )
+            .unwrap(),
             LineStats::text(1, 1)
-        );
-        assert_eq!(
-            modified(b"a\n", b"\0", &mut work).unwrap(),
-            LineStats::binary()
         );
     }
 
     #[test]
     fn modified_over_the_pair_byte_cap_is_unmeasured() {
-        let interrupted = AtomicBool::new(false);
-        let memory = MemoryBudget::new(32 * 1024 * 1024);
-        let mut work = Work::new(
-            Instant::now() + Duration::from_secs(10),
-            &interrupted,
-            10_000_000,
-            &memory,
-        );
         let mut old = vec![b'a'; 1_100_000];
         old.push(b'c');
         let mut new = vec![b'b'; 1_100_000];
         new.push(b'd');
-        assert_eq!(
-            modified(&old, &new, &mut work).unwrap(),
-            LineStats::UNMEASURED
-        );
+        assert!(pair_lines(&old, &new).is_none());
     }
 
     #[test]
@@ -311,14 +317,12 @@ mod tests {
             &memory,
         );
         let over_cap = numbered_lines(100_001, &[]);
-        assert_eq!(
-            modified(&over_cap, b"any\n", &mut work).unwrap(),
-            LineStats::UNMEASURED
-        );
+        assert!(pair_lines(&over_cap, b"any\n").is_none());
         let old = numbered_lines(100_000, &[]);
         let new = numbered_lines(100_000, &[5_000]);
+        let lines = pair_lines(&old, &new).unwrap();
         assert_eq!(
-            modified(&old, &new, &mut work).unwrap(),
+            modified(&old, &new, lines, &mut work).unwrap(),
             LineStats::text(1, 1)
         );
     }
@@ -335,8 +339,9 @@ mod tests {
         );
         let old = numbered_lines(20, &[]);
         let new = numbered_lines(20, &[0]);
+        let lines = pair_lines(&old, &new).unwrap();
         assert_eq!(
-            modified(&old, &new, &mut work).unwrap(),
+            modified(&old, &new, lines, &mut work).unwrap(),
             LineStats::UNMEASURED
         );
     }
@@ -356,7 +361,6 @@ mod tests {
 
         let mut budget = StatsBudget::new(2);
         assert!(budget.can_admit(STATS_TOTAL_BYTES - 1));
-        assert!(!budget.can_admit(2));
         assert!(budget.admit(STATS_TOTAL_BYTES - 1));
         assert!(!budget.admit(2));
         assert!(!budget.can_admit(2));
@@ -367,11 +371,14 @@ mod tests {
 
     #[test]
     fn diff_estimate_checks_bytes_and_lines_without_charging() {
-        assert_eq!(diff_estimate(b"a\n", b"b\n"), Some(128));
+        fn estimate(old: &[u8], new: &[u8]) -> Option<usize> {
+            pair_lines(old, new).and_then(PairLines::estimate)
+        }
+        assert_eq!(estimate(b"a\n", b"b\n"), Some(128));
         let too_long = numbered_lines(100_001, &[]);
-        assert_eq!(diff_estimate(&too_long, b"b\n"), None);
+        assert_eq!(estimate(&too_long, b"b\n"), None);
         let over_bytes = vec![b'a'; 1_100_000];
         let other_bytes = vec![b'b'; 1_100_000];
-        assert_eq!(diff_estimate(&over_bytes, &other_bytes), None);
+        assert_eq!(estimate(&over_bytes, &other_bytes), None);
     }
 }

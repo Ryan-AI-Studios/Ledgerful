@@ -126,6 +126,48 @@ fn observed_with(
     Ok(files)
 }
 
+fn observed_with_work(
+    root: &Path,
+    base: &str,
+    head: &str,
+    read_bytes: usize,
+    memory_bytes: usize,
+    work_units: usize,
+    limits: ChangedFileLimits,
+    measured: bool,
+) -> Result<(BTreeMap<String, (ChangedFileKind, Counts)>, Option<usize>), ChangedFilesError> {
+    let interrupted = AtomicBool::new(false);
+    let memory = MemoryBudget::new(memory_bytes);
+    let mut observation = Observation::open(
+        root,
+        Instant::now() + Duration::from_secs(60),
+        &interrupted,
+        read_bytes,
+        work_units,
+        &memory,
+    )
+    .unwrap();
+    let head = exact_oid(head.as_bytes()).unwrap();
+    let base = exact_oid(base.as_bytes()).unwrap();
+    let changed = if measured {
+        observation.observe_changed_files(head, base, limits)?
+    } else {
+        observation.observe_changed_files_unmeasured(head, base, limits)?
+    };
+    let remaining = observation.work.remaining_units();
+    let files: BTreeMap<String, (ChangedFileKind, Counts)> = changed
+        .files()
+        .iter()
+        .map(|file| {
+            (
+                file.path().to_owned(),
+                (file.kind, (file.additions, file.deletions, file.is_binary)),
+            )
+        })
+        .collect();
+    Ok((files, remaining))
+}
+
 fn numstat_oracle(
     root: &Path,
     base: &str,
@@ -1081,4 +1123,144 @@ fn rows_beyond_the_path_bytes_limit_are_not_measured() {
     )
     .unwrap();
     assert!(rows.is_empty());
+}
+
+#[test]
+fn added_large_files_succeed_without_stats_spending_shared_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    write_bytes(&root, "base.txt", b"base\n");
+    git(&root, &["add", "--", "base.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    let six_mib = vec![b'a'; 6 * 1024 * 1024];
+    let four_mib = vec![b'b'; 4 * 1024 * 1024];
+    write_bytes(&root, "a.txt", &six_mib);
+    write_bytes(&root, "b.txt", &four_mib);
+    git(&root, &["add", "--", "a.txt", "b.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let limits = ChangedFileLimits {
+        rows: 100,
+        path_bytes: 100 * 1024,
+    };
+    const HUGE_WORK: usize = 256 * 1024 * 1024;
+    let (_, baseline_remaining) = observed_with_work(
+        &root,
+        &base,
+        &head,
+        32 * 1024 * 1024,
+        32 * 1024 * 1024,
+        HUGE_WORK,
+        limits,
+        false,
+    )
+    .unwrap();
+    let baseline_spent = HUGE_WORK - baseline_remaining.unwrap();
+    let work_units = baseline_spent + 4 * 1024 * 1024;
+    let (unmeasured_rows, unmeasured_remaining) = observed_with_work(
+        &root,
+        &base,
+        &head,
+        32 * 1024 * 1024,
+        32 * 1024 * 1024,
+        work_units,
+        limits,
+        false,
+    )
+    .unwrap();
+    let (measured_rows, measured_remaining) = observed_with_work(
+        &root,
+        &base,
+        &head,
+        32 * 1024 * 1024,
+        32 * 1024 * 1024,
+        work_units,
+        limits,
+        true,
+    )
+    .unwrap();
+    assert_eq!(measured_remaining, unmeasured_remaining);
+    assert_eq!(measured_remaining, Some(4 * 1024 * 1024));
+    assert_eq!(measured_rows, unmeasured_rows);
+    assert_eq!(
+        measured_rows["a.txt"],
+        (ChangedFileKind::Added, (Some(1), Some(0), Some(false)))
+    );
+    assert_eq!(
+        measured_rows["b.txt"],
+        (ChangedFileKind::Added, (Some(1), Some(0), Some(false)))
+    );
+}
+
+#[test]
+fn modified_pair_with_tight_memory_and_work_matches_unmeasured_remaining_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    let old = vec![b'a'; 2 * 1024 * 1024];
+    write_bytes(&root, "large.txt", &old);
+    git(&root, &["add", "--", "large.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    let new = vec![b'b'; 3 * 1024 * 1024];
+    write_bytes(&root, "large.txt", &new);
+    git(&root, &["add", "--", "large.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let limits = ChangedFileLimits {
+        rows: 100,
+        path_bytes: 100 * 1024,
+    };
+    const HUGE_WORK: usize = 256 * 1024 * 1024;
+    let read_bytes = 16 * 1024 * 1024;
+    let memory_bytes = 5 * 1024 * 1024;
+    let (_, baseline_remaining) = observed_with_work(
+        &root,
+        &base,
+        &head,
+        read_bytes,
+        memory_bytes,
+        HUGE_WORK,
+        limits,
+        false,
+    )
+    .unwrap();
+    let work_units = HUGE_WORK - baseline_remaining.unwrap();
+    let (unmeasured_rows, unmeasured_remaining) = observed_with_work(
+        &root,
+        &base,
+        &head,
+        read_bytes,
+        memory_bytes,
+        work_units,
+        limits,
+        false,
+    )
+    .unwrap();
+    let (measured_rows, measured_remaining) = observed_with_work(
+        &root,
+        &base,
+        &head,
+        read_bytes,
+        memory_bytes,
+        work_units,
+        limits,
+        true,
+    )
+    .unwrap();
+    assert_eq!(measured_remaining, unmeasured_remaining);
+    assert_eq!(measured_remaining, Some(0));
+    assert_eq!(measured_rows, unmeasured_rows);
+    assert_eq!(
+        measured_rows["large.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
 }

@@ -91,6 +91,12 @@ impl Identity {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReadBudgetSnapshot {
+    remaining: usize,
+    aggregate: Option<usize>,
+}
+
 pub(crate) struct ReadBudget<'a> {
     remaining: usize,
     aggregate: Option<&'a AtomicUsize>,
@@ -105,6 +111,22 @@ impl<'a> ReadBudget<'a> {
             aggregate: None,
             deadline,
             interrupted,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> ReadBudgetSnapshot {
+        ReadBudgetSnapshot {
+            remaining: self.remaining,
+            aggregate: self
+                .aggregate
+                .map(|aggregate| aggregate.load(Ordering::Relaxed)),
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: ReadBudgetSnapshot) {
+        self.remaining = snapshot.remaining;
+        if let (Some(aggregate), Some(value)) = (self.aggregate, snapshot.aggregate) {
+            aggregate.store(value, Ordering::Relaxed);
         }
     }
 
@@ -2922,6 +2944,21 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn read_budget_snapshot_restores_read_and_aggregate_counters() {
+        let interrupted = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let aggregate = AtomicUsize::new(100);
+        let mut budget = ReadBudget::new_shared(50, deadline, &interrupted, &aggregate);
+        let snapshot = budget.snapshot();
+        budget.remaining -= 7;
+        aggregate.store(80, Ordering::Relaxed);
+        budget.restore(snapshot);
+        assert_eq!(budget.remaining, 50);
+        assert_eq!(aggregate.load(Ordering::Relaxed), 100);
+        assert_eq!(budget.deadline, deadline);
     }
 
     #[test]
