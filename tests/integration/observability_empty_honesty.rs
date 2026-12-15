@@ -1,10 +1,7 @@
 //! 0215 — observability empty taxonomy honesty
 //! (`noMatches` / disk-without-ingest `noIndexedData` / `cleanDiff` / dirty).
 
-use serial_test::serial;
-
-use crate::common::{DirGuard, git_add_and_commit, git_add_and_commit_if_dirty, setup_git_repo};
-use ledgerful::commands::init::execute_init;
+use crate::common::{git_add_and_commit, git_add_and_commit_if_dirty, setup_git_repo};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,12 +56,15 @@ fn parse_json(stdout: &str) -> Value {
 
 /// DoD-1 / 0215-A6 / 0215-B: populated graph, no `observability/` → `noMatches`.
 #[test]
-#[serial(cwd)]
 fn test_engine_shaped_populated_graph_no_yaml_is_no_matches() {
     let tmp = new_git_repo();
     let root = tmp.path();
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    let root_str = root.to_str().expect("utf-8 temp path");
+    let (init_stdout, init_stderr, init_code) = run_cli(root, &["-C", root_str, "init"]);
+    assert_eq!(
+        init_code, 0,
+        "init failed stdout={init_stdout} stderr={init_stderr}"
+    );
 
     let (stdout, stderr, code) = run_cli(root, &["observability", "diff", "--json"]);
     assert_eq!(
@@ -156,12 +156,15 @@ fn test_engine_shaped_populated_graph_no_yaml_is_no_matches() {
 
 /// Coverage fill misses on SLO-only YAML (no Service) → 0215 `noIndexedData`.
 #[test]
-#[serial(cwd)]
 fn test_coverage_slo_only_without_ingest_is_no_indexed_data() {
     let tmp = new_git_repo();
     let root = tmp.path();
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    let root_str = root.to_str().expect("utf-8 temp path");
+    let (init_stdout, init_stderr, init_code) = run_cli(root, &["-C", root_str, "init"]);
+    assert_eq!(
+        init_code, 0,
+        "init failed stdout={init_stdout} stderr={init_stderr}"
+    );
     fs::create_dir_all(root.join("observability")).unwrap();
     fs::write(
         root.join("observability").join("slo.yaml"),
@@ -190,12 +193,15 @@ fn test_coverage_slo_only_without_ingest_is_no_indexed_data() {
 
 /// Diff fill misses on Service-only YAML (no SLO/metric) → 0215 `noIndexedData`.
 #[test]
-#[serial(cwd)]
 fn test_diff_service_only_without_ingest_is_no_indexed_data() {
     let tmp = new_git_repo();
     let root = tmp.path();
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    let root_str = root.to_str().expect("utf-8 temp path");
+    let (init_stdout, init_stderr, init_code) = run_cli(root, &["-C", root_str, "init"]);
+    assert_eq!(
+        init_code, 0,
+        "init failed stdout={init_stdout} stderr={init_stderr}"
+    );
     fs::create_dir_all(root.join("observability")).unwrap();
     fs::write(
         root.join("observability").join("svc.yaml"),
@@ -225,12 +231,15 @@ fn test_diff_service_only_without_ingest_is_no_indexed_data() {
 
 /// 0215-A4 / 0146: ingested + committed clean tree → `cleanDiff` + `indexedCount >= 1`.
 #[test]
-#[serial(cwd)]
 fn test_ingested_clean_tree_is_clean_diff() {
     let tmp = new_git_repo();
     let root = tmp.path();
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    let root_str = root.to_str().expect("utf-8 temp path");
+    let (init_stdout, init_stderr, init_code) = run_cli(root, &["-C", root_str, "init"]);
+    assert_eq!(
+        init_code, 0,
+        "init failed stdout={init_stdout} stderr={init_stderr}"
+    );
     git_add_and_commit_if_dirty(root, "commit init artifacts");
 
     copy_openslo_fixture(root);
@@ -304,12 +313,15 @@ fn test_ingested_clean_tree_is_clean_diff() {
 
 /// Dirty YAML (after commit-init): non-empty `changed`, no `emptyReason`.
 #[test]
-#[serial(cwd)]
 fn test_dirty_yaml_is_non_empty_changed() {
     let tmp = new_git_repo();
     let root = tmp.path();
-    let _guard = DirGuard::new(root);
-    execute_init(false, false).unwrap();
+    let root_str = root.to_str().expect("utf-8 temp path");
+    let (init_stdout, init_stderr, init_code) = run_cli(root, &["-C", root_str, "init"]);
+    assert_eq!(
+        init_code, 0,
+        "init failed stdout={init_stdout} stderr={init_stderr}"
+    );
     git_add_and_commit_if_dirty(root, "commit init artifacts");
 
     copy_openslo_fixture(root);
