@@ -11,6 +11,8 @@ mod tests;
 
 mod line_stats;
 
+use line_stats::{LineStats, STATS_PAIR_BYTES, StatsBudget};
+
 const MAX_ROWS: usize = 100;
 const MAX_PATH_BYTES: usize = 256 * 1024;
 
@@ -53,6 +55,10 @@ fn admitted_path<'a>(path: &'a ReservedBytes<'_>) -> &'a str {
 
 fn projectable_path(path: &[u8]) -> bool {
     std::str::from_utf8(path).is_ok_and(is_evidence_path)
+}
+
+fn held_bytes<'b>(held: &'b ReservedBytes<'_>) -> &'b [u8] {
+    held.as_ref()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -129,8 +135,18 @@ impl<'a> Observation<'a> {
             work_result(reserve_table(old.files() + new.files(), &mut self.work))?;
         let rewrites_unresolved = work_result(collect(&old, &new, &mut changes, &mut self.work))?;
         work_result(self.work.charge(changes.len()))?;
-        for change in changes.iter().flatten() {
-            self.verify_changed_objects(*change)?;
+        let (mut stats, _stats_table) =
+            work_result(reserve_table::<LineStats>(changes.len(), &mut self.work))?;
+        let mut budget = StatsBudget::new(limits.rows.min(MAX_ROWS));
+        for entry in &changes {
+            let measured = match entry {
+                Some(change) => {
+                    let measure = change_admitted(*change) && budget.take_row();
+                    self.verify_changed_objects(*change, measure.then_some(&mut budget))?
+                }
+                None => LineStats::UNMEASURED,
+            };
+            stats.push(measured);
         }
         checked(
             ChangedFileInput::PackInventory,
@@ -138,6 +154,7 @@ impl<'a> Observation<'a> {
         )?;
         work_result(project(
             &changes,
+            &stats,
             rewrites_unresolved,
             new.has_unsupported_checkout_path(),
             limits,
@@ -145,29 +162,72 @@ impl<'a> Observation<'a> {
         ))
     }
 
-    fn verify_changed_objects(&mut self, change: Change<'_>) -> DiffResult<()> {
-        if let Change::Deleted(old) | Change::Modified(old, _) | Change::Rewrite(old, _) = change {
-            checked(
-                ChangedFileInput::ParentFile,
-                self.object(old.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
-            )?;
-        }
-        match change {
-            Change::Added(new) => {
-                checked(
-                    ChangedFileInput::HeadFile,
-                    self.object(new.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
-                )?;
+    fn verify_changed_objects(
+        &mut self,
+        change: Change<'_>,
+        budget: Option<&mut StatsBudget>,
+    ) -> DiffResult<LineStats> {
+        let mut old = match change {
+            Change::Deleted(old) | Change::Modified(old, _) | Change::Rewrite(old, _) => {
+                Some(checked(
+                    ChangedFileInput::ParentFile,
+                    self.object(old.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
+                )?)
             }
-            Change::Modified(old, new) if old.id != new.id => {
-                checked(
-                    ChangedFileInput::HeadFile,
-                    self.object(new.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
-                )?;
-            }
-            _ => {}
+            Change::Added(_) => None,
+        };
+        let content_changed =
+            matches!(change, Change::Modified(source, file) if source.id != file.id);
+        let mut oversized = false;
+        if budget.is_none() {
+            // Not measuring: drop the old bytes now, exactly as today.
+            drop(old.take());
+        } else if content_changed
+            && old
+                .as_ref()
+                .is_some_and(|held| held_bytes(held).len() > STATS_PAIR_BYTES)
+        {
+            // The pair cannot fit the diff cap. Free the old blob before fetching the new one.
+            drop(old.take());
+            oversized = true;
         }
-        Ok(())
+        let new = match change {
+            Change::Added(file) => Some(checked(
+                ChangedFileInput::HeadFile,
+                self.object(file.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
+            )?),
+            Change::Modified(source, file) if source.id != file.id => Some(checked(
+                ChangedFileInput::HeadFile,
+                self.object(file.id, Kind::Blob, MAX_TRACKED_BLOB_BYTES),
+            )?),
+            _ => None,
+        };
+        let Some(budget) = budget else {
+            return Ok(LineStats::UNMEASURED);
+        };
+        if oversized {
+            return Ok(LineStats::UNMEASURED);
+        }
+        let old_len = old.as_ref().map_or(0, |held| held_bytes(held).len());
+        let new_len = new.as_ref().map_or(0, |held| held_bytes(held).len());
+        let total = old_len + new_len;
+        if !budget.admit(total) {
+            return Ok(LineStats::UNMEASURED);
+        }
+        work_result(self.work.charge(total))?;
+        let measured = match (change, old.as_ref(), new.as_ref()) {
+            (Change::Added(_), _, Some(new)) => line_stats::added(held_bytes(new)),
+            (Change::Deleted(_), Some(old), _) => line_stats::deleted(held_bytes(old)),
+            (Change::Rewrite(..), Some(old), _) => line_stats::identical(held_bytes(old)),
+            (Change::Modified(..), Some(old), None) => line_stats::identical(held_bytes(old)),
+            (Change::Modified(..), Some(old), Some(new)) => work_result(line_stats::modified(
+                held_bytes(old),
+                held_bytes(new),
+                &mut self.work,
+            ))?,
+            _ => LineStats::UNMEASURED,
+        };
+        Ok(measured)
     }
 }
 
@@ -305,8 +365,39 @@ fn unique_id(walk: &TreeIndexWalk<'_>, id: ObjectId, work: &mut Work<'_>) -> Pac
     Ok(count == 1)
 }
 
+fn parts(change: Change<'_>) -> (ChangedFileKind, TreeFile<'_>, Option<TreeFile<'_>>) {
+    match change {
+        Change::Added(file) => (ChangedFileKind::Added, file, None),
+        Change::Deleted(file) => (ChangedFileKind::Deleted, file, None),
+        Change::Modified(source, file) => (ChangedFileKind::Modified, file, Some(source)),
+        Change::Rewrite(source, file) => (ChangedFileKind::Rewrite, file, Some(source)),
+    }
+}
+
+fn rewrite_source<'tree>(
+    kind: ChangedFileKind,
+    prior: Option<TreeFile<'tree>>,
+) -> Option<&'tree [u8]> {
+    prior
+        .filter(|_| kind == ChangedFileKind::Rewrite)
+        .map(|file| file.path)
+}
+
+fn paths_admitted(file: TreeFile<'_>, prior: Option<TreeFile<'_>>, old: Option<&[u8]>) -> bool {
+    !(file.checkout_ambiguous
+        || prior.is_some_and(|source| source.checkout_ambiguous)
+        || !projectable_path(file.path)
+        || old.is_some_and(|path| !projectable_path(path)))
+}
+
+fn change_admitted(change: Change<'_>) -> bool {
+    let (kind, file, prior) = parts(change);
+    paths_admitted(file, prior, rewrite_source(kind, prior))
+}
+
 fn project<'a>(
     changes: &[Option<Change<'_>>],
+    stats: &[LineStats],
     rewrites_unresolved: bool,
     head_has_unsupported_checkout_path: bool,
     limits: ChangedFileLimits,
@@ -319,25 +410,15 @@ fn project<'a>(
     let (mut files, table) = reserve_table(row_limit, work)?;
     let mut projection_limited = false;
     let mut paths_omitted = false;
-    for change in changes.iter().flatten() {
+    for (index, entry) in changes.iter().enumerate() {
+        let Some(change) = entry else { continue };
         work.charge(1)?;
-        let (kind, file, prior) = match *change {
-            Change::Added(file) => (ChangedFileKind::Added, file, None),
-            Change::Deleted(file) => (ChangedFileKind::Deleted, file, None),
-            Change::Modified(source, file) => (ChangedFileKind::Modified, file, Some(source)),
-            Change::Rewrite(source, file) => (ChangedFileKind::Rewrite, file, Some(source)),
-        };
+        let (kind, file, prior) = parts(*change);
         let path = file.path;
-        let old = prior
-            .filter(|_| kind == ChangedFileKind::Rewrite)
-            .map(|f| f.path);
+        let old = rewrite_source(kind, prior);
         let bytes = path.len() + old.map_or(0, <[u8]>::len);
         work.charge(bytes)?;
-        if file.checkout_ambiguous
-            || prior.is_some_and(|f| f.checkout_ambiguous)
-            || !projectable_path(path)
-            || old.is_some_and(|path| !projectable_path(path))
-        {
+        if !paths_admitted(file, prior, old) {
             paths_omitted = true;
             continue;
         }
@@ -350,13 +431,14 @@ fn project<'a>(
             continue;
         };
         path_bytes = remaining;
+        let measured = stats.get(index).copied().unwrap_or(LineStats::UNMEASURED);
         files.push(ChangedFile {
             kind,
             path: copy_path(&[], path, work)?,
             old_path: old.map(|path| copy_path(&[], path, work)).transpose()?,
-            additions: None,
-            deletions: None,
-            is_binary: None,
+            additions: measured.additions(),
+            deletions: measured.deletions(),
+            is_binary: measured.binary_flag(),
         });
     }
     let completeness = if projection_limited || paths_omitted || rewrites_unresolved {
