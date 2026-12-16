@@ -9950,3 +9950,741 @@ fn go_full_pin_go_project_full_and_fallback_plans_are_two_whitespace_checks() {
         "(e): {plan:?}"
     );
 }
+
+// ---- 0694: red probe for the Go fast planner ----
+
+const GO_REMEDY: &str = "set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today)";
+
+fn go_refusal(trigger: &str) -> String {
+    pinned_refusal(&format!("{trigger}; {GO_REMEDY}"))
+}
+
+fn go_running_full(trigger: &str) -> String {
+    pinned_running_full(&format!("{trigger}; {GO_REMEDY}"))
+}
+
+fn go_no_test_trigger(list: &str) -> String {
+    format!(
+        "no Go test file found in package directory(ies) (a package needs a file named *_test.go): {list}"
+    )
+}
+
+fn go_change(path: &str) -> ChangedFile {
+    py_change(path, "Modified", None)
+}
+
+fn go_plan_with(
+    files: &[&str],
+    changes: Vec<ChangedFile>,
+    config: &crate::config::model::VerifyConfig,
+    allow_full_fallback: bool,
+) -> VerificationPlan {
+    let (_tmp, root) = go_fixture(files);
+    deno_plan_with_config(
+        &root,
+        changes,
+        &crate::platform::repository::RepositoryProfile::default(),
+        config,
+        allow_full_fallback,
+    )
+}
+
+fn go_plan_files(files: &[&str], changes: Vec<ChangedFile>) -> VerificationPlan {
+    go_plan_with(
+        files,
+        changes,
+        &crate::config::model::VerifyConfig::default(),
+        false,
+    )
+}
+
+#[test]
+fn go_fast_sibling_test_plans_one_go_test_step() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let expected = VerificationStep {
+        command: "go test ./a".to_string(),
+        timeout_secs: 400,
+        description: "Scoped: go test on 1 package(s)".to_string(),
+        shell: false,
+        budget_source: Some("auto".to_string()),
+    };
+
+    let (_tmp, root) = go_fixture(&["a/a.go", "a/a_test.go"]);
+    let plan = deno_plan(&root, vec![go_change("a/a.go")], &profile, false);
+    assert_eq!(plan.steps, vec![expected.clone()], "(a): {plan:?}");
+    assert_eq!(plan.source, Some(PlanSource::AutoPolicy), "(a): {plan:?}");
+    assert_eq!(plan.fallback_reason, None, "(a): {plan:?}");
+    assert!(!plan.refused, "(a): {plan:?}");
+
+    for changes in [
+        vec![go_change("a/a.go"), go_change("a/a_test.go")],
+        vec![go_change("a/a_test.go")],
+        vec![go_change("a/a_windows.go")],
+        vec![go_change("a\\a.go")],
+    ] {
+        let plan = deno_plan(&root, changes, &profile, false);
+        assert_eq!(plan.steps, vec![expected.clone()], "(b): {plan:?}");
+    }
+
+    let config = crate::config::model::VerifyConfig {
+        suite_timeout_secs: Some(900),
+        ..Default::default()
+    };
+    let plan = go_plan_with(
+        &["a/a.go", "a/a_test.go"],
+        vec![go_change("a/a.go")],
+        &config,
+        false,
+    );
+    assert_eq!(plan.steps, vec![expected.clone()], "(c): {plan:?}");
+
+    let plan = go_plan_files(&["a/a.go", "a/a_test.go"], vec![go_change("a/a.go")]);
+    assert_eq!(plan.steps, vec![expected], "(d): {plan:?}");
+    assert_eq!(plan.steps.len(), 1, "(d): {plan:?}");
+    let prepared = crate::verify::runner::prepare_rule_step(
+        &plan.steps[0],
+        false,
+        &crate::platform::process_policy::ProcessPolicy::default(),
+    )
+    .expect("go test prepares Direct");
+    assert_eq!(
+        prepared.execution_mode,
+        crate::verify::runner::ExecutionMode::Direct,
+        "{prepared:?}"
+    );
+    assert_eq!(prepared.executable, "go", "{prepared:?}");
+    assert_eq!(
+        prepared.args,
+        vec!["test".to_string(), "./a".to_string()],
+        "{prepared:?}"
+    );
+}
+
+#[test]
+fn go_fast_packages_sorted_deduped_root_first() {
+    let plan = go_plan_files(
+        &[
+            "b/b.go",
+            "b/b_test.go",
+            "a/a.go",
+            "a/a_test.go",
+            "main.go",
+            "main_test.go",
+            "a/sub/s.go",
+            "a/sub/s_test.go",
+        ],
+        vec![
+            go_change("b/b.go"),
+            go_change("a/a.go"),
+            go_change("a/a_test.go"),
+            go_change("a/a.go"),
+            go_change("main.go"),
+            go_change("a/sub/s.go"),
+        ],
+    );
+    assert_eq!(
+        plan.steps,
+        vec![VerificationStep {
+            command: "go test . ./a ./a/sub ./b".to_string(),
+            timeout_secs: 400,
+            description: "Scoped: go test on 4 package(s)".to_string(),
+            shell: false,
+            budget_source: Some("auto".to_string()),
+        }],
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn go_fast_deleted_and_renamed_files_select_directories() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+
+    let (_tmp_a, root_a) = go_fixture(&["a/a.go", "a/a_test.go"]);
+    let plan = deno_plan(
+        &root_a,
+        vec![py_change("a/old.go", "Deleted", None)],
+        &profile,
+        false,
+    );
+    assert_eq!(commands(&plan), vec!["go test ./a"], "(a): {plan:?}");
+
+    let (_tmp_b, root_b) = go_fixture(&["a/a_test.go", "b/b.go", "b/b_test.go"]);
+    let plan = deno_plan(
+        &root_b,
+        vec![py_change("b/x.go", "Renamed", Some("a/x.go"))],
+        &profile,
+        false,
+    );
+    assert_eq!(commands(&plan), vec!["go test ./a ./b"], "(b): {plan:?}");
+
+    let (_tmp_c, root_c) = go_fixture(&["a/a.go", "a/a_test.go"]);
+    let plan = deno_plan(
+        &root_c,
+        vec![py_change("c/c.go", "Deleted", None)],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed Go package directory(ies) not found or not readable on disk: ./c"
+        )),
+        "(c): {plan:?}"
+    );
+    assert!(plan.refused, "(c): {plan:?}");
+    assert!(plan.steps.is_empty(), "(c): {plan:?}");
+
+    let (_tmp_d, root_d) = go_fixture(&["b/b.go", "b/b_test.go"]);
+    let plan = deno_plan(
+        &root_d,
+        vec![py_change("b/x.go", "Renamed", Some("a/x.go"))],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed Go package directory(ies) not found or not readable on disk: ./a"
+        )),
+        "(d): {plan:?}"
+    );
+    assert!(plan.refused, "(d): {plan:?}");
+    assert!(plan.steps.is_empty(), "(d): {plan:?}");
+
+    let (_tmp_e, root_e) = go_fixture(&["a/a_test.go"]);
+    let plan = deno_plan(
+        &root_e,
+        vec![py_change("docs/x.md", "Renamed", Some("a/x.go"))],
+        &profile,
+        false,
+    );
+    assert_eq!(commands(&plan), vec!["go test ./a"], "(e): {plan:?}");
+
+    let (_tmp_f, root_f) = go_fixture(&["a/a.go"]);
+    let plan = deno_plan(
+        &root_f,
+        vec![py_change("a/a_test.go", "Deleted", None)],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(&go_no_test_trigger("./a"))),
+        "(f): {plan:?}"
+    );
+    assert!(plan.refused, "(f): {plan:?}");
+    assert!(plan.steps.is_empty(), "(f): {plan:?}");
+}
+
+#[test]
+fn go_fast_package_without_test_file_refuses() {
+    let files = [
+        "a/a.go",
+        "a/a_test.go",
+        "b/b.go",
+        "d/d.go",
+        "d/_x_test.go",
+        "d/.y_test.go",
+        "d/d_test.go.txt",
+        "d/D_TEST.GO",
+    ];
+    let plan = go_plan_files(&files, vec![go_change("b/b.go")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(&go_no_test_trigger("./b"))),
+        "(a): {plan:?}"
+    );
+    assert!(plan.refused, "(a): {plan:?}");
+    assert!(plan.steps.is_empty(), "(a): {plan:?}");
+
+    let plan = go_plan_files(&files, vec![go_change("a/a.go"), go_change("b/b.go")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(&go_no_test_trigger("./b"))),
+        "(b): {plan:?}"
+    );
+    assert!(plan.refused, "(b): {plan:?}");
+    assert!(plan.steps.is_empty(), "(b): {plan:?}");
+
+    let plan = go_plan_files(&files, vec![go_change("d/d.go")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(&go_no_test_trigger("./d"))),
+        "(c): {plan:?}"
+    );
+    assert!(plan.refused, "(c): {plan:?}");
+    assert!(plan.steps.is_empty(), "(c): {plan:?}");
+
+    let plan = go_plan_files(&["main.go"], vec![go_change("main.go")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(&go_no_test_trigger("."))),
+        "(d): {plan:?}"
+    );
+    assert!(plan.refused, "(d): {plan:?}");
+    assert!(plan.steps.is_empty(), "(d): {plan:?}");
+}
+
+#[test]
+fn go_fast_refusal_classes_table() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let (_tmp, root) = go_fixture(&[
+        "a/a.go",
+        "a/a_test.go",
+        "go.sum",
+        "Makefile",
+        ".gitignore",
+        "a/testdata/x.json",
+        "a/testdata/y/y.go",
+        "_x/x.go",
+        ".hid/h.go",
+        "a/_ign.go",
+        "vendor/modules.txt",
+        "vendor/v/v.go",
+        "sub/go.mod",
+        "cmd/README.md",
+        "a/data.txt",
+        "docs/Makefile",
+    ]);
+
+    for path in [
+        "go.mod",
+        "go.sum",
+        "go.work",
+        "go.work.sum",
+        "sub/go.mod",
+        "vendor/modules.txt",
+        "vendor/v/v.go",
+    ] {
+        let plan = deno_plan(&root, vec![go_change(path)], &profile, false);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(go_refusal(&format!(
+                "changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: {path}"
+            ))),
+            "{path}: {plan:?}"
+        );
+        assert!(plan.refused, "{path}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{path}: {plan:?}");
+    }
+
+    for path in [
+        "Makefile",
+        ".gitignore",
+        "a/testdata/x.json",
+        "a/testdata/y/y.go",
+        "_x/x.go",
+        ".hid/h.go",
+        "a/_ign.go",
+        "cmd/README.md",
+        "a/data.txt",
+        "docs/Makefile",
+        "A.GO",
+        "scripts/bump-manifests.sh",
+        "packaging/x.yaml",
+    ] {
+        let plan = deno_plan(&root, vec![go_change(path)], &profile, false);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(go_refusal(&format!(
+                "changed path(s) outside what fast scope covers on a Go project: {path}"
+            ))),
+            "{path}: {plan:?}"
+        );
+        assert!(plan.refused, "{path}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{path}: {plan:?}");
+    }
+
+    let plan = deno_plan(
+        &root,
+        vec![go_change("go.mod"), go_change("Makefile")],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed path(s) outside what fast scope covers on a Go project: Makefile"
+        )),
+        "precedence: {plan:?}"
+    );
+    assert!(plan.refused, "precedence: {plan:?}");
+    assert!(plan.steps.is_empty(), "precedence: {plan:?}");
+
+    let plan = deno_plan(
+        &root,
+        vec![
+            go_change("a/data.txt"),
+            go_change("b.txt"),
+            go_change("c.txt"),
+            go_change("d.txt"),
+            go_change("e.txt"),
+            go_change("f.txt"),
+            go_change("g.txt"),
+        ],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed path(s) outside what fast scope covers on a Go project: a/data.txt, b.txt, c.txt, d.txt, e.txt, and 2 more"
+        )),
+        "list: {plan:?}"
+    );
+    assert!(plan.refused, "list: {plan:?}");
+    assert!(plan.steps.is_empty(), "list: {plan:?}");
+
+    let plan = deno_plan(
+        &root,
+        vec![py_change("a/a.go", "Renamed", Some("Makefile"))],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed path(s) outside what fast scope covers on a Go project: Makefile"
+        )),
+        "rename: {plan:?}"
+    );
+    assert!(plan.refused, "rename: {plan:?}");
+    assert!(plan.steps.is_empty(), "rename: {plan:?}");
+}
+
+#[test]
+fn go_fast_special_path_characters_refused_table() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let (_tmp, root) = go_fixture(&[]);
+    for dir in [
+        "x...y", "a/b...c", "a/a..b", "-d", "a/-d", "sp ace", "a'b", "a$b", "a;b", "a[1]", "a{b}",
+        "a*b", "a%b", "a#b", "a+b", "a,b", "a=b", "a@b", "a!b", "a~b", "é",
+    ] {
+        let change = format!("{dir}/x.go");
+        let plan = deno_plan(&root, vec![go_change(&change)], &profile, false);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(go_refusal(&format!(
+                "changed Go package path(s) contain characters that the go command or the command line may treat specially: {dir}/x.go"
+            ))),
+            "{change}: {plan:?}"
+        );
+        assert!(plan.refused, "{change}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{change}: {plan:?}");
+    }
+
+    let plan = deno_plan(&root, vec![go_change("a/\u{1}x.go")], &profile, false);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed path(s) contain control characters: a/\\u{1}x.go"
+        )),
+        "control: {plan:?}"
+    );
+    assert!(plan.refused, "control: {plan:?}");
+    assert!(plan.steps.is_empty(), "control: {plan:?}");
+
+    let (_tmp_ok, root_ok) = go_fixture(&[
+        "a.b/m_test.go",
+        "a_b/m_test.go",
+        "a-b/m_test.go",
+        "A1/m_test.go",
+        "m_test.go",
+    ]);
+    for (path, expected) in [
+        ("a.b/x.go", "go test ./a.b"),
+        ("a_b/x.go", "go test ./a_b"),
+        ("a-b/x.go", "go test ./a-b"),
+        ("A1/x.go", "go test ./A1"),
+        ("we ird.go", "go test ."),
+    ] {
+        let plan = deno_plan(&root_ok, vec![go_change(path)], &profile, false);
+        assert_eq!(commands(&plan), vec![expected], "{path}: {plan:?}");
+    }
+}
+
+#[test]
+fn go_fast_nested_module_paths_refused() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let files = [
+        "a/a.go",
+        "a/a_test.go",
+        "tools/go.mod",
+        "tools/x.go",
+        "tools/x_test.go",
+        "tools/t/t.go",
+        "tools/t/t_test.go",
+    ];
+
+    let (_tmp, root) = go_fixture(&files);
+    let plan = deno_plan(&root, vec![go_change("tools/t/t.go")], &profile, false);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed Go file(s) in a nested module, which fast scope does not plan (it plans only the root module): tools/t/t.go"
+        )),
+        "(a): {plan:?}"
+    );
+    assert!(plan.refused, "(a): {plan:?}");
+    assert!(plan.steps.is_empty(), "(a): {plan:?}");
+
+    let plan = deno_plan(&root, vec![go_change("tools/x.go")], &profile, false);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed Go file(s) in a nested module, which fast scope does not plan (it plans only the root module): tools/x.go"
+        )),
+        "(b): {plan:?}"
+    );
+    assert!(plan.refused, "(b): {plan:?}");
+    assert!(plan.steps.is_empty(), "(b): {plan:?}");
+
+    let plan = deno_plan(
+        &root,
+        vec![go_change("a/a.go"), go_change("tools/t/t.go")],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed Go file(s) in a nested module, which fast scope does not plan (it plans only the root module): tools/t/t.go"
+        )),
+        "(c): {plan:?}"
+    );
+    assert!(plan.refused, "(c): {plan:?}");
+    assert!(plan.steps.is_empty(), "(c): {plan:?}");
+
+    let plan = deno_plan(&root, vec![go_change("tools/go.mod")], &profile, false);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: tools/go.mod"
+        )),
+        "(d): {plan:?}"
+    );
+    assert!(plan.refused, "(d): {plan:?}");
+    assert!(plan.steps.is_empty(), "(d): {plan:?}");
+
+    let (_tmp_work, root_work) = go_fixture_plus(&[("go.work", "go 1.22\n")], &files);
+    let plan = deno_plan(&root_work, vec![go_change("tools/t/t.go")], &profile, false);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed Go file(s) in a nested module, which fast scope does not plan (it plans only the root module): tools/t/t.go"
+        )),
+        "(e): {plan:?}"
+    );
+    assert!(plan.refused, "(e): {plan:?}");
+    assert!(plan.steps.is_empty(), "(e): {plan:?}");
+}
+
+#[test]
+fn go_fast_documents_and_lone_config_table() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let (_tmp, root) = go_fixture(&["a/a.go", "a/a_test.go"]);
+
+    for path in [
+        "CONTRIBUTING.md",
+        "NOTICE",
+        "LICENSE.txt",
+        "README.rst",
+        "docs/guide.md",
+        "docs/img/x.png",
+    ] {
+        let plan = deno_plan(&root, vec![go_change(path)], &profile, false);
+        assert!(!plan.refused, "{path}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{path}: {plan:?}");
+        assert_eq!(plan.fallback_reason, None, "{path}: {plan:?}");
+    }
+
+    let plan = deno_plan(
+        &root,
+        vec![py_change("docs/new.md", "Renamed", Some("docs/old.md"))],
+        &profile,
+        false,
+    );
+    assert!(!plan.refused, "rename: {plan:?}");
+    assert!(plan.steps.is_empty(), "rename: {plan:?}");
+    assert_eq!(plan.fallback_reason, None, "rename: {plan:?}");
+
+    for path in [
+        ".gitignore",
+        "docs/Makefile",
+        "docs/notes.txt",
+        "notes.rst",
+        "cmd/README.md",
+    ] {
+        let plan = deno_plan(&root, vec![go_change(path)], &profile, false);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(go_refusal(&format!(
+                "changed path(s) outside what fast scope covers on a Go project: {path}"
+            ))),
+            "{path}: {plan:?}"
+        );
+        assert!(plan.refused, "{path}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{path}: {plan:?}");
+    }
+
+    let plan = deno_plan(
+        &root,
+        vec![go_change("README.md"), go_change("a/a.go")],
+        &profile,
+        false,
+    );
+    assert_eq!(commands(&plan), vec!["go test ./a"], "mixed: {plan:?}");
+}
+
+#[test]
+fn go_fast_argument_cap_boundary() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let pad = "x".repeat(97);
+    for count in [58usize, 59usize] {
+        let names: Vec<String> = (0..count)
+            .map(|index| format!("p{index:02}{pad}"))
+            .collect();
+        let mut owned: Vec<(String, String)> =
+            vec![("go.mod".to_string(), GO_MOD_BODY.to_string())];
+        for name in &names {
+            owned.push((format!("{name}/m.go"), "package x\n".to_string()));
+            owned.push((format!("{name}/m_test.go"), "package x\n".to_string()));
+        }
+        let entries: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let (_tmp, root) = foreign_fixture(&entries);
+        let changes: Vec<ChangedFile> = names
+            .iter()
+            .map(|name| {
+                let path = format!("{name}/m.go");
+                go_change(&path)
+            })
+            .collect();
+        let plan = deno_plan(&root, changes, &profile, false);
+        if count == 58 {
+            let args: Vec<String> = names.iter().map(|name| format!("./{name}")).collect();
+            let joined = args.join(" ");
+            assert_eq!(
+                plan.steps,
+                vec![VerificationStep {
+                    command: format!("go test {joined}"),
+                    timeout_secs: 400,
+                    description: "Scoped: go test on 58 package(s)".to_string(),
+                    shell: false,
+                    budget_source: Some("auto".to_string()),
+                }],
+                "{plan:?}"
+            );
+        } else {
+            assert_eq!(
+                plan.fallback_reason,
+                Some(go_refusal(
+                    "too many changed packages to pass on one command line (59 packages, 6076 bytes of arguments, limit 6000)"
+                )),
+                "{plan:?}"
+            );
+            assert!(plan.refused, "{plan:?}");
+            assert!(plan.steps.is_empty(), "{plan:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn go_fast_symlinked_test_file_and_directory_not_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, root) = go_fixture(&[
+        "a/a.go",
+        "tgt/t_test.go",
+        "real/r.go",
+        "real/r_test.go",
+        "locked/x.go",
+        "locked/x_test.go",
+    ]);
+    let base = root.as_std_path();
+    std::os::unix::fs::symlink("../tgt/t_test.go", base.join("a/a_test.go")).expect("symlink file");
+    std::os::unix::fs::symlink("real", base.join("linked")).expect("symlink dir");
+    let profile = crate::platform::repository::RepositoryProfile::default();
+
+    let plan = deno_plan(&root, vec![go_change("a/a.go")], &profile, false);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(&go_no_test_trigger("./a"))),
+        "a: {plan:?}"
+    );
+    let plan = deno_plan(&root, vec![go_change("linked/r.go")], &profile, false);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(
+            "changed Go package directory(ies) not found or not readable on disk: ./linked"
+        )),
+        "b: {plan:?}"
+    );
+    let plan = deno_plan(&root, vec![go_change("real/r.go")], &profile, false);
+    assert_eq!(commands(&plan), vec!["go test ./real"], "c: {plan:?}");
+
+    let locked = base.join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let still_readable = std::fs::read_dir(&locked).is_ok();
+    let plan = deno_plan(&root, vec![go_change("locked/x.go")], &profile, false);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+        .expect("restore mode");
+    if !still_readable {
+        assert_eq!(
+            plan.fallback_reason,
+            Some(go_refusal(
+                "changed Go package directory(ies) not found or not readable on disk: ./locked"
+            )),
+            "d: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn go_fast_fallback_and_shared_infra_run_only_whitespace_checks() {
+    let files = ["a/a.go", "other/o.go", "other/o_test.go"];
+    let plan = go_plan_with(
+        &files,
+        vec![go_change("a/a.go")],
+        &crate::config::model::VerifyConfig::default(),
+        true,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_running_full(&go_no_test_trigger("./a"))),
+        "(a) fallback: {plan:?}"
+    );
+    assert!(!plan.refused, "(a) fallback: {plan:?}");
+    assert_eq!(
+        commands(&plan),
+        PY_FULL_G2.to_vec(),
+        "(a) fallback: {plan:?}"
+    );
+
+    let plan = go_plan_files(&files, vec![go_change("a/a.go")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(&go_no_test_trigger("./a"))),
+        "(a) refusal: {plan:?}"
+    );
+    assert!(plan.refused, "(a) refusal: {plan:?}");
+    assert!(plan.steps.is_empty(), "(a) refusal: {plan:?}");
+
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let (_tmp, root) = go_fixture(&[".github/workflows/ci.yml", "main.go", "main_test.go"]);
+    let plan = deno_plan(
+        &root,
+        vec![go_change(".github/workflows/ci.yml")],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched")),
+        "(b): {plan:?}"
+    );
+    assert!(!plan.refused, "(b): {plan:?}");
+    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(b): {plan:?}");
+}

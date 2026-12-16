@@ -2093,3 +2093,151 @@ fn cli_verify_go_full_pin_dry_run_is_two_whitespace_checks() {
         assert!(!command.contains("go"), "{value}");
     }
 }
+
+#[test]
+fn cli_verify_go_fast_sibling_test_dry_run_plans_go_test() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("a/a.go", "package x\n"),
+            ("a/a_test.go", "package x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("a/a.go"),
+        "package x\n\nfunc answer() int { return 1 }\n",
+    )
+    .unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "fast", "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(steps[0]["command"], "go test ./a", "{value}");
+}
+
+#[test]
+fn cli_verify_go_fast_no_test_refuses_and_fallback_runs_two_whitespace_checks() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("a/a.go", "package x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("a/a.go"),
+        "package x\n\nfunc answer() int { return 1 }\n",
+    )
+    .unwrap();
+
+    let refused = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
+    let value = parse_json(&refused);
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today); refusing full suite (~5-8 min)",
+        "{value}"
+    );
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(steps.is_empty(), "{value}");
+
+    let allowed = spawn_verify(
+        root,
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--dry-run",
+            "--json",
+            "--allow-full-fallback",
+        ],
+        None,
+    );
+    assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
+    let value = parse_json(&allowed);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today); running full (~5-8 min)",
+        "{value}"
+    );
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 2, "{value}");
+    assert_eq!(steps[0]["command"], "git diff --cached --check", "{value}");
+    assert_eq!(steps[1]["command"], "git diff --check", "{value}");
+}
+
+#[test]
+fn cli_verify_go_fast_go_mod_and_gitignore_refuse_through_live_overlay() {
+    let cases = [
+        (
+            "go_mod",
+            "fast scope unavailable \u{2014} changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: go.mod; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today); refusing full suite (~5-8 min)",
+        ),
+        (
+            "gitignore",
+            "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Go project: .gitignore; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today); refusing full suite (~5-8 min)",
+        ),
+    ];
+    for (case, expected) in cases {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("go.mod", "module fx\n\ngo 1.22\n"),
+                ("a/a.go", "package x\n"),
+                ("a/a_test.go", "package x\n"),
+            ],
+        );
+        if case == "gitignore" {
+            write_python_cli_fixture(root, &[(".gitignore", "bin\n")]);
+        }
+        git_add_and_commit(root, "init");
+        match case {
+            "go_mod" => {
+                fs::write(root.join("go.mod"), "module fx\n\ngo 1.23\n").unwrap();
+            }
+            _ => {
+                fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
+            }
+        }
+        let out = spawn_verify(
+            root,
+            &["verify", "--scope", "fast", "--dry-run", "--json"],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(1), "{case}: {}", stdout_text(&out));
+        let value = parse_json(&out);
+        assert_eq!(value["refused"], true, "{case}: {value}");
+        assert_eq!(value["scopeExecuted"], "refused", "{case}: {value}");
+        assert_eq!(value["fallbackReason"], expected, "{case}: {value}");
+        let steps = value["steps"].as_array().expect("steps array");
+        assert!(steps.is_empty(), "{case}: {value}");
+    }
+}
