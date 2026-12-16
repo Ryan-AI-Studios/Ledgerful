@@ -464,6 +464,30 @@ pub(crate) fn classify_fast_plan_prefix(
         return FastPlanPrefix::Terminal(build_empty_changes_plan(profile));
     }
 
+    // No Rust project (no Rust profile at the root and no discovered Rust
+    // crates): fast scope has no Cargo plan to offer, and every packet that
+    // reaches this point would otherwise get one. This runs before the
+    // freshness gate on purpose: the answer does not depend on the index. A
+    // `None` memo reads as `Absent`, so a nested-crate-only repository with
+    // an undiscovered memo is refused here too; the text says "at the
+    // repository root" so it stays true for that case.
+    if profile.rust.is_none() && detected == embedded::RustCrates::Absent {
+        if refusal_only && allow_full_fallback {
+            return FastPlanPrefix::Deferred;
+        }
+        return FastPlanPrefix::Terminal(mapping_cannot_scope_outcome(
+            "no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config",
+            allow_full_fallback,
+            packet,
+            rules,
+            predicted,
+            config,
+            profile,
+            scope,
+            repo_root,
+        ));
+    }
+
     FastPlanPrefix::Mapping(FastMappingContinuation { emb, has_source })
 }
 
@@ -952,6 +976,9 @@ fn scoped_nextest_description(packet: &ImpactPacket, inject: CheapInject) -> Str
     }
 }
 
+/// Plans the Cargo steps for a scoped fast run. Reached only with a Rust
+/// profile or a `Present` discovery memo: `classify_fast_plan_prefix` refuses a
+/// repository with no Rust project before the mapping stage.
 fn build_fast_scoped_plan(
     packet: &ImpactPacket,
     test_stems: &[String],

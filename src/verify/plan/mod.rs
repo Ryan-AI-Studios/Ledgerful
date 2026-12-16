@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 /// `Fast` (the pre-push hook default) uses `test_mapping` to run only the
 /// tests that cover the changed files. When scoped selection is impossible
 /// for mapping reasons it **refuses** (does not surprise-run full) unless
-/// `--allow-full-fallback` is set. Shared infrastructure still runs full.
-/// Empty change sets use a cheap fmt+clippy plan (no nextest).
+/// `--allow-full-fallback` is set. A repository with no Rust project is
+/// refused the same way, because fast scope only plans Cargo commands for a
+/// Rust project; the reason points at `--scope full`. Shared infrastructure
+/// still runs full. Empty change sets use a cheap fmt+clippy plan (no nextest)
+/// on a Rust profile and zero steps otherwise.
 ///
 /// `Full` (the manual `ledgerful verify` default, and CI) runs the entire
 /// suite regardless of scope — the safe backstop.
@@ -18,8 +21,9 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum VerifyScope {
     /// Scoped test selection via `test_mapping` (Tier 1). Refuses when mapping
-    /// cannot scope (unless `--allow-full-fallback`); full suite only for
-    /// shared infrastructure or explicit allow.
+    /// cannot scope or no Rust project is detected (unless
+    /// `--allow-full-fallback`); full suite only for shared infrastructure or
+    /// explicit allow.
     Fast,
     /// Full suite — no scoping. Always used by CI.
     #[default]

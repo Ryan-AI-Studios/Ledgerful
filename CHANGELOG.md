@@ -10,6 +10,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Find regex matches on long lines and show a bounded preview of the match in regex and hybrid search.
 - Report line additions, deletions and binary status for each changed file in prepared change evidence. Evidence prepared earlier keeps null counts until it is prepared again.
+- Make `ledgerful verify --scope fast` refuse, instead of planning `cargo fmt`, `cargo clippy` and a scoped `cargo nextest` run, when the repository has no Rust project and the changed files need a Cargo plan. The refusal points at `--scope full` and `[[verify.steps]]`. Clean working trees and docs-only changes on such a repository still pass with no steps.
 
 ## [0.2.24] - 2026-12-12
 

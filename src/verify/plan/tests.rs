@@ -783,7 +783,7 @@ fn test_build_plan_scoped_fast_no_conn_refuses() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         None,
         &layout,
@@ -871,7 +871,7 @@ fn test_build_plan_scoped_fast_empty_test_mapping_refuses() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         Some(&conn),
         &layout,
@@ -988,6 +988,305 @@ fn test_build_plan_scoped_fast_allow_full_fallback_empty_mapping() {
 }
 
 #[test]
+fn test_build_plan_scoped_fast_allow_full_fallback_empty_mapping_rust_profile() {
+    let packet = empty_packet();
+    let rules = Rules::default();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute(
+        "CREATE TABLE test_mapping (test_symbol_id INTEGER, test_file_id INTEGER, \
+             tested_symbol_id INTEGER, tested_file_id INTEGER)",
+        [],
+    )
+    .unwrap();
+    let layout = crate::state::layout::Layout::new(".");
+    let plan = build_plan_scoped_with_options(
+        &packet,
+        &rules,
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &rust_profile(),
+        VerifyScope::Fast,
+        Some(&conn),
+        &layout,
+        false,
+        true, // allow_full_fallback
+    );
+    assert!(!plan.refused);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("running full"), "{reason}");
+    assert!(reason.contains("test_mapping is empty"), "{reason}");
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.command == "cargo fmt --all -- --check"),
+        "{:?}",
+        plan.steps
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.command.contains("cargo clippy")),
+        "{:?}",
+        plan.steps
+    );
+}
+
+fn seeded_mapping_conn(source: &str, test: &str, head: &str) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE test_mapping (test_symbol_id INTEGER, test_file_id INTEGER,
+             tested_symbol_id INTEGER, tested_file_id INTEGER);
+         CREATE TABLE project_files (id INTEGER PRIMARY KEY, file_path TEXT);
+         CREATE TABLE project_symbols (id INTEGER PRIMARY KEY, symbol_name TEXT, file_id INTEGER);
+         CREATE TABLE index_metadata (key TEXT PRIMARY KEY, value TEXT);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO index_metadata (key, value) VALUES ('head_hash', ?1)",
+        [head],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO project_files (id, file_path) VALUES (1, ?1)",
+        [source],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO project_files (id, file_path) VALUES (2, ?1)",
+        [test],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO test_mapping (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id) \
+             VALUES (10, 2, 20, 1)",
+        [],
+    )
+    .unwrap();
+    conn
+}
+
+#[test]
+fn test_build_plan_scoped_fast_with_mappings_non_rust_refuses_without_cargo() {
+    let (_tmp, root) = foreign_fixture(&[("package.json", "{\"name\":\"fx\"}\n")]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("src/invoice.ts"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn("src/invoice.ts", "tests/invoice.test.ts", "matched-head");
+    let plan = plan_at(
+        &root,
+        &packet,
+        Some(&conn),
+        &crate::platform::repository::RepositoryProfile::default(),
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("no Rust project"), "{reason}");
+    assert!(reason.contains("--scope full"), "{reason}");
+    assert!(reason.contains("refusing full suite"), "{reason}");
+    assert!(!reason.contains("test_mapping"), "{reason}");
+}
+
+#[test]
+fn test_build_plan_scoped_fast_non_rust_allow_full_fallback_runs_profile_plan() {
+    let (_tmp, root) = foreign_fixture(&[("package.json", "{\"name\":\"fx\"}\n")]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("src/invoice.ts"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn("src/invoice.ts", "tests/invoice.test.ts", "matched-head");
+    let profile = crate::platform::repository::RepositoryProfile {
+        node: Some(crate::platform::repository::NodeProfile {
+            package_manager: crate::platform::repository::NodePackageManager::Npm,
+            scripts: ["lint", "test:ci", "build"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            workspaces_declared: false,
+        }),
+        ..Default::default()
+    };
+    let layout = crate::state::layout::Layout::new(&root);
+    let plan = build_plan_scoped_with_options(
+        &packet,
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &profile,
+        VerifyScope::Fast,
+        Some(&conn),
+        &layout,
+        false,
+        true, // allow_full_fallback
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("no Rust project"), "{reason}");
+    assert!(reason.contains("running full"), "{reason}");
+    for expected in [
+        "git diff --check",
+        "npm run lint",
+        "npm run test:ci",
+        "npm run build",
+    ] {
+        assert!(
+            plan.steps.iter().any(|s| s.command == expected),
+            "missing {expected}: {:?}",
+            plan.steps
+        );
+    }
+    assert!(
+        !plan.steps.iter().any(|s| s.command.contains("cargo")),
+        "{:?}",
+        plan.steps
+    );
+}
+
+#[test]
+fn test_build_plan_scoped_fast_nested_crates_present_keeps_scoped_cargo_plan() {
+    let (_tmp, root) = foreign_fixture(&[
+        (
+            "backend/Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("backend/src/lib.rs", "pub fn a() -> u32 { 1 }\n"),
+    ]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("backend/src/lib.rs"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn(
+        "backend/src/lib.rs",
+        "backend/tests/lib_it.rs",
+        "matched-head",
+    );
+    let plan = super::scoped::build_plan_scoped_with_rust_crates(
+        &packet,
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &crate::platform::repository::RepositoryProfile::default(),
+        VerifyScope::Fast,
+        Some(&conn),
+        &crate::state::layout::Layout::new(&root),
+        false,
+        false,
+        Some(super::embedded::RustCrates::Present),
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert_eq!(plan.steps.len(), 3, "{:?}", plan.steps);
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.command == "cargo fmt --all -- --check"),
+        "{:?}",
+        plan.steps
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.command.contains("cargo clippy")),
+        "{:?}",
+        plan.steps
+    );
+    let nextest = nextest_step(&plan).expect("scoped nextest");
+    assert!(
+        nextest.command.contains("test(lib_it)"),
+        "{}",
+        nextest.command
+    );
+}
+
+#[test]
+fn test_build_plan_scoped_fast_nested_crates_unprobed_memo_refuses_without_cargo() {
+    let (_tmp, root) = foreign_fixture(&[
+        (
+            "backend/Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("backend/src/lib.rs", "pub fn a() -> u32 { 1 }\n"),
+    ]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("backend/src/lib.rs"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn(
+        "backend/src/lib.rs",
+        "backend/tests/lib_it.rs",
+        "matched-head",
+    );
+    let plan = plan_at(
+        &root,
+        &packet,
+        Some(&conn),
+        &crate::platform::repository::RepositoryProfile::default(),
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("no Rust project"), "{reason}");
+}
+
+#[test]
+fn test_classify_fast_plan_prefix_no_rust_guard_follows_refusal_only_and_allow() {
+    let (_tmp, root) = foreign_fixture(&[("package.json", "{\"name\":\"fx\"}\n")]);
+    let packet = packet_with_paths(&["src/invoice.ts"]);
+    for (refusal_only, allow_full_fallback, expected) in [
+        (false, false, "refused"),
+        (false, true, "full"),
+        (true, false, "refused"),
+        (true, true, "deferred"),
+    ] {
+        let prefix = classify_fast_plan_prefix(
+            &packet,
+            &Rules::default(),
+            &[],
+            &crate::config::model::VerifyConfig::default(),
+            &crate::platform::repository::RepositoryProfile::default(),
+            root.as_std_path(),
+            allow_full_fallback,
+            refusal_only,
+            None,
+        );
+        let actual = match &prefix {
+            FastPlanPrefix::Terminal(plan) if plan.refused => {
+                let reason = plan.fallback_reason.as_deref().unwrap_or("");
+                assert!(reason.contains("no Rust project"), "{reason}");
+                "refused"
+            }
+            FastPlanPrefix::Terminal(plan) => {
+                let reason = plan.fallback_reason.as_deref().unwrap_or("");
+                assert!(reason.contains("no Rust project"), "{reason}");
+                "full"
+            }
+            FastPlanPrefix::Deferred => "deferred",
+            FastPlanPrefix::Mapping(_) => "mapping",
+        };
+        assert_eq!(
+            actual, expected,
+            "refusal_only={refusal_only} allow_full_fallback={allow_full_fallback}"
+        );
+    }
+}
+
+#[test]
 fn test_build_plan_scoped_fast_with_mappings_emits_scoped_command() {
     // Head match + non-empty mapping + stems → ScopedOk (3 steps).
     let packet = ImpactPacket {
@@ -1052,7 +1351,7 @@ fn test_build_plan_scoped_fast_with_mappings_emits_scoped_command() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         Some(&conn),
         &layout,
@@ -1146,7 +1445,7 @@ fn test_build_plan_scoped_head_mismatch_with_stems_refuses() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         Some(&conn),
         &layout,
@@ -1264,7 +1563,7 @@ fn test_build_plan_scoped_head_match_with_stems_scoped_ok_without_auto_index() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         Some(&conn),
         &layout,
@@ -1370,7 +1669,7 @@ fn test_build_plan_scoped_head_mismatch_repaired_file_backed_scoped_ok() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         Some(&conn),
         &layout,
@@ -1669,7 +1968,7 @@ fn test_build_plan_scoped_missing_index_head_with_stems_scoped_ok() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         Some(&conn),
         &layout,
@@ -1706,7 +2005,7 @@ fn test_build_plan_scoped_fast_auto_index_failure_refuses() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         Some(&conn),
         &layout,
@@ -1752,7 +2051,7 @@ fn test_build_plan_scoped_fast_auto_index_failure_with_allow_runs_full() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         Some(&conn),
         &layout,
@@ -1760,7 +2059,25 @@ fn test_build_plan_scoped_fast_auto_index_failure_with_allow_runs_full() {
         true, // allow_full_fallback
     );
     assert!(!plan.refused);
-    assert_eq!(plan.steps.len(), 2);
+    assert!(
+        plan.steps.iter().any(|s| s.command == "git diff --check"),
+        "{:?}",
+        plan.steps
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.command == "cargo fmt --all -- --check"),
+        "{:?}",
+        plan.steps
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.command.contains("cargo clippy")),
+        "{:?}",
+        plan.steps
+    );
     let reason = plan.fallback_reason.as_deref().unwrap_or("");
     assert!(reason.contains("auto-index failed"));
     assert!(reason.contains("running full"));
@@ -1825,7 +2142,7 @@ fn test_build_plan_scoped_fast_auto_index_not_triggered_when_mapping_exists() {
         &rules,
         &[],
         &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
+        &rust_profile(),
         VerifyScope::Fast,
         Some(&conn),
         &layout,
@@ -2553,10 +2870,18 @@ fn test_mixed_src_mapped_plus_include_str_doc_no_rust_skips_doc_stems() {
     )
     .unwrap();
 
-    let plan = plan_fast(
+    let plan = super::scoped::build_plan_scoped_with_rust_crates(
         &packet,
-        Some(&conn),
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
         &crate::platform::repository::RepositoryProfile::default(),
+        VerifyScope::Fast,
+        Some(&conn),
+        &crate::state::layout::Layout::new("."),
+        false,
+        false,
+        Some(super::embedded::RustCrates::Present),
     );
     assert!(
         !plan.refused,
