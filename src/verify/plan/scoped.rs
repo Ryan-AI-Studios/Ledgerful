@@ -393,7 +393,7 @@ pub(crate) fn classify_fast_plan_prefix(
             ));
         }
     }
-    let ecosystem = FastEcosystem::for_mapped_source(profile, detected);
+    let ecosystem = FastEcosystem::for_repository(profile, detected, repo_root);
     let has_source = packet
         .changes
         .iter()
@@ -432,16 +432,22 @@ pub(crate) fn classify_fast_plan_prefix(
             repo_root,
         ));
     }
-    let non_code_cheap = if ecosystem == Some(FastEcosystem::Deno) {
-        emb.needs_mapping.is_empty() && super::deno::only_cheap_docs(packet)
-    } else {
-        emb.needs_mapping.is_empty()
-            && (all_non_code_cheap(packet)
-                || (lookup_active
-                    && pure_non_source
-                    && legacy_unreferenced.is_empty()
-                    && (!engine_tree || !emb.stems.is_empty()))
-                || (!lookup_active && pure_non_legacy))
+    let non_code_cheap = match ecosystem {
+        Some(FastEcosystem::Deno) => {
+            emb.needs_mapping.is_empty() && super::deno::only_cheap_docs(packet)
+        }
+        Some(FastEcosystem::Python) => {
+            emb.needs_mapping.is_empty() && super::python::only_cheap_docs(packet)
+        }
+        _ => {
+            emb.needs_mapping.is_empty()
+                && (all_non_code_cheap(packet)
+                    || (lookup_active
+                        && pure_non_source
+                        && legacy_unreferenced.is_empty()
+                        && (!engine_tree || !emb.stems.is_empty()))
+                    || (!lookup_active && pure_non_legacy))
+        }
     };
     if non_code_cheap {
         if refusal_only {
@@ -470,15 +476,16 @@ pub(crate) fn classify_fast_plan_prefix(
         return FastPlanPrefix::Terminal(build_empty_changes_plan(profile));
     }
 
-    // No fast planner for this repository: `FastEcosystem::for_mapped_source`
-    // is `None` when there is no Rust profile at the root and no discovered
-    // Rust crates (the 0687 refusal), because every packet that reaches this
-    // point would otherwise get a Cargo plan. This runs before the freshness
-    // gate on purpose: the answer does not depend on the index. A `None` memo
-    // reads as `Absent`, so a nested-crate-only repository with an
-    // undiscovered memo is refused here too; the text says "at the repository
-    // root" so it stays true for that case.
-    // A Deno project (`FastEcosystem::Deno`) is planned below, from the changed files and the files on disk, without the index.
+    // No fast planner for this repository: `FastEcosystem::for_repository`
+    // is `None` when there is no Rust profile at the root, no discovered
+    // Rust crates and no Python-only project at the root (the 0687 refusal),
+    // because every packet that reaches this point would otherwise get a
+    // Cargo plan. This runs before the freshness gate on purpose: the answer
+    // does not depend on the index. A `None` memo reads as `Absent`, so a
+    // nested-crate-only repository with an undiscovered memo is refused here
+    // too; the text says "at the repository root" so it stays true for that
+    // case. A Deno or Python project is planned below, from the changed files
+    // and the files on disk, without the index.
     match ecosystem {
         None => {
             if refusal_only && allow_full_fallback {
@@ -527,6 +534,27 @@ pub(crate) fn classify_fast_plan_prefix(
                 )),
             }
         }
+        Some(FastEcosystem::Python) => match super::python::plan_fast_steps(packet, repo_root) {
+            Ok(_) if refusal_only => FastPlanPrefix::Deferred,
+            Ok(steps) => FastPlanPrefix::Terminal(VerificationPlan {
+                source: Some(PlanSource::AutoPolicy),
+                steps,
+                fallback_reason: None,
+                refused: false,
+            }),
+            Err(_) if refusal_only && allow_full_fallback => FastPlanPrefix::Deferred,
+            Err(trigger) => FastPlanPrefix::Terminal(mapping_cannot_scope_outcome(
+                &trigger,
+                allow_full_fallback,
+                packet,
+                rules,
+                predicted,
+                config,
+                profile,
+                scope,
+                repo_root,
+            )),
+        },
     }
 }
 

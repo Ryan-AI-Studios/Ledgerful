@@ -7,6 +7,7 @@
 
 use super::embedded::RustCrates;
 use crate::platform::repository::{DetectionEvidence, DetectionWarning, RepositoryProfile};
+use std::path::Path;
 
 /// Trigger text for "no fast planner for this repository" (the 0687 refusal).
 /// Byte-identical to the literal that `scoped.rs` carried before this track.
@@ -17,6 +18,8 @@ pub(super) const NO_PLANNER_TRIGGER: &str = "no Rust project at the repository r
 pub(super) enum FastEcosystem {
     Cargo,
     Deno,
+    /// Python project: a root Python marker with no Rust, Node, Deno or foreign marker.
+    Python,
 }
 
 impl FastEcosystem {
@@ -46,5 +49,16 @@ impl FastEcosystem {
         } else {
             None
         }
+    }
+
+    /// Cargo, then Deno (`for_mapped_source`), then Python, then none.
+    pub(super) fn for_repository(
+        profile: &RepositoryProfile,
+        detected: RustCrates,
+        repo_root: &Path,
+    ) -> Option<Self> {
+        Self::for_mapped_source(profile, detected).or_else(|| {
+            super::python::is_python_only_project(profile, repo_root).then_some(Self::Python)
+        })
     }
 }

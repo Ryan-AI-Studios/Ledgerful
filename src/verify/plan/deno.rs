@@ -25,7 +25,7 @@ const DOC_EXTS: &[&str] = &[
 ];
 const BLOCKING_TASKS: &[&str] = &["fmt", "lint", "test:ci"];
 const GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}'];
-const MAX_ARG_BYTES: usize = 6000;
+pub(super) const MAX_ARG_BYTES: usize = 6000;
 const LIST_LIMIT: usize = 5;
 const FMT_TIMEOUT_SECS: u64 = 60;
 const REMEDY: &str = "run `ledgerful verify --scope full` or set [[verify.steps]] in config";
@@ -71,7 +71,7 @@ fn is_test_file(path: &str) -> bool {
 
 /// True when `rel` names an existing regular file whose every ancestor below
 /// `repo_root` is a real directory, not a symbolic link.
-fn is_regular_file_within(repo_root: &Path, rel: &str) -> bool {
+pub(super) fn is_regular_file_within(repo_root: &Path, rel: &str) -> bool {
     let mut current = repo_root.to_path_buf();
     let mut rest = rel;
     loop {
@@ -118,7 +118,7 @@ fn sibling_tests(path: &str, repo_root: &Path) -> Vec<String> {
 }
 
 /// Normalized path text only when the original path is valid UTF-8.
-fn normalize_utf8_path(path: &Path) -> Option<String> {
+pub(super) fn normalize_utf8_path(path: &Path) -> Option<String> {
     let mut norm = path.to_str()?.replace('\\', "/");
     while let Some(stripped) = norm.strip_prefix("./") {
         norm = stripped.to_string();
@@ -126,7 +126,7 @@ fn normalize_utf8_path(path: &Path) -> Option<String> {
     Some(norm)
 }
 
-fn has_only_normal_components(path: &str) -> bool {
+pub(super) fn has_only_normal_components(path: &str) -> bool {
     !path.is_empty()
         && path.split('/').all(|segment| {
             let mut components = Path::new(segment).components();
@@ -255,7 +255,7 @@ fn collect_changes(packet: &ImpactPacket, repo_root: &Path) -> Changes {
 }
 
 /// At most `LIST_LIMIT` names, then `, and {k} more`.
-fn list_text(paths: &[String]) -> String {
+pub(super) fn list_text(paths: &[String]) -> String {
     let shown = paths
         .iter()
         .take(LIST_LIMIT)

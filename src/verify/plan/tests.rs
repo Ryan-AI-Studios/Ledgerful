@@ -8736,3 +8736,310 @@ fn python_fast_case_only_rename_duplicate_spelling_refused() {
     assert!(plan.refused, "{:?}", plan.steps);
     assert!(plan.steps.is_empty(), "{:?}", plan.steps);
 }
+
+#[test]
+fn python_fast_ecosystem_selector_python_table() {
+    let python = Some(super::ecosystem::FastEcosystem::Python);
+    let cargo = Some(super::ecosystem::FastEcosystem::Cargo);
+    let deno = Some(super::ecosystem::FastEcosystem::Deno);
+    let absent = super::embedded::RustCrates::Absent;
+    let default_profile = crate::platform::repository::RepositoryProfile::default();
+
+    for marker in [
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "requirements.txt",
+        "pytest.ini",
+        "tox.ini",
+    ] {
+        let (_tmp, root) = foreign_fixture(&[(marker, "x = 1\n")]);
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                absent,
+                root.as_std_path()
+            ),
+            python,
+            "marker {marker}"
+        );
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+            None,
+            "for_mapped_source marker {marker}"
+        );
+    }
+
+    let (_tmp, no_marker_root) = foreign_fixture(&[("src/pkg/mod.py", "x = 1\n")]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            no_marker_root.as_std_path()
+        ),
+        None,
+        "no marker"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source no marker"
+    );
+
+    let (_marker_dir_tmp, marker_dir_root) = foreign_fixture(&[]);
+    fs::create_dir_all(marker_dir_root.as_std_path().join("pyproject.toml")).expect("mkdir marker");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            marker_dir_root.as_std_path()
+        ),
+        None,
+        "marker directory"
+    );
+
+    let (_marker_tmp, marker_root) = python_fixture(&[]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &rust_profile(),
+            absent,
+            marker_root.as_std_path()
+        ),
+        cargo,
+        "rust profile"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&rust_profile(), absent),
+        cargo,
+        "for_mapped_source rust profile"
+    );
+    for detected in [
+        super::embedded::RustCrates::Present,
+        super::embedded::RustCrates::Unknown("oversized"),
+    ] {
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                detected,
+                marker_root.as_std_path()
+            ),
+            cargo,
+            "memo {detected:?}"
+        );
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, detected),
+            cargo,
+            "for_mapped_source memo {detected:?}"
+        );
+    }
+
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &node_profile(),
+            absent,
+            marker_root.as_std_path()
+        ),
+        None,
+        "node profile"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&node_profile(), absent),
+        None,
+        "for_mapped_source node profile"
+    );
+
+    let (_pkg_tmp, pkg_root) =
+        foreign_fixture(&[("package.json", "{\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let pkg_profile = crate::platform::repository::detect_repository(pkg_root.as_std_path());
+    assert!(pkg_profile.node.is_none(), "{:?}", pkg_profile.node);
+    assert!(
+        pkg_profile
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundPackageJson),
+        "{:?}",
+        pkg_profile.evidence
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &pkg_profile,
+            absent,
+            pkg_root.as_std_path()
+        ),
+        None,
+        "broken package.json evidence"
+    );
+
+    let deno_profile_value = deno_profile(&[], false);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &deno_profile_value,
+            absent,
+            marker_root.as_std_path()
+        ),
+        deno,
+        "deno profile"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&deno_profile_value, absent),
+        deno,
+        "for_mapped_source deno profile"
+    );
+    let ambiguous_deno = crate::platform::repository::RepositoryProfile {
+        warnings: vec![crate::platform::repository::DetectionWarning::AmbiguousDenoConfig],
+        ..deno_profile(&[], false)
+    };
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &ambiguous_deno,
+            absent,
+            marker_root.as_std_path()
+        ),
+        None,
+        "ambiguous deno config"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&ambiguous_deno, absent),
+        None,
+        "for_mapped_source ambiguous deno config"
+    );
+
+    for foreign in [
+        "go.mod",
+        "go.work",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.sbt",
+        "CMakeLists.txt",
+        "Gemfile",
+        "composer.json",
+        "Package.swift",
+        "mix.exs",
+        "pubspec.yaml",
+        "build.zig",
+        "meson.build",
+        "MODULE.bazel",
+        "WORKSPACE",
+        "WORKSPACE.bazel",
+        "global.json",
+        "Directory.Build.props",
+    ] {
+        let (_tmp, root) = foreign_fixture(&[("requirements.txt", "pytest\n"), (foreign, "x\n")]);
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                absent,
+                root.as_std_path()
+            ),
+            None,
+            "foreign marker {foreign}"
+        );
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+            None,
+            "for_mapped_source foreign marker {foreign}"
+        );
+    }
+
+    let (_foreign_dir_tmp, foreign_dir_root) = foreign_fixture(&[("requirements.txt", "pytest\n")]);
+    fs::create_dir_all(foreign_dir_root.as_std_path().join("go.mod")).expect("mkdir foreign");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            foreign_dir_root.as_std_path()
+        ),
+        python,
+        "foreign marker directory"
+    );
+
+    let (_make_tmp, make_root) =
+        foreign_fixture(&[("requirements.txt", "pytest\n"), ("Makefile", "all:\n")]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            make_root.as_std_path()
+        ),
+        python,
+        "Makefile beside requirements"
+    );
+
+    let (_deno_tmp, broken_deno_root) =
+        foreign_fixture(&[("deno.jsonc", "{\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let broken_deno =
+        crate::platform::repository::detect_repository(broken_deno_root.as_std_path());
+    assert!(broken_deno.deno.is_none(), "{:?}", broken_deno.deno);
+    assert!(
+        broken_deno
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundDenoJsonc),
+        "{:?}",
+        broken_deno.evidence
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &broken_deno,
+            absent,
+            broken_deno_root.as_std_path()
+        ),
+        None,
+        "broken deno.jsonc evidence"
+    );
+
+    #[cfg(unix)]
+    python_selector_symlink_rows();
+}
+
+#[cfg(unix)]
+fn python_selector_symlink_rows() {
+    let absent = super::embedded::RustCrates::Absent;
+    let default_profile = crate::platform::repository::RepositoryProfile::default();
+
+    let (_tmp, root) = foreign_fixture(&[
+        ("requirements.txt", "pytest\n"),
+        ("real/go.mod", "module fx\n"),
+    ]);
+    std::os::unix::fs::symlink("real/go.mod", root.as_std_path().join("go.mod"))
+        .expect("symlink foreign marker");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        None,
+        "symlinked foreign marker"
+    );
+
+    let (_tmp, marker_root) = foreign_fixture(&[("real/pyproject.toml", PY_MARKER_BODY)]);
+    std::os::unix::fs::symlink(
+        "real/pyproject.toml",
+        marker_root.as_std_path().join("pyproject.toml"),
+    )
+    .expect("symlink python marker");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            marker_root.as_std_path()
+        ),
+        None,
+        "symlinked python marker"
+    );
+}
+
+#[test]
+fn python_fast_python_planner_no_marker_fails_closed() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("src/pkg/mod.py", "x = 1\n"),
+        ("src/pkg/test_mod.py", "x = 1\n"),
+    ]);
+    let packet = packet_with_paths(&["src/pkg/mod.py"]);
+    assert_eq!(
+        super::python::plan_fast_steps(&packet, root.as_std_path()),
+        Err(super::ecosystem::NO_PLANNER_TRIGGER.to_string())
+    );
+}
