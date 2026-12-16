@@ -9546,3 +9546,407 @@ fn python_full_gate_ignores_symlinks() {
     );
     assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "{plan:?}");
 }
+
+// ---- 0694: pin today's fast and full verify behaviour on Go-marked repositories ----
+
+const GO_MOD_BODY: &str = "module fx\n\ngo 1.22\n";
+
+/// A Go-marked repository: `go.mod`, every `extra` (path, body) entry, and every
+/// listed file with the body `package x`.
+fn go_fixture_plus(
+    extra: &[(&str, &str)],
+    files: &[&str],
+) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(&str, &str)> = vec![("go.mod", GO_MOD_BODY)];
+    entries.extend(extra.iter().copied());
+    entries.extend(files.iter().map(|path| (*path, "package x\n")));
+    foreign_fixture(&entries)
+}
+
+fn go_fixture(files: &[&str]) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    go_fixture_plus(&[], files)
+}
+
+#[test]
+fn go_fast_pin_other_ecosystems_with_go_files_plan_unchanged() {
+    let rust = rust_profile();
+    let (_tmp_with_a, root_with_a) = go_fixture_plus(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", "pub fn a() {}\n"),
+        ],
+        &["a/a.go", "a/a_test.go"],
+    );
+    let (_tmp_without_a, root_without_a) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn a() {}\n"),
+    ]);
+    let packet = packet_with_paths(&["src/lib.rs"]);
+    let with_plan = plan_at(&root_with_a, &packet, None, &rust);
+    let without_plan = plan_at(&root_without_a, &packet, None, &rust);
+    assert_eq!(with_plan, without_plan, "row a: {with_plan:?}");
+
+    let node = node_profile();
+    let (_tmp_b, root_b) = go_fixture_plus(
+        &[("package.json", "{\"name\":\"fx\"}\n")],
+        &["a/a.go", "a/a_test.go"],
+    );
+    let refused = deno_plan(&root_b, deno_changes(&["a/a.go"]), &node, false);
+    assert!(refused.refused, "row b: {refused:?}");
+    assert!(refused.steps.is_empty(), "row b: {refused:?}");
+    assert_eq!(
+        refused.fallback_reason.as_deref(),
+        Some(NO_PLANNER_REFUSED),
+        "row b"
+    );
+    let allowed = deno_plan(&root_b, deno_changes(&["a/a.go"]), &node, true);
+    assert!(!allowed.refused, "row b: {allowed:?}");
+    assert_eq!(
+        allowed.fallback_reason.as_deref(),
+        Some(NO_PLANNER_FULL),
+        "row b"
+    );
+
+    let deno = deno_profile(&[], false);
+    let (_tmp_c, root_c) = go_fixture_plus(&[("deno.json", "{}\n")], &["a/a.go", "a/a_test.go"]);
+    let plan = deno_plan(&root_c, deno_changes(&["a/a.go"]), &deno, false);
+    assert!(plan.refused, "row c: {plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed path(s) outside what fast scope covers on a Deno project: a/a.go"
+        ))),
+        "row c: {plan:?}"
+    );
+
+    let (_tmp_d, root_d) = go_fixture_plus(&[("package.json", "{\n")], &["a/a.go", "a/a_test.go"]);
+    let detected = crate::platform::repository::detect_repository(root_d.as_std_path());
+    assert!(
+        detected.node.is_none() && !detected.evidence.is_empty(),
+        "row d: {detected:?}"
+    );
+    let refused = deno_plan(&root_d, deno_changes(&["a/a.go"]), &detected, false);
+    assert!(refused.refused, "row d: {refused:?}");
+    assert_eq!(
+        refused.fallback_reason.as_deref(),
+        Some(NO_PLANNER_REFUSED),
+        "row d"
+    );
+    let allowed = deno_plan(&root_d, deno_changes(&["a/a.go"]), &detected, true);
+    assert!(!allowed.refused, "row d: {allowed:?}");
+    assert_eq!(
+        allowed.fallback_reason.as_deref(),
+        Some(NO_PLANNER_FULL),
+        "row d"
+    );
+}
+
+#[test]
+fn go_full_pin_other_ecosystems_with_go_files_plan_unchanged() {
+    let check = |index: usize,
+                 with_root: &camino::Utf8Path,
+                 without_root: &camino::Utf8Path,
+                 with_profile: &crate::platform::repository::RepositoryProfile,
+                 without_profile: &crate::platform::repository::RepositoryProfile| {
+        let rules = Rules::default();
+        let config = crate::config::model::VerifyConfig::default();
+        let with_plan = py_full_plan(with_root, with_profile, &rules, &config, &[]);
+        let without_plan = py_full_plan(without_root, without_profile, &rules, &config, &[]);
+        assert_eq!(with_plan, without_plan, "row {index}");
+        for command in commands(&with_plan) {
+            assert!(!command.starts_with("go "), "row {index}: {command}");
+        }
+    };
+
+    let (_tmp_with_a, root_with_a) = go_fixture_plus(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", "pub fn a() {}\n"),
+        ],
+        &["a/a.go", "a/a_test.go"],
+    );
+    let (_tmp_without_a, root_without_a) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn a() {}\n"),
+    ]);
+    let rust = rust_profile();
+    check(0, &root_with_a, &root_without_a, &rust, &rust);
+
+    let (_tmp_with_b, root_with_b) = go_fixture_plus(
+        &[("package.json", "{\"name\":\"fx\"}\n")],
+        &["a/a.go", "a/a_test.go"],
+    );
+    let (_tmp_without_b, root_without_b) =
+        foreign_fixture(&[("package.json", "{\"name\":\"fx\"}\n")]);
+    let node = node_profile();
+    check(1, &root_with_b, &root_without_b, &node, &node);
+
+    let (_tmp_with_c, root_with_c) =
+        go_fixture_plus(&[("deno.json", "{}\n")], &["a/a.go", "a/a_test.go"]);
+    let (_tmp_without_c, root_without_c) = foreign_fixture(&[("deno.json", "{}\n")]);
+    let deno = deno_profile(&[], false);
+    check(2, &root_with_c, &root_without_c, &deno, &deno);
+
+    let (_tmp_with_d, root_with_d) =
+        go_fixture_plus(&[("package.json", "{\n")], &["a/a.go", "a/a_test.go"]);
+    let (_tmp_without_d, root_without_d) = foreign_fixture(&[("package.json", "{\n")]);
+    let with_profile = crate::platform::repository::detect_repository(root_with_d.as_std_path());
+    assert!(
+        with_profile.node.is_none() && !with_profile.evidence.is_empty(),
+        "row 3: {with_profile:?}"
+    );
+    let without_profile =
+        crate::platform::repository::detect_repository(root_without_d.as_std_path());
+    check(
+        3,
+        &root_with_d,
+        &root_without_d,
+        &with_profile,
+        &without_profile,
+    );
+}
+
+#[test]
+fn go_pin_python_and_foreign_markers_keep_go_repo_unselected() {
+    let markers = [
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "requirements.txt",
+        "pytest.ini",
+        "tox.ini",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.sbt",
+        "CMakeLists.txt",
+        "Gemfile",
+        "composer.json",
+        "Package.swift",
+        "mix.exs",
+        "pubspec.yaml",
+        "build.zig",
+        "meson.build",
+        "MODULE.bazel",
+        "WORKSPACE",
+        "WORKSPACE.bazel",
+        "global.json",
+        "Directory.Build.props",
+    ];
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    for (index, &marker) in markers.iter().enumerate() {
+        let (_tmp, root) = go_fixture_plus(&[(marker, "x\n")], &["a/a.go", "a/a_test.go"]);
+        let refused = deno_plan(&root, deno_changes(&["a/a.go"]), &profile, false);
+        assert!(refused.refused, "row {index} {marker}: {refused:?}");
+        assert!(
+            refused.steps.is_empty(),
+            "row {index} {marker}: {refused:?}"
+        );
+        assert_eq!(
+            refused.fallback_reason.as_deref(),
+            Some(NO_PLANNER_REFUSED),
+            "row {index} {marker}"
+        );
+        let allowed = deno_plan(&root, deno_changes(&["a/a.go"]), &profile, true);
+        assert!(!allowed.refused, "row {index} {marker}: {allowed:?}");
+        assert_eq!(
+            allowed.fallback_reason.as_deref(),
+            Some(NO_PLANNER_FULL),
+            "row {index} {marker}"
+        );
+        let full = py_full_plan(&root, &profile, &rules, &config, &[]);
+        assert_eq!(
+            commands(&full),
+            PY_FULL_G2.to_vec(),
+            "row {index} {marker}: {full:?}"
+        );
+    }
+}
+
+#[test]
+fn go_pin_go_work_without_go_mod_and_no_go_mod_keep_no_planner_text() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    let (_tmp_a, root_a) = foreign_fixture(&[
+        ("go.work", "go 1.22\n"),
+        ("a/a.go", "package x\n"),
+        ("a/a_test.go", "package x\n"),
+    ]);
+    let (_tmp_b, root_b) =
+        foreign_fixture(&[("a/a.go", "package x\n"), ("a/a_test.go", "package x\n")]);
+    for (label, root) in [("a", &root_a), ("b", &root_b)] {
+        let plan = deno_plan(root, deno_changes(&["a/a.go"]), &profile, false);
+        assert!(plan.refused, "{label}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{label}: {plan:?}");
+        assert_eq!(
+            plan.fallback_reason.as_deref(),
+            Some(NO_PLANNER_REFUSED),
+            "{label}"
+        );
+        let full = py_full_plan(root, &profile, &rules, &config, &[]);
+        assert_eq!(commands(&full), PY_FULL_G2.to_vec(), "{label}: {full:?}");
+    }
+}
+
+#[test]
+fn go_full_pin_explicit_rules_replace_auto_policy() {
+    let (_tmp, root) = go_fixture(&["main.go"]);
+    let rules = Rules {
+        was_legacy_default: false,
+        global: GlobalRules {
+            mode: Mode::Analyze,
+            required_verifications: vec!["git --version".to_string()],
+        },
+        overrides: Vec::new(),
+        protected_paths: Vec::new(),
+    };
+    let plan = py_full_plan(
+        &root,
+        &crate::platform::repository::RepositoryProfile::default(),
+        &rules,
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), vec!["git --version"], "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.contains("go"), "{command}");
+    }
+}
+
+#[test]
+fn go_fast_pin_cheap_docs_zero_step_in_go_repo() {
+    let (_tmp, root) = go_fixture(&[
+        "a/a.go",
+        "a/a_test.go",
+        "README.md",
+        "CHANGELOG.md",
+        "LICENSE",
+        "docs/guide.md",
+        "docs/img/x.png",
+    ]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    for path in [
+        "README.md",
+        "CHANGELOG.md",
+        "LICENSE",
+        "docs/guide.md",
+        "docs/img/x.png",
+    ] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(!plan.refused, "{path}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{path}: {plan:?}");
+        assert!(plan.fallback_reason.is_none(), "{path}: {plan:?}");
+    }
+}
+
+#[test]
+fn go_fast_pin_embedded_read_refuses_before_planner() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("go.mod", GO_MOD_BODY),
+        (
+            "embed.go",
+            "package main\n//go:embed templates/message.txt\nvar b []byte\n",
+        ),
+        ("templates/message.txt", "hi\n"),
+    ]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let trigger = "templates/message.txt: non-Rust embedded read (embed.go: go:embed)";
+    let refused = deno_plan(
+        &root,
+        deno_changes(&["templates/message.txt"]),
+        &profile,
+        false,
+    );
+    assert!(refused.refused, "{refused:?}");
+    assert!(refused.steps.is_empty(), "{refused:?}");
+    assert_eq!(
+        refused.fallback_reason,
+        Some(pinned_refusal(trigger)),
+        "{refused:?}"
+    );
+    let allowed = deno_plan(
+        &root,
+        deno_changes(&["templates/message.txt"]),
+        &profile,
+        true,
+    );
+    assert!(!allowed.refused, "{allowed:?}");
+    assert_eq!(
+        allowed.fallback_reason,
+        Some(pinned_running_full(trigger)),
+        "{allowed:?}"
+    );
+    assert_eq!(commands(&allowed), PY_FULL_G2.to_vec(), "{allowed:?}");
+}
+
+#[test]
+fn go_full_pin_go_project_full_and_fallback_plans_are_two_whitespace_checks() {
+    let (_tmp, root) = go_fixture(&["a/a.go", "a/a_test.go", "main.go"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+
+    let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(a): {plan:?}");
+
+    let plan = build_plan(
+        &ImpactPacket::default(),
+        &rules,
+        &[],
+        &config,
+        &profile,
+        root.as_std_path(),
+    );
+    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(b): {plan:?}");
+
+    for scope in [VerifyScope::Full, VerifyScope::Fast] {
+        let steps = crate::verify::auto_policy::build_auto_policy(
+            &profile,
+            &config,
+            root.as_std_path(),
+            scope,
+        );
+        assert_eq!(steps.len(), 2, "(c) {scope:?}: {steps:?}");
+        let mut sorted: Vec<&str> = steps.iter().map(|step| step.command.as_str()).collect();
+        sorted.sort_unstable();
+        assert_eq!(sorted, PY_FULL_G2.to_vec(), "(c) {scope:?}: {steps:?}");
+        for step in &steps {
+            assert!(!step.command.contains("go"), "(c) {scope:?}: {step:?}");
+        }
+    }
+
+    let plan = deno_plan(&root, deno_changes(&["main.go"]), &profile, true);
+    assert!(!plan.refused, "(d): {plan:?}");
+    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(d): {plan:?}");
+
+    let plan = deno_plan(
+        &root,
+        deno_changes(&[".github/workflows/ci.yml"]),
+        &profile,
+        false,
+    );
+    assert!(!plan.refused, "(e): {plan:?}");
+    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(e): {plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched")),
+        "(e): {plan:?}"
+    );
+}
