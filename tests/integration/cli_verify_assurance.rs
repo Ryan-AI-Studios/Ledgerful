@@ -2241,3 +2241,39 @@ fn cli_verify_go_fast_go_mod_and_gitignore_refuse_through_live_overlay() {
         assert!(steps.is_empty(), "{case}: {value}");
     }
 }
+
+#[test]
+fn cli_verify_go_full_pin_go_mod_only_dry_run_two_git_checks() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("README.md", "# fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "full", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        commands,
+        vec!["git diff --cached --check", "git diff --check"],
+        "{value}"
+    );
+}

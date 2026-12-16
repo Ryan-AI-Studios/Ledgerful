@@ -11036,3 +11036,89 @@ fn go_fast_planner_fails_closed_without_go_mod_or_packages() {
         ))
     );
 }
+
+// ---- 0695: pin today's full-scope behaviour on Go-marked repositories ----
+
+#[test]
+fn go_full_pin_module_without_visible_go_files_two_git_checks() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    let check = |label: &str, extra: &[(&str, &str)], files: &[&str]| {
+        let (_tmp, root) = go_fixture_plus(extra, files);
+        let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+        assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "{label}: {plan:?}");
+    };
+
+    let rows: [&[&str]; 16] = [
+        &[],
+        &["README.md", "docs/guide.md"],
+        &["a/x.gox"],
+        &["README.go.md"],
+        &["go.sum"],
+        &[".x.go"],
+        &["_x.go"],
+        &["Main.GO"],
+        &["testdata/x.go"],
+        &["a/testdata/x.go"],
+        &["_x/x.go"],
+        &[".hid/x.go"],
+        &["a/_y/x.go"],
+        &["a/.z/x.go"],
+        &["vendor/v/v.go"],
+        &["a/vendor/v.go"],
+    ];
+    for (index, files) in rows.iter().enumerate() {
+        check(&format!("row {index} {files:?}"), &[], files);
+    }
+
+    let nested_body = "module fx/tools\n\ngo 1.22\n";
+    check(
+        "nested module tools",
+        &[("tools/go.mod", nested_body)],
+        &["tools/t.go", "tools/t_test.go"],
+    );
+    check(
+        "nested module a/b",
+        &[("a/b/go.mod", nested_body)],
+        &["a/b/c/x.go"],
+    );
+}
+
+#[test]
+fn go_full_pin_go_files_the_search_prunes_two_git_checks() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    let rows: [&[&str]; 6] = [
+        &["node_modules/n/n.go"],
+        &["venv/w/w.go"],
+        &[".venv/w/w.go"],
+        &["a/node_modules/n/n.go"],
+        &["third_party/t/t.go"],
+        &["deps_src/d/d.go"],
+    ];
+    for (index, files) in rows.iter().enumerate() {
+        let (_tmp, root) = go_fixture(files);
+        let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+        assert_eq!(
+            commands(&plan),
+            PY_FULL_G2.to_vec(),
+            "row {index} {files:?}: {plan:?}"
+        );
+    }
+
+    let (_tmp, root) = go_fixture_plus(
+        &[(
+            "a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )],
+        &["a/target/g/g.go"],
+    );
+    let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+    assert_eq!(
+        commands(&plan),
+        PY_FULL_G2.to_vec(),
+        "target beside a nested Cargo.toml: {plan:?}"
+    );
+}
