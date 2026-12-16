@@ -344,7 +344,10 @@ impl<'a> Observation<'a> {
                 break;
             }
             let total = candidate.old_len.saturating_add(candidate.new_len);
-            if total > STATS_PAIR_BYTES || !budget.has_row() || !budget.can_admit(total) {
+            if !budget.has_row() {
+                break;
+            }
+            if total > STATS_PAIR_BYTES || !budget.can_admit(total) {
                 continue;
             }
             if self.work.memory_remaining() < total {

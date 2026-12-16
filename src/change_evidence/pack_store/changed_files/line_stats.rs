@@ -129,6 +129,7 @@ pub(super) fn modified(
     };
     let input = InternedInput::new(old, new);
     let diff = Diff::compute(Algorithm::Myers, &input);
+    // Callers collapse an error from this deadline check to unmeasured counts.
     work.charge(0)?;
     Ok(LineStats::text(
         u64::from(diff.count_additions()),

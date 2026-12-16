@@ -1615,6 +1615,65 @@ fn optional_stats_slice_expiry_leaves_remaining_pairs_unmeasured_with_ok_rows() 
 }
 
 #[test]
+fn expired_detached_slice_deadline_stops_the_first_optional_read_without_spending_shared_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+
+    write_bytes(&root, "pair.txt", b"one\ntwo\nthree\n");
+    git(&root, &["add", "--", "pair.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_hex(&root);
+
+    write_bytes(&root, "pair.txt", b"one\nTWO\nthree\nfour\n");
+    git(&root, &["add", "--", "pair.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "head"]);
+    let head = head_hex(&root);
+
+    let limits = ChangedFileLimits {
+        rows: 100,
+        path_bytes: 100 * 1024,
+    };
+    let unmeasured = observed_with_budgets(
+        &root,
+        &base,
+        &head,
+        ObserveOptions::new(
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            limits,
+            false,
+        ),
+    )
+    .unwrap();
+    let _hook = OptionalStatsHook::pinned();
+    let started = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+    super::optional_stats_test_hook::set_clock(Some(started), Duration::ZERO);
+    super::optional_stats_test_hook::set_slice(Some(Duration::from_millis(1)));
+    let measured = observed_with_budgets(
+        &root,
+        &base,
+        &head,
+        ObserveOptions::new(
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            limits,
+            true,
+        ),
+    )
+    .unwrap();
+    assert_eq!(shapes_only(&measured.rows), shapes_only(&unmeasured.rows));
+    assert_eq!(
+        measured.rows["pair.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert_eq!(measured.work_remaining, unmeasured.work_remaining);
+    assert!(measured.work_remaining.is_some());
+}
+
+#[test]
 fn packed_modified_pairs_are_measured_with_counts_matching_git_numstat() {
     let dir = tempfile::tempdir().unwrap();
     let root = physical_root(&dir);
