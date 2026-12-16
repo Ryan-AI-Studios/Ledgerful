@@ -12,6 +12,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Report line additions, deletions and binary status for each changed file in prepared change evidence. Evidence prepared earlier keeps null counts until it is prepared again.
 - Make `ledgerful verify --scope fast` refuse, instead of planning `cargo fmt`, `cargo clippy` and a scoped `cargo nextest` run, when the repository has no Rust project and the changed files need a Cargo plan. The refusal points at `--scope full` and `[[verify.steps]]`. Clean working trees and docs-only changes on such a repository still pass with no steps.
 - Report the project's last scan time on the dashboard after a plain or base-ref `ledgerful scan`, not only after a clean-tree or impact scan. Scans that write no scan report (`--pr`, `--paths`, a read-only state directory) do not update it, and scan reports written by earlier releases have no time until the next scan.
+- Show the dashboard home normally, with a "No changes in the last 7 days." note, for a repository that has been scanned but has no change in the last 7 days, instead of the first-run "No data yet" panel. The dashboard needs the project's last scan time, which is recorded after a plain or base-ref `ledgerful scan`.
 
 ## [0.2.24] - 2026-12-12
 

@@ -48,13 +48,13 @@
       "sha256-wNW8RlBM0/dQVDbFgqWrR2HhuF3hTCBa7agnxYjGNRM="
     ],
     "/dashboard": [
+      "sha256-2q70Ofjqt73h0GJlB0SZ9lTWOOZQbntZZDE3WI7juI4=",
       "sha256-ACyJ4n09tc19NeOTri+dH6j47++wc3jme/9DhpA3hJE=",
       "sha256-FyuE55tzd1pwZ7XBhv7Ky7xbwMey0PM3SNIhYia3F6k=",
       "sha256-InsF6ojfCvhscRlxNz7lvsLveaYmb8kR4KT2BjKuHsA=",
       "sha256-OBTN3RiyCV4Bq7dFqZ5a2pAXjnCcCYeTJMO2I/LYKeo=",
       "sha256-eNLke58MF3le0iRyyTxTjFwsUKW2BlrXs418x2LniLk=",
-      "sha256-hXinWR0OuBYVJa8xoip0UaZxL4YvsONVlYGJEtqkhXg=",
-      "sha256-lxDkWcEw08CgcduP00EEWWBo6b1ZUwFAs2dCJ6uzLBs="
+      "sha256-hXinWR0OuBYVJa8xoip0UaZxL4YvsONVlYGJEtqkhXg="
     ],
     "/docs": [
       "sha256-0CVqSs2+K5VOSLuzzuNLRezjuqY6Yxeb3NtclFPGndk=",
@@ -172,6 +172,7 @@
     "sha256-0CVqSs2+K5VOSLuzzuNLRezjuqY6Yxeb3NtclFPGndk=",
     "sha256-0t1ygXaL+TpwVk3KB1A+0/It51WnqwmP/VeY9Obw9/U=",
     "sha256-2Ph5Ta1hn69///VnnCJKeVsjCLecH5nnupourzx9xJE=",
+    "sha256-2q70Ofjqt73h0GJlB0SZ9lTWOOZQbntZZDE3WI7juI4=",
     "sha256-727l+i1FSGRDO1Aomj9ihNWp0C5NrIIUie28dzYfiq0=",
     "sha256-74Xl12k3oDkgMSD+fErvZC/LrJnyfgusb8XEqcenxaw=",
     "sha256-ACyJ4n09tc19NeOTri+dH6j47++wc3jme/9DhpA3hJE=",
@@ -206,7 +207,6 @@
     "sha256-heoyNTAa+h9udZLj7eQR1Kja6CYBBsQ0v9ZQdFg3ZLk=",
     "sha256-i8AW353N6iAP8JoJQnZ+BRTANubrjG8lKIFK203OJKc=",
     "sha256-kd8dV7iyY4vCQg4LADmZHdrqJPRRTFYANccGhgOdlSg=",
-    "sha256-lxDkWcEw08CgcduP00EEWWBo6b1ZUwFAs2dCJ6uzLBs=",
     "sha256-pkrWY3tAXdJElRcFIkmbE42AGQJ7d21Ucd/BbmhDyF4=",
     "sha256-qF62U2UWWdJKcuBm+3Zza8qumLdG3FHYBTclnlhBsJs=",
     "sha256-qwCney8mEdut6MnioCg0JnnHINwkSaIW/BurV3nNGNU=",
