@@ -345,6 +345,65 @@ fn cli_verify_assurance_non_rust_clean_fast_human() {
 }
 
 #[test]
+fn cli_verify_assurance_non_rust_source_fast_refuses_without_cargo() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::write(
+        root.join("package.json"),
+        "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/app.ts"), "export const a = 1;\n").unwrap();
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/app.ts"), "export const a = 2;\n").unwrap();
+
+    let refused = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
+    let value = parse_json(&refused);
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(reason.contains("no Rust project"), "{value}");
+    assert!(reason.contains("--scope full"), "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(
+        steps
+            .iter()
+            .all(|s| !s["command"].as_str().unwrap_or("").starts_with("cargo")),
+        "{value}"
+    );
+
+    let allowed = spawn_verify(
+        root,
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--dry-run",
+            "--json",
+            "--allow-full-fallback",
+        ],
+        None,
+    );
+    assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
+    let value = parse_json(&allowed);
+    assert_eq!(value["refused"], false, "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(
+        steps
+            .iter()
+            .all(|s| !s["command"].as_str().unwrap_or("").starts_with("cargo")),
+        "{value}"
+    );
+}
+
+#[test]
 fn cli_verify_assurance_manual_dry_run_json() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
