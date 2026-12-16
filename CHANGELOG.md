@@ -9,6 +9,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Make `ledgerful verify --scope fast` plan a Deno project: it runs `deno fmt --check` and `deno lint` on the changed script files and `deno test --cached-only` on the changed test files and the test files next to the changed sources, and it stops with the reason when it cannot find a test or meets a change it cannot judge (a config file, a Rust file, a style sheet). No new program is run, and other languages keep the existing refusal.
+- Make `ledgerful verify --scope fast` plan a Python project: on a project whose only recognised project is Python it runs `python -m pytest` on the present changed test files found by name and the test files next to or mirrored for the changed `.py` files, and it refuses with the files and a remedy when it cannot. It does not run formatters or linters, and it does not change `--scope full`, which runs no Python tests on a Python project today. A config, lock or docs-build file change that reaches the planner on a Python project (for example `setup.cfg` in a repository with a scanned `.py` file, or `docs/Makefile`) now stops with a message where it used to pass with no checks, and a repository with a Go, Java or similar root marker is not treated as Python. Known limit: a lone non-legacy file under `docs/` (for example `docs/make.bat`) or a rename whose destination is a non-legacy path under `docs/` (for example `docs/mod.txt`) still passes with no steps on the command line; see `docs/verify-performance.md`.
 
 ### Fixed
 

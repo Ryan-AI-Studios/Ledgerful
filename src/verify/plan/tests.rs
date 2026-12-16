@@ -6750,3 +6750,2342 @@ fn test_fast_deno_script_to_script_rename_keeps_passing() {
         ]
     );
 }
+
+// ---- 0692: pin today's fast-verify behaviour on Python-marked repositories ----
+
+const PY_MARKER_BODY: &str = "[project]\nname = \"fx\"\n";
+
+/// A Python-marked repository: `pyproject.toml` plus every listed file (`x = 1`).
+fn python_fixture(files: &[&str]) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(&str, &str)> = vec![("pyproject.toml", PY_MARKER_BODY)];
+    entries.extend(files.iter().map(|path| (*path, "x = 1\n")));
+    foreign_fixture(&entries)
+}
+
+#[test]
+fn python_fast_pin_rust_profile_with_python_markers_cargo_plan_unchanged() {
+    let (_tmp_with, root_with) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn a() {}\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+    ]);
+    let (_tmp_without, root_without) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn a() {}\n"),
+    ]);
+    let packet = packet_with_paths(&["src/lib.rs"]);
+    let profile = rust_profile();
+    assert_eq!(
+        plan_at(&root_with, &packet, None, &profile),
+        plan_at(&root_without, &packet, None, &profile)
+    );
+}
+
+#[test]
+fn python_fast_pin_node_profile_with_python_markers_no_planner_text() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("package.json", "{\"name\":\"fx\"}\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+    ]);
+    let profile = node_profile();
+    let refused = deno_plan(&root, deno_changes(&["src/app.py"]), &profile, false);
+    assert!(refused.refused, "{:?}", refused.steps);
+    assert!(refused.steps.is_empty(), "{:?}", refused.steps);
+    assert_eq!(refused.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+    let allowed = deno_plan(&root, deno_changes(&["src/app.py"]), &profile, true);
+    assert!(!allowed.refused, "{:?}", allowed.fallback_reason);
+    assert_eq!(allowed.fallback_reason.as_deref(), Some(NO_PLANNER_FULL));
+}
+
+#[test]
+fn python_fast_pin_broken_package_json_with_python_markers_no_planner_text() {
+    let (_tmp, root) =
+        foreign_fixture(&[("package.json", "{\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let profile = crate::platform::repository::detect_repository(root.as_std_path());
+    assert!(profile.node.is_none(), "{:?}", profile.node);
+    assert!(
+        profile
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundPackageJson),
+        "{:?}",
+        profile.evidence
+    );
+    let refused = deno_plan(&root, deno_changes(&["src/app.py"]), &profile, false);
+    assert!(refused.refused, "{:?}", refused.steps);
+    assert!(refused.steps.is_empty(), "{:?}", refused.steps);
+    assert_eq!(refused.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+    let allowed = deno_plan(&root, deno_changes(&["src/app.py"]), &profile, true);
+    assert!(!allowed.refused, "{:?}", allowed.fallback_reason);
+    assert_eq!(allowed.fallback_reason.as_deref(), Some(NO_PLANNER_FULL));
+}
+
+#[test]
+fn python_fast_pin_deno_profile_with_python_markers_deno_planner_owns_it() {
+    let (_tmp, root) =
+        foreign_fixture(&[("deno.json", "{}\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/pkg/mod.py"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed path(s) outside what fast scope covers on a Deno project: src/pkg/mod.py"
+        )))
+    );
+}
+
+#[test]
+fn python_fast_pin_ambiguous_or_broken_deno_with_python_markers_no_planner_text() {
+    let (_ambiguous_tmp, ambiguous_root) = foreign_fixture(&[
+        ("deno.json", "{}\n"),
+        ("deno.jsonc", "{}\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+    ]);
+    let ambiguous = crate::platform::repository::detect_repository(ambiguous_root.as_std_path());
+    assert!(
+        ambiguous
+            .warnings
+            .contains(&crate::platform::repository::DetectionWarning::AmbiguousDenoConfig),
+        "{:?}",
+        ambiguous.warnings
+    );
+    assert!(
+        ambiguous
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundDenoJson),
+        "{:?}",
+        ambiguous.evidence
+    );
+    let plan = deno_plan(
+        &ambiguous_root,
+        deno_changes(&["src/pkg/mod.py"]),
+        &ambiguous,
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(plan.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+
+    let (_broken_tmp, broken_root) =
+        foreign_fixture(&[("deno.json", "{\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let broken = crate::platform::repository::detect_repository(broken_root.as_std_path());
+    assert!(broken.deno.is_none(), "{:?}", broken.deno);
+    assert!(
+        broken
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundDenoJson),
+        "{:?}",
+        broken.evidence
+    );
+    let plan = deno_plan(
+        &broken_root,
+        deno_changes(&["src/pkg/mod.py"]),
+        &broken,
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(plan.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+}
+
+#[test]
+fn python_fast_pin_unmarked_python_repo_no_planner_text() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("src/pkg/mod.py", "x = 1\n"),
+        ("src/pkg/test_mod.py", "x = 1\n"),
+    ]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/pkg/mod.py"]),
+        &crate::platform::repository::RepositoryProfile::default(),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(plan.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+}
+
+fn python_prefix_label(
+    root: &camino::Utf8Path,
+    paths: &[&str],
+    rust_crates: Option<super::embedded::RustCrates>,
+    refusal_only: bool,
+    allow_full_fallback: bool,
+) -> String {
+    prefix_label(&classify_fast_plan_prefix(
+        &packet_with_paths(paths),
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &crate::platform::repository::RepositoryProfile::default(),
+        root.as_std_path(),
+        allow_full_fallback,
+        refusal_only,
+        rust_crates,
+    ))
+}
+
+#[test]
+fn python_fast_pin_marked_repo_empty_and_docs_only_zero_step() {
+    let (_tmp, root) = python_fixture(&["README.md", "docs/guide.md"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    for packet in [
+        ImpactPacket::default(),
+        packet_with_paths(&["README.md", "docs/guide.md"]),
+    ] {
+        let plan = plan_at(&root, &packet, None, &profile);
+        assert!(!plan.refused, "{:?}", plan.fallback_reason);
+        assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+        assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    }
+}
+
+#[test]
+fn python_fast_pin_marked_repo_shared_infra_full_plan_two_git_checks() {
+    let (_tmp, root) = python_fixture(&["src/config/settings.py"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/config/settings.py"]),
+        &crate::platform::repository::RepositoryProfile::default(),
+        false,
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched"))
+    );
+    assert_eq!(
+        commands(&plan),
+        vec!["git diff --cached --check", "git diff --check"]
+    );
+}
+
+#[test]
+fn python_fast_pin_marked_repo_full_scope_no_python_command() {
+    let (_tmp, root) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let packet = packet_with_paths(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let layout = crate::state::layout::Layout::new(&root);
+    let plan = build_plan_scoped_with_options(
+        &packet,
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &crate::platform::repository::RepositoryProfile::default(),
+        VerifyScope::Full,
+        None,
+        &layout,
+        false,
+        false,
+    );
+    let plan_commands = commands(&plan);
+    assert_eq!(
+        plan_commands,
+        vec!["git diff --cached --check", "git diff --check"]
+    );
+    for command in plan_commands {
+        assert!(!command.contains("python"), "{command}");
+        assert!(!command.contains("pytest"), "{command}");
+    }
+}
+
+#[test]
+fn python_fast_pin_marked_repo_embedded_read_refuses_before_planner() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("pyproject.toml", PY_MARKER_BODY),
+        ("app.py", "open(\"templates/message.txt\").read()\n"),
+    ]);
+    let plan = plan_at(
+        &root,
+        &packet_with_paths(&["templates/message.txt"]),
+        None,
+        &crate::platform::repository::RepositoryProfile::default(),
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("templates/message.txt: non-Rust embedded read (app.py: open)"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn python_fast_pin_marked_repo_docs_rename_zero_step() {
+    let (_tmp, root) = python_fixture(&["docs/b.md"]);
+    let packet = ImpactPacket {
+        changes: vec![ChangedFile {
+            path: PathBuf::from("docs/b.md"),
+            status: "Renamed".to_string(),
+            old_path: Some(PathBuf::from("docs/a.md")),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let plan = plan_at(
+        &root,
+        &packet,
+        None,
+        &crate::platform::repository::RepositoryProfile::default(),
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+}
+
+#[test]
+fn python_fast_pin_foreign_marker_repo_is_not_python_go_source_and_lone_gitignore_unchanged() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let fixtures: [(&[(&str, &str)], &str); 3] = [
+        (
+            &[
+                ("requirements.txt", "pytest\n"),
+                ("go.mod", "module fx\n"),
+                ("cmd/main.go", "package main\n"),
+                (".gitignore", "target\n"),
+            ],
+            "cmd/main.go",
+        ),
+        (
+            &[
+                ("setup.cfg", "[metadata]\n"),
+                ("pom.xml", "<project/>\n"),
+                ("src/main/java/App.java", "class App {}\n"),
+            ],
+            "src/main/java/App.java",
+        ),
+        (
+            &[
+                ("tox.ini", "[tox]\n"),
+                ("CMakeLists.txt", "project(fx)\n"),
+                ("src/main.cpp", "int main() { return 0; }\n"),
+            ],
+            "src/main.cpp",
+        ),
+    ];
+    for (index, entry) in fixtures.iter().enumerate() {
+        let (files, source) = *entry;
+        let (_tmp, root) = foreign_fixture(files);
+        let refused = deno_plan(&root, deno_changes(&[source]), &profile, false);
+        assert!(refused.refused, "row {index}: {:?}", refused.steps);
+        assert!(refused.steps.is_empty(), "row {index}: {:?}", refused.steps);
+        assert_eq!(
+            refused.fallback_reason.as_deref(),
+            Some(NO_PLANNER_REFUSED),
+            "row {index}"
+        );
+        let allowed = deno_plan(&root, deno_changes(&[source]), &profile, true);
+        assert!(
+            !allowed.refused,
+            "row {index}: {:?}",
+            allowed.fallback_reason
+        );
+        assert_eq!(
+            allowed.fallback_reason.as_deref(),
+            Some(NO_PLANNER_FULL),
+            "row {index}"
+        );
+        let gitignore = deno_plan(&root, deno_changes(&[".gitignore"]), &profile, false);
+        assert!(
+            !gitignore.refused,
+            "row {index}: {:?}",
+            gitignore.fallback_reason
+        );
+        assert!(
+            gitignore.steps.is_empty(),
+            "row {index}: {:?}",
+            gitignore.steps
+        );
+        assert!(
+            gitignore.fallback_reason.is_none(),
+            "row {index}: {:?}",
+            gitignore.fallback_reason
+        );
+    }
+
+    let (_tmp, root) = foreign_fixture(&[
+        ("requirements.txt", "pytest\n"),
+        ("Package.swift", "// swift-tools-version:5.9\n"),
+    ]);
+    let gitignore = deno_plan(&root, deno_changes(&[".gitignore"]), &profile, false);
+    assert!(!gitignore.refused, "{:?}", gitignore.fallback_reason);
+    assert!(gitignore.steps.is_empty(), "{:?}", gitignore.steps);
+    assert!(
+        gitignore.fallback_reason.is_none(),
+        "{:?}",
+        gitignore.fallback_reason
+    );
+}
+
+#[test]
+fn python_fast_pin_marked_repo_root_rst_read_by_setup_py_embedded_read_refusal() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("pyproject.toml", PY_MARKER_BODY),
+        ("setup.py", "open(\"README.rst\").read()\n"),
+    ]);
+    let plan = plan_at(
+        &root,
+        &packet_with_paths(&["README.rst"]),
+        None,
+        &crate::platform::repository::RepositoryProfile::default(),
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("README.rst: non-Rust embedded read (setup.py: open)"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn python_fast_pin_marked_repo_root_text_documents_zero_step() {
+    let (_tmp, root) = python_fixture(&["README.rst", "CHANGELOG.rst", "HISTORY.txt", "AUTHORS"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    for path in ["README.rst", "CHANGELOG.rst", "HISTORY.txt", "AUTHORS"] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(!plan.refused, "{path}: {:?}", plan.fallback_reason);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+        assert!(
+            plan.fallback_reason.is_none(),
+            "{path}: {:?}",
+            plan.fallback_reason
+        );
+    }
+}
+
+#[test]
+fn python_fast_pin_nested_rust_memo_with_python_markers_cargo_selected_as_without_markers() {
+    let (_with_tmp, with_markers) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let (_without_tmp, without_markers) = foreign_fixture(&[
+        ("src/pkg/mod.py", "x = 1\n"),
+        ("src/pkg/test_mod.py", "x = 1\n"),
+    ]);
+    for memo in [
+        super::embedded::RustCrates::Present,
+        super::embedded::RustCrates::Unknown("oversized"),
+    ] {
+        let with =
+            python_prefix_label(&with_markers, &["src/pkg/mod.py"], Some(memo), false, false);
+        let without = python_prefix_label(
+            &without_markers,
+            &["src/pkg/mod.py"],
+            Some(memo),
+            false,
+            false,
+        );
+        assert_eq!(with, without, "{memo:?}");
+        assert!(
+            !with.contains("no Rust project at the repository root"),
+            "{with}"
+        );
+    }
+}
+
+// ---- 0692: red probe for the Python fast planner (briefs 2A and 2B) ----
+
+const PY_REMEDY: &str = "set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today)";
+
+const PY_CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)";
+
+fn py_refusal(trigger: &str) -> String {
+    pinned_refusal(&format!("{trigger}; {PY_REMEDY}"))
+}
+
+fn py_running_full(trigger: &str) -> String {
+    pinned_running_full(&format!("{trigger}; {PY_REMEDY}"))
+}
+
+fn py_no_test_trigger(list: &str) -> String {
+    format!("no Python test found by name convention ({PY_CONVENTION}) for: {list}")
+}
+
+fn py_change(path: &str, status: &str, old_path: Option<&str>) -> ChangedFile {
+    ChangedFile {
+        path: PathBuf::from(path),
+        status: status.to_string(),
+        old_path: old_path.map(PathBuf::from),
+        ..Default::default()
+    }
+}
+
+fn python_plan_with(
+    files: &[&str],
+    changes: Vec<ChangedFile>,
+    config: &crate::config::model::VerifyConfig,
+    allow_full_fallback: bool,
+) -> VerificationPlan {
+    let (_tmp, root) = python_fixture(files);
+    deno_plan_with_config(
+        &root,
+        changes,
+        &crate::platform::repository::RepositoryProfile::default(),
+        config,
+        allow_full_fallback,
+    )
+}
+
+fn python_plan_files(files: &[&str], changes: Vec<ChangedFile>) -> VerificationPlan {
+    python_plan_with(
+        files,
+        changes,
+        &crate::config::model::VerifyConfig::default(),
+        false,
+    )
+}
+
+fn python_fs_is_case_sensitive() -> bool {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("a"), "x = 1\n").expect("write");
+    !tmp.path().join("A").exists()
+}
+
+#[test]
+fn python_fast_sibling_test_plans_one_pytest_step() {
+    let plan = python_plan_files(
+        &["src/pkg/mod.py", "src/pkg/test_mod.py"],
+        vec![py_change("src/pkg/mod.py", "Modified", None)],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    let step = &plan.steps[0];
+    assert_eq!(step.command, "python -m pytest src/pkg/test_mod.py");
+    assert!(!step.shell, "{step:?}");
+    assert_eq!(step.timeout_secs, 400);
+    assert_eq!(
+        step.description,
+        "Scoped: pytest on 1 test file(s) by name convention"
+    );
+    assert_eq!(step.budget_source.as_deref(), Some("auto"));
+    assert_eq!(plan.source, Some(PlanSource::AutoPolicy));
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+}
+
+#[test]
+fn python_fast_changed_test_file_selects_itself() {
+    let files = [
+        "src/pkg/mod.py",
+        "src/pkg/mod_test.py",
+        "src/pkg/test_mod.py",
+    ];
+    let plan = python_plan_files(
+        &files,
+        vec![py_change("src/pkg/mod_test.py", "Modified", None)],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    assert_eq!(
+        plan.steps[0].command,
+        "python -m pytest src/pkg/mod_test.py"
+    );
+    let plan = python_plan_files(
+        &files,
+        vec![py_change("src/pkg/test_mod.py", "Modified", None)],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    assert_eq!(
+        plan.steps[0].command,
+        "python -m pytest src/pkg/test_mod.py"
+    );
+}
+
+#[test]
+fn python_fast_several_changes_sorted_deduplicated_args() {
+    let mut staged_test = py_change("pkg/test_a.py", "Modified", None);
+    staged_test.is_staged = true;
+    let plan = python_plan_files(
+        &[
+            "pkg/a.py",
+            "pkg/test_a.py",
+            "pkg/a_test.py",
+            "pkg/b.py",
+            "tests/pkg/test_b.py",
+        ],
+        vec![
+            py_change("pkg/b.py", "Modified", None),
+            py_change("pkg/a.py", "Modified", None),
+            py_change("pkg/test_a.py", "Modified", None),
+            staged_test,
+        ],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    assert_eq!(
+        plan.steps[0].command,
+        "python -m pytest pkg/a_test.py pkg/test_a.py tests/pkg/test_b.py"
+    );
+    assert_eq!(
+        plan.steps[0].description,
+        "Scoped: pytest on 3 test file(s) by name convention"
+    );
+}
+
+#[test]
+fn python_fast_accepted_layouts_table() {
+    let cases = [
+        ("pkg/mod.py", "tests/pkg/test_mod.py"),
+        ("src/pkg/mod.py", "tests/pkg/mod_test.py"),
+        ("pkg/mod.py", "pkg/tests/test_mod.py"),
+        ("pkg/mod.py", "pkg/test/mod_test.py"),
+        ("mod.py", "tests/test_mod.py"),
+        ("src/mod.py", "test/test_mod.py"),
+        ("mod.py", "test_mod.py"),
+        ("src/pkg/mod.py", "src/pkg/mod_test.py"),
+    ];
+    for (index, &(source, test_path)) in cases.iter().enumerate() {
+        let plan = python_plan_files(
+            &[source, test_path],
+            vec![py_change(source, "Modified", None)],
+        );
+        assert_eq!(plan.steps.len(), 1, "row {index}: {:?}", plan.steps);
+        assert_eq!(
+            plan.steps[0].command,
+            format!("python -m pytest {test_path}"),
+            "row {index}"
+        );
+        assert!(
+            plan.fallback_reason.is_none(),
+            "row {index}: {:?}",
+            plan.fallback_reason
+        );
+        assert!(!plan.refused, "row {index}: {:?}", plan.fallback_reason);
+    }
+}
+
+#[test]
+fn python_fast_refusing_layouts_table() {
+    let cases = [
+        ("src/pkg/mod.py", "tests/test_mod.py"),
+        ("src/pkg/mod.py", "tests/unit/pkg/test_mod.py"),
+        ("mypkg/sub/mod.py", "tests/sub/test_mod.py"),
+        ("app/models.py", "app/tests.py"),
+        ("app/models.py", "app/tests/test_views.py"),
+        ("pkg/mod.py", "pkg/test_other.py"),
+        ("pkg/mod.py", "pkg/Test_Mod.py"),
+    ];
+    let case_sensitive = python_fs_is_case_sensitive();
+    for (index, &(source, extra)) in cases.iter().enumerate() {
+        if !case_sensitive && extra == "pkg/Test_Mod.py" {
+            // On a case-insensitive file system (Windows, default macOS)
+            // `pkg/Test_Mod.py` is found as the test of `pkg/mod.py`.
+            continue;
+        }
+        let plan = python_plan_files(&[source, extra], vec![py_change(source, "Modified", None)]);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&py_no_test_trigger(source))),
+            "row {index}"
+        );
+        assert!(plan.refused, "row {index}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "row {index}: {:?}", plan.steps);
+    }
+}
+
+#[test]
+fn python_fast_no_test_refusal_text_literal() {
+    let plan = python_plan_files(
+        &["src/pkg/mod.py"],
+        vec![py_change("src/pkg/mod.py", "Modified", None)],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("src/pkg/mod.py")))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+#[test]
+fn python_fast_no_test_allow_full_fallback_runs_only_git_checks() {
+    let plan = python_plan_with(
+        &["src/pkg/mod.py"],
+        vec![py_change("src/pkg/mod.py", "Modified", None)],
+        &crate::config::model::VerifyConfig::default(),
+        true,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_running_full(&py_no_test_trigger("src/pkg/mod.py")))
+    );
+    assert!(!plan.refused, "{:?}", plan.steps);
+    let plan_commands = commands(&plan);
+    assert_eq!(
+        plan_commands,
+        vec!["git diff --cached --check", "git diff --check"]
+    );
+    for command in plan_commands {
+        assert!(!command.contains("python"), "{command}");
+        assert!(!command.contains("pytest"), "{command}");
+    }
+}
+
+#[test]
+fn python_fast_deleted_source_runs_sibling_test_only() {
+    let plan = python_plan_files(
+        &["src/pkg/test_mod.py"],
+        vec![py_change("src/pkg/mod.py", "Deleted", None)],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    assert_eq!(
+        plan.steps[0].command,
+        "python -m pytest src/pkg/test_mod.py"
+    );
+
+    let plan = python_plan_files(&[], vec![py_change("src/pkg/mod.py", "Deleted", None)]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("src/pkg/mod.py")))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+
+    let plan = python_plan_files(&[], vec![py_change("src/pkg/test_mod.py", "Deleted", None)]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("src/pkg/test_mod.py")))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+#[test]
+fn python_fast_renames_cases() {
+    // (a) script rename to a new script runs the tests of both names.
+    let plan = python_plan_files(
+        &[
+            "src/pkg/new.py",
+            "src/pkg/test_new.py",
+            "src/pkg/test_old.py",
+        ],
+        vec![py_change(
+            "src/pkg/new.py",
+            "Renamed",
+            Some("src/pkg/old.py"),
+        )],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    assert_eq!(
+        plan.steps[0].command,
+        "python -m pytest src/pkg/test_new.py src/pkg/test_old.py"
+    );
+
+    // (b) script renamed to a document runs the old sibling test, or refuses
+    // naming the old script when no test exists.
+    let plan = python_plan_files(
+        &["docs/old.md", "src/pkg/test_old.py"],
+        vec![py_change("docs/old.md", "Renamed", Some("src/pkg/old.py"))],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    assert_eq!(
+        plan.steps[0].command,
+        "python -m pytest src/pkg/test_old.py"
+    );
+    let plan = python_plan_files(
+        &["docs/old.md"],
+        vec![py_change("docs/old.md", "Renamed", Some("src/pkg/old.py"))],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("src/pkg/old.py")))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+
+    // (c) staged rename onto a test name plus an unstaged delete refuses.
+    let mut renamed = py_change("src/pkg/test_new.py", "Renamed", Some("src/pkg/old.py"));
+    renamed.is_staged = true;
+    let plan = python_plan_files(
+        &[],
+        vec![renamed, py_change("src/pkg/test_new.py", "Deleted", None)],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("src/pkg/old.py")))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+
+    // (d) script renamed onto a present test file runs that test.
+    let plan = python_plan_files(
+        &["src/pkg/test_old.py"],
+        vec![py_change(
+            "src/pkg/test_old.py",
+            "Renamed",
+            Some("src/pkg/old.py"),
+        )],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    assert_eq!(
+        plan.steps[0].command,
+        "python -m pytest src/pkg/test_old.py"
+    );
+
+    // (e) test renamed to a document with nothing else refuses naming the
+    // old test path.
+    let plan = python_plan_files(
+        &["docs/notes.md"],
+        vec![py_change(
+            "docs/notes.md",
+            "Renamed",
+            Some("tests/test_a.py"),
+        )],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("tests/test_a.py")))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+
+    // (f) script renamed onto an unrelated present test still needs a test
+    // for the removed script.
+    let plan = python_plan_files(
+        &["src/pkg/test_other.py"],
+        vec![py_change(
+            "src/pkg/test_other.py",
+            "Renamed",
+            Some("src/pkg/old.py"),
+        )],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("src/pkg/old.py")))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+
+    // (g) two renames of one source refuse in either entry order when one
+    // destination is not a kept non-test script.
+    for changes in [
+        vec![
+            py_change("docs/old.md", "Renamed", Some("src/pkg/old.py")),
+            py_change("src/pkg/new.py", "Renamed", Some("src/pkg/old.py")),
+        ],
+        vec![
+            py_change("src/pkg/new.py", "Renamed", Some("src/pkg/old.py")),
+            py_change("docs/old.md", "Renamed", Some("src/pkg/old.py")),
+        ],
+    ] {
+        let plan = python_plan_files(
+            &["src/pkg/new.py", "src/pkg/test_new.py", "docs/old.md"],
+            changes,
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&py_no_test_trigger("src/pkg/old.py")))
+        );
+        assert!(plan.refused, "{:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    }
+}
+
+#[test]
+fn python_fast_backslash_paths_render_forward_slashes() {
+    let plan = python_plan_files(
+        &["src/pkg/mod.py", "src/pkg/test_mod.py"],
+        vec![py_change("src\\pkg\\mod.py", "Modified", None)],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    assert_eq!(
+        plan.steps[0].command,
+        "python -m pytest src/pkg/test_mod.py"
+    );
+}
+
+#[test]
+fn python_fast_unowned_paths_refuse_alone_table() {
+    let cases = [
+        "setup.cfg",
+        "tox.ini",
+        "pytest.ini",
+        "requirements-dev.txt",
+        "requirements.txt",
+        "docs/requirements.txt",
+        "constraints.txt",
+        "uv.lock",
+        "Pipfile",
+        "pyproject.toml",
+        "stubs/mod.pyi",
+        "ext/fast.pyx",
+        "A.PY",
+        ".gitignore",
+        "notes.rst",
+        "pkg/README.rst",
+        "scripts/run.sh",
+        "data/cases.json",
+        "img/logo.png",
+        "docs/build.sh",
+        "docs/x.mts",
+        "docs/Requirements.txt",
+        "docs/dev-requirements.txt",
+        "docs/build-constraints.txt",
+        "docs/requirements/docs.txt",
+        "docs/CMakeLists.txt",
+        "docs/notes.txt",
+        "notes.txt",
+        "src/lib.rs",
+        "cmd/main.go",
+        "packaging/build.py",
+        "scripts/bump-manifests.sh",
+    ];
+    for (index, &path) in cases.iter().enumerate() {
+        let plan = python_plan_files(&[], vec![py_change(path, "Modified", None)]);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed path(s) outside what fast scope covers on a Python project: {path}"
+            ))),
+            "row {index}"
+        );
+        assert!(plan.refused, "row {index}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "row {index}: {:?}", plan.steps);
+    }
+}
+
+#[test]
+fn python_fast_unowned_paths_refuse_beside_tested_script() {
+    let cases = [
+        "setup.cfg",
+        "tox.ini",
+        "pytest.ini",
+        "requirements-dev.txt",
+        "requirements.txt",
+        "docs/requirements.txt",
+        "constraints.txt",
+        "uv.lock",
+        "Pipfile",
+        "pyproject.toml",
+        "stubs/mod.pyi",
+        "ext/fast.pyx",
+        "A.PY",
+        ".gitignore",
+        "notes.rst",
+        "pkg/README.rst",
+        "scripts/run.sh",
+        "data/cases.json",
+        "img/logo.png",
+        "docs/build.sh",
+        "docs/x.mts",
+        "docs/Requirements.txt",
+        "docs/dev-requirements.txt",
+        "docs/build-constraints.txt",
+        "docs/requirements/docs.txt",
+        "docs/CMakeLists.txt",
+        "docs/notes.txt",
+        "notes.txt",
+        "src/lib.rs",
+        "cmd/main.go",
+        "packaging/build.py",
+        "scripts/bump-manifests.sh",
+    ];
+    for (index, &path) in cases.iter().enumerate() {
+        let plan = python_plan_files(
+            &["src/pkg/mod.py", "src/pkg/test_mod.py"],
+            vec![
+                py_change("src/pkg/mod.py", "Modified", None),
+                py_change(path, "Modified", None),
+            ],
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed path(s) outside what fast scope covers on a Python project: {path}"
+            ))),
+            "row {index}"
+        );
+        assert!(plan.refused, "row {index}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "row {index}: {:?}", plan.steps);
+    }
+}
+
+#[test]
+fn python_fast_shared_files_refuse_not_satisfied_by_name_lookalike() {
+    let shared = [
+        "conftest.py",
+        "tests/conftest.py",
+        "pkg/__init__.py",
+        "setup.py",
+    ];
+    for (index, &path) in shared.iter().enumerate() {
+        let files = [
+            "tests/test_conftest.py",
+            "pkg/test_init.py",
+            "test_setup.py",
+            path,
+        ];
+        let plan = python_plan_files(&files, vec![py_change(path, "Modified", None)]);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed Python file(s) that can affect many tests, which fast scope cannot select: {path}"
+            ))),
+            "row {index}"
+        );
+        assert!(plan.refused, "row {index}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "row {index}: {:?}", plan.steps);
+    }
+
+    let plan = python_plan_files(
+        &["docs/conftest.md", "tests/test_conftest.py"],
+        vec![py_change(
+            "docs/conftest.md",
+            "Renamed",
+            Some("conftest.py"),
+        )],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "changed Python file(s) that can affect many tests, which fast scope cannot select: conftest.py"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+// ---- 0692: red probe for the Python fast planner (briefs 2C and 2D) ----
+
+#[test]
+fn python_fast_special_characters_refuse_table() {
+    let cases = [
+        "pkg/m[1].py",
+        "pkg/m*.py",
+        "pkg/m?.py",
+        "pkg/m{a}.py",
+        "pkg/m%x.py",
+        "pkg/a^b.py",
+        "pkg/mod::x.py",
+        "pkg/!m.py",
+        "!pkg/m.py",
+    ];
+    let (_tmp, root) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    for (index, &path) in cases.iter().enumerate() {
+        let full = root.join(path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent.as_std_path()).expect("mkdir");
+        }
+        let on_disk = fs::write(full.as_std_path(), "x = 1\n").is_ok();
+        let disk_note = if on_disk {
+            "written to disk"
+        } else {
+            "not creatable on this OS; R-G runs before R-M"
+        };
+        let plan = deno_plan(
+            &root,
+            vec![
+                py_change("src/pkg/mod.py", "Modified", None),
+                py_change(path, "Modified", None),
+            ],
+            &profile,
+            false,
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed path(s) contain characters that pytest or the command line may treat specially: {path}"
+            ))),
+            "row {index}: {path} ({disk_note})"
+        );
+        assert!(
+            plan.refused,
+            "row {index}: {path} ({disk_note}): {:?}",
+            plan.steps
+        );
+        assert!(
+            plan.steps.is_empty(),
+            "row {index}: {path} ({disk_note}): {:?}",
+            plan.steps
+        );
+    }
+}
+
+#[test]
+fn python_fast_control_character_refuses() {
+    let (_tmp, root) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+
+    // (a) a script change with a bell and a rename source with a newline.
+    let plan = deno_plan(
+        &root,
+        vec![
+            py_change("pkg/m\u{7}.py", "Modified", None),
+            py_change("docs/archive.md", "Renamed", Some("pkg/m\n.py")),
+        ],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "changed path(s) cannot be shell-quoted: pkg/m\\u{7}.py, pkg/m\\n.py"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert!(
+        plan.fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .all(|c| !c.is_control()),
+        "{:?}",
+        plan.fallback_reason
+    );
+
+    // (b) ESC plus `[` is R-Q, not R-G.
+    let plan = deno_plan(
+        &root,
+        vec![py_change("pkg/\u{1b}[31m.py", "Modified", None)],
+        &profile,
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "changed path(s) cannot be shell-quoted: pkg/\\u{1b}[31m.py"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert!(
+        plan.fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .all(|c| !c.is_control()),
+        "{:?}",
+        plan.fallback_reason
+    );
+
+    // (c) control characters in a document-looking path, beside an unowned
+    // path, and as a rename destination all refuse under R-Q.
+    let cases: [(&str, Vec<ChangedFile>, &str); 3] = [
+        (
+            "docs bell alone",
+            vec![py_change("docs/\u{7}.md", "Modified", None)],
+            "docs/\\u{7}.md",
+        ),
+        (
+            "docs bell beside control json",
+            vec![
+                py_change("docs/\u{7}.md", "Modified", None),
+                py_change("bad\u{1b}.json", "Modified", None),
+            ],
+            "bad\\u{1b}.json, docs/\\u{7}.md",
+        ),
+        (
+            "rename into control docs",
+            vec![py_change("docs/\u{7}.md", "Renamed", Some("docs/a.md"))],
+            "docs/\\u{7}.md",
+        ),
+    ];
+    for (index, (label, changes, list)) in cases.into_iter().enumerate() {
+        let plan = deno_plan(&root, changes, &profile, false);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed path(s) cannot be shell-quoted: {list}"
+            ))),
+            "row {index}: {label}"
+        );
+        assert!(plan.refused, "row {index}: {label}: {:?}", plan.steps);
+        assert!(
+            plan.steps.is_empty(),
+            "row {index}: {label}: {:?}",
+            plan.steps
+        );
+        assert!(
+            plan.fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .all(|c| !c.is_control()),
+            "row {index}: {label}: {:?}",
+            plan.fallback_reason
+        );
+    }
+}
+
+#[test]
+fn python_fast_unusual_paths_refuse() {
+    let (_tmp, root) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    for (index, path) in ["../x.py", "/abs/x.py", "pkg//x.py", "pkg/./x.py"]
+        .into_iter()
+        .enumerate()
+    {
+        let plan = deno_plan(
+            &root,
+            vec![py_change(path, "Modified", None)],
+            &profile,
+            false,
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed path(s) outside what fast scope covers on a Python project: {path}"
+            ))),
+            "row {index}: {path}"
+        );
+        assert!(plan.refused, "row {index}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "row {index}: {:?}", plan.steps);
+    }
+
+    // The drive-prefixed form is judged per OS: on Unix it is a relative
+    // script path missing on disk; on Windows it is unowned. Only the
+    // well-formed refusal is asserted for this row.
+    let plan = deno_plan(
+        &root,
+        vec![py_change("C:/x/mod.py", "Modified", None)],
+        &profile,
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        reason.starts_with("fast scope unavailable \u{2014} "),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("; refusing full suite (~5-8 min)"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn python_fast_missing_on_disk_refuses() {
+    let plan = python_plan_files(
+        &["src/pkg/test_mod.py"],
+        vec![py_change("src/pkg/mod.py", "Modified", None)],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "changed Python file(s) not found on disk: src/pkg/mod.py"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+#[test]
+fn python_fast_argument_limit_boundaries() {
+    // 315 four-digit test files: 315 * 18 + 314 = 5984 bytes, plans.
+    let names_315: Vec<String> = (0..315)
+        .map(|index| format!("tests/test_{index:04}.py"))
+        .collect();
+    let refs_315: Vec<&str> = names_315.iter().map(String::as_str).collect();
+    let changes_315: Vec<ChangedFile> = refs_315
+        .iter()
+        .map(|&path| py_change(path, "Modified", None))
+        .collect();
+    let plan = python_plan_files(&refs_315, changes_315);
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.fallback_reason);
+    assert_eq!(
+        plan.steps[0].command,
+        format!("python -m pytest {}", refs_315.join(" "))
+    );
+
+    // 299 four-digit plus 16 five-digit test files: 6000 bytes exactly, plans.
+    let mut names_6000: Vec<String> = (0..299)
+        .map(|index| format!("tests/test_{index:04}.py"))
+        .collect();
+    names_6000.extend((10000..10016).map(|index| format!("tests/test_{index}.py")));
+    let refs_6000: Vec<&str> = names_6000.iter().map(String::as_str).collect();
+    let changes_6000: Vec<ChangedFile> = refs_6000
+        .iter()
+        .map(|&path| py_change(path, "Modified", None))
+        .collect();
+    let plan = python_plan_files(&refs_6000, changes_6000);
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.fallback_reason);
+    assert_eq!(
+        plan.steps[0].command,
+        format!("python -m pytest {}", refs_6000.join(" "))
+    );
+
+    // 298 four-digit plus 17 five-digit test files: 6001 bytes, refuses.
+    let mut names_6001: Vec<String> = (0..298)
+        .map(|index| format!("tests/test_{index:04}.py"))
+        .collect();
+    names_6001.extend((10000..10017).map(|index| format!("tests/test_{index}.py")));
+    let refs_6001: Vec<&str> = names_6001.iter().map(String::as_str).collect();
+    let changes_6001: Vec<ChangedFile> = refs_6001
+        .iter()
+        .map(|&path| py_change(path, "Modified", None))
+        .collect();
+    let plan = python_plan_files(&refs_6001, changes_6001);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "too many changed files to pass on one command line (315 files, 6001 bytes of arguments, limit 6000)"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+
+    // 316 four-digit test files: 6003 bytes, refuses.
+    let names_316: Vec<String> = (0..316)
+        .map(|index| format!("tests/test_{index:04}.py"))
+        .collect();
+    let refs_316: Vec<&str> = names_316.iter().map(String::as_str).collect();
+    let changes_316: Vec<ChangedFile> = refs_316
+        .iter()
+        .map(|&path| py_change(path, "Modified", None))
+        .collect();
+    let plan = python_plan_files(&refs_316, changes_316);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "too many changed files to pass on one command line (316 files, 6003 bytes of arguments, limit 6000)"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+#[test]
+fn python_fast_leading_dash_and_at_neutralised() {
+    let plan = python_plan_files(
+        &["-x/test_a.py", "@y/test_b.py", "z/test_c.py"],
+        vec![
+            py_change("-x/test_a.py", "Modified", None),
+            py_change("@y/test_b.py", "Modified", None),
+            py_change("z/test_c.py", "Modified", None),
+        ],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.fallback_reason);
+    let argv = crate::verify::runner::split_command_string(&plan.steps[0].command)
+        .expect("planned pytest command tokenizes");
+    assert_eq!(
+        argv,
+        vec![
+            "python",
+            "-m",
+            "pytest",
+            "./-x/test_a.py",
+            "./@y/test_b.py",
+            "z/test_c.py",
+        ]
+    );
+
+    let plan = python_plan_files(
+        &["my dir/test_d.py"],
+        vec![py_change("my dir/test_d.py", "Modified", None)],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.fallback_reason);
+    let argv = crate::verify::runner::split_command_string(&plan.steps[0].command)
+        .expect("planned pytest command with a space tokenizes");
+    assert_eq!(argv, vec!["python", "-m", "pytest", "my dir/test_d.py"]);
+}
+
+#[test]
+fn python_fast_command_round_trips_and_passes_policy() {
+    let mut staged_test = py_change("pkg/test_a.py", "Modified", None);
+    staged_test.is_staged = true;
+    let plan = python_plan_files(
+        &[
+            "pkg/a.py",
+            "pkg/test_a.py",
+            "pkg/a_test.py",
+            "pkg/b.py",
+            "tests/pkg/test_b.py",
+        ],
+        vec![
+            py_change("pkg/b.py", "Modified", None),
+            py_change("pkg/a.py", "Modified", None),
+            py_change("pkg/test_a.py", "Modified", None),
+            staged_test,
+        ],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.fallback_reason);
+    let policy = crate::platform::process_policy::ProcessPolicy::default();
+    let prepared = crate::verify::runner::prepare_rule_step(&plan.steps[0], false, &policy)
+        .expect("planned python command prepares as a direct argv step");
+    assert_eq!(prepared.executable, "python");
+    assert_eq!(
+        prepared.args,
+        vec![
+            "-m",
+            "pytest",
+            "pkg/a_test.py",
+            "pkg/test_a.py",
+            "tests/pkg/test_b.py",
+        ]
+    );
+    assert_eq!(
+        prepared.execution_mode,
+        crate::verify::runner::ExecutionMode::Direct
+    );
+    assert!(crate::platform::process_policy::check_policy(&prepared.executable, &policy).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn python_fast_symlinked_sibling_test_does_not_count() {
+    let (_tmp, root) = python_fixture(&["src/pkg/mod.py", "other/test_mod.py"]);
+    std::os::unix::fs::symlink(
+        root.as_std_path().join("other/test_mod.py"),
+        root.as_std_path().join("src/pkg/test_mod.py"),
+    )
+    .expect("symlink");
+    let plan = deno_plan(
+        &root,
+        vec![py_change("src/pkg/mod.py", "Modified", None)],
+        &crate::platform::repository::RepositoryProfile::default(),
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("src/pkg/mod.py")))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+#[cfg(unix)]
+#[test]
+fn python_fast_script_under_symlinked_directory_is_missing() {
+    let (_tmp, root) = python_fixture(&["real/mod.py", "real/test_mod.py"]);
+    std::os::unix::fs::symlink(
+        root.as_std_path().join("real"),
+        root.as_std_path().join("src"),
+    )
+    .expect("symlink");
+    let plan = deno_plan(
+        &root,
+        vec![py_change("src/mod.py", "Modified", None)],
+        &crate::platform::repository::RepositoryProfile::default(),
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "changed Python file(s) not found on disk: src/mod.py"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+#[test]
+fn python_fast_script_under_docs_is_planned_alone() {
+    let plan = python_plan_files(
+        &["docs/conf.py", "docs/test_conf.py"],
+        vec![py_change("docs/conf.py", "Modified", None)],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.fallback_reason);
+    assert_eq!(plan.steps[0].command, "python -m pytest docs/test_conf.py");
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+
+    let plan = python_plan_files(
+        &["docs/conf.py"],
+        vec![py_change("docs/conf.py", "Modified", None)],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("docs/conf.py")))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+#[test]
+fn python_fast_strict_zero_step_lone_unowned_now_refuses() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let (_tmp, root) = python_fixture(&[]);
+    let lone_paths = [
+        "setup.cfg",
+        "tox.ini",
+        "notes.rst",
+        ".gitignore",
+        "docs/Makefile",
+        "docs/make.bat",
+        "docs/_static/theme.css",
+        "docs/index.html",
+        "packaging/x.yaml",
+        "scripts/bump-manifests.ps1",
+        "docs/notes.txt",
+    ];
+    for (index, &path) in lone_paths.iter().enumerate() {
+        let plan = deno_plan(
+            &root,
+            vec![py_change(path, "Modified", None)],
+            &profile,
+            false,
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed path(s) outside what fast scope covers on a Python project: {path}"
+            ))),
+            "row {index}: {path}"
+        );
+        assert!(plan.refused, "row {index}: {path}: {:?}", plan.steps);
+        assert!(
+            plan.steps.is_empty(),
+            "row {index}: {path}: {:?}",
+            plan.steps
+        );
+    }
+
+    let (_control_tmp, control_root) =
+        python_fixture(&["README.md", "docs/guide.md", "docs/img/logo.png"]);
+    let plan = deno_plan(
+        &control_root,
+        vec![
+            py_change("README.md", "Modified", None),
+            py_change("docs/guide.md", "Modified", None),
+            py_change("docs/img/logo.png", "Modified", None),
+        ],
+        &profile,
+        false,
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+}
+
+#[test]
+fn python_fast_default_classification_pinned() {
+    let plan = python_plan_files(
+        &["src/pkg/mod.py", "src/pkg/test_mod.py"],
+        vec![py_change("src/pkg/mod.py", "Modified", None)],
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.fallback_reason);
+    let step = &plan.steps[0];
+    assert_eq!(step.command, "python -m pytest src/pkg/test_mod.py");
+    assert_eq!(
+        crate::verify::runner::classify_step_command(&step.command),
+        crate::verify::runner::StepClass::Other
+    );
+    assert_eq!(
+        crate::verify::assurance::classify_step_kind(step),
+        crate::verify::assurance::CommandClass::Unknown
+    );
+    assert_eq!(
+        crate::verify::probability::verify_step_key(&step.command),
+        "python -m pytest src/pkg/test_mod.py"
+    );
+    assert_eq!(step.budget_source.as_deref(), Some("auto"));
+}
+
+#[test]
+fn python_fast_suite_timeout_not_applied_to_pytest() {
+    let config = crate::config::model::VerifyConfig {
+        suite_timeout_secs: Some(900),
+        ..Default::default()
+    };
+    let plan = python_plan_with(
+        &["src/pkg/mod.py", "src/pkg/test_mod.py"],
+        vec![py_change("src/pkg/mod.py", "Modified", None)],
+        &config,
+        false,
+    );
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.fallback_reason);
+    assert_eq!(plan.steps[0].timeout_secs, 400);
+    assert_eq!(
+        plan.steps[0].command,
+        "python -m pytest src/pkg/test_mod.py"
+    );
+}
+
+#[test]
+fn python_fast_prefix_matrix_refusal_only_and_allow_full() {
+    let (_selectable_tmp, selectable) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    for (refusal_only, allow_full_fallback, expected) in [
+        (false, false, "planned: 1 steps"),
+        (false, true, "planned: 1 steps"),
+        (true, false, "deferred"),
+        (true, true, "deferred"),
+    ] {
+        assert_eq!(
+            python_prefix_label(
+                &selectable,
+                &["src/pkg/mod.py"],
+                None,
+                refusal_only,
+                allow_full_fallback
+            ),
+            expected,
+            "selectable refusal_only={refusal_only} allow_full_fallback={allow_full_fallback}"
+        );
+    }
+
+    let (_bare_tmp, bare) = python_fixture(&["src/pkg/mod.py"]);
+    let trigger = format!("{}; {PY_REMEDY}", py_no_test_trigger("src/pkg/mod.py"));
+    let refused = format!("refused: {}", pinned_refusal(&trigger));
+    let full = format!("full: {}", pinned_running_full(&trigger));
+    for (refusal_only, allow_full_fallback, expected) in [
+        (false, false, refused.as_str()),
+        (false, true, full.as_str()),
+        (true, false, refused.as_str()),
+        (true, true, "deferred"),
+    ] {
+        assert_eq!(
+            python_prefix_label(
+                &bare,
+                &["src/pkg/mod.py"],
+                None,
+                refusal_only,
+                allow_full_fallback
+            ),
+            expected,
+            "bare refusal_only={refusal_only} allow_full_fallback={allow_full_fallback}"
+        );
+    }
+}
+
+#[test]
+fn python_fast_mixed_repo_rust_and_go_sources_refused_by_python_rule() {
+    let plan = python_plan_files(
+        &[
+            "src/pkg/mod.py",
+            "src/pkg/test_mod.py",
+            "src/lib.rs",
+            "cmd/main.go",
+        ],
+        vec![
+            py_change("src/pkg/mod.py", "Modified", None),
+            py_change("src/lib.rs", "Modified", None),
+        ],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "changed path(s) outside what fast scope covers on a Python project: src/lib.rs"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+
+    let plan = python_plan_files(
+        &[
+            "src/pkg/mod.py",
+            "src/pkg/test_mod.py",
+            "src/lib.rs",
+            "cmd/main.go",
+        ],
+        vec![py_change("cmd/main.go", "Modified", None)],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "changed path(s) outside what fast scope covers on a Python project: cmd/main.go"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+// ---- 0692: red probe for the Python fast planner (briefs 2E and 2F) ----
+
+#[test]
+fn python_fast_root_text_documents_rule_and_lookalikes() {
+    let planned = python_plan_files(
+        &["src/pkg/mod.py", "src/pkg/test_mod.py", "README.rst"],
+        vec![
+            py_change("src/pkg/mod.py", "Modified", None),
+            py_change("src/pkg/test_mod.py", "Modified", None),
+            py_change("README.rst", "Modified", None),
+        ],
+    );
+    assert_eq!(planned.steps.len(), 1, "{:?}", planned.fallback_reason);
+    assert_eq!(
+        planned.steps[0].command,
+        "python -m pytest src/pkg/test_mod.py"
+    );
+
+    for path in [
+        "README.rst",
+        "CHANGELOG.rst",
+        "HISTORY.txt",
+        "AUTHORS",
+        "COPYING",
+        "readme.txt",
+        "CONTRIBUTING.md",
+        "NEWS.md",
+    ] {
+        let plan = python_plan_files(&[path], vec![py_change(path, "Modified", None)]);
+        assert!(!plan.refused, "{path}: {:?}", plan.fallback_reason);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+        assert!(
+            plan.fallback_reason.is_none(),
+            "{path}: {:?}",
+            plan.fallback_reason
+        );
+    }
+
+    for path in [
+        "notes.rst",
+        "pkg/README.rst",
+        "README.RST",
+        "README.rst.in",
+        "requirements.txt",
+    ] {
+        let plan = python_plan_files(&[path], vec![py_change(path, "Modified", None)]);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed path(s) outside what fast scope covers on a Python project: {path}"
+            ))),
+            "{path}"
+        );
+        assert!(plan.refused, "{path}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+    }
+
+    let script = python_plan_files(
+        &["CHANGELOG.py"],
+        vec![py_change("CHANGELOG.py", "Modified", None)],
+    );
+    assert_eq!(
+        script.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("CHANGELOG.py")))
+    );
+    assert!(script.refused, "{:?}", script.steps);
+    assert!(script.steps.is_empty(), "{:?}", script.steps);
+}
+
+#[test]
+fn python_fast_non_test_python_under_tests_folders_refuse_as_shared() {
+    let all_files = [
+        "src/pkg/helpers.py",
+        "tests/pkg/test_helpers.py",
+        "tests/pkg/helpers.py",
+        "tests/helpers.py",
+        "pkg/tests/helpers.py",
+        "test/util.py",
+    ];
+    let planned = python_plan_files(
+        &all_files,
+        vec![py_change("src/pkg/helpers.py", "Modified", None)],
+    );
+    assert_eq!(planned.steps.len(), 1, "{:?}", planned.fallback_reason);
+    assert_eq!(
+        planned.steps[0].command,
+        "python -m pytest tests/pkg/test_helpers.py"
+    );
+
+    let changed_test = python_plan_files(
+        &all_files,
+        vec![py_change("tests/pkg/test_helpers.py", "Modified", None)],
+    );
+    assert_eq!(
+        changed_test.steps.len(),
+        1,
+        "{:?}",
+        changed_test.fallback_reason
+    );
+    assert_eq!(
+        changed_test.steps[0].command,
+        "python -m pytest tests/pkg/test_helpers.py"
+    );
+
+    for path in [
+        "tests/pkg/helpers.py",
+        "tests/helpers.py",
+        "pkg/tests/helpers.py",
+        "test/util.py",
+    ] {
+        let plan = python_plan_files(&all_files, vec![py_change(path, "Modified", None)]);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed Python file(s) that can affect many tests, which fast scope cannot select: {path}"
+            ))),
+            "{path}"
+        );
+        assert!(plan.refused, "{path}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+    }
+}
+
+#[test]
+fn python_fast_root_and_src_twins_root_tests_candidate_ignored() {
+    let planned = python_plan_files(
+        &["src/cli.py", "tests/test_cli.py"],
+        vec![py_change("src/cli.py", "Modified", None)],
+    );
+    assert_eq!(planned.steps.len(), 1, "{:?}", planned.fallback_reason);
+    assert_eq!(
+        planned.steps[0].command,
+        "python -m pytest tests/test_cli.py"
+    );
+
+    for changed in ["cli.py", "src/cli.py"] {
+        let plan = python_plan_files(
+            &["cli.py", "src/cli.py", "tests/test_cli.py"],
+            vec![py_change(changed, "Modified", None)],
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&py_no_test_trigger(changed))),
+            "{changed}"
+        );
+        assert!(plan.refused, "{changed}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{changed}: {:?}", plan.steps);
+    }
+
+    let third = python_plan_files(
+        &[
+            "cli.py",
+            "src/cli.py",
+            "tests/test_cli.py",
+            "src/test_cli.py",
+        ],
+        vec![py_change("src/cli.py", "Modified", None)],
+    );
+    assert_eq!(third.steps.len(), 1, "{:?}", third.fallback_reason);
+    assert_eq!(third.steps[0].command, "python -m pytest src/test_cli.py");
+
+    for changed in ["pkg/mod.py", "src/pkg/mod.py"] {
+        let plan = python_plan_files(
+            &["pkg/mod.py", "src/pkg/mod.py", "tests/pkg/test_mod.py"],
+            vec![py_change(changed, "Modified", None)],
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&py_no_test_trigger(changed))),
+            "{changed}"
+        );
+        assert!(plan.refused, "{changed}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{changed}: {:?}", plan.steps);
+    }
+
+    let deleted_twin = python_plan_files(
+        &["src/cli.py", "tests/test_cli.py"],
+        vec![py_change("cli.py", "Deleted", None)],
+    );
+    assert_eq!(
+        deleted_twin.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("cli.py")))
+    );
+    assert!(deleted_twin.refused, "{:?}", deleted_twin.steps);
+    assert!(deleted_twin.steps.is_empty(), "{:?}", deleted_twin.steps);
+
+    #[cfg(unix)]
+    python_twin_symlink_rows();
+}
+
+#[cfg(unix)]
+fn python_twin_symlink_rows() {
+    let (_tmp_one, root_one) = python_fixture(&["cli.py", "real/cli.py", "tests/test_cli.py"]);
+    std::os::unix::fs::symlink(
+        root_one.as_std_path().join("real"),
+        root_one.as_std_path().join("src"),
+    )
+    .expect("symlink src");
+    let plan_one = deno_plan(
+        &root_one,
+        vec![py_change("cli.py", "Modified", None)],
+        &crate::platform::repository::RepositoryProfile::default(),
+        false,
+    );
+    assert_eq!(
+        plan_one.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("cli.py")))
+    );
+    assert!(plan_one.refused, "{:?}", plan_one.steps);
+    assert!(plan_one.steps.is_empty(), "{:?}", plan_one.steps);
+
+    let (_tmp_two, root_two) = python_fixture(&["cli.py", "real/cli.py", "tests/test_cli.py"]);
+    fs::create_dir_all(root_two.as_std_path().join("src")).expect("src dir");
+    std::os::unix::fs::symlink("../real/cli.py", root_two.as_std_path().join("src/cli.py"))
+        .expect("symlink src cli");
+    let plan_two = deno_plan(
+        &root_two,
+        vec![py_change("cli.py", "Modified", None)],
+        &crate::platform::repository::RepositoryProfile::default(),
+        false,
+    );
+    assert_eq!(
+        plan_two.fallback_reason,
+        Some(py_refusal(&py_no_test_trigger("cli.py")))
+    );
+    assert!(plan_two.refused, "{:?}", plan_two.steps);
+    assert!(plan_two.steps.is_empty(), "{:?}", plan_two.steps);
+}
+
+#[test]
+fn python_fast_production_module_named_like_a_test_runs_its_convention_tests() {
+    let present = python_plan_files(
+        &[
+            "src/pkg/test_client.py",
+            "tests/pkg/test_test_client.py",
+            "tests/pkg/test_other.py",
+        ],
+        vec![py_change("src/pkg/test_client.py", "Modified", None)],
+    );
+    assert_eq!(present.steps.len(), 1, "{:?}", present.fallback_reason);
+    assert_eq!(
+        present.steps[0].command,
+        "python -m pytest src/pkg/test_client.py tests/pkg/test_test_client.py"
+    );
+
+    let deleted = python_plan_files(
+        &["tests/pkg/test_test_client.py", "tests/pkg/test_other.py"],
+        vec![
+            py_change("src/pkg/test_client.py", "Deleted", None),
+            py_change("tests/pkg/test_other.py", "Modified", None),
+        ],
+    );
+    assert_eq!(deleted.steps.len(), 1, "{:?}", deleted.fallback_reason);
+    assert_eq!(
+        deleted.steps[0].command,
+        "python -m pytest tests/pkg/test_other.py tests/pkg/test_test_client.py"
+    );
+}
+
+#[test]
+fn python_fast_deleted_entry_with_existing_file_treated_as_present() {
+    let existing = python_plan_files(
+        &["tests/test_a.py", "tests/test_b.py"],
+        vec![
+            py_change("tests/test_a.py", "Deleted", None),
+            py_change("tests/test_b.py", "Modified", None),
+        ],
+    );
+    assert_eq!(existing.steps.len(), 1, "{:?}", existing.fallback_reason);
+    assert_eq!(
+        existing.steps[0].command,
+        "python -m pytest tests/test_a.py tests/test_b.py"
+    );
+
+    let absent = python_plan_files(
+        &["tests/test_b.py"],
+        vec![
+            py_change("tests/test_a.py", "Deleted", None),
+            py_change("tests/test_b.py", "Modified", None),
+        ],
+    );
+    assert_eq!(absent.steps.len(), 1, "{:?}", absent.fallback_reason);
+    assert_eq!(absent.steps[0].command, "python -m pytest tests/test_b.py");
+}
+
+#[cfg(unix)]
+#[test]
+fn python_fast_staged_delete_plus_worktree_symlink_refuses_missing() {
+    let (_tmp, root) = python_fixture(&["tests/test_b.py", "real/test_a.py"]);
+    std::os::unix::fs::symlink(
+        root.as_std_path().join("real/test_a.py"),
+        root.as_std_path().join("tests/test_a.py"),
+    )
+    .expect("symlink");
+    let plan = deno_plan(
+        &root,
+        vec![
+            ChangedFile {
+                path: PathBuf::from("tests/test_a.py"),
+                status: "Deleted".to_string(),
+                is_staged: true,
+                ..Default::default()
+            },
+            ChangedFile {
+                path: PathBuf::from("tests/test_a.py"),
+                status: "Added".to_string(),
+                is_staged: false,
+                ..Default::default()
+            },
+            py_change("tests/test_b.py", "Modified", None),
+        ],
+        &crate::platform::repository::RepositoryProfile::default(),
+        false,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "changed Python file(s) not found on disk: tests/test_a.py"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+#[test]
+fn python_fast_shared_names_case_insensitive() {
+    let conftest = python_plan_files(
+        &["Conftest.py", "tests/test_conftest.py"],
+        vec![py_change("Conftest.py", "Modified", None)],
+    );
+    assert_eq!(
+        conftest.fallback_reason,
+        Some(py_refusal(
+            "changed Python file(s) that can affect many tests, which fast scope cannot select: Conftest.py"
+        ))
+    );
+    assert!(conftest.refused, "{:?}", conftest.steps);
+    assert!(conftest.steps.is_empty(), "{:?}", conftest.steps);
+
+    for path in ["tests/CONFTEST.py", "pkg/__Init__.py", "Setup.py"] {
+        let plan = python_plan_files(
+            &[path, "tests/test_conftest.py"],
+            vec![py_change(path, "Modified", None)],
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&format!(
+                "changed Python file(s) that can affect many tests, which fast scope cannot select: {path}"
+            ))),
+            "{path}"
+        );
+        assert!(plan.refused, "{path}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+    }
+}
+
+#[test]
+fn python_fast_case_only_rename_duplicate_spelling_refused() {
+    let mut files = vec!["src/pkg/mod.py", "src/pkg/test_mod.py"];
+    if python_fs_is_case_sensitive() {
+        files.push("src/pkg/test_Mod.py");
+    }
+    let plan = python_plan_files(
+        &files,
+        vec![py_change(
+            "src/pkg/mod.py",
+            "Renamed",
+            Some("src/pkg/Mod.py"),
+        )],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_refusal(
+            "selected test files differ only in letter case: src/pkg/test_Mod.py, src/pkg/test_mod.py"
+        ))
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+}
+
+#[test]
+fn python_fast_ecosystem_selector_python_table() {
+    let python = Some(super::ecosystem::FastEcosystem::Python);
+    let cargo = Some(super::ecosystem::FastEcosystem::Cargo);
+    let deno = Some(super::ecosystem::FastEcosystem::Deno);
+    let absent = super::embedded::RustCrates::Absent;
+    let default_profile = crate::platform::repository::RepositoryProfile::default();
+
+    for marker in [
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "requirements.txt",
+        "pytest.ini",
+        "tox.ini",
+    ] {
+        let (_tmp, root) = foreign_fixture(&[(marker, "x = 1\n")]);
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                absent,
+                root.as_std_path()
+            ),
+            python,
+            "marker {marker}"
+        );
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+            None,
+            "for_mapped_source marker {marker}"
+        );
+    }
+
+    let (_tmp, no_marker_root) = foreign_fixture(&[("src/pkg/mod.py", "x = 1\n")]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            no_marker_root.as_std_path()
+        ),
+        None,
+        "no marker"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source no marker"
+    );
+
+    let (_marker_dir_tmp, marker_dir_root) = foreign_fixture(&[]);
+    fs::create_dir_all(marker_dir_root.as_std_path().join("pyproject.toml")).expect("mkdir marker");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            marker_dir_root.as_std_path()
+        ),
+        None,
+        "marker directory"
+    );
+
+    let (_marker_tmp, marker_root) = python_fixture(&[]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &rust_profile(),
+            absent,
+            marker_root.as_std_path()
+        ),
+        cargo,
+        "rust profile"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&rust_profile(), absent),
+        cargo,
+        "for_mapped_source rust profile"
+    );
+    for detected in [
+        super::embedded::RustCrates::Present,
+        super::embedded::RustCrates::Unknown("oversized"),
+    ] {
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                detected,
+                marker_root.as_std_path()
+            ),
+            cargo,
+            "memo {detected:?}"
+        );
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, detected),
+            cargo,
+            "for_mapped_source memo {detected:?}"
+        );
+    }
+
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &node_profile(),
+            absent,
+            marker_root.as_std_path()
+        ),
+        None,
+        "node profile"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&node_profile(), absent),
+        None,
+        "for_mapped_source node profile"
+    );
+
+    let (_pkg_tmp, pkg_root) =
+        foreign_fixture(&[("package.json", "{\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let pkg_profile = crate::platform::repository::detect_repository(pkg_root.as_std_path());
+    assert!(pkg_profile.node.is_none(), "{:?}", pkg_profile.node);
+    assert!(
+        pkg_profile
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundPackageJson),
+        "{:?}",
+        pkg_profile.evidence
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &pkg_profile,
+            absent,
+            pkg_root.as_std_path()
+        ),
+        None,
+        "broken package.json evidence"
+    );
+
+    let deno_profile_value = deno_profile(&[], false);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &deno_profile_value,
+            absent,
+            marker_root.as_std_path()
+        ),
+        deno,
+        "deno profile"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&deno_profile_value, absent),
+        deno,
+        "for_mapped_source deno profile"
+    );
+    let ambiguous_deno = crate::platform::repository::RepositoryProfile {
+        warnings: vec![crate::platform::repository::DetectionWarning::AmbiguousDenoConfig],
+        ..deno_profile(&[], false)
+    };
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &ambiguous_deno,
+            absent,
+            marker_root.as_std_path()
+        ),
+        None,
+        "ambiguous deno config"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&ambiguous_deno, absent),
+        None,
+        "for_mapped_source ambiguous deno config"
+    );
+
+    for foreign in [
+        "go.mod",
+        "go.work",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.sbt",
+        "CMakeLists.txt",
+        "Gemfile",
+        "composer.json",
+        "Package.swift",
+        "mix.exs",
+        "pubspec.yaml",
+        "build.zig",
+        "meson.build",
+        "MODULE.bazel",
+        "WORKSPACE",
+        "WORKSPACE.bazel",
+        "global.json",
+        "Directory.Build.props",
+    ] {
+        let (_tmp, root) = foreign_fixture(&[("requirements.txt", "pytest\n"), (foreign, "x\n")]);
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                absent,
+                root.as_std_path()
+            ),
+            None,
+            "foreign marker {foreign}"
+        );
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+            None,
+            "for_mapped_source foreign marker {foreign}"
+        );
+    }
+
+    let (_foreign_dir_tmp, foreign_dir_root) = foreign_fixture(&[("requirements.txt", "pytest\n")]);
+    fs::create_dir_all(foreign_dir_root.as_std_path().join("go.mod")).expect("mkdir foreign");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            foreign_dir_root.as_std_path()
+        ),
+        python,
+        "foreign marker directory"
+    );
+
+    let (_make_tmp, make_root) =
+        foreign_fixture(&[("requirements.txt", "pytest\n"), ("Makefile", "all:\n")]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            make_root.as_std_path()
+        ),
+        python,
+        "Makefile beside requirements"
+    );
+
+    let (_deno_tmp, broken_deno_root) =
+        foreign_fixture(&[("deno.jsonc", "{\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let broken_deno =
+        crate::platform::repository::detect_repository(broken_deno_root.as_std_path());
+    assert!(broken_deno.deno.is_none(), "{:?}", broken_deno.deno);
+    assert!(
+        broken_deno
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundDenoJsonc),
+        "{:?}",
+        broken_deno.evidence
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &broken_deno,
+            absent,
+            broken_deno_root.as_std_path()
+        ),
+        None,
+        "broken deno.jsonc evidence"
+    );
+
+    #[cfg(unix)]
+    python_selector_symlink_rows();
+}
+
+#[cfg(unix)]
+fn python_selector_symlink_rows() {
+    let absent = super::embedded::RustCrates::Absent;
+    let default_profile = crate::platform::repository::RepositoryProfile::default();
+
+    let (_tmp, root) = foreign_fixture(&[
+        ("requirements.txt", "pytest\n"),
+        ("real/go.mod", "module fx\n"),
+    ]);
+    std::os::unix::fs::symlink("real/go.mod", root.as_std_path().join("go.mod"))
+        .expect("symlink foreign marker");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        None,
+        "symlinked foreign marker"
+    );
+
+    let (_tmp, marker_root) = foreign_fixture(&[("real/pyproject.toml", PY_MARKER_BODY)]);
+    std::os::unix::fs::symlink(
+        "real/pyproject.toml",
+        marker_root.as_std_path().join("pyproject.toml"),
+    )
+    .expect("symlink python marker");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            marker_root.as_std_path()
+        ),
+        None,
+        "symlinked python marker"
+    );
+
+    for name in ["Cargo.toml", "package.json", "deno.json", "deno.jsonc"] {
+        let (_tmp, manifest_root) = foreign_fixture(&[("requirements.txt", "pytest\n")]);
+        std::os::unix::fs::symlink("missing-manifest", manifest_root.as_std_path().join(name))
+            .expect("symlink dangling manifest");
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                absent,
+                manifest_root.as_std_path()
+            ),
+            None,
+            "dangling symlink {name}"
+        );
+    }
+}
+
+#[test]
+fn python_fast_python_planner_no_marker_fails_closed() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("src/pkg/mod.py", "x = 1\n"),
+        ("src/pkg/test_mod.py", "x = 1\n"),
+    ]);
+    let packet = packet_with_paths(&["src/pkg/mod.py"]);
+    assert_eq!(
+        super::python::plan_fast_steps(&packet, root.as_std_path()),
+        Err(super::ecosystem::NO_PLANNER_TRIGGER.to_string())
+    );
+}

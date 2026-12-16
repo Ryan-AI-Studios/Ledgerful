@@ -1488,3 +1488,326 @@ fn cli_verify_assurance_deno_source_without_sibling_test_fast_refuses() {
     );
     assert!(commands.iter().all(|c| !c.starts_with("cargo")), "{value}");
 }
+
+fn write_python_cli_fixture(root: &Path, files: &[(&str, &str)]) {
+    for &(relative, body) in files {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+}
+
+#[test]
+fn cli_verify_python_overlay_residual_setup_cfg_without_scanned_source_passes_with_no_steps() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("setup.cfg", "[metadata]\nname = fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("setup.cfg"),
+        "[metadata]\nname = fx\nversion = 0.2\n",
+    )
+    .unwrap();
+
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert!(
+        out.status.success(),
+        "setup.cfg-only change on a Python repo must pass; stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        lines.len() >= 2,
+        "expected assurance then Verification passed: {lines:?}"
+    );
+    let last = lines[lines.len() - 1];
+    let before = lines[lines.len() - 2];
+    assert_eq!(last, "Verification passed", "{lines:?}");
+    assert!(
+        before.contains("no verification steps planned; nothing executed"),
+        "before the trailing pass line: {before:?}"
+    );
+}
+
+#[test]
+fn cli_verify_python_with_package_json_source_fast_keeps_0687_refusal() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n",
+            ),
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("src/app.py", "def value():\n    return 1\n"),
+            ("src/test_app.py", "def test_value():\n    assert True\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/app.py"), "def value():\n    return 2\n").unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    let stdout = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(reason.contains("no Rust project"), "{value}");
+    assert!(reason.contains("--scope full"), "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(steps.is_empty(), "{value}");
+}
+
+#[test]
+fn cli_verify_python_live_lone_docs_and_rename_into_docs_zero_step_pass() {
+    let fixture = [
+        ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+        ("src/pkg/mod.py", "def answer():\n    return 1\n"),
+        (
+            "src/pkg/test_mod.py",
+            "def test_answer():\n    assert True\n",
+        ),
+        ("docs/make.bat", "@echo off\n"),
+        ("docs/requirements-docs.txt", "sphinx\n"),
+    ];
+    for case in ["make_bat", "requirements_docs", "rename"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(root, &fixture);
+        git_add_and_commit(root, "init");
+        match case {
+            "make_bat" => {
+                fs::write(root.join("docs/make.bat"), "@echo off\necho changed\n").unwrap();
+            }
+            "requirements_docs" => {
+                fs::write(
+                    root.join("docs/requirements-docs.txt"),
+                    "sphinx\nsphinx-rtd-theme\n",
+                )
+                .unwrap();
+            }
+            _ => {
+                crate::common::git_cmd(root, &["mv", "src/pkg/mod.py", "docs/mod.txt"]);
+            }
+        }
+        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert!(
+            out.status.success(),
+            "{case}: non-material changes must pass; stdout={stdout:?} stderr={stderr:?}"
+        );
+        let lines = nonempty_lines(&stdout);
+        assert!(
+            lines.len() >= 2,
+            "{case}: expected assurance then Verification passed: {lines:?}"
+        );
+        let last = lines[lines.len() - 1];
+        let before = lines[lines.len() - 2];
+        assert_eq!(last, "Verification passed", "{case}: {lines:?}");
+        assert!(
+            before.contains("no verification steps planned; nothing executed"),
+            "{case}: before the trailing pass line: {before:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_verify_python_fast_sibling_test_dry_run_plans_pytest() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("src/pkg/mod.py", "def value():\n    return 1\n"),
+            (
+                "src/pkg/test_mod.py",
+                "def test_value():\n    assert True\n",
+            ),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/pkg/mod.py"), "def value():\n    return 2\n").unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    let value = parse_json(&out);
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(
+        steps[0]["command"], "python -m pytest src/pkg/test_mod.py",
+        "{value}"
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "fast", "{value}");
+}
+
+#[test]
+fn cli_verify_python_fast_no_test_refuses_and_fallback_runs_git_checks_only() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("src/pkg/mod.py", "def value():\n    return 1\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/pkg/mod.py"), "def value():\n    return 2\n").unwrap();
+
+    let refused = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    let value = parse_json(&refused);
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today); refusing full suite (~5-8 min)",
+        "{value}"
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(steps.is_empty(), "{value}");
+
+    let allowed = spawn_verify(
+        root,
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--dry-run",
+            "--json",
+            "--allow-full-fallback",
+        ],
+        None,
+    );
+    let value = parse_json(&allowed);
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today); running full (~5-8 min)",
+        "{value}"
+    );
+    assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(!steps.is_empty(), "{value}");
+    for step in steps {
+        let command = step["command"].as_str().unwrap_or("");
+        assert!(command.starts_with("git diff"), "{value}");
+        assert!(!command.contains("python"), "{value}");
+        assert!(!command.contains("pytest"), "{value}");
+    }
+}
+
+#[test]
+fn cli_verify_python_fast_setup_cfg_with_scanned_source_refuses_through_live_overlay() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("setup.cfg", "[metadata]\nname = fx\n"),
+            ("src/pkg/mod.py", "def value():\n    return 1\n"),
+            (
+                "src/pkg/test_mod.py",
+                "def test_value():\n    assert True\n",
+            ),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("setup.cfg"),
+        "[metadata]\nname = fx\nversion = 0.2\n",
+    )
+    .unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    let value = parse_json(&out);
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Python project: setup.cfg; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today); refusing full suite (~5-8 min)",
+        "{value}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{value}"
+    );
+}
+
+#[test]
+fn cli_verify_python_fast_conftest_change_refuses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("tests/conftest.py", "import pytest\n"),
+            ("tests/test_a.py", "def test_a():\n    assert True\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("tests/conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef value():\n    return 1\n",
+    )
+    .unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    let value = parse_json(&out);
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} changed Python file(s) that can affect many tests, which fast scope cannot select: tests/conftest.py; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today); refusing full suite (~5-8 min)",
+        "{value}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{value}"
+    );
+}
