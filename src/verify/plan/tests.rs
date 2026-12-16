@@ -6750,3 +6750,444 @@ fn test_fast_deno_script_to_script_rename_keeps_passing() {
         ]
     );
 }
+
+// ---- 0692: pin today's fast-verify behaviour on Python-marked repositories ----
+
+const PY_MARKER_BODY: &str = "[project]\nname = \"fx\"\n";
+
+/// A Python-marked repository: `pyproject.toml` plus every listed file (`x = 1`).
+fn python_fixture(files: &[&str]) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(&str, &str)> = vec![("pyproject.toml", PY_MARKER_BODY)];
+    entries.extend(files.iter().map(|path| (*path, "x = 1\n")));
+    foreign_fixture(&entries)
+}
+
+#[test]
+fn python_fast_pin_rust_profile_with_python_markers_cargo_plan_unchanged() {
+    let (_tmp_with, root_with) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn a() {}\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+    ]);
+    let (_tmp_without, root_without) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn a() {}\n"),
+    ]);
+    let packet = packet_with_paths(&["src/lib.rs"]);
+    let profile = rust_profile();
+    assert_eq!(
+        plan_at(&root_with, &packet, None, &profile),
+        plan_at(&root_without, &packet, None, &profile)
+    );
+}
+
+#[test]
+fn python_fast_pin_node_profile_with_python_markers_no_planner_text() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("package.json", "{\"name\":\"fx\"}\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+    ]);
+    let profile = node_profile();
+    let refused = deno_plan(&root, deno_changes(&["src/app.py"]), &profile, false);
+    assert!(refused.refused, "{:?}", refused.steps);
+    assert!(refused.steps.is_empty(), "{:?}", refused.steps);
+    assert_eq!(refused.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+    let allowed = deno_plan(&root, deno_changes(&["src/app.py"]), &profile, true);
+    assert!(!allowed.refused, "{:?}", allowed.fallback_reason);
+    assert_eq!(allowed.fallback_reason.as_deref(), Some(NO_PLANNER_FULL));
+}
+
+#[test]
+fn python_fast_pin_broken_package_json_with_python_markers_no_planner_text() {
+    let (_tmp, root) =
+        foreign_fixture(&[("package.json", "{\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let profile = crate::platform::repository::detect_repository(root.as_std_path());
+    assert!(profile.node.is_none(), "{:?}", profile.node);
+    assert!(
+        profile
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundPackageJson),
+        "{:?}",
+        profile.evidence
+    );
+    let refused = deno_plan(&root, deno_changes(&["src/app.py"]), &profile, false);
+    assert!(refused.refused, "{:?}", refused.steps);
+    assert!(refused.steps.is_empty(), "{:?}", refused.steps);
+    assert_eq!(refused.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+    let allowed = deno_plan(&root, deno_changes(&["src/app.py"]), &profile, true);
+    assert!(!allowed.refused, "{:?}", allowed.fallback_reason);
+    assert_eq!(allowed.fallback_reason.as_deref(), Some(NO_PLANNER_FULL));
+}
+
+#[test]
+fn python_fast_pin_deno_profile_with_python_markers_deno_planner_owns_it() {
+    let (_tmp, root) =
+        foreign_fixture(&[("deno.json", "{}\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/pkg/mod.py"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed path(s) outside what fast scope covers on a Deno project: src/pkg/mod.py"
+        )))
+    );
+}
+
+#[test]
+fn python_fast_pin_ambiguous_or_broken_deno_with_python_markers_no_planner_text() {
+    let (_ambiguous_tmp, ambiguous_root) = foreign_fixture(&[
+        ("deno.json", "{}\n"),
+        ("deno.jsonc", "{}\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+    ]);
+    let ambiguous = crate::platform::repository::detect_repository(ambiguous_root.as_std_path());
+    assert!(
+        ambiguous
+            .warnings
+            .contains(&crate::platform::repository::DetectionWarning::AmbiguousDenoConfig),
+        "{:?}",
+        ambiguous.warnings
+    );
+    assert!(
+        ambiguous
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundDenoJson),
+        "{:?}",
+        ambiguous.evidence
+    );
+    let plan = deno_plan(
+        &ambiguous_root,
+        deno_changes(&["src/pkg/mod.py"]),
+        &ambiguous,
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(plan.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+
+    let (_broken_tmp, broken_root) =
+        foreign_fixture(&[("deno.json", "{\n"), ("pyproject.toml", PY_MARKER_BODY)]);
+    let broken = crate::platform::repository::detect_repository(broken_root.as_std_path());
+    assert!(broken.deno.is_none(), "{:?}", broken.deno);
+    assert!(
+        broken
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundDenoJson),
+        "{:?}",
+        broken.evidence
+    );
+    let plan = deno_plan(
+        &broken_root,
+        deno_changes(&["src/pkg/mod.py"]),
+        &broken,
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(plan.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+}
+
+#[test]
+fn python_fast_pin_unmarked_python_repo_no_planner_text() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("src/pkg/mod.py", "x = 1\n"),
+        ("src/pkg/test_mod.py", "x = 1\n"),
+    ]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/pkg/mod.py"]),
+        &crate::platform::repository::RepositoryProfile::default(),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(plan.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+}
+
+fn python_prefix_label(
+    root: &camino::Utf8Path,
+    paths: &[&str],
+    rust_crates: Option<super::embedded::RustCrates>,
+    refusal_only: bool,
+    allow_full_fallback: bool,
+) -> String {
+    prefix_label(&classify_fast_plan_prefix(
+        &packet_with_paths(paths),
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &crate::platform::repository::RepositoryProfile::default(),
+        root.as_std_path(),
+        allow_full_fallback,
+        refusal_only,
+        rust_crates,
+    ))
+}
+
+#[test]
+fn python_fast_pin_marked_repo_empty_and_docs_only_zero_step() {
+    let (_tmp, root) = python_fixture(&["README.md", "docs/guide.md"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    for packet in [
+        ImpactPacket::default(),
+        packet_with_paths(&["README.md", "docs/guide.md"]),
+    ] {
+        let plan = plan_at(&root, &packet, None, &profile);
+        assert!(!plan.refused, "{:?}", plan.fallback_reason);
+        assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+        assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    }
+}
+
+#[test]
+fn python_fast_pin_marked_repo_shared_infra_full_plan_two_git_checks() {
+    let (_tmp, root) = python_fixture(&["src/config/settings.py"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/config/settings.py"]),
+        &crate::platform::repository::RepositoryProfile::default(),
+        false,
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched"))
+    );
+    assert_eq!(
+        commands(&plan),
+        vec!["git diff --cached --check", "git diff --check"]
+    );
+}
+
+#[test]
+fn python_fast_pin_marked_repo_full_scope_no_python_command() {
+    let (_tmp, root) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let packet = packet_with_paths(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let layout = crate::state::layout::Layout::new(&root);
+    let plan = build_plan_scoped_with_options(
+        &packet,
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &crate::platform::repository::RepositoryProfile::default(),
+        VerifyScope::Full,
+        None,
+        &layout,
+        false,
+        false,
+    );
+    let plan_commands = commands(&plan);
+    assert_eq!(
+        plan_commands,
+        vec!["git diff --cached --check", "git diff --check"]
+    );
+    for command in plan_commands {
+        assert!(!command.contains("python"), "{command}");
+        assert!(!command.contains("pytest"), "{command}");
+    }
+}
+
+#[test]
+fn python_fast_pin_marked_repo_embedded_read_refuses_before_planner() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("pyproject.toml", PY_MARKER_BODY),
+        ("app.py", "open(\"templates/message.txt\").read()\n"),
+    ]);
+    let plan = plan_at(
+        &root,
+        &packet_with_paths(&["templates/message.txt"]),
+        None,
+        &crate::platform::repository::RepositoryProfile::default(),
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("templates/message.txt: non-Rust embedded read (app.py: open)"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn python_fast_pin_marked_repo_docs_rename_zero_step() {
+    let (_tmp, root) = python_fixture(&["docs/b.md"]);
+    let packet = ImpactPacket {
+        changes: vec![ChangedFile {
+            path: PathBuf::from("docs/b.md"),
+            status: "Renamed".to_string(),
+            old_path: Some(PathBuf::from("docs/a.md")),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let plan = plan_at(
+        &root,
+        &packet,
+        None,
+        &crate::platform::repository::RepositoryProfile::default(),
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+}
+
+#[test]
+fn python_fast_pin_foreign_marker_repo_is_not_python_go_source_and_lone_gitignore_unchanged() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let fixtures: [(&[(&str, &str)], &str); 3] = [
+        (
+            &[
+                ("requirements.txt", "pytest\n"),
+                ("go.mod", "module fx\n"),
+                ("cmd/main.go", "package main\n"),
+                (".gitignore", "target\n"),
+            ],
+            "cmd/main.go",
+        ),
+        (
+            &[
+                ("setup.cfg", "[metadata]\n"),
+                ("pom.xml", "<project/>\n"),
+                ("src/main/java/App.java", "class App {}\n"),
+            ],
+            "src/main/java/App.java",
+        ),
+        (
+            &[
+                ("tox.ini", "[tox]\n"),
+                ("CMakeLists.txt", "project(fx)\n"),
+                ("src/main.cpp", "int main() { return 0; }\n"),
+            ],
+            "src/main.cpp",
+        ),
+    ];
+    for (index, entry) in fixtures.iter().enumerate() {
+        let (files, source) = *entry;
+        let (_tmp, root) = foreign_fixture(files);
+        let refused = deno_plan(&root, deno_changes(&[source]), &profile, false);
+        assert!(refused.refused, "row {index}: {:?}", refused.steps);
+        assert!(refused.steps.is_empty(), "row {index}: {:?}", refused.steps);
+        assert_eq!(
+            refused.fallback_reason.as_deref(),
+            Some(NO_PLANNER_REFUSED),
+            "row {index}"
+        );
+        let allowed = deno_plan(&root, deno_changes(&[source]), &profile, true);
+        assert!(
+            !allowed.refused,
+            "row {index}: {:?}",
+            allowed.fallback_reason
+        );
+        assert_eq!(
+            allowed.fallback_reason.as_deref(),
+            Some(NO_PLANNER_FULL),
+            "row {index}"
+        );
+        let gitignore = deno_plan(&root, deno_changes(&[".gitignore"]), &profile, false);
+        assert!(
+            !gitignore.refused,
+            "row {index}: {:?}",
+            gitignore.fallback_reason
+        );
+        assert!(
+            gitignore.steps.is_empty(),
+            "row {index}: {:?}",
+            gitignore.steps
+        );
+        assert!(
+            gitignore.fallback_reason.is_none(),
+            "row {index}: {:?}",
+            gitignore.fallback_reason
+        );
+    }
+
+    let (_tmp, root) = foreign_fixture(&[
+        ("requirements.txt", "pytest\n"),
+        ("Package.swift", "// swift-tools-version:5.9\n"),
+    ]);
+    let gitignore = deno_plan(&root, deno_changes(&[".gitignore"]), &profile, false);
+    assert!(!gitignore.refused, "{:?}", gitignore.fallback_reason);
+    assert!(gitignore.steps.is_empty(), "{:?}", gitignore.steps);
+    assert!(
+        gitignore.fallback_reason.is_none(),
+        "{:?}",
+        gitignore.fallback_reason
+    );
+}
+
+#[test]
+fn python_fast_pin_marked_repo_root_rst_read_by_setup_py_embedded_read_refusal() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("pyproject.toml", PY_MARKER_BODY),
+        ("setup.py", "open(\"README.rst\").read()\n"),
+    ]);
+    let plan = plan_at(
+        &root,
+        &packet_with_paths(&["README.rst"]),
+        None,
+        &crate::platform::repository::RepositoryProfile::default(),
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("README.rst: non-Rust embedded read (setup.py: open)"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn python_fast_pin_marked_repo_root_text_documents_zero_step() {
+    let (_tmp, root) = python_fixture(&["README.rst", "CHANGELOG.rst", "HISTORY.txt", "AUTHORS"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    for path in ["README.rst", "CHANGELOG.rst", "HISTORY.txt", "AUTHORS"] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(!plan.refused, "{path}: {:?}", plan.fallback_reason);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+        assert!(
+            plan.fallback_reason.is_none(),
+            "{path}: {:?}",
+            plan.fallback_reason
+        );
+    }
+}
+
+#[test]
+fn python_fast_pin_nested_rust_memo_with_python_markers_cargo_selected_as_without_markers() {
+    let (_with_tmp, with_markers) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let (_without_tmp, without_markers) = foreign_fixture(&[
+        ("src/pkg/mod.py", "x = 1\n"),
+        ("src/pkg/test_mod.py", "x = 1\n"),
+    ]);
+    for memo in [
+        super::embedded::RustCrates::Present,
+        super::embedded::RustCrates::Unknown("oversized"),
+    ] {
+        let with =
+            python_prefix_label(&with_markers, &["src/pkg/mod.py"], Some(memo), false, false);
+        let without = python_prefix_label(
+            &without_markers,
+            &["src/pkg/mod.py"],
+            Some(memo),
+            false,
+            false,
+        );
+        assert_eq!(with, without, "{memo:?}");
+        assert!(
+            !with.contains("no Rust project at the repository root"),
+            "{with}"
+        );
+    }
+}

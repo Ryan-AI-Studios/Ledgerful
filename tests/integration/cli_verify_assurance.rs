@@ -1488,3 +1488,143 @@ fn cli_verify_assurance_deno_source_without_sibling_test_fast_refuses() {
     );
     assert!(commands.iter().all(|c| !c.starts_with("cargo")), "{value}");
 }
+
+fn write_python_cli_fixture(root: &Path, files: &[(&str, &str)]) {
+    for &(relative, body) in files {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+}
+
+#[test]
+fn cli_verify_python_overlay_residual_setup_cfg_without_scanned_source_passes_with_no_steps() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("setup.cfg", "[metadata]\nname = fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("setup.cfg"),
+        "[metadata]\nname = fx\nversion = 0.2\n",
+    )
+    .unwrap();
+
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert!(
+        out.status.success(),
+        "setup.cfg-only change on a Python repo must pass; stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        lines.len() >= 2,
+        "expected assurance then Verification passed: {lines:?}"
+    );
+    let last = lines[lines.len() - 1];
+    let before = lines[lines.len() - 2];
+    assert_eq!(last, "Verification passed", "{lines:?}");
+    assert!(
+        before.contains("no verification steps planned; nothing executed"),
+        "before the trailing pass line: {before:?}"
+    );
+}
+
+#[test]
+fn cli_verify_python_with_package_json_source_fast_keeps_0687_refusal() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n",
+            ),
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("src/app.py", "def value():\n    return 1\n"),
+            ("src/test_app.py", "def test_value():\n    assert True\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/app.py"), "def value():\n    return 2\n").unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    let stdout = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(reason.contains("no Rust project"), "{value}");
+    assert!(reason.contains("--scope full"), "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(steps.is_empty(), "{value}");
+}
+
+#[test]
+fn cli_verify_python_live_lone_docs_and_rename_into_docs_zero_step_pass() {
+    let fixture = [
+        ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+        ("src/pkg/mod.py", "def answer():\n    return 1\n"),
+        (
+            "src/pkg/test_mod.py",
+            "def test_answer():\n    assert True\n",
+        ),
+        ("docs/make.bat", "@echo off\n"),
+        ("docs/requirements-docs.txt", "sphinx\n"),
+    ];
+    for case in ["make_bat", "requirements_docs", "rename"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(root, &fixture);
+        git_add_and_commit(root, "init");
+        match case {
+            "make_bat" => {
+                fs::write(root.join("docs/make.bat"), "@echo off\necho changed\n").unwrap();
+            }
+            "requirements_docs" => {
+                fs::write(
+                    root.join("docs/requirements-docs.txt"),
+                    "sphinx\nsphinx-rtd-theme\n",
+                )
+                .unwrap();
+            }
+            _ => {
+                crate::common::git_cmd(root, &["mv", "src/pkg/mod.py", "docs/mod.txt"]);
+            }
+        }
+        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert!(
+            out.status.success(),
+            "{case}: non-material changes must pass; stdout={stdout:?} stderr={stderr:?}"
+        );
+        let lines = nonempty_lines(&stdout);
+        assert!(
+            lines.len() >= 2,
+            "{case}: expected assurance then Verification passed: {lines:?}"
+        );
+        let last = lines[lines.len() - 1];
+        let before = lines[lines.len() - 2];
+        assert_eq!(last, "Verification passed", "{case}: {lines:?}");
+        assert!(
+            before.contains("no verification steps planned; nothing executed"),
+            "{case}: before the trailing pass line: {before:?}"
+        );
+    }
+}
