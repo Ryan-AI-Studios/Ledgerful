@@ -6679,3 +6679,74 @@ fn test_fast_deno_script_under_symlinked_directory_is_refused() {
         )))
     );
 }
+
+#[test]
+fn test_fast_deno_rename_to_docs_beside_tested_script_still_needs_a_test_for_the_removed_source() {
+    let changes = || {
+        vec![
+            ChangedFile {
+                path: PathBuf::from("src/b.ts"),
+                status: "Modified".to_string(),
+                ..Default::default()
+            },
+            ChangedFile {
+                path: PathBuf::from("docs/archived.md"),
+                status: "Renamed".to_string(),
+                old_path: Some(PathBuf::from("src/a.ts")),
+                ..Default::default()
+            },
+        ]
+    };
+    let (_tmp, root) = deno_fixture(&["src/b.ts", "src/b_test.ts", "docs/archived.md"]);
+    let plan = deno_plan(&root, changes(), &deno_profile(&[], false), false);
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("src/a.ts"), "{reason}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: src/a.ts"
+        )))
+    );
+
+    let (_tmp, root) = deno_fixture(&[
+        "src/a_test.ts",
+        "src/b.ts",
+        "src/b_test.ts",
+        "docs/archived.md",
+    ]);
+    let plan = deno_plan(&root, changes(), &deno_profile(&[], false), false);
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check src/b.ts",
+            "deno lint src/b.ts",
+            "deno test --cached-only src/a_test.ts src/b_test.ts",
+        ]
+    );
+}
+
+#[test]
+fn test_fast_deno_script_to_script_rename_keeps_passing() {
+    let (_tmp, root) = deno_fixture(&["src/b.ts", "src/b_test.ts"]);
+    let changes = vec![ChangedFile {
+        path: PathBuf::from("src/b.ts"),
+        status: "Renamed".to_string(),
+        old_path: Some(PathBuf::from("src/a.ts")),
+        ..Default::default()
+    }];
+    let plan = deno_plan(&root, changes, &deno_profile(&[], false), false);
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check src/b.ts",
+            "deno lint src/b.ts",
+            "deno test --cached-only src/b_test.ts",
+        ]
+    );
+}

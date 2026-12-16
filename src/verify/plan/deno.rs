@@ -128,12 +128,10 @@ fn normalize_utf8_path(path: &Path) -> Option<String> {
 
 fn has_only_normal_components(path: &str) -> bool {
     !path.is_empty()
-        && path
-            .split('/')
-            .all(|segment| !segment.is_empty() && segment != ".")
-        && Path::new(path)
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
+        && path.split('/').all(|segment| {
+            let mut components = Path::new(segment).components();
+            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+        })
 }
 
 fn has_bang_segment(path: &str) -> bool {
@@ -200,16 +198,24 @@ struct Changes {
     scripts: Vec<Script>,
     /// Unique script paths that a rename moved away from.
     old_scripts: Vec<String>,
+    /// Script paths that a rename moved to a path that is not a script.
+    removed_old_scripts: Vec<String>,
 }
 
 fn collect_changes(packet: &ImpactPacket, repo_root: &Path) -> Changes {
     let mut unowned: BTreeSet<String> = BTreeSet::new();
     let mut scripts: BTreeMap<String, bool> = BTreeMap::new();
     let mut old_scripts: BTreeSet<String> = BTreeSet::new();
+    let mut removed_old_scripts: BTreeSet<String> = BTreeSet::new();
     for change in &packet.changes {
+        let new_path = classify_path(&change.path);
+        let new_is_script = matches!(new_path, DenoPath::Script(_));
         if let Some(old) = &change.old_path {
             match classify_path(old) {
                 DenoPath::Script(old) => {
+                    if !new_is_script {
+                        removed_old_scripts.insert(old.clone());
+                    }
                     old_scripts.insert(old);
                 }
                 DenoPath::CheapDocs => {}
@@ -218,7 +224,7 @@ fn collect_changes(packet: &ImpactPacket, repo_root: &Path) -> Changes {
                 }
             }
         }
-        match classify_path(&change.path) {
+        match new_path {
             DenoPath::Script(path) => {
                 // Staged and worktree entries for one path collapse here.
                 *scripts.entry(path).or_insert(false) |= change.status == "Deleted";
@@ -244,6 +250,7 @@ fn collect_changes(packet: &ImpactPacket, repo_root: &Path) -> Changes {
         unowned: unowned.into_iter().collect(),
         scripts,
         old_scripts: old_scripts.into_iter().collect(),
+        removed_old_scripts: removed_old_scripts.into_iter().collect(),
     }
 }
 
@@ -286,11 +293,12 @@ fn project_settings_refusal(deno: &DenoProfile) -> Option<String> {
 }
 
 /// R-B: the changed test files plus the sibling tests of every changed source
-/// file (and of a rename's `old_path`). Every changed source needs at least
-/// one sibling test, and the selected set must not be empty.
+/// file and of a rename's `old_path`. Every changed source file, and every
+/// script a rename moved to a non-script path, needs at least one sibling
+/// test, and the selected set must not be empty.
 fn select_tests(changes: &Changes, repo_root: &Path) -> Result<Vec<String>, String> {
     let mut tests: BTreeSet<String> = BTreeSet::new();
-    let mut uncovered: Vec<String> = Vec::new();
+    let mut uncovered: BTreeSet<String> = BTreeSet::new();
     for script in &changes.scripts {
         if is_test_file(&script.path) {
             if script.present {
@@ -299,7 +307,7 @@ fn select_tests(changes: &Changes, repo_root: &Path) -> Result<Vec<String>, Stri
         } else {
             let siblings = sibling_tests(&script.path, repo_root);
             if siblings.is_empty() {
-                uncovered.push(script.path.clone());
+                uncovered.insert(script.path.clone());
             } else {
                 tests.extend(siblings);
             }
@@ -307,6 +315,18 @@ fn select_tests(changes: &Changes, repo_root: &Path) -> Result<Vec<String>, Stri
     }
     for old in changes.old_scripts.iter().filter(|old| !is_test_file(old)) {
         tests.extend(sibling_tests(old, repo_root));
+    }
+    for old in changes
+        .removed_old_scripts
+        .iter()
+        .filter(|old| !is_test_file(old))
+    {
+        let siblings = sibling_tests(old, repo_root);
+        if siblings.is_empty() {
+            uncovered.insert(old.clone());
+        } else {
+            tests.extend(siblings);
+        }
     }
     if uncovered.is_empty() && !tests.is_empty() {
         return Ok(tests.into_iter().collect());
@@ -329,7 +349,7 @@ fn select_tests(changes: &Changes, repo_root: &Path) -> Result<Vec<String>, Stri
         }
         listed.into_iter().collect()
     } else {
-        uncovered
+        uncovered.into_iter().collect()
     };
     let list = list_text(&listed);
     Err(format!(
