@@ -16,7 +16,7 @@ use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::{DenoProfile, RepositoryProfile};
 use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Component, Path};
 
 const SCRIPT_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs"];
 const TEST_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs"];
@@ -47,7 +47,7 @@ fn split_path(path: &str) -> Option<PathParts<'_>> {
 }
 
 fn has_ext(ext: &str, list: &[&str]) -> bool {
-    list.iter().any(|item| item.eq_ignore_ascii_case(ext))
+    list.contains(&ext)
 }
 
 fn is_script(path: &str) -> bool {
@@ -66,8 +66,12 @@ fn is_test_file(path: &str) -> bool {
     })
 }
 
-/// Existing `<dir>/<stem>_test.<ext>` and `<dir>/<stem>.test.<ext>` files in
-/// the same directory, for every test extension.
+fn is_regular_file(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+}
+
+/// Existing `<dir>/<stem>_test.<ext>` and `<dir>/<stem>.test.<ext>` regular
+/// files (not symbolic links) in the same directory, for every test extension.
 fn sibling_tests(path: &str, repo_root: &Path) -> Vec<String> {
     let Some(parts) = split_path(path) else {
         return Vec::new();
@@ -77,12 +81,76 @@ fn sibling_tests(path: &str, repo_root: &Path) -> Vec<String> {
     for ext in TEST_EXTS {
         for infix in ["_test", ".test"] {
             let candidate = format!("{dir}{stem}{infix}.{ext}");
-            if repo_root.join(&candidate).is_file() {
+            if is_regular_file(&repo_root.join(&candidate)) {
                 found.push(candidate);
             }
         }
     }
     found
+}
+
+/// Normalized path text only when the original path is valid UTF-8.
+fn normalize_utf8_path(path: &Path) -> Option<String> {
+    let mut norm = path.to_str()?.replace('\\', "/");
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_string();
+    }
+    Some(norm)
+}
+
+fn has_only_normal_components(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn is_packaging_path(path: &str) -> bool {
+    path == "packaging" || path.starts_with("packaging/")
+}
+
+fn has_bang_segment(path: &str) -> bool {
+    path.split('/').any(|segment| segment.starts_with('!'))
+}
+
+enum DenoPath {
+    Script(String),
+    CheapDocs,
+    Unowned(String),
+}
+
+fn classify_path(path: &Path) -> DenoPath {
+    let Some(norm) = normalize_utf8_path(path) else {
+        return DenoPath::Unowned(normalize_cheap_path(path));
+    };
+    if !has_only_normal_components(&norm) {
+        return DenoPath::Unowned(norm);
+    }
+    if is_packaging_path(&norm) {
+        return DenoPath::Unowned(norm);
+    }
+    if is_script(&norm) {
+        return DenoPath::Script(norm);
+    }
+    if is_non_code_cheap_path(Path::new(&norm)) {
+        DenoPath::CheapDocs
+    } else {
+        DenoPath::Unowned(norm)
+    }
+}
+
+/// True when the packet has at least one change and every changed path (and
+/// `old_path` when present) is a valid UTF-8 normalized path made only of
+/// normal components, is a cheap docs path, is not under `packaging/`, and is
+/// not a script.
+pub(super) fn only_cheap_docs(packet: &ImpactPacket) -> bool {
+    !packet.changes.is_empty()
+        && packet.changes.iter().all(|change| {
+            let old_cheap = match &change.old_path {
+                Some(old) => matches!(classify_path(old), DenoPath::CheapDocs),
+                None => true,
+            };
+            matches!(classify_path(&change.path), DenoPath::CheapDocs) && old_cheap
+        })
 }
 
 struct Script {
@@ -105,26 +173,32 @@ fn collect_changes(packet: &ImpactPacket, repo_root: &Path) -> Changes {
     let mut scripts: BTreeMap<String, bool> = BTreeMap::new();
     let mut old_scripts: BTreeSet<String> = BTreeSet::new();
     for change in &packet.changes {
-        let path = normalize_cheap_path(&change.path);
         if let Some(old) = &change.old_path {
-            let old = normalize_cheap_path(old);
-            if is_script(&old) {
-                old_scripts.insert(old);
-            } else if !is_non_code_cheap_path(Path::new(&old)) {
-                unowned.insert(old);
+            match classify_path(old) {
+                DenoPath::Script(old) => {
+                    old_scripts.insert(old);
+                }
+                DenoPath::CheapDocs => {}
+                DenoPath::Unowned(old) => {
+                    unowned.insert(old);
+                }
             }
         }
-        if is_script(&path) {
-            // Staged and worktree entries for one path collapse here.
-            *scripts.entry(path).or_insert(false) |= change.status == "Deleted";
-        } else if !is_non_code_cheap_path(Path::new(&path)) {
-            unowned.insert(path);
+        match classify_path(&change.path) {
+            DenoPath::Script(path) => {
+                // Staged and worktree entries for one path collapse here.
+                *scripts.entry(path).or_insert(false) |= change.status == "Deleted";
+            }
+            DenoPath::CheapDocs => {}
+            DenoPath::Unowned(path) => {
+                unowned.insert(path);
+            }
         }
     }
     let scripts = scripts
         .into_iter()
         .map(|(path, deleted)| {
-            let present = repo_root.join(&path).is_file();
+            let present = is_regular_file(&repo_root.join(&path));
             Script {
                 path,
                 present,
@@ -221,8 +295,11 @@ fn select_tests(changes: &Changes, repo_root: &Path) -> Result<Vec<String>, Stri
 /// One rendered argument: `./`-prefixed when it starts with `-` (never `--`,
 /// which `deno test` would forward to the test script), then shell-quoted so
 /// spaces, quotes and `$` survive `shlex::split`. `None` when the path holds a
-/// NUL byte.
+/// control character (including NUL).
 fn render_arg(path: &str) -> Option<String> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
     let arg = if path.starts_with('-') {
         format!("./{path}")
     } else {
@@ -231,6 +308,11 @@ fn render_arg(path: &str) -> Option<String> {
     shlex::try_quote(&arg)
         .ok()
         .map(std::borrow::Cow::into_owned)
+}
+
+fn shell_quote_refusal(unquotable: &[String]) -> String {
+    let list = list_text(unquotable);
+    format!("changed path(s) cannot be shell-quoted: {list}; {REMEDY}")
 }
 
 fn render_list(paths: &[String]) -> Result<String, String> {
@@ -245,10 +327,7 @@ fn render_list(paths: &[String]) -> Result<String, String> {
     if unquotable.is_empty() {
         return Ok(args.join(" "));
     }
-    let list = list_text(&unquotable);
-    Err(format!(
-        "changed path(s) cannot be shell-quoted: {list}; {REMEDY}"
-    ))
+    Err(shell_quote_refusal(&unquotable))
 }
 
 fn step(command: String, timeout_secs: u64, description: String) -> VerificationStep {
@@ -285,13 +364,14 @@ pub(super) fn plan_fast_steps(
         ));
     }
 
-    // R-G: Deno may expand these characters as a glob.
+    // R-G: Deno may expand these characters as a glob, and a leading `!`
+    // marks an exclusion pattern.
     let globbed: BTreeSet<&str> = changes
         .scripts
         .iter()
         .map(|script| script.path.as_str())
         .chain(changes.old_scripts.iter().map(String::as_str))
-        .filter(|path| path.contains(GLOB_CHARS))
+        .filter(|path| path.contains(GLOB_CHARS) || has_bang_segment(path))
         .collect();
     if !globbed.is_empty() {
         let globbed: Vec<String> = globbed.into_iter().map(String::from).collect();
@@ -299,6 +379,20 @@ pub(super) fn plan_fast_steps(
         return Err(format!(
             "changed path(s) contain glob characters that Deno may expand: {list}; {REMEDY}"
         ));
+    }
+
+    // Control characters cannot be shell-quoted; refuse them before R-M so an
+    // absent file does not mask the quoting refusal.
+    let control: Vec<String> = changes
+        .scripts
+        .iter()
+        .map(|script| script.path.as_str())
+        .chain(changes.old_scripts.iter().map(String::as_str))
+        .filter(|path| path.chars().any(char::is_control))
+        .map(String::from)
+        .collect();
+    if !control.is_empty() {
+        return Err(shell_quote_refusal(&control));
     }
 
     // R-M: a script that is neither on disk nor deleted.

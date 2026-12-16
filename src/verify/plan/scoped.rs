@@ -393,6 +393,7 @@ pub(crate) fn classify_fast_plan_prefix(
             ));
         }
     }
+    let ecosystem = FastEcosystem::for_mapped_source(profile, detected);
     let has_source = packet
         .changes
         .iter()
@@ -431,14 +432,18 @@ pub(crate) fn classify_fast_plan_prefix(
             repo_root,
         ));
     }
-    if emb.needs_mapping.is_empty()
-        && (all_non_code_cheap(packet)
-            || (lookup_active
-                && pure_non_source
-                && legacy_unreferenced.is_empty()
-                && (!engine_tree || !emb.stems.is_empty()))
-            || (!lookup_active && pure_non_legacy))
-    {
+    let non_code_cheap = if ecosystem == Some(FastEcosystem::Deno) {
+        emb.needs_mapping.is_empty() && super::deno::only_cheap_docs(packet)
+    } else {
+        emb.needs_mapping.is_empty()
+            && (all_non_code_cheap(packet)
+                || (lookup_active
+                    && pure_non_source
+                    && legacy_unreferenced.is_empty()
+                    && (!engine_tree || !emb.stems.is_empty()))
+                || (!lookup_active && pure_non_legacy))
+    };
+    if non_code_cheap {
         if refusal_only {
             return FastPlanPrefix::Deferred;
         }
@@ -474,7 +479,7 @@ pub(crate) fn classify_fast_plan_prefix(
     // undiscovered memo is refused here too; the text says "at the repository
     // root" so it stays true for that case.
     // A Deno project (`FastEcosystem::Deno`) is planned below, from the changed files and the files on disk, without the index.
-    match FastEcosystem::for_mapped_source(profile, detected) {
+    match ecosystem {
         None => {
             if refusal_only && allow_full_fallback {
                 return FastPlanPrefix::Deferred;
