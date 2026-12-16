@@ -1383,3 +1383,108 @@ fn cli_verify_selection_evidence_config_plan_freshness_not_evaluated__slow() {
     // scopeExecuted reads the requested scope even though nothing was scoped.
     assert_eq!(value["scopeExecuted"], "fast");
 }
+
+fn write_deno_cli_fixture(root: &Path, files: &[&str]) {
+    fs::write(root.join("deno.json"), "{}\n").unwrap();
+    for file in files {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "export const a = 1;\n").unwrap();
+    }
+}
+
+#[test]
+fn cli_verify_assurance_deno_source_fast_plans_scoped_deno_steps() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_deno_cli_fixture(root, &["src/app.ts", "src/app_test.ts"]);
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/app.ts"), "export const a = 2;\n").unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "fast", "{value}");
+    let mut commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    // Sorted so a history-based reorder could not change the comparison; the
+    // plan order itself is pinned by the unit tests.
+    commands.sort_unstable();
+    assert_eq!(
+        commands,
+        vec![
+            "deno fmt --check src/app.ts",
+            "deno lint src/app.ts",
+            "deno test --cached-only src/app_test.ts",
+        ],
+        "{value}"
+    );
+}
+
+#[test]
+fn cli_verify_assurance_deno_source_without_sibling_test_fast_refuses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_deno_cli_fixture(root, &["src/lonely.ts"]);
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/lonely.ts"), "export const a = 2;\n").unwrap();
+
+    let refused = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
+    let value = parse_json(&refused);
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(reason.contains("no Deno test found"), "{value}");
+    assert!(reason.contains("--scope full"), "{value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{value}"
+    );
+
+    let allowed = spawn_verify(
+        root,
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--dry-run",
+            "--json",
+            "--allow-full-fallback",
+        ],
+        None,
+    );
+    assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
+    let value = parse_json(&allowed);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(reason.contains("no Deno test found"), "{value}");
+    assert!(reason.contains("running full"), "{value}");
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        commands.iter().any(|c| c.starts_with("deno test")),
+        "{value}"
+    );
+    assert!(commands.iter().all(|c| !c.starts_with("cargo")), "{value}");
+}

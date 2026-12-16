@@ -5291,3 +5291,1462 @@ fn customized_legacy_override_keeps_its_command() {
         plan.steps
     );
 }
+
+// ---- 0691: pin today's fast-scope behaviour before the ecosystem seam ----
+
+const NO_PLANNER_REFUSED: &str = "fast scope unavailable \u{2014} no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config; refusing full suite (~5-8 min)";
+
+const NO_PLANNER_FULL: &str = "fast scope unavailable \u{2014} no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config; running full (~5-8 min)";
+
+fn deno_profile(tasks: &[&str], workspace: bool) -> crate::platform::repository::RepositoryProfile {
+    crate::platform::repository::RepositoryProfile {
+        deno: Some(crate::platform::repository::DenoProfile {
+            config_path: "deno.json".to_string(),
+            tasks: tasks.iter().copied().map(String::from).collect(),
+            workspaces_declared: workspace,
+        }),
+        ..Default::default()
+    }
+}
+
+fn node_profile() -> crate::platform::repository::RepositoryProfile {
+    crate::platform::repository::RepositoryProfile {
+        node: Some(crate::platform::repository::NodeProfile {
+            package_manager: crate::platform::repository::NodePackageManager::Npm,
+            scripts: ["lint", "test:ci", "build"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            workspaces_declared: false,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A repository root with `deno.json` (`{}`) and every listed file (`export {};`).
+fn deno_fixture(files: &[&str]) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(&str, &str)> = vec![("deno.json", "{}\n")];
+    entries.extend(files.iter().map(|path| (*path, "export {};\n")));
+    foreign_fixture(&entries)
+}
+
+/// Today's scoped Rust plan (spec U2: derived by reading, confirmed only by CI).
+fn pinned_rust_plan(test_command: &str) -> VerificationPlan {
+    VerificationPlan {
+        source: Some(PlanSource::AutoPolicy),
+        steps: vec![
+            VerificationStep {
+                command: "cargo fmt --all -- --check".to_string(),
+                timeout_secs: 60,
+                description: "Scoped: format check".to_string(),
+                shell: false,
+                budget_source: Some("format".to_string()),
+            },
+            VerificationStep {
+                command: "cargo clippy --all-targets --all-features -- -D warnings".to_string(),
+                timeout_secs: 400,
+                description: "Scoped: lints".to_string(),
+                shell: false,
+                budget_source: Some("lint".to_string()),
+            },
+            VerificationStep {
+                command: test_command.to_string(),
+                timeout_secs: 400,
+                description: "Scoped: tests covering 1 changed file(s) via test_mapping"
+                    .to_string(),
+                shell: false,
+                budget_source: Some("suite".to_string()),
+            },
+        ],
+        fallback_reason: None,
+        refused: false,
+    }
+}
+
+/// One mapped Rust source file, planned with `profile` on an explicit fixture.
+fn rust_mapped_plan(profile: &crate::platform::repository::RepositoryProfile) -> VerificationPlan {
+    let (_tmp, root) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/commands/hotspots.rs", "pub fn a() -> u32 { 1 }\n"),
+        ("tests/integration/cli_hotspots.rs", "#[test]\nfn t() {}\n"),
+    ]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("src/commands/hotspots.rs"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn(
+        "src/commands/hotspots.rs",
+        "tests/integration/cli_hotspots.rs",
+        "matched-head",
+    );
+    plan_at(&root, &packet, Some(&conn), profile)
+}
+
+/// The 0687 fixture (`package.json`, mapped `src/invoice.ts`) planned twice:
+/// refusing, then with `allow_full_fallback`.
+fn no_planner_plans(
+    profile: &crate::platform::repository::RepositoryProfile,
+) -> (VerificationPlan, VerificationPlan) {
+    let (_tmp, root) = foreign_fixture(&[("package.json", "{\"name\":\"fx\"}\n")]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("src/invoice.ts"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn("src/invoice.ts", "tests/invoice.test.ts", "matched-head");
+    let layout = crate::state::layout::Layout::new(&root);
+    let plan = |allow_full_fallback: bool| {
+        build_plan_scoped_with_options(
+            &packet,
+            &Rules::default(),
+            &[],
+            &crate::config::model::VerifyConfig::default(),
+            profile,
+            VerifyScope::Fast,
+            Some(&conn),
+            &layout,
+            false,
+            allow_full_fallback,
+        )
+    };
+    (plan(false), plan(true))
+}
+
+#[test]
+fn test_fast_scoped_rust_plan_is_pinned_literally() {
+    // (a) Rust profile at the root, one mapped source file.
+    let plan = rust_mapped_plan(&rust_profile());
+    assert_eq!(
+        plan,
+        pinned_rust_plan("cargo nextest run --workspace --all-features -E 'test(cli_hotspots)'")
+    );
+
+    // (b) nested crates, discovery memo `Present`, default profile.
+    let (_tmp, root) = foreign_fixture(&[
+        (
+            "backend/Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("backend/src/lib.rs", "pub fn a() -> u32 { 1 }\n"),
+    ]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("backend/src/lib.rs"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn(
+        "backend/src/lib.rs",
+        "backend/tests/lib_it.rs",
+        "matched-head",
+    );
+    let nested = super::scoped::build_plan_scoped_with_rust_crates(
+        &packet,
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &crate::platform::repository::RepositoryProfile::default(),
+        VerifyScope::Fast,
+        Some(&conn),
+        &crate::state::layout::Layout::new(&root),
+        false,
+        false,
+        Some(super::embedded::RustCrates::Present),
+    );
+    assert_eq!(
+        nested,
+        pinned_rust_plan("cargo nextest run --workspace --all-features -E 'test(lib_it)'")
+    );
+}
+
+#[test]
+fn test_fast_no_planner_refusal_text_is_pinned_literally() {
+    let (refused, _) = no_planner_plans(&crate::platform::repository::RepositoryProfile::default());
+    assert!(refused.refused, "{:?}", refused.steps);
+    assert!(refused.steps.is_empty(), "{:?}", refused.steps);
+    assert_eq!(refused.source, Some(PlanSource::AutoPolicy));
+    assert_eq!(refused.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+
+    let (_, allowed) = no_planner_plans(&node_profile());
+    assert!(!allowed.refused, "{:?}", allowed.fallback_reason);
+    assert_eq!(allowed.fallback_reason.as_deref(), Some(NO_PLANNER_FULL));
+}
+
+#[test]
+fn test_fast_rust_plus_deno_profile_keeps_scoped_cargo_plan() {
+    let profile = crate::platform::repository::RepositoryProfile {
+        deno: deno_profile(&[], false).deno,
+        ..rust_profile()
+    };
+    let plan = rust_mapped_plan(&profile);
+    assert_eq!(plan.steps.len(), 3, "{:?}", plan.steps);
+    assert_eq!(plan.steps[0].command, "cargo fmt --all -- --check");
+    assert!(plan.steps[1].command.starts_with("cargo clippy"));
+    assert!(plan.steps[2].command.starts_with("cargo nextest run"));
+    assert!(
+        plan.steps.iter().all(|s| !s.command.starts_with("deno")),
+        "{:?}",
+        plan.steps
+    );
+    assert_eq!(
+        plan,
+        pinned_rust_plan("cargo nextest run --workspace --all-features -E 'test(cli_hotspots)'")
+    );
+}
+
+#[test]
+fn test_fast_node_plus_deno_profile_keeps_no_planner_refusal() {
+    let profile = crate::platform::repository::RepositoryProfile {
+        deno: deno_profile(&[], false).deno,
+        ..node_profile()
+    };
+    let (refused, allowed) = no_planner_plans(&profile);
+    assert!(refused.refused, "{:?}", refused.steps);
+    assert!(refused.steps.is_empty(), "{:?}", refused.steps);
+    assert_eq!(refused.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+    assert!(!allowed.refused, "{:?}", allowed.fallback_reason);
+    assert_eq!(allowed.fallback_reason.as_deref(), Some(NO_PLANNER_FULL));
+}
+
+#[test]
+fn test_fast_deno_beside_nested_rust_crate_refuses_changed_rust_source() {
+    let (_tmp, root) = deno_fixture(&[
+        "backend/Cargo.toml",
+        "backend/src/lib.rs",
+        "src/a.ts",
+        "src/a_test.ts",
+    ]);
+    let packet = packet_with_paths(&["backend/src/lib.rs"]);
+    let plan = plan_at(&root, &packet, None, &deno_profile(&[], false));
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("--scope full"), "{reason}");
+    assert!(reason.contains("refusing full suite"), "{reason}");
+}
+
+#[test]
+fn test_fast_deno_empty_and_docs_only_plans_stay_zero_steps() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts"]);
+    let profile = deno_profile(&[], false);
+    for packet in [
+        ImpactPacket::default(),
+        packet_with_paths(&["README.md", "docs/guide.md"]),
+    ] {
+        let plan = plan_at(&root, &packet, None, &profile);
+        assert!(!plan.refused, "{:?}", plan.fallback_reason);
+        assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+        assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    }
+}
+
+#[test]
+fn test_fast_ecosystem_selection_matches_the_0687_guard() {
+    let cargo = Some(super::ecosystem::FastEcosystem::Cargo);
+    let absent = super::embedded::RustCrates::Absent;
+    let rust_and_node = crate::platform::repository::RepositoryProfile {
+        node: node_profile().node,
+        ..rust_profile()
+    };
+    let rust_and_deno = crate::platform::repository::RepositoryProfile {
+        deno: deno_profile(&[], false).deno,
+        ..rust_profile()
+    };
+    let cases = [
+        (
+            crate::platform::repository::RepositoryProfile::default(),
+            absent,
+            None,
+        ),
+        (node_profile(), absent, None),
+        (
+            crate::platform::repository::RepositoryProfile::default(),
+            super::embedded::RustCrates::Present,
+            cargo,
+        ),
+        (
+            crate::platform::repository::RepositoryProfile::default(),
+            super::embedded::RustCrates::Unknown("oversized"),
+            cargo,
+        ),
+        (rust_profile(), absent, cargo),
+        (rust_and_node, absent, cargo),
+        (rust_and_deno, absent, cargo),
+    ];
+    for (index, (profile, detected, expected)) in cases.iter().enumerate() {
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(profile, *detected),
+            *expected,
+            "row {index}"
+        );
+    }
+}
+
+// ---- 0691: red probe for the Deno fast planner ----
+
+const DENO_REMEDY: &str = "run `ledgerful verify --scope full` or set [[verify.steps]] in config";
+
+fn with_remedy(trigger: &str) -> String {
+    format!("{trigger}; {DENO_REMEDY}")
+}
+
+fn pinned_refusal(trigger: &str) -> String {
+    format!("fast scope unavailable \u{2014} {trigger}; refusing full suite (~5-8 min)")
+}
+
+fn pinned_running_full(trigger: &str) -> String {
+    format!("fast scope unavailable \u{2014} {trigger}; running full (~5-8 min)")
+}
+
+fn deno_changes(paths: &[&str]) -> Vec<ChangedFile> {
+    packet_with_paths(paths).changes
+}
+
+fn deno_plan_with_config(
+    root: &camino::Utf8Path,
+    changes: Vec<ChangedFile>,
+    profile: &crate::platform::repository::RepositoryProfile,
+    config: &crate::config::model::VerifyConfig,
+    allow_full_fallback: bool,
+) -> VerificationPlan {
+    let packet = ImpactPacket {
+        changes,
+        ..ImpactPacket::default()
+    };
+    let layout = crate::state::layout::Layout::new(root);
+    build_plan_scoped_with_options(
+        &packet,
+        &Rules::default(),
+        &[],
+        config,
+        profile,
+        VerifyScope::Fast,
+        None,
+        &layout,
+        false,
+        allow_full_fallback,
+    )
+}
+
+fn deno_plan(
+    root: &camino::Utf8Path,
+    changes: Vec<ChangedFile>,
+    profile: &crate::platform::repository::RepositoryProfile,
+    allow_full_fallback: bool,
+) -> VerificationPlan {
+    deno_plan_with_config(
+        root,
+        changes,
+        profile,
+        &crate::config::model::VerifyConfig::default(),
+        allow_full_fallback,
+    )
+}
+
+fn commands(plan: &VerificationPlan) -> Vec<&str> {
+    plan.steps
+        .iter()
+        .map(|step| step.command.as_str())
+        .collect()
+}
+
+fn deno_step(command: &str, timeout_secs: u64, description: &str) -> VerificationStep {
+    VerificationStep {
+        command: command.to_string(),
+        timeout_secs,
+        description: description.to_string(),
+        shell: false,
+        budget_source: Some("auto".to_string()),
+    }
+}
+
+/// `src/invoice.ts` changed beside `src/invoice_test.ts` (tests 8, 22, 24).
+fn deno_invoice_plan(config: &crate::config::model::VerifyConfig) -> VerificationPlan {
+    let (_tmp, root) = deno_fixture(&["src/invoice.ts", "src/invoice_test.ts"]);
+    deno_plan_with_config(
+        &root,
+        deno_changes(&["src/invoice.ts"]),
+        &deno_profile(&[], false),
+        config,
+        false,
+    )
+}
+
+fn deno_cap_files(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("tests/t_{index:03}_test.ts"))
+        .collect()
+}
+
+fn prefix_label(prefix: &FastPlanPrefix) -> String {
+    match prefix {
+        FastPlanPrefix::Terminal(plan) if plan.refused => {
+            format!("refused: {}", plan.fallback_reason.as_deref().unwrap_or(""))
+        }
+        FastPlanPrefix::Terminal(plan) if plan.fallback_reason.is_some() => {
+            format!("full: {}", plan.fallback_reason.as_deref().unwrap_or(""))
+        }
+        FastPlanPrefix::Terminal(plan) => format!("planned: {} steps", plan.steps.len()),
+        FastPlanPrefix::Deferred => "deferred".to_string(),
+        FastPlanPrefix::Mapping(_) => "mapping".to_string(),
+    }
+}
+
+fn deno_prefix_label(
+    root: &camino::Utf8Path,
+    paths: &[&str],
+    refusal_only: bool,
+    allow_full_fallback: bool,
+) -> String {
+    prefix_label(&classify_fast_plan_prefix(
+        &packet_with_paths(paths),
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &deno_profile(&[], false),
+        root.as_std_path(),
+        allow_full_fallback,
+        refusal_only,
+        None,
+    ))
+}
+
+#[test]
+fn test_fast_deno_sibling_test_plan_is_pinned_literally() {
+    let plan = deno_invoice_plan(&crate::config::model::VerifyConfig::default());
+    assert_eq!(
+        plan,
+        VerificationPlan {
+            source: Some(PlanSource::AutoPolicy),
+            steps: vec![
+                deno_step(
+                    "deno fmt --check src/invoice.ts",
+                    60,
+                    "Scoped: deno format check (1 file(s))"
+                ),
+                deno_step(
+                    "deno lint src/invoice.ts",
+                    400,
+                    "Scoped: deno lint (1 file(s))"
+                ),
+                deno_step(
+                    "deno test --cached-only src/invoice_test.ts",
+                    400,
+                    "Scoped: deno tests by sibling name convention (1 test file(s))"
+                ),
+            ],
+            fallback_reason: None,
+            refused: false,
+        }
+    );
+}
+
+#[test]
+fn test_fast_deno_changed_test_file_selects_itself() {
+    let (_tmp, root) = deno_fixture(&["src/invoice.ts", "src/invoice_test.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/invoice_test.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check src/invoice_test.ts",
+            "deno lint src/invoice_test.ts",
+            "deno test --cached-only src/invoice_test.ts",
+        ]
+    );
+}
+
+#[test]
+fn test_fast_deno_both_name_conventions_are_selected_sorted_and_deduped() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts", "src/a.test.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/a.ts", "src/a_test.ts", "src/a.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check src/a.ts src/a_test.ts",
+            "deno lint src/a.ts src/a_test.ts",
+            "deno test --cached-only src/a.test.ts src/a_test.ts",
+        ]
+    );
+}
+
+#[test]
+fn test_fast_deno_refuses_when_a_changed_source_has_no_sibling_test() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts", "src/b.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/a.ts", "src/b.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: src/b.ts"
+        )))
+    );
+
+    // A script under `docs/` is still a script: it is formatted, linted and
+    // needs a sibling test (the cheap exemption is for non-script paths).
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts", "docs/examples/x.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/a.ts", "docs/examples/x.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: docs/examples/x.ts"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_allow_full_fallback_runs_the_full_deno_plan() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts", "src/b.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/a.ts", "src/b.ts"]),
+        &deno_profile(&[], false),
+        true,
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full(&with_remedy(
+            "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: src/b.ts"
+        )))
+    );
+    // Full plans are sorted by command string (`full.rs:159-163`).
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check",
+            "deno lint",
+            "deno test --cached-only",
+            "git diff --cached --check",
+            "git diff --check",
+        ]
+    );
+}
+
+#[test]
+fn test_fast_deno_deleted_source_runs_its_sibling_test_without_fmt_or_lint() {
+    let (_tmp, root) = deno_fixture(&["src/gone_test.ts"]);
+    let changes = vec![ChangedFile {
+        path: PathBuf::from("src/gone.ts"),
+        status: "Deleted".to_string(),
+        ..Default::default()
+    }];
+    let plan = deno_plan(&root, changes, &deno_profile(&[], false), false);
+    assert_eq!(
+        commands(&plan),
+        vec!["deno test --cached-only src/gone_test.ts"]
+    );
+}
+
+#[test]
+fn test_fast_deno_renamed_source_passes_new_path_and_runs_old_sibling_test() {
+    let (_tmp, root) = deno_fixture(&["src/b.ts", "src/b_test.ts", "src/a_test.ts"]);
+    let changes = vec![ChangedFile {
+        path: PathBuf::from("src/b.ts"),
+        status: "Renamed".to_string(),
+        old_path: Some(PathBuf::from("src/a.ts")),
+        ..Default::default()
+    }];
+    let plan = deno_plan(&root, changes, &deno_profile(&[], false), false);
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check src/b.ts",
+            "deno lint src/b.ts",
+            "deno test --cached-only src/a_test.ts src/b_test.ts",
+        ]
+    );
+}
+
+#[test]
+fn test_fast_deno_arguments_use_forward_slashes_and_survive_prepare_rule_step() {
+    let (_tmp, root) = deno_fixture(&[
+        "src/invoice.ts",
+        "src/invoice_test.ts",
+        "src/my file.ts",
+        "src/my file_test.ts",
+        "-dash.ts",
+        "-dash_test.ts",
+    ]);
+    let changes = vec![
+        ChangedFile {
+            path: PathBuf::from("src\\invoice.ts"),
+            ..Default::default()
+        },
+        ChangedFile {
+            path: PathBuf::from("src/my file.ts"),
+            ..Default::default()
+        },
+        ChangedFile {
+            path: PathBuf::from("-dash.ts"),
+            ..Default::default()
+        },
+    ];
+    let plan = deno_plan(&root, changes, &deno_profile(&[], false), false);
+    assert_eq!(
+        plan.steps.len(),
+        3,
+        "{:?} {:?}",
+        plan.steps,
+        plan.fallback_reason
+    );
+    let argv = |index: usize| {
+        crate::verify::runner::split_command_string(&plan.steps[index].command)
+            .expect("planned command tokenizes")
+    };
+    assert_eq!(
+        argv(0),
+        vec![
+            "deno",
+            "fmt",
+            "--check",
+            "./-dash.ts",
+            "src/invoice.ts",
+            "src/my file.ts"
+        ]
+    );
+    assert_eq!(
+        argv(1),
+        vec![
+            "deno",
+            "lint",
+            "./-dash.ts",
+            "src/invoice.ts",
+            "src/my file.ts"
+        ]
+    );
+    assert_eq!(
+        argv(2),
+        vec![
+            "deno",
+            "test",
+            "--cached-only",
+            "./-dash_test.ts",
+            "src/invoice_test.ts",
+            "src/my file_test.ts"
+        ]
+    );
+    let policy = crate::platform::process_policy::ProcessPolicy::default();
+    for step in &plan.steps {
+        let prepared = crate::verify::runner::prepare_rule_step(step, false, &policy)
+            .expect("prepare_rule_step accepts the planned command");
+        assert_eq!(prepared.executable, "deno");
+        assert_eq!(
+            prepared.execution_mode,
+            crate::verify::runner::ExecutionMode::Direct
+        );
+        assert!(
+            crate::platform::process_policy::check_policy(&prepared.executable, &policy).is_ok()
+        );
+        assert!(
+            prepared.args.iter().all(|arg| arg != "--"),
+            "{:?}",
+            prepared.args
+        );
+    }
+}
+
+#[test]
+fn test_fast_deno_refuses_glob_characters_in_a_changed_path() {
+    let (_tmp, root) = deno_fixture(&["routes/[id].ts", "routes/[id]_test.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["routes/[id].ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed path(s) contain glob characters that Deno may expand: routes/[id].ts"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_refuses_changed_paths_it_does_not_own() {
+    let (_tmp, root) = deno_fixture(&[
+        "src/a.ts",
+        "src/a_test.ts",
+        "backend/Cargo.toml",
+        "backend/src/lib.rs",
+    ]);
+    let profile = deno_profile(&[], false);
+    for path in [
+        "backend/src/lib.rs",
+        "backend/Cargo.toml",
+        "deno.json",
+        "deno.jsonc",
+        "deno.lock",
+        "data/fixture.json",
+        "scripts/x.sh",
+        "notes.md",
+        "assets/logo.png",
+        "src/a.mts",
+    ] {
+        let plan = deno_plan(
+            &root,
+            deno_changes(&["src/a.ts", "src/a_test.ts", path]),
+            &profile,
+            false,
+        );
+        assert!(plan.refused, "{path}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(pinned_refusal(&with_remedy(&format!(
+                "changed path(s) outside what fast scope covers on a Deno project: {path}"
+            )))),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_deno_ignores_cheap_docs_next_to_scripts() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/a.ts", "README.md", "docs/guide.md"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check src/a.ts",
+            "deno lint src/a.ts",
+            "deno test --cached-only src/a_test.ts",
+        ]
+    );
+}
+
+#[test]
+fn test_fast_deno_refuses_declared_tasks_and_workspaces() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts"]);
+    let plan_for = |tasks: &[&str], workspace: bool| {
+        deno_plan(
+            &root,
+            deno_changes(&["src/a.ts"]),
+            &deno_profile(tasks, workspace),
+            false,
+        )
+    };
+    for (tasks, names) in [
+        (&["fmt"][..], "fmt"),
+        (&["lint"][..], "lint"),
+        (&["test:ci"][..], "test:ci"),
+        (&["fmt", "test:ci"][..], "fmt, test:ci"),
+    ] {
+        let plan = plan_for(tasks, false);
+        assert!(plan.refused, "{names}: {:?}", plan.steps);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(pinned_refusal(&with_remedy(&format!(
+                "Deno config declares task(s) {names}; fast scope cannot pass file arguments to a task"
+            )))),
+            "{names}"
+        );
+    }
+    let plan = plan_for(&["fmt", "lint"], true);
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "Deno workspace declared; fast scope plans no built-in Deno commands for a workspace"
+        )))
+    );
+    // Control rows: tasks that full scope ignores do not block.
+    for tasks in [&["build", "test"][..], &[][..]] {
+        let plan = plan_for(tasks, false);
+        assert_eq!(
+            commands(&plan),
+            vec![
+                "deno fmt --check src/a.ts",
+                "deno lint src/a.ts",
+                "deno test --cached-only src/a_test.ts",
+            ],
+            "{tasks:?}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_deno_refuses_a_changed_script_missing_on_disk() {
+    let (_tmp, root) = deno_fixture(&["src/ghost_test.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/ghost.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed script file(s) not found on disk: src/ghost.ts"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_refuses_when_arguments_exceed_the_cap() {
+    let profile = deno_profile(&[], false);
+    // Each argument is 19 bytes (`tests/t_000_test.ts`), so 400 files are
+    // 400 * 19 + 399 separators = 7999 bytes (over 6000) and 300 files are
+    // 300 * 19 + 299 = 5999 bytes (not over).
+    let over = deno_cap_files(400);
+    let over_refs: Vec<&str> = over.iter().map(String::as_str).collect();
+    let (_tmp, root) = deno_fixture(&over_refs);
+    let plan = deno_plan(&root, deno_changes(&over_refs), &profile, false);
+    assert!(plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "too many changed files to pass on one command line (400 files, 7999 bytes of arguments, limit 6000)"
+        )))
+    );
+
+    let under = deno_cap_files(300);
+    let under_refs: Vec<&str> = under.iter().map(String::as_str).collect();
+    let (_tmp, root) = deno_fixture(&under_refs);
+    let plan = deno_plan(&root, deno_changes(&under_refs), &profile, false);
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert_eq!(plan.steps.len(), 3, "{:?}", plan.steps);
+}
+
+#[test]
+fn test_fast_deno_steps_keep_default_classification() {
+    let plan = deno_invoice_plan(&crate::config::model::VerifyConfig::default());
+    // A refused plan has no steps and the loop below would pass vacuously.
+    assert_eq!(plan.steps.len(), 3, "{:?}", plan.fallback_reason);
+    for step in &plan.steps {
+        assert_eq!(
+            crate::verify::assurance::classify_step_kind(step),
+            crate::verify::assurance::CommandClass::Unknown,
+            "{}",
+            step.command
+        );
+        assert_eq!(
+            crate::verify::runner::classify_step_command(&step.command),
+            crate::verify::runner::StepClass::Other,
+            "{}",
+            step.command
+        );
+        assert_eq!(
+            crate::verify::probability::verify_step_key(&step.command),
+            step.command
+        );
+        assert_eq!(step.budget_source.as_deref(), Some("auto"));
+    }
+}
+
+#[test]
+fn test_fast_deno_prefix_follows_refusal_only_and_allow_matrix() {
+    let (_selectable_tmp, selectable) = deno_fixture(&["src/a.ts", "src/a_test.ts"]);
+    for (refusal_only, allow_full_fallback, expected) in [
+        (false, false, "planned: 3 steps"),
+        (false, true, "planned: 3 steps"),
+        (true, false, "deferred"),
+        (true, true, "deferred"),
+    ] {
+        assert_eq!(
+            deno_prefix_label(
+                &selectable,
+                &["src/a.ts"],
+                refusal_only,
+                allow_full_fallback
+            ),
+            expected,
+            "selectable refusal_only={refusal_only} allow_full_fallback={allow_full_fallback}"
+        );
+    }
+
+    let (_bare_tmp, bare) = deno_fixture(&["src/a.ts", "src/a_test.ts", "src/b.ts"]);
+    let trigger = with_remedy(
+        "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: src/b.ts",
+    );
+    let refused = format!("refused: {}", pinned_refusal(&trigger));
+    let full = format!("full: {}", pinned_running_full(&trigger));
+    for (refusal_only, allow_full_fallback, expected) in [
+        (false, false, refused.as_str()),
+        (false, true, full.as_str()),
+        (true, false, refused.as_str()),
+        (true, true, "deferred"),
+    ] {
+        assert_eq!(
+            deno_prefix_label(
+                &bare,
+                &["src/a.ts", "src/b.ts"],
+                refusal_only,
+                allow_full_fallback
+            ),
+            expected,
+            "bare refusal_only={refusal_only} allow_full_fallback={allow_full_fallback}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_deno_test_step_ignores_suite_timeout_secs() {
+    let config = crate::config::model::VerifyConfig {
+        suite_timeout_secs: Some(123),
+        ..Default::default()
+    };
+    let plan = deno_invoice_plan(&config);
+    assert_eq!(
+        plan.steps
+            .iter()
+            .map(|step| step.timeout_secs)
+            .collect::<Vec<_>>(),
+        vec![60, 400, 400],
+        "{:?}",
+        plan.fallback_reason
+    );
+}
+
+#[test]
+fn test_fast_ecosystem_selection_picks_deno_without_rust_or_node() {
+    let cargo = Some(super::ecosystem::FastEcosystem::Cargo);
+    let deno = Some(super::ecosystem::FastEcosystem::Deno);
+    let absent = super::embedded::RustCrates::Absent;
+    let deno_and_node = crate::platform::repository::RepositoryProfile {
+        node: node_profile().node,
+        ..deno_profile(&[], false)
+    };
+    let deno_with_package_json_evidence = crate::platform::repository::RepositoryProfile {
+        evidence: vec![crate::platform::repository::DetectionEvidence::FoundPackageJson],
+        ..deno_profile(&[], false)
+    };
+    let deno_with_ambiguous_config = crate::platform::repository::RepositoryProfile {
+        warnings: vec![crate::platform::repository::DetectionWarning::AmbiguousDenoConfig],
+        ..deno_profile(&[], false)
+    };
+    let deno_and_rust = crate::platform::repository::RepositoryProfile {
+        rust: rust_profile().rust,
+        ..deno_profile(&[], false)
+    };
+    let cases = [
+        (deno_profile(&[], false), absent, deno),
+        (deno_and_node, absent, None),
+        (deno_with_package_json_evidence, absent, None),
+        (deno_with_ambiguous_config, absent, None),
+        (deno_and_rust, absent, cargo),
+        (
+            deno_profile(&[], false),
+            super::embedded::RustCrates::Present,
+            cargo,
+        ),
+        (
+            deno_profile(&[], false),
+            super::embedded::RustCrates::Unknown("oversized"),
+            cargo,
+        ),
+    ];
+    for (index, (profile, detected, expected)) in cases.iter().enumerate() {
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(profile, *detected),
+            *expected,
+            "row {index}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_deno_script_under_docs_alone_is_planned_not_skipped() {
+    let (_tmp, root) = deno_fixture(&["docs/examples/x.ts", "docs/examples/x_test.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["docs/examples/x.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check docs/examples/x.ts",
+            "deno lint docs/examples/x.ts",
+            "deno test --cached-only docs/examples/x_test.ts",
+        ]
+    );
+
+    let (_tmp, root) = deno_fixture(&["docs/examples/x.ts"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["docs/examples/x.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: docs/examples/x.ts"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_unowned_file_changed_alone_is_refused() {
+    let (_tmp, root) = deno_fixture(&[
+        "deno.lock",
+        "deno.jsonc",
+        "src/a.mts",
+        "assets/logo.png",
+        ".gitignore",
+        "packaging/install.sh",
+        "scripts/bump-manifests.sh",
+        "scripts/bump-manifests.ps1",
+        "docs/examples/X.TS",
+        "docs/examples/x.mts",
+        "docs/deno.json",
+        "docs/build.sh",
+    ]);
+    let profile = deno_profile(&[], false);
+    for path in [
+        "deno.lock",
+        "deno.jsonc",
+        "src/a.mts",
+        "assets/logo.png",
+        ".gitignore",
+        "packaging/install.sh",
+        "scripts/bump-manifests.sh",
+        "scripts/bump-manifests.ps1",
+        "docs/examples/X.TS",
+        "docs/examples/x.mts",
+        "docs/deno.json",
+        "docs/build.sh",
+    ] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(plan.refused, "{path}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(pinned_refusal(&with_remedy(&format!(
+                "changed path(s) outside what fast scope covers on a Deno project: {path}"
+            )))),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_deno_rename_from_script_or_config_to_docs_reaches_planner() {
+    let (_tmp, root) = deno_fixture(&["src/a_test.ts", "docs/archived.md"]);
+    let changes = vec![ChangedFile {
+        path: PathBuf::from("docs/archived.md"),
+        status: "Renamed".to_string(),
+        old_path: Some(PathBuf::from("src/a.ts")),
+        ..Default::default()
+    }];
+    let plan = deno_plan(&root, changes, &deno_profile(&[], false), false);
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    assert_eq!(
+        commands(&plan),
+        vec!["deno test --cached-only src/a_test.ts"]
+    );
+
+    let (_tmp, root) = deno_fixture(&["docs/x.md"]);
+    let changes = vec![ChangedFile {
+        path: PathBuf::from("docs/x.md"),
+        status: "Renamed".to_string(),
+        old_path: Some(PathBuf::from("deno.json")),
+        ..Default::default()
+    }];
+    let plan = deno_plan(&root, changes, &deno_profile(&[], false), false);
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed path(s) outside what fast scope covers on a Deno project: deno.json"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_docs_only_change_still_zero_steps_after_strict_rule() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts", "docs/guide.md"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["docs/guide.md"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+}
+
+#[test]
+fn test_fast_deno_leading_bang_path_is_refused() {
+    let (_tmp, root) = deno_fixture(&["!b.ts", "!b_test.ts", "src/!b.ts"]);
+    let profile = deno_profile(&[], false);
+    for path in ["!b.ts", "src/!b.ts"] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(plan.refused, "{path}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(pinned_refusal(&with_remedy(&format!(
+                "changed path(s) contain glob characters that Deno may expand: {path}"
+            )))),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_deno_control_character_path_is_refused() {
+    let (_tmp, root) = deno_fixture(&[]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/a\nb.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed path(s) cannot be shell-quoted: src/a\nb.ts"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_uppercase_extension_is_refused_as_unowned() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts", "A.TS"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["A.TS"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed path(s) outside what fast scope covers on a Deno project: A.TS"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_parent_and_absolute_paths_are_refused() {
+    let (_tmp, root) = deno_fixture(&[]);
+    let profile = deno_profile(&[], false);
+    for path in ["../outside.ts", "/abs/outside.ts"] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(plan.refused, "{path}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(pinned_refusal(&with_remedy(&format!(
+                "changed path(s) outside what fast scope covers on a Deno project: {path}"
+            )))),
+            "{path}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_fast_deno_symlinked_sibling_test_is_not_selected() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/real_test.ts"]);
+    std::os::unix::fs::symlink(
+        root.as_std_path().join("src/real_test.ts"),
+        root.as_std_path().join("src/a_test.ts"),
+    )
+    .unwrap();
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/a.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: src/a.ts"
+        )))
+    );
+
+    let (_tmp, root) = deno_fixture(&["src/target.ts", "src/link_test.ts"]);
+    std::os::unix::fs::symlink(
+        root.as_std_path().join("src/target.ts"),
+        root.as_std_path().join("src/link.ts"),
+    )
+    .unwrap();
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/link.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed script file(s) not found on disk: src/link.ts"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_rust_packaging_and_non_legacy_non_source_plans_are_unchanged() {
+    let (_tmp, root) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("packaging/x.sh", "#!/bin/sh\n"),
+        ("assets/logo.png", "not a png\n"),
+    ]);
+    let profile = rust_profile();
+    let packaging = deno_plan(&root, deno_changes(&["packaging/x.sh"]), &profile, false);
+    assert!(!packaging.refused, "{:?}", packaging.fallback_reason);
+    assert!(
+        packaging.fallback_reason.is_none(),
+        "{:?}",
+        packaging.fallback_reason
+    );
+    assert_eq!(
+        commands(&packaging),
+        vec![
+            "cargo fmt --all -- --check",
+            "cargo clippy --all-targets --all-features -- -D warnings",
+            "cargo nextest run --workspace --all-features -E 'test(bump_manifests)'",
+        ]
+    );
+
+    let logo = deno_plan(&root, deno_changes(&["assets/logo.png"]), &profile, false);
+    assert!(!logo.refused, "{:?}", logo.fallback_reason);
+    assert!(logo.fallback_reason.is_none(), "{:?}", logo.fallback_reason);
+    assert_eq!(
+        commands(&logo),
+        vec![
+            "cargo fmt --all -- --check",
+            "cargo clippy --all-targets --all-features -- -D warnings",
+        ]
+    );
+}
+
+#[test]
+fn test_fast_deno_non_document_under_docs_beside_script_is_refused() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts", "docs/build.sh"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/a.ts", "docs/build.sh"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed path(s) outside what fast scope covers on a Deno project: docs/build.sh"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_document_and_image_under_docs_stay_cheap() {
+    let (_tmp, root) = deno_fixture(&["docs/guide.md", "docs/img/logo.png"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["docs/guide.md", "docs/img/logo.png"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+}
+
+#[test]
+fn test_fast_deno_dot_and_empty_segments_are_refused() {
+    let (_tmp, root) = deno_fixture(&[]);
+    let profile = deno_profile(&[], false);
+    for path in ["docs/api/./openapi.json", "src//a.ts"] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(plan.refused, "{path}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(pinned_refusal(&with_remedy(&format!(
+                "changed path(s) outside what fast scope covers on a Deno project: {path}"
+            )))),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_deno_rename_to_docs_without_sibling_test_names_the_old_script() {
+    let (_tmp, root) = deno_fixture(&["docs/archived.md"]);
+    let changes = vec![ChangedFile {
+        path: PathBuf::from("docs/archived.md"),
+        status: "Renamed".to_string(),
+        old_path: Some(PathBuf::from("src/a.ts")),
+        ..Default::default()
+    }];
+    let plan = deno_plan(&root, changes, &deno_profile(&[], false), false);
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("src/a.ts"), "{reason}");
+    assert!(!reason.contains("for: ;"), "{reason}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: src/a.ts"
+        )))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_fast_deno_script_under_symlinked_directory_is_refused() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("ext")).unwrap();
+    std::fs::write(outside.path().join("ext/a.ts"), "export {};\n").unwrap();
+    std::fs::write(outside.path().join("ext/a_test.ts"), "export {};\n").unwrap();
+    let (_tmp, root) = deno_fixture(&["src/keep.ts"]);
+    std::os::unix::fs::symlink(
+        outside.path().join("ext"),
+        root.as_std_path().join("src/ext"),
+    )
+    .unwrap();
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/ext/a.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed script file(s) not found on disk: src/ext/a.ts"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_rename_to_docs_beside_tested_script_still_needs_a_test_for_the_removed_source() {
+    let changes = || {
+        vec![
+            ChangedFile {
+                path: PathBuf::from("src/b.ts"),
+                status: "Modified".to_string(),
+                ..Default::default()
+            },
+            ChangedFile {
+                path: PathBuf::from("docs/archived.md"),
+                status: "Renamed".to_string(),
+                old_path: Some(PathBuf::from("src/a.ts")),
+                ..Default::default()
+            },
+        ]
+    };
+    let (_tmp, root) = deno_fixture(&["src/b.ts", "src/b_test.ts", "docs/archived.md"]);
+    let plan = deno_plan(&root, changes(), &deno_profile(&[], false), false);
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("src/a.ts"), "{reason}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: src/a.ts"
+        )))
+    );
+
+    let (_tmp, root) = deno_fixture(&[
+        "src/a_test.ts",
+        "src/b.ts",
+        "src/b_test.ts",
+        "docs/archived.md",
+    ]);
+    let plan = deno_plan(&root, changes(), &deno_profile(&[], false), false);
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check src/b.ts",
+            "deno lint src/b.ts",
+            "deno test --cached-only src/a_test.ts src/b_test.ts",
+        ]
+    );
+}
+
+#[test]
+fn test_fast_deno_script_to_script_rename_keeps_passing() {
+    let (_tmp, root) = deno_fixture(&["src/b.ts", "src/b_test.ts"]);
+    let changes = vec![ChangedFile {
+        path: PathBuf::from("src/b.ts"),
+        status: "Renamed".to_string(),
+        old_path: Some(PathBuf::from("src/a.ts")),
+        ..Default::default()
+    }];
+    let plan = deno_plan(&root, changes, &deno_profile(&[], false), false);
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    assert_eq!(
+        commands(&plan),
+        vec![
+            "deno fmt --check src/b.ts",
+            "deno lint src/b.ts",
+            "deno test --cached-only src/b_test.ts",
+        ]
+    );
+}
