@@ -7561,6 +7561,30 @@ fn python_fast_renames_cases() {
     );
     assert!(plan.refused, "{:?}", plan.steps);
     assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+
+    // (g) two renames of one source refuse in either entry order when one
+    // destination is not a kept non-test script.
+    for changes in [
+        vec![
+            py_change("docs/old.md", "Renamed", Some("src/pkg/old.py")),
+            py_change("src/pkg/new.py", "Renamed", Some("src/pkg/old.py")),
+        ],
+        vec![
+            py_change("src/pkg/new.py", "Renamed", Some("src/pkg/old.py")),
+            py_change("docs/old.md", "Renamed", Some("src/pkg/old.py")),
+        ],
+    ] {
+        let plan = python_plan_files(
+            &["src/pkg/new.py", "src/pkg/test_new.py", "docs/old.md"],
+            changes,
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(py_refusal(&py_no_test_trigger("src/pkg/old.py")))
+        );
+        assert!(plan.refused, "{:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    }
 }
 
 #[test]
@@ -7757,7 +7781,10 @@ fn python_fast_special_characters_refuse_table() {
         };
         let plan = deno_plan(
             &root,
-            vec![py_change(path, "Modified", None)],
+            vec![
+                py_change("src/pkg/mod.py", "Modified", None),
+                py_change(path, "Modified", None),
+            ],
             &profile,
             false,
         );
@@ -8367,7 +8394,11 @@ fn python_fast_mixed_repo_rust_and_go_sources_refused_by_python_rule() {
 fn python_fast_root_text_documents_rule_and_lookalikes() {
     let planned = python_plan_files(
         &["src/pkg/mod.py", "src/pkg/test_mod.py", "README.rst"],
-        vec![py_change("src/pkg/mod.py", "Modified", None)],
+        vec![
+            py_change("src/pkg/mod.py", "Modified", None),
+            py_change("src/pkg/test_mod.py", "Modified", None),
+            py_change("README.rst", "Modified", None),
+        ],
     );
     assert_eq!(planned.steps.len(), 1, "{:?}", planned.fallback_reason);
     assert_eq!(
@@ -9029,6 +9060,21 @@ fn python_selector_symlink_rows() {
         None,
         "symlinked python marker"
     );
+
+    for name in ["Cargo.toml", "package.json", "deno.json", "deno.jsonc"] {
+        let (_tmp, manifest_root) = foreign_fixture(&[("requirements.txt", "pytest\n")]);
+        std::os::unix::fs::symlink("missing-manifest", manifest_root.as_std_path().join(name))
+            .expect("symlink dangling manifest");
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                absent,
+                manifest_root.as_std_path()
+            ),
+            None,
+            "dangling symlink {name}"
+        );
+    }
 }
 
 #[test]

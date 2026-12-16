@@ -478,9 +478,9 @@ pub(crate) fn classify_fast_plan_prefix(
 
     // No fast planner for this repository: `FastEcosystem::for_repository`
     // is `None` when there is no Rust profile at the root, no discovered
-    // Rust crates and no Python-only project at the root (the 0687 refusal),
-    // because every packet that reaches this point would otherwise get a
-    // Cargo plan. This runs before the freshness gate on purpose: the answer
+    // Rust crates, no Deno project and no Python-only project at the root
+    // (the 0687 refusal), because every packet that reaches this point would
+    // otherwise get a Cargo plan. This runs before the freshness gate on purpose: the answer
     // does not depend on the index. A `None` memo reads as `Absent`, so a
     // nested-crate-only repository with an undiscovered memo is refused here
     // too; the text says "at the repository root" so it stays true for that

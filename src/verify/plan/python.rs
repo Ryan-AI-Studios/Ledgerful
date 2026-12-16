@@ -52,6 +52,7 @@ const FOREIGN_MARKERS: &[&str] = &[
     "global.json",
     "Directory.Build.props",
 ];
+const MANIFEST_NAMES: &[&str] = &["Cargo.toml", "package.json", "deno.json", "deno.jsonc"];
 const PYTEST_PREFIX: &str = "python -m pytest";
 const TEST_TIMEOUT_SECS: u64 = DEFAULT_AUTO_TIMEOUT_SECS;
 const SHARED_NAMES: &[&str] = &["conftest.py", "__init__.py", "setup.py"];
@@ -86,7 +87,7 @@ fn has_marker(repo_root: &Path) -> bool {
 }
 
 fn has_foreign_marker(repo_root: &Path) -> bool {
-    FOREIGN_MARKERS.iter().any(
+    FOREIGN_MARKERS.iter().chain(MANIFEST_NAMES.iter()).any(
         |&name| match std::fs::symlink_metadata(repo_root.join(name)) {
             Ok(meta) => !meta.file_type().is_dir(),
             Err(error) => error.kind() != std::io::ErrorKind::NotFound,
@@ -215,7 +216,7 @@ struct Collected {
     scripts: BTreeMap<String, ScriptState>,
     changed: BTreeSet<String>,
     rename_sources: BTreeSet<String>,
-    rename_destinations: BTreeMap<String, Option<String>>,
+    rename_destinations: BTreeMap<String, Vec<Option<String>>>,
 }
 
 fn missing_on_disk(repo_root: &Path, path: &str) -> bool {
@@ -231,7 +232,7 @@ fn collect(packet: &ImpactPacket, repo_root: &Path) -> Collected {
     let mut saw_deleted: BTreeMap<String, bool> = BTreeMap::new();
     let mut changed: BTreeSet<String> = BTreeSet::new();
     let mut rename_sources: BTreeSet<String> = BTreeSet::new();
-    let mut rename_destinations: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut rename_destinations: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
     for change in &packet.changes {
         let new_path = classify_path(&change.path);
         let new_norm = match &new_path {
@@ -261,7 +262,10 @@ fn collect(packet: &ImpactPacket, repo_root: &Path) -> Collected {
                         _ => None,
                     };
                     rename_sources.insert(old.clone());
-                    rename_destinations.insert(old, destination);
+                    rename_destinations
+                        .entry(old)
+                        .or_default()
+                        .push(destination);
                 }
                 PyPath::Shared(old) => {
                     shared.insert(old);
@@ -388,17 +392,21 @@ fn select_tests(collected: &Collected, repo_root: &Path) -> Result<Vec<String>, 
         if is_test_file(old) {
             tests.extend(candidates);
         } else if candidates.is_empty() {
-            let destination = match collected.rename_destinations.get(old) {
-                Some(Some(path)) => Some(path.as_str()),
-                _ => None,
-            };
-            let kept = destination.is_some_and(|dest| {
-                !is_test_file(dest)
-                    && collected
-                        .scripts
-                        .get(dest)
-                        .is_some_and(|state| state.present)
-            });
+            let kept = collected
+                .rename_destinations
+                .get(old)
+                .is_some_and(|destinations| {
+                    !destinations.is_empty()
+                        && destinations.iter().all(|destination| {
+                            destination.as_deref().is_some_and(|dest| {
+                                !is_test_file(dest)
+                                    && collected
+                                        .scripts
+                                        .get(dest)
+                                        .is_some_and(|state| state.present)
+                            })
+                        })
+                });
             if !kept {
                 uncovered.insert(old.clone());
             }

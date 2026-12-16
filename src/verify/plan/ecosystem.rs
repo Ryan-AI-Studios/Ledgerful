@@ -1,6 +1,6 @@
 //! Per-ecosystem selector for the fast-scope plan (0691, folding in 0690).
 //!
-//! `classify_fast_plan_prefix` asks `FastEcosystem::for_mapped_source` which
+//! `classify_fast_plan_prefix` asks `FastEcosystem::for_repository` which
 //! planner owns a packet that survived the SharedInfra, embedded-lookup,
 //! NonCodeCheap and EmptyChanges stages. `None` means no planner exists and
 //! the caller refuses (the 0687 refusal).
