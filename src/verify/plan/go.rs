@@ -224,9 +224,10 @@ fn in_nested_module(repo_root: &Path, dir: &str) -> bool {
     false
 }
 
-/// True when every segment of `rel` below the root is a real directory (a
-/// symbolic link anywhere in the path is not).
-fn is_real_directory(repo_root: &Path, rel: &str) -> bool {
+/// Returns the checked path when every segment of `rel` below the root is a
+/// real directory (a symbolic link anywhere in the path is not), or `None`
+/// otherwise.
+fn real_directory(repo_root: &Path, rel: &str) -> Option<std::path::PathBuf> {
     let mut current = repo_root.to_path_buf();
     for segment in rel.split('/').filter(|segment| !segment.is_empty()) {
         current.push(segment);
@@ -234,10 +235,10 @@ fn is_real_directory(repo_root: &Path, rel: &str) -> bool {
             .symlink_metadata()
             .is_ok_and(|meta| meta.file_type().is_dir())
         {
-            return false;
+            return None;
         }
     }
-    true
+    Some(current)
 }
 
 fn is_test_file_name(name: &str) -> bool {
@@ -254,10 +255,10 @@ enum PackageState {
 /// item while iterating, is `Unreadable`; an entry is never skipped. Only a
 /// regular file (not a symbolic link) named `*_test.go` counts.
 fn inspect_package(repo_root: &Path, dir: &str) -> PackageState {
-    if !is_real_directory(repo_root, dir) {
+    let Some(path) = real_directory(repo_root, dir) else {
         return PackageState::Unreadable;
-    }
-    let Ok(entries) = std::fs::read_dir(repo_root.join(dir)) else {
+    };
+    let Ok(entries) = std::fs::read_dir(&path) else {
         return PackageState::Unreadable;
     };
     let mut found = false;
