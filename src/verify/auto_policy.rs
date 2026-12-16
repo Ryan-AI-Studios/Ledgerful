@@ -180,6 +180,12 @@ pub fn build_auto_policy(
         }
     }
 
+    // 4. Python (0693): one whole-project pytest step, only for a Python-only
+    // project that holds a test-named file.
+    if let Some(step) = crate::verify::plan::python_full_step(profile, repo_root) {
+        steps.push(step);
+    }
+
     steps
 }
 
