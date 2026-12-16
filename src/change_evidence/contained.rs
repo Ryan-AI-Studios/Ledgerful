@@ -139,6 +139,11 @@ impl<'a> ReadBudget<'a> {
         self.deadline
     }
 
+    #[cfg(test)]
+    pub(crate) fn remaining_units(&self) -> usize {
+        self.remaining
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn charge_native_read(&self, bytes: usize) -> Result<(), ReadError> {
         self.checkpoint()?;

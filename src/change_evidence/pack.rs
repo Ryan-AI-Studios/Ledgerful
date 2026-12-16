@@ -49,9 +49,22 @@ impl<'a> Work<'a> {
         }
     }
 
-    fn memory_remaining(&self) -> usize {
+    pub(crate) fn memory_remaining(&self) -> usize {
         let held = self.memory.limit() - self.memory.remaining();
         self.memory.limit().min(MAX_MEMORY).saturating_sub(held)
+    }
+
+    pub(crate) fn interrupted(&self) -> &'a AtomicBool {
+        self.interrupt
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.remaining.is_none_or(|remaining| remaining == 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_units(&self) -> Option<usize> {
+        self.remaining
     }
 
     pub(super) fn memory_budget(&self) -> &'a MemoryBudget {
