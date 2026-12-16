@@ -89,9 +89,9 @@ struct ScanReportStamp {
 /// Reads the `timestampUtc` of `latest-scan.json` as written (not reformatted).
 ///
 /// Mirrors `read_latest_impact_report`'s error contract: a missing file is
-/// `Ok(None)`; any other read error, invalid JSON, or a non-string
-/// `timestampUtc` is `Err`. A valid report with no `timestampUtc` (written by
-/// an older binary) or one that is not RFC 3339 is `Ok(None)`.
+/// `Ok(None)`; any other read error, invalid JSON, or a non-string, non-null
+/// `timestampUtc` is `Err`. A valid report with no or null `timestampUtc`
+/// (written by an older binary) or one that is not RFC 3339 is `Ok(None)`.
 pub fn read_latest_scan_timestamp(layout: &Layout) -> Result<Option<String>> {
     let report_path = layout.reports_dir().join(LATEST_SCAN_REPORT);
     let content = match fs::read_to_string(&report_path) {

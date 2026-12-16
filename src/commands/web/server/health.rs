@@ -281,6 +281,12 @@ mod tests {
                 Some("2026-06-17T12:00:00+02:00"),
                 Some("2026-06-17T12:00:00+02:00"),
             ),
+            // 08:30-02:00 is 10:30Z: lexicographically smaller, later as an instant
+            (
+                Some(AT_0900),
+                Some("2026-06-17T08:30:00-02:00"),
+                Some("2026-06-17T08:30:00-02:00"),
+            ),
             // unparseable scan never wins
             (Some(AT_0900), Some("garbage"), Some(AT_0900)),
         ];
