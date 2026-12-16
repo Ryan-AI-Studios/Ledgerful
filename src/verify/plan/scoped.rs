@@ -10,6 +10,7 @@ use crate::verify::predict::PredictedFile;
 use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
 use std::path::Path;
 
+use super::ecosystem::{FastEcosystem, NO_PLANNER_TRIGGER};
 use super::embedded::{self, EmbeddedDecision};
 use super::non_code::{
     all_non_code_cheap, any_include_str_material, any_packaging_or_bump_script,
@@ -464,19 +465,20 @@ pub(crate) fn classify_fast_plan_prefix(
         return FastPlanPrefix::Terminal(build_empty_changes_plan(profile));
     }
 
-    // No Rust project (no Rust profile at the root and no discovered Rust
-    // crates): fast scope has no Cargo plan to offer, and every packet that
-    // reaches this point would otherwise get one. This runs before the
-    // freshness gate on purpose: the answer does not depend on the index. A
-    // `None` memo reads as `Absent`, so a nested-crate-only repository with
-    // an undiscovered memo is refused here too; the text says "at the
-    // repository root" so it stays true for that case.
-    if profile.rust.is_none() && detected == embedded::RustCrates::Absent {
+    // No fast planner for this repository: `FastEcosystem::for_mapped_source`
+    // is `None` when there is no Rust profile at the root and no discovered
+    // Rust crates (the 0687 refusal), because every packet that reaches this
+    // point would otherwise get a Cargo plan. This runs before the freshness
+    // gate on purpose: the answer does not depend on the index. A `None` memo
+    // reads as `Absent`, so a nested-crate-only repository with an
+    // undiscovered memo is refused here too; the text says "at the repository
+    // root" so it stays true for that case.
+    if FastEcosystem::for_mapped_source(profile, detected).is_none() {
         if refusal_only && allow_full_fallback {
             return FastPlanPrefix::Deferred;
         }
         return FastPlanPrefix::Terminal(mapping_cannot_scope_outcome(
-            "no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config",
+            NO_PLANNER_TRIGGER,
             allow_full_fallback,
             packet,
             rules,

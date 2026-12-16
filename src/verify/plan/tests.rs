@@ -5551,3 +5551,45 @@ fn test_fast_deno_empty_and_docs_only_plans_stay_zero_steps() {
         assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
     }
 }
+
+#[test]
+fn test_fast_ecosystem_selection_matches_the_0687_guard() {
+    let cargo = Some(super::ecosystem::FastEcosystem::Cargo);
+    let absent = super::embedded::RustCrates::Absent;
+    let rust_and_node = crate::platform::repository::RepositoryProfile {
+        node: node_profile().node,
+        ..rust_profile()
+    };
+    let rust_and_deno = crate::platform::repository::RepositoryProfile {
+        deno: deno_profile(&[], false).deno,
+        ..rust_profile()
+    };
+    let cases = [
+        (
+            crate::platform::repository::RepositoryProfile::default(),
+            absent,
+            None,
+        ),
+        (node_profile(), absent, None),
+        (
+            crate::platform::repository::RepositoryProfile::default(),
+            super::embedded::RustCrates::Present,
+            cargo,
+        ),
+        (
+            crate::platform::repository::RepositoryProfile::default(),
+            super::embedded::RustCrates::Unknown("oversized"),
+            cargo,
+        ),
+        (rust_profile(), absent, cargo),
+        (rust_and_node, absent, cargo),
+        (rust_and_deno, absent, cargo),
+    ];
+    for (index, (profile, detected, expected)) in cases.iter().enumerate() {
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(profile, *detected),
+            *expected,
+            "row {index}"
+        );
+    }
+}
