@@ -579,6 +579,7 @@ fn scan_git_json_envelope_keys() {
         is_clean: true,
         changes: vec![],
         diff_summaries: vec![],
+        timestamp_utc: "2026-06-17T12:00:00Z".to_string(),
     };
     let env = ScanGitJson::from_report(&report);
     let v = serde_json::to_value(&env).unwrap();
@@ -587,6 +588,10 @@ fn scan_git_json_envelope_keys() {
     assert_eq!(v["isClean"], true);
     assert!(v["changes"].as_array().unwrap().is_empty());
     assert!(v["diffSummaries"].as_array().unwrap().is_empty());
+    assert!(
+        v.get("timestampUtc").is_none(),
+        "gitScan envelope must not carry the durable report's timestampUtc, got {v}"
+    );
 }
 
 /// Mirrors scan --impact --paths prospective branch: in-memory only, no

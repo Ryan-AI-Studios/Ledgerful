@@ -414,6 +414,8 @@ modify on-disk `latest-scan.json` schema (`ScanReport` remains without
 `schemaVersion`/`kind`). Top-level **`kind` is intentional and new** on this
 surface (other numeric-schema envelopes omit `kind`).
 
+The durable `latest-scan.json` gains an additive `timestampUtc` (RFC 3339, UTC): the time the scan recorded its git snapshot. The gitScan envelope does not carry it.
+
 ```json
 {
   "schemaVersion": 1,

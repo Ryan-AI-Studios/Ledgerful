@@ -1923,6 +1923,146 @@ async fn test_api_projects_reflect_impact_report__slow() {
     handle.abort();
 }
 
+/// Writes `body` as `latest-scan.json`, creating the reports directory first.
+fn seed_scan_report(layout: &Layout, body: &str) {
+    let reports_dir = layout.reports_dir();
+    std::fs::create_dir_all(&reports_dir).unwrap();
+    std::fs::write(
+        reports_dir.join(ledgerful::state::reports::LATEST_SCAN_REPORT),
+        body,
+    )
+    .unwrap();
+}
+
+/// Starts a server on `layout`, fetches `/api/projects` and returns the first
+/// project (the daemon's own).
+async fn fetch_first_project(layout: Layout) -> serde_json::Value {
+    let (url, token, handle) = spawn_server(layout).await;
+    let body = tokio::task::spawn_blocking(move || {
+        authed_get(&url, &token, "/api/projects")
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    handle.abort();
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    json.as_array()
+        .expect("/api/projects returns an array")
+        .first()
+        .cloned()
+        .expect("at least one project")
+}
+
+/// No reports at all: `last_scan_at` is null and the score is the 40-point
+/// missing-report case.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_api_projects_no_reports_last_scan_at_null__slow() {
+    let guard = temp_layout();
+    let first = fetch_first_project(guard.layout()).await;
+    assert!(
+        first["last_scan_at"].is_null(),
+        "no reports must give a null last_scan_at; got {:?}",
+        first["last_scan_at"]
+    );
+    // 100 - 40 (missing impact report) - 0 (no doctor file) = 60 -> warning
+    assert_eq!(first["health_score"].as_u64(), Some(60));
+    assert_eq!(first["status"].as_str(), Some("warning"));
+}
+
+/// A plain scan on a dirty tree writes only `latest-scan.json`.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_api_projects_scan_report_only_sets_last_scan_at__slow() {
+    let guard = temp_layout();
+    let layout = guard.layout();
+    seed_scan_report(
+        &layout,
+        r#"{"headHash":"abc123","branchName":"main","isClean":false,"changes":[],"diffSummaries":[],"timestampUtc":"2026-06-17T12:00:00Z"}"#,
+    );
+    let first = fetch_first_project(layout).await;
+    assert_eq!(
+        first["last_scan_at"].as_str(),
+        Some("2026-06-17T12:00:00Z"),
+        "last_scan_at must reflect the scan report's timestampUtc"
+    );
+    // The penalty is unchanged: 100 - 40 - 0 = 60 -> warning
+    assert_eq!(first["health_score"].as_u64(), Some(60));
+    assert_eq!(first["status"].as_str(), Some("warning"));
+}
+
+/// A newer scan report replaces the impact time but never the score.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_api_projects_newer_scan_report_wins_over_impact__slow() {
+    let guard = temp_layout();
+    let layout = guard.layout();
+    seed_scan_report(
+        &layout,
+        r#"{"headHash":"abc123","branchName":"main","isClean":false,"changes":[],"diffSummaries":[],"timestampUtc":"2026-06-17T12:00:00Z"}"#,
+    );
+    let report = serde_json::json!({
+        "schemaVersion": "v1",
+        "timestampUtc": "2026-06-17T09:00:00Z",
+        "headHash": "abc123",
+        "branchName": "main",
+        "treeClean": false,
+        "riskLevel": "high",
+        "riskReasons": ["multiple high-risk changes"],
+        "changes": [],
+        "temporalCouplings": [],
+        "structuralCouplings": [],
+        "centralityRisks": [],
+        "hotspots": [],
+        "verificationResults": [],
+        "dataFlowMatches": [],
+        "serviceMapDelta": null,
+        "knowledgeGraph": [],
+        "loggingCoverageDelta": [],
+        "errorHandlingDelta": [],
+        "telemetryCoverageDelta": [],
+        "testCoverage": [],
+        "runtimeUsageDelta": [],
+    });
+    std::fs::write(
+        layout
+            .reports_dir()
+            .join(ledgerful::state::reports::LATEST_IMPACT_REPORT),
+        serde_json::to_string_pretty(&report).unwrap(),
+    )
+    .unwrap();
+    let first = fetch_first_project(layout).await;
+    assert_eq!(
+        first["last_scan_at"].as_str(),
+        Some("2026-06-17T12:00:00Z"),
+        "the scan report (12:00Z) is newer than the impact report (09:00Z)"
+    );
+    // Score still comes from the impact report: 100 - 60 (high) = 40 -> critical
+    assert_eq!(first["health_score"].as_u64(), Some(40));
+    assert_eq!(first["status"].as_str(), Some("critical"));
+}
+
+/// A corrupt scan report is ignored: HTTP 200, no time, same score as no report.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_api_projects_corrupt_scan_report_last_scan_at_null__slow() {
+    let guard = temp_layout();
+    let layout = guard.layout();
+    seed_scan_report(&layout, "{ this is not valid JSON");
+    let first = fetch_first_project(layout).await;
+    assert!(
+        first["last_scan_at"].is_null(),
+        "corrupt scan report must not surface a last_scan_at; got {:?}",
+        first["last_scan_at"]
+    );
+    // 100 - 40 (missing impact report) = 60
+    assert_eq!(first["health_score"].as_u64(), Some(60));
+    assert_eq!(first["status"].as_str(), Some("warning"));
+}
+
 /// Per-spec test 4: `/api/sync/status` with no prior sync state, assert
 /// a sensible empty/never-synced response (not an error).`
 ///
