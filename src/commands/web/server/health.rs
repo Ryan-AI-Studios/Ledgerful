@@ -1,7 +1,9 @@
 //! Health-score computation for the project list endpoint.
 
 use crate::state::layout::Layout;
-use crate::state::reports::{LATEST_IMPACT_REPORT, read_latest_impact_report};
+use crate::state::reports::{
+    LATEST_IMPACT_REPORT, LATEST_SCAN_REPORT, read_latest_impact_report, read_latest_scan_timestamp,
+};
 
 /// Compute a health score from the latest impact report and doctor state.
 ///
@@ -27,12 +29,17 @@ use crate::state::reports::{LATEST_IMPACT_REPORT, read_latest_impact_report};
 ///   contribute. Returns 0 if the file is absent (`Err(NotFound)`); logs a
 ///   warning if present but unparseable.
 ///
-/// The function returns `(health_score, last_scan_at)` where
-/// `last_scan_at` is the `timestampUtc` of the most recent impact
-/// report, or `None` if no report has been written yet.
+/// The function returns `(health_score, last_scan_at)`. The score comes only
+/// from the impact report and doctor state: a scan without impact analysis has
+/// no risk assessment, so a scan report never changes the score or the
+/// 40-point missing-report penalty. `last_scan_at` is the later instant of
+/// (a) the `timestampUtc` of the impact report or clean-tree tombstone and
+/// (b) the `timestampUtc` of `latest-scan.json`, or `None` when neither is
+/// readable. On a tie, or when the impact-side value does not parse, the
+/// impact-side value is returned unchanged (see `pick_last_scan_at`).
 pub(crate) fn compute_health_score(layout: &Layout) -> (u8, Option<String>) {
     let report_path = layout.reports_dir().join(LATEST_IMPACT_REPORT);
-    let (risk_penalty, last_scan_at) = match read_latest_impact_report(layout) {
+    let (risk_penalty, impact_scan_at) = match read_latest_impact_report(layout) {
         Ok(Some(crate::state::reports::LatestImpactReport::Packet(packet))) => {
             let last_scan_at = Some(packet.timestamp_utc);
             let risk_penalty = match packet.risk_level {
@@ -69,8 +76,49 @@ pub(crate) fn compute_health_score(layout: &Layout) -> (u8, Option<String>) {
 
     let raw = 100i64 - risk_penalty - (doctor_failures as i64 * 20);
     let score = raw.clamp(0, 100) as u8;
+    let last_scan_at = pick_last_scan_at(impact_scan_at, scan_report_timestamp(layout));
 
     (score, last_scan_at)
+}
+
+/// The scan report's recorded time. A missing, legacy or unparseable stamp is
+/// `None`; a read error is logged and also `None`, never an HTTP error.
+fn scan_report_timestamp(layout: &Layout) -> Option<String> {
+    match read_latest_scan_timestamp(layout) {
+        Ok(stamp) => stamp,
+        Err(e) => {
+            tracing::warn!(
+                "Failed to read scan report at {}: {}; ignoring its timestamp",
+                layout.reports_dir().join(LATEST_SCAN_REPORT),
+                e
+            );
+            None
+        }
+    }
+}
+
+/// The newer instant wins; the impact side (`primary`) wins ties and any case
+/// where either value does not parse as RFC 3339. Parsed, not string-compared,
+/// because offset spelling and fractional width differ (`Z`, `+00:00`, `+02:00`).
+fn pick_last_scan_at(primary: Option<String>, scan: Option<String>) -> Option<String> {
+    match (primary, scan) {
+        (primary, None) => primary,
+        (None, scan) => scan,
+        (Some(primary), Some(scan)) => {
+            let scan_is_newer = match (
+                chrono::DateTime::parse_from_rfc3339(&primary),
+                chrono::DateTime::parse_from_rfc3339(&scan),
+            ) {
+                (Ok(primary_at), Ok(scan_at)) => scan_at > primary_at,
+                _ => false,
+            };
+            if scan_is_newer {
+                Some(scan)
+            } else {
+                Some(primary)
+            }
+        }
+    }
 }
 
 /// Read `doctor_failures` from the most recent `doctor-results.json`.
@@ -142,5 +190,218 @@ pub(crate) fn project_status_from_score(score: u8) -> &'static str {
         "warning"
     } else {
         "critical"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::impact::packet::{ImpactPacket, RiskLevel};
+    use crate::state::reports::write_impact_report;
+    use camino::Utf8Path;
+    use tempfile::{TempDir, tempdir};
+
+    const AT_0900: &str = "2026-06-17T09:00:00Z";
+    const AT_1100: &str = "2026-06-17T11:00:00Z";
+    const AT_1200: &str = "2026-06-17T12:00:00Z";
+    const LEGACY_SCAN_BODY: &str = r#"{"headHash":"abc123","branchName":"main","isClean":false,"changes":[],"diffSummaries":[]}"#;
+
+    /// Temp layout with `reports_dir()` created, so hand-written JSON can be
+    /// written straight into it. The `TempDir` must outlive the layout.
+    fn fixture() -> (TempDir, Layout) {
+        let tmp = tempdir().unwrap();
+        let layout = Layout::new(Utf8Path::from_path(tmp.path()).unwrap());
+        std::fs::create_dir_all(layout.reports_dir()).unwrap();
+        (tmp, layout)
+    }
+
+    /// A low-risk impact packet (not a tombstone: `tree_clean` defaults to false).
+    fn seed_impact(layout: &Layout, timestamp_utc: &str) {
+        let packet = ImpactPacket {
+            timestamp_utc: timestamp_utc.to_string(),
+            risk_level: RiskLevel::Low,
+            ..Default::default()
+        };
+        write_impact_report(layout, &packet).unwrap();
+    }
+
+    fn seed_tombstone(layout: &Layout, timestamp_utc: &str) {
+        let body = format!(
+            r#"{{"status":"clean_tree","headHash":"abc123","branchName":"main","schemaVersion":"v1","treeClean":true,"timestampUtc":"{timestamp_utc}","changes":[]}}"#
+        );
+        std::fs::write(layout.reports_dir().join(LATEST_IMPACT_REPORT), body).unwrap();
+    }
+
+    fn seed_corrupt_impact(layout: &Layout) {
+        std::fs::write(
+            layout.reports_dir().join(LATEST_IMPACT_REPORT),
+            "{ this is not valid JSON",
+        )
+        .unwrap();
+    }
+
+    fn scan_body(timestamp_utc: &str) -> String {
+        format!(
+            r#"{{"headHash":"abc123","branchName":"main","isClean":false,"changes":[],"diffSummaries":[],"timestampUtc":"{timestamp_utc}"}}"#
+        )
+    }
+
+    fn seed_scan(layout: &Layout, body: &str) {
+        std::fs::write(layout.reports_dir().join(LATEST_SCAN_REPORT), body).unwrap();
+    }
+
+    #[test]
+    fn pick_last_scan_at_table() {
+        let cases = [
+            // (primary, scan, expected)
+            (None, None, None),
+            (Some(AT_0900), None, Some(AT_0900)),
+            (None, Some(AT_1200), Some(AT_1200)),
+            // scan strictly later: scan wins
+            (Some(AT_0900), Some(AT_1200), Some(AT_1200)),
+            // scan earlier: primary wins
+            (Some(AT_0900), Some("2026-06-17T08:00:00Z"), Some(AT_0900)),
+            // 10:30+02:00 is 08:30Z: lexicographically larger, earlier as an instant
+            (
+                Some(AT_0900),
+                Some("2026-06-17T10:30:00+02:00"),
+                Some(AT_0900),
+            ),
+            // equal instants, different spelling: primary wins the tie
+            (
+                Some(AT_0900),
+                Some("2026-06-17T09:00:00+00:00"),
+                Some(AT_0900),
+            ),
+            // unparseable primary stays verbatim
+            (Some("garbage"), Some(AT_1200), Some("garbage")),
+            // 12:00+02:00 is 10:00Z: later than 09:00Z, scan wins
+            (
+                Some(AT_0900),
+                Some("2026-06-17T12:00:00+02:00"),
+                Some("2026-06-17T12:00:00+02:00"),
+            ),
+            // unparseable scan never wins
+            (Some(AT_0900), Some("garbage"), Some(AT_0900)),
+        ];
+        for (primary, scan, expected) in cases {
+            let got = pick_last_scan_at(primary.map(String::from), scan.map(String::from));
+            assert_eq!(
+                got.as_deref(),
+                expected,
+                "primary={primary:?} scan={scan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_health_score_no_reports_has_no_scan_time() {
+        let (_tmp, layout) = fixture();
+        // 100 - 40 (missing impact report) - 0 (no doctor file) = 60
+        assert_eq!(compute_health_score(&layout), (60, None));
+    }
+
+    #[test]
+    fn compute_health_score_scan_stamp_only_keeps_the_missing_report_penalty() {
+        let (_tmp, layout) = fixture();
+        seed_scan(&layout, &scan_body(AT_1200));
+        // The scan supplies the time but is not a risk assessment: still 100 - 40.
+        assert_eq!(
+            compute_health_score(&layout),
+            (60, Some(AT_1200.to_string()))
+        );
+    }
+
+    #[test]
+    fn compute_health_score_tombstone_only_uses_the_tombstone_time() {
+        let (_tmp, layout) = fixture();
+        seed_tombstone(&layout, AT_1100);
+        // 100 - 0 (clean tree) = 100
+        assert_eq!(
+            compute_health_score(&layout),
+            (100, Some(AT_1100.to_string()))
+        );
+    }
+
+    #[test]
+    fn compute_health_score_impact_only_uses_the_impact_time() {
+        let (_tmp, layout) = fixture();
+        seed_impact(&layout, AT_0900);
+        // 100 - 5 (low) = 95
+        assert_eq!(
+            compute_health_score(&layout),
+            (95, Some(AT_0900.to_string()))
+        );
+    }
+
+    #[test]
+    fn compute_health_score_newer_scan_stamp_replaces_impact_time_not_score() {
+        let (_tmp, layout) = fixture();
+        seed_impact(&layout, AT_0900);
+        seed_scan(&layout, &scan_body(AT_1200));
+        // score from impact (95), time from the later scan (12:00Z)
+        assert_eq!(
+            compute_health_score(&layout),
+            (95, Some(AT_1200.to_string()))
+        );
+    }
+
+    #[test]
+    fn compute_health_score_newer_impact_time_beats_older_scan_stamp() {
+        let (_tmp, layout) = fixture();
+        seed_impact(&layout, AT_1200);
+        seed_scan(&layout, &scan_body(AT_0900));
+        assert_eq!(
+            compute_health_score(&layout),
+            (95, Some(AT_1200.to_string()))
+        );
+    }
+
+    #[test]
+    fn compute_health_score_newer_scan_stamp_replaces_tombstone_time() {
+        let (_tmp, layout) = fixture();
+        seed_tombstone(&layout, AT_1100);
+        seed_scan(&layout, &scan_body(AT_1200));
+        assert_eq!(
+            compute_health_score(&layout),
+            (100, Some(AT_1200.to_string()))
+        );
+    }
+
+    #[test]
+    fn compute_health_score_corrupt_scan_file_alone_has_no_scan_time() {
+        let (_tmp, layout) = fixture();
+        seed_scan(&layout, "{ this is not valid JSON");
+        assert_eq!(compute_health_score(&layout), (60, None));
+    }
+
+    #[test]
+    fn compute_health_score_corrupt_scan_file_keeps_impact_time() {
+        let (_tmp, layout) = fixture();
+        seed_impact(&layout, AT_0900);
+        seed_scan(&layout, "{ this is not valid JSON");
+        assert_eq!(
+            compute_health_score(&layout),
+            (95, Some(AT_0900.to_string()))
+        );
+    }
+
+    #[test]
+    fn compute_health_score_legacy_scan_file_alone_has_no_scan_time() {
+        let (_tmp, layout) = fixture();
+        seed_scan(&layout, LEGACY_SCAN_BODY);
+        assert_eq!(compute_health_score(&layout), (60, None));
+    }
+
+    #[test]
+    fn compute_health_score_corrupt_impact_still_gets_the_scan_stamp() {
+        let (_tmp, layout) = fixture();
+        seed_corrupt_impact(&layout);
+        seed_scan(&layout, &scan_body(AT_1200));
+        // corrupt impact: 100 - 40 = 60; the scan stamp still supplies the time
+        assert_eq!(
+            compute_health_score(&layout),
+            (60, Some(AT_1200.to_string()))
+        );
     }
 }
