@@ -11,7 +11,7 @@
 
 use super::VerificationStep;
 use super::ecosystem::NO_PLANNER_TRIGGER;
-use super::non_code::{is_non_code_cheap_path, normalize_cheap_path};
+use super::non_code::{is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path};
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::{DenoProfile, RepositoryProfile};
 use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
@@ -20,6 +20,9 @@ use std::path::{Component, Path};
 
 const SCRIPT_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs"];
 const TEST_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs"];
+const DOC_EXTS: &[&str] = &[
+    "md", "mdx", "txt", "rst", "adoc", "png", "jpg", "jpeg", "gif", "svg", "webp",
+];
 const BLOCKING_TASKS: &[&str] = &["fmt", "lint", "test:ci"];
 const GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}'];
 const MAX_ARG_BYTES: usize = 6000;
@@ -66,8 +69,33 @@ fn is_test_file(path: &str) -> bool {
     })
 }
 
-fn is_regular_file(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+/// True when `rel` names an existing regular file whose every ancestor below
+/// `repo_root` is a real directory, not a symbolic link.
+fn is_regular_file_within(repo_root: &Path, rel: &str) -> bool {
+    let mut current = repo_root.to_path_buf();
+    let mut rest = rel;
+    loop {
+        let (segment, remainder) = match rest.split_once('/') {
+            Some((segment, remainder)) => (segment, Some(remainder)),
+            None => (rest, None),
+        };
+        current.push(segment);
+        let Ok(meta) = current.symlink_metadata() else {
+            return false;
+        };
+        let ok = if remainder.is_some() {
+            meta.file_type().is_dir()
+        } else {
+            meta.file_type().is_file()
+        };
+        if !ok {
+            return false;
+        }
+        match remainder {
+            Some(remainder) => rest = remainder,
+            None => return true,
+        }
+    }
 }
 
 /// Existing `<dir>/<stem>_test.<ext>` and `<dir>/<stem>.test.<ext>` regular
@@ -81,7 +109,7 @@ fn sibling_tests(path: &str, repo_root: &Path) -> Vec<String> {
     for ext in TEST_EXTS {
         for infix in ["_test", ".test"] {
             let candidate = format!("{dir}{stem}{infix}.{ext}");
-            if is_regular_file(&repo_root.join(&candidate)) {
+            if is_regular_file_within(repo_root, &candidate) {
                 found.push(candidate);
             }
         }
@@ -99,13 +127,13 @@ fn normalize_utf8_path(path: &Path) -> Option<String> {
 }
 
 fn has_only_normal_components(path: &str) -> bool {
-    Path::new(path)
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)))
-}
-
-fn is_packaging_path(path: &str) -> bool {
-    path == "packaging" || path.starts_with("packaging/")
+    !path.is_empty()
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != ".")
+        && Path::new(path)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
 }
 
 fn has_bang_segment(path: &str) -> bool {
@@ -125,13 +153,19 @@ fn classify_path(path: &Path) -> DenoPath {
     if !has_only_normal_components(&norm) {
         return DenoPath::Unowned(norm);
     }
-    if is_packaging_path(&norm) {
+    if is_packaging_or_bump_script(Path::new(&norm)) {
         return DenoPath::Unowned(norm);
     }
     if is_script(&norm) {
         return DenoPath::Script(norm);
     }
-    if is_non_code_cheap_path(Path::new(&norm)) {
+    let is_cheap_path = is_non_code_cheap_path(Path::new(&norm));
+    // `CHEAP_EXACT` is private to `non_code.rs`; its remaining entries (minus
+    // the bump scripts handled above) are root-level files. `"docs"` is the
+    // only other slashless cheap name and is a directory, not a file.
+    let is_root_cheap = !norm.contains('/') && norm != "docs";
+    let is_document = split_path(&norm).is_some_and(|parts| has_ext(parts.ext, DOC_EXTS));
+    if is_cheap_path && (is_root_cheap || is_document) {
         DenoPath::CheapDocs
     } else {
         DenoPath::Unowned(norm)
@@ -198,7 +232,7 @@ fn collect_changes(packet: &ImpactPacket, repo_root: &Path) -> Changes {
     let scripts = scripts
         .into_iter()
         .map(|(path, deleted)| {
-            let present = is_regular_file(&repo_root.join(&path));
+            let present = is_regular_file_within(repo_root, &path);
             Script {
                 path,
                 present,
@@ -278,11 +312,22 @@ fn select_tests(changes: &Changes, repo_root: &Path) -> Result<Vec<String>, Stri
         return Ok(tests.into_iter().collect());
     }
     let listed: Vec<String> = if uncovered.is_empty() {
-        changes
+        let mut listed: BTreeSet<String> = changes
             .scripts
             .iter()
             .map(|script| script.path.clone())
-            .collect()
+            .collect();
+        listed.extend(
+            changes
+                .old_scripts
+                .iter()
+                .filter(|old| !is_test_file(old))
+                .cloned(),
+        );
+        if listed.is_empty() {
+            listed.extend(changes.old_scripts.iter().cloned());
+        }
+        listed.into_iter().collect()
     } else {
         uncovered
     };
@@ -383,15 +428,15 @@ pub(super) fn plan_fast_steps(
 
     // Control characters cannot be shell-quoted; refuse them before R-M so an
     // absent file does not mask the quoting refusal.
-    let control: Vec<String> = changes
+    let control: BTreeSet<&str> = changes
         .scripts
         .iter()
         .map(|script| script.path.as_str())
         .chain(changes.old_scripts.iter().map(String::as_str))
         .filter(|path| path.chars().any(char::is_control))
-        .map(String::from)
         .collect();
     if !control.is_empty() {
+        let control: Vec<String> = control.into_iter().map(String::from).collect();
         return Err(shell_quote_refusal(&control));
     }
 

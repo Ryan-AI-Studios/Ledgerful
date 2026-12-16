@@ -6334,6 +6334,12 @@ fn test_fast_deno_unowned_file_changed_alone_is_refused() {
         "assets/logo.png",
         ".gitignore",
         "packaging/install.sh",
+        "scripts/bump-manifests.sh",
+        "scripts/bump-manifests.ps1",
+        "docs/examples/X.TS",
+        "docs/examples/x.mts",
+        "docs/deno.json",
+        "docs/build.sh",
     ]);
     let profile = deno_profile(&[], false);
     for path in [
@@ -6343,6 +6349,12 @@ fn test_fast_deno_unowned_file_changed_alone_is_refused() {
         "assets/logo.png",
         ".gitignore",
         "packaging/install.sh",
+        "scripts/bump-manifests.sh",
+        "scripts/bump-manifests.ps1",
+        "docs/examples/X.TS",
+        "docs/examples/x.mts",
+        "docs/deno.json",
+        "docs/build.sh",
     ] {
         let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
         assert!(plan.refused, "{path}: {:?}", plan.steps);
@@ -6562,5 +6574,108 @@ fn test_fast_rust_packaging_and_non_legacy_non_source_plans_are_unchanged() {
             "cargo fmt --all -- --check",
             "cargo clippy --all-targets --all-features -- -D warnings",
         ]
+    );
+}
+
+#[test]
+fn test_fast_deno_non_document_under_docs_beside_script_is_refused() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts", "docs/build.sh"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/a.ts", "docs/build.sh"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed path(s) outside what fast scope covers on a Deno project: docs/build.sh"
+        )))
+    );
+}
+
+#[test]
+fn test_fast_deno_document_and_image_under_docs_stay_cheap() {
+    let (_tmp, root) = deno_fixture(&["docs/guide.md", "docs/img/logo.png"]);
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["docs/guide.md", "docs/img/logo.png"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+}
+
+#[test]
+fn test_fast_deno_dot_and_empty_segments_are_refused() {
+    let (_tmp, root) = deno_fixture(&[]);
+    let profile = deno_profile(&[], false);
+    for path in ["docs/api/./openapi.json", "src//a.ts"] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(plan.refused, "{path}: {:?}", plan.steps);
+        assert!(plan.steps.is_empty(), "{path}: {:?}", plan.steps);
+        assert_eq!(
+            plan.fallback_reason,
+            Some(pinned_refusal(&with_remedy(&format!(
+                "changed path(s) outside what fast scope covers on a Deno project: {path}"
+            )))),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_deno_rename_to_docs_without_sibling_test_names_the_old_script() {
+    let (_tmp, root) = deno_fixture(&["docs/archived.md"]);
+    let changes = vec![ChangedFile {
+        path: PathBuf::from("docs/archived.md"),
+        status: "Renamed".to_string(),
+        old_path: Some(PathBuf::from("src/a.ts")),
+        ..Default::default()
+    }];
+    let plan = deno_plan(&root, changes, &deno_profile(&[], false), false);
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("src/a.ts"), "{reason}");
+    assert!(!reason.contains("for: ;"), "{reason}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "no Deno test found by sibling name convention (<name>_test.<ext> or <name>.test.<ext>) for: src/a.ts"
+        )))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_fast_deno_script_under_symlinked_directory_is_refused() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("ext")).unwrap();
+    std::fs::write(outside.path().join("ext/a.ts"), "export {};\n").unwrap();
+    std::fs::write(outside.path().join("ext/a_test.ts"), "export {};\n").unwrap();
+    let (_tmp, root) = deno_fixture(&["src/keep.ts"]);
+    std::os::unix::fs::symlink(
+        outside.path().join("ext"),
+        root.as_std_path().join("src/ext"),
+    )
+    .unwrap();
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/ext/a.ts"]),
+        &deno_profile(&[], false),
+        false,
+    );
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&with_remedy(
+            "changed script file(s) not found on disk: src/ext/a.ts"
+        )))
     );
 }
