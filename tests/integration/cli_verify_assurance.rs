@@ -1811,3 +1811,45 @@ fn cli_verify_python_fast_conftest_change_refuses() {
         "{value}"
     );
 }
+
+#[test]
+fn cli_verify_python_full_pin_configured_steps_replace_plan() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("src/pkg/mod.py", "def value():\n    return 1\n"),
+            (
+                "src/pkg/test_mod.py",
+                "def test_value():\n    assert True\n",
+            ),
+        ],
+    );
+    git_add_and_commit(root, "init");
+
+    let _ = spawn_verify(root, &["init"], None);
+    fs::create_dir_all(root.join(".ledgerful")).unwrap();
+    fs::write(
+        root.join(".ledgerful/config.toml"),
+        "[verify]\nmode = \"explicit\"\n\n[[verify.steps]]\ndescription = \"configured\"\ncommand = \"git --version\"\n",
+    )
+    .unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "full", "--dry-run", "--json"],
+        None,
+    );
+    let value = parse_json(&out);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(steps[0]["command"], "git --version", "{value}");
+    for step in steps {
+        let command = step["command"].as_str().unwrap_or("");
+        assert!(!command.contains("python"), "{value}");
+    }
+}

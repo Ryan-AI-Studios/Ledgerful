@@ -9089,3 +9089,207 @@ fn python_fast_python_planner_no_marker_fails_closed() {
         Err(super::ecosystem::NO_PLANNER_TRIGGER.to_string())
     );
 }
+
+// ---- 0693: pin today's full-scope behaviour on Python-marked repositories ----
+
+const PY_FULL_G2: &[&str] = &["git diff --cached --check", "git diff --check"];
+
+fn py_full_plan(
+    root: &camino::Utf8Path,
+    profile: &crate::platform::repository::RepositoryProfile,
+    rules: &Rules,
+    config: &crate::config::model::VerifyConfig,
+    paths: &[&str],
+) -> VerificationPlan {
+    let layout = crate::state::layout::Layout::new(root);
+    build_plan_scoped_with_options(
+        &packet_with_paths(paths),
+        rules,
+        &[],
+        config,
+        profile,
+        VerifyScope::Full,
+        None,
+        &layout,
+        false,
+        false,
+    )
+}
+
+#[test]
+fn python_full_pin_other_ecosystems_with_python_files_plan_unchanged() {
+    let check = |index: usize,
+                 with_root: &camino::Utf8Path,
+                 without_root: &camino::Utf8Path,
+                 with_profile: &crate::platform::repository::RepositoryProfile,
+                 without_profile: &crate::platform::repository::RepositoryProfile| {
+        let rules = Rules::default();
+        let config = crate::config::model::VerifyConfig::default();
+        let with_plan = py_full_plan(with_root, with_profile, &rules, &config, &[]);
+        let without_plan = py_full_plan(without_root, without_profile, &rules, &config, &[]);
+        assert_eq!(with_plan, without_plan, "row {index}");
+        for command in commands(&with_plan) {
+            assert!(!command.contains("pytest"), "row {index}: {command}");
+        }
+    };
+
+    let (_tmp_with_a, root_with_a) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn a() {}\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+        ("tests/test_a.py", "x = 1\n"),
+    ]);
+    let (_tmp_without_a, root_without_a) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn a() {}\n"),
+    ]);
+    let rust = rust_profile();
+    check(0, &root_with_a, &root_without_a, &rust, &rust);
+
+    let (_tmp_with_b, root_with_b) = foreign_fixture(&[
+        ("package.json", "{\"name\":\"fx\"}\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+        ("tests/test_a.py", "x = 1\n"),
+    ]);
+    let (_tmp_without_b, root_without_b) =
+        foreign_fixture(&[("package.json", "{\"name\":\"fx\"}\n")]);
+    let node = node_profile();
+    check(1, &root_with_b, &root_without_b, &node, &node);
+
+    let (_tmp_with_c, root_with_c) = foreign_fixture(&[
+        ("deno.json", "{}\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+        ("tests/test_a.py", "x = 1\n"),
+    ]);
+    let (_tmp_without_c, root_without_c) = foreign_fixture(&[("deno.json", "{}\n")]);
+    let deno = deno_profile(&[], false);
+    check(2, &root_with_c, &root_without_c, &deno, &deno);
+
+    let (_tmp_with_d, root_with_d) = foreign_fixture(&[
+        ("package.json", "{\n"),
+        ("pyproject.toml", PY_MARKER_BODY),
+        ("tests/test_a.py", "x = 1\n"),
+    ]);
+    let (_tmp_without_d, root_without_d) = foreign_fixture(&[("package.json", "{\n")]);
+    let with_profile = crate::platform::repository::detect_repository(root_with_d.as_std_path());
+    assert!(
+        with_profile.node.is_none() && !with_profile.evidence.is_empty(),
+        "row 3: {with_profile:?}"
+    );
+    let without_profile =
+        crate::platform::repository::detect_repository(root_without_d.as_std_path());
+    check(
+        3,
+        &root_with_d,
+        &root_without_d,
+        &with_profile,
+        &without_profile,
+    );
+}
+
+#[test]
+fn python_full_pin_no_marker_with_test_file_two_git_checks() {
+    let (_tmp, root) = foreign_fixture(&[
+        ("src/pkg/mod.py", "x = 1\n"),
+        ("tests/test_a.py", "x = 1\n"),
+    ]);
+    let plan = py_full_plan(
+        &root,
+        &crate::platform::repository::RepositoryProfile::default(),
+        &Rules::default(),
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "{plan:?}");
+}
+
+#[test]
+fn python_full_pin_foreign_marker_repos_two_git_checks() {
+    let markers = [
+        "go.mod",
+        "go.work",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.sbt",
+        "CMakeLists.txt",
+        "Gemfile",
+        "composer.json",
+        "Package.swift",
+        "mix.exs",
+        "pubspec.yaml",
+        "build.zig",
+        "meson.build",
+        "MODULE.bazel",
+        "WORKSPACE",
+        "WORKSPACE.bazel",
+        "global.json",
+        "Directory.Build.props",
+    ];
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    for (index, &marker) in markers.iter().enumerate() {
+        let (_tmp, root) = foreign_fixture(&[
+            ("requirements.txt", "x\n"),
+            (marker, "x\n"),
+            ("tests/test_a.py", "x = 1\n"),
+        ]);
+        let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+        assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "row {index} {marker}");
+    }
+}
+
+#[test]
+fn python_full_pin_marked_repo_without_test_named_files_two_git_checks() {
+    let (_tmp, root) = python_fixture(&[
+        "src/pkg/mod.py",
+        "tests/helpers.py",
+        "tests.py",
+        "conftest.py",
+        "tests/test_a.pyi",
+        "docs/test_notes.txt",
+        "xtest.py",
+    ]);
+    let plan = py_full_plan(
+        &root,
+        &crate::platform::repository::RepositoryProfile::default(),
+        &Rules::default(),
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "{plan:?}");
+}
+
+#[test]
+fn python_full_pin_explicit_rules_replace_auto_policy() {
+    let (_tmp, root) = python_fixture(&["tests/test_a.py"]);
+    let rules = Rules {
+        was_legacy_default: false,
+        global: GlobalRules {
+            mode: Mode::Analyze,
+            required_verifications: vec!["git --version".to_string()],
+        },
+        overrides: Vec::new(),
+        protected_paths: Vec::new(),
+    };
+    let plan = py_full_plan(
+        &root,
+        &crate::platform::repository::RepositoryProfile::default(),
+        &rules,
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), vec!["git --version"], "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.contains("python"), "{command}");
+    }
+}
