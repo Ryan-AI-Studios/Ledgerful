@@ -12,10 +12,12 @@ use serde::{Deserialize, Serialize};
 /// `--allow-full-fallback` is set. A repository with no Rust project is
 /// refused the same way, because fast scope only plans Cargo commands for a
 /// Rust project; the reason points at `--scope full`.
-/// The one exception is a Deno or Python project (Deno: a root `deno.json` or
-/// `deno.jsonc`, no Rust project, no Node `package.json`; Python: a root Python
-/// marker, no Rust, Node or Deno manifest, and no foreign root marker), which
-/// is planned without `test_mapping` and refuses when it cannot find the tests.
+/// The one exception is a Deno, Python or Go project (Deno: a root `deno.json`
+/// or `deno.jsonc`, no Rust project, no Node `package.json`; Python: a root
+/// Python marker, no Rust, Node or Deno manifest, and no foreign root marker;
+/// Go: a root `go.mod`, no Rust, Node or Deno manifest, no Python marker and no
+/// other foreign root marker), which is planned without `test_mapping` and
+/// refuses when it cannot find the tests.
 /// Shared infrastructure still runs full. Empty change sets use a cheap
 /// fmt+clippy plan (no nextest) on a Rust profile and zero steps otherwise.
 ///
@@ -28,7 +30,7 @@ pub enum VerifyScope {
     /// cannot scope or no Rust project is detected (unless
     /// `--allow-full-fallback`); full suite only for shared infrastructure or
     /// explicit allow.
-    /// A Deno or Python project is the exception: it is planned without `test_mapping`.
+    /// A Deno, Python or Go project is the exception: it is planned without `test_mapping`.
     Fast,
     /// Full suite — no scoping. Always used by CI.
     #[default]
@@ -85,6 +87,7 @@ pub(crate) use non_rust_embed::{NonRustPresence, decide_non_rust, repo_has_non_r
 mod deno;
 mod ecosystem;
 mod full;
+mod go;
 mod non_code;
 mod python;
 mod rust_lex;

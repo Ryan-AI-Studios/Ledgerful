@@ -1954,3 +1954,290 @@ fn cli_verify_python_full_allow_full_fallback_dry_run_plans_pytest() {
         "{value}"
     );
 }
+
+#[test]
+fn cli_verify_go_full_pin_configured_steps_replace_plan() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("a/a.go", "package x\n"),
+            ("a/a_test.go", "package x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+
+    let _ = spawn_verify(root, &["init"], None);
+    fs::create_dir_all(root.join(".ledgerful")).unwrap();
+    fs::write(
+        root.join(".ledgerful/config.toml"),
+        "[verify]\nmode = \"explicit\"\n\n[[verify.steps]]\ndescription = \"configured\"\ncommand = \"git --version\"\n",
+    )
+    .unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "full", "--dry-run", "--json"],
+        None,
+    );
+    let value = parse_json(&out);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(steps[0]["command"], "git --version", "{value}");
+    for step in steps {
+        let command = step["command"].as_str().unwrap_or("");
+        assert!(!command.contains("go"), "{value}");
+    }
+}
+
+#[test]
+fn cli_verify_go_live_pin_overlay_residuals_zero_step_pass() {
+    for case in ["docs_notes", "rename", "go_work_without_source"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        let fixture: &[(&str, &str)] = match case {
+            "docs_notes" | "rename" => &[
+                ("go.mod", "module fx\n\ngo 1.22\n"),
+                ("a/a.go", "package x\n"),
+                ("a/a_test.go", "package x\n"),
+                ("docs/notes.txt", "notes\n"),
+            ],
+            _ => &[
+                ("go.mod", "module fx\n\ngo 1.22\n"),
+                ("go.work", "go 1.22\n"),
+                ("README.md", "# fx\n"),
+            ],
+        };
+        write_python_cli_fixture(root, fixture);
+        git_add_and_commit(root, "init");
+        match case {
+            "docs_notes" => {
+                fs::write(root.join("docs/notes.txt"), "notes changed\n").unwrap();
+            }
+            "rename" => {
+                crate::common::git_cmd(root, &["mv", "a/a.go", "docs/a.txt"]);
+            }
+            _ => {
+                fs::write(root.join("go.work"), "go 1.22\n\nuse .\n").unwrap();
+            }
+        }
+        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert!(
+            out.status.success(),
+            "{case}: zero-step change must pass; stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            !stdout.contains("refus"),
+            "{case}: must not refuse; stdout={stdout:?} stderr={stderr:?}"
+        );
+        if case != "go_work_without_source" {
+            let lines = nonempty_lines(&stdout);
+            assert!(
+                lines.len() >= 2,
+                "{case}: expected assurance then Verification passed: {lines:?}"
+            );
+            let last = lines[lines.len() - 1];
+            let before = lines[lines.len() - 2];
+            assert_eq!(last, "Verification passed", "{case}: {lines:?}");
+            assert!(
+                before.contains("no verification steps planned; nothing executed"),
+                "{case}: before the trailing pass line: {before:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_verify_go_full_pin_dry_run_is_two_whitespace_checks() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("a/a.go", "package x\n"),
+            ("a/a_test.go", "package x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "full", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        commands,
+        vec!["git diff --cached --check", "git diff --check"],
+        "{value}"
+    );
+    for command in commands {
+        assert!(!command.contains("go"), "{value}");
+    }
+}
+
+#[test]
+fn cli_verify_go_fast_sibling_test_dry_run_plans_go_test() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("a/a.go", "package x\n"),
+            ("a/a_test.go", "package x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("a/a.go"),
+        "package x\n\nfunc answer() int { return 1 }\n",
+    )
+    .unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "fast", "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(steps[0]["command"], "go test ./a", "{value}");
+}
+
+#[test]
+fn cli_verify_go_fast_no_test_refuses_and_fallback_runs_two_whitespace_checks() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("a/a.go", "package x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("a/a.go"),
+        "package x\n\nfunc answer() int { return 1 }\n",
+    )
+    .unwrap();
+
+    let refused = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
+    let value = parse_json(&refused);
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today); refusing full suite (~5-8 min)",
+        "{value}"
+    );
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(steps.is_empty(), "{value}");
+
+    let allowed = spawn_verify(
+        root,
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--dry-run",
+            "--json",
+            "--allow-full-fallback",
+        ],
+        None,
+    );
+    assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
+    let value = parse_json(&allowed);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today); running full (~5-8 min)",
+        "{value}"
+    );
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 2, "{value}");
+    assert_eq!(steps[0]["command"], "git diff --cached --check", "{value}");
+    assert_eq!(steps[1]["command"], "git diff --check", "{value}");
+}
+
+#[test]
+fn cli_verify_go_fast_go_mod_and_gitignore_refuse_through_live_overlay() {
+    let cases = [
+        (
+            "go_mod",
+            "fast scope unavailable \u{2014} changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: go.mod; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today); refusing full suite (~5-8 min)",
+        ),
+        (
+            "gitignore",
+            "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Go project: .gitignore; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today); refusing full suite (~5-8 min)",
+        ),
+    ];
+    for (case, expected) in cases {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("go.mod", "module fx\n\ngo 1.22\n"),
+                ("a/a.go", "package x\n"),
+                ("a/a_test.go", "package x\n"),
+            ],
+        );
+        if case == "gitignore" {
+            write_python_cli_fixture(root, &[(".gitignore", "bin\n")]);
+        }
+        git_add_and_commit(root, "init");
+        match case {
+            "go_mod" => {
+                fs::write(root.join("go.mod"), "module fx\n\ngo 1.23\n").unwrap();
+            }
+            _ => {
+                fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
+            }
+        }
+        let out = spawn_verify(
+            root,
+            &["verify", "--scope", "fast", "--dry-run", "--json"],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(1), "{case}: {}", stdout_text(&out));
+        let value = parse_json(&out);
+        assert_eq!(value["refused"], true, "{case}: {value}");
+        assert_eq!(value["scopeExecuted"], "refused", "{case}: {value}");
+        assert_eq!(value["fallbackReason"], expected, "{case}: {value}");
+        let steps = value["steps"].as_array().expect("steps array");
+        assert!(steps.is_empty(), "{case}: {value}");
+    }
+}
