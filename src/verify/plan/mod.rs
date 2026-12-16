@@ -11,9 +11,12 @@ use serde::{Deserialize, Serialize};
 /// for mapping reasons it **refuses** (does not surprise-run full) unless
 /// `--allow-full-fallback` is set. A repository with no Rust project is
 /// refused the same way, because fast scope only plans Cargo commands for a
-/// Rust project; the reason points at `--scope full`. Shared infrastructure
-/// still runs full. Empty change sets use a cheap fmt+clippy plan (no nextest)
-/// on a Rust profile and zero steps otherwise.
+/// Rust project; the reason points at `--scope full`.
+/// The one exception is a Deno project (a root `deno.json` or `deno.jsonc`, no
+/// Rust project, no Node `package.json`), which is planned from the changed
+/// files and the test files next to them and refuses when it cannot find those
+/// tests. Shared infrastructure still runs full. Empty change sets use a cheap
+/// fmt+clippy plan (no nextest) on a Rust profile and zero steps otherwise.
 ///
 /// `Full` (the manual `ledgerful verify` default, and CI) runs the entire
 /// suite regardless of scope — the safe backstop.
@@ -24,6 +27,7 @@ pub enum VerifyScope {
     /// cannot scope or no Rust project is detected (unless
     /// `--allow-full-fallback`); full suite only for shared infrastructure or
     /// explicit allow.
+    /// A Deno project is the exception: it is planned without `test_mapping`.
     Fast,
     /// Full suite — no scoping. Always used by CI.
     #[default]
@@ -77,6 +81,7 @@ mod embedded;
 pub(crate) use embedded::{RustCrates, path_component_matches, repo_has_rust_crates};
 mod non_rust_embed;
 pub(crate) use non_rust_embed::{NonRustPresence, decide_non_rust, repo_has_non_rust_sources};
+mod deno;
 mod ecosystem;
 mod full;
 mod non_code;

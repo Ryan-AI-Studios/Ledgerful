@@ -23,6 +23,18 @@ When scoped selection succeeds, the plan includes three steps
 So a successful scoped fast run still shows fmt → clippy → tests. That is
 intentional: fmt and clippy are cheap and catch issues the test suite does not.
 
+### What `--scope fast` runs on a Deno project
+
+A repository whose only recognised project is a Deno project (a root `deno.json` or `deno.jsonc` that parses, no Rust project, no Node `package.json`, and not both Deno config files) is planned from the changed files and the files next to them, not from `test_mapping`, so it skips the freshness gate:
+
+1. `deno fmt --check <changed script files>`
+2. `deno lint <changed script files>`
+3. `deno test --cached-only <test files>`
+
+Script files are `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` and `.cjs`. The test files are the changed test files plus, for each changed source file, the files in the same directory named `<name>_test.<ext>` or `<name>.test.<ext>`. Fast scope never runs a Deno task and never passes an empty file list.
+
+It refuses, with `--scope full` and `[[verify.steps]]` in the reason (or runs the profile-aware plan under `--allow-full-fallback`), when a changed source file has no such test file, when no test file results, when the Deno config declares a workspace or a `fmt`, `lint` or `test:ci` task, when a changed path is neither a script nor a docs path (a config file, a Rust file, a style sheet), when a script path contains glob characters or is missing on disk, or when the file arguments exceed 6000 bytes. A repository that also has a Node `package.json`, or both Deno config files, keeps the refusal for a repository with no Rust project. The commands run from the process working directory, so run `verify` from the repository root (the pre-push hook does). The Engine does not check how Deno applies the project's own `fmt`, `lint` and `test` include and exclude settings to these file arguments.
+
 ### Fast-or-refuse class table (never surprise full hang)
 
 Classifier order is load-bearing (`--scope fast` only). **LiveEmpty** is
@@ -40,8 +52,8 @@ the same overlay. The rest lives in `build_plan_scoped_with_options`:
 | **EmptyChanges** | `packet.changes` empty after overlay (checked **before** stem query) | Same cheap plan as LiveEmpty |
 | **HeadMismatch** | `test_mapping` populated + index `head_hash` ≠ packet head | **Auto-repair once** (bounded incremental) **without** `--auto-index`; re-classify; still lag → **refuse**. Not silent ScopedOk on stems alone. |
 | **EmptyMapping** | `test_mapping` count == 0 / table missing | **Refuse** unless `--auto-index` (try once; still empty → refuse). Bootstrap cost is opt-in. |
-| **ScopedOk** | freshness Ok + `test_mapping` yields stems for changed files | Existing 3-step scoped plan; **union** stem `bump_manifests` when any packaging / bump-script path is in the classified set (A2 mixed); **union** `INCLUDE_STR_MATERIAL` stems when any `include_str!` cheap path is in the classified set **and** Rust is detected **and** the canonical work root equals this binary's `CARGO_MANIFEST_DIR` (0480 mixed, 0483 engine-tree gate; skip doc inject when `profile.rust` is None or the root is a third-party tree; packaging A2 still injects `bump_manifests` without rust and without that gate, including on a tree that does not have the stem). Reached only with a Rust profile at the repository root or a discovered Rust crate set; a repository with neither is refused before this class (see **MappingRefuse**). |
-| **MappingRefuse** | empty mapping (no flag), head-lag still unusable after repair, PacketHeadMissing without flag, no stems, no DB, unmapped src/openapi, **no Rust project** (no Rust profile at the repository root and no discovered Rust crates; decided before the freshness gate, so it applies whether or not a mapping row exists) | **Refuse** — do **not** execute full. Exit ≠ 0. `scopeExecuted: "refused"`, `plan.refused=true`, empty steps. On a repository with no Rust project the reason names `--scope full` and `[[verify.steps]]`, and clean trees and cheap-only changes are unchanged. |
+| **ScopedOk** | freshness Ok + `test_mapping` yields stems for changed files | Existing 3-step scoped plan; **union** stem `bump_manifests` when any packaging / bump-script path is in the classified set (A2 mixed); **union** `INCLUDE_STR_MATERIAL` stems when any `include_str!` cheap path is in the classified set **and** Rust is detected **and** the canonical work root equals this binary's `CARGO_MANIFEST_DIR` (0480 mixed, 0483 engine-tree gate; skip doc inject when `profile.rust` is None or the root is a third-party tree; packaging A2 still injects `bump_manifests` without rust and without that gate, including on a tree that does not have the stem). Reached only with a Rust profile at the repository root or a discovered Rust crate set; a repository with neither is refused before this class (see **MappingRefuse**). A Deno project is planned separately and never reaches this class: it skips the freshness gate. |
+| **MappingRefuse** | empty mapping (no flag), head-lag still unusable after repair, PacketHeadMissing without flag, no stems, no DB, unmapped src/openapi, **no Rust project** (no Rust profile at the repository root and no discovered Rust crates; decided before the freshness gate, so it applies whether or not a mapping row exists) | **Refuse** — do **not** execute full. Exit ≠ 0. `scopeExecuted: "refused"`, `plan.refused=true`, empty steps. On a repository with no Rust project the reason names `--scope full` and `[[verify.steps]]`, and clean trees and cheap-only changes are unchanged. A Deno project is refused with its own reason when its tests cannot be determined (see the Deno subsection above). |
 
 **Escape hatches:**
 
@@ -52,7 +64,7 @@ the same overlay. The rest lives in `build_plan_scoped_with_options`:
 | `--auto-index` | Required for **empty** mapping bootstrap; also repairs PacketHeadMissing. Head-lag repairs **without** this flag. Still-cannot → **refuse** unless allow also set |
 | Pre-push | `verify --scope fast` **without** allow — benefits from LiveEmpty + head-lag auto-repair; empty mapping still blocks until index fixed |
 | `[[verify.steps]]` | A non-empty explicit step list in config replaces fast classification, so a repository with no Rust project can set its own checks. |
-| `--allow-full-fallback` on a repository with no Rust project | Runs the profile-aware plan (not scoped) with an announcement instead of refusing. |
+| `--allow-full-fallback` on a repository with no Rust project | Runs the profile-aware plan (not scoped) with an announcement instead of refusing. A Deno project does the same when its tests cannot be determined. |
 
 Human dry-run first product line is always `scope:` (`scope: fast` or
 `scope: full (pre-push uses --scope fast)`). Omitted `--scope` on

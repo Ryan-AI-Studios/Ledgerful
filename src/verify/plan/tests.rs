@@ -6240,3 +6240,50 @@ fn test_fast_deno_test_step_ignores_suite_timeout_secs() {
         plan.fallback_reason
     );
 }
+
+#[test]
+fn test_fast_ecosystem_selection_picks_deno_without_rust_or_node() {
+    let cargo = Some(super::ecosystem::FastEcosystem::Cargo);
+    let deno = Some(super::ecosystem::FastEcosystem::Deno);
+    let absent = super::embedded::RustCrates::Absent;
+    let deno_and_node = crate::platform::repository::RepositoryProfile {
+        node: node_profile().node,
+        ..deno_profile(&[], false)
+    };
+    let deno_with_package_json_evidence = crate::platform::repository::RepositoryProfile {
+        evidence: vec![crate::platform::repository::DetectionEvidence::FoundPackageJson],
+        ..deno_profile(&[], false)
+    };
+    let deno_with_ambiguous_config = crate::platform::repository::RepositoryProfile {
+        warnings: vec![crate::platform::repository::DetectionWarning::AmbiguousDenoConfig],
+        ..deno_profile(&[], false)
+    };
+    let deno_and_rust = crate::platform::repository::RepositoryProfile {
+        rust: rust_profile().rust,
+        ..deno_profile(&[], false)
+    };
+    let cases = [
+        (deno_profile(&[], false), absent, deno),
+        (deno_and_node, absent, None),
+        (deno_with_package_json_evidence, absent, None),
+        (deno_with_ambiguous_config, absent, None),
+        (deno_and_rust, absent, cargo),
+        (
+            deno_profile(&[], false),
+            super::embedded::RustCrates::Present,
+            cargo,
+        ),
+        (
+            deno_profile(&[], false),
+            super::embedded::RustCrates::Unknown("oversized"),
+            cargo,
+        ),
+    ];
+    for (index, (profile, detected, expected)) in cases.iter().enumerate() {
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(profile, *detected),
+            *expected,
+            "row {index}"
+        );
+    }
+}
