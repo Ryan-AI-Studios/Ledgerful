@@ -9293,3 +9293,219 @@ fn python_full_pin_explicit_rules_replace_auto_policy() {
         assert!(!command.contains("python"), "{command}");
     }
 }
+
+// ---- 0693: red probe for the full-scope pytest step (briefs 2A and 2B) ----
+
+const PY_FULL_G3: &[&str] = &[
+    "git diff --cached --check",
+    "git diff --check",
+    "python -m pytest",
+];
+
+#[test]
+fn python_full_marked_repo_full_scope_plans_pytest_last() {
+    let (_tmp, root) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    let paths = ["src/pkg/mod.py", "src/pkg/test_mod.py"];
+
+    let plan = py_full_plan(&root, &profile, &rules, &config, &paths);
+    assert_eq!(commands(&plan), PY_FULL_G3.to_vec(), "{plan:?}");
+    assert_eq!(
+        plan.steps[2],
+        VerificationStep {
+            command: "python -m pytest".to_string(),
+            timeout_secs: 400,
+            description: "Test (pytest)".to_string(),
+            shell: false,
+            budget_source: Some("auto".to_string()),
+        },
+        "{plan:?}"
+    );
+    assert_eq!(plan.source, Some(PlanSource::AutoPolicy), "{plan:?}");
+    assert_eq!(plan.fallback_reason, None, "{plan:?}");
+    assert!(!plan.refused, "{plan:?}");
+
+    let suite_config = crate::config::model::VerifyConfig {
+        suite_timeout_secs: Some(900),
+        ..Default::default()
+    };
+    let plan = py_full_plan(&root, &profile, &rules, &suite_config, &paths);
+    assert_eq!(commands(&plan), PY_FULL_G3.to_vec(), "{plan:?}");
+    assert_eq!(plan.steps[2].timeout_secs, 400, "{plan:?}");
+
+    let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+    assert_eq!(commands(&plan), PY_FULL_G3.to_vec(), "{plan:?}");
+}
+
+#[test]
+fn python_full_gate_names_and_skipped_directories_table() {
+    let rows: [(&[&str], bool); 18] = [
+        (&["tests/test_a.py"], true),
+        (&["pkg/a_test.py"], true),
+        (&["src/deep/er/sub/test_x.py"], true),
+        (&["test_root.py"], true),
+        (&["Test_Case.py"], true),
+        (&["env/test_z.py"], true),
+        (&["site-packages/test_s.py"], true),
+        (&["target/test_t.py"], true),
+        (&["app/pyvenv.cfg", "tests/test_a.py"], true),
+        (&[".hidden/test_h.py"], false),
+        (&[".venv/test_v.py"], false),
+        (&["venv/test_v.py"], false),
+        (&["node_modules/x/test_n.py"], false),
+        (&["build/test_b.py"], false),
+        (&["dist/test_d.py"], false),
+        (&["pkg/build/test_x.py"], false),
+        (
+            &[
+                "env2/pyvenv.cfg",
+                "env2/lib/python3.13/site-packages/pkg/test_in_env.py",
+            ],
+            false,
+        ),
+        (
+            &[
+                "tools/venv3/pyvenv.cfg",
+                "tools/venv3/Lib/site-packages/x_test.py",
+            ],
+            false,
+        ),
+    ];
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    for (index, &(files, expects_pytest)) in rows.iter().enumerate() {
+        let (_tmp, root) = python_fixture(files);
+        let plan = py_full_plan(&root, &profile, &rules, &config, &["src/pkg/mod.py"]);
+        let expected = if expects_pytest {
+            PY_FULL_G3.to_vec()
+        } else {
+            PY_FULL_G2.to_vec()
+        };
+        assert_eq!(
+            commands(&plan),
+            expected,
+            "row {index}: {files:?}: {plan:?}"
+        );
+    }
+}
+
+const PY_NEW_REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config";
+
+#[test]
+fn python_full_allow_full_fallback_runs_whole_pytest() {
+    let files = ["src/pkg/mod.py", "tests/test_other.py"];
+    let change = py_change("src/pkg/mod.py", "Modified", None);
+    let trigger = py_no_test_trigger("src/pkg/mod.py");
+
+    let plan = python_plan_with(&files, vec![change.clone()], &VerifyConfig::default(), true);
+    assert_eq!(commands(&plan), PY_FULL_G3.to_vec(), "{plan:?}");
+    assert!(!plan.refused, "{plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(py_running_full(&trigger)),
+        "{plan:?}"
+    );
+
+    let plan = python_plan_with(&files, vec![change], &VerifyConfig::default(), false);
+    assert!(plan.refused, "{plan:?}");
+    assert!(plan.steps.is_empty(), "{plan:?}");
+    assert_eq!(plan.fallback_reason, Some(py_refusal(&trigger)), "{plan:?}");
+}
+
+#[test]
+fn python_full_shared_infra_runs_whole_pytest() {
+    let plan = python_plan_files(
+        &["src/config/settings.py", "tests/test_settings.py"],
+        vec![py_change("src/config/settings.py", "Modified", None)],
+    );
+    assert_eq!(commands(&plan), PY_FULL_G3.to_vec(), "{plan:?}");
+    assert!(!plan.refused, "{plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn python_full_refusal_remedy_names_full_scope() {
+    let plan = python_plan_files(
+        &["src/pkg/mod.py"],
+        vec![py_change("src/pkg/mod.py", "Modified", None)],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&format!(
+            "{}; {PY_NEW_REMEDY}",
+            py_no_test_trigger("src/pkg/mod.py")
+        ))),
+        "{plan:?}"
+    );
+
+    let plan = python_plan_files(&[], vec![py_change("setup.cfg", "Modified", None)]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&format!(
+            "changed path(s) outside what fast scope covers on a Python project: setup.cfg; {PY_NEW_REMEDY}"
+        ))),
+        "{plan:?}"
+    );
+
+    let plan = python_plan_files(
+        &["conftest.py", "tests/test_conftest.py"],
+        vec![py_change("conftest.py", "Modified", None)],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&format!(
+            "changed Python file(s) that can affect many tests, which fast scope cannot select: conftest.py; {PY_NEW_REMEDY}"
+        ))),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn python_full_build_plan_and_auto_policy_list_pytest() {
+    let (_tmp, root) = python_fixture(&["tests/test_a.py"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let config = crate::config::model::VerifyConfig::default();
+
+    let plan = build_plan(
+        &ImpactPacket::default(),
+        &Rules::default(),
+        &[],
+        &config,
+        &profile,
+        root.as_std_path(),
+    );
+    assert_eq!(commands(&plan), PY_FULL_G3.to_vec(), "{plan:?}");
+
+    for scope in [VerifyScope::Full, VerifyScope::Fast] {
+        let steps = crate::verify::auto_policy::build_auto_policy(
+            &profile,
+            &config,
+            root.as_std_path(),
+            scope,
+        );
+        assert_eq!(steps.len(), 3, "{scope:?}: {steps:?}");
+        assert_eq!(steps[2].command, "python -m pytest", "{scope:?}: {steps:?}");
+        assert_eq!(
+            steps[2].description, "Test (pytest)",
+            "{scope:?}: {steps:?}"
+        );
+        assert_eq!(steps[2].timeout_secs, None, "{scope:?}: {steps:?}");
+        assert!(!steps[2].shell, "{scope:?}: {steps:?}");
+    }
+
+    let (_tmp_without, root_without) = python_fixture(&["src/pkg/mod.py"]);
+    let steps = crate::verify::auto_policy::build_auto_policy(
+        &profile,
+        &config,
+        root_without.as_std_path(),
+        VerifyScope::Full,
+    );
+    assert_eq!(steps.len(), 2, "{steps:?}");
+}

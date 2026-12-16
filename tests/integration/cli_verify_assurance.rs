@@ -1853,3 +1853,104 @@ fn cli_verify_python_full_pin_configured_steps_replace_plan() {
         assert!(!command.contains("python"), "{value}");
     }
 }
+
+#[test]
+fn cli_verify_python_full_dry_run_plans_pytest() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("src/pkg/mod.py", "def value():\n    return 1\n"),
+            (
+                "src/pkg/test_mod.py",
+                "def test_value():\n    assert True\n",
+            ),
+        ],
+    );
+    git_add_and_commit(root, "init");
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "full", "--dry-run", "--json"],
+        None,
+    );
+    let value = parse_json(&out);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            "git diff --cached --check",
+            "git diff --check",
+            "python -m pytest"
+        ],
+        "{value}"
+    );
+}
+
+#[test]
+fn cli_verify_python_full_allow_full_fallback_dry_run_plans_pytest() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("src/pkg/mod.py", "def value():\n    return 1\n"),
+            (
+                "tests/test_other.py",
+                "def test_other():\n    assert True\n",
+            ),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/pkg/mod.py"), "def value():\n    return 2\n").unwrap();
+
+    let out = spawn_verify(
+        root,
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--dry-run",
+            "--json",
+            "--allow-full-fallback",
+        ],
+        None,
+    );
+    let value = parse_json(&out);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; running full (~5-8 min)",
+        "{value}"
+    );
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            "git diff --cached --check",
+            "git diff --check",
+            "python -m pytest"
+        ],
+        "{value}"
+    );
+}
