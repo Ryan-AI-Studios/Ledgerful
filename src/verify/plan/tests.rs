@@ -11122,3 +11122,247 @@ fn go_full_pin_go_files_the_search_prunes_two_git_checks() {
         "target beside a nested Cargo.toml: {plan:?}"
     );
 }
+
+// ---- 0695: red probe for the Go full-scope step ----
+
+const GO_FULL_G3: &[&str] = &[
+    "git diff --cached --check",
+    "git diff --check",
+    "go test ./...",
+];
+
+#[test]
+fn go_full_module_with_go_files_plans_go_test_last() {
+    let (_tmp, root) = go_fixture(&["main.go"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+
+    let plan = py_full_plan(&root, &profile, &rules, &config, &["main.go"]);
+    assert_eq!(commands(&plan), GO_FULL_G3.to_vec(), "(a): {plan:?}");
+    assert_eq!(plan.steps.len(), 3, "(a): {plan:?}");
+    assert_eq!(
+        plan.steps[2],
+        VerificationStep {
+            command: "go test ./...".to_string(),
+            timeout_secs: 400,
+            description: "Test (go)".to_string(),
+            shell: false,
+            budget_source: Some("auto".to_string()),
+        },
+        "(a): {plan:?}"
+    );
+    assert_eq!(plan.source, Some(PlanSource::AutoPolicy), "(a): {plan:?}");
+    assert_eq!(plan.fallback_reason, None, "(a): {plan:?}");
+    assert!(!plan.refused, "(a): {plan:?}");
+
+    let suite_config = crate::config::model::VerifyConfig {
+        suite_timeout_secs: Some(900),
+        ..Default::default()
+    };
+    let plan = py_full_plan(&root, &profile, &rules, &suite_config, &["main.go"]);
+    assert_eq!(commands(&plan), GO_FULL_G3.to_vec(), "(b): {plan:?}");
+    assert_eq!(plan.steps[2].timeout_secs, 400, "(b): {plan:?}");
+
+    let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+    assert_eq!(commands(&plan), GO_FULL_G3.to_vec(), "(c): {plan:?}");
+
+    let prepared = crate::verify::runner::prepare_rule_step(
+        &plan.steps[2],
+        false,
+        &crate::platform::process_policy::ProcessPolicy::default(),
+    )
+    .expect("go test prepares Direct");
+    assert_eq!(
+        prepared.execution_mode,
+        crate::verify::runner::ExecutionMode::Direct,
+        "(d): {prepared:?}"
+    );
+    assert_eq!(prepared.executable, "go", "(d): {prepared:?}");
+    assert_eq!(
+        prepared.args,
+        vec!["test".to_string(), "./...".to_string()],
+        "(d): {prepared:?}"
+    );
+    assert!(
+        crate::platform::process_policy::check_policy(
+            "go",
+            &crate::platform::process_policy::ProcessPolicy::default()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn go_full_gate_names_and_skipped_directories_table() {
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    let rows: [&[&str]; 10] = [
+        &["main.go"],
+        &["a/b/c.go"],
+        &["internal/x.go"],
+        &["cmd/x/main.go"],
+        &["a/x_test.go"],
+        &["x_test.go"],
+        &["Testdata/x.go"],
+        &["a/Vendor/x.go"],
+        &["a/third_party/x.go"],
+        &["target/x.go"],
+    ];
+    for (index, files) in rows.iter().enumerate() {
+        let (_tmp, root) = go_fixture(files);
+        let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+        assert_eq!(
+            commands(&plan),
+            GO_FULL_G3.to_vec(),
+            "row {index} {files:?}: {plan:?}"
+        );
+    }
+
+    let (_tmp, root) = go_fixture_plus(
+        &[("tools/go.mod", "module fx/tools\n\ngo 1.22\n")],
+        &["main.go", "tools/t.go"],
+    );
+    let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+    assert_eq!(
+        commands(&plan),
+        GO_FULL_G3.to_vec(),
+        "nested module beside a root file: {plan:?}"
+    );
+}
+
+const GO_NEW_REMEDY: &str = "run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config";
+
+#[test]
+fn go_full_allow_full_fallback_and_shared_infra_run_go_test() {
+    let files = ["a/a.go", "other/o.go", "other/o_test.go"];
+    let plan = go_plan_with(
+        &files,
+        vec![go_change("a/a.go")],
+        &crate::config::model::VerifyConfig::default(),
+        true,
+    );
+    assert_eq!(
+        commands(&plan),
+        GO_FULL_G3.to_vec(),
+        "(a) fallback: {plan:?}"
+    );
+    assert!(!plan.refused, "(a) fallback: {plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_running_full(&go_no_test_trigger("./a"))),
+        "(a) fallback: {plan:?}"
+    );
+
+    let plan = go_plan_files(&files, vec![go_change("a/a.go")]);
+    assert!(plan.refused, "(a) refusal: {plan:?}");
+    assert!(plan.steps.is_empty(), "(a) refusal: {plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(go_refusal(&go_no_test_trigger("./a"))),
+        "(a) refusal: {plan:?}"
+    );
+
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let (_tmp, root) = go_fixture(&[".github/workflows/ci.yml", "main.go", "main_test.go"]);
+    let plan = deno_plan(
+        &root,
+        vec![go_change(".github/workflows/ci.yml")],
+        &profile,
+        false,
+    );
+    assert_eq!(commands(&plan), GO_FULL_G3.to_vec(), "(b): {plan:?}");
+    assert!(!plan.refused, "(b): {plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched")),
+        "(b): {plan:?}"
+    );
+}
+
+#[test]
+fn go_full_refusal_remedy_names_full_scope() {
+    let plan = go_plan_files(&["a/a.go"], vec![go_change("a/a.go")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&format!(
+            "{}; {GO_NEW_REMEDY}",
+            go_no_test_trigger("./a")
+        ))),
+        "(a): {plan:?}"
+    );
+    assert!(plan.refused, "(a): {plan:?}");
+    assert!(plan.steps.is_empty(), "(a): {plan:?}");
+
+    let plan = go_plan_files(
+        &["a/a.go", "a/a_test.go", ".gitignore"],
+        vec![go_change(".gitignore")],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&format!(
+            "changed path(s) outside what fast scope covers on a Go project: .gitignore; {GO_NEW_REMEDY}"
+        ))),
+        "(b): {plan:?}"
+    );
+    assert!(plan.refused, "(b): {plan:?}");
+    assert!(plan.steps.is_empty(), "(b): {plan:?}");
+
+    let plan = go_plan_files(&["a/a.go", "a/a_test.go"], vec![go_change("go.mod")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_refusal(&format!(
+            "changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: go.mod; {GO_NEW_REMEDY}"
+        ))),
+        "(c): {plan:?}"
+    );
+    assert!(plan.refused, "(c): {plan:?}");
+    assert!(plan.steps.is_empty(), "(c): {plan:?}");
+}
+
+#[test]
+fn go_full_build_plan_and_auto_policy_list_go_test() {
+    let (_tmp, root) = go_fixture(&["main.go"]);
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let config = crate::config::model::VerifyConfig::default();
+
+    let plan = build_plan(
+        &ImpactPacket::default(),
+        &Rules::default(),
+        &[],
+        &config,
+        &profile,
+        root.as_std_path(),
+    );
+    assert_eq!(commands(&plan), GO_FULL_G3.to_vec(), "(a): {plan:?}");
+
+    for scope in [VerifyScope::Full, VerifyScope::Fast] {
+        let steps = crate::verify::auto_policy::build_auto_policy(
+            &profile,
+            &config,
+            root.as_std_path(),
+            scope,
+        );
+        assert_eq!(steps.len(), 3, "(b) {scope:?}: {steps:?}");
+        assert_eq!(
+            steps[2].command, "go test ./...",
+            "(b) {scope:?}: {steps:?}"
+        );
+        assert_eq!(
+            steps[2].description, "Test (go)",
+            "(b) {scope:?}: {steps:?}"
+        );
+        assert_eq!(steps[2].timeout_secs, None, "(b) {scope:?}: {steps:?}");
+        assert!(!steps[2].shell, "(b) {scope:?}: {steps:?}");
+    }
+
+    let (_tmp_mod_only, root_mod_only) = foreign_fixture(&[("go.mod", GO_MOD_BODY)]);
+    let steps = crate::verify::auto_policy::build_auto_policy(
+        &profile,
+        &config,
+        root_mod_only.as_std_path(),
+        VerifyScope::Full,
+    );
+    assert_eq!(steps.len(), 2, "(c): {steps:?}");
+}

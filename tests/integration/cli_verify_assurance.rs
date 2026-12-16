@@ -2277,3 +2277,118 @@ fn cli_verify_go_full_pin_go_mod_only_dry_run_two_git_checks() {
         "{value}"
     );
 }
+
+#[test]
+fn cli_verify_go_full_dry_run_plans_go_test() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("a/a.go", "package x\n"),
+            ("a/a_test.go", "package x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "full", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            "git diff --cached --check",
+            "git diff --check",
+            "go test ./..."
+        ],
+        "{value}"
+    );
+}
+
+#[test]
+fn cli_verify_go_full_allow_full_fallback_dry_run_plans_go_test() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("a/a.go", "package x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("a/a.go"),
+        "package x\n\nfunc answer() int { return 1 }\n",
+    )
+    .unwrap();
+
+    let refused = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
+    let value = parse_json(&refused);
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+        "{value}"
+    );
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(steps.is_empty(), "{value}");
+
+    let allowed = spawn_verify(
+        root,
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--dry-run",
+            "--json",
+            "--allow-full-fallback",
+        ],
+        None,
+    );
+    assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
+    let value = parse_json(&allowed);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; running full (~5-8 min)",
+        "{value}"
+    );
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            "git diff --cached --check",
+            "git diff --check",
+            "go test ./..."
+        ],
+        "{value}"
+    );
+}
