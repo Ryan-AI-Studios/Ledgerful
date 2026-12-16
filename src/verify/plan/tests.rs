@@ -10688,3 +10688,351 @@ fn go_fast_fallback_and_shared_infra_run_only_whitespace_checks() {
     assert!(!plan.refused, "(b): {plan:?}");
     assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(b): {plan:?}");
 }
+
+#[test]
+fn go_fast_ecosystem_selector_go_table() {
+    let go = Some(super::ecosystem::FastEcosystem::Go);
+    let cargo = Some(super::ecosystem::FastEcosystem::Cargo);
+    let deno = Some(super::ecosystem::FastEcosystem::Deno);
+    let python = Some(super::ecosystem::FastEcosystem::Python);
+    let absent = super::embedded::RustCrates::Absent;
+    let default_profile = crate::platform::repository::RepositoryProfile::default();
+
+    for body in ["module fx\n", ""] {
+        let (_tmp, root) = foreign_fixture(&[("go.mod", body)]);
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                absent,
+                root.as_std_path()
+            ),
+            go,
+            "go.mod body {body:?}"
+        );
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+            None,
+            "for_mapped_source go.mod body {body:?}"
+        );
+    }
+
+    let (_tmp, root) = foreign_fixture(&[("go.mod", "module fx\n"), ("go.work", "go 1.22\n")]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        go,
+        "go.mod and go.work"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source go.mod and go.work"
+    );
+
+    let (_tmp, root) = foreign_fixture(&[
+        ("go.mod", "module fx\n"),
+        ("go.sum", ""),
+        ("Makefile", "all:\n"),
+        ("main.go", "package main\n"),
+    ]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        go,
+        "go.mod with go.sum, Makefile and main.go"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source go.mod with go.sum, Makefile and main.go"
+    );
+
+    let (_tmp, root) = foreign_fixture(&[("main.go", "package main\n")]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        None,
+        "main.go only"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source main.go only"
+    );
+
+    let (_tmp, root) = foreign_fixture(&[("go.work", "go 1.22\n")]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        None,
+        "go.work only"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source go.work only"
+    );
+
+    let (_tmp, root) = foreign_fixture(&[]);
+    fs::create_dir_all(root.as_std_path().join("go.mod")).expect("mkdir go.mod");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        None,
+        "go.mod directory"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source go.mod directory"
+    );
+
+    let (_tmp, root) = foreign_fixture(&[("go.mod", "module fx\n")]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &rust_profile(),
+            absent,
+            root.as_std_path()
+        ),
+        cargo,
+        "rust profile"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            super::embedded::RustCrates::Present,
+            root.as_std_path()
+        ),
+        cargo,
+        "RustCrates::Present"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &deno_profile(&[], false),
+            absent,
+            root.as_std_path()
+        ),
+        deno,
+        "deno profile"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &node_profile(),
+            absent,
+            root.as_std_path()
+        ),
+        None,
+        "node profile"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&node_profile(), absent),
+        None,
+        "for_mapped_source node profile"
+    );
+
+    let (_tmp, root) = foreign_fixture(&[("go.mod", "module fx\n"), ("package.json", "{")]);
+    let broken_node = crate::platform::repository::detect_repository(root.as_std_path());
+    assert!(broken_node.node.is_none(), "{:?}", broken_node.node);
+    assert!(
+        broken_node
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundPackageJson),
+        "{:?}",
+        broken_node.evidence
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(&broken_node, absent, root.as_std_path()),
+        None,
+        "broken package.json"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&broken_node, absent),
+        None,
+        "for_mapped_source broken package.json"
+    );
+
+    let (_tmp, root) = foreign_fixture(&[("go.mod", "module fx\n"), ("deno.jsonc", "{")]);
+    let broken_deno = crate::platform::repository::detect_repository(root.as_std_path());
+    assert!(broken_deno.deno.is_none(), "{:?}", broken_deno.deno);
+    assert!(
+        broken_deno
+            .evidence
+            .contains(&crate::platform::repository::DetectionEvidence::FoundDenoJsonc),
+        "{:?}",
+        broken_deno.evidence
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(&broken_deno, absent, root.as_std_path()),
+        None,
+        "broken deno.jsonc"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&broken_deno, absent),
+        None,
+        "for_mapped_source broken deno.jsonc"
+    );
+
+    for marker in [
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "requirements.txt",
+        "pytest.ini",
+        "tox.ini",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.sbt",
+        "CMakeLists.txt",
+        "Gemfile",
+        "composer.json",
+        "Package.swift",
+        "mix.exs",
+        "pubspec.yaml",
+        "build.zig",
+        "meson.build",
+        "MODULE.bazel",
+        "WORKSPACE",
+        "WORKSPACE.bazel",
+        "global.json",
+        "Directory.Build.props",
+    ] {
+        let (_tmp, root) = foreign_fixture(&[("go.mod", "module fx\n"), (marker, "x\n")]);
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                absent,
+                root.as_std_path()
+            ),
+            None,
+            "blocking marker {marker}"
+        );
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+            None,
+            "for_mapped_source blocking marker {marker}"
+        );
+    }
+
+    let (_tmp, root) = foreign_fixture(&[("requirements.txt", "pytest\n")]);
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        python,
+        "control requirements.txt"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source control requirements.txt"
+    );
+
+    #[cfg(unix)]
+    go_selector_symlink_rows();
+}
+
+#[cfg(unix)]
+fn go_selector_symlink_rows() {
+    let absent = super::embedded::RustCrates::Absent;
+    let default_profile = crate::platform::repository::RepositoryProfile::default();
+
+    let (_tmp, root) = foreign_fixture(&[("real/go.mod", "module fx\n")]);
+    std::os::unix::fs::symlink("real/go.mod", root.as_std_path().join("go.mod"))
+        .expect("symlink go.mod");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        None,
+        "symlinked go.mod"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source symlinked go.mod"
+    );
+
+    let (_tmp, root) = foreign_fixture(&[
+        ("go.mod", "module fx\n"),
+        ("real/requirements.txt", "pytest\n"),
+    ]);
+    std::os::unix::fs::symlink(
+        "real/requirements.txt",
+        root.as_std_path().join("requirements.txt"),
+    )
+    .expect("symlink requirements.txt");
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_repository(
+            &default_profile,
+            absent,
+            root.as_std_path()
+        ),
+        None,
+        "go.mod with symlinked requirements.txt"
+    );
+    assert_eq!(
+        super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+        None,
+        "for_mapped_source go.mod with symlinked requirements.txt"
+    );
+
+    for name in ["Cargo.toml", "package.json", "deno.json", "deno.jsonc"] {
+        let (_tmp, root) = foreign_fixture(&[("go.mod", "module fx\n")]);
+        std::os::unix::fs::symlink("missing-manifest", root.as_std_path().join(name))
+            .expect("symlink dangling manifest");
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_repository(
+                &default_profile,
+                absent,
+                root.as_std_path()
+            ),
+            None,
+            "dangling symlink {name}"
+        );
+        assert_eq!(
+            super::ecosystem::FastEcosystem::for_mapped_source(&default_profile, absent),
+            None,
+            "for_mapped_source dangling symlink {name}"
+        );
+    }
+}
+
+#[test]
+fn go_fast_planner_fails_closed_without_go_mod_or_packages() {
+    let (_tmp, root) =
+        foreign_fixture(&[("a/a.go", "package x\n"), ("a/a_test.go", "package x\n")]);
+    let packet = packet_with_paths(&["a/a.go"]);
+    assert_eq!(
+        super::go::plan_fast_steps(&packet, root.as_std_path()),
+        Err(super::ecosystem::NO_PLANNER_TRIGGER.to_string())
+    );
+    let (_tmp, root) = go_fixture(&["a/a.go", "a/a_test.go"]);
+    assert_eq!(
+        super::go::plan_fast_steps(&ImpactPacket::default(), root.as_std_path()),
+        Err(format!(
+            "no Go package selected from the changed paths; {GO_REMEDY}"
+        ))
+    );
+}

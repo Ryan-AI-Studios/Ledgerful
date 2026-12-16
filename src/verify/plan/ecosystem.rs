@@ -20,6 +20,9 @@ pub(super) enum FastEcosystem {
     Deno,
     /// Python project: a root Python marker with no Rust, Node, Deno or foreign marker.
     Python,
+    /// Go project: a root `go.mod` with no Rust, Node or Deno manifest, no Python
+    /// marker and no other foreign marker.
+    Go,
 }
 
 impl FastEcosystem {
@@ -51,14 +54,16 @@ impl FastEcosystem {
         }
     }
 
-    /// Cargo, then Deno (`for_mapped_source`), then Python, then none.
+    /// Cargo, then Deno (`for_mapped_source`), then Python, then Go, then none.
     pub(super) fn for_repository(
         profile: &RepositoryProfile,
         detected: RustCrates,
         repo_root: &Path,
     ) -> Option<Self> {
-        Self::for_mapped_source(profile, detected).or_else(|| {
-            super::python::is_python_only_project(profile, repo_root).then_some(Self::Python)
-        })
+        Self::for_mapped_source(profile, detected)
+            .or_else(|| {
+                super::python::is_python_only_project(profile, repo_root).then_some(Self::Python)
+            })
+            .or_else(|| super::go::is_go_only_project(profile, repo_root).then_some(Self::Go))
     }
 }

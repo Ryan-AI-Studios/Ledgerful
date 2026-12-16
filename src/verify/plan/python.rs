@@ -24,7 +24,7 @@ use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const MARKERS: &[&str] = &[
+pub(super) const MARKERS: &[&str] = &[
     "pyproject.toml",
     "setup.py",
     "setup.cfg",
@@ -32,7 +32,7 @@ const MARKERS: &[&str] = &[
     "pytest.ini",
     "tox.ini",
 ];
-const FOREIGN_MARKERS: &[&str] = &[
+pub(super) const FOREIGN_MARKERS: &[&str] = &[
     "go.mod",
     "go.work",
     "pom.xml",
@@ -55,7 +55,8 @@ const FOREIGN_MARKERS: &[&str] = &[
     "global.json",
     "Directory.Build.props",
 ];
-const MANIFEST_NAMES: &[&str] = &["Cargo.toml", "package.json", "deno.json", "deno.jsonc"];
+pub(super) const MANIFEST_NAMES: &[&str] =
+    &["Cargo.toml", "package.json", "deno.json", "deno.jsonc"];
 const PYTEST_PREFIX: &str = "python -m pytest";
 const TEST_TIMEOUT_SECS: u64 = DEFAULT_AUTO_TIMEOUT_SECS;
 const SHARED_NAMES: &[&str] = &["conftest.py", "__init__.py", "setup.py"];
@@ -217,7 +218,7 @@ fn is_test_file(path: &str) -> bool {
     split_py_path(path).is_some_and(|(_, stem, ext)| ext == "py" && is_test_stem(stem))
 }
 
-fn is_root_project_document(path: &str) -> bool {
+pub(super) fn is_root_project_document(path: &str) -> bool {
     if path.contains('/') {
         return false;
     }
