@@ -7719,9 +7719,9 @@ fn python_fast_shared_files_refuse_not_satisfied_by_name_lookalike() {
     );
     assert_eq!(
         plan.fallback_reason,
-        Some(py_refusal(&format!(
+        Some(py_refusal(
             "changed Python file(s) that can affect many tests, which fast scope cannot select: conftest.py"
-        )))
+        ))
     );
     assert!(plan.refused, "{:?}", plan.steps);
     assert!(plan.steps.is_empty(), "{:?}", plan.steps);
