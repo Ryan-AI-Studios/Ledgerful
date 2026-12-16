@@ -40,8 +40,8 @@ the same overlay. The rest lives in `build_plan_scoped_with_options`:
 | **EmptyChanges** | `packet.changes` empty after overlay (checked **before** stem query) | Same cheap plan as LiveEmpty |
 | **HeadMismatch** | `test_mapping` populated + index `head_hash` ≠ packet head | **Auto-repair once** (bounded incremental) **without** `--auto-index`; re-classify; still lag → **refuse**. Not silent ScopedOk on stems alone. |
 | **EmptyMapping** | `test_mapping` count == 0 / table missing | **Refuse** unless `--auto-index` (try once; still empty → refuse). Bootstrap cost is opt-in. |
-| **ScopedOk** | freshness Ok + `test_mapping` yields stems for changed files | Existing 3-step scoped plan; **union** stem `bump_manifests` when any packaging / bump-script path is in the classified set (A2 mixed); **union** `INCLUDE_STR_MATERIAL` stems when any `include_str!` cheap path is in the classified set **and** Rust is detected **and** the canonical work root equals this binary's `CARGO_MANIFEST_DIR` (0480 mixed, 0483 engine-tree gate; skip doc inject when `profile.rust` is None or the root is a third-party tree; packaging A2 still injects `bump_manifests` without rust and without that gate, including on a tree that does not have the stem) |
-| **MappingRefuse** | empty mapping (no flag), head-lag still unusable after repair, PacketHeadMissing without flag, no stems, no DB, unmapped src/openapi | **Refuse** — do **not** execute full. Exit ≠ 0. `scopeExecuted: "refused"`, `plan.refused=true`, empty steps |
+| **ScopedOk** | freshness Ok + `test_mapping` yields stems for changed files | Existing 3-step scoped plan; **union** stem `bump_manifests` when any packaging / bump-script path is in the classified set (A2 mixed); **union** `INCLUDE_STR_MATERIAL` stems when any `include_str!` cheap path is in the classified set **and** Rust is detected **and** the canonical work root equals this binary's `CARGO_MANIFEST_DIR` (0480 mixed, 0483 engine-tree gate; skip doc inject when `profile.rust` is None or the root is a third-party tree; packaging A2 still injects `bump_manifests` without rust and without that gate, including on a tree that does not have the stem) Reached only with a Rust profile at the repository root or a discovered Rust crate set; a repository with neither is refused before this class (see **MappingRefuse**). |
+| **MappingRefuse** | empty mapping (no flag), head-lag still unusable after repair, PacketHeadMissing without flag, no stems, no DB, unmapped src/openapi, **no Rust project** (no Rust profile at the repository root and no discovered Rust crates; decided before the freshness gate, so it applies whether or not a mapping row exists) | **Refuse** — do **not** execute full. Exit ≠ 0. `scopeExecuted: "refused"`, `plan.refused=true`, empty steps On a repository with no Rust project the reason names `--scope full` and `[[verify.steps]]`, and clean trees and cheap-only changes are unchanged (zero steps). |
 
 **Escape hatches:**
 
@@ -51,6 +51,8 @@ the same overlay. The rest lives in `build_plan_scoped_with_options`:
 | `--allow-full-fallback` | Restore 0061 mapping-path full execute + announce |
 | `--auto-index` | Required for **empty** mapping bootstrap; also repairs PacketHeadMissing. Head-lag repairs **without** this flag. Still-cannot → **refuse** unless allow also set |
 | Pre-push | `verify --scope fast` **without** allow — benefits from LiveEmpty + head-lag auto-repair; empty mapping still blocks until index fixed |
+| `[[verify.steps]]` | A non-empty explicit step list in config replaces fast classification, so a repository with no Rust project can set its own checks. |
+| `--allow-full-fallback` on a repository with no Rust project | Runs the profile-aware plan (not scoped) with an announcement instead of refusing. |
 
 Human dry-run first product line is always `scope:` (`scope: fast` or
 `scope: full (pre-push uses --scope fast)`). Omitted `--scope` on
