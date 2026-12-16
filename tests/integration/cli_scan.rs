@@ -72,6 +72,48 @@ fn scan_dirty_tree_reports_changed_files() {
 }
 
 #[test]
+fn scan_dirty_tree_plain_scan_stamps_scan_report_without_impact_report() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    setup_git_repo(root);
+
+    fs::write(root.join("initial.txt"), "hello").unwrap();
+    git_cmd(root, &["add", "initial.txt"]);
+    git_cmd(root, &["commit", "-m", "initial commit"]);
+
+    // An untracked file makes the tree dirty, so a plain scan writes neither
+    // the clean-tree tombstone nor an impact report.
+    fs::write(root.join("untracked.txt"), "new").unwrap();
+
+    let _guard = DirGuard::new(root);
+
+    let result = execute_scan(false, false, false, None, None, None, None);
+    assert!(result.is_ok());
+
+    let layout = Layout::new(root.to_string_lossy().as_ref());
+    let raw = fs::read_to_string(layout.reports_dir().join("latest-scan.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let stamp = report["timestampUtc"]
+        .as_str()
+        .expect("latest-scan.json must carry a string timestampUtc");
+    let parsed =
+        chrono::DateTime::parse_from_rfc3339(stamp).expect("timestampUtc must be RFC 3339");
+    let age_seconds = chrono::Utc::now()
+        .signed_duration_since(parsed)
+        .num_seconds()
+        .abs();
+    assert!(
+        age_seconds <= 600,
+        "timestampUtc must be recent, got {stamp} ({age_seconds}s from now)"
+    );
+    assert!(
+        !layout.reports_dir().join(LATEST_IMPACT_REPORT).exists(),
+        "a plain dirty-tree scan must not write latest-impact.json"
+    );
+}
+
+#[test]
 fn scan_detached_head_reports_detached_state() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
