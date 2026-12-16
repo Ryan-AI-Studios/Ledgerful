@@ -1014,6 +1014,7 @@ fn test_build_plan_scoped_fast_allow_full_fallback_empty_mapping_rust_profile() 
     assert!(!plan.refused);
     let reason = plan.fallback_reason.as_deref().unwrap_or("");
     assert!(reason.contains("running full"), "{reason}");
+    assert!(reason.contains("test_mapping is empty"), "{reason}");
     assert!(
         plan.steps
             .iter()
@@ -1265,8 +1266,16 @@ fn test_classify_fast_plan_prefix_no_rust_guard_follows_refusal_only_and_allow()
             None,
         );
         let actual = match &prefix {
-            FastPlanPrefix::Terminal(plan) if plan.refused => "refused",
-            FastPlanPrefix::Terminal(_) => "full",
+            FastPlanPrefix::Terminal(plan) if plan.refused => {
+                let reason = plan.fallback_reason.as_deref().unwrap_or("");
+                assert!(reason.contains("no Rust project"), "{reason}");
+                "refused"
+            }
+            FastPlanPrefix::Terminal(plan) => {
+                let reason = plan.fallback_reason.as_deref().unwrap_or("");
+                assert!(reason.contains("no Rust project"), "{reason}");
+                "full"
+            }
             FastPlanPrefix::Deferred => "deferred",
             FastPlanPrefix::Mapping(_) => "mapping",
         };
