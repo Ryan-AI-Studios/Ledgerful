@@ -186,6 +186,12 @@ pub fn build_auto_policy(
         steps.push(step);
     }
 
+    // 5. Go (0695): one whole-project `go test ./...` step, only for a Go-only
+    // project that holds a `.go` file the test command could list.
+    if let Some(step) = crate::verify::plan::go_full_step(profile, repo_root) {
+        steps.push(step);
+    }
+
     steps
 }
 

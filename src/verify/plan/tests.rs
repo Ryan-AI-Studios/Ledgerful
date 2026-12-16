@@ -9893,67 +9893,12 @@ fn go_fast_pin_embedded_read_refuses_before_planner() {
         Some(pinned_running_full(trigger)),
         "{allowed:?}"
     );
-    assert_eq!(commands(&allowed), PY_FULL_G2.to_vec(), "{allowed:?}");
-}
-
-#[test]
-fn go_full_pin_go_project_full_and_fallback_plans_are_two_whitespace_checks() {
-    let (_tmp, root) = go_fixture(&["a/a.go", "a/a_test.go", "main.go"]);
-    let profile = crate::platform::repository::RepositoryProfile::default();
-    let rules = Rules::default();
-    let config = crate::config::model::VerifyConfig::default();
-
-    let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
-    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(a): {plan:?}");
-
-    let plan = build_plan(
-        &ImpactPacket::default(),
-        &rules,
-        &[],
-        &config,
-        &profile,
-        root.as_std_path(),
-    );
-    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(b): {plan:?}");
-
-    for scope in [VerifyScope::Full, VerifyScope::Fast] {
-        let steps = crate::verify::auto_policy::build_auto_policy(
-            &profile,
-            &config,
-            root.as_std_path(),
-            scope,
-        );
-        assert_eq!(steps.len(), 2, "(c) {scope:?}: {steps:?}");
-        let mut sorted: Vec<&str> = steps.iter().map(|step| step.command.as_str()).collect();
-        sorted.sort_unstable();
-        assert_eq!(sorted, PY_FULL_G2.to_vec(), "(c) {scope:?}: {steps:?}");
-        for step in &steps {
-            assert!(!step.command.contains("go"), "(c) {scope:?}: {step:?}");
-        }
-    }
-
-    let plan = deno_plan(&root, deno_changes(&["main.go"]), &profile, true);
-    assert!(!plan.refused, "(d): {plan:?}");
-    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(d): {plan:?}");
-
-    let plan = deno_plan(
-        &root,
-        deno_changes(&[".github/workflows/ci.yml"]),
-        &profile,
-        false,
-    );
-    assert!(!plan.refused, "(e): {plan:?}");
-    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(e): {plan:?}");
-    assert_eq!(
-        plan.fallback_reason,
-        Some(pinned_running_full("shared infrastructure touched")),
-        "(e): {plan:?}"
-    );
+    assert_eq!(commands(&allowed), GO_FULL_G3.to_vec(), "{allowed:?}");
 }
 
 // ---- 0694: red probe for the Go fast planner ----
 
-const GO_REMEDY: &str = "set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today)";
+const GO_REMEDY: &str = "run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config";
 
 fn go_refusal(trigger: &str) -> String {
     pinned_refusal(&format!("{trigger}; {GO_REMEDY}"))
@@ -10643,53 +10588,6 @@ fn go_fast_symlinked_test_file_and_directory_not_trusted() {
 }
 
 #[test]
-fn go_fast_fallback_and_shared_infra_run_only_whitespace_checks() {
-    let files = ["a/a.go", "other/o.go", "other/o_test.go"];
-    let plan = go_plan_with(
-        &files,
-        vec![go_change("a/a.go")],
-        &crate::config::model::VerifyConfig::default(),
-        true,
-    );
-    assert_eq!(
-        plan.fallback_reason,
-        Some(go_running_full(&go_no_test_trigger("./a"))),
-        "(a) fallback: {plan:?}"
-    );
-    assert!(!plan.refused, "(a) fallback: {plan:?}");
-    assert_eq!(
-        commands(&plan),
-        PY_FULL_G2.to_vec(),
-        "(a) fallback: {plan:?}"
-    );
-
-    let plan = go_plan_files(&files, vec![go_change("a/a.go")]);
-    assert_eq!(
-        plan.fallback_reason,
-        Some(go_refusal(&go_no_test_trigger("./a"))),
-        "(a) refusal: {plan:?}"
-    );
-    assert!(plan.refused, "(a) refusal: {plan:?}");
-    assert!(plan.steps.is_empty(), "(a) refusal: {plan:?}");
-
-    let profile = crate::platform::repository::RepositoryProfile::default();
-    let (_tmp, root) = go_fixture(&[".github/workflows/ci.yml", "main.go", "main_test.go"]);
-    let plan = deno_plan(
-        &root,
-        vec![go_change(".github/workflows/ci.yml")],
-        &profile,
-        false,
-    );
-    assert_eq!(
-        plan.fallback_reason,
-        Some(pinned_running_full("shared infrastructure touched")),
-        "(b): {plan:?}"
-    );
-    assert!(!plan.refused, "(b): {plan:?}");
-    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "(b): {plan:?}");
-}
-
-#[test]
 fn go_fast_ecosystem_selector_go_table() {
     let go = Some(super::ecosystem::FastEcosystem::Go);
     let cargo = Some(super::ecosystem::FastEcosystem::Cargo);
@@ -11365,4 +11263,104 @@ fn go_full_build_plan_and_auto_policy_list_go_test() {
         VerifyScope::Full,
     );
     assert_eq!(steps.len(), 2, "(c): {steps:?}");
+}
+
+// ---- 0695: the full-scope step's file search ----
+
+#[test]
+fn go_full_gate_walk_bound_plans_go_test() {
+    let (_tmp, root) = go_fixture(&[
+        "a/f0.txt", "a/f1.txt", "a/f2.txt", "a/f3.txt", "a/f4.txt", "a/f5.txt", "a/f6.txt",
+        "a/f7.txt", "a/f8.txt", "a/f9.txt",
+    ]);
+    let path = root.as_std_path();
+    assert!(
+        super::go::has_go_files_within(path, 5),
+        "a reached cap plans"
+    );
+    assert!(
+        !super::go::has_go_files_within(path, 1000),
+        "no .go file below the cap"
+    );
+    assert!(!super::go::has_go_files(path), "no .go file");
+
+    fs::create_dir_all(path.join("a/b")).expect("mkdir");
+    fs::write(path.join("a/b/x.go"), "package x\n").expect("write");
+    assert!(
+        super::go::has_go_files_within(path, 1000),
+        "a .go file below the cap"
+    );
+    assert!(super::go::has_go_files(path), "a .go file");
+
+    let (_tmp_docs, root_docs) = go_fixture(&[
+        "docs/f0.txt",
+        "docs/f1.txt",
+        "docs/f2.txt",
+        "docs/f3.txt",
+        "docs/f4.txt",
+        "docs/f5.txt",
+        "docs/f6.txt",
+        "docs/f7.txt",
+        "docs/f8.txt",
+        "docs/f9.txt",
+    ]);
+    let path_docs = root_docs.as_std_path();
+    assert!(
+        super::go::has_go_files_within(path_docs, 5),
+        "entries in an unpruned folder count toward the bound"
+    );
+    assert!(
+        !super::go::has_go_files_within(path_docs, 1000),
+        "no .go file in docs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn go_full_gate_ignores_symlinks() {
+    let (_tmp, root) = go_fixture_plus(
+        &[("data.txt", "x\n"), ("venv/real/x.go", "package x\n")],
+        &[],
+    );
+    std::os::unix::fs::symlink("data.txt", root.as_std_path().join("link.go"))
+        .expect("symlink file");
+    std::os::unix::fs::symlink("venv", root.as_std_path().join("linked")).expect("symlink dir");
+    let plan = py_full_plan(
+        &root,
+        &crate::platform::repository::RepositoryProfile::default(),
+        &Rules::default(),
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "{plan:?}");
+}
+
+#[test]
+fn go_full_gate_case_variants_of_pruned_names() {
+    let expected = if cfg!(windows) {
+        PY_FULL_G2
+    } else {
+        GO_FULL_G3
+    };
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    for (index, &file) in [
+        "Node_Modules/n/n.go",
+        "a/Venv/v.go",
+        "Third_Party/t/t.go",
+        "Deps_Src/d/d.go",
+        "Vendor/v/v.go",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (_tmp, root) = go_fixture(&[file]);
+        let plan = py_full_plan(&root, &profile, &rules, &config, &[]);
+        assert_eq!(
+            commands(&plan),
+            expected.to_vec(),
+            "row {index} {file}: {plan:?}"
+        );
+    }
 }

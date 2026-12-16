@@ -101,6 +101,7 @@ pub use scoped::{build_plan_scoped, build_plan_scoped_with_options};
 pub(crate) use full::build_plan_with_scope;
 #[cfg(test)]
 pub(crate) use full::{append_full_tier_commands, nextest_has_profile};
+pub(crate) use go::go_full_step;
 #[cfg(test)]
 pub(crate) use non_code::INCLUDE_STR_MATERIAL;
 pub(crate) use non_code::{is_legacy_material_path, is_non_code_cheap_path};
