@@ -78,6 +78,33 @@ pub fn read_latest_impact_report(layout: &Layout) -> Result<Option<LatestImpactR
     Ok(Some(LatestImpactReport::Packet(Box::new(packet))))
 }
 
+/// Only the timestamp of `latest-scan.json`; unknown keys are ignored so the
+/// durable report type does not need `Deserialize`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanReportStamp {
+    timestamp_utc: Option<String>,
+}
+
+/// Reads the `timestampUtc` of `latest-scan.json` as written (not reformatted).
+///
+/// Mirrors `read_latest_impact_report`'s error contract: a missing file is
+/// `Ok(None)`; any other read error, invalid JSON, or a non-string
+/// `timestampUtc` is `Err`. A valid report with no `timestampUtc` (written by
+/// an older binary) or one that is not RFC 3339 is `Ok(None)`.
+pub fn read_latest_scan_timestamp(layout: &Layout) -> Result<Option<String>> {
+    let report_path = layout.reports_dir().join(LATEST_SCAN_REPORT);
+    let content = match fs::read_to_string(&report_path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).into_diagnostic(),
+    };
+    let stamp: ScanReportStamp = serde_json::from_str(&content).into_diagnostic()?;
+    Ok(stamp
+        .timestamp_utc
+        .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok()))
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanDiffSummary {
@@ -101,6 +128,8 @@ pub struct ScanReport {
     pub is_clean: bool,
     pub changes: Vec<ScanChange>,
     pub diff_summaries: Vec<ScanDiffSummary>,
+    /// UTC time (RFC 3339) at which this scan recorded its git snapshot.
+    pub timestamp_utc: String,
 }
 
 impl ScanReport {
@@ -111,6 +140,7 @@ impl ScanReport {
             is_clean: snapshot.is_clean,
             changes: snapshot.changes.iter().map(ScanChange::from).collect(),
             diff_summaries,
+            timestamp_utc: chrono::Utc::now().to_rfc3339(),
         }
     }
 }
@@ -943,10 +973,126 @@ mod tests {
             is_clean: true,
             changes: Vec::new(),
             diff_summaries: Vec::new(),
+            timestamp_utc: "2026-06-17T12:00:00Z".to_string(),
         };
         assert!(soft_write_scan_report(&layout, &report).unwrap());
         let path = layout.reports_dir().join(LATEST_SCAN_REPORT);
         assert!(path.exists());
+    }
+
+    fn write_scan_file(layout: &Layout, body: &str) {
+        fs::create_dir_all(layout.reports_dir()).unwrap();
+        fs::write(layout.reports_dir().join(LATEST_SCAN_REPORT), body).unwrap();
+    }
+
+    #[test]
+    fn scan_report_from_snapshot_stamps_a_parseable_utc_timestamp() {
+        let snapshot = RepoSnapshot {
+            head_hash: Some("abc".to_string()),
+            branch_name: Some("main".to_string()),
+            is_clean: true,
+            changes: Vec::new(),
+        };
+        let report = ScanReport::from_snapshot(&snapshot, Vec::new());
+        let value = serde_json::to_value(&report).unwrap();
+        let stamp = value["timestampUtc"]
+            .as_str()
+            .expect("timestampUtc is a string");
+        assert_eq!(stamp, report.timestamp_utc);
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(stamp).is_ok(),
+            "not RFC 3339: {stamp}"
+        );
+        assert_eq!(
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .next_back()
+                .map(String::as_str),
+            Some("timestampUtc"),
+            "timestampUtc must be the last key so earlier keys keep their order"
+        );
+    }
+
+    #[test]
+    fn read_latest_scan_timestamp_missing_file_is_none() {
+        let tmp = tempdir().unwrap();
+        let layout = Layout::new(Utf8Path::from_path(tmp.path()).unwrap());
+        assert_eq!(read_latest_scan_timestamp(&layout).unwrap(), None);
+    }
+
+    #[test]
+    fn read_latest_scan_timestamp_returns_the_stamp_verbatim() {
+        let tmp = tempdir().unwrap();
+        let layout = Layout::new(Utf8Path::from_path(tmp.path()).unwrap());
+        write_scan_file(
+            &layout,
+            r#"{"headHash":"abc","branchName":"main","isClean":true,"changes":[],"diffSummaries":[],"timestampUtc":"2026-06-17T12:00:00Z"}"#,
+        );
+        assert_eq!(
+            read_latest_scan_timestamp(&layout).unwrap(),
+            Some("2026-06-17T12:00:00Z".to_string())
+        );
+    }
+
+    #[test]
+    fn read_latest_scan_timestamp_legacy_file_without_stamp_is_none() {
+        let tmp = tempdir().unwrap();
+        let layout = Layout::new(Utf8Path::from_path(tmp.path()).unwrap());
+        write_scan_file(
+            &layout,
+            r#"{"headHash":"abc","branchName":"main","isClean":true,"changes":[],"diffSummaries":[]}"#,
+        );
+        assert_eq!(read_latest_scan_timestamp(&layout).unwrap(), None);
+    }
+
+    #[test]
+    fn read_latest_scan_timestamp_unparseable_stamp_is_none() {
+        let tmp = tempdir().unwrap();
+        let layout = Layout::new(Utf8Path::from_path(tmp.path()).unwrap());
+        write_scan_file(
+            &layout,
+            r#"{"headHash":"abc","branchName":"main","isClean":true,"changes":[],"diffSummaries":[],"timestampUtc":"not-a-time"}"#,
+        );
+        assert_eq!(read_latest_scan_timestamp(&layout).unwrap(), None);
+    }
+
+    #[test]
+    fn read_latest_scan_timestamp_invalid_json_is_an_error() {
+        let tmp = tempdir().unwrap();
+        let layout = Layout::new(Utf8Path::from_path(tmp.path()).unwrap());
+        write_scan_file(&layout, "{ this is not valid JSON");
+        assert!(read_latest_scan_timestamp(&layout).is_err());
+    }
+
+    #[test]
+    fn read_latest_scan_timestamp_non_string_stamp_is_an_error() {
+        let tmp = tempdir().unwrap();
+        let layout = Layout::new(Utf8Path::from_path(tmp.path()).unwrap());
+        write_scan_file(
+            &layout,
+            r#"{"headHash":"abc","branchName":"main","isClean":true,"changes":[],"diffSummaries":[],"timestampUtc":1781697600}"#,
+        );
+        assert!(read_latest_scan_timestamp(&layout).is_err());
+    }
+
+    #[test]
+    fn read_latest_scan_timestamp_round_trips_a_written_scan_report() {
+        let tmp = tempdir().unwrap();
+        let layout = Layout::new(Utf8Path::from_path(tmp.path()).unwrap());
+        let snapshot = RepoSnapshot {
+            head_hash: Some("abc".to_string()),
+            branch_name: Some("main".to_string()),
+            is_clean: false,
+            changes: Vec::new(),
+        };
+        let report = ScanReport::from_snapshot(&snapshot, Vec::new());
+        write_scan_report(&layout, &report).unwrap();
+        assert_eq!(
+            read_latest_scan_timestamp(&layout).unwrap(),
+            Some(report.timestamp_utc.clone())
+        );
     }
 
     /// 0174 T12: soft_write_impact_report soft-skips real PermissionDenied WriteReportFailed.
