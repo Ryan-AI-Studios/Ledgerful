@@ -5291,3 +5291,263 @@ fn customized_legacy_override_keeps_its_command() {
         plan.steps
     );
 }
+
+// ---- 0691: pin today's fast-scope behaviour before the ecosystem seam ----
+
+const NO_PLANNER_REFUSED: &str = "fast scope unavailable \u{2014} no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config; refusing full suite (~5-8 min)";
+
+const NO_PLANNER_FULL: &str = "fast scope unavailable \u{2014} no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config; running full (~5-8 min)";
+
+fn deno_profile(tasks: &[&str], workspace: bool) -> crate::platform::repository::RepositoryProfile {
+    crate::platform::repository::RepositoryProfile {
+        deno: Some(crate::platform::repository::DenoProfile {
+            config_path: "deno.json".to_string(),
+            tasks: tasks.iter().copied().map(String::from).collect(),
+            workspaces_declared: workspace,
+        }),
+        ..Default::default()
+    }
+}
+
+fn node_profile() -> crate::platform::repository::RepositoryProfile {
+    crate::platform::repository::RepositoryProfile {
+        node: Some(crate::platform::repository::NodeProfile {
+            package_manager: crate::platform::repository::NodePackageManager::Npm,
+            scripts: ["lint", "test:ci", "build"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            workspaces_declared: false,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A repository root with `deno.json` (`{}`) and every listed file (`export {};`).
+fn deno_fixture(files: &[&str]) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(&str, &str)> = vec![("deno.json", "{}\n")];
+    entries.extend(files.iter().map(|path| (*path, "export {};\n")));
+    foreign_fixture(&entries)
+}
+
+/// Today's scoped Rust plan (spec U2: derived by reading, confirmed only by CI).
+fn pinned_rust_plan(test_command: &str) -> VerificationPlan {
+    VerificationPlan {
+        source: Some(PlanSource::AutoPolicy),
+        steps: vec![
+            VerificationStep {
+                command: "cargo fmt --all -- --check".to_string(),
+                timeout_secs: 60,
+                description: "Scoped: format check".to_string(),
+                shell: false,
+                budget_source: Some("format".to_string()),
+            },
+            VerificationStep {
+                command: "cargo clippy --all-targets --all-features -- -D warnings".to_string(),
+                timeout_secs: 400,
+                description: "Scoped: lints".to_string(),
+                shell: false,
+                budget_source: Some("lint".to_string()),
+            },
+            VerificationStep {
+                command: test_command.to_string(),
+                timeout_secs: 400,
+                description: "Scoped: tests covering 1 changed file(s) via test_mapping"
+                    .to_string(),
+                shell: false,
+                budget_source: Some("suite".to_string()),
+            },
+        ],
+        fallback_reason: None,
+        refused: false,
+    }
+}
+
+/// One mapped Rust source file, planned with `profile` on an explicit fixture.
+fn rust_mapped_plan(profile: &crate::platform::repository::RepositoryProfile) -> VerificationPlan {
+    let (_tmp, root) = foreign_fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/commands/hotspots.rs", "pub fn a() -> u32 { 1 }\n"),
+        ("tests/integration/cli_hotspots.rs", "#[test]\nfn t() {}\n"),
+    ]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("src/commands/hotspots.rs"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn(
+        "src/commands/hotspots.rs",
+        "tests/integration/cli_hotspots.rs",
+        "matched-head",
+    );
+    plan_at(&root, &packet, Some(&conn), profile)
+}
+
+/// The 0687 fixture (`package.json`, mapped `src/invoice.ts`) planned twice:
+/// refusing, then with `allow_full_fallback`.
+fn no_planner_plans(
+    profile: &crate::platform::repository::RepositoryProfile,
+) -> (VerificationPlan, VerificationPlan) {
+    let (_tmp, root) = foreign_fixture(&[("package.json", "{\"name\":\"fx\"}\n")]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("src/invoice.ts"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn("src/invoice.ts", "tests/invoice.test.ts", "matched-head");
+    let layout = crate::state::layout::Layout::new(&root);
+    let plan = |allow_full_fallback: bool| {
+        build_plan_scoped_with_options(
+            &packet,
+            &Rules::default(),
+            &[],
+            &crate::config::model::VerifyConfig::default(),
+            profile,
+            VerifyScope::Fast,
+            Some(&conn),
+            &layout,
+            false,
+            allow_full_fallback,
+        )
+    };
+    (plan(false), plan(true))
+}
+
+#[test]
+fn test_fast_scoped_rust_plan_is_pinned_literally() {
+    // (a) Rust profile at the root, one mapped source file.
+    let plan = rust_mapped_plan(&rust_profile());
+    assert_eq!(
+        plan,
+        pinned_rust_plan("cargo nextest run --workspace --all-features -E 'test(cli_hotspots)'")
+    );
+
+    // (b) nested crates, discovery memo `Present`, default profile.
+    let (_tmp, root) = foreign_fixture(&[
+        (
+            "backend/Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        ),
+        ("backend/src/lib.rs", "pub fn a() -> u32 { 1 }\n"),
+    ]);
+    let packet = ImpactPacket {
+        head_hash: Some("matched-head".to_string()),
+        changes: vec![ChangedFile {
+            path: PathBuf::from("backend/src/lib.rs"),
+            ..Default::default()
+        }],
+        ..ImpactPacket::default()
+    };
+    let conn = seeded_mapping_conn(
+        "backend/src/lib.rs",
+        "backend/tests/lib_it.rs",
+        "matched-head",
+    );
+    let nested = super::scoped::build_plan_scoped_with_rust_crates(
+        &packet,
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &crate::platform::repository::RepositoryProfile::default(),
+        VerifyScope::Fast,
+        Some(&conn),
+        &crate::state::layout::Layout::new(&root),
+        false,
+        false,
+        Some(super::embedded::RustCrates::Present),
+    );
+    assert_eq!(
+        nested,
+        pinned_rust_plan("cargo nextest run --workspace --all-features -E 'test(lib_it)'")
+    );
+}
+
+#[test]
+fn test_fast_no_planner_refusal_text_is_pinned_literally() {
+    let (refused, _) = no_planner_plans(&crate::platform::repository::RepositoryProfile::default());
+    assert!(refused.refused, "{:?}", refused.steps);
+    assert!(refused.steps.is_empty(), "{:?}", refused.steps);
+    assert_eq!(refused.source, Some(PlanSource::AutoPolicy));
+    assert_eq!(refused.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+
+    let (_, allowed) = no_planner_plans(&node_profile());
+    assert!(!allowed.refused, "{:?}", allowed.fallback_reason);
+    assert_eq!(allowed.fallback_reason.as_deref(), Some(NO_PLANNER_FULL));
+}
+
+#[test]
+fn test_fast_rust_plus_deno_profile_keeps_scoped_cargo_plan() {
+    let profile = crate::platform::repository::RepositoryProfile {
+        deno: deno_profile(&[], false).deno,
+        ..rust_profile()
+    };
+    let plan = rust_mapped_plan(&profile);
+    assert_eq!(plan.steps.len(), 3, "{:?}", plan.steps);
+    assert_eq!(plan.steps[0].command, "cargo fmt --all -- --check");
+    assert!(plan.steps[1].command.starts_with("cargo clippy"));
+    assert!(plan.steps[2].command.starts_with("cargo nextest run"));
+    assert!(
+        plan.steps.iter().all(|s| !s.command.starts_with("deno")),
+        "{:?}",
+        plan.steps
+    );
+    assert_eq!(
+        plan,
+        pinned_rust_plan("cargo nextest run --workspace --all-features -E 'test(cli_hotspots)'")
+    );
+}
+
+#[test]
+fn test_fast_node_plus_deno_profile_keeps_no_planner_refusal() {
+    let profile = crate::platform::repository::RepositoryProfile {
+        deno: deno_profile(&[], false).deno,
+        ..node_profile()
+    };
+    let (refused, allowed) = no_planner_plans(&profile);
+    assert!(refused.refused, "{:?}", refused.steps);
+    assert!(refused.steps.is_empty(), "{:?}", refused.steps);
+    assert_eq!(refused.fallback_reason.as_deref(), Some(NO_PLANNER_REFUSED));
+    assert!(!allowed.refused, "{:?}", allowed.fallback_reason);
+    assert_eq!(allowed.fallback_reason.as_deref(), Some(NO_PLANNER_FULL));
+}
+
+#[test]
+fn test_fast_deno_beside_nested_rust_crate_refuses_changed_rust_source() {
+    let (_tmp, root) = deno_fixture(&[
+        "backend/Cargo.toml",
+        "backend/src/lib.rs",
+        "src/a.ts",
+        "src/a_test.ts",
+    ]);
+    let packet = packet_with_paths(&["backend/src/lib.rs"]);
+    let plan = plan_at(&root, &packet, None, &deno_profile(&[], false));
+    assert!(plan.refused, "{:?}", plan.steps);
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    let reason = plan.fallback_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("--scope full"), "{reason}");
+    assert!(reason.contains("refusing full suite"), "{reason}");
+}
+
+#[test]
+fn test_fast_deno_empty_and_docs_only_plans_stay_zero_steps() {
+    let (_tmp, root) = deno_fixture(&["src/a.ts", "src/a_test.ts"]);
+    let profile = deno_profile(&[], false);
+    for packet in [
+        ImpactPacket::default(),
+        packet_with_paths(&["README.md", "docs/guide.md"]),
+    ] {
+        let plan = plan_at(&root, &packet, None, &profile);
+        assert!(!plan.refused, "{:?}", plan.fallback_reason);
+        assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+        assert!(plan.fallback_reason.is_none(), "{:?}", plan.fallback_reason);
+    }
+}
