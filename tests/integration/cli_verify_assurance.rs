@@ -1688,7 +1688,7 @@ fn cli_verify_python_fast_no_test_refuses_and_fallback_runs_git_checks_only() {
     let value = parse_json(&refused);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today); refusing full suite (~5-8 min)",
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
         "{value}"
     );
     assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
@@ -1712,7 +1712,7 @@ fn cli_verify_python_fast_no_test_refuses_and_fallback_runs_git_checks_only() {
     let value = parse_json(&allowed);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today); running full (~5-8 min)",
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; running full (~5-8 min)",
         "{value}"
     );
     assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
@@ -1760,7 +1760,7 @@ fn cli_verify_python_fast_setup_cfg_with_scanned_source_refuses_through_live_ove
     let value = parse_json(&out);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Python project: setup.cfg; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today); refusing full suite (~5-8 min)",
+        "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Python project: setup.cfg; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
         "{value}"
     );
     assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
@@ -1800,7 +1800,7 @@ fn cli_verify_python_fast_conftest_change_refuses() {
     let value = parse_json(&out);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} changed Python file(s) that can affect many tests, which fast scope cannot select: tests/conftest.py; set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today); refusing full suite (~5-8 min)",
+        "fast scope unavailable \u{2014} changed Python file(s) that can affect many tests, which fast scope cannot select: tests/conftest.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
         "{value}"
     );
     assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));

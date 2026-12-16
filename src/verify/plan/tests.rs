@@ -6972,34 +6972,6 @@ fn python_fast_pin_marked_repo_shared_infra_full_plan_two_git_checks() {
 }
 
 #[test]
-fn python_fast_pin_marked_repo_full_scope_no_python_command() {
-    let (_tmp, root) = python_fixture(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
-    let packet = packet_with_paths(&["src/pkg/mod.py", "src/pkg/test_mod.py"]);
-    let layout = crate::state::layout::Layout::new(&root);
-    let plan = build_plan_scoped_with_options(
-        &packet,
-        &Rules::default(),
-        &[],
-        &crate::config::model::VerifyConfig::default(),
-        &crate::platform::repository::RepositoryProfile::default(),
-        VerifyScope::Full,
-        None,
-        &layout,
-        false,
-        false,
-    );
-    let plan_commands = commands(&plan);
-    assert_eq!(
-        plan_commands,
-        vec!["git diff --cached --check", "git diff --check"]
-    );
-    for command in plan_commands {
-        assert!(!command.contains("python"), "{command}");
-        assert!(!command.contains("pytest"), "{command}");
-    }
-}
-
-#[test]
 fn python_fast_pin_marked_repo_embedded_read_refuses_before_planner() {
     let (_tmp, root) = foreign_fixture(&[
         ("pyproject.toml", PY_MARKER_BODY),
@@ -7194,7 +7166,7 @@ fn python_fast_pin_nested_rust_memo_with_python_markers_cargo_selected_as_withou
 
 // ---- 0692: red probe for the Python fast planner (briefs 2A and 2B) ----
 
-const PY_REMEDY: &str = "set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today)";
+const PY_REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config";
 
 const PY_CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)";
 
@@ -9508,4 +9480,69 @@ fn python_full_build_plan_and_auto_policy_list_pytest() {
         VerifyScope::Full,
     );
     assert_eq!(steps.len(), 2, "{steps:?}");
+}
+
+#[test]
+fn python_full_gate_walk_bound_plans_pytest() {
+    let files = [
+        "m/a1.py", "m/a2.py", "m/a3.py", "m/a4.py", "m/a5.py", "m/a6.py", "m/a7.py", "m/a8.py",
+        "m/a9.py", "m/a10.py",
+    ];
+    let (_tmp, root) = python_fixture(&files);
+    assert!(super::python::has_python_tests_within(
+        root.as_std_path(),
+        5
+    ));
+    assert!(!super::python::has_python_tests_within(
+        root.as_std_path(),
+        1000
+    ));
+    assert!(!super::python::has_python_tests(root.as_std_path()));
+    std::fs::create_dir_all(root.join("a/b")).expect("create dir");
+    std::fs::write(root.join("a/b/test_x.py"), "x = 1\n").expect("write test");
+    assert!(super::python::has_python_tests_within(
+        root.as_std_path(),
+        1000
+    ));
+    assert!(super::python::has_python_tests(root.as_std_path()));
+
+    let env_files = [
+        "env/m1.py",
+        "env/m2.py",
+        "env/m3.py",
+        "env/m4.py",
+        "env/m5.py",
+        "env/m6.py",
+        "env/m7.py",
+        "env/m8.py",
+        "env/m9.py",
+        "env/m10.py",
+    ];
+    let (_tmp_env, env_root) = python_fixture(&env_files);
+    assert!(super::python::has_python_tests_within(
+        env_root.as_std_path(),
+        5
+    ));
+    assert!(!super::python::has_python_tests_within(
+        env_root.as_std_path(),
+        1000
+    ));
+    assert!(!super::python::has_python_tests(env_root.as_std_path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn python_full_gate_ignores_symlinks() {
+    let (_tmp, root) = python_fixture(&["data.txt", "tests/keep.txt", "venv/tests/test_a.py"]);
+    std::os::unix::fs::symlink("../data.txt", root.join("tests/test_link.py"))
+        .expect("symlink file");
+    std::os::unix::fs::symlink("venv/tests", root.join("linked")).expect("symlink dir");
+    let plan = py_full_plan(
+        &root,
+        &crate::platform::repository::RepositoryProfile::default(),
+        &Rules::default(),
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), PY_FULL_G2.to_vec(), "{plan:?}");
 }

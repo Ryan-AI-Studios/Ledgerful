@@ -1,11 +1,13 @@
-//! Fast-scope planner for a Python project (0692).
+//! Python planners (0692 fast scope, 0693 full scope).
 //!
 //! `FastEcosystem::for_repository` selects Python after Cargo and Deno, and
 //! `classify_fast_plan_prefix` calls `plan_fast_steps`. The planner works from
 //! the changed paths and the files on disk only: it never reads Python and
 //! never uses the test index. It plans only `python -m pytest` on test files
 //! found by name convention, never reads project configuration, and never
-//! plans a step with an empty file list. CI proves the planned commands, never
+//! plans a fast step with an empty file list. The full plan gets one
+//! whole-project `python -m pytest` step from `python_full_step`, only when the
+//! project holds a test-named file. CI proves the planned commands, never
 //! pytest's execution.
 
 use super::VerificationStep;
@@ -14,6 +16,7 @@ use super::deno::{
     normalize_utf8_path,
 };
 use super::ecosystem::NO_PLANNER_TRIGGER;
+use super::embedded::{MAX_WALK_ENTRIES, pinned_walk};
 use super::non_code::{is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path};
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::RepositoryProfile;
@@ -78,7 +81,7 @@ const ROOT_DOC_STEMS: &[&str] = &[
 const ROOT_DOC_EXTS: &[&str] = &["md", "mdx", "txt", "rst", "adoc"];
 const SPECIAL_CHARS: &[char] = &['[', ']', '*', '?', '{', '}', '%', '^'];
 const CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)";
-const REMEDY: &str = "set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Python tests on this project today)";
+const REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config";
 
 fn has_marker(repo_root: &Path) -> bool {
     MARKERS
@@ -102,6 +105,88 @@ pub(super) fn is_python_only_project(profile: &RepositoryProfile, repo_root: &Pa
         && profile.evidence.is_empty()
         && has_marker(repo_root)
         && !has_foreign_marker(repo_root)
+}
+
+/// True when the project holds a file a bare `python -m pytest` would take as a
+/// test file by name. Fails toward planning: a reached cap, a walk error or a
+/// path outside the root all return true.
+pub(super) fn has_python_tests(root: &Path) -> bool {
+    has_python_tests_within(root, MAX_WALK_ENTRIES)
+}
+
+pub(super) fn has_python_tests_within(root: &Path, max_entries: usize) -> bool {
+    for (seen, entry) in pinned_walk(root).build().enumerate() {
+        if seen >= max_entries {
+            return true;
+        }
+        let Ok(entry) = entry else {
+            return true;
+        };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let Some(stem) = lower.strip_suffix(".py") else {
+            continue;
+        };
+        if !is_test_stem(stem) {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            return true;
+        };
+        let in_skipped_dir = relative.parent().is_some_and(|parent| {
+            parent.components().any(|component| match component {
+                std::path::Component::Normal(part) => {
+                    let part = part.to_string_lossy();
+                    part.starts_with('.') || matches!(&*part, "build" | "dist")
+                }
+                _ => false,
+            })
+        });
+        if in_skipped_dir || in_virtual_environment(root, entry.path()) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// A directory below `root` holding a regular file `pyvenv.cfg` is a virtual
+/// environment (pytest skipped one on the host probe). Anything but a regular
+/// file counts as "not a virtual environment" (the direction that plans).
+fn in_virtual_environment(root: &Path, file: &Path) -> bool {
+    let mut dir = file.parent();
+    while let Some(current) = dir {
+        if current == root {
+            return false;
+        }
+        if std::fs::symlink_metadata(current.join("pyvenv.cfg"))
+            .is_ok_and(|meta| meta.file_type().is_file())
+        {
+            return true;
+        }
+        dir = current.parent();
+    }
+    false
+}
+
+const FULL_DESCRIPTION: &str = "Test (pytest)";
+
+/// The one full-plan step on a Python-only project that has test files.
+pub(crate) fn python_full_step(
+    profile: &RepositoryProfile,
+    repo_root: &Path,
+) -> Option<crate::config::model::VerifyStep> {
+    if !is_python_only_project(profile, repo_root) || !has_python_tests(repo_root) {
+        return None;
+    }
+    Some(crate::config::model::VerifyStep {
+        description: FULL_DESCRIPTION.to_string(),
+        command: PYTEST_PREFIX.to_string(),
+        timeout_secs: None,
+        shell: false,
+    })
 }
 
 enum PyPath {
