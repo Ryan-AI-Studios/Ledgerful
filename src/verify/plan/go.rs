@@ -1,13 +1,14 @@
-//! Go fast planner (0694): `go test` on the package directories of the changed
-//! `.go` files.
+//! Go planners (0694 fast scope, 0695 full scope).
 //!
 //! `FastEcosystem::for_repository` selects Go after Cargo, Deno and Python, and
 //! `classify_fast_plan_prefix` calls `plan_fast_steps`. The planner works from
 //! the changed paths and the files on disk only: it never reads Go source or
 //! `go.mod`, never runs `go list`, and never uses the test index. It plans only
-//! `go test <package directories>`, adds no flag, and never plans a step with
-//! an empty package list. CI proves the planned commands and refusals, never
-//! `go`'s execution.
+//! `go test <package directories>`, adds no flag, and never plans a fast step
+//! with an empty package list. The full plan gets one whole-project
+//! `go test ./...` step from `go_full_step`, only when the project holds a
+//! `.go` file that `./...` could list by name. CI proves the planned commands
+//! and refusals, never `go`'s execution.
 
 use super::VerificationStep;
 use super::deno::{
@@ -15,6 +16,7 @@ use super::deno::{
     normalize_utf8_path,
 };
 use super::ecosystem::NO_PLANNER_TRIGGER;
+use super::embedded::{MAX_WALK_ENTRIES, pinned_walk};
 use super::non_code::{is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path};
 use super::python::{FOREIGN_MARKERS, MANIFEST_NAMES, MARKERS, is_root_project_document};
 use crate::impact::packet::ImpactPacket;
@@ -30,7 +32,7 @@ const MODULE_FILES: &[&str] = &["go.mod", "go.sum", "go.work", "go.work.sum"];
 const GO_DOC_EXTS: &[&str] = &[
     "md", "mdx", "rst", "adoc", "png", "jpg", "jpeg", "gif", "svg", "webp",
 ];
-const REMEDY: &str = "set [[verify.steps]] in config (`ledgerful verify --scope full` runs no Go tests on this project today)";
+const REMEDY: &str = "run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config";
 
 /// True when the entry exists and is not a directory, or cannot be inspected
 /// for any reason other than being absent (the fail-closed rule of 0692).
@@ -409,4 +411,74 @@ pub(super) fn plan_fast_steps(
     };
     crate::verify::runner::stamp_auto_budget(&mut step, None);
     Ok(vec![step])
+}
+
+const FULL_COMMAND: &str = "go test ./...";
+const FULL_DESCRIPTION: &str = "Test (go)";
+
+/// True when the project holds a `.go` file that `go test ./...` could list: a
+/// regular file whose name ends `.go` (exact lowercase suffix, a non-empty stem,
+/// not starting with `.` or `_`), none of whose root-relative folders starts
+/// with `.` or `_` or is named `testdata` or `vendor`, and that is not inside a
+/// nested module. Fails toward planning: a reached cap, a walk error, a path
+/// outside the root and a non-UTF-8 folder name (unless that folder is skipped
+/// by its leading `.` or `_`) all return true.
+pub(super) fn has_go_files(root: &Path) -> bool {
+    has_go_files_within(root, MAX_WALK_ENTRIES)
+}
+
+pub(super) fn has_go_files_within(root: &Path, max_entries: usize) -> bool {
+    for (seen, entry) in pinned_walk(root).build().enumerate() {
+        if seen >= max_entries {
+            return true;
+        }
+        let Ok(entry) = entry else {
+            return true;
+        };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if !is_go_source_name(&name) || starts_ignored(&name) {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            return true;
+        };
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        let folders: Vec<String> = parent
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let in_skipped_folder = folders.iter().any(|folder| {
+            starts_ignored(folder) || matches!(folder.as_str(), "testdata" | "vendor")
+        });
+        if in_skipped_folder {
+            continue;
+        }
+        if parent.to_str().is_some() && in_nested_module(root, &folders.join("/")) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// The one full-plan step on a Go-only project that holds a counted `.go` file.
+pub(crate) fn go_full_step(
+    profile: &RepositoryProfile,
+    repo_root: &Path,
+) -> Option<crate::config::model::VerifyStep> {
+    if !is_go_only_project(profile, repo_root) || !has_go_files(repo_root) {
+        return None;
+    }
+    Some(crate::config::model::VerifyStep {
+        description: FULL_DESCRIPTION.to_string(),
+        command: FULL_COMMAND.to_string(),
+        timeout_secs: None,
+        shell: false,
+    })
 }
