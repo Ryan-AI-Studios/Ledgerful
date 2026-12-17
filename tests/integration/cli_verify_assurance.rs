@@ -1574,6 +1574,217 @@ fn cli_verify_python_with_package_json_source_fast_keeps_0687_refusal() {
     assert!(steps.is_empty(), "{value}");
 }
 
+// ---- 0697: the live dirty gate and overlay hand the planner every changed path ----
+
+/// Run `verify --scope fast --dry-run --json` in `root`: the exit code and the one JSON object.
+fn live_dry_run_json(root: &Path) -> (Option<i32>, serde_json::Value) {
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    (out.status.code(), parse_json(&out))
+}
+
+/// Exit 0, not refused, no planned step.
+fn assert_live_zero_step_pass(root: &Path, case: &str) {
+    let (code, value) = live_dry_run_json(root);
+    assert_eq!(code, Some(0), "{case}: {value}");
+    assert_eq!(value["refused"], false, "{case}: {value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{case}: {value}"
+    );
+}
+
+/// The reason is checked first, then exit 1, refused, scopeExecuted "refused" and no planned step.
+fn assert_live_refusal(root: &Path, case: &str, expected: &str) {
+    let (code, value) = live_dry_run_json(root);
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains(expected),
+        "{case}: expected {expected:?} in the reason: {value}"
+    );
+    assert_eq!(code, Some(1), "{case}: {value}");
+    assert_eq!(value["refused"], true, "{case}: {value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{case}: {value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{case}: {value}"
+    );
+}
+
+#[test]
+fn cli_verify_live_pin_node_config_only_repo_lone_gitignore_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n",
+            ),
+            (".gitignore", "bin\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
+
+    assert_live_zero_step_pass(root, "node_lone_gitignore");
+}
+
+#[test]
+fn cli_verify_live_pin_unmarked_repo_lone_gitignore_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(root, &[("README.md", "# fx\n"), (".gitignore", "bin\n")]);
+    git_add_and_commit(root, "init");
+    fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
+
+    assert_live_zero_step_pass(root, "unmarked_lone_gitignore");
+}
+
+#[test]
+fn cli_verify_live_pin_python_marker_with_package_json_lone_setup_cfg_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n",
+            ),
+            ("setup.cfg", "[metadata]\nname = fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("setup.cfg"),
+        "[metadata]\nname = fx\nversion = 0.2\n",
+    )
+    .unwrap();
+
+    assert_live_zero_step_pass(root, "mixed_python_marker_and_package_json");
+}
+
+#[test]
+fn cli_verify_live_pin_python_committed_setup_cfg_change_clean_tree_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("setup.cfg", "[metadata]\nname = fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("setup.cfg"),
+        "[metadata]\nname = fx\nversion = 0.2\n",
+    )
+    .unwrap();
+    git_add_and_commit(root, "change setup.cfg");
+
+    assert_live_zero_step_pass(root, "committed_setup_cfg_clean_tree");
+}
+
+#[test]
+fn cli_verify_live_pin_python_lone_node_modules_file_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(root, &[("pyproject.toml", "[project]\nname = \"fx\"\n")]);
+    git_add_and_commit(root, "init");
+    write_python_cli_fixture(root, &[("node_modules/pkg/x.txt", "x\n")]);
+
+    assert_live_zero_step_pass(root, "untracked_node_modules_file");
+}
+
+#[test]
+fn cli_verify_live_pin_deno_lone_deno_lock_with_scanned_source_refuses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_deno_cli_fixture(root, &["src/app.ts", "src/app_test.ts"]);
+    write_python_cli_fixture(root, &[("deno.lock", "{}\n")]);
+    git_add_and_commit(root, "init");
+    fs::write(root.join("deno.lock"), "{\"version\":\"4\"}\n").unwrap();
+
+    assert_live_refusal(
+        root,
+        "deno_lock_with_scanned_source",
+        "outside what fast scope covers on a Deno project: deno.lock",
+    );
+}
+
+#[test]
+fn cli_verify_live_pin_deno_lone_docs_markdown_zero_step_with_dry_run_json() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[("deno.json", "{}\n"), ("docs/guide.md", "# guide\n")],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("docs/guide.md"), "# guide\n\nchanged\n").unwrap();
+
+    assert_live_zero_step_pass(root, "deno_docs_markdown");
+}
+
+#[test]
+fn cli_verify_live_pin_python_lone_legacy_type_files_refuse_today_and_after() {
+    for path in ["Makefile", "Dockerfile", "scripts/build.sh"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+                (path, "original\n"),
+            ],
+        );
+        git_add_and_commit(root, "init");
+        fs::write(root.join(path), "changed\n").unwrap();
+
+        assert_live_refusal(
+            root,
+            path,
+            &format!("outside what fast scope covers on a Python project: {path}"),
+        );
+    }
+}
+
+#[test]
+fn cli_verify_live_pin_python_lone_license_and_docs_png_zero_step_pass() {
+    for path in ["LICENSE", "docs/logo.png"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+                ("LICENSE", "original\n"),
+                ("docs/logo.png", "original\n"),
+            ],
+        );
+        git_add_and_commit(root, "init");
+        fs::write(root.join(path), "changed\n").unwrap();
+
+        assert_live_zero_step_pass(root, path);
+    }
+}
+
 #[test]
 fn cli_verify_python_live_lone_docs_and_rename_into_docs_zero_step_pass() {
     let fixture = [
