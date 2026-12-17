@@ -519,7 +519,8 @@ pub(super) fn executed_json(
         .enumerate()
         .map(|(index, result)| FastCheckStepJson {
             command: result.command.clone(),
-            description: by_position.then(|| outcome.planned[index].description.clone()),
+            description: (by_position && outcome.planned[index].command == result.command)
+                .then(|| outcome.planned[index].description.clone()),
         })
         .collect();
     json.checks_not_run = missing.iter().map(planned_step).collect();
