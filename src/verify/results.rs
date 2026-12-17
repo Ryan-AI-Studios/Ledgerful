@@ -320,4 +320,28 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert!(recs[0].head.is_none(), "{after}");
     }
+
+    #[test]
+    fn unmarked_report_serializes_the_existing_key_set() {
+        let value = serde_json::to_value(sample_report()).unwrap();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "overallPass",
+                "plan",
+                "predictionWarnings",
+                "results",
+                "suggestedActions",
+                "timestamp",
+                "txId",
+            ]
+        );
+    }
 }

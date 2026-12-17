@@ -549,4 +549,25 @@ mod tests {
         let totals = storage.get_latest_hotspot_snapshot_totals(2).unwrap();
         assert_eq!(totals, vec![1]);
     }
+
+    #[test]
+    fn pin_verification_history_counts_unmarked_passes_and_failures() {
+        let storage = in_memory_storage();
+        storage
+            .save_verification_run("2026-01-01T00:00:00Z", Some(r#"{"steps":[]}"#), true, None)
+            .unwrap();
+        storage
+            .save_verification_run("2026-01-01T00:00:01Z", Some(r#"{"steps":[]}"#), true, None)
+            .unwrap();
+        storage
+            .save_verification_run("2026-01-01T00:00:02Z", Some(r#"{"steps":[]}"#), false, None)
+            .unwrap();
+        let rows = storage
+            .get_verification_history("2025-01-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].date, "2026-01-01");
+        assert_eq!(rows[0].passed, 2);
+        assert_eq!(rows[0].failed, 1);
+    }
 }

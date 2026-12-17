@@ -95,6 +95,26 @@ fn seed_bound_verification(root: &Path, overall_pass: bool, tx_id: &str) {
         .unwrap();
 }
 
+fn seed_bound_verification_with_plan(
+    root: &Path,
+    overall_pass: bool,
+    tx_id: &str,
+    plan_json: &str,
+) {
+    let layout = Layout::new(camino::Utf8Path::from_path(root).unwrap());
+    layout.ensure_state_dir().unwrap();
+    let db_path = layout.state_subdir().join("ledger.db");
+    let storage = StorageManager::init(db_path.as_std_path()).unwrap();
+    storage
+        .save_verification_run(
+            &chrono::Utc::now().to_rfc3339(),
+            Some(plan_json),
+            overall_pass,
+            Some(tx_id),
+        )
+        .unwrap();
+}
+
 /// Commit a ledger entry for `entity` and return its tx_id (for binding verifies).
 fn commit_entry_return_tx(root: &Path, entity: &str, summary: &str) -> String {
     let layout = Layout::new(camino::Utf8Path::from_path(root).unwrap());
@@ -981,6 +1001,50 @@ fail_on = "off"
             .iter()
             .any(|v| v.rule_id == "verification_must_pass"),
         "bound pass must satisfy: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+#[serial(env, cwd)]
+#[allow(non_snake_case)]
+fn verification_must_pass_bound_no_checks_run_still_satisfies__slow() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::write(root.join("README.md"), "base\n").unwrap();
+    git_add_and_commit(root, "initial");
+
+    let _ni = non_interactive();
+    let _guard = DirGuard::new(root);
+    execute_init(false, false).unwrap();
+    seed_bound_verification_with_plan(
+        root,
+        true,
+        "tx-local-no-checks",
+        r#"{"steps":[],"noChecks":"documents-only"}"#,
+    );
+
+    write_policy(
+        root,
+        r#"
+preset = "enforce"
+[rules]
+require_signed_entries = false
+no_pending_tx = false
+verification_must_pass = true
+max_risk_without_adr = "off"
+fail_on = "off"
+"#,
+    );
+
+    let report = evaluate_policy_check(None, None, None).unwrap();
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.rule_id == "verification_must_pass"),
+        "bound no-checks pass must satisfy: {:?}",
         report.violations
     );
 }

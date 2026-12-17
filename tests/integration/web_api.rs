@@ -2799,6 +2799,59 @@ async fn test_verify_health_healthy_when_latest_run_passed_recently__slow() {
 
 #[tokio::test]
 #[allow(non_snake_case)]
+async fn test_verify_health_unmarked_zero_step_pass_is_healthy_without_message__slow() {
+    let guard = temp_layout();
+    let now = chrono::Utc::now().to_rfc3339();
+    seed_run_with_plan(guard.layout(), &now, r#"{"steps":[]}"#, true);
+
+    let (url, token, handle) = spawn_server(guard.layout()).await;
+    let body = tokio::task::spawn_blocking(move || {
+        authed_get(&url, &token, "/api/verify/health")
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["status"].as_str(), Some("HEALTHY"));
+    assert!(json["lastRunAt"].is_string());
+    assert!(json.get("message").is_none(), "{json}");
+    handle.abort();
+}
+
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_verify_health_failing_run_with_marker_text_is_failing__slow() {
+    let guard = temp_layout();
+    let now = chrono::Utc::now().to_rfc3339();
+    seed_run_with_plan(
+        guard.layout(),
+        &now,
+        r#"{"steps":[],"noChecks":"documents-only"}"#,
+        false,
+    );
+
+    let (url, token, handle) = spawn_server(guard.layout()).await;
+    let body = tokio::task::spawn_blocking(move || {
+        authed_get(&url, &token, "/api/verify/health")
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["status"].as_str(), Some("FAILING"));
+    handle.abort();
+}
+
+#[tokio::test]
+#[allow(non_snake_case)]
 async fn test_verify_history_aggregates_by_date__slow() {
     let guard = temp_layout();
     seed_verification_runs(&guard.layout());
@@ -3452,6 +3505,26 @@ fn seed_one_verification_run(layout: &Layout, timestamp: &str, command: &str, ex
         rusqlite::params![run_id, command, exit_code],
     )
     .unwrap();
+}
+
+fn seed_run_with_plan(
+    layout: &Layout,
+    timestamp: &str,
+    plan_json: &str,
+    overall_pass: bool,
+) -> i64 {
+    use ledgerful::state::storage::StorageManager;
+    layout.ensure_state_dir().unwrap();
+    let db_path = layout.state_subdir().join("ledger.db");
+    let storage = StorageManager::init(db_path.as_std_path()).unwrap();
+    let conn = storage.get_connection();
+    conn.execute(
+        "INSERT INTO verification_runs (timestamp, plan_json, overall_pass) \
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![timestamp, plan_json, overall_pass as i32],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
 }
 
 /// Read a named file out of a zip archive into a `Vec<u8>`.
