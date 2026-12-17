@@ -2855,3 +2855,222 @@ fn cli_verify_node_fast_jest_project_refuses_and_fallback_runs_package_scripts()
         assert!(!command.starts_with("node "), "{value}");
     }
 }
+
+// ---- 0698: honest result wording for the Deno, Python and Go fast check ----
+
+const WORDING_PY_MARKER: &str = "[project]\nname = \"fx\"\n";
+const WORDING_NODE_MARKER: &str = "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n";
+const WORDING_GO_MOD: &str = "module fx\n\ngo 1.22\n";
+
+/// A fresh temp repository with `files` committed. One spawn per repository, so
+/// no run can leave state that a second run reads.
+fn wording_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let tmp = tempdir().unwrap();
+    setup_git_repo(tmp.path());
+    write_python_cli_fixture(tmp.path(), files);
+    git_add_and_commit(tmp.path(), "init");
+    tmp
+}
+
+fn wording_go_files() -> [(&'static str, &'static str); 3] {
+    [
+        ("go.mod", WORDING_GO_MOD),
+        ("a/a.go", "package x\n"),
+        ("a/a_test.go", "package x\n"),
+    ]
+}
+
+/// Quiet human run, then a separate JSON run in an identical repository: exit 0,
+/// the last human line is exactly `Verification passed`, and the JSON has no
+/// `fastCheck` key.
+fn assert_bare_pass_and_no_fast_check(files: &[(&str, &str)], scope: &str, case: &str) {
+    let human = wording_repo(files);
+    let out = spawn_verify(human.path(), &["verify", "--scope", scope], None);
+    let stdout = stdout_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{case}: stdout={stdout:?} stderr={:?}",
+        stderr_text(&out)
+    );
+    let lines = nonempty_lines(&stdout);
+    assert_eq!(
+        lines.last().copied(),
+        Some("Verification passed"),
+        "{case}: {lines:?}"
+    );
+
+    let machine = wording_repo(files);
+    let out = spawn_verify(
+        machine.path(),
+        &["verify", "--scope", scope, "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{case}: {}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{case}: {value}");
+    assert!(value.get("fastCheck").is_none(), "{case}: {value}");
+}
+
+// Push 1: pins. Each passes on the base and must pass unchanged after the change.
+
+#[test]
+fn cli_verify_wording_pin_p1_node_only_clean_fast_keeps_the_bare_pass_line() {
+    assert_bare_pass_and_no_fast_check(&[("package.json", WORDING_NODE_MARKER)], "fast", "node");
+}
+
+#[test]
+fn cli_verify_wording_pin_p2_python_marker_beside_package_json_keeps_the_bare_pass_line() {
+    assert_bare_pass_and_no_fast_check(
+        &[
+            ("pyproject.toml", WORDING_PY_MARKER),
+            ("package.json", WORDING_NODE_MARKER),
+        ],
+        "fast",
+        "python_plus_package_json",
+    );
+}
+
+#[test]
+fn cli_verify_wording_pin_p3_unmarked_clean_fast_json_has_no_fast_check() {
+    let tmp = tempdir().unwrap();
+    setup_git_repo(tmp.path());
+    let out = spawn_verify(tmp.path(), &["verify", "--scope", "fast", "--json"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert!(value.get("fastCheck").is_none(), "{value}");
+}
+
+#[test]
+fn cli_verify_wording_pin_p4_rust_marked_dry_run_json_has_no_fast_check() {
+    let tmp = tempdir().unwrap();
+    init_rust_repo(tmp.path());
+    let out = spawn_verify(
+        tmp.path(),
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert!(value.get("fastCheck").is_none(), "{value}");
+}
+
+#[test]
+fn cli_verify_wording_pin_p5_python_full_scope_keeps_the_bare_pass_line() {
+    assert_bare_pass_and_no_fast_check(
+        &[
+            ("pyproject.toml", WORDING_PY_MARKER),
+            ("src/pkg/mod.py", "def value():\n    return 1\n"),
+        ],
+        "full",
+        "python_full",
+    );
+}
+
+#[test]
+fn cli_verify_wording_pin_p6_python_manual_git_version_keeps_the_cheap_sentence() {
+    for json in [false, true] {
+        let repo = wording_repo(&[("pyproject.toml", WORDING_PY_MARKER)]);
+        let mut args = vec!["verify", "git --version", "--scope", "fast"];
+        if json {
+            args.push("--json");
+        }
+        let out = spawn_verify(repo.path(), &args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "json={json}: {}",
+            stdout_text(&out)
+        );
+        if json {
+            let value = parse_json(&out);
+            assert!(value.get("fastCheck").is_none(), "{value}");
+        } else {
+            let stdout = stdout_text(&out);
+            assert!(
+                nonempty_lines(&stdout)
+                    .contains(&"Cheap command recorded: git --version. Not a project-suite pass."),
+                "{stdout}"
+            );
+            assert_no_exact_pass_line(&stdout);
+        }
+    }
+}
+
+#[test]
+fn cli_verify_wording_pin_p7_python_configured_steps_keep_the_bare_pass_line() {
+    for json in [false, true] {
+        let repo = wording_repo(&[("pyproject.toml", WORDING_PY_MARKER)]);
+        let root = repo.path();
+        let _ = spawn_verify(root, &["init"], None);
+        fs::create_dir_all(root.join(".ledgerful")).unwrap();
+        fs::write(
+            root.join(".ledgerful/config.toml"),
+            "[verify]\nmode = \"explicit\"\n\n[[verify.steps]]\ndescription = \"configured\"\ncommand = \"git diff --check\"\n",
+        )
+        .unwrap();
+        let mut args = vec!["verify", "--scope", "fast"];
+        if json {
+            args.push("--json");
+        }
+        let out = spawn_verify(root, &args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "json={json}: {} {}",
+            stdout_text(&out),
+            stderr_text(&out)
+        );
+        if json {
+            let value = parse_json(&out);
+            assert_eq!(value["ok"], true, "{value}");
+            assert!(value.get("fastCheck").is_none(), "{value}");
+        } else {
+            let stdout = stdout_text(&out);
+            let lines = nonempty_lines(&stdout);
+            assert_eq!(
+                lines.last().copied(),
+                Some("Verification passed"),
+                "{lines:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_verify_wording_pin_p8_python_clean_fast_json_keeps_ok_and_no_steps() {
+    let repo = wording_repo(&[
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/pkg/mod.py", "def value():\n    return 1\n"),
+    ]);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{value}"
+    );
+    assert_eq!(
+        value["executionAssurance"]["execution"], "no-steps",
+        "{value}"
+    );
+}
+
+#[test]
+fn cli_verify_wording_pin_p9_go_readme_only_change_exits_zero_with_no_steps() {
+    let mut files = wording_go_files().to_vec();
+    files.push(("README.md", "# fx\n"));
+    let repo = wording_repo(&files);
+    fs::write(repo.path().join("README.md"), "# fx\n\nchanged\n").unwrap();
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{value}"
+    );
+}
