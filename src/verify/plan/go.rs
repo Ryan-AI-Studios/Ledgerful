@@ -421,7 +421,8 @@ const FULL_DESCRIPTION: &str = "Test (go)";
 /// not starting with `.` or `_`), none of whose root-relative folders starts
 /// with `.` or `_` or is named `testdata` or `vendor`, and that is not inside a
 /// nested module. Fails toward planning: a reached cap, a walk error, a path
-/// outside the root and a non-UTF-8 folder name all return true.
+/// outside the root and a non-UTF-8 folder name (unless that folder is skipped
+/// by its leading `.` or `_`) all return true.
 pub(super) fn has_go_files(root: &Path) -> bool {
     has_go_files_within(root, MAX_WALK_ENTRIES)
 }
