@@ -1,0 +1,519 @@
+//! Node fast planner (0696): `node --test` on the test files of the changed
+//! `.js`, `.cjs` and `.mjs` files. Selection is by file name from the changed
+//! paths and the files on disk. It reads `package.json` once, to prove the
+//! project's `test` script is exactly `node --test`; it never reads any other
+//! file's content, never runs a package manager and never uses the test index.
+//! CI proves the planned commands and refusals, never node's execution.
+
+use super::VerificationStep;
+use super::deno::{
+    MAX_ARG_BYTES, has_only_normal_components, is_regular_file_within, list_text,
+    normalize_utf8_path,
+};
+use super::non_code::{is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path};
+use super::python::{FOREIGN_MARKERS, MANIFEST_NAMES, MARKERS, is_root_project_document};
+use crate::impact::packet::ImpactPacket;
+use crate::platform::repository::{DetectionEvidence, RepositoryProfile};
+use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::Path;
+
+const NODE_TEST_COMMAND: &str = "node --test";
+const TEST_TIMEOUT_SECS: u64 = DEFAULT_AUTO_TIMEOUT_SECS;
+const MAX_MANIFEST_BYTES: u64 = 1_048_576;
+const SCRIPT_EXTS: &[&str] = &["js", "cjs", "mjs"];
+const MANIFEST_BASE_NAMES: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
+const NODE_DOC_EXTS: &[&str] = &[
+    "md", "mdx", "rst", "adoc", "png", "jpg", "jpeg", "gif", "svg", "webp",
+];
+const REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
+
+/// True when the entry exists and is not a directory, or cannot be inspected
+/// for any reason other than being absent (the fail-closed rule of 0692).
+fn is_blocking_entry(repo_root: &Path, name: &str) -> bool {
+    match std::fs::symlink_metadata(repo_root.join(name)) {
+        Ok(meta) => !meta.file_type().is_dir(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Any Python marker, any foreign marker (Node owns none of them) or any
+/// manifest name of another ecosystem at the root keeps the repository
+/// unselected.
+fn has_blocking_entry(repo_root: &Path) -> bool {
+    let manifests = MANIFEST_NAMES
+        .iter()
+        .filter(|name| **name != "package.json");
+    MARKERS
+        .iter()
+        .chain(FOREIGN_MARKERS.iter())
+        .chain(manifests)
+        .any(|&name| is_blocking_entry(repo_root, name))
+}
+
+pub(super) fn is_node_only_project(profile: &RepositoryProfile, repo_root: &Path) -> bool {
+    (profile.node.is_some()
+        || profile
+            .evidence
+            .contains(&DetectionEvidence::FoundPackageJson))
+        && profile.rust.is_none()
+        && profile.deno.is_none()
+        && profile.evidence.iter().all(|item| {
+            matches!(
+                item,
+                DetectionEvidence::FoundPackageJson | DetectionEvidence::FoundLockfile(_)
+            )
+        })
+        && is_regular_file_within(repo_root, "package.json")
+        && !has_blocking_entry(repo_root)
+}
+
+enum NodePath {
+    Test(String),
+    Source(String),
+    Manifest(String),
+    CheapDocs,
+    Unowned(String),
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn directory_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn split_name(name: &str) -> Option<(&str, &str)> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty()).then_some((stem, ext))
+}
+
+/// The stem of a `.js`, `.cjs` or `.mjs` file name (lower-case extension).
+fn script_stem(name: &str) -> Option<&str> {
+    let (stem, ext) = split_name(name)?;
+    SCRIPT_EXTS.contains(&ext).then_some(stem)
+}
+
+/// Node's own naming for a test file (host-observed, 0696 spec D2): a stem
+/// `test`, `test-*`, `*.test`, `*-test` or `*_test`, or any file under a
+/// folder named exactly `test`.
+fn is_test_path(norm: &str, stem: &str) -> bool {
+    stem == "test"
+        || stem.starts_with("test-")
+        || stem.ends_with(".test")
+        || stem.ends_with("-test")
+        || stem.ends_with("_test")
+        || directory_of(norm)
+            .split('/')
+            .any(|segment| segment == "test")
+}
+
+fn classify_path(path: &Path) -> NodePath {
+    let Some(norm) = normalize_utf8_path(path) else {
+        return NodePath::Unowned(normalize_cheap_path(path));
+    };
+    if !has_only_normal_components(&norm) || norm.chars().any(char::is_control) {
+        return NodePath::Unowned(norm);
+    }
+    if is_packaging_or_bump_script(Path::new(&norm)) {
+        return NodePath::Unowned(norm);
+    }
+    if is_root_project_document(&norm) {
+        return NodePath::CheapDocs;
+    }
+    if norm
+        .split('/')
+        .any(|segment| segment == "node_modules" || segment.starts_with('.'))
+    {
+        return NodePath::Unowned(norm);
+    }
+    let name = file_name(&norm);
+    if MANIFEST_BASE_NAMES.contains(&name) {
+        return NodePath::Manifest(norm);
+    }
+    if let Some(stem) = script_stem(name) {
+        return if is_test_path(&norm, stem) {
+            NodePath::Test(norm)
+        } else {
+            NodePath::Source(norm)
+        };
+    }
+    let in_root = !norm.contains('/') && norm != "docs";
+    let is_doc_ext = split_name(name).is_some_and(|(_, ext)| NODE_DOC_EXTS.contains(&ext));
+    if is_non_code_cheap_path(Path::new(&norm)) && (in_root || is_doc_ext) {
+        return NodePath::CheapDocs;
+    }
+    NodePath::Unowned(norm)
+}
+
+struct Collected {
+    unowned: BTreeSet<String>,
+    manifests: BTreeSet<String>,
+    tests: BTreeSet<String>,
+    sources: BTreeSet<String>,
+}
+
+/// New paths select tests; an old path (rename source) is only checked for
+/// `Unowned` and `Manifest`.
+fn collect(packet: &ImpactPacket) -> Collected {
+    let mut collected = Collected {
+        unowned: BTreeSet::new(),
+        manifests: BTreeSet::new(),
+        tests: BTreeSet::new(),
+        sources: BTreeSet::new(),
+    };
+    for change in &packet.changes {
+        match classify_path(&change.path) {
+            NodePath::Test(norm) => {
+                collected.tests.insert(norm);
+            }
+            NodePath::Source(norm) => {
+                collected.sources.insert(norm);
+            }
+            NodePath::Manifest(norm) => {
+                collected.manifests.insert(norm);
+            }
+            NodePath::Unowned(norm) => {
+                collected.unowned.insert(norm);
+            }
+            NodePath::CheapDocs => {}
+        }
+        if let Some(old) = &change.old_path {
+            match classify_path(old) {
+                NodePath::Manifest(norm) => {
+                    collected.manifests.insert(norm);
+                }
+                NodePath::Unowned(norm) => {
+                    collected.unowned.insert(norm);
+                }
+                NodePath::Test(_) | NodePath::Source(_) | NodePath::CheapDocs => {}
+            }
+        }
+    }
+    collected
+}
+
+fn escape_control_chars(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch.is_control() {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+fn listed(names: &BTreeSet<String>) -> String {
+    let items: Vec<String> = names.iter().cloned().collect();
+    list_text(&items)
+}
+
+/// One path segment: starts with an ASCII letter, digit or `_`, holds only
+/// ASCII letters, digits, `.`, `_` and `-`, and no two dots in a row.
+fn is_safe_segment(segment: &str) -> bool {
+    segment
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric() || first == '_')
+        && segment
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        && !segment.contains("..")
+}
+
+fn is_safe_path(path: &str) -> bool {
+    path.split('/').all(is_safe_segment)
+}
+
+/// True when any folder on the path below the root (the file's own folder and
+/// every ancestor, the root excluded) has a `package.json` entry of any kind,
+/// or an entry that cannot be inspected.
+fn in_nested_package(repo_root: &Path, dir: &str) -> bool {
+    let mut prefix = String::new();
+    for segment in dir.split('/').filter(|segment| !segment.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        match std::fs::symlink_metadata(repo_root.join(format!("{prefix}/package.json"))) {
+            Ok(_) => return true,
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return true,
+            Err(_) => {}
+        }
+    }
+    false
+}
+
+/// Returns the checked path when every segment of `rel` below the root is a
+/// real directory (a symbolic link anywhere in the path is not), or `None`
+/// otherwise.
+fn real_directory(repo_root: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    let mut current = repo_root.to_path_buf();
+    for segment in rel.split('/').filter(|segment| !segment.is_empty()) {
+        current.push(segment);
+        if !current
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_dir())
+        {
+            return None;
+        }
+    }
+    Some(current)
+}
+
+/// The names of the regular files (not symbolic links) in a folder, from one
+/// complete listing. Any failure, including an `Err` item while iterating,
+/// is `None`. A regular file whose name is not UTF-8 is left out (it cannot
+/// equal a test name); nothing else is skipped.
+fn folder_files(repo_root: &Path, dir: &str) -> Option<BTreeSet<String>> {
+    let path = real_directory(repo_root, dir)?;
+    let entries = std::fs::read_dir(&path).ok()?;
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        if !kind.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            names.insert(name.to_string());
+        }
+    }
+    Some(names)
+}
+
+/// The twelve test names beside a source file: exact names, compared against a
+/// directory listing (never an existence check, which is case-insensitive on
+/// some file systems).
+fn sibling_names(stem: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for ext in SCRIPT_EXTS {
+        names.push(format!("{stem}.test.{ext}"));
+        names.push(format!("{stem}-test.{ext}"));
+        names.push(format!("{stem}_test.{ext}"));
+        names.push(format!("test-{stem}.{ext}"));
+    }
+    names
+}
+
+fn join_dir(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// The spelling of a folder in a refusal: `.` or `./<dir>`.
+fn folder_arg(dir: &str) -> String {
+    if dir.is_empty() {
+        ".".to_string()
+    } else {
+        format!("./{dir}")
+    }
+}
+
+struct ProjectScripts {
+    test: Option<String>,
+    lifecycle: bool,
+}
+
+/// Reads the root `package.json` once: a regular file of at most 1 MiB that is
+/// UTF-8 JSON holding an object. Any failure is `None`.
+fn read_project_scripts(repo_root: &Path) -> Option<ProjectScripts> {
+    if !is_regular_file_within(repo_root, "package.json") {
+        return None;
+    }
+    let file = std::fs::File::open(repo_root.join("package.json")).ok()?;
+    let mut buffer = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buffer)
+        .ok()?;
+    if buffer.len() as u64 > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(buffer).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let object = value.as_object()?;
+    let scripts = object.get("scripts").and_then(serde_json::Value::as_object);
+    let test = scripts
+        .and_then(|map| map.get("test"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let lifecycle =
+        scripts.is_some_and(|map| map.contains_key("pretest") || map.contains_key("posttest"));
+    Some(ProjectScripts { test, lifecycle })
+}
+
+pub(super) fn plan_fast_steps(
+    packet: &ImpactPacket,
+    repo_root: &Path,
+) -> Result<Vec<VerificationStep>, String> {
+    let Some(project) = read_project_scripts(repo_root) else {
+        return Err(format!(
+            "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change; {REMEDY}"
+        ));
+    };
+    let mut control: BTreeSet<String> = BTreeSet::new();
+    for change in &packet.changes {
+        for path in std::iter::once(&change.path).chain(change.old_path.iter()) {
+            let norm = normalize_cheap_path(path.as_path());
+            if norm.chars().any(char::is_control) {
+                control.insert(norm);
+            }
+        }
+    }
+    if !control.is_empty() {
+        let escaped: Vec<String> = control
+            .iter()
+            .map(String::as_str)
+            .map(escape_control_chars)
+            .collect();
+        let list = list_text(&escaped);
+        return Err(format!(
+            "changed path(s) contain control characters: {list}; {REMEDY}"
+        ));
+    }
+    if project.test.as_deref().map(str::trim) != Some(NODE_TEST_COMMAND) {
+        return Err(format!(
+            "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, so fast scope cannot tell which test files cover a change; {REMEDY}"
+        ));
+    }
+    if project.lifecycle {
+        return Err(format!(
+            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test` run would skip; {REMEDY}"
+        ));
+    }
+    let collected = collect(packet);
+    if !collected.unowned.is_empty() {
+        let list = listed(&collected.unowned);
+        return Err(format!(
+            "changed path(s) outside what fast scope covers on a Node project: {list}; {REMEDY}"
+        ));
+    }
+    if !collected.manifests.is_empty() {
+        let list = listed(&collected.manifests);
+        return Err(format!(
+            "changed package manifest or lockfile(s) that can change which tests run or what they load, which fast scope cannot judge: {list}; {REMEDY}"
+        ));
+    }
+    let special: BTreeSet<String> = collected
+        .tests
+        .iter()
+        .chain(collected.sources.iter())
+        .filter(|path| !is_safe_path(path.as_str()))
+        .cloned()
+        .collect();
+    if !special.is_empty() {
+        let list = listed(&special);
+        return Err(format!(
+            "changed Node path(s) contain characters that node or the command line may treat specially: {list}; {REMEDY}"
+        ));
+    }
+    let nested: BTreeSet<String> = collected
+        .tests
+        .iter()
+        .chain(collected.sources.iter())
+        .filter(|path| in_nested_package(repo_root, directory_of(path.as_str())))
+        .cloned()
+        .collect();
+    if !nested.is_empty() {
+        let list = listed(&nested);
+        return Err(format!(
+            "changed Node file(s) in or below a folder that has its own package.json entry (a nested package; a symbolic link or an entry that cannot be inspected counts too), which fast scope does not plan: {list}; {REMEDY}"
+        ));
+    }
+    let dirs: BTreeSet<String> = collected
+        .sources
+        .iter()
+        .map(|path| directory_of(path.as_str()).to_string())
+        .collect();
+    let mut listings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut unreadable: BTreeSet<String> = BTreeSet::new();
+    for dir in &dirs {
+        match folder_files(repo_root, dir) {
+            Some(names) => {
+                listings.insert(dir.clone(), names);
+            }
+            None => {
+                unreadable.insert(folder_arg(dir));
+            }
+        }
+    }
+    if !unreadable.is_empty() {
+        let list = listed(&unreadable);
+        return Err(format!(
+            "changed Node folder(s) not found or not readable on disk: {list}; {REMEDY}"
+        ));
+    }
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    selected.extend(
+        collected
+            .tests
+            .iter()
+            .filter(|path| is_regular_file_within(repo_root, path.as_str()))
+            .cloned(),
+    );
+    let mut without_tests: BTreeSet<String> = BTreeSet::new();
+    for source in &collected.sources {
+        let dir = directory_of(source.as_str());
+        let Some(names) = listings.get(dir) else {
+            continue;
+        };
+        let Some(stem) = script_stem(file_name(source.as_str())) else {
+            continue;
+        };
+        let found: Vec<String> = sibling_names(stem)
+            .into_iter()
+            .filter(|name| names.contains(name))
+            .collect();
+        if found.is_empty() {
+            without_tests.insert(source.clone());
+        }
+        for name in found {
+            selected.insert(join_dir(dir, name.as_str()));
+        }
+    }
+    if !without_tests.is_empty() {
+        let list = listed(&without_tests);
+        return Err(format!(
+            "no test file found beside changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder): {list}; {REMEDY}"
+        ));
+    }
+    let args: Vec<&str> = selected.iter().map(String::as_str).collect();
+    let joined = args.join(" ");
+    let count = args.len();
+    let bytes = joined.len();
+    if bytes > MAX_ARG_BYTES {
+        return Err(format!(
+            "too many test files to pass on one command line ({count} files, {bytes} bytes of arguments, limit {MAX_ARG_BYTES}); {REMEDY}"
+        ));
+    }
+    if args.is_empty() {
+        return Err(format!(
+            "no Node source or test file to run among the changed paths; {REMEDY}"
+        ));
+    }
+    let mut step = VerificationStep {
+        command: format!("{NODE_TEST_COMMAND} {joined}"),
+        timeout_secs: TEST_TIMEOUT_SECS,
+        description: format!("Scoped: node --test on {count} file(s)"),
+        shell: false,
+        budget_source: None,
+    };
+    crate::verify::runner::stamp_auto_budget(&mut step, None);
+    Ok(vec![step])
+}
