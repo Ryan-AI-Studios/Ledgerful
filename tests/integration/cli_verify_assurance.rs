@@ -3074,3 +3074,501 @@ fn cli_verify_wording_pin_p9_go_readme_only_change_exits_zero_with_no_steps() {
         "{value}"
     );
 }
+
+const WORDING_NO_CHANGES_LINE: &str = "No checks ran: the fast check found no uncommitted changes that it examines. Committed changes are not checked.";
+const WORDING_IGNORED_LINE: &str = "No checks ran: the changed files the fast check found are all in locations it does not examine (the watch ignore list or an exempt directory).";
+const WORDING_README_LINE: &str =
+    "Not checked: README.md (documents or images; no test or lint step covers them).";
+
+/// Write an interceptor named `name` that logs its arguments to `log`, then
+/// exits 0 (`sleep_seconds == 0`) or sleeps that long. Same technique as
+/// `write_cargo_shims`: a POSIX script on Unix; on Windows the same logic is
+/// compiled with `rustc` to `<name>.exe` and copied to an extensionless `<name>`.
+fn write_tool_shim(bin_dir: &Path, name: &str, log: &Path, sleep_seconds: u64) {
+    fs::create_dir_all(bin_dir).expect("shim dir");
+    let posix_log = log.display().to_string().replace('\\', "/");
+    let pause = if sleep_seconds == 0 {
+        "exit 0".to_string()
+    } else {
+        format!("exec sleep {sleep_seconds}")
+    };
+    let script = format!("#!/bin/sh\necho \"$@\" >> \"{posix_log}\"\n{pause}\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script_path = bin_dir.join(name);
+        fs::write(&script_path, &script).expect("tool script");
+        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod");
+    }
+    #[cfg(windows)]
+    {
+        let _ = script;
+        let shim_rs = bin_dir.join(format!("{name}_shim.rs"));
+        let source = r#"use std::env;
+use std::fs::OpenOptions;
+use std::io::Write;
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Ok(path) = env::var("ASSURANCE_SHIM_LOG") {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{}", args.join(" "));
+        }
+    }
+    let seconds: u64 = SLEEP_SECONDS_TOKEN;
+    if seconds > 0 {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+    }
+    std::process::exit(0);
+}
+"#
+        .replace("SLEEP_SECONDS_TOKEN", &sleep_seconds.to_string());
+        fs::write(&shim_rs, source).expect("shim source");
+        let exe = bin_dir.join(format!("{name}.exe"));
+        let status = Command::new("rustc")
+            .arg(&shim_rs)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .expect("rustc");
+        assert!(status.success(), "rustc {name} shim");
+        fs::copy(&exe, bin_dir.join(name)).expect("extensionless pe");
+    }
+}
+
+/// A committed Go fixture whose `a/a.go` is modified (and `README.md` too when
+/// `with_readme`), plus a directory holding a succeeding `go` interceptor.
+fn wording_go_changed_repo(with_readme: bool) -> (tempfile::TempDir, tempfile::TempDir) {
+    let mut files = wording_go_files().to_vec();
+    if with_readme {
+        files.push(("README.md", "# fx\n"));
+    }
+    let repo = wording_repo(&files);
+    fs::write(
+        repo.path().join("a/a.go"),
+        "package x\n\nfunc answer() int { return 1 }\n",
+    )
+    .unwrap();
+    if with_readme {
+        fs::write(repo.path().join("README.md"), "# fx\n\nchanged\n").unwrap();
+    }
+    let shim = tempdir().unwrap();
+    let log = shim.path().join("cargo-invocations.log");
+    write_tool_shim(shim.path(), "go", &log, 0);
+    (repo, shim)
+}
+
+/// A committed Deno fixture whose `src/app.ts` is modified, plus a directory
+/// holding a `deno` interceptor that sleeps instead of succeeding.
+fn wording_deno_sleeping_repo() -> (tempfile::TempDir, tempfile::TempDir) {
+    let tmp = tempdir().unwrap();
+    setup_git_repo(tmp.path());
+    write_deno_cli_fixture(tmp.path(), &["src/app.ts", "src/app_test.ts"]);
+    git_add_and_commit(tmp.path(), "init");
+    fs::write(tmp.path().join("src/app.ts"), "export const a = 2;\n").unwrap();
+    let shim = tempdir().unwrap();
+    let log = shim.path().join("cargo-invocations.log");
+    write_tool_shim(shim.path(), "deno", &log, 30);
+    (tmp, shim)
+}
+
+fn line_index(lines: &[&str], wanted: &str) -> Option<usize> {
+    lines.iter().position(|line| *line == wanted)
+}
+
+// Push 2: red probes. Each fails on the base for the wording assertion named in
+// the comment above its first wording assertion, and passes after the change.
+
+#[test]
+fn cli_verify_wording_probe_b1_python_clean_tree_says_no_checks_ran() {
+    let repo = wording_repo(&[
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/pkg/mod.py", "def value():\n    return 1\n"),
+    ]);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        line_index(&lines, WORDING_NO_CHANGES_LINE).is_some(),
+        "{lines:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+}
+
+#[test]
+fn cli_verify_wording_probe_b2_go_clean_tree_json_says_coverage_none() {
+    let repo = wording_repo(&wording_go_files());
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["fastCheck"]["coverage"], "none", "{value}");
+    assert_eq!(
+        value["fastCheck"]["reason"], "no-examined-changes",
+        "{value}"
+    );
+}
+
+#[test]
+fn cli_verify_wording_probe_b3_deno_readme_only_change_says_documents_only() {
+    let tmp = tempdir().unwrap();
+    setup_git_repo(tmp.path());
+    write_deno_cli_fixture(tmp.path(), &["src/app.ts", "src/app_test.ts"]);
+    fs::write(tmp.path().join("README.md"), "# fx\n").unwrap();
+    git_add_and_commit(tmp.path(), "init");
+    fs::write(tmp.path().join("README.md"), "# fx\n\nchanged\n").unwrap();
+    let out = spawn_verify(tmp.path(), &["verify", "--scope", "fast"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    let expected = "No checks ran: the changes the fast check examines are documents or images (README.md). It has no check for them.";
+    assert!(line_index(&lines, expected).is_some(), "{lines:?}");
+    assert_no_exact_pass_line(&stdout);
+}
+
+#[test]
+fn cli_verify_wording_probe_b4_python_docs_only_change_json_lists_the_document() {
+    let repo = wording_repo(&[
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/pkg/mod.py", "def value():\n    return 1\n"),
+        ("docs/guide.md", "# guide\n"),
+    ]);
+    fs::write(repo.path().join("docs/guide.md"), "# guide\n\nchanged\n").unwrap();
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["fastCheck"]["coverage"], "none", "{value}");
+    assert_eq!(value["fastCheck"]["reason"], "documents-only", "{value}");
+    assert_eq!(
+        value["fastCheck"]["uncheckedPaths"],
+        serde_json::json!(["docs/guide.md"]),
+        "{value}"
+    );
+}
+
+#[test]
+fn cli_verify_wording_probe_b5_python_lone_node_modules_file_says_ignored_paths_only() {
+    let repo = wording_repo(&[
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/pkg/mod.py", "def value():\n    return 1\n"),
+    ]);
+    fs::create_dir_all(repo.path().join("node_modules")).unwrap();
+    fs::write(
+        repo.path().join("node_modules/x.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        line_index(&lines, WORDING_IGNORED_LINE).is_some(),
+        "{lines:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+}
+
+#[test]
+fn cli_verify_wording_probe_b6_python_full_fallback_whitespace_only_says_so() {
+    let repo = wording_repo(&[
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/pkg/mod.py", "def value():\n    return 1\n"),
+    ]);
+    fs::write(
+        repo.path().join("src/pkg/mod.py"),
+        "def value():\n    return 2\n",
+    )
+    .unwrap();
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--allow-full-fallback"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    let expected = "Only whitespace checks ran and passed (git diff --cached --check; git diff --check). No Python tests were planned";
+    assert!(
+        lines.iter().any(|line| line.starts_with(expected)),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.starts_with("Verification passed")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn cli_verify_wording_probe_b7_python_clean_tree_dry_run_json_says_coverage_none() {
+    let repo = wording_repo(&[
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/pkg/mod.py", "def value():\n    return 1\n"),
+    ]);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["fastCheck"]["coverage"], "none", "{value}");
+    assert_eq!(value["fastCheck"]["state"], "planned", "{value}");
+}
+
+#[test]
+fn cli_verify_wording_probe_b8_python_clean_tree_verbose_says_no_checks_ran() {
+    let repo = wording_repo(&[
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/pkg/mod.py", "def value():\n    return 1\n"),
+    ]);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--verbose"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        lines.iter().any(|line| line.starts_with("No checks ran:")),
+        "{lines:?}"
+    );
+    assert!(!stdout.contains("SUCCESS Verification passed"), "{stdout}");
+}
+
+#[test]
+fn cli_verify_wording_probe_b9_deno_wins_the_tie_with_a_python_marker() {
+    let repo = wording_repo(&[
+        ("deno.json", "{}\n"),
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/app.ts", "export const a = 1;\n"),
+    ]);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["fastCheck"]["language"], "deno", "{value}");
+    assert_eq!(value["fastCheck"]["coverage"], "none", "{value}");
+}
+
+// L1 to L4: a real planner step runs through a `go` interceptor first on PATH.
+
+#[test]
+fn cli_verify_wording_probe_l1_go_checks_ran_quiet_names_the_check() {
+    let (repo, shim) = wording_go_changed_repo(false);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim.path()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    assert!(
+        log.contains("test ./a"),
+        "the interceptor did not run: {log:?}"
+    );
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line
+                .starts_with("Verification passed: 1 check ran and succeeded (go test ./a")),
+        "{lines:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+}
+
+#[test]
+fn cli_verify_wording_probe_l2_go_checks_ran_quiet_lists_the_unchecked_readme() {
+    let (repo, shim) = wording_go_changed_repo(true);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim.path()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    assert!(
+        log.contains("test ./a"),
+        "the interceptor did not run: {log:?}"
+    );
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    let pass = lines
+        .iter()
+        .position(|line| {
+            line.starts_with("Verification passed: 1 check ran and succeeded (go test ./a")
+        })
+        .unwrap_or_else(|| panic!("no pass line: {lines:?}"));
+    assert_eq!(
+        line_index(&lines, WORDING_README_LINE),
+        Some(pass + 1),
+        "{lines:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+}
+
+#[test]
+fn cli_verify_wording_probe_l3_go_checks_ran_json_names_the_check() {
+    let (repo, shim) = wording_go_changed_repo(false);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--json"],
+        Some(shim.path()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    assert!(
+        log.contains("test ./a"),
+        "the interceptor did not run: {log:?}"
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    let fast = &value["fastCheck"];
+    assert_eq!(fast["language"], "go", "{value}");
+    assert_eq!(fast["coverage"], "checks", "{value}");
+    assert_eq!(fast["state"], "ran", "{value}");
+    assert_eq!(fast["checkCount"], 1, "{value}");
+    assert_eq!(fast["checksRan"][0]["command"], "go test ./a", "{value}");
+}
+
+#[test]
+fn cli_verify_wording_probe_l4_go_checks_ran_verbose_keeps_step_lines_and_lists_the_readme() {
+    let (repo, shim) = wording_go_changed_repo(true);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--verbose"],
+        Some(shim.path()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    assert!(
+        log.contains("test ./a"),
+        "the interceptor did not run: {log:?}"
+    );
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        stdout.contains("Verification passed for: go test ./a"),
+        "{stdout}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.starts_with("Verification passed:")),
+        "{lines:?}"
+    );
+    assert!(
+        line_index(&lines, WORDING_README_LINE).is_some(),
+        "{lines:?}"
+    );
+}
+
+// L5 and L6: a `deno` interceptor that sleeps, with `--timeout 1`.
+
+#[test]
+fn cli_verify_wording_probe_l5_deno_timeout_quiet_names_the_checks_never_started() {
+    let (repo, shim) = wording_deno_sleeping_repo();
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--timeout", "1"],
+        Some(shim.path()),
+    );
+    let stderr = stderr_text(&out);
+    assert!(
+        stderr.contains("Step timed out after"),
+        "no timeout: {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(1), "stdout={}", stdout_text(&out));
+    assert!(stderr.contains("Verification failed"), "{stderr}");
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        lines.iter().any(|line| {
+            line.starts_with("Not run: deno lint ")
+                && line.ends_with("(stopped after the timed-out check).")
+        }),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.starts_with("Verification passed")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn cli_verify_wording_probe_l6_deno_timeout_json_is_incomplete_and_lists_the_unrun_checks() {
+    let (repo, shim) = wording_deno_sleeping_repo();
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--timeout", "1", "--json"],
+        Some(shim.path()),
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["steps"][0]["exitCode"], 124, "{value}");
+    assert!(
+        value["steps"][0]["command"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("deno fmt --check"),
+        "{value}"
+    );
+    let fast = &value["fastCheck"];
+    assert_eq!(fast["coverage"], "incomplete", "{value}");
+    assert_eq!(
+        fast["checksRan"].as_array().expect("checksRan").len(),
+        1,
+        "{value}"
+    );
+    let not_run = fast["checksNotRun"].as_array().expect("checksNotRun");
+    assert_eq!(not_run.len(), 2, "{value}");
+    assert!(
+        not_run[0]["command"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("deno lint"),
+        "{value}"
+    );
+    assert!(
+        not_run[1]["command"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("deno test --cached-only"),
+        "{value}"
+    );
+}
