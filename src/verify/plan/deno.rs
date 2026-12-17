@@ -185,6 +185,12 @@ pub(super) fn only_cheap_docs(packet: &ImpactPacket) -> bool {
         })
 }
 
+/// 0698: true when this planner takes `path` as a document or image. It only
+/// words the result of a run; it plans nothing.
+pub(super) fn is_cheap_document(path: &Path) -> bool {
+    matches!(classify_path(path), DenoPath::CheapDocs)
+}
+
 struct Script {
     path: String,
     present: bool,

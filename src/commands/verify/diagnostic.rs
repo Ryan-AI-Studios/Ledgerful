@@ -6,7 +6,7 @@
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 
-use super::dto::VERIFY_JSON_SCHEMA_VERSION;
+use super::dto::{FastCheckJson, VERIFY_JSON_SCHEMA_VERSION};
 use crate::verify::assurance::ExecutionAssuranceJson;
 use crate::verify::selection_evidence::SelectionEvidenceJson;
 
@@ -57,6 +57,10 @@ pub struct VerifyDryRunJson {
     /// Planned selection evidence (0600). Absent on legacy dry-run payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_evidence: Option<SelectionEvidenceJson>,
+    /// What a Deno, Python or Go fast run would cover (0698). Absent on every
+    /// other run and on legacy payloads. schemaVersion stays 1.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "fastCheck")]
+    pub fast_check: Option<FastCheckJson>,
 }
 
 impl VerifyDryRunJson {
@@ -478,6 +482,7 @@ mod diagnostic_dto_tests {
             }],
             execution_assurance: None,
             selection_evidence: None,
+            fast_check: None,
         };
         let json = payload.to_json_string().unwrap();
         assert!(json.contains("\"kind\": \"verifyDryRun\""));
@@ -518,6 +523,7 @@ mod diagnostic_dto_tests {
             steps: vec![],
             execution_assurance: None,
             selection_evidence: None,
+            fast_check: None,
         };
         let json = payload.to_json_string().unwrap();
         assert!(json.contains("\"gitAvailable\": false"));
@@ -571,6 +577,7 @@ mod diagnostic_dto_tests {
             steps: vec![],
             execution_assurance: None,
             selection_evidence: None,
+            fast_check: None,
         };
         let absent = payload.to_json_string().unwrap();
         assert!(!absent.contains("selectionEvidence"), "{absent}");
@@ -585,6 +592,47 @@ mod diagnostic_dto_tests {
         assert_eq!(value["selectionEvidence"]["schemaVersion"], 1);
         assert_eq!(value["selectionEvidence"]["steps"][0]["state"], "planned");
         assert_eq!(value["selectionEvidence"]["prediction"]["state"], "skipped");
+        assert_eq!(present, payload.to_json_string().unwrap());
+    }
+
+    #[test]
+    fn fast_check_dry_run_json_is_absent_by_default_and_additive() {
+        let mut payload = VerifyDryRunJson {
+            schema_version: diagnostic_schema_version(),
+            kind: verify_dry_run_kind(),
+            scope_requested: "fast".into(),
+            scope_executed: "fast".into(),
+            fallback_reason: None,
+            refused: false,
+            executed: false,
+            git_available: true,
+            clean_tree: Some(true),
+            prediction_skipped: true,
+            prediction_skip_reason: Some("cleanTree".into()),
+            matched_steps: None,
+            dataset_keys: None,
+            steps: vec![],
+            execution_assurance: None,
+            selection_evidence: None,
+            fast_check: None,
+        };
+        let absent = payload.to_json_string().unwrap();
+        assert!(!absent.contains("fastCheck"), "{absent}");
+        let legacy: VerifyDryRunJson = serde_json::from_str(&absent).unwrap();
+        assert!(legacy.fast_check.is_none());
+
+        payload.fast_check = Some(
+            serde_json::from_str(
+                r#"{"language":"python","coverage":"none","reason":"no-examined-changes","state":"planned","checkCount":0}"#,
+            )
+            .unwrap(),
+        );
+        let present = payload.to_json_string().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&present).unwrap();
+        assert_eq!(value["kind"], "verifyDryRun");
+        assert!(value.get("ok").is_none(), "dry-run has no ok: {present}");
+        assert_eq!(value["fastCheck"]["coverage"], "none");
+        assert_eq!(value["fastCheck"]["state"], "planned");
         assert_eq!(present, payload.to_json_string().unwrap());
     }
 

@@ -3,7 +3,7 @@ use super::super::diagnostic::{
 };
 use super::super::dto::VerifyCliJson;
 use super::capture_ack::{CaptureAck, root_json};
-use super::{SelectionInvocation, WorkingTreeMaterial, execution_assurance_for};
+use super::{SelectionInvocation, WorkingTreeMaterial, execution_assurance_for, fast_outcome};
 use crate::change_evidence::attempt_projection::{
     AttemptKind, LIMITATION_CODES, Label, OMISSION_CODES, PAYLOAD_CAP, Prediction, Projection,
     Sample, Scope, Step, closed_codes, payload_digest,
@@ -140,8 +140,11 @@ pub(super) fn executed_json(
         false,
         report.prediction_warnings.len(),
     );
-    let root = VerifyCliJson::from_report(report, selection.scope, matched_steps, assurance)
+    let mut root = VerifyCliJson::from_report(report, selection.scope, matched_steps, assurance)
         .with_selection_evidence(source);
+    if let Some(outcome) = selection.fast_check {
+        root = root.with_fast_check(fast_outcome::executed_json(outcome, report));
+    }
     offer_capture(capture, CaptureRoot::Executed(&root, execution));
     root
 }
@@ -245,6 +248,7 @@ pub(super) fn emit_verify_dry_run_json(
         steps: planned,
         execution_assurance: Some(assurance.clone()),
         selection_evidence: Some(selection.build(steps, &[], plan, true, warning_count)),
+        fast_check: selection.fast_check.map(fast_outcome::planned_json),
     };
     offer_capture(capture, CaptureRoot::Preview(&payload));
     if json {
