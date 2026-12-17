@@ -69,7 +69,9 @@ impl FastEcosystem {
 }
 
 /// 0697: true when `--scope fast` has a Deno, Python or Go planner for this
-/// repository and no Rust project. The three variants are matched explicitly,
+/// repository, judged with `RustCrates::Absent`: a root Rust project (`profile.rust`)
+/// already selects Cargo, and the caller returns early when nested crates were
+/// found. The three variants are matched explicitly,
 /// so an ecosystem added later does not inherit the widening of the dirty gate.
 pub(crate) fn fast_planner_owns_repository(profile: &RepositoryProfile, repo_root: &Path) -> bool {
     matches!(
