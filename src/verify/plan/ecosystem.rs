@@ -67,3 +67,15 @@ impl FastEcosystem {
             .or_else(|| super::go::is_go_only_project(profile, repo_root).then_some(Self::Go))
     }
 }
+
+/// 0697: true when `--scope fast` has a Deno, Python or Go planner for this
+/// repository, judged with `RustCrates::Absent`: a root Rust project (`profile.rust`)
+/// already selects Cargo, and the caller returns early when nested crates were
+/// found. The three variants are matched explicitly,
+/// so an ecosystem added later does not inherit the widening of the dirty gate.
+pub(crate) fn fast_planner_owns_repository(profile: &RepositoryProfile, repo_root: &Path) -> bool {
+    matches!(
+        FastEcosystem::for_repository(profile, RustCrates::Absent, repo_root),
+        Some(FastEcosystem::Deno | FastEcosystem::Python | FastEcosystem::Go)
+    )
+}

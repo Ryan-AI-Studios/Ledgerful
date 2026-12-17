@@ -1498,46 +1498,6 @@ fn write_python_cli_fixture(root: &Path, files: &[(&str, &str)]) {
 }
 
 #[test]
-fn cli_verify_python_overlay_residual_setup_cfg_without_scanned_source_passes_with_no_steps() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    setup_git_repo(root);
-    write_python_cli_fixture(
-        root,
-        &[
-            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
-            ("setup.cfg", "[metadata]\nname = fx\n"),
-        ],
-    );
-    git_add_and_commit(root, "init");
-    fs::write(
-        root.join("setup.cfg"),
-        "[metadata]\nname = fx\nversion = 0.2\n",
-    )
-    .unwrap();
-
-    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
-    let stdout = stdout_text(&out);
-    let stderr = stderr_text(&out);
-    assert!(
-        out.status.success(),
-        "setup.cfg-only change on a Python repo must pass; stdout={stdout:?} stderr={stderr:?}"
-    );
-    let lines = nonempty_lines(&stdout);
-    assert!(
-        lines.len() >= 2,
-        "expected assurance then Verification passed: {lines:?}"
-    );
-    let last = lines[lines.len() - 1];
-    let before = lines[lines.len() - 2];
-    assert_eq!(last, "Verification passed", "{lines:?}");
-    assert!(
-        before.contains("no verification steps planned; nothing executed"),
-        "before the trailing pass line: {before:?}"
-    );
-}
-
-#[test]
 fn cli_verify_python_with_package_json_source_fast_keeps_0687_refusal() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -1574,8 +1534,309 @@ fn cli_verify_python_with_package_json_source_fast_keeps_0687_refusal() {
     assert!(steps.is_empty(), "{value}");
 }
 
+// ---- 0697: the live dirty gate and overlay hand the planner every changed path ----
+
+/// Run `verify --scope fast --dry-run --json` in `root`: the exit code and the one JSON object.
+fn live_dry_run_json(root: &Path) -> (Option<i32>, serde_json::Value) {
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    (out.status.code(), parse_json(&out))
+}
+
+/// Exit 0, not refused, no planned step.
+fn assert_live_zero_step_pass(root: &Path, case: &str) {
+    let (code, value) = live_dry_run_json(root);
+    assert_eq!(code, Some(0), "{case}: {value}");
+    assert_eq!(value["refused"], false, "{case}: {value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{case}: {value}"
+    );
+}
+
+/// The reason is checked first, then exit 1, refused, scopeExecuted "refused" and no planned step.
+fn assert_live_refusal(root: &Path, case: &str, expected: &str) {
+    let (code, value) = live_dry_run_json(root);
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains(expected),
+        "{case}: expected {expected:?} in the reason: {value}"
+    );
+    assert_eq!(code, Some(1), "{case}: {value}");
+    assert_eq!(value["refused"], true, "{case}: {value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{case}: {value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{case}: {value}"
+    );
+}
+
 #[test]
-fn cli_verify_python_live_lone_docs_and_rename_into_docs_zero_step_pass() {
+fn cli_verify_live_pin_node_config_only_repo_lone_gitignore_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n",
+            ),
+            (".gitignore", "bin\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
+
+    assert_live_zero_step_pass(root, "node_lone_gitignore");
+}
+
+#[test]
+fn cli_verify_live_pin_unmarked_repo_lone_gitignore_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(root, &[("README.md", "# fx\n"), (".gitignore", "bin\n")]);
+    git_add_and_commit(root, "init");
+    fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
+
+    assert_live_zero_step_pass(root, "unmarked_lone_gitignore");
+}
+
+#[test]
+fn cli_verify_live_pin_python_marker_with_package_json_lone_setup_cfg_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n",
+            ),
+            ("setup.cfg", "[metadata]\nname = fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("setup.cfg"),
+        "[metadata]\nname = fx\nversion = 0.2\n",
+    )
+    .unwrap();
+
+    assert_live_zero_step_pass(root, "mixed_python_marker_and_package_json");
+}
+
+#[test]
+fn cli_verify_live_pin_python_committed_setup_cfg_change_clean_tree_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("setup.cfg", "[metadata]\nname = fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("setup.cfg"),
+        "[metadata]\nname = fx\nversion = 0.2\n",
+    )
+    .unwrap();
+    git_add_and_commit(root, "change setup.cfg");
+
+    assert_live_zero_step_pass(root, "committed_setup_cfg_clean_tree");
+}
+
+#[test]
+fn cli_verify_live_pin_python_lone_node_modules_file_passes_zero_step() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(root, &[("pyproject.toml", "[project]\nname = \"fx\"\n")]);
+    git_add_and_commit(root, "init");
+    write_python_cli_fixture(root, &[("node_modules/pkg/x.txt", "x\n")]);
+
+    assert_live_zero_step_pass(root, "untracked_node_modules_file");
+}
+
+#[test]
+fn cli_verify_live_pin_deno_lone_deno_lock_with_scanned_source_refuses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_deno_cli_fixture(root, &["src/app.ts", "src/app_test.ts"]);
+    write_python_cli_fixture(root, &[("deno.lock", "{}\n")]);
+    git_add_and_commit(root, "init");
+    fs::write(root.join("deno.lock"), "{\"version\":\"4\"}\n").unwrap();
+
+    assert_live_refusal(
+        root,
+        "deno_lock_with_scanned_source",
+        "outside what fast scope covers on a Deno project: deno.lock",
+    );
+}
+
+#[test]
+fn cli_verify_live_pin_deno_lone_docs_markdown_zero_step_with_dry_run_json() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[("deno.json", "{}\n"), ("docs/guide.md", "# guide\n")],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("docs/guide.md"), "# guide\n\nchanged\n").unwrap();
+
+    assert_live_zero_step_pass(root, "deno_docs_markdown");
+}
+
+#[test]
+fn cli_verify_live_pin_python_lone_legacy_type_files_refuse_today_and_after() {
+    for path in ["Makefile", "Dockerfile", "scripts/build.sh"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+                (path, "original\n"),
+            ],
+        );
+        git_add_and_commit(root, "init");
+        fs::write(root.join(path), "changed\n").unwrap();
+
+        assert_live_refusal(
+            root,
+            path,
+            &format!("outside what fast scope covers on a Python project: {path}"),
+        );
+    }
+}
+
+#[test]
+fn cli_verify_live_pin_python_lone_license_and_docs_png_zero_step_pass() {
+    for path in ["LICENSE", "docs/logo.png"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+                ("LICENSE", "original\n"),
+                ("docs/logo.png", "original\n"),
+            ],
+        );
+        git_add_and_commit(root, "init");
+        fs::write(root.join(path), "changed\n").unwrap();
+
+        assert_live_zero_step_pass(root, path);
+    }
+}
+
+/// Like `assert_live_refusal`, but the reason must equal `expected` exactly.
+fn assert_live_refusal_exact(root: &Path, case: &str, expected: &str) {
+    let (code, value) = live_dry_run_json(root);
+    assert_eq!(value["fallbackReason"], expected, "{case}: {value}");
+    assert_eq!(code, Some(1), "{case}: {value}");
+    assert_eq!(value["refused"], true, "{case}: {value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{case}: {value}");
+    assert!(
+        value["steps"].as_array().expect("steps array").is_empty(),
+        "{case}: {value}"
+    );
+}
+
+#[test]
+fn cli_verify_deno_lone_deno_lock_without_scanned_source_refuses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(root, &[("deno.json", "{}\n"), ("deno.lock", "{}\n")]);
+    git_add_and_commit(root, "init");
+    fs::write(root.join("deno.lock"), "{\"version\":\"4\"}\n").unwrap();
+
+    assert_live_refusal(
+        root,
+        "deno_lock_without_scanned_source",
+        "outside what fast scope covers on a Deno project: deno.lock",
+    );
+}
+
+#[test]
+fn cli_verify_deno_lone_mts_without_scanned_source_refuses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_deno_cli_fixture(root, &["src/mod.mts"]);
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/mod.mts"), "export const a = 2;\n").unwrap();
+
+    assert_live_refusal(
+        root,
+        "mts_without_scanned_source",
+        "outside what fast scope covers on a Deno project: src/mod.mts",
+    );
+}
+
+#[test]
+fn cli_verify_python_lone_non_legacy_config_without_scanned_source_refuses() {
+    for case in [
+        "setup_cfg_modified",
+        "tox_ini_untracked",
+        "setup_cfg_deleted",
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+                ("setup.cfg", "[metadata]\nname = fx\n"),
+            ],
+        );
+        git_add_and_commit(root, "init");
+        let path = match case {
+            "setup_cfg_modified" => {
+                fs::write(
+                    root.join("setup.cfg"),
+                    "[metadata]\nname = fx\nversion = 0.2\n",
+                )
+                .unwrap();
+                "setup.cfg"
+            }
+            "tox_ini_untracked" => {
+                fs::write(root.join("tox.ini"), "[tox]\n").unwrap();
+                "tox.ini"
+            }
+            _ => {
+                crate::common::git_cmd(root, &["rm", "setup.cfg"]);
+                "setup.cfg"
+            }
+        };
+
+        assert_live_refusal(
+            root,
+            case,
+            &format!("outside what fast scope covers on a Python project: {path}"),
+        );
+    }
+}
+
+#[test]
+fn cli_verify_python_lone_non_legacy_docs_file_and_rename_into_docs_refuse() {
     let fixture = [
         ("pyproject.toml", "[project]\nname = \"fx\"\n"),
         ("src/pkg/mod.py", "def answer():\n    return 1\n"),
@@ -1592,9 +1853,10 @@ fn cli_verify_python_live_lone_docs_and_rename_into_docs_zero_step_pass() {
         setup_git_repo(root);
         write_python_cli_fixture(root, &fixture);
         git_add_and_commit(root, "init");
-        match case {
+        let path = match case {
             "make_bat" => {
                 fs::write(root.join("docs/make.bat"), "@echo off\necho changed\n").unwrap();
+                "docs/make.bat"
             }
             "requirements_docs" => {
                 fs::write(
@@ -1602,29 +1864,184 @@ fn cli_verify_python_live_lone_docs_and_rename_into_docs_zero_step_pass() {
                     "sphinx\nsphinx-rtd-theme\n",
                 )
                 .unwrap();
+                "docs/requirements-docs.txt"
             }
             _ => {
                 crate::common::git_cmd(root, &["mv", "src/pkg/mod.py", "docs/mod.txt"]);
+                "docs/mod.txt"
             }
-        }
-        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
-        let stdout = stdout_text(&out);
-        let stderr = stderr_text(&out);
-        assert!(
-            out.status.success(),
-            "{case}: non-material changes must pass; stdout={stdout:?} stderr={stderr:?}"
+        };
+
+        assert_live_refusal(
+            root,
+            case,
+            &format!("outside what fast scope covers on a Python project: {path}"),
         );
-        let lines = nonempty_lines(&stdout);
-        assert!(
-            lines.len() >= 2,
-            "{case}: expected assurance then Verification passed: {lines:?}"
+    }
+}
+
+#[test]
+fn cli_verify_python_rename_to_pyi_without_scanned_source_refuses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("src/pkg/mod.py", "def answer():\n    return 1\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    crate::common::git_cmd(root, &["mv", "src/pkg/mod.py", "src/pkg/mod.pyi"]);
+
+    assert_live_refusal(
+        root,
+        "rename_to_pyi",
+        "outside what fast scope covers on a Python project: src/pkg/mod.pyi",
+    );
+}
+
+#[test]
+fn cli_verify_go_lone_go_work_without_scanned_source_refuses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("go.mod", "module fx\n\ngo 1.22\n"),
+            ("go.work", "go 1.22\n"),
+            ("README.md", "# fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("go.work"), "go 1.22\n\nuse .\n").unwrap();
+
+    assert_live_refusal_exact(
+        root,
+        "go_work_without_scanned_source",
+        "fast scope unavailable \u{2014} changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: go.work; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+    );
+}
+
+#[test]
+fn cli_verify_go_lone_docs_file_and_rename_into_docs_refuse() {
+    for case in ["docs_notes", "rename"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("go.mod", "module fx\n\ngo 1.22\n"),
+                ("a/a.go", "package x\n"),
+                ("a/a_test.go", "package x\n"),
+                ("docs/notes.txt", "notes\n"),
+            ],
         );
-        let last = lines[lines.len() - 1];
-        let before = lines[lines.len() - 2];
-        assert_eq!(last, "Verification passed", "{case}: {lines:?}");
-        assert!(
-            before.contains("no verification steps planned; nothing executed"),
-            "{case}: before the trailing pass line: {before:?}"
+        git_add_and_commit(root, "init");
+        let path = match case {
+            "docs_notes" => {
+                fs::write(root.join("docs/notes.txt"), "notes changed\n").unwrap();
+                "docs/notes.txt"
+            }
+            _ => {
+                crate::common::git_cmd(root, &["mv", "a/a.go", "docs/a.txt"]);
+                "docs/a.txt"
+            }
+        };
+
+        assert_live_refusal_exact(
+            root,
+            case,
+            &format!(
+                "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Go project: {path}; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)"
+            ),
+        );
+    }
+}
+
+#[test]
+fn cli_verify_python_config_pair_without_scanned_source_lists_both_paths() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("setup.cfg", "[metadata]\nname = fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"fx\"\nversion = \"0.2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("setup.cfg"),
+        "[metadata]\nname = fx\nversion = 0.2\n",
+    )
+    .unwrap();
+
+    assert_live_refusal(root, "config_pair", "pyproject.toml, setup.cfg");
+}
+
+#[test]
+fn cli_verify_deno_with_python_marker_lone_setup_cfg_without_scanned_source_refuses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("deno.json", "{}\n"),
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            ("setup.cfg", "[metadata]\nname = fx\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("setup.cfg"),
+        "[metadata]\nname = fx\nversion = 0.2\n",
+    )
+    .unwrap();
+
+    assert_live_refusal(
+        root,
+        "deno_wins_over_python_marker",
+        "outside what fast scope covers on a Deno project: setup.cfg",
+    );
+}
+
+#[test]
+fn cli_verify_python_lone_non_document_files_without_scanned_source_refuse() {
+    let cases = [
+        ("root_notes_txt", "notes.txt"),
+        ("assets_logo_png", "assets/logo.png"),
+        ("editorconfig", ".editorconfig"),
+        ("extensionless_in_subfolder", "bin/run"),
+    ];
+    for (case, path) in cases {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+                (path, "original\n"),
+            ],
+        );
+        git_add_and_commit(root, "init");
+        fs::write(root.join(path), "changed\n").unwrap();
+
+        assert_live_refusal(
+            root,
+            case,
+            &format!("outside what fast scope covers on a Python project: {path}"),
         );
     }
 }
@@ -1991,66 +2408,6 @@ fn cli_verify_go_full_pin_configured_steps_replace_plan() {
     for step in steps {
         let command = step["command"].as_str().unwrap_or("");
         assert!(!command.contains("go"), "{value}");
-    }
-}
-
-#[test]
-fn cli_verify_go_live_pin_overlay_residuals_zero_step_pass() {
-    for case in ["docs_notes", "rename", "go_work_without_source"] {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        setup_git_repo(root);
-        let fixture: &[(&str, &str)] = match case {
-            "docs_notes" | "rename" => &[
-                ("go.mod", "module fx\n\ngo 1.22\n"),
-                ("a/a.go", "package x\n"),
-                ("a/a_test.go", "package x\n"),
-                ("docs/notes.txt", "notes\n"),
-            ],
-            _ => &[
-                ("go.mod", "module fx\n\ngo 1.22\n"),
-                ("go.work", "go 1.22\n"),
-                ("README.md", "# fx\n"),
-            ],
-        };
-        write_python_cli_fixture(root, fixture);
-        git_add_and_commit(root, "init");
-        match case {
-            "docs_notes" => {
-                fs::write(root.join("docs/notes.txt"), "notes changed\n").unwrap();
-            }
-            "rename" => {
-                crate::common::git_cmd(root, &["mv", "a/a.go", "docs/a.txt"]);
-            }
-            _ => {
-                fs::write(root.join("go.work"), "go 1.22\n\nuse .\n").unwrap();
-            }
-        }
-        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
-        let stdout = stdout_text(&out);
-        let stderr = stderr_text(&out);
-        assert!(
-            out.status.success(),
-            "{case}: zero-step change must pass; stdout={stdout:?} stderr={stderr:?}"
-        );
-        assert!(
-            !stdout.contains("refus"),
-            "{case}: must not refuse; stdout={stdout:?} stderr={stderr:?}"
-        );
-        if case != "go_work_without_source" {
-            let lines = nonempty_lines(&stdout);
-            assert!(
-                lines.len() >= 2,
-                "{case}: expected assurance then Verification passed: {lines:?}"
-            );
-            let last = lines[lines.len() - 1];
-            let before = lines[lines.len() - 2];
-            assert_eq!(last, "Verification passed", "{case}: {lines:?}");
-            assert!(
-                before.contains("no verification steps planned; nothing executed"),
-                "{case}: before the trailing pass line: {before:?}"
-            );
-        }
     }
 }
 
