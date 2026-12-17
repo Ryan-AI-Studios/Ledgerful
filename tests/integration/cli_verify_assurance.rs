@@ -1498,46 +1498,6 @@ fn write_python_cli_fixture(root: &Path, files: &[(&str, &str)]) {
 }
 
 #[test]
-fn cli_verify_python_overlay_residual_setup_cfg_without_scanned_source_passes_with_no_steps() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    setup_git_repo(root);
-    write_python_cli_fixture(
-        root,
-        &[
-            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
-            ("setup.cfg", "[metadata]\nname = fx\n"),
-        ],
-    );
-    git_add_and_commit(root, "init");
-    fs::write(
-        root.join("setup.cfg"),
-        "[metadata]\nname = fx\nversion = 0.2\n",
-    )
-    .unwrap();
-
-    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
-    let stdout = stdout_text(&out);
-    let stderr = stderr_text(&out);
-    assert!(
-        out.status.success(),
-        "setup.cfg-only change on a Python repo must pass; stdout={stdout:?} stderr={stderr:?}"
-    );
-    let lines = nonempty_lines(&stdout);
-    assert!(
-        lines.len() >= 2,
-        "expected assurance then Verification passed: {lines:?}"
-    );
-    let last = lines[lines.len() - 1];
-    let before = lines[lines.len() - 2];
-    assert_eq!(last, "Verification passed", "{lines:?}");
-    assert!(
-        before.contains("no verification steps planned; nothing executed"),
-        "before the trailing pass line: {before:?}"
-    );
-}
-
-#[test]
 fn cli_verify_python_with_package_json_source_fast_keeps_0687_refusal() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -2087,61 +2047,6 @@ fn cli_verify_python_lone_non_document_files_without_scanned_source_refuse() {
 }
 
 #[test]
-fn cli_verify_python_live_lone_docs_and_rename_into_docs_zero_step_pass() {
-    let fixture = [
-        ("pyproject.toml", "[project]\nname = \"fx\"\n"),
-        ("src/pkg/mod.py", "def answer():\n    return 1\n"),
-        (
-            "src/pkg/test_mod.py",
-            "def test_answer():\n    assert True\n",
-        ),
-        ("docs/make.bat", "@echo off\n"),
-        ("docs/requirements-docs.txt", "sphinx\n"),
-    ];
-    for case in ["make_bat", "requirements_docs", "rename"] {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        setup_git_repo(root);
-        write_python_cli_fixture(root, &fixture);
-        git_add_and_commit(root, "init");
-        match case {
-            "make_bat" => {
-                fs::write(root.join("docs/make.bat"), "@echo off\necho changed\n").unwrap();
-            }
-            "requirements_docs" => {
-                fs::write(
-                    root.join("docs/requirements-docs.txt"),
-                    "sphinx\nsphinx-rtd-theme\n",
-                )
-                .unwrap();
-            }
-            _ => {
-                crate::common::git_cmd(root, &["mv", "src/pkg/mod.py", "docs/mod.txt"]);
-            }
-        }
-        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
-        let stdout = stdout_text(&out);
-        let stderr = stderr_text(&out);
-        assert!(
-            out.status.success(),
-            "{case}: non-material changes must pass; stdout={stdout:?} stderr={stderr:?}"
-        );
-        let lines = nonempty_lines(&stdout);
-        assert!(
-            lines.len() >= 2,
-            "{case}: expected assurance then Verification passed: {lines:?}"
-        );
-        let last = lines[lines.len() - 1];
-        let before = lines[lines.len() - 2];
-        assert_eq!(last, "Verification passed", "{case}: {lines:?}");
-        assert!(
-            before.contains("no verification steps planned; nothing executed"),
-            "{case}: before the trailing pass line: {before:?}"
-        );
-    }
-}
-
-#[test]
 fn cli_verify_python_fast_sibling_test_dry_run_plans_pytest() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -2503,66 +2408,6 @@ fn cli_verify_go_full_pin_configured_steps_replace_plan() {
     for step in steps {
         let command = step["command"].as_str().unwrap_or("");
         assert!(!command.contains("go"), "{value}");
-    }
-}
-
-#[test]
-fn cli_verify_go_live_pin_overlay_residuals_zero_step_pass() {
-    for case in ["docs_notes", "rename", "go_work_without_source"] {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        setup_git_repo(root);
-        let fixture: &[(&str, &str)] = match case {
-            "docs_notes" | "rename" => &[
-                ("go.mod", "module fx\n\ngo 1.22\n"),
-                ("a/a.go", "package x\n"),
-                ("a/a_test.go", "package x\n"),
-                ("docs/notes.txt", "notes\n"),
-            ],
-            _ => &[
-                ("go.mod", "module fx\n\ngo 1.22\n"),
-                ("go.work", "go 1.22\n"),
-                ("README.md", "# fx\n"),
-            ],
-        };
-        write_python_cli_fixture(root, fixture);
-        git_add_and_commit(root, "init");
-        match case {
-            "docs_notes" => {
-                fs::write(root.join("docs/notes.txt"), "notes changed\n").unwrap();
-            }
-            "rename" => {
-                crate::common::git_cmd(root, &["mv", "a/a.go", "docs/a.txt"]);
-            }
-            _ => {
-                fs::write(root.join("go.work"), "go 1.22\n\nuse .\n").unwrap();
-            }
-        }
-        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
-        let stdout = stdout_text(&out);
-        let stderr = stderr_text(&out);
-        assert!(
-            out.status.success(),
-            "{case}: zero-step change must pass; stdout={stdout:?} stderr={stderr:?}"
-        );
-        assert!(
-            !stdout.contains("refus"),
-            "{case}: must not refuse; stdout={stdout:?} stderr={stderr:?}"
-        );
-        if case != "go_work_without_source" {
-            let lines = nonempty_lines(&stdout);
-            assert!(
-                lines.len() >= 2,
-                "{case}: expected assurance then Verification passed: {lines:?}"
-            );
-            let last = lines[lines.len() - 1];
-            let before = lines[lines.len() - 2];
-            assert_eq!(last, "Verification passed", "{case}: {lines:?}");
-            assert!(
-                before.contains("no verification steps planned; nothing executed"),
-                "{case}: before the trailing pass line: {before:?}"
-            );
-        }
     }
 }
 

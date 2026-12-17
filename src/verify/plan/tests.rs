@@ -6845,6 +6845,63 @@ fn python_fast_pin_deno_profile_with_python_markers_deno_planner_owns_it() {
     );
 }
 
+/// 0697: does `fast_planner_owns_repository` say yes for a root holding exactly `files`?
+fn planner_owns_fixture(files: &[(&str, &str)]) -> bool {
+    let (_tmp, root) = foreign_fixture(files);
+    let profile = crate::platform::repository::detect_repository(root.as_std_path());
+    fast_planner_owns_repository(&profile, root.as_std_path())
+}
+
+#[test]
+fn fast_planner_owns_repository_true_for_deno_python_go_only() {
+    assert!(planner_owns_fixture(&[("deno.json", "{}\n")]), "deno");
+    assert!(
+        planner_owns_fixture(&[("pyproject.toml", PY_MARKER_BODY)]),
+        "python"
+    );
+    assert!(planner_owns_fixture(&[("go.mod", GO_MOD_BODY)]), "go");
+    assert!(
+        planner_owns_fixture(&[("deno.json", "{}\n"), ("pyproject.toml", PY_MARKER_BODY)]),
+        "deno config beside a python marker"
+    );
+    assert!(
+        planner_owns_fixture(&[("deno.json", "{}\n"), ("go.mod", GO_MOD_BODY)]),
+        "deno config beside go.mod"
+    );
+}
+
+#[test]
+fn fast_planner_owns_repository_false_for_node_rust_mixed_and_unmarked() {
+    let package_json = "{\"name\":\"fx\",\"version\":\"1.0.0\"}\n";
+    assert!(
+        !planner_owns_fixture(&[("package.json", package_json)]),
+        "node"
+    );
+    assert!(
+        !planner_owns_fixture(&[(
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n"
+        )]),
+        "rust root"
+    );
+    assert!(
+        !planner_owns_fixture(&[("deno.json", "{}\n"), ("package.json", package_json)]),
+        "deno config beside package.json"
+    );
+    assert!(
+        !planner_owns_fixture(&[
+            ("pyproject.toml", PY_MARKER_BODY),
+            ("package.json", package_json)
+        ]),
+        "python marker beside package.json"
+    );
+    assert!(
+        !planner_owns_fixture(&[("pyproject.toml", PY_MARKER_BODY), ("go.mod", GO_MOD_BODY)]),
+        "python marker beside go.mod"
+    );
+    assert!(!planner_owns_fixture(&[]), "unmarked");
+}
+
 #[test]
 fn python_fast_pin_ambiguous_or_broken_deno_with_python_markers_no_planner_text() {
     let (_ambiguous_tmp, ambiguous_root) = foreign_fixture(&[

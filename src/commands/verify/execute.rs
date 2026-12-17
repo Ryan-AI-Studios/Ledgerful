@@ -1426,12 +1426,52 @@ fn classify_working_tree_material(
             (WorkingTreeMaterial::Unavailable, None, false)
         };
     };
-    classify_material_changes(
+    let outcome = classify_material_changes(
         repo_root,
         &changes,
         detect_nested,
         crate::verify::plan::repo_has_rust_crates,
-    )
+    );
+    widen_gate_for_planner_owned_repository(repo_root, &changes, outcome, detect_nested, |root| {
+        crate::verify::plan::fast_planner_owns_repository(
+            &crate::platform::repository::detect_repository(root),
+            root,
+        )
+    })
+}
+
+/// 0697: on a repository where a Deno, Python or Go fast planner owns the
+/// project (and Rust is not strict), count and keep every path the strict
+/// definition counts as material, not only the legacy file types. The third
+/// tuple element is the overlay's `non_rust_present` lever; here it means "keep
+/// strict non-legacy paths" even when no scanned source exists on disk.
+/// `owns` is called at most once, and only when a path could change the result.
+fn widen_gate_for_planner_owned_repository(
+    repo_root: &std::path::Path,
+    changes: &[crate::git::FileChange],
+    outcome: (
+        WorkingTreeMaterial,
+        Option<crate::verify::plan::RustCrates>,
+        bool,
+    ),
+    detect_nested: bool,
+    owns: impl FnOnce(&std::path::Path) -> bool,
+) -> (
+    WorkingTreeMaterial,
+    Option<crate::verify::plan::RustCrates>,
+    bool,
+) {
+    let (material, rust, non_rust_present) = outcome;
+    if !detect_nested || rust.is_some_and(crate::verify::plan::RustCrates::is_strict) {
+        return (material, rust, non_rust_present);
+    }
+    let strict_only = changes.iter().any(|change| {
+        is_material_verify_path(&change.path) && !is_legacy_material_verify_path(&change.path)
+    });
+    if !strict_only || !owns(repo_root) {
+        return (material, rust, non_rust_present);
+    }
+    (WorkingTreeMaterial::Dirty, rust, true)
 }
 
 /// The only discovery trigger. A missing memo means NotNeeded, not a request
@@ -2228,5 +2268,136 @@ mod rust_detection_trigger_tests {
         assert_eq!(material, WorkingTreeMaterial::Dirty);
         assert_eq!(memo, Some(RustCrates::Absent));
         assert!(present);
+    }
+}
+
+#[cfg(test)]
+mod owned_repository_gate_tests {
+    use super::*;
+    use crate::verify::plan::RustCrates;
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+
+    type Outcome = (WorkingTreeMaterial, Option<RustCrates>, bool);
+
+    fn change(path: &str) -> crate::git::FileChange {
+        crate::git::FileChange {
+            path: PathBuf::from(path),
+            change_type: crate::git::ChangeType::Modified,
+            is_staged: false,
+        }
+    }
+
+    fn rename(from: &str, to: &str) -> crate::git::FileChange {
+        crate::git::FileChange {
+            path: PathBuf::from(to),
+            change_type: crate::git::ChangeType::Renamed {
+                old_path: PathBuf::from(from),
+            },
+            is_staged: true,
+        }
+    }
+
+    /// A clean tree whose Rust memo is Absent: what the gate returns before the widening.
+    fn clean_absent() -> Outcome {
+        (WorkingTreeMaterial::Clean, Some(RustCrates::Absent), false)
+    }
+
+    /// Runs the widening with an `owns` probe that counts its calls and answers `owned`.
+    fn widen(
+        changes: &[crate::git::FileChange],
+        outcome: Outcome,
+        detect_nested: bool,
+        owned: bool,
+    ) -> (Outcome, usize) {
+        let calls = Cell::new(0usize);
+        let result = widen_gate_for_planner_owned_repository(
+            Path::new("unused"),
+            changes,
+            outcome,
+            detect_nested,
+            |_| {
+                calls.set(calls.get() + 1);
+                owned
+            },
+        );
+        (result, calls.get())
+    }
+
+    #[test]
+    fn owned_repository_gate_lone_non_legacy_path_is_dirty_with_lever() {
+        let (result, calls) = widen(&[change("setup.cfg")], clean_absent(), true, true);
+        assert_eq!(
+            result,
+            (WorkingTreeMaterial::Dirty, Some(RustCrates::Absent), true)
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn owned_repository_gate_strict_memo_returns_input_without_probe() {
+        for memo in [RustCrates::Present, RustCrates::Unknown("unreadable")] {
+            let input = (WorkingTreeMaterial::Dirty, Some(memo), false);
+            let (result, calls) = widen(&[change("notes.txt")], input, true, true);
+            assert_eq!(result, input, "{memo:?}");
+            assert_eq!(calls, 0, "{memo:?}");
+        }
+    }
+
+    #[test]
+    fn owned_repository_gate_not_owned_returns_input() {
+        let (result, calls) = widen(&[change("setup.cfg")], clean_absent(), true, false);
+        assert_eq!(result, clean_absent());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn owned_repository_gate_legacy_and_exempt_paths_return_input_without_probe() {
+        let legacy = [
+            "src/a.py",
+            "a/a.go",
+            "src/a.ts",
+            "README.md",
+            "docs/guide.md",
+            "go.mod",
+            "pyproject.toml",
+            "packaging/logo.png",
+        ];
+        let exempt = [
+            ".ledgerful/x",
+            ".git/x.txt",
+            "target/x.txt",
+            "node_modules/x.txt",
+            "cargo.bat",
+            "target/x.go",
+            "node_modules/x.js",
+        ];
+        for path in legacy.iter().chain(exempt.iter()) {
+            let (result, calls) = widen(&[change(path)], clean_absent(), true, true);
+            assert_eq!(result, clean_absent(), "{path}");
+            assert_eq!(calls, 0, "{path}");
+        }
+    }
+
+    #[test]
+    fn owned_repository_gate_detect_nested_off_returns_input_without_probe() {
+        let (result, calls) = widen(&[change("notes.txt")], clean_absent(), false, true);
+        assert_eq!(result, clean_absent());
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn owned_repository_gate_rename_into_docs_is_dirty_with_lever() {
+        let (result, calls) = widen(
+            &[rename("src/pkg/mod.py", "docs/mod.txt")],
+            clean_absent(),
+            true,
+            true,
+        );
+        assert_eq!(
+            result,
+            (WorkingTreeMaterial::Dirty, Some(RustCrates::Absent), true)
+        );
+        assert_eq!(calls, 1);
     }
 }
