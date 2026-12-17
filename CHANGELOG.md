@@ -17,7 +17,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Fix `ledgerful verify --scope fast` on a Deno project that falls back to the full plan: changed documents are listed as not checked again when that plan has no format step.
+- Fix `ledgerful verify --scope fast` on a Deno project that falls back to the full plan: changed documents are listed as not checked again when that plan has no format step (`deno fmt --check` or the project's `fmt` task), has a step other than the two whitespace checks, and the changes were listed.
 - Docs: tighten ten sentences about `ledgerful verify --scope fast` on Node, Deno, Python and Go projects that were broader or narrower than the code (no behaviour change).
 - Find regex matches on long lines and show a bounded preview of the match in regex and hybrid search.
 - Report line additions, deletions and binary status for each changed file in prepared change evidence. Evidence prepared earlier keeps null counts until it is prepared again.
