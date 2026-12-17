@@ -479,17 +479,17 @@ pub(crate) fn classify_fast_plan_prefix(
         return FastPlanPrefix::Terminal(build_empty_changes_plan(profile));
     }
 
-    // No fast planner for this repository: `FastEcosystem::for_repository`
-    // is `None` when there is no Rust profile at the root, no discovered
-    // Rust crates, no Deno project, no Python-only project and no Go-only
-    // project at the root (the 0687 refusal), because every packet that
-    // reaches this point would otherwise get a Cargo plan. This runs before the
-    // freshness gate on purpose: the answer does not depend on the index. A
-    // `None` memo reads as `Absent`, so a nested-crate-only repository with an
-    // undiscovered memo is refused here too; the text says "at the repository
-    // root" so it stays true for that case. A Deno, Python or Go project is
-    // planned below, from the changed files and the files on disk, without the
-    // index.
+    // The 0687 refusal: no fast planner for this repository. It applies when
+    // `FastEcosystem::for_repository` is `None`, that is when the root has no
+    // Rust profile, no discovered Rust crates, and no Deno, Python-only,
+    // Go-only or Node-only project; every packet that reaches this point
+    // would otherwise get a Cargo plan. The check runs ahead of the freshness
+    // gate on purpose, since the answer does not depend on the index.
+    // A `None` memo reads as `Absent`, so a repository with only nested crates
+    // and an undiscovered memo is refused here as well; the text says
+    // "at the repository root" so it stays true for that case. A Deno,
+    // Python, Go or Node project is planned below, from the changed files
+    // and the files on disk, without the index.
     match ecosystem {
         None => {
             if refusal_only && allow_full_fallback {
@@ -560,6 +560,27 @@ pub(crate) fn classify_fast_plan_prefix(
             )),
         },
         Some(FastEcosystem::Go) => match super::go::plan_fast_steps(packet, repo_root) {
+            Ok(_) if refusal_only => FastPlanPrefix::Deferred,
+            Ok(steps) => FastPlanPrefix::Terminal(VerificationPlan {
+                source: Some(PlanSource::AutoPolicy),
+                steps,
+                fallback_reason: None,
+                refused: false,
+            }),
+            Err(_) if refusal_only && allow_full_fallback => FastPlanPrefix::Deferred,
+            Err(trigger) => FastPlanPrefix::Terminal(mapping_cannot_scope_outcome(
+                &trigger,
+                allow_full_fallback,
+                packet,
+                rules,
+                predicted,
+                config,
+                profile,
+                scope,
+                repo_root,
+            )),
+        },
+        Some(FastEcosystem::Node) => match super::node::plan_fast_steps(packet, repo_root) {
             Ok(_) if refusal_only => FastPlanPrefix::Deferred,
             Ok(steps) => FastPlanPrefix::Terminal(VerificationPlan {
                 source: Some(PlanSource::AutoPolicy),

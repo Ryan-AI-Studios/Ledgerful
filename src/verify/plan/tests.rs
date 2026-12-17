@@ -1130,7 +1130,10 @@ fn test_build_plan_scoped_fast_non_rust_allow_full_fallback_runs_profile_plan() 
     );
     assert!(!plan.refused, "{:?}", plan.fallback_reason);
     let reason = plan.fallback_reason.as_deref().unwrap_or("");
-    assert!(reason.contains("no Rust project"), "{reason}");
+    assert_eq!(
+        plan.fallback_reason.as_deref(),
+        Some(node_running_full(NODE_NO_RUNNER).as_str())
+    );
     assert!(reason.contains("running full"), "{reason}");
     for expected in [
         "git diff --check",
@@ -5481,7 +5484,10 @@ fn test_fast_no_planner_refusal_text_is_pinned_literally() {
 
     let (_, allowed) = no_planner_plans(&node_profile());
     assert!(!allowed.refused, "{:?}", allowed.fallback_reason);
-    assert_eq!(allowed.fallback_reason.as_deref(), Some(NO_PLANNER_FULL));
+    assert_eq!(
+        allowed.fallback_reason.as_deref(),
+        Some(node_running_full(NODE_NO_RUNNER).as_str())
+    );
 }
 
 #[test]
@@ -12558,4 +12564,267 @@ fn node_fast_documents_beside_sources_and_lone_unplanned_docs() {
         vec![node_change("README.md"), node_change("CONTRIBUTING.md")],
     );
     assert_node_refused(&plan, NODE_NO_SOURCE, "(f)");
+}
+
+#[test]
+fn node_fast_ecosystem_selector_node_table() {
+    use super::ecosystem::FastEcosystem;
+    use super::embedded::RustCrates;
+
+    let detected_row = |label: &str,
+                        files: &[(&str, &str)],
+                        crates: RustCrates,
+                        expected: Option<FastEcosystem>| {
+        let (_tmp, root) = foreign_fixture(files);
+        let profile = crate::platform::repository::detect_repository(root.as_std_path());
+        assert_eq!(
+            FastEcosystem::for_repository(&profile, crates, root.as_std_path()),
+            expected,
+            "{label}: {profile:?}"
+        );
+        if expected == Some(FastEcosystem::Node) || expected.is_none() {
+            assert_eq!(
+                FastEcosystem::for_mapped_source(&profile, RustCrates::Absent),
+                None,
+                "{label}: for_mapped_source"
+            );
+        }
+    };
+    let node = Some(FastEcosystem::Node);
+    let absent = RustCrates::Absent;
+
+    detected_row("package.json {}", &[("package.json", "{}\n")], absent, node);
+    for lock in [
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lock",
+    ] {
+        detected_row(
+            lock,
+            &[("package.json", "{}\n"), (lock, "\n")],
+            absent,
+            node,
+        );
+    }
+    detected_row(
+        "two lockfiles",
+        &[
+            ("package.json", "{}\n"),
+            ("package-lock.json", "{}\n"),
+            ("yarn.lock", "\n"),
+        ],
+        absent,
+        node,
+    );
+    detected_row(
+        "tooling files",
+        &[
+            ("package.json", "{}\n"),
+            ("Makefile", "all:\n"),
+            ("tsconfig.json", "{}\n"),
+            (".nvmrc", "18\n"),
+            ("README.md", "# fx\n"),
+        ],
+        absent,
+        node,
+    );
+    detected_row(
+        "broken package.json",
+        &[("package.json", "{\n")],
+        absent,
+        node,
+    );
+    for marker in ["pyproject.toml", "go.mod"] {
+        detected_row(
+            marker,
+            &[("package.json", "{\n"), (marker, "x\n")],
+            absent,
+            None,
+        );
+    }
+    detected_row(
+        "broken package.json with deno.json",
+        &[("package.json", "{\n"), ("deno.json", "{}\n")],
+        absent,
+        None,
+    );
+    for &marker in NODE_MARKERS {
+        detected_row(
+            marker,
+            &[("package.json", "{}\n"), (marker, "x\n")],
+            absent,
+            None,
+        );
+    }
+    detected_row(
+        "valid Cargo.toml",
+        &[
+            ("package.json", "{}\n"),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+            ),
+        ],
+        absent,
+        Some(FastEcosystem::Cargo),
+    );
+    detected_row(
+        "malformed Cargo.toml",
+        &[("package.json", "{}\n"), ("Cargo.toml", "[package\n")],
+        absent,
+        None,
+    );
+    detected_row(
+        "deno.json",
+        &[("package.json", "{}\n"), ("deno.json", "{}\n")],
+        absent,
+        None,
+    );
+    detected_row(
+        "broken deno.jsonc",
+        &[("package.json", "{}\n"), ("deno.jsonc", "{\n")],
+        absent,
+        None,
+    );
+    detected_row(
+        "nested Rust crates",
+        &[("package.json", "{}\n")],
+        RustCrates::Present,
+        Some(FastEcosystem::Cargo),
+    );
+    detected_row(
+        "pyproject.toml only",
+        &[("pyproject.toml", "[project]\nname = \"fx\"\n")],
+        absent,
+        Some(FastEcosystem::Python),
+    );
+    detected_row(
+        "go.mod only",
+        &[("go.mod", "module fx\n\ngo 1.22\n")],
+        absent,
+        Some(FastEcosystem::Go),
+    );
+
+    // A package.json that is not UTF-8 is unreadable: evidence only.
+    let (_tmp, root) = foreign_fixture(&[("README.md", "# fx\n")]);
+    fs::write(
+        root.as_std_path().join("package.json"),
+        [0xffu8, 0xfe, 0x00],
+    )
+    .expect("write binary package.json");
+    let profile = crate::platform::repository::detect_repository(root.as_std_path());
+    assert_eq!(
+        FastEcosystem::for_repository(&profile, absent, root.as_std_path()),
+        node,
+        "non-UTF-8 package.json: {profile:?}"
+    );
+
+    // Profiles built by hand: the disk decides.
+    let (_tmp, root) = foreign_fixture(&[("package.json", "{}\n")]);
+    assert_eq!(
+        FastEcosystem::for_repository(&node_profile(), absent, root.as_std_path()),
+        node,
+        "node_profile with package.json"
+    );
+    assert_eq!(
+        FastEcosystem::for_mapped_source(&node_profile(), absent),
+        None
+    );
+    let (_tmp, root) = foreign_fixture(&[("README.md", "# fx\n")]);
+    assert_eq!(
+        FastEcosystem::for_repository(&node_profile(), absent, root.as_std_path()),
+        None,
+        "node_profile without package.json"
+    );
+    let (_tmp, root) = foreign_fixture(&[("package.json/x", "x\n")]);
+    assert_eq!(
+        FastEcosystem::for_repository(&node_profile(), absent, root.as_std_path()),
+        None,
+        "node_profile with a package.json folder"
+    );
+
+    #[cfg(unix)]
+    node_selector_symlink_rows();
+}
+
+#[cfg(unix)]
+fn node_selector_symlink_rows() {
+    use super::ecosystem::FastEcosystem;
+    use super::embedded::RustCrates;
+    let absent = RustCrates::Absent;
+
+    let (_tmp, root) = foreign_fixture(&[("real/package.json", "{}\n")]);
+    std::os::unix::fs::symlink("real/package.json", root.as_std_path().join("package.json"))
+        .expect("symlink package.json");
+    let profile = crate::platform::repository::detect_repository(root.as_std_path());
+    assert_eq!(
+        FastEcosystem::for_repository(&profile, absent, root.as_std_path()),
+        None,
+        "symlinked package.json: {profile:?}"
+    );
+
+    for name in [
+        "Cargo.toml",
+        "deno.json",
+        "deno.jsonc",
+        "pyproject.toml",
+        "go.mod",
+    ] {
+        let (_tmp, root) = foreign_fixture(&[("package.json", "{}\n")]);
+        std::os::unix::fs::symlink("missing-target", root.as_std_path().join(name))
+            .expect("dangling symlink");
+        let profile = crate::platform::repository::detect_repository(root.as_std_path());
+        assert_eq!(
+            FastEcosystem::for_repository(&profile, absent, root.as_std_path()),
+            None,
+            "dangling {name}: {profile:?}"
+        );
+    }
+}
+
+#[test]
+fn node_fast_planner_fails_closed_without_package_json_and_selection() {
+    let bad = format!("{NODE_BAD_MANIFEST}; {NODE_REMEDY}");
+    let packet = packet_with_paths(&["src/a.js"]);
+    let oversize = node_padded_manifest(1_048_577);
+
+    let (_tmp, root) = foreign_fixture(&[("src/a.js", "// x\n")]);
+    assert_eq!(
+        super::node::plan_fast_steps(&packet, root.as_std_path()),
+        Err(bad.clone()),
+        "no package.json"
+    );
+    let (_tmp, root) = foreign_fixture(&[("package.json/x", "x\n")]);
+    assert_eq!(
+        super::node::plan_fast_steps(&packet, root.as_std_path()),
+        Err(bad.clone()),
+        "package.json folder"
+    );
+    for (label, body) in [
+        ("malformed", "{\n"),
+        ("array", "[]\n"),
+        ("over 1 MiB", oversize.as_str()),
+    ] {
+        let (_tmp, root) = foreign_fixture(&[("package.json", body)]);
+        assert_eq!(
+            super::node::plan_fast_steps(&packet, root.as_std_path()),
+            Err(bad.clone()),
+            "{label}"
+        );
+    }
+
+    let no_source = format!("{NODE_NO_SOURCE}; {NODE_REMEDY}");
+    let boundary = node_padded_manifest(1_048_576);
+    for (label, body) in [
+        ("valid", NODE_PKG_TEST),
+        ("exactly 1 MiB", boundary.as_str()),
+    ] {
+        let (_tmp, root) = foreign_fixture(&[("package.json", body)]);
+        assert_eq!(
+            super::node::plan_fast_steps(&ImpactPacket::default(), root.as_std_path()),
+            Err(no_source.clone()),
+            "{label}"
+        );
+    }
 }

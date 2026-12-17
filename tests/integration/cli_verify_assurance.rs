@@ -369,7 +369,10 @@ fn cli_verify_assurance_non_rust_source_fast_refuses_without_cargo() {
     assert_eq!(value["refused"], true, "{value}");
     assert_eq!(value["scopeExecuted"], "refused", "{value}");
     let reason = value["fallbackReason"].as_str().unwrap_or("");
-    assert!(reason.contains("no Rust project"), "{value}");
+    assert!(
+        reason.contains("package.json has no `test` script"),
+        "{value}"
+    );
     assert!(reason.contains("--scope full"), "{value}");
     let steps = value["steps"].as_array().expect("steps array");
     assert!(steps.is_empty(), "{value}");
@@ -397,7 +400,10 @@ fn cli_verify_assurance_non_rust_source_fast_refuses_without_cargo() {
     assert_eq!(value["refused"], false, "{value}");
     assert_eq!(value["scopeExecuted"], "full", "{value}");
     let reason = value["fallbackReason"].as_str().unwrap_or("");
-    assert!(reason.contains("no Rust project"), "{value}");
+    assert!(
+        reason.contains("package.json has no `test` script"),
+        "{value}"
+    );
     let steps = value["steps"].as_array().expect("steps array");
     assert!(
         steps
