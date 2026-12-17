@@ -11768,3 +11768,794 @@ fn node_fast_pin_shared_infrastructure_path_runs_full_plan() {
     assert_eq!(commands(&plan), commands(&full), "{plan:?}");
     assert_eq!(node_sorted_commands(&plan), PY_FULL_G2.to_vec(), "{plan:?}");
 }
+
+// ---- 0696: red probe for the Node fast planner ----
+
+const NODE_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
+
+const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, so fast scope cannot tell which test files cover a change";
+
+const NODE_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test` run would skip";
+
+const NODE_BAD_MANIFEST: &str = "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change";
+
+const NODE_NO_SOURCE: &str = "no Node source or test file to run among the changed paths";
+
+const NODE_NESTED: &str = "changed Node file(s) in or below a folder that has its own package.json entry (a nested package; a symbolic link or an entry that cannot be inspected counts too), which fast scope does not plan";
+
+fn node_refusal(trigger: &str) -> String {
+    pinned_refusal(&format!("{trigger}; {NODE_REMEDY}"))
+}
+
+fn node_running_full(trigger: &str) -> String {
+    pinned_running_full(&format!("{trigger}; {NODE_REMEDY}"))
+}
+
+fn node_no_test_trigger(list: &str) -> String {
+    format!(
+        "no test file found beside changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder): {list}"
+    )
+}
+
+fn node_unowned(list: &str) -> String {
+    format!("changed path(s) outside what fast scope covers on a Node project: {list}")
+}
+
+fn node_manifest(list: &str) -> String {
+    format!(
+        "changed package manifest or lockfile(s) that can change which tests run or what they load, which fast scope cannot judge: {list}"
+    )
+}
+
+fn node_special(list: &str) -> String {
+    format!(
+        "changed Node path(s) contain characters that node or the command line may treat specially: {list}"
+    )
+}
+
+fn node_missing_folder(list: &str) -> String {
+    format!("changed Node folder(s) not found or not readable on disk: {list}")
+}
+
+fn node_change(path: &str) -> ChangedFile {
+    py_change(path, "Modified", None)
+}
+
+fn node_plan(root: &camino::Utf8Path, changes: Vec<ChangedFile>) -> VerificationPlan {
+    deno_plan_with_config(
+        root,
+        changes,
+        &node_script_profile(),
+        &crate::config::model::VerifyConfig::default(),
+        false,
+    )
+}
+
+fn node_step(command: &str, files: usize) -> VerificationStep {
+    VerificationStep {
+        command: command.to_string(),
+        timeout_secs: 400,
+        description: format!("Scoped: node --test on {files} file(s)"),
+        shell: false,
+        budget_source: Some("auto".to_string()),
+    }
+}
+
+/// The plan is exactly one `node --test` step, planned and not refused.
+fn assert_node_planned(plan: &VerificationPlan, command: &str, files: usize, label: &str) {
+    assert!(!plan.refused, "{label}: {plan:?}");
+    assert_eq!(
+        plan.source,
+        Some(PlanSource::AutoPolicy),
+        "{label}: {plan:?}"
+    );
+    assert_eq!(plan.fallback_reason, None, "{label}: {plan:?}");
+    assert_eq!(
+        plan.steps,
+        vec![node_step(command, files)],
+        "{label}: {plan:?}"
+    );
+}
+
+/// The plan is refused with the Node text for `trigger` and the one remedy.
+fn assert_node_refused(plan: &VerificationPlan, trigger: &str, label: &str) {
+    assert!(plan.refused, "{label}: {plan:?}");
+    assert!(plan.steps.is_empty(), "{label}: {plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(node_refusal(trigger)),
+        "{label}: {plan:?}"
+    );
+}
+
+/// A valid `package.json` object of exactly `total` bytes (one padded string).
+fn node_padded_manifest(total: usize) -> String {
+    let prefix = "{\"scripts\":{\"test\":\"node --test\"},\"pad\":\"";
+    let suffix = "\"}\n";
+    format!(
+        "{prefix}{}{suffix}",
+        "a".repeat(total - prefix.len() - suffix.len())
+    )
+}
+
+#[test]
+fn node_fast_sibling_test_plans_one_node_test_step() {
+    let profile = node_script_profile();
+    let expected = VerificationStep {
+        command: "node --test src/a.test.js".to_string(),
+        timeout_secs: 400,
+        description: "Scoped: node --test on 1 file(s)".to_string(),
+        shell: false,
+        budget_source: Some("auto".to_string()),
+    };
+    let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js"]);
+
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &profile, false);
+    assert_eq!(plan.steps, vec![expected.clone()], "(a): {plan:?}");
+    assert_eq!(plan.source, Some(PlanSource::AutoPolicy), "(a): {plan:?}");
+    assert_eq!(plan.fallback_reason, None, "(a): {plan:?}");
+    assert!(!plan.refused, "(a): {plan:?}");
+
+    let detected = crate::platform::repository::detect_repository(root.as_std_path());
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &detected, false);
+    assert_eq!(plan.steps, vec![expected.clone()], "(b): {plan:?}");
+
+    for (label, changes) in [
+        ("(c) test alone", vec![node_change("src/a.test.js")]),
+        (
+            "(c) both",
+            vec![node_change("src/a.js"), node_change("src/a.test.js")],
+        ),
+        ("(c) backslash", vec![node_change("src\\a.js")]),
+    ] {
+        let plan = deno_plan(&root, changes, &profile, false);
+        assert_eq!(plan.steps, vec![expected.clone()], "{label}: {plan:?}");
+        assert!(!plan.refused, "{label}: {plan:?}");
+    }
+
+    let config = crate::config::model::VerifyConfig {
+        suite_timeout_secs: Some(900),
+        ..Default::default()
+    };
+    let plan = deno_plan_with_config(
+        &root,
+        vec![node_change("src/a.js")],
+        &profile,
+        &config,
+        false,
+    );
+    assert_eq!(plan.steps, vec![expected.clone()], "(d): {plan:?}");
+
+    let prepared = crate::verify::runner::prepare_rule_step(
+        &plan.steps[0],
+        false,
+        &crate::platform::process_policy::ProcessPolicy::default(),
+    )
+    .expect("node --test must prepare Direct");
+    assert_eq!(
+        prepared.execution_mode,
+        crate::verify::runner::ExecutionMode::Direct
+    );
+    assert_eq!(prepared.executable, "node");
+    assert_eq!(
+        prepared.args,
+        vec!["--test".to_string(), "src/a.test.js".to_string()]
+    );
+}
+
+#[test]
+fn node_fast_naming_forms_and_negative_names_table() {
+    for sibling in [
+        "a.test.js",
+        "a-test.js",
+        "a_test.js",
+        "test-a.js",
+        "a.test.mjs",
+        "a.test.cjs",
+        "a-test.mjs",
+        "test-a.cjs",
+    ] {
+        let sibling_path = format!("src/{sibling}");
+        let (_tmp, root) = node_fixture(&["src/a.js", sibling_path.as_str()]);
+        let plan = node_plan(&root, vec![node_change("src/a.js")]);
+        assert_node_planned(&plan, &format!("node --test {sibling_path}"), 1, sibling);
+    }
+
+    let (_tmp, root) = node_fixture(&["src/a.mjs", "src/a.test.js"]);
+    let plan = node_plan(&root, vec![node_change("src/a.mjs")]);
+    assert_node_planned(&plan, "node --test src/a.test.js", 1, "source a.mjs");
+
+    for sibling in [
+        "src/a.spec.js",
+        "src/a.tests.js",
+        "src/A.test.js",
+        "src/a.test.jsx",
+        "src/a.test.ts",
+        "src/a.js.test.js",
+        "test/a.test.js",
+    ] {
+        let (_tmp, root) = node_fixture(&["src/a.js", sibling]);
+        let plan = node_plan(&root, vec![node_change("src/a.js")]);
+        assert_node_refused(&plan, &node_no_test_trigger("src/a.js"), sibling);
+    }
+
+    let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js", "src/a.test.mjs"]);
+    let plan = node_plan(&root, vec![node_change("src/a.js")]);
+    assert_node_planned(
+        &plan,
+        "node --test src/a.test.js src/a.test.mjs",
+        2,
+        "two siblings",
+    );
+}
+
+#[test]
+fn node_fast_changed_test_files_run_themselves_and_deleted_ones_do_not() {
+    let (_tmp, root) = node_fixture(&["src/a.test.js", "test/helper.js", "tests/t.js"]);
+    let plan = node_plan(&root, vec![node_change("src/a.test.js")]);
+    assert_node_planned(&plan, "node --test src/a.test.js", 1, "(a)");
+    let plan = node_plan(&root, vec![node_change("test/helper.js")]);
+    assert_node_planned(&plan, "node --test test/helper.js", 1, "(b)");
+    let plan = node_plan(&root, vec![node_change("tests/t.js")]);
+    assert_node_refused(&plan, &node_no_test_trigger("tests/t.js"), "(c)");
+
+    let (_tmp, root) = node_fixture(&["src/keep.txt"]);
+    let plan = node_plan(&root, vec![py_change("src/a.test.js", "Deleted", None)]);
+    assert_node_refused(&plan, NODE_NO_SOURCE, "(d)");
+
+    let (_tmp, root) = node_fixture(&["src/b.test.js"]);
+    let plan = node_plan(
+        &root,
+        vec![py_change("src/b.js", "Renamed", Some("src/a.js"))],
+    );
+    assert_node_planned(&plan, "node --test src/b.test.js", 1, "(e)");
+
+    let (_tmp, root) = node_fixture(&["src/a.test.js"]);
+    let plan = node_plan(&root, vec![py_change("src/a.js", "Deleted", None)]);
+    assert_node_planned(&plan, "node --test src/a.test.js", 1, "(f)");
+
+    let (_tmp, root) = node_fixture(&["src/keep.txt"]);
+    let plan = node_plan(&root, vec![py_change("src/a.js", "Deleted", None)]);
+    assert_node_refused(&plan, &node_no_test_trigger("src/a.js"), "(g)");
+}
+
+#[test]
+fn node_fast_files_sorted_deduped_across_folders() {
+    let (_tmp, root) = node_fixture(&[
+        "b/b.js",
+        "b/b.test.js",
+        "a/a.js",
+        "a/a.test.js",
+        "main.js",
+        "main.test.js",
+        "a/sub/s.js",
+        "a/sub/s.test.js",
+    ]);
+    let changes = vec![
+        node_change("b/b.js"),
+        node_change("a/a.js"),
+        node_change("a/a.test.js"),
+        node_change("a/a.js"),
+        node_change("main.js"),
+        node_change("a/sub/s.js"),
+    ];
+    let plan = node_plan(&root, changes);
+    assert_node_planned(
+        &plan,
+        "node --test a/a.test.js a/sub/s.test.js b/b.test.js main.test.js",
+        4,
+        "sorted",
+    );
+}
+
+#[test]
+fn node_fast_project_level_refusals_table() {
+    let files = ["src/a.js", "src/a.test.js"];
+    let profile = node_script_profile();
+    let run = |package_json: &str| {
+        let (_tmp, root) = node_fixture_with(package_json, &files);
+        deno_plan(&root, vec![node_change("src/a.js")], &profile, false)
+    };
+
+    for (index, package_json) in [
+        "{\"name\":\"fx\"}\n",
+        "{\"scripts\":{\"lint\":\"x\"}}\n",
+        r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        r#"{"scripts":{"test":"jest"}}"#,
+        r#"{"scripts":{"test":"vitest run"}}"#,
+        r#"{"scripts":{"test":"mocha"}}"#,
+        r#"{"scripts":{"test":"node --test test/"}}"#,
+        r#"{"scripts":{"test":"node --test --experimental-test-coverage"}}"#,
+        r#"{"scripts":{"test":"node  --test"}}"#,
+        r#"{"scripts":{"test":"npm run unit"}}"#,
+        r#"{"scripts":{"test":123}}"#,
+        r#"{"scripts":"x"}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = run(package_json);
+        assert_node_refused(&plan, NODE_NO_RUNNER, &format!("runner row {index}"));
+    }
+
+    for (index, package_json) in [
+        r#"{"scripts":{"test":"node --test","pretest":"x"}}"#,
+        r#"{"scripts":{"test":"node --test","posttest":"x"}}"#,
+        r#"{"scripts":{"test":"node --test","pretest":"x","posttest":"x"}}"#,
+        r#"{"scripts":{"test":"node --test","pretest":""}}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = run(package_json);
+        assert_node_refused(&plan, NODE_LIFECYCLE, &format!("lifecycle row {index}"));
+    }
+
+    for (index, package_json) in [
+        r#"{"scripts":{"test":"node --test"}}"#,
+        r#"{"scripts":{"test":"  node --test  "}}"#,
+        r#"{"scripts":{"test":"node --test","lint":"x","build":"x","prepare":"x","postinstall":"x"}}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = run(package_json);
+        assert_node_planned(
+            &plan,
+            "node --test src/a.test.js",
+            1,
+            &format!("plan row {index}"),
+        );
+    }
+
+    // Refusal 0, with the profile the real detector builds.
+    let oversize = node_padded_manifest(1_048_577);
+    for (index, package_json) in ["{\n", "[]\n", "\"x\"\n", oversize.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let (_tmp, root) = node_fixture_with(package_json, &files);
+        let detected = crate::platform::repository::detect_repository(root.as_std_path());
+        let plan = deno_plan(&root, vec![node_change("src/a.js")], &detected, false);
+        assert_node_refused(&plan, NODE_BAD_MANIFEST, &format!("manifest row {index}"));
+    }
+
+    let (_tmp, root) = foreign_fixture(&[("package.json", "{\n"), ("src/a.js", "// x\n")]);
+    let detected = crate::platform::repository::detect_repository(root.as_std_path());
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &detected, true);
+    assert!(!plan.refused, "fallback: {plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(node_running_full(NODE_BAD_MANIFEST)),
+        "fallback: {plan:?}"
+    );
+    assert_eq!(node_sorted_commands(&plan), PY_FULL_G2.to_vec(), "{plan:?}");
+}
+
+#[test]
+fn node_fast_refusal_classes_table() {
+    let (_tmp, root) = node_fixture(&[
+        "src/a.js",
+        "src/a.test.js",
+        "src/a.ts",
+        "src/a.test.ts",
+        "src/c.jsx",
+        ".gitignore",
+        ".eslintrc.js",
+        ".github/x.js",
+        "node_modules/m/m.js",
+        "node_modules/m/m.test.js",
+        "docs/Makefile",
+        "scripts/run.sh",
+        "packaging/x.yaml",
+        "cmd/README.md",
+        "data/x.json",
+        "sub/package.json",
+        "sub/x.js",
+    ]);
+    for path in [
+        "src/a.ts",
+        "src/c.jsx",
+        "src/a.test.ts",
+        "src/a.mts",
+        "src/a.tsx",
+        ".gitignore",
+        ".eslintrc.js",
+        ".github/x.js",
+        "node_modules/m/m.js",
+        "node_modules/m/m.test.js",
+        "docs/Makefile",
+        "scripts/run.sh",
+        "scripts/bump-manifests.sh",
+        "packaging/x.yaml",
+        "cmd/README.md",
+        "data/x.json",
+        "src/A.JS",
+        "docs/notes.txt",
+    ] {
+        let plan = node_plan(&root, vec![node_change(path), node_change("src/a.js")]);
+        assert_node_refused(&plan, &node_unowned(path), path);
+    }
+    for path in [
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "sub/package.json",
+    ] {
+        let plan = node_plan(&root, vec![node_change(path), node_change("src/a.js")]);
+        assert_node_refused(&plan, &node_manifest(path), path);
+    }
+
+    let plan = node_plan(
+        &root,
+        vec![
+            node_change("package.json"),
+            node_change(".gitignore"),
+            node_change("src/a.js"),
+        ],
+    );
+    assert_node_refused(&plan, &node_unowned(".gitignore"), "precedence");
+
+    let mut seven: Vec<ChangedFile> = ["a", "b", "c", "d", "e", "f", "g"]
+        .into_iter()
+        .map(|stem| node_change(&format!("{stem}.txt")))
+        .collect();
+    seven.push(node_change("src/a.js"));
+    let plan = node_plan(&root, seven);
+    assert_node_refused(
+        &plan,
+        &node_unowned("a.txt, b.txt, c.txt, d.txt, e.txt, and 2 more"),
+        "seven",
+    );
+
+    let plan = node_plan(
+        &root,
+        vec![py_change("src/a.js", "Renamed", Some("data/x.json"))],
+    );
+    assert_node_refused(&plan, &node_unowned("data/x.json"), "rename from json");
+    let plan = node_plan(
+        &root,
+        vec![py_change("src/a.js", "Renamed", Some("package.json"))],
+    );
+    assert_node_refused(
+        &plan,
+        &node_manifest("package.json"),
+        "rename from manifest",
+    );
+}
+
+#[test]
+fn node_fast_special_path_characters_refused_table() {
+    let (_tmp, root) = node_fixture(&[]);
+    for folder in [
+        "a[1]", "a]", "a*b", "a?b", "a{b}", "a(b)", "a!b", "a+b", "a@b", "a,b", "a=b", "a'b",
+        "a$b", "a;b", "a%b", "a#b", "a~b", "sp ace", "a..b", "-d", "a/-d", "\u{e9}",
+    ] {
+        let path = format!("{folder}/x.test.js");
+        let plan = node_plan(&root, vec![node_change(&path)]);
+        assert_node_refused(&plan, &node_special(&path), &path);
+    }
+    for file in [
+        "-d.test.js",
+        "a[1].test.js",
+        "we ird.test.js",
+        "x..y.test.js",
+    ] {
+        let plan = node_plan(&root, vec![node_change(file)]);
+        assert_node_refused(&plan, &node_special(file), file);
+    }
+
+    let plan = node_plan(&root, vec![node_change("a/\u{1}x.js")]);
+    assert_node_refused(
+        &plan,
+        "changed path(s) contain control characters: a/\\u{1}x.js",
+        "control",
+    );
+
+    for (folder, command) in [
+        ("a.b", "node --test a.b/x.test.js"),
+        ("a_b", "node --test a_b/x.test.js"),
+        ("a-b", "node --test a-b/x.test.js"),
+        ("A1", "node --test A1/x.test.js"),
+        ("_u", "node --test _u/x.test.js"),
+    ] {
+        let path = format!("{folder}/x.test.js");
+        let (_tmp, root) = node_fixture(&[path.as_str()]);
+        let plan = node_plan(&root, vec![node_change(&path)]);
+        assert_node_planned(&plan, command, 1, &path);
+    }
+    let (_tmp, root) = node_fixture(&["m.test.js"]);
+    let plan = node_plan(&root, vec![node_change("m.test.js")]);
+    assert_node_planned(&plan, "node --test m.test.js", 1, "root file");
+}
+
+#[test]
+fn node_fast_nested_package_paths_refused() {
+    let files = [
+        "src/a.js",
+        "src/a.test.js",
+        "packages/b/package.json",
+        "packages/b/x.js",
+        "packages/b/x.test.js",
+        "packages/b/sub/y.js",
+        "packages/b/sub/y.test.js",
+        "docs/package.json.md",
+        "lib/z.js",
+        "lib/z.test.js",
+    ];
+    let nested = |list: &str| node_refusal(&format!("{NODE_NESTED}: {list}"));
+    let (_tmp, root) = node_fixture(&files);
+
+    let plan = node_plan(&root, vec![node_change("packages/b/x.js")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(nested("packages/b/x.js")),
+        "(a): {plan:?}"
+    );
+    assert!(plan.refused, "(a): {plan:?}");
+    let plan = node_plan(&root, vec![node_change("packages/b/sub/y.js")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(nested("packages/b/sub/y.js")),
+        "(b): {plan:?}"
+    );
+    let plan = node_plan(
+        &root,
+        vec![node_change("src/a.js"), node_change("packages/b/x.js")],
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(nested("packages/b/x.js")),
+        "(c): {plan:?}"
+    );
+    assert!(plan.steps.is_empty(), "(c): {plan:?}");
+    let plan = node_plan(&root, vec![node_change("packages/b/package.json")]);
+    assert_node_refused(&plan, &node_manifest("packages/b/package.json"), "(d)");
+    let plan = node_plan(&root, vec![node_change("lib/z.js")]);
+    assert_node_planned(&plan, "node --test lib/z.test.js", 1, "(e)");
+
+    let workspaces = "{\"scripts\":{\"test\":\"node --test\"},\"workspaces\":[\"packages/*\"]}\n";
+    let (_tmp, root) = node_fixture_with(workspaces, &files);
+    let plan = node_plan(&root, vec![node_change("packages/b/x.js")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(nested("packages/b/x.js")),
+        "(f) nested: {plan:?}"
+    );
+    let plan = node_plan(&root, vec![node_change("lib/z.js")]);
+    assert_node_planned(&plan, "node --test lib/z.test.js", 1, "(f) lib");
+
+    let (_tmp, root) = node_fixture(&["pj/package.json/x.js", "pj/package.json/x.test.js"]);
+    let plan = node_plan(&root, vec![node_change("pj/package.json/x.js")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(nested("pj/package.json/x.js")),
+        "(g): {plan:?}"
+    );
+
+    let (_tmp, root) = node_fixture(&["lib2/package.json", "lib2/z.js", "lib2/z.test.js"]);
+    let plan = node_plan(&root, vec![node_change("lib2/z.js")]);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(nested("lib2/z.js")),
+        "(h): {plan:?}"
+    );
+}
+
+#[test]
+fn node_fast_missing_test_and_unreadable_folder_refusals() {
+    let (_tmp, root) = node_fixture(&["src/a.js"]);
+    let plan = node_plan(&root, vec![node_change("src/a.js")]);
+    assert_node_refused(&plan, &node_no_test_trigger("src/a.js"), "(a)");
+
+    let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js", "lib/b.js"]);
+    let plan = node_plan(
+        &root,
+        vec![node_change("src/a.js"), node_change("lib/b.js")],
+    );
+    assert_node_refused(&plan, &node_no_test_trigger("lib/b.js"), "(b)");
+
+    let plan = node_plan(&root, vec![node_change("gone/c.js")]);
+    assert_node_refused(&plan, &node_missing_folder("./gone"), "(c)");
+
+    let (_tmp, root) = node_fixture(&["src/a.js"]);
+    let plan = node_plan(
+        &root,
+        vec![
+            node_change("gone2/d.js"),
+            node_change("src/a.js"),
+            node_change("gone1/c.js"),
+        ],
+    );
+    assert_node_refused(&plan, &node_missing_folder("./gone1, ./gone2"), "(d)");
+
+    let (_tmp, root) = node_fixture(&[]);
+    let plan = node_plan(&root, vec![node_change("main.js")]);
+    assert_node_refused(&plan, &node_no_test_trigger("main.js"), "(e)");
+
+    let sources = ["a.js", "b.js", "c.js", "d.js", "e.js", "f.js", "g.js"];
+    let (_tmp, root) = node_fixture(&sources);
+    let plan = node_plan(
+        &root,
+        sources.iter().map(|path| node_change(path)).collect(),
+    );
+    assert_node_refused(
+        &plan,
+        &node_no_test_trigger("a.js, b.js, c.js, d.js, e.js, and 2 more"),
+        "(f)",
+    );
+}
+
+#[test]
+fn node_fast_argument_cap_boundary() {
+    let folder = |index: usize| format!("p{index:02}{}", "x".repeat(97));
+    let build = |count: usize| {
+        let mut files: Vec<String> = Vec::new();
+        for index in 0..count {
+            files.push(format!("{}/m.js", folder(index)));
+            files.push(format!("{}/m.test.js", folder(index)));
+        }
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        let (tmp, root) = node_fixture(&refs);
+        let changes: Vec<ChangedFile> = (0..count)
+            .map(|index| node_change(&format!("{}/m.js", folder(index))))
+            .collect();
+        let plan = node_plan(&root, changes);
+        (tmp, plan)
+    };
+
+    let (_tmp, plan) = build(54);
+    let args: Vec<String> = (0..54)
+        .map(|index| format!("{}/m.test.js", folder(index)))
+        .collect();
+    assert_eq!(args.join(" ").len(), 5993);
+    assert_node_planned(&plan, &format!("node --test {}", args.join(" ")), 54, "54");
+
+    let (_tmp, plan) = build(55);
+    assert_node_refused(
+        &plan,
+        "too many changed test files to pass on one command line (55 files, 6104 bytes of arguments, limit 6000)",
+        "55",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn node_fast_symlinked_test_file_and_folder_not_trusted() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (_tmp, root) = node_fixture(&[
+        "a/a.js",
+        "tgt/t.test.js",
+        "real/r.js",
+        "real/r.test.js",
+        "sub/x.js",
+        "sub/x.test.js",
+        "sub2/y.js",
+        "sub2/y.test.js",
+        "locked/x.js",
+        "locked/x.test.js",
+    ]);
+    let base = root.as_std_path();
+    fs::write(base.join("tgt/package.json"), "{}\n").expect("tgt package.json");
+    symlink("../tgt/t.test.js", base.join("a/a.test.js")).expect("symlink test file");
+    symlink("real", base.join("linked")).expect("symlink folder");
+    symlink("../tgt/package.json", base.join("sub/package.json")).expect("symlink manifest");
+    symlink("missing-target.json", base.join("sub2/package.json")).expect("dangling manifest");
+
+    let plan = node_plan(&root, vec![node_change("a/a.js")]);
+    assert_node_refused(&plan, &node_no_test_trigger("a/a.js"), "(a)");
+    let plan = node_plan(&root, vec![node_change("linked/r.js")]);
+    assert_node_refused(&plan, &node_missing_folder("./linked"), "(b)");
+    let plan = node_plan(&root, vec![node_change("real/r.js")]);
+    assert_node_planned(&plan, "node --test real/r.test.js", 1, "(c)");
+    let plan = node_plan(&root, vec![node_change("a/a.test.js")]);
+    assert_node_refused(&plan, NODE_NO_SOURCE, "(d)");
+
+    for path in ["sub/x.js", "sub2/y.js"] {
+        let plan = node_plan(&root, vec![node_change(path)]);
+        assert_node_refused(&plan, &format!("{NODE_NESTED}: {path}"), path);
+    }
+
+    // (e) `read_dir` fails on a folder without read permission. The mode keeps
+    // the search bit, so the nested-package probe still sees `NotFound`.
+    let locked = base.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o111)).expect("chmod locked");
+    if fs::read_dir(&locked).is_err() {
+        let plan = node_plan(&root, vec![node_change("locked/x.js")]);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore mode");
+        assert_node_refused(&plan, &node_missing_folder("./locked"), "(e)");
+    } else {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore mode");
+    }
+}
+
+#[test]
+fn node_fast_fallback_runs_automatic_full_plan_never_node() {
+    let jest =
+        "{\"scripts\":{\"test\":\"jest\",\"lint\":\"x\",\"test:ci\":\"x\",\"build\":\"x\"}}\n";
+    let (_tmp, root) = node_fixture_with(jest, &["src/a.js"]);
+    let profile = node_profile();
+
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &profile, true);
+    assert!(!plan.refused, "{plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(node_running_full(NODE_NO_RUNNER)),
+        "{plan:?}"
+    );
+    let want = [
+        "git diff --cached --check",
+        "git diff --check",
+        "npm run build",
+        "npm run lint",
+        "npm run test:ci",
+    ];
+    assert_eq!(node_sorted_commands(&plan), want, "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.starts_with("node "), "{command}");
+        assert_ne!(command, "npm run test", "{plan:?}");
+    }
+
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &profile, false);
+    assert_node_refused(&plan, NODE_NO_RUNNER, "refuse");
+
+    let ambiguous = crate::platform::repository::RepositoryProfile {
+        node: Some(crate::platform::repository::NodeProfile {
+            package_manager: crate::platform::repository::NodePackageManager::Ambiguous,
+            ..node_profile().node.expect("node profile")
+        }),
+        ..Default::default()
+    };
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &ambiguous, true);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(node_running_full(NODE_NO_RUNNER)),
+        "ambiguous: {plan:?}"
+    );
+    assert_eq!(
+        node_sorted_commands(&plan),
+        PY_FULL_G2.to_vec(),
+        "ambiguous: {plan:?}"
+    );
+}
+
+#[test]
+fn node_fast_documents_beside_sources_and_lone_unplanned_docs() {
+    let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js"]);
+
+    let plan = node_plan(&root, vec![node_change("CONTRIBUTING.md")]);
+    assert_node_refused(&plan, NODE_NO_SOURCE, "(c) lone CONTRIBUTING.md");
+
+    for document in [
+        "README.md",
+        "CONTRIBUTING.md",
+        "NOTICE",
+        "docs/guide.md",
+        "docs/img/x.png",
+    ] {
+        let plan = node_plan(&root, vec![node_change(document), node_change("src/a.js")]);
+        assert_node_planned(&plan, "node --test src/a.test.js", 1, document);
+    }
+
+    let plan = node_plan(
+        &root,
+        vec![node_change("docs/Makefile"), node_change("src/a.js")],
+    );
+    assert_node_refused(&plan, &node_unowned("docs/Makefile"), "(d)");
+    let plan = node_plan(
+        &root,
+        vec![node_change("docs/notes.txt"), node_change("src/a.js")],
+    );
+    assert_node_refused(&plan, &node_unowned("docs/notes.txt"), "(e)");
+    let plan = node_plan(
+        &root,
+        vec![node_change("README.md"), node_change("CONTRIBUTING.md")],
+    );
+    assert_node_refused(&plan, NODE_NO_SOURCE, "(f)");
+}

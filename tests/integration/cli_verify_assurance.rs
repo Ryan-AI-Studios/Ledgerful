@@ -2735,3 +2735,117 @@ fn cli_verify_node_live_pin_zero_step_passes() {
         );
     }
 }
+
+// ---- 0696: red probe for the Node fast planner ----
+
+const NODE_CLI_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
+
+const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, so fast scope cannot tell which test files cover a change";
+
+#[test]
+fn cli_verify_node_fast_sibling_test_dry_run_plans_node_test() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            (
+                "package.json",
+                "{\"name\":\"fx\",\"scripts\":{\"test\":\"node --test\"}}\n",
+            ),
+            ("src/a.js", "// x\n"),
+            ("src/a.test.js", "// x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/a.js"), "// y\n").unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "fast", "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(steps[0]["command"], "node --test src/a.test.js", "{value}");
+}
+
+#[test]
+fn cli_verify_node_fast_jest_project_refuses_and_fallback_runs_package_scripts() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            (
+                "package.json",
+                "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest\",\"lint\":\"echo lint\",\"test:ci\":\"echo ci\",\"build\":\"echo build\"}}\n",
+            ),
+            ("src/a.js", "// x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/a.js"), "// y\n").unwrap();
+
+    let refused = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
+    let value = parse_json(&refused);
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        format!(
+            "fast scope unavailable \u{2014} {NODE_CLI_NO_RUNNER}; {NODE_CLI_REMEDY}; refusing full suite (~5-8 min)"
+        ),
+        "{value}"
+    );
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(steps.is_empty(), "{value}");
+
+    let allowed = spawn_verify(
+        root,
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--dry-run",
+            "--json",
+            "--allow-full-fallback",
+        ],
+        None,
+    );
+    assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
+    let value = parse_json(&allowed);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "full", "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        format!(
+            "fast scope unavailable \u{2014} {NODE_CLI_NO_RUNNER}; {NODE_CLI_REMEDY}; running full (~5-8 min)"
+        ),
+        "{value}"
+    );
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    for expected in ["npm run lint", "npm run test:ci", "npm run build"] {
+        assert!(commands.contains(&expected), "{expected}: {value}");
+    }
+    for command in &commands {
+        assert_ne!(*command, "npm run test", "{value}");
+        assert!(!command.starts_with("node "), "{value}");
+    }
+}
