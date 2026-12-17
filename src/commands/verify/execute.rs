@@ -35,6 +35,8 @@ mod capture_ack;
 use capture_ack::{CaptureAck, print_human, root_json};
 use std::cell::Cell;
 
+#[path = "fast_outcome.rs"]
+mod fast_outcome;
 #[path = "verification_origin.rs"]
 mod verification_origin;
 use super::health::{emit_verify_health_json, execute_verify_health};
@@ -184,9 +186,13 @@ fn execute_verify_inner(
     let manual_requested = command_str.is_some();
 
     // 1. Initialize Context
-    let (sampled_fast_plan, sampled_config) = match observed_dirty_plan {
-        Some((plan, config)) => (Some(plan), Some(config)),
-        None => (None, None),
+    let (sampled_fast_plan, sampled_config, sampled_observation) = match observed_dirty_plan {
+        Some(sampled) => (
+            Some(sampled.plan),
+            Some(sampled.config),
+            Some((sampled.packet, sampled.rust)),
+        ),
+        None => (None, None, None),
     };
     let config = sampled_config.unwrap_or_else(|| {
         crate::config::load::load_config(&layout).unwrap_or_else(|e| {
@@ -313,6 +319,15 @@ fn execute_verify_inner(
         classify_working_tree_material(layout.root.as_std_path(), detect_rust)
     };
 
+    // 0698: the change packet and the Rust memo the fast planner saw, kept only
+    // to word the result. A sampled observation brings its own; the two ordinary
+    // overlay arms below store theirs in `fast_packet`.
+    let fast_sampled = sampled_observation.is_some();
+    let (mut fast_packet, fast_rust) = match sampled_observation {
+        Some((packet, rust)) => (packet, rust),
+        None => (None, rust_crates),
+    };
+
     // 0600: true only for the 0288 clean-tree dry-run skip below.
     let mut prediction_clean_tree_skipped = false;
 
@@ -371,19 +386,22 @@ fn execute_verify_inner(
                             // 0203-B: classify from live git paths (replace
                             // snapshot packet.changes). Overlay is not persisted.
                             let conn = ctx.storage.as_ref().map(|s| s.get_connection());
-                            build_fast_scoped_from_overlay_or_fail_closed(
-                                Some(packet),
-                                &layout,
-                                &rules,
-                                &prediction.files,
-                                &config.verify,
-                                &profile,
-                                conn,
-                                auto_index && !isolated_preview,
-                                allow_full_fallback,
-                                rust_crates,
-                                non_rust_present,
-                            )
+                            let (built, live_packet) =
+                                build_fast_scoped_from_overlay_or_fail_closed(
+                                    Some(packet),
+                                    &layout,
+                                    &rules,
+                                    &prediction.files,
+                                    &config.verify,
+                                    &profile,
+                                    conn,
+                                    auto_index && !isolated_preview,
+                                    allow_full_fallback,
+                                    rust_crates,
+                                    non_rust_present,
+                                );
+                            fast_packet = live_packet;
+                            built
                         } else {
                             let conn = ctx.storage.as_ref().map(|s| s.get_connection());
                             crate::verify::plan::build_plan_scoped_with_options(
@@ -413,19 +431,22 @@ fn execute_verify_inner(
                         if scope.is_fast() {
                             if working_tree_has_material_changes(working_material) {
                                 let conn = ctx.storage.as_ref().map(|s| s.get_connection());
-                                build_fast_scoped_from_overlay_or_fail_closed(
-                                    None,
-                                    &layout,
-                                    &rules,
-                                    &prediction.files,
-                                    &config.verify,
-                                    &profile,
-                                    conn,
-                                    auto_index && !isolated_preview,
-                                    allow_full_fallback,
-                                    rust_crates,
-                                    non_rust_present,
-                                )
+                                let (built, live_packet) =
+                                    build_fast_scoped_from_overlay_or_fail_closed(
+                                        None,
+                                        &layout,
+                                        &rules,
+                                        &prediction.files,
+                                        &config.verify,
+                                        &profile,
+                                        conn,
+                                        auto_index && !isolated_preview,
+                                        allow_full_fallback,
+                                        rust_crates,
+                                        non_rust_present,
+                                    );
+                                fast_packet = live_packet;
+                                built
                             } else {
                                 let conn = ctx.storage.as_ref().map(|s| s.get_connection());
                                 crate::verify::plan::build_plan_scoped_with_options(
@@ -596,6 +617,30 @@ fn execute_verify_inner(
         println!();
     }
 
+    // 0698: one outcome for a Deno, Python or Go fast run, computed after the
+    // plan is ordered and capped so the planned list is the executed order. It
+    // is None for every other run, so their output does not change.
+    let fast_check = fast_outcome::classify_run(
+        &fast_outcome::RunFacts {
+            fast_scope: scope.is_fast(),
+            manual: manual_requested,
+            config_plan: config_plan_used,
+            sampled: fast_sampled,
+            dry_run,
+            material: working_material,
+            plan: plan.as_ref(),
+            packet: fast_packet.as_ref(),
+        },
+        || {
+            let profile = crate::platform::repository::detect_repository(layout.root.as_std_path());
+            crate::verify::plan::fast_language(
+                &profile,
+                fast_rust.unwrap_or(crate::verify::plan::RustCrates::Absent),
+                layout.root.as_std_path(),
+            )
+        },
+    );
+
     // MappingRefuse early path: never execute cargo; force fail (vacuous-pass guard).
     // Dry-run and live share this: refuse → exit 1 / Err.
     let selection = SelectionInvocation {
@@ -603,6 +648,7 @@ fn execute_verify_inner(
         scope,
         prediction_state,
         impact_freshness: impact_freshness.as_ref(),
+        fast_check: fast_check.as_ref(),
     };
     let plan_refused = plan.as_ref().is_some_and(|p| p.refused);
     if plan_refused {
@@ -1048,6 +1094,7 @@ fn execute_verify_inner(
             VerificationReporter::report(&ctx, report);
             println!("{}", format_assurance_line(&assurance));
             print_cheap_command_line(&report.results, report.overall_pass);
+            fast_outcome::print_after_assurance(fast_check.as_ref(), report);
         } else {
             // Quiet green: still surface prediction warnings on stderr; no
             // Suggested Actions header on stdout. Assurance sits immediately
@@ -1058,7 +1105,9 @@ fn execute_verify_inner(
                 VerificationReporter::print_prediction_warnings(&report.prediction_warnings);
             }
             println!("{}", format_assurance_line(&assurance));
-            if !print_cheap_command_line(&report.results, report.overall_pass) {
+            if !print_cheap_command_line(&report.results, report.overall_pass)
+                && !fast_outcome::print_pass_lines(fast_check.as_ref(), report, false)
+            {
                 println!("Verification passed");
             }
         }
@@ -1111,13 +1160,22 @@ fn execute_verify_inner(
     }
 }
 
+/// A sampled dirty fast plan with the packet and Rust memo it was planned from.
+/// 0698 keeps the last two only to word the result of a non-refused dry run.
+struct SampledFastPlan {
+    plan: VerificationPlan,
+    config: crate::config::model::Config,
+    packet: Option<crate::impact::packet::ImpactPacket>,
+    rust: Option<crate::verify::plan::RustCrates>,
+}
+
 fn observe_dirty_fast_plan(
     layout: &crate::state::layout::Layout,
     allow_full_fallback: bool,
     dry_run: bool,
     _origin: Option<crate::state::layout::StateDirOrigin>,
     _budget: Option<&crate::change_evidence::pack_store::capture_budget::CaptureBudget>,
-) -> Option<(VerificationPlan, crate::config::model::Config)> {
+) -> Option<SampledFastPlan> {
     use crate::verify::plan::{FastPlanPrefix, RustCrates, classify_fast_plan_prefix};
 
     if !dry_run && layout.pending_legacy_state_dir().is_some() {
@@ -1142,12 +1200,14 @@ fn observe_dirty_fast_plan(
         Ok(packet) => packet,
         Err(_) => {
             return match rust {
-                Some(RustCrates::Unknown(class)) => Some((
-                    crate::verify::plan::refuse_plan_for_trigger(&format!(
+                Some(RustCrates::Unknown(class)) => Some(SampledFastPlan {
+                    plan: crate::verify::plan::refuse_plan_for_trigger(&format!(
                         "Rust detection inconclusive: {class}"
                     )),
                     config,
-                )),
+                    packet: None,
+                    rust,
+                }),
                 _ => None,
             };
         }
@@ -1164,7 +1224,12 @@ fn observe_dirty_fast_plan(
         !dry_run,
         rust,
     ) {
-        FastPlanPrefix::Terminal(plan) if plan.refused || dry_run => Some((plan, config)),
+        FastPlanPrefix::Terminal(plan) if plan.refused || dry_run => Some(SampledFastPlan {
+            plan,
+            config,
+            packet: Some(packet),
+            rust,
+        }),
         #[cfg(any(windows, target_os = "linux"))]
         FastPlanPrefix::Mapping(continuation) if dry_run || !allow_full_fallback => {
             use crate::change_evidence::pack_store::capture_session::with_bound_fast_mapping;
@@ -1192,7 +1257,12 @@ fn observe_dirty_fast_plan(
                 layout.root.as_std_path(),
                 allow_full_fallback,
             );
-            (plan.refused || dry_run).then_some((plan, config))
+            (plan.refused || dry_run).then_some(SampledFastPlan {
+                plan,
+                config,
+                packet: Some(packet),
+                rust,
+            })
         }
         _ => None,
     }
@@ -1305,6 +1375,10 @@ fn is_material_for_profile(path: &std::path::Path, rust: bool) -> bool {
 
 /// Live overlay + classifier for `--scope fast` dirty trees. Shared by Some-packet
 /// and None-packet (P2) arms. Overlay failure is fail-closed (snapshot or refuse).
+///
+/// Also returns the live packet the plan was built from (0698). It is `None`
+/// when the changed files could not be listed (the overlay failed), which the
+/// result wording then says instead of guessing.
 #[allow(clippy::too_many_arguments)]
 fn build_fast_scoped_from_overlay_or_fail_closed(
     snapshot: Option<&crate::impact::packet::ImpactPacket>,
@@ -1318,7 +1392,10 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
     allow_full_fallback: bool,
     rust_crates: Option<crate::verify::plan::RustCrates>,
     non_rust_present: bool,
-) -> crate::verify::plan::VerificationPlan {
+) -> (
+    crate::verify::plan::VerificationPlan,
+    Option<crate::impact::packet::ImpactPacket>,
+) {
     let base = snapshot.cloned().unwrap_or_default();
     let overlaid = match overlay_fast_classifier_packet_with_rust(
         layout,
@@ -1335,13 +1412,16 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
             // Keep status-lock / unreadable-Git failures closed before either
             // the saved-packet route or an authorized full fallback.
             if let Some(crate::verify::plan::RustCrates::Unknown(class)) = rust_crates {
-                return crate::verify::plan::refuse_plan_for_trigger(&format!(
-                    "Rust detection inconclusive: {class}"
-                ));
+                return (
+                    crate::verify::plan::refuse_plan_for_trigger(&format!(
+                        "Rust detection inconclusive: {class}"
+                    )),
+                    None,
+                );
             }
             match snapshot {
                 Some(packet) => {
-                    return crate::verify::plan::build_plan_scoped_with_rust_crates(
+                    let plan = crate::verify::plan::build_plan_scoped_with_rust_crates(
                         packet,
                         rules,
                         predicted,
@@ -1354,6 +1434,7 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
                         allow_full_fallback,
                         rust_crates,
                     );
+                    return (plan, None);
                 }
                 None => {
                     if allow_full_fallback {
@@ -1371,16 +1452,19 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
                                 .to_string(),
                         );
                         plan.refused = false;
-                        return plan;
+                        return (plan, None);
                     }
-                    return crate::verify::plan::refuse_plan_for_trigger(
-                        "no impact packet for dirty tree; run `ledgerful scan --impact`",
+                    return (
+                        crate::verify::plan::refuse_plan_for_trigger(
+                            "no impact packet for dirty tree; run `ledgerful scan --impact`",
+                        ),
+                        None,
                     );
                 }
             }
         }
     };
-    crate::verify::plan::build_plan_scoped_with_rust_crates(
+    let plan = crate::verify::plan::build_plan_scoped_with_rust_crates(
         &overlaid,
         rules,
         predicted,
@@ -1392,7 +1476,8 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
         auto_index,
         allow_full_fallback,
         rust_crates,
-    )
+    );
+    (plan, Some(overlaid))
 }
 
 /// Working-tree material-change probe (0321). Git open/status failure is
@@ -1620,6 +1705,8 @@ struct SelectionInvocation<'a> {
     scope: VerifyScope,
     prediction_state: PredictionState,
     impact_freshness: Option<&'a ImpactFreshness>,
+    /// 0698: the Deno, Python or Go fast outcome, when one applies.
+    fast_check: Option<&'a fast_outcome::FastCheckOutcome>,
 }
 
 impl SelectionInvocation<'_> {
@@ -1817,6 +1904,7 @@ mod overlay_fast_tests {
             Some(crate::verify::plan::RustCrates::Unknown("unreadable")),
             false,
         )
+        .0
     }
 
     #[rstest::rstest]

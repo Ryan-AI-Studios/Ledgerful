@@ -38,6 +38,11 @@ pub struct VerifyCliJson {
     /// `executionAssurance`. Absent on legacy payloads. schemaVersion stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_evidence: Option<SelectionEvidenceJson>,
+    /// What a Deno, Python or Go fast run covered (0698). Not the verdict: read
+    /// `ok` for that. Absent on every other run and on legacy payloads.
+    /// schemaVersion stays 1.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "fastCheck")]
+    pub fast_check: Option<FastCheckJson>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +61,55 @@ pub struct VerifyCliStepJson {
     /// `schemaVersion` stays **1** (additive optional field).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_paths: Option<Vec<String>>,
+}
+
+/// One check named in `fastCheck` (0698). `description` is the planned step
+/// description; it is omitted on `checksRan` when the recorded results cannot
+/// be matched to the plan by position.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FastCheckStepJson {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Coverage of a Deno, Python or Go fast run (0698). `coverage` says how much
+/// of the changed set the plan covered; it is not the verdict.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FastCheckJson {
+    /// `deno`, `python` or `go`.
+    pub language: String,
+    /// `checks`, `partly-checked`, `whitespace-only`, `none` or `incomplete`.
+    pub coverage: String,
+    /// Only when `coverage` is `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `ran` on an executed payload, `planned` on a dry-run payload.
+    pub state: String,
+    pub check_count: usize,
+    /// Executed payload only: the recorded commands, in the order they ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks_ran: Vec<FastCheckStepJson>,
+    /// Dry-run payload only: the planned steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks_planned: Vec<FastCheckStepJson>,
+    /// Executed payload only: planned checks never started after a timeout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks_not_run: Vec<FastCheckStepJson>,
+    /// Total documents or images left without a test or lint step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchecked_count: Option<usize>,
+    /// The first 20 of them, sorted, raw (not escaped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked_paths: Vec<String>,
+    /// `deno-format` and `deno-lint` when the planner found no changed script.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_checks: Vec<String>,
+    /// `false` only: the plan was built without a change packet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes_listed: Option<bool>,
 }
 
 /// Derive step status from exit code — single definition for DoD-10.
@@ -117,6 +171,7 @@ impl VerifyCliJson {
             matched_steps,
             execution_assurance: Some(execution_assurance),
             selection_evidence: None,
+            fast_check: None,
         }
     }
 
@@ -124,6 +179,12 @@ impl VerifyCliJson {
     /// signature; this is the only way the field is populated.
     pub fn with_selection_evidence(mut self, evidence: SelectionEvidenceJson) -> Self {
         self.selection_evidence = Some(evidence);
+        self
+    }
+
+    /// Attach the 0698 `fastCheck` object. `from_report` keeps its signature.
+    pub fn with_fast_check(mut self, fast_check: FastCheckJson) -> Self {
+        self.fast_check = Some(fast_check);
         self
     }
 
@@ -598,5 +659,34 @@ mod verify_cli_json_tests {
         assert!(packet["omissions"].is_array());
         // The existing sibling packet is untouched and distinct.
         assert!(value.get("executionAssurance").is_some());
+    }
+
+    #[test]
+    fn fast_check_is_absent_without_the_builder_and_additive_with_it() {
+        let report = sample_report(vec![sample_result("cargo fmt --all -- --check", 0)], None);
+        let bare = VerifyCliJson::from_report(
+            &report,
+            VerifyScope::Fast,
+            None,
+            fixture_assurance(&report),
+        );
+        assert!(bare.fast_check.is_none());
+        let absent = bare.to_json_string().unwrap();
+        assert!(!absent.contains("fastCheck"), "{absent}");
+        let legacy: VerifyCliJson = serde_json::from_str(&absent).unwrap();
+        assert!(legacy.fast_check.is_none());
+
+        let fast: FastCheckJson = serde_json::from_str(
+            r#"{"language":"go","coverage":"checks","state":"ran","checkCount":1}"#,
+        )
+        .unwrap();
+        let present = bare.with_fast_check(fast).to_json_string().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&present).unwrap();
+        assert_eq!(value["schemaVersion"], 1);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["fastCheck"]["language"], "go");
+        assert_eq!(value["fastCheck"]["checkCount"], 1);
+        assert!(value["fastCheck"].get("reason").is_none());
+        assert!(value["fastCheck"].get("checksRan").is_none());
     }
 }

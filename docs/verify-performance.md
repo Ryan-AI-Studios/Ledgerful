@@ -101,6 +101,34 @@ A green run does not prove that the tests of the changed file ran: a test file t
 
 Known limits: the live check sees uncommitted and untracked changes only. The overlay and the dirty gate decide which changed paths reach the planner before these rules run, and a Node project does not get the wider live check that the Deno, Python and Go sections above describe: only paths of the legacy file types (source, config and document extensions such as `.js`, `.ts`, `.json`, `.yaml` and `.md`, a fixed list of manifest and lockfile names, and `packaging/`) make the tree dirty on their own; once a scanned source file exists on disk, other changed paths outside the cheap list do too, and the unchanged zero-step rules then decide. A lone `.gitignore`, `bun.lockb`, `.mts` or `docs/notes.txt` change, or a rename whose destination is such a path, still passes with no steps either way, whether or not the planner would refuse it (the zero-step paragraph above says what happens to the same paths beside a changed source file). A path under `node_modules/`, if it reaches the planner, is refused. On a repository with a Node project, nested Rust crates and no root `Cargo.toml`, the selection can differ between change sets, because nested-crate discovery runs only for some change sets. CI never runs `node` for this feature: the tests in this repository prove the planned commands, the file selection and the refusal texts, not `node`'s execution, and what is said here about how `node` behaves was observed with Node 24.15.0 on one Windows host.
 
+### Result wording on the Deno, Python and Go fast check (0698)
+
+On `ledgerful verify --scope fast` in a repository whose fast planner is Deno, Python or Go, the result line says what ran. The exit code, `ok`, the planners and the refusals are unchanged; only the words and one optional JSON field are new. A manual command, `[[verify.steps]]`, `--scope full`, a Rust project and any other repository (including Node) print what they printed before.
+
+| Case | Quiet output after the assurance line | Verbose output after the assurance line |
+|---|---|---|
+| Checks ran and passed | `Verification passed: <n> check(s) ran and succeeded (<names>).` | the per-step `SUCCESS Verification passed for: <cmd>` lines only |
+| Documents or images beside the sources | the line above, then `Not checked: <paths> (documents or images; no test or lint step covers them).` | the per-step lines, then the `Not checked:` line |
+| Deno, no changed script | the first line, then `Not run: deno format check and deno lint (the planner found no changed script for them).` | the per-step lines, then the `Not run:` line |
+| Only the two whitespace checks ran | `Only whitespace checks ran and passed (<names>). No <Python tests, Go tests or Deno tasks> were planned for this project.` | the same line |
+| Changed files could not be listed | the row's line, then `Changed files could not be listed, so this run does not say which of them were checked.` | the same notice |
+| No uncommitted change the check examines | `No checks ran: the fast check found no uncommitted changes that it examines. Committed changes are not checked.` | the same line |
+| Documents or images only | `No checks ran: the changes the fast check examines are documents or images (<paths>). It has no check for them.` | the same line |
+| Every changed file is in a location the check does not examine | `No checks ran: the changed files the fast check found are all in locations it does not examine (the watch ignore list or an exempt directory).` | the same line |
+| Not a git repository, or git could not open it | `No checks ran: this directory is not a git repository, or git could not open it, so no changed files were examined.` | the same line |
+| The planner planned no step | `No checks ran: the fast check planned no steps for these changes.` | the same line |
+| A step timed out and later steps never started | the existing failure output, then `Not run: <names> (stopped after the timed-out check).` | the same line |
+
+`<names>` lists the first three commands that ran, in recorded order, each cut at 48 characters, then ` and N more`, joined by `; `. Path lists show five paths of at most 60 characters, then ` and N more`. Control characters in a name or path are escaped on the human line. In `--dry-run` the human output is unchanged.
+
+`--json` and `--dry-run --json` gain one optional object, `fastCheck`, on these runs only. `coverage` is `checks`, `partly-checked`, `whitespace-only`, `none` or `incomplete`; it describes what the plan covered and is not the verdict. Read `ok` for the verdict. The field list is in `docs/agent-output-contract.md`.
+
+After this change the terminal output and the `fastCheck` field report that no check ran. The saved record of such a run (`verification_runs.overall_pass`, `latest-verify.json`, `verify-history.json`, the dashboard health card, the repository summary and `verification_must_pass`) still counts the run as a pass. A follow-up change is required to finish the rule.
+
+Limit: a policy denial, a missing program or another runner error aborts with the existing error and no result summary. The `Not run:` line and `checksNotRun` exist only for a run that produces a report, which a timeout does.
+
+To find scripts that match the old bare line, search for the exact line `Verification passed`: it is no longer printed on these runs. Match the prefix `Verification passed:` for a real pass, and the prefix `No checks ran:` for a run in which nothing was checked.
+
 ### Fast-or-refuse class table (never surprise full hang)
 
 Classifier order is load-bearing (`--scope fast` only). **LiveEmpty** is

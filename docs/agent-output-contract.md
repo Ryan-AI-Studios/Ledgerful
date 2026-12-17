@@ -450,7 +450,7 @@ refused). After a PATH upgrade alone:
 
 | Outcome | Default (non-verbose) stdout |
 |---|---|
-| **Pass** | Per-step `[i/n] Running:` + compact `ok` + elapsed; one assurance line immediately before trailing `Verification passed` only when the recording is not all `git --version`; an all-`git --version` recording prints `Cheap command recorded: git --version. Not a project-suite pass.` instead and adds `cheap-command`; **no** SUCCESS banner / plan banner / Suggested Actions |
+| **Pass** | Per-step `[i/n] Running:` + compact `ok` + elapsed; one assurance line immediately before trailing `Verification passed` only when the recording is not all `git --version`; an all-`git --version` recording prints `Cheap command recorded: git --version. Not a project-suite pass.` instead and adds `cheap-command`; **no** SUCCESS banner / plan banner / Suggested Actions. On a Deno, Python or Go fast run the trailing line is the wording under `fastCheck` below, not the bare `Verification passed` |
 | **Fail** | Per-step `[i/n] Running:` → `FAILURE` lines → structured fail block → Suggested Actions → one assurance line (`results recorded` is not pass wording; no `Verification passed`) → miette `Verification failed` on stderr; exit non-zero |
 
 `--verbose` / `-v` restores plan banner, per-step SUCCESS (as-is, no compact ok
@@ -519,7 +519,41 @@ Primary example — **MappingRefuse** (default when fast cannot scope; empty
 
 `executionAssurance` is additive on new producers. Root `schemaVersion` stays 1. A missing outer key deserializes as absent. `testCasesRun` is JSON `null` and the key is present; a missing inner field is not zero. `passedSteps` and `failedSteps` count command exits, not test cases. `results-recorded` means the recorded commands match the plan. `results recorded` is not pass wording. `runner-reported-no-tests` is a direct `cargo nextest run` exit 4. The human line says `runner reported no tests`. That phrase is not an exclusion detection. `npm run test:ci` / `yarn run test:ci` / `pnpm run test:ci` / `deno task test:ci` stay `testCommandEvidence: unknown` (`unknown-command-semantics`). Fatal verify exits stay fatal: no partial JSON and no assurance line. This object is not `verifySignatures.assurance`.
 
-Quiet success prints the assurance line immediately before `Verification passed` only when the recording is not all `git --version`. An all-`git --version` recording prints `Cheap command recorded: git --version. Not a project-suite pass.` instead and adds `cheap-command`. `scopeExecuted` `full` on that recording is the default scope token when `--scope` is omitted. Verbose success still prints the per-step line `Verification passed for: git --version`, then the assurance line once, then the recorded sentence, and does not add a line equal to `Verification passed`. Failure of an all-`git --version` recording prints the assurance line, stderr `Verification failed`, and exactly once `Cheap command failed: git --version. Not a project-suite result.` Any other failure prints the assurance line after Suggested Actions, then miette `Verification failed` on stderr, and does not say `Verification passed`. Dry-run prints the assurance line immediately before the existing footer and does not add `cheap-command`. JSON mode prints no human assurance line and no cheap sentence. MCP `verify_plan` flattens the plan and adds `executionAssurance` with `execution: planned` (or `refused` when the plan is refused), `recordedSteps: 0`, and `selectionCompleteness: not-established`. The description says this is a prediction, no verification commands are executed, and completeness is not established.
+Quiet success prints the assurance line immediately before `Verification passed` only when the recording is not all `git --version`. On a Deno, Python or Go fast run the trailing line is replaced by the wording under `fastCheck` (0698). An all-`git --version` recording prints `Cheap command recorded: git --version. Not a project-suite pass.` instead and adds `cheap-command`. `scopeExecuted` `full` on that recording is the default scope token when `--scope` is omitted. Verbose success still prints the per-step line `Verification passed for: git --version`, then the assurance line once, then the recorded sentence, and does not add a line equal to `Verification passed`. Failure of an all-`git --version` recording prints the assurance line, stderr `Verification failed`, and exactly once `Cheap command failed: git --version. Not a project-suite result.` Any other failure prints the assurance line after Suggested Actions, then miette `Verification failed` on stderr, and does not say `Verification passed`. Dry-run prints the assurance line immediately before the existing footer and does not add `cheap-command`. JSON mode prints no human assurance line and no cheap sentence. MCP `verify_plan` flattens the plan and adds `executionAssurance` with `execution: planned` (or `refused` when the plan is refused), `recordedSteps: 0`, and `selectionCompleteness: not-established`. The description says this is a prediction, no verification commands are executed, and completeness is not established.
+
+### `fastCheck` (0698)
+
+`fastCheck` is an additive optional object on executed `verify --json` and on `verify --json --dry-run`. It appears only for `--scope fast` in a repository whose fast planner is Deno, Python or Go, and never on a refusal, a manual command, a `[[verify.steps]]` plan, `--scope full`, a Rust project or any other repository. Root `schemaVersion` stays 1. Consumers must ignore unknown keys. It is not `executionAssurance` and not `selectionEvidence`.
+
+```json
+{
+  "fastCheck": {
+    "language": "go",
+    "coverage": "partly-checked",
+    "state": "ran",
+    "checkCount": 1,
+    "checksRan": [{ "command": "go test ./a", "description": "Scoped: go test on 1 package(s)" }],
+    "uncheckedCount": 1,
+    "uncheckedPaths": ["README.md"]
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `language` | `deno`, `python` or `go` |
+| `coverage` | `checks`, `partly-checked`, `whitespace-only`, `none` or `incomplete`. It says how much of the changed set the plan covered. It is not the verdict: read `ok` |
+| `reason` | only when `coverage` is `none`: `no-examined-changes`, `git-unavailable`, `documents-only`, `ignored-paths-only` or `no-steps-planned` |
+| `state` | `ran` on an executed payload, `planned` on a dry-run payload |
+| `checkCount` | length of `checksRan` (executed) or `checksPlanned` (dry run) |
+| `checksRan` | executed only: the recorded commands in the order they ran; `description` is present when the results match the plan by position |
+| `checksPlanned` | dry run only: the planned steps |
+| `checksNotRun` | executed only, omitted when empty: planned checks that never started because a step timed out. When present, `coverage` is `incomplete` |
+| `uncheckedCount`, `uncheckedPaths` | documents or images no test or lint step covers: the total, and the first 20, sorted and unescaped |
+| `skippedChecks` | `deno-format` and `deno-lint` when the planner found no changed script |
+| `changesListed` | `false` only: the plan was built without a change packet, so the lists above say nothing about which files were checked |
+
+On the same runs the quiet success line is no longer the bare `Verification passed`. A real pass prints `Verification passed: <n> check(s) ran and succeeded (<names>).`; a run in which nothing was checked prints a line that begins `No checks ran:`; the table is in `docs/verify-performance.md`. The saved record of a run in which no check ran still counts the run as a pass; a follow-up change is required to finish that rule.
 
 ### `selectionEvidence` (0600)
 

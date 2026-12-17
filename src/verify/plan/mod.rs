@@ -87,6 +87,7 @@ mod embedded;
 pub(crate) use embedded::{RustCrates, path_component_matches, repo_has_rust_crates};
 mod non_rust_embed;
 pub(crate) use non_rust_embed::{NonRustPresence, decide_non_rust, repo_has_non_rust_sources};
+mod coverage;
 mod deno;
 mod ecosystem;
 mod full;
@@ -102,6 +103,7 @@ pub use full::{build_plan, resolve_default_test_command, resolve_doctest_command
 pub(crate) use scoped::build_plan_scoped_with_rust_crates;
 pub use scoped::{build_plan_scoped, build_plan_scoped_with_options};
 
+pub(crate) use coverage::{FastLanguage, documents_only, fast_language, is_document};
 pub(crate) use ecosystem::fast_planner_owns_repository;
 pub(crate) use full::build_plan_with_scope;
 #[cfg(test)]
