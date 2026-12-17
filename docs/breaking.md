@@ -24,10 +24,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 | Before | After |
 | :--- | :--- |
-| `ledgerful verify --scope fast` on a Deno, Python or Go project ended a successful run in quiet mode with the line `Verification passed` (verbose, failed, refused and dry runs did not end with that line) | a real pass prints `Verification passed: <n> check(s) ran and succeeded (<names>).`; a pass that ran only the whitespace checks prints `Only whitespace checks ran and passed (...)`; a run in which nothing was checked prints a line that begins `No checks ran:` |
+| `ledgerful verify --scope fast` on a Deno, Python or Go project ended a successful run in quiet mode with the line `Verification passed` (verbose, failed, refused and dry runs did not end with that line) | in quiet mode a real pass prints `Verification passed: <n> check(s) ran and succeeded (<names>).`; a pass that ran only the whitespace checks prints `Only whitespace checks ran and passed (...)`; a run in which nothing was checked prints a line that begins `No checks ran:` |
 | `VerifyCliJson` and `VerifyDryRunJson` had no `fast_check` field | both gain `fast_check: Option<FastCheckJson>`, serialized as the optional `fastCheck` key; a library caller that builds either struct by literal must add `fast_check: None` |
 
-Exit codes, `ok` and `schemaVersion` are unchanged. A script that tested for the exact line `Verification passed` on these runs should match one of the three prefixes a successful run's result line now starts with (`Verification passed:`, `Only whitespace checks ran and passed` or `No checks ran:`), or read `ok` from `--json`.
+Exit codes, `ok` and `schemaVersion` are unchanged. A script that tested for the exact line `Verification passed` on these runs should, in quiet mode, match one of the three prefixes a successful run's result line now starts with (`Verification passed:`, `Only whitespace checks ran and passed` or `No checks ran:`), or read `ok` and `fastCheck.coverage` from `--json` (`ok` stays `true` on a run with no checks); in verbose mode a real pass prints no aggregate pass line.
 
 ### Verify execution assurance (0555)
 

@@ -75,7 +75,10 @@ pub(super) struct FastCheckOutcome {
     pub(super) unchecked_paths: Vec<String>,
     /// `deno-format` and `deno-lint` when a scoped Deno plan has no script step.
     pub(super) skipped_checks: Vec<&'static str>,
-    /// False only when a plan with steps was built without a change packet.
+    /// `false` when the plan has steps and the run could not list the current
+    /// changes (the live change list failed, so the plan may have been built
+    /// from a saved snapshot or without a packet). A run with no steps omits
+    /// the key.
     pub(super) changes_listed: bool,
 }
 
