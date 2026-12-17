@@ -11421,3 +11421,350 @@ fn go_full_gate_case_variants_of_pruned_names() {
         );
     }
 }
+
+// ---- 0696: pin today's behaviour on Node-only repositories ----
+
+const NODE_PKG_TEST: &str = "{\"name\":\"fx\",\"scripts\":{\"test\":\"node --test\"}}\n";
+
+/// The 27 root markers (6 Python, 21 foreign) that keep a repository off the
+/// Node planner, spelled out so a change to a constant is caught.
+const NODE_MARKERS: &[&str] = &[
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+    "pytest.ini",
+    "tox.ini",
+    "go.mod",
+    "go.work",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "build.sbt",
+    "CMakeLists.txt",
+    "Gemfile",
+    "composer.json",
+    "Package.swift",
+    "mix.exs",
+    "pubspec.yaml",
+    "build.zig",
+    "meson.build",
+    "MODULE.bazel",
+    "WORKSPACE",
+    "WORKSPACE.bazel",
+    "global.json",
+    "Directory.Build.props",
+];
+
+/// A repository root with the given `package.json` body and every listed file
+/// (body `// x`).
+fn node_fixture_with(
+    package_json: &str,
+    files: &[&str],
+) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(&str, &str)> = vec![("package.json", package_json)];
+    entries.extend(files.iter().map(|path| (*path, "// x\n")));
+    foreign_fixture(&entries)
+}
+
+fn node_fixture(files: &[&str]) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    node_fixture_with(NODE_PKG_TEST, files)
+}
+
+/// A Node profile with only a `test` script (so its full plan is the two
+/// whitespace checks), empty evidence like `node_profile`.
+fn node_script_profile() -> crate::platform::repository::RepositoryProfile {
+    crate::platform::repository::RepositoryProfile {
+        node: Some(crate::platform::repository::NodeProfile {
+            package_manager: crate::platform::repository::NodePackageManager::Npm,
+            scripts: ["test"].into_iter().map(String::from).collect(),
+            workspaces_declared: false,
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn node_fast_pin_rust_beside_package_json_keeps_cargo_plan() {
+    let profile = crate::platform::repository::RepositoryProfile {
+        node: node_profile().node,
+        ..rust_profile()
+    };
+    let cargo = "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n";
+    let (_tmp_with, root_with) = foreign_fixture(&[
+        ("Cargo.toml", cargo),
+        ("src/lib.rs", "pub fn a() {}\n"),
+        ("package.json", NODE_PKG_TEST),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+    ]);
+    let (_tmp_without, root_without) =
+        foreign_fixture(&[("Cargo.toml", cargo), ("src/lib.rs", "pub fn a() {}\n")]);
+    let packet = packet_with_paths(&["src/lib.rs"]);
+    let with_plan = plan_at(&root_with, &packet, None, &profile);
+    let without_plan = plan_at(&root_without, &packet, None, &profile);
+    assert_eq!(with_plan, without_plan, "{with_plan:?}");
+}
+
+#[test]
+fn node_fast_pin_markers_deno_and_malformed_cargo_keep_0687_text() {
+    let mut rows: Vec<(&str, &str)> = NODE_MARKERS.iter().map(|name| (*name, "x\n")).collect();
+    rows.push(("deno.json", "{}\n"));
+    rows.push(("deno.jsonc", "{}\n"));
+    assert_eq!(rows.len(), 29);
+    for (name, body) in rows {
+        let (_tmp, root) = foreign_fixture(&[
+            ("package.json", NODE_PKG_TEST),
+            ("src/a.js", "// x\n"),
+            ("src/a.test.js", "// x\n"),
+            (name, body),
+        ]);
+        let profile = crate::platform::repository::detect_repository(root.as_std_path());
+        let refused = deno_plan(&root, deno_changes(&["src/a.js"]), &profile, false);
+        assert!(refused.refused, "{name}: {refused:?}");
+        assert!(refused.steps.is_empty(), "{name}: {refused:?}");
+        assert_eq!(
+            refused.fallback_reason.as_deref(),
+            Some(NO_PLANNER_REFUSED),
+            "{name}"
+        );
+        let allowed = deno_plan(&root, deno_changes(&["src/a.js"]), &profile, true);
+        assert!(!allowed.refused, "{name}: {allowed:?}");
+        assert_eq!(
+            allowed.fallback_reason.as_deref(),
+            Some(NO_PLANNER_FULL),
+            "{name}"
+        );
+    }
+
+    // A malformed root Cargo.toml refuses before any planner, with its own
+    // text, and `refuse_plan` ignores `allow_full_fallback`.
+    let (_tmp, root) = foreign_fixture(&[
+        ("package.json", NODE_PKG_TEST),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+        ("Cargo.toml", "[package\n"),
+    ]);
+    let profile = crate::platform::repository::detect_repository(root.as_std_path());
+    for allow_full_fallback in [false, true] {
+        let plan = deno_plan(
+            &root,
+            deno_changes(&["src/a.js"]),
+            &profile,
+            allow_full_fallback,
+        );
+        assert!(plan.refused, "allow={allow_full_fallback}: {plan:?}");
+        assert!(
+            plan.steps.is_empty(),
+            "allow={allow_full_fallback}: {plan:?}"
+        );
+        assert_eq!(
+            plan.fallback_reason,
+            Some(pinned_refusal(
+                "Rust detection inconclusive: malformed Cargo.toml"
+            )),
+            "allow={allow_full_fallback}"
+        );
+    }
+}
+
+fn node_sorted_commands(plan: &VerificationPlan) -> Vec<String> {
+    let mut sorted: Vec<String> = plan.steps.iter().map(|step| step.command.clone()).collect();
+    sorted.sort();
+    sorted
+}
+
+#[test]
+fn node_full_pin_declared_manager_conflicting_lockfiles_and_broken_manifest() {
+    let g2: Vec<String> = PY_FULL_G2
+        .iter()
+        .map(|command| command.to_string())
+        .collect();
+    let rules = Rules::default();
+    let config = crate::config::model::VerifyConfig::default();
+    let full = |root: &camino::Utf8Path,
+                profile: &crate::platform::repository::RepositoryProfile|
+     -> Vec<String> {
+        node_sorted_commands(&py_full_plan(root, profile, &rules, &config, &[]))
+    };
+
+    // (a) A recognised declaration beats the conflicting lockfiles.
+    let declared = "{\"packageManager\":\"npm@10.0.0\",\"scripts\":{\"lint\":\"x\",\"build\":\"x\",\"test\":\"x\"}}\n";
+    let (_tmp_a, root_a) = foreign_fixture(&[
+        ("package.json", declared),
+        ("package-lock.json", "{}\n"),
+        ("yarn.lock", "\n"),
+    ]);
+    let profile_a = crate::platform::repository::detect_repository(root_a.as_std_path());
+    assert_eq!(
+        profile_a.node.as_ref().map(|node| &node.package_manager),
+        Some(&crate::platform::repository::NodePackageManager::Npm),
+        "(a): {profile_a:?}"
+    );
+    let mut want_a = g2.clone();
+    want_a.push("npm run build".to_string());
+    want_a.push("npm run lint".to_string());
+    assert_eq!(full(&root_a, &profile_a), want_a, "(a)");
+
+    // (b) An unrecognised declaration with the same lockfiles is ambiguous.
+    let unrecognised = "{\"packageManager\":\"foo@1\",\"scripts\":{\"lint\":\"x\",\"build\":\"x\",\"test\":\"x\"}}\n";
+    let (_tmp_b, root_b) = foreign_fixture(&[
+        ("package.json", unrecognised),
+        ("package-lock.json", "{}\n"),
+        ("yarn.lock", "\n"),
+    ]);
+    let profile_b = crate::platform::repository::detect_repository(root_b.as_std_path());
+    assert_eq!(
+        profile_b.node.as_ref().map(|node| &node.package_manager),
+        Some(&crate::platform::repository::NodePackageManager::Ambiguous),
+        "(b): {profile_b:?}"
+    );
+    assert_eq!(full(&root_b, &profile_b), g2, "(b)");
+
+    // (c) A broken package.json alone has no Node profile.
+    let (_tmp_c, root_c) = foreign_fixture(&[("package.json", "{\n")]);
+    let profile_c = crate::platform::repository::detect_repository(root_c.as_std_path());
+    assert!(profile_c.node.is_none(), "(c): {profile_c:?}");
+    assert_eq!(full(&root_c, &profile_c), g2, "(c)");
+}
+
+#[test]
+fn node_full_pin_node_project_full_plan_unchanged() {
+    use crate::platform::repository::NodePackageManager;
+    let g2: Vec<String> = PY_FULL_G2
+        .iter()
+        .map(|command| command.to_string())
+        .collect();
+    let (_tmp, root) = node_fixture(&[]);
+    let config = crate::config::model::VerifyConfig::default();
+    let profile_with =
+        |manager: NodePackageManager| crate::platform::repository::RepositoryProfile {
+            node: Some(crate::platform::repository::NodeProfile {
+                package_manager: manager,
+                scripts: ["lint", "test", "test:ci", "build"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                workspaces_declared: false,
+            }),
+            ..Default::default()
+        };
+
+    // (a) Four spellings, both scopes: the two checks plus lint, test:ci and
+    // build; never `test`.
+    for (manager, runner) in [
+        (NodePackageManager::Npm, "npm"),
+        (NodePackageManager::Pnpm, "pnpm"),
+        (NodePackageManager::Yarn, "yarn"),
+        (NodePackageManager::Bun, "bun"),
+    ] {
+        let profile = profile_with(manager);
+        let mut want = g2.clone();
+        for script in ["build", "lint", "test:ci"] {
+            want.push(format!("{runner} run {script}"));
+        }
+        want.sort();
+        for (index, scope) in [VerifyScope::Full, VerifyScope::Fast]
+            .into_iter()
+            .enumerate()
+        {
+            let mut got: Vec<String> = crate::verify::auto_policy::build_auto_policy(
+                &profile,
+                &config,
+                root.as_std_path(),
+                scope,
+            )
+            .iter()
+            .map(|step| step.command.clone())
+            .collect();
+            got.sort();
+            assert_eq!(got, want, "{runner} scope#{index}");
+            assert!(
+                !got.contains(&format!("{runner} run test")),
+                "{runner} scope#{index}: {got:?}"
+            );
+        }
+    }
+
+    // (b) Ambiguous manager: only the two neutral checks.
+    let mut got: Vec<String> = crate::verify::auto_policy::build_auto_policy(
+        &profile_with(NodePackageManager::Ambiguous),
+        &config,
+        root.as_std_path(),
+        VerifyScope::Full,
+    )
+    .iter()
+    .map(|step| step.command.clone())
+    .collect();
+    got.sort();
+    assert_eq!(got, g2, "ambiguous");
+
+    // (c) A `node --test` project's full plan holds no node command.
+    let plan = py_full_plan(
+        &root,
+        &node_script_profile(),
+        &Rules::default(),
+        &config,
+        &[],
+    );
+    assert_eq!(node_sorted_commands(&plan), g2, "(c): {plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.starts_with("node "), "(c): {command}");
+    }
+}
+
+#[test]
+fn node_fast_pin_zero_step_passes_unchanged_in_node_project() {
+    let lone = [
+        "README.md",
+        "CHANGELOG.md",
+        "LICENSE",
+        "LICENSE.txt",
+        "docs/guide.md",
+        "docs/notes.txt",
+        "docs/Makefile",
+        ".gitignore",
+        ".npmrc",
+        ".nvmrc",
+        "bun.lock",
+    ];
+    let mut files = vec!["src/a.js", "src/a.test.js"];
+    files.extend(lone);
+    let (_tmp, root) = node_fixture(&files);
+    let profile = node_script_profile();
+    for path in lone {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(!plan.refused, "{path}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{path}: {plan:?}");
+        assert_eq!(plan.fallback_reason, None, "{path}: {plan:?}");
+    }
+}
+
+#[test]
+fn node_fast_pin_shared_infrastructure_path_runs_full_plan() {
+    let (_tmp, root) = node_fixture(&["src/config/settings.js", "src/config/settings.test.js"]);
+    let profile = node_script_profile();
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/config/settings.js"]),
+        &profile,
+        false,
+    );
+    assert!(!plan.refused, "{plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched")),
+        "{plan:?}"
+    );
+    let full = py_full_plan(
+        &root,
+        &profile,
+        &Rules::default(),
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), commands(&full), "{plan:?}");
+    assert_eq!(node_sorted_commands(&plan), PY_FULL_G2.to_vec(), "{plan:?}");
+}

@@ -2646,3 +2646,92 @@ fn cli_verify_go_full_allow_full_fallback_dry_run_plans_go_test() {
         "{value}"
     );
 }
+
+// ---- 0696: pin today's behaviour on Node-only repositories ----
+
+const NODE_CLI_PACKAGE: &str = "{\"name\":\"fx\",\"scripts\":{\"test\":\"node --test\"}}\n";
+
+#[test]
+fn cli_verify_node_fast_pin_configured_steps_replace_plan() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[
+            ("package.json", NODE_CLI_PACKAGE),
+            ("src/a.js", "// x\n"),
+            ("src/a.test.js", "// x\n"),
+        ],
+    );
+    git_add_and_commit(root, "init");
+
+    let _ = spawn_verify(root, &["init"], None);
+    fs::create_dir_all(root.join(".ledgerful")).unwrap();
+    fs::write(
+        root.join(".ledgerful/config.toml"),
+        "[verify]\nmode = \"explicit\"\n\n[[verify.steps]]\ndescription = \"configured\"\ncommand = \"git --version\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/a.js"), "// y\n").unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(steps[0]["command"], "git --version", "{value}");
+    for step in steps {
+        let command = step["command"].as_str().unwrap_or("");
+        assert!(!command.contains("node"), "{value}");
+    }
+}
+
+#[test]
+fn cli_verify_node_live_pin_zero_step_passes() {
+    for case in ["gitignore", "readme", "nvmrc"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        write_python_cli_fixture(
+            root,
+            &[
+                ("package.json", NODE_CLI_PACKAGE),
+                ("src/a.js", "// x\n"),
+                ("src/a.test.js", "// x\n"),
+                (".gitignore", "bin\n"),
+                ("README.md", "# fx\n"),
+                (".nvmrc", "18\n"),
+            ],
+        );
+        git_add_and_commit(root, "init");
+        match case {
+            "gitignore" => fs::write(root.join(".gitignore"), "bin\nobj\n").unwrap(),
+            "readme" => fs::write(root.join("README.md"), "# fx\n\nchanged\n").unwrap(),
+            _ => fs::write(root.join(".nvmrc"), "20\n").unwrap(),
+        }
+        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert!(
+            out.status.success(),
+            "{case}: zero-step change must pass; stdout={stdout:?} stderr={stderr:?}"
+        );
+        let lines = nonempty_lines(&stdout);
+        assert!(
+            lines.len() >= 2,
+            "{case}: expected assurance then Verification passed: {lines:?}"
+        );
+        let last = lines[lines.len() - 1];
+        let before = lines[lines.len() - 2];
+        assert_eq!(last, "Verification passed", "{case}: {lines:?}");
+        assert!(
+            before.contains("no verification steps planned; nothing executed"),
+            "{case}: before the trailing pass line: {before:?}"
+        );
+    }
+}
