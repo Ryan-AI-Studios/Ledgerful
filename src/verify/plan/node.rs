@@ -276,7 +276,8 @@ fn real_directory(repo_root: &Path, rel: &str) -> Option<std::path::PathBuf> {
 
 /// The names of the regular files (not symbolic links) in a folder, from one
 /// complete listing. Any failure, including an `Err` item while iterating,
-/// is `None`; an entry is never skipped.
+/// is `None`. A regular file whose name is not UTF-8 is left out (it cannot
+/// equal a test name); nothing else is skipped.
 fn folder_files(repo_root: &Path, dir: &str) -> Option<BTreeSet<String>> {
     let path = real_directory(repo_root, dir)?;
     let entries = std::fs::read_dir(&path).ok()?;
@@ -498,7 +499,7 @@ pub(super) fn plan_fast_steps(
     let bytes = joined.len();
     if bytes > MAX_ARG_BYTES {
         return Err(format!(
-            "too many changed test files to pass on one command line ({count} files, {bytes} bytes of arguments, limit {MAX_ARG_BYTES}); {REMEDY}"
+            "too many test files to pass on one command line ({count} files, {bytes} bytes of arguments, limit {MAX_ARG_BYTES}); {REMEDY}"
         ));
     }
     if args.is_empty() {

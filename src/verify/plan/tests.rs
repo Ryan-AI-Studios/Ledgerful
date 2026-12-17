@@ -12425,7 +12425,7 @@ fn node_fast_argument_cap_boundary() {
     let (_tmp, plan) = build(55);
     assert_node_refused(
         &plan,
-        "too many changed test files to pass on one command line (55 files, 6104 bytes of arguments, limit 6000)",
+        "too many test files to pass on one command line (55 files, 6104 bytes of arguments, limit 6000)",
         "55",
     );
 }
