@@ -546,12 +546,12 @@ Quiet success prints the assurance line immediately before `Verification passed`
 | `reason` | only when `coverage` is `none`: `no-examined-changes`, `git-unavailable`, `documents-only`, `ignored-paths-only` or `no-steps-planned` |
 | `state` | `ran` on an executed payload, `planned` on a dry-run payload |
 | `checkCount` | length of `checksRan` (executed) or `checksPlanned` (dry run) |
-| `checksRan` | executed only: the recorded commands in the order they ran; `description` is present when the results match the plan by position |
+| `checksRan` | executed only: the recorded commands in the order they ran; `description` is present only when the run recorded exactly as many results as the plan has steps and the command at that position equals the planned command; after a run that stopped early it is omitted |
 | `checksPlanned` | dry run only: the planned steps |
 | `checksNotRun` | executed only, omitted when empty: planned checks that never started because a step timed out. When present, `coverage` is `incomplete` |
-| `uncheckedCount`, `uncheckedPaths` | documents or images no test or lint step covers: the total, and the first 20, sorted and unescaped |
-| `skippedChecks` | `deno-format` and `deno-lint` when the planner found no changed script |
-| `changesListed` | `false` only: the plan was built without a change packet, so the lists above say nothing about which files were checked |
+| `uncheckedCount`, `uncheckedPaths` | documents or images no test or lint step covers: the total, and the first 20, sorted and unescaped. On a Deno run that fell back to the full plan, changed documents are not listed here, because the full plan's format check may cover them |
+| `skippedChecks` | `deno-format` and `deno-lint` when changed script files exist but none is on disk |
+| `changesListed` | `false` when the plan has steps and the run could not list the current changes (the live change list failed, so the plan may then have been built from a saved snapshot or without a packet); the lists above say nothing about which files were checked. A run with no steps omits the key |
 
 On the same runs the quiet success line is no longer the bare `Verification passed`. A real pass prints `Verification passed: <n> check(s) ran and succeeded (<names>).`; a run in which nothing was checked prints a line that begins `No checks ran:`; the table is in `docs/verify-performance.md`. The saved record of a run in which no check ran still counts the run as a pass; a follow-up change is required to finish that rule.
 

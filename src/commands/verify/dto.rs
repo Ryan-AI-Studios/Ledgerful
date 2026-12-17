@@ -64,8 +64,9 @@ pub struct VerifyCliStepJson {
 }
 
 /// One check named in `fastCheck` (0698). `description` is the planned step
-/// description; it is omitted on `checksRan` when the recorded results cannot
-/// be matched to the plan by position.
+/// description; on `checksRan` it is present only when the run recorded exactly
+/// as many results as the plan has steps and the command at that position
+/// equals the planned command. After a run that stopped early it is omitted.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FastCheckStepJson {
@@ -104,10 +105,13 @@ pub struct FastCheckJson {
     /// The first 20 of them, sorted, raw (not escaped).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked_paths: Vec<String>,
-    /// `deno-format` and `deno-lint` when the planner found no changed script.
+    /// `deno-format` and `deno-lint` when changed script files exist but none is on disk.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_checks: Vec<String>,
-    /// `false` only: the plan was built without a change packet.
+    /// `false` when the plan has steps and the run could not list the current
+    /// changes (the live change list failed, so the plan may have been built
+    /// from a saved snapshot or without a packet). A run with no steps omits
+    /// the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes_listed: Option<bool>,
 }

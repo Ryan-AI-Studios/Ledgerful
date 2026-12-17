@@ -30,7 +30,7 @@ const IGNORED_PATHS_LINE: &str = "No checks ran: the changed files the fast chec
 const GIT_UNAVAILABLE_LINE: &str = "No checks ran: this directory is not a git repository, or git could not open it, so no changed files were examined.";
 const NO_STEPS_LINE: &str = "No checks ran: the fast check planned no steps for these changes.";
 const SKIPPED_DENO_LINE: &str =
-    "Not run: deno format check and deno lint (the planner found no changed script for them).";
+    "Not run: deno format check and deno lint (no changed script file is on disk to run them on).";
 
 /// How much of the changed set the plan covers. This is coverage, not the verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +164,12 @@ pub(super) fn classify(
         outcome.kind = FastKind::WhitespaceOnly;
         return outcome;
     }
-    if let Some(packet) = packet {
+    // A Deno full-fallback plan may run `deno fmt --check` on the whole
+    // project, Markdown included, so a changed document is not known unchecked.
+    let deno_full_fallback = language == FastLanguage::Deno && plan.fallback_reason.is_some();
+    if let Some(packet) = packet
+        && !deno_full_fallback
+    {
         outcome.unchecked_paths = unchecked_documents(language, packet);
     }
     if language == FastLanguage::Deno && deno_scripts_skipped(plan) {
@@ -777,6 +782,20 @@ mod tests {
         let outcome = dirty(FastLanguage::Python, &plan, Some(&changed));
         assert_eq!(outcome.kind, FastKind::PartlyChecked);
         assert_eq!(outcome.unchecked_paths, vec!["README.md"]);
+    }
+
+    #[test]
+    fn u10b_deno_full_fallback_makes_no_unchecked_document_claim() {
+        let plan = fallback_plan(&[
+            "git diff --cached --check",
+            "git diff --check",
+            "deno task test",
+        ]);
+        let changed = packet(&["src/a.ts", "README.md"]);
+        let outcome = dirty(FastLanguage::Deno, &plan, Some(&changed));
+        assert_eq!(outcome.kind, FastKind::Checks);
+        assert!(outcome.unchecked_paths.is_empty());
+        assert!(outcome.skipped_checks.is_empty());
     }
 
     #[test]

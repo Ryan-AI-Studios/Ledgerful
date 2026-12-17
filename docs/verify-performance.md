@@ -103,13 +103,13 @@ Known limits: the live check sees uncommitted and untracked changes only. The ov
 
 ### Result wording on the Deno, Python and Go fast check (0698)
 
-On `ledgerful verify --scope fast` in a repository whose fast planner is Deno, Python or Go, the result line says what ran. The exit code, `ok`, the planners and the refusals are unchanged; only the words and one optional JSON field are new. A manual command, `[[verify.steps]]`, `--scope full`, a Rust project and any other repository (including Node) print what they printed before.
+On `ledgerful verify --scope fast` in a repository whose fast planner is Deno, Python or Go, the result line says what ran. The exit code, `ok`, the planners and the refusals are unchanged; only the words and one optional JSON field are new. A manual command, `[[verify.steps]]`, `--scope full`, a Rust project and any other repository (including Node) print what they printed before. A repository with nested Rust crates and no root `Cargo.toml` gets the wording only on runs where the Deno, Python or Go planner is the one selected. A fast run that falls back to the full plan (`--allow-full-fallback` or a shared-infrastructure change) keeps the new wording with `scopeExecuted: full`; a run started with `--scope full` is unchanged.
 
-| Case | Quiet output after the assurance line | Verbose output after the assurance line |
+| Case | Quiet output after the assurance line | Verbose output after the assurance line (per-step lines print earlier, during the run) |
 |---|---|---|
-| Checks ran and passed | `Verification passed: <n> check(s) ran and succeeded (<names>).` | the per-step `SUCCESS Verification passed for: <cmd>` lines only |
-| Documents or images beside the sources | the line above, then `Not checked: <paths> (documents or images; no test or lint step covers them).` | the per-step lines, then the `Not checked:` line |
-| Deno, no changed script | the first line, then `Not run: deno format check and deno lint (the planner found no changed script for them).` | the per-step lines, then the `Not run:` line |
+| Checks ran and passed | `Verification passed: <n> check(s) ran and succeeded (<names>).` | nothing more (the per-step `SUCCESS Verification passed for: <cmd>` lines print during the run, before the assurance line) |
+| Documents or images beside the sources | the line above, then `Not checked: <paths> (documents or images; no test or lint step covers them).` | the `Not checked:` line |
+| Deno, changed script files not on disk | the first line, then `Not run: deno format check and deno lint (no changed script file is on disk to run them on).` | the `Not run:` line |
 | Only the two whitespace checks ran | `Only whitespace checks ran and passed (<names>). No <Python tests, Go tests or Deno tasks> were planned for this project.` | the same line |
 | Changed files could not be listed | the row's line, then `Changed files could not be listed, so this run does not say which of them were checked.` | the same notice |
 | No uncommitted change the check examines | `No checks ran: the fast check found no uncommitted changes that it examines. Committed changes are not checked.` | the same line |
@@ -119,7 +119,9 @@ On `ledgerful verify --scope fast` in a repository whose fast planner is Deno, P
 | The planner planned no step | `No checks ran: the fast check planned no steps for these changes.` | the same line |
 | A step timed out and later steps never started | the existing failure output, then `Not run: <names> (stopped after the timed-out check).` | the same line |
 
-`<names>` lists the first three commands that ran, in recorded order, each cut at 48 characters, then ` and N more`, joined by `; `. Path lists show five paths of at most 60 characters, then ` and N more`. Control characters in a name or path are escaped on the human line. In `--dry-run` the human output is unchanged.
+In verbose mode the per-step `SUCCESS Verification passed for: <cmd>` lines print during the run, before the assurance line, for the two whitespace checks too. On a Deno run that fell back to the full plan, changed documents are not listed as `Not checked`, because the full plan's format check may cover them.
+
+`<names>` lists the first three commands that ran, in recorded order, each cut at 48 characters, then ` and N more`, joined by `; `; in the `Not run:` line it lists the first three planned commands that never started. Path lists show five paths of at most 60 characters, then ` and N more`. Control characters in a name or path are escaped on the human line. In `--dry-run` the human output is unchanged.
 
 `--json` and `--dry-run --json` gain one optional object, `fastCheck`, on these runs only. `coverage` is `checks`, `partly-checked`, `whitespace-only`, `none` or `incomplete`; it describes what the plan covered and is not the verdict. Read `ok` for the verdict. The field list is in `docs/agent-output-contract.md`.
 
@@ -127,7 +129,7 @@ After this change the terminal output and the `fastCheck` field report that no c
 
 Limit: a policy denial, a missing program or another runner error aborts with the existing error and no result summary. The `Not run:` line and `checksNotRun` exist only for a run that produces a report, which a timeout does.
 
-To find scripts that match the old bare line, search for the exact line `Verification passed`: it is no longer printed on these runs. Match the prefix `Verification passed:` for a real pass, and the prefix `No checks ran:` for a run in which nothing was checked.
+To find scripts that match the old bare line, search for the exact line `Verification passed`: it is no longer printed on these runs. A successful run now starts its result line with one of three prefixes: `Verification passed:` for a real pass, `Only whitespace checks ran and passed` for a run that planned only the two whitespace checks, or `No checks ran:` for a run in which nothing was checked.
 
 ### Fast-or-refuse class table (never surprise full hang)
 
