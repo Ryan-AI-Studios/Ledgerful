@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 const WHITESPACE_COMMANDS: [&str; 2] = ["git diff --check", "git diff --cached --check"];
+const DENO_FULL_FORMAT_COMMANDS: [&str; 2] = ["deno fmt --check", "deno task fmt"];
 const NAMES_SHOWN: usize = 3;
 const NAME_LIMIT: usize = 48;
 const PATHS_SHOWN: usize = 5;
@@ -167,11 +168,18 @@ pub(super) fn classify(
         outcome.kind = FastKind::WhitespaceOnly;
         return outcome;
     }
-    // A Deno full-fallback plan may run `deno fmt --check` on the whole
-    // project, Markdown included, so a changed document is not known unchecked.
-    let deno_full_fallback = language == FastLanguage::Deno && plan.fallback_reason.is_some();
+    // A Deno full-fallback plan with a whole-project format step (`deno fmt
+    // --check`, which also checks Markdown, or a project `fmt` task, whose
+    // coverage is not known) makes no "not checked" claim for documents; any
+    // other plan lists them.
+    let deno_fallback_formats = language == FastLanguage::Deno
+        && plan.fallback_reason.is_some()
+        && plan
+            .steps
+            .iter()
+            .any(|step| DENO_FULL_FORMAT_COMMANDS.contains(&step.command.as_str()));
     if let Some(packet) = packet
-        && !deno_full_fallback
+        && !deno_fallback_formats
     {
         outcome.unchecked_paths = unchecked_documents(language, packet);
     }
@@ -792,13 +800,43 @@ mod tests {
         let plan = fallback_plan(&[
             "git diff --cached --check",
             "git diff --check",
-            "deno task test",
+            "deno fmt --check",
+            "deno lint",
+            "deno test --cached-only",
         ]);
         let changed = packet(&["src/a.ts", "README.md"]);
         let outcome = dirty(FastLanguage::Deno, &plan, Some(&changed));
         assert_eq!(outcome.kind, FastKind::Checks);
         assert!(outcome.unchecked_paths.is_empty());
         assert!(outcome.skipped_checks.is_empty());
+    }
+
+    #[test]
+    fn u10c_deno_full_fallback_with_a_format_task_makes_no_unchecked_document_claim() {
+        let plan = fallback_plan(&[
+            "git diff --cached --check",
+            "git diff --check",
+            "deno task fmt",
+            "deno task test:ci",
+        ]);
+        let changed = packet(&["src/a.ts", "README.md"]);
+        let outcome = dirty(FastLanguage::Deno, &plan, Some(&changed));
+        assert_eq!(outcome.kind, FastKind::Checks);
+        assert!(outcome.unchecked_paths.is_empty());
+        assert!(outcome.skipped_checks.is_empty());
+    }
+
+    #[test]
+    fn u10d_deno_full_fallback_without_a_format_step_lists_the_document() {
+        let plan = fallback_plan(&[
+            "git diff --cached --check",
+            "git diff --check",
+            "deno task test:ci",
+        ]);
+        let changed = packet(&["src/a.ts", "README.md"]);
+        let outcome = dirty(FastLanguage::Deno, &plan, Some(&changed));
+        assert_eq!(outcome.kind, FastKind::PartlyChecked);
+        assert_eq!(outcome.unchecked_paths, vec!["README.md"]);
     }
 
     #[test]
