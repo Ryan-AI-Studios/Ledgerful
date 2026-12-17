@@ -2802,7 +2802,7 @@ async fn test_verify_health_healthy_when_latest_run_passed_recently__slow() {
 async fn test_verify_health_unmarked_zero_step_pass_is_healthy_without_message__slow() {
     let guard = temp_layout();
     let now = chrono::Utc::now().to_rfc3339();
-    seed_run_with_plan(guard.layout(), &now, r#"{"steps":[]}"#, true);
+    seed_run_with_plan(&guard.layout(), &now, r#"{"steps":[]}"#, true);
 
     let (url, token, handle) = spawn_server(guard.layout()).await;
     let body = tokio::task::spawn_blocking(move || {
@@ -2828,7 +2828,7 @@ async fn test_verify_health_failing_run_with_marker_text_is_failing__slow() {
     let guard = temp_layout();
     let now = chrono::Utc::now().to_rfc3339();
     seed_run_with_plan(
-        guard.layout(),
+        &guard.layout(),
         &now,
         r#"{"steps":[],"noChecks":"documents-only"}"#,
         false,
