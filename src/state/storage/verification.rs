@@ -570,4 +570,44 @@ mod tests {
         assert_eq!(rows[0].passed, 2);
         assert_eq!(rows[0].failed, 1);
     }
+
+    #[test]
+    fn probe_verification_history_marked_pass_counts_as_neither_passed_nor_failed() {
+        let storage = in_memory_storage();
+        storage
+            .save_verification_run(
+                "2026-01-02T00:00:00Z",
+                Some(r#"{"steps":[],"noChecks":"no-examined-changes"}"#),
+                true,
+                None,
+            )
+            .unwrap();
+        storage
+            .save_verification_run("2026-01-02T00:00:01Z", Some(r#"{"steps":[]}"#), true, None)
+            .unwrap();
+        let rows = storage
+            .get_verification_history("2025-01-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].date, "2026-01-02");
+        assert_eq!(rows[0].passed, 1);
+        assert_eq!(rows[0].failed, 0);
+    }
+
+    #[test]
+    fn probe_verification_history_omits_a_date_with_only_marked_runs() {
+        let storage = in_memory_storage();
+        storage
+            .save_verification_run(
+                "2026-01-03T00:00:00Z",
+                Some(r#"{"steps":[],"noChecks":"no-examined-changes"}"#),
+                true,
+                None,
+            )
+            .unwrap();
+        let rows = storage
+            .get_verification_history("2025-01-01T00:00:00Z")
+            .unwrap();
+        assert!(rows.iter().all(|row| row.date != "2026-01-03"), "{rows:?}");
+    }
 }

@@ -2852,6 +2852,45 @@ async fn test_verify_health_failing_run_with_marker_text_is_failing__slow() {
 
 #[tokio::test]
 #[allow(non_snake_case)]
+async fn test_verify_health_marked_latest_run_reports_the_last_checked_run__slow() {
+    let guard = temp_layout();
+    let now = chrono::Utc::now();
+    let checked_at = (now - chrono::Duration::hours(1)).to_rfc3339();
+    let marked_at = now.to_rfc3339();
+    seed_one_verification_run(&guard.layout(), &checked_at, "cargo test", 0);
+    seed_run_with_plan(
+        &guard.layout(),
+        &marked_at,
+        r#"{"steps":[],"noChecks":"no-examined-changes"}"#,
+        true,
+    );
+
+    let (url, token, handle) = spawn_server(guard.layout()).await;
+    let body = tokio::task::spawn_blocking(move || {
+        authed_get(&url, &token, "/api/verify/health")
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["status"].as_str(), Some("HEALTHY"));
+    assert_eq!(json["lastRunAt"].as_str(), Some(checked_at.as_str()));
+    let message = json["message"]
+        .as_str()
+        .expect("health message is a string");
+    assert!(
+        message.starts_with("The latest verification run ran no checks"),
+        "{message}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+#[allow(non_snake_case)]
 async fn test_verify_history_aggregates_by_date__slow() {
     let guard = temp_layout();
     seed_verification_runs(&guard.layout());

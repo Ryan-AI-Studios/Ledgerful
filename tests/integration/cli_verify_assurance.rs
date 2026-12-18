@@ -640,6 +640,22 @@ fn cli_verify_assurance_docs_contract() {
         mcp_readme.contains("no verification commands are executed")
             || mcp_readme.contains("no verification commands executed")
     );
+    assert!(
+        !performance.contains("still counts the run as a pass"),
+        "verify-performance still says the run counts as a pass"
+    );
+    assert!(
+        !contract.contains("still counts the run as a pass"),
+        "agent contract still says the run counts as a pass"
+    );
+    assert!(
+        performance.contains("noChecks"),
+        "verify-performance must document noChecks"
+    );
+    assert!(
+        contract.contains("noChecks"),
+        "agent contract must document noChecks"
+    );
 }
 
 fn dirty_unindexed_rust(root: &std::path::Path) {
@@ -3708,4 +3724,84 @@ fn cli_verify_stored_verdict_pin_p4_python_dry_run_stores_nothing() {
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_text(&out));
     assert!(stored_runs(root).is_empty());
     assert!(read_latest_verify(root).is_none());
+}
+
+// 0699 push 2: red probes for the stored verdict of a run that checked nothing.
+
+#[test]
+fn cli_verify_stored_verdict_probe_b1_python_clean_tree_stores_no_examined_changes() {
+    let repo = wording_repo(&[
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/pkg/mod.py", "def value():\n    return 1\n"),
+    ]);
+    let root = repo.path();
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_text(&out));
+    let runs = stored_runs(root);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, 1);
+    assert_eq!(stored_result_rows(root), 0);
+    let plan_json = runs[0].1.as_deref().expect("stored run carries plan_json");
+    let plan: serde_json::Value = serde_json::from_str(plan_json).expect("stored plan_json parses");
+    assert_eq!(plan["noChecks"], "no-examined-changes", "{plan}");
+    let latest = read_latest_verify(root).expect("latest-verify.json");
+    assert_eq!(latest["noChecks"], "no-examined-changes", "{latest}");
+    assert_eq!(latest["overallPass"], true, "{latest}");
+    let history = last_history_record(root).expect("verify-history record");
+    assert_eq!(history["no_checks"], "no-examined-changes", "{history}");
+    assert_eq!(history["passed"], true, "{history}");
+}
+
+#[test]
+fn cli_verify_stored_verdict_probe_b2_go_readme_only_change_stores_documents_only() {
+    let mut files = wording_go_files().to_vec();
+    files.push(("README.md", "# fx\n"));
+    let repo = wording_repo(&files);
+    fs::write(repo.path().join("README.md"), "# fx\n\nchanged\n").unwrap();
+    let root = repo.path();
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_text(&out));
+    let runs = stored_runs(root);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, 1);
+    assert_eq!(stored_result_rows(root), 0);
+    let plan_json = runs[0].1.as_deref().expect("stored run carries plan_json");
+    let plan: serde_json::Value = serde_json::from_str(plan_json).expect("stored plan_json parses");
+    assert_eq!(plan["noChecks"], "documents-only", "{plan}");
+    let latest = read_latest_verify(root).expect("latest-verify.json");
+    assert_eq!(latest["noChecks"], "documents-only", "{latest}");
+    assert_eq!(latest["overallPass"], true, "{latest}");
+    let history = last_history_record(root).expect("verify-history record");
+    assert_eq!(history["no_checks"], "documents-only", "{history}");
+    assert_eq!(history["passed"], true, "{history}");
+}
+
+#[test]
+fn cli_verify_stored_verdict_probe_b3_python_lone_node_modules_file_stores_ignored_paths_only() {
+    let repo = wording_repo(&[
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("src/pkg/mod.py", "def value():\n    return 1\n"),
+    ]);
+    fs::create_dir_all(repo.path().join("node_modules")).unwrap();
+    fs::write(
+        repo.path().join("node_modules/x.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
+    let root = repo.path();
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_text(&out));
+    let runs = stored_runs(root);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, 1);
+    assert_eq!(stored_result_rows(root), 0);
+    let plan_json = runs[0].1.as_deref().expect("stored run carries plan_json");
+    let plan: serde_json::Value = serde_json::from_str(plan_json).expect("stored plan_json parses");
+    assert_eq!(plan["noChecks"], "ignored-paths-only", "{plan}");
+    let latest = read_latest_verify(root).expect("latest-verify.json");
+    assert_eq!(latest["noChecks"], "ignored-paths-only", "{latest}");
+    assert_eq!(latest["overallPass"], true, "{latest}");
+    let history = last_history_record(root).expect("verify-history record");
+    assert_eq!(history["no_checks"], "ignored-paths-only", "{history}");
+    assert_eq!(history["passed"], true, "{history}");
 }
