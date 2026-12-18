@@ -30,6 +30,13 @@ pub(crate) mod tests {
         use std::sync::{Arc, mpsc};
         use std::time::{Duration, SystemTime};
 
+        #[cfg(windows)]
+        use std::fs::{OpenOptions, TryLockError};
+        #[cfg(windows)]
+        use std::os::windows::fs::OpenOptionsExt;
+        #[cfg(windows)]
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
         const TOOL: &str = "architecture_propose";
         const FORM: [&[&str]; 2] = [&["mcp"], &["mcp", "serve"]];
         const FROM: &str = "src/core/b.rs";
@@ -1371,6 +1378,571 @@ to = "ui"
             assert!(session.finish().is_empty());
             assert!(watcher.checkpoint().is_empty());
             assert_snapshot_unchanged(&fixture, &after_writer, "mixed-session prepare and replay");
+        }
+
+        #[cfg(windows)]
+        #[derive(Debug, PartialEq)]
+        enum Outcome {
+            Refused,
+            Admitted,
+            Other(String),
+        }
+
+        #[cfg(windows)]
+        fn classify_check(output: &std::process::Output, cold: &Value) -> Outcome {
+            let stderr = String::from_utf8_lossy(&output.stderr)
+                .replace('\n', " ")
+                .replace('\r', " ");
+            if output.status.code() == Some(1)
+                && output.stdout.is_empty()
+                && stderr.contains("ARCHITECTURE_STORAGE_UNAVAILABLE")
+            {
+                return Outcome::Refused;
+            }
+            if output.status.code() == Some(0) {
+                return match serde_json::from_slice::<Value>(&output.stdout) {
+                    Ok(packet)
+                        if packet["status"] == cold["status"]
+                            && packet["observation"] == cold["observation"]
+                            && packet["regression"] == cold["regression"] =>
+                    {
+                        Outcome::Admitted
+                    }
+                    Ok(packet) => Outcome::Other(format!(
+                        "check mismatch: status={} observation={} regression={}",
+                        packet["status"], packet["observation"], packet["regression"]
+                    )),
+                    Err(error) => Outcome::Other(format!("check stdout not JSON: {error}")),
+                };
+            }
+            Outcome::Other(format!(
+                "check exit={:?} stdout={} stderr={}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout)
+                    .replace('\n', " ")
+                    .replace('\r', " "),
+                stderr
+            ))
+        }
+
+        #[cfg(windows)]
+        fn classify_prepare(packet: &Value) -> Outcome {
+            if packet["status"] == "unknown"
+                && packet["reasonCodes"] == json!(["CONTEXT_REQUIRED"])
+                && token(packet).is_some()
+            {
+                return Outcome::Admitted;
+            }
+            if packet["status"] == "unknown"
+                && packet["reasonCodes"] == json!(["STORAGE_UNAVAILABLE"])
+                && packet.get("observedContext").is_none()
+                && packet.get("ruleDecision").is_none()
+                && packet.get("cycleEffect").is_none()
+            {
+                return Outcome::Refused;
+            }
+            Outcome::Other(format!(
+                "prepare status={} reasonCodes={}",
+                packet["status"], packet["reasonCodes"]
+            ))
+        }
+
+        #[cfg(windows)]
+        fn classify_replay(packet: &Value, cold_replay: &Value) -> Outcome {
+            if packet["status"] == "evaluated"
+                && packet["ruleDecision"] == cold_replay["ruleDecision"]
+                && packet["ruleId"] == cold_replay["ruleId"]
+                && packet["cycleEffect"] == cold_replay["cycleEffect"]
+            {
+                return Outcome::Admitted;
+            }
+            if packet["status"] == "unknown"
+                && packet["reasonCodes"] == json!(["STORAGE_UNAVAILABLE"])
+            {
+                return Outcome::Refused;
+            }
+            Outcome::Other(format!(
+                "replay status={} reasonCodes={} ruleDecision={} ruleId={} cycleEffect={}",
+                packet["status"],
+                packet["reasonCodes"],
+                packet["ruleDecision"],
+                packet["ruleId"],
+                packet["cycleEffect"]
+            ))
+        }
+
+        #[cfg(windows)]
+        fn token(packet: &Value) -> Option<&str> {
+            packet["observedContext"]["token"].as_str()
+        }
+
+        #[cfg(windows)]
+        fn structured_success_or_premise(result: &Value, what: &str) -> Value {
+            use super::structured_harness::STRUCTURED_PREFIX;
+            let text = result["content"]
+                .as_array()
+                .filter(|content| content.len() == 1)
+                .and_then(|content| content[0]["text"].as_str())
+                .and_then(|text| text.strip_prefix(STRUCTURED_PREFIX));
+            let ok = result.get("isError").is_none()
+                && result.get("structuredContent").is_none()
+                && result.get("outputSchema").is_none()
+                && text
+                    .and_then(|body| serde_json::from_str::<Value>(body).ok())
+                    .is_some();
+            if !ok {
+                panic!("PREMISE-FAIL {what} tool call failed: {result}");
+            }
+            assert_structured_success(result)
+        }
+
+        #[cfg(windows)]
+        fn push_outcome(outcomes: &mut Vec<(String, Outcome)>, label: &str, outcome: Outcome) {
+            if let Outcome::Other(ref text) = outcome {
+                eprintln!("EVIDENCE-0707 outcome={label} Other({text})");
+            }
+            outcomes.push((label.to_string(), outcome));
+        }
+
+        #[cfg(windows)]
+        fn check_step(
+            fixture: &Fixture,
+            watcher: &mut MutationWatcher,
+            before: &Snapshot,
+            label: &str,
+        ) {
+            assert!(
+                watcher.checkpoint().is_empty(),
+                "fixture mutated after {label}"
+            );
+            assert_eq!(&snapshot(fixture), before, "snapshot changed after {label}");
+        }
+
+        #[cfg(windows)]
+        fn parse_cli_packet(output: std::process::Output, label: &str) -> Result<Value, Outcome> {
+            let stderr = String::from_utf8_lossy(&output.stderr)
+                .replace('\n', " ")
+                .replace('\r', " ");
+            if !output.status.success() {
+                return Err(Outcome::Other(format!(
+                    "{label} exit={:?} stderr={stderr}",
+                    output.status.code()
+                )));
+            }
+            if !output.stderr.is_empty() {
+                return Err(Outcome::Other(format!("{label} stderr={stderr}")));
+            }
+            serde_json::from_slice(&output.stdout)
+                .map_err(|error| Outcome::Other(format!("{label} stdout not JSON: {error}")))
+        }
+
+        #[cfg(windows)]
+        fn cli_check_outcome(fixture: &Fixture, cold: &Value) -> Outcome {
+            let output = fixture
+                .cli(&["architecture", "check", "--json"])
+                .output()
+                .unwrap();
+            classify_check(&output, cold)
+        }
+
+        #[cfg(windows)]
+        fn cli_prepare_outcome(
+            fixture: &Fixture,
+            args: &[&str; 10],
+            label: &str,
+        ) -> (Outcome, Option<String>) {
+            let output = fixture.cli(args).output().unwrap();
+            match parse_cli_packet(output, label) {
+                Ok(packet) => {
+                    let outcome = classify_prepare(&packet);
+                    let fresh = if outcome == Outcome::Admitted {
+                        token(&packet).map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    (outcome, fresh)
+                }
+                Err(outcome) => (outcome, None),
+            }
+        }
+
+        #[cfg(windows)]
+        fn cli_replay_outcome(
+            fixture: &Fixture,
+            prepare: &[&str; 10],
+            token_value: &str,
+            cold_replay: &Value,
+            label: &str,
+        ) -> Outcome {
+            let replay = [prepare.as_slice(), &["--context", token_value, "--json"]].concat();
+            let output = fixture.cli(&replay).output().unwrap();
+            match parse_cli_packet(output, label) {
+                Ok(packet) => classify_replay(&packet, cold_replay),
+                Err(outcome) => outcome,
+            }
+        }
+
+        #[cfg(windows)]
+        fn mcp_prepare_outcome(session: &mut McpSession, head: &str) -> (Outcome, Option<String>) {
+            let packet = assert_structured_success(&session.call_tool(TOOL, request(head)));
+            let outcome = classify_prepare(&packet);
+            let fresh = if outcome == Outcome::Admitted {
+                token(&packet).map(str::to_owned)
+            } else {
+                None
+            };
+            (outcome, fresh)
+        }
+
+        #[cfg(windows)]
+        fn mcp_replay_outcome(
+            session: &mut McpSession,
+            head: &str,
+            token_value: &str,
+            cold_replay: &Value,
+        ) -> Outcome {
+            let mut replay = request(head);
+            replay["context"] = json!(token_value);
+            let packet = assert_structured_success(&session.call_tool(TOOL, replay));
+            classify_replay(&packet, cold_replay)
+        }
+
+        #[cfg(windows)]
+        fn probe_quiet_pair(
+            state_label: &str,
+            db: &Path,
+            wal: &Path,
+            shm: &Path,
+            journal: &Path,
+            alive: bool,
+        ) {
+            let journal_exists = journal.exists();
+            let wal_len = fs::metadata(wal).map(|metadata| metadata.len());
+            let shm_len = fs::metadata(shm).map(|metadata| metadata.len());
+            eprintln!(
+                "EVIDENCE-0707 premise={state_label} journal={journal_exists} wal_len={wal_len:?} shm_len={shm_len:?}"
+            );
+            let shm_bytes = fs::read(shm).unwrap_or_default();
+            let shm136 = match shm_bytes.get(..136) {
+                Some(bytes) => bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+                None => format!("short:{}", shm_bytes.len()),
+            };
+            eprintln!("EVIDENCE-0707 shm136={state_label} {shm136}");
+            let premise_ok = !journal_exists
+                && wal_len.as_ref().is_ok_and(|&length| length == 0)
+                && shm_len
+                    .as_ref()
+                    .is_ok_and(|&length| length > 0 && length % 32_768 == 0);
+            if !premise_ok {
+                let message = format!(
+                    "PREMISE-FAIL state={state_label} journal={journal_exists} wal_len={wal_len:?} shm_len={shm_len:?}"
+                );
+                eprintln!("{message}");
+                panic!("{message}");
+            }
+            if alive {
+                let lock_value = match fs::File::open(shm) {
+                    Err(error) => error.to_string(),
+                    Ok(file) => match file.try_lock() {
+                        Ok(()) => "free".to_string(),
+                        Err(TryLockError::WouldBlock) => "held".to_string(),
+                        Err(TryLockError::Error(error)) => error.to_string(),
+                    },
+                };
+                eprintln!("EVIDENCE-0707 shm-lock={lock_value}");
+            }
+            let mut opened = Vec::new();
+            let mut failures = Vec::new();
+            for (name, path) in [("main", db), ("wal", wal), ("shm", shm)] {
+                match OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(path)
+                {
+                    Ok(file) => opened.push(file),
+                    Err(error) => failures.push(format!("{name}={error}")),
+                }
+            }
+            let share_status = if failures.is_empty() {
+                "ok".to_string()
+            } else {
+                failures.join("; ")
+            };
+            eprintln!("EVIDENCE-0707 share-read-opens={state_label} {share_status}");
+            drop(opened);
+            if !failures.is_empty() {
+                let message = format!("STOP 6b share-read-opens={state_label} {share_status}");
+                eprintln!("{message}");
+                panic!("{message}");
+            }
+        }
+
+        #[cfg(windows)]
+        fn run_quiet_pair_session(tool: &str, arguments: Value) {
+            let id = match tool {
+                "ledger_search" => "D1a",
+                "change_context" => "D1b",
+                other => panic!("unexpected quiet pair tool {other}"),
+            };
+            let fixture = Fixture::new();
+            fixture.git_fixture();
+            if tool == "change_context" {
+                // Temporal coupling needs at least ten real commits in history.
+                let original = fs::read_to_string(fixture.root.join(FROM)).unwrap();
+                for index in 0..9 {
+                    fixture.write(FROM, &format!("{original}// history {index}\n"));
+                    git_cmd(&fixture.root, &["add", "-A"]);
+                    let message = format!("quiet history {index}");
+                    git_cmd(&fixture.root, &commit_args(&message));
+                }
+                fixture.write(FROM, &original);
+                git_cmd(&fixture.root, &["add", "-A"]);
+                git_cmd(&fixture.root, &commit_args("quiet history restore"));
+                assert_eq!(
+                    fs::read_to_string(fixture.root.join(FROM)).unwrap(),
+                    original
+                );
+            }
+            fixture.init();
+            fixture.cli_ok(&["index", "--full"]);
+            let db = fixture.database();
+            let state = db.parent().unwrap().to_path_buf();
+            let wal = state.join("ledger.db-wal");
+            let shm = state.join("ledger.db-shm");
+            let journal = state.join("ledger.db-journal");
+            if wal.exists() || shm.exists() || journal.exists() {
+                panic!(
+                    "PREMISE-FAIL index left sidecars: wal={} shm={} journal={}",
+                    wal.exists(),
+                    shm.exists(),
+                    journal.exists()
+                );
+            }
+            let head = fixture.head();
+            let cold_check_output = fixture
+                .cli(&["architecture", "check", "--json"])
+                .output()
+                .unwrap();
+            if cold_check_output.status.code() != Some(0) || !cold_check_output.stderr.is_empty() {
+                panic!("PREMISE-FAIL cold check: {cold_check_output:?}");
+            }
+            let cold_check: Value = serde_json::from_slice(&cold_check_output.stdout)
+                .unwrap_or_else(|error| panic!("PREMISE-FAIL cold check JSON: {error}"));
+            let prepare = prepare_args(&head);
+            let mut prepare_json = prepare.to_vec();
+            prepare_json.push("--json");
+            let cold_cli = fixture
+                .cli(&prepare)
+                .env("RUST_LOG", "trace")
+                .output()
+                .unwrap();
+            if !cold_cli.status.success() || !cold_cli.stderr.is_empty() {
+                panic!("PREMISE-FAIL cold prepare: {cold_cli:?}");
+            }
+            let cold_prepare: Value = serde_json::from_slice(&cold_cli.stdout)
+                .unwrap_or_else(|error| panic!("PREMISE-FAIL cold prepare JSON: {error}"));
+            let cold_explicit = fixture.cli(&prepare_json).output().unwrap();
+            if !cold_explicit.status.success()
+                || !cold_explicit.stderr.is_empty()
+                || cold_explicit.stdout != cold_cli.stdout
+            {
+                panic!("PREMISE-FAIL cold explicit prepare: {cold_explicit:?}");
+            }
+            if cold_prepare["reasonCodes"] != json!(["CONTEXT_REQUIRED"]) {
+                panic!("PREMISE-FAIL cold prepare reasonCodes: {cold_prepare}");
+            }
+            let cold_token = match token(&cold_prepare) {
+                Some(token) => token.to_string(),
+                None => panic!("PREMISE-FAIL cold prepare token: {cold_prepare}"),
+            };
+            let cold_replay_args = [
+                prepare.as_slice(),
+                &["--context", cold_token.as_str(), "--json"],
+            ]
+            .concat();
+            let cold_replay_output = fixture.cli(&cold_replay_args).output().unwrap();
+            if !cold_replay_output.status.success() || !cold_replay_output.stderr.is_empty() {
+                panic!("PREMISE-FAIL cold replay: {cold_replay_output:?}");
+            }
+            let cold_replay: Value = serde_json::from_slice(&cold_replay_output.stdout)
+                .unwrap_or_else(|error| panic!("PREMISE-FAIL cold replay JSON: {error}"));
+            if cold_replay["status"] != "evaluated"
+                || cold_replay["permission"] != "unknown"
+                || cold_replay["cycleEffect"] != "introduced"
+                || cold_replay["ruleId"] != "core-to-ui"
+            {
+                panic!("PREMISE-FAIL cold replay packet: {cold_replay}");
+            }
+
+            let mut session = fixture.spawn(FORM[1]);
+            session.initialize();
+            let reply = session.call_tool(tool, arguments);
+            let _ = structured_success_or_premise(&reply, tool);
+
+            probe_quiet_pair("alive", &db, &wal, &shm, &journal, true);
+            let before = snapshot(&fixture);
+            let mut watcher = MutationWatcher::start(&fixture.base);
+            assert!(watcher.checkpoint().is_empty());
+            let mut outcomes: Vec<(String, Outcome)> = Vec::new();
+            let mut token_mismatches: Vec<String> = Vec::new();
+
+            let outcome = cli_check_outcome(&fixture, &cold_check);
+            push_outcome(&mut outcomes, "s1-check", outcome);
+            check_step(&fixture, &mut watcher, &before, "s1-check");
+
+            let (outcome, fresh) = cli_prepare_outcome(&fixture, &prepare, "s1-cli-prepare");
+            let admitted = outcome == Outcome::Admitted;
+            if admitted && fresh.as_deref() != Some(cold_token.as_str()) {
+                token_mismatches.push("s1-cli-prepare".to_string());
+            }
+            push_outcome(&mut outcomes, "s1-cli-prepare", outcome);
+            check_step(&fixture, &mut watcher, &before, "s1-cli-prepare");
+            if admitted {
+                let fresh_token = fresh.expect("admitted CLI prepare has a token");
+                let replay_outcome = cli_replay_outcome(
+                    &fixture,
+                    &prepare,
+                    &fresh_token,
+                    &cold_replay,
+                    "s1-cli-replay-fresh",
+                );
+                push_outcome(&mut outcomes, "s1-cli-replay-fresh", replay_outcome);
+                check_step(&fixture, &mut watcher, &before, "s1-cli-replay-fresh");
+            }
+
+            let outcome = cli_replay_outcome(
+                &fixture,
+                &prepare,
+                &cold_token,
+                &cold_replay,
+                "s1-cli-replay-cold",
+            );
+            push_outcome(&mut outcomes, "s1-cli-replay-cold", outcome);
+            check_step(&fixture, &mut watcher, &before, "s1-cli-replay-cold");
+
+            let (outcome, fresh) = mcp_prepare_outcome(&mut session, &head);
+            let admitted = outcome == Outcome::Admitted;
+            if admitted && fresh.as_deref() != Some(cold_token.as_str()) {
+                token_mismatches.push("s1-mcp-prepare".to_string());
+            }
+            push_outcome(&mut outcomes, "s1-mcp-prepare", outcome);
+            check_step(&fixture, &mut watcher, &before, "s1-mcp-prepare");
+            if admitted {
+                let fresh_token = fresh.expect("admitted MCP prepare has a token");
+                let replay_outcome =
+                    mcp_replay_outcome(&mut session, &head, &fresh_token, &cold_replay);
+                push_outcome(&mut outcomes, "s1-mcp-replay-fresh", replay_outcome);
+                check_step(&fixture, &mut watcher, &before, "s1-mcp-replay-fresh");
+            }
+
+            let outcome = mcp_replay_outcome(&mut session, &head, &cold_token, &cold_replay);
+            push_outcome(&mut outcomes, "s1-mcp-replay-cold", outcome);
+            check_step(&fixture, &mut watcher, &before, "s1-mcp-replay-cold");
+
+            let stderr = session.finish();
+            assert!(stderr.is_empty());
+            check_step(&fixture, &mut watcher, &before, "s1-eof");
+            probe_quiet_pair("exited", &db, &wal, &shm, &journal, false);
+
+            let outcome = cli_check_outcome(&fixture, &cold_check);
+            push_outcome(&mut outcomes, "s2-check", outcome);
+            check_step(&fixture, &mut watcher, &before, "s2-check");
+
+            let (outcome, fresh) = cli_prepare_outcome(&fixture, &prepare, "s2-cli-prepare");
+            let admitted = outcome == Outcome::Admitted;
+            if admitted && fresh.as_deref() != Some(cold_token.as_str()) {
+                token_mismatches.push("s2-cli-prepare".to_string());
+            }
+            push_outcome(&mut outcomes, "s2-cli-prepare", outcome);
+            check_step(&fixture, &mut watcher, &before, "s2-cli-prepare");
+            if admitted {
+                let fresh_token = fresh.expect("admitted CLI prepare has a token");
+                let replay_outcome = cli_replay_outcome(
+                    &fixture,
+                    &prepare,
+                    &fresh_token,
+                    &cold_replay,
+                    "s2-cli-replay-fresh",
+                );
+                push_outcome(&mut outcomes, "s2-cli-replay-fresh", replay_outcome);
+                check_step(&fixture, &mut watcher, &before, "s2-cli-replay-fresh");
+            }
+
+            let outcome = cli_replay_outcome(
+                &fixture,
+                &prepare,
+                &cold_token,
+                &cold_replay,
+                "s2-cli-replay-cold",
+            );
+            push_outcome(&mut outcomes, "s2-cli-replay-cold", outcome);
+            check_step(&fixture, &mut watcher, &before, "s2-cli-replay-cold");
+
+            let mut session = fixture.spawn(FORM[1]);
+            session.initialize();
+
+            let (outcome, fresh) = mcp_prepare_outcome(&mut session, &head);
+            let admitted = outcome == Outcome::Admitted;
+            if admitted && fresh.as_deref() != Some(cold_token.as_str()) {
+                token_mismatches.push("s3-mcp-prepare".to_string());
+            }
+            push_outcome(&mut outcomes, "s3-mcp-prepare", outcome);
+            check_step(&fixture, &mut watcher, &before, "s3-mcp-prepare");
+            if admitted {
+                let fresh_token = fresh.expect("admitted MCP prepare has a token");
+                let replay_outcome =
+                    mcp_replay_outcome(&mut session, &head, &fresh_token, &cold_replay);
+                push_outcome(&mut outcomes, "s3-mcp-replay-fresh", replay_outcome);
+                check_step(&fixture, &mut watcher, &before, "s3-mcp-replay-fresh");
+            }
+
+            let outcome = mcp_replay_outcome(&mut session, &head, &cold_token, &cold_replay);
+            push_outcome(&mut outcomes, "s3-mcp-replay-cold", outcome);
+            check_step(&fixture, &mut watcher, &before, "s3-mcp-replay-cold");
+
+            let stderr = session.finish();
+            assert!(stderr.is_empty());
+            check_step(&fixture, &mut watcher, &before, "s3-eof");
+
+            let mut failures: Vec<String> = outcomes
+                .iter()
+                .filter(|(_, outcome)| !matches!(outcome, Outcome::Admitted))
+                .map(|(label, outcome)| format!("{label}: {outcome:?}"))
+                .collect();
+            failures.extend(token_mismatches);
+            if !failures.is_empty() {
+                let expected_refusal = outcomes.len() == 10
+                    && outcomes
+                        .iter()
+                        .all(|(_, outcome)| matches!(outcome, Outcome::Refused));
+                let reason = if expected_refusal {
+                    "refused"
+                } else {
+                    "UNEXPECTED"
+                };
+                eprintln!("RED-0707 {id} reason={reason}");
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        #[allow(non_snake_case)]
+        fn mcp_ledger_search_leaves_a_quiet_pair_and_both_commands_answer__slow() {
+            run_quiet_pair_session("ledger_search", json!({"query": "helper"}));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        #[allow(non_snake_case)]
+        fn mcp_change_context_leaves_a_quiet_pair_and_both_commands_answer__slow() {
+            run_quiet_pair_session(
+                "change_context",
+                json!({"paths": [FROM], "detail": "standard"}),
+            );
         }
     }
 

@@ -363,6 +363,15 @@ enum ArchitectureLease {
         guard: ArchitectureWalGuard,
         epoch: [blake3::Hash; 3],
     },
+    Quiet {
+        exclusive: DatabaseEntryLease,
+        wal: DatabaseEntryLease,
+        shm: DatabaseEntryLease,
+        shm_len: u64,
+        certificate: [u8; QUIET_CERTIFICATE],
+        header: [u8; 100],
+        main_len: u64,
+    },
 }
 
 #[cfg(windows)]
@@ -371,6 +380,8 @@ const ARCH_MAX_DATABASE: u64 = 64 * 1024 * 1024;
 const ARCH_MAX_WAL: u64 = 4 * 1024 * 1024;
 #[cfg(windows)]
 const ARCH_SHM_PAGE: u64 = 32 * 1024;
+#[cfg(windows)]
+pub(super) const QUIET_CERTIFICATE: usize = 136;
 
 #[cfg(windows)]
 fn read_exact_at(file: &std::fs::File, mut output: &mut [u8], mut offset: u64) -> Option<()> {
@@ -531,6 +542,90 @@ fn architecture_file_hash(
     (file.metadata().ok()?.len() == len).then(|| hasher.finalize())
 }
 
+#[cfg(windows)]
+fn quiet_empty_pair(
+    root: &crate::change_evidence::contained::ContainedRoot,
+    io: &crate::change_evidence::contained::ReadBudget<'_>,
+    main: crate::change_evidence::contained::Identity,
+    original_wal: DatabaseEntryLease,
+) -> Option<ArchitectureLease> {
+    // MAIN first: a client that holds MAIN open for writing makes this fail before
+    // any companion is locked, so a client that is mid-open is not starved.
+    let exclusive = root
+        .retain_database_read_excluding_writers(ARCH_MAIN, io)
+        .ok()?;
+    if exclusive.identity() != main {
+        return None;
+    }
+    let wal = root
+        .retain_database_read_excluding_writers(ARCH_WAL, io)
+        .ok()?;
+    if wal.identity() != original_wal.identity() {
+        return None;
+    }
+    drop(original_wal); // kept until the excluding lease is held and compared
+    let shm = root
+        .retain_database_read_excluding_writers(ARCH_SHM, io)
+        .ok()?;
+    // All certification happens with the three excluding leases held.
+    if !entries_absent(root, io, &[ARCH_JOURNAL]) || wal.file_len(io).ok()? != 0 {
+        return None;
+    }
+    let shm_len = shm.file_len(io).ok()?;
+    if !(ARCH_SHM_PAGE..=16 * ARCH_SHM_PAGE).contains(&shm_len)
+        || !shm_len.is_multiple_of(ARCH_SHM_PAGE)
+    {
+        return None;
+    }
+    let certificate = shm.read_prefix::<QUIET_CERTIFICATE>(io).ok()?;
+    let (header, main_len) = exclusive.database_header(io).ok()?;
+    if main_len > ARCH_MAX_DATABASE
+        || !cold_sqlite_header(&header, main_len)
+        || header[18..20] != [2, 2]
+    {
+        return None;
+    }
+    let encoded = u16::from_be_bytes([header[16], header[17]]);
+    let page_size = if encoded == 1 {
+        65_536
+    } else {
+        u32::from(encoded)
+    };
+    super::published_snapshot::verify_empty(
+        &certificate,
+        &header,
+        main_len,
+        0,
+        page_size,
+        ARCH_MAX_DATABASE,
+    )
+    .ok()?;
+    // Zero backfill and zero attempted backfill (SQLite: mxFrame >= nBackfillAttempted).
+    if certificate[96..100] != [0; 4] || certificate[128..132] != [0; 4] {
+        return None;
+    }
+    Some(ArchitectureLease::Quiet {
+        exclusive,
+        wal,
+        shm,
+        shm_len,
+        certificate,
+        header,
+        main_len,
+    })
+}
+
+#[cfg(windows)]
+fn memory_temp_store(connection: &rusqlite::Connection) -> bool {
+    connection
+        .pragma_update(None, "temp_store", "MEMORY")
+        .is_ok()
+        && connection
+            .pragma_query_value(None, "temp_store", |row| row.get::<_, i64>(0))
+            .ok()
+            == Some(2)
+}
+
 /// Win32 reader custody is limited to this callback and its checked close.
 /// Open from the resolved state directory, which can differ from the checkout.
 #[cfg(windows)]
@@ -580,6 +675,9 @@ pub(super) fn read_architecture_in_phase<T>(
         return None;
     }
     let lease = match root.retain_database_entry(ARCH_WAL, &io) {
+        Ok(wal) if wal.file_len(&io).ok()? == 0 => {
+            quiet_empty_pair(&root, &io, main.identity(), wal)?
+        }
         Ok(wal) if verified_binary_startup => {
             let shm = root.retain_database_entry(ARCH_SHM, &io).ok()?;
             let guard = ArchitectureWalGuard::acquire(open_architecture_input(
@@ -621,11 +719,17 @@ pub(super) fn read_architecture_in_phase<T>(
     };
     let path = state.join(ARCH_MAIN);
     let reader = match &lease {
-        ArchitectureLease::Cold { .. } => open_immutable_planning_reader(path.as_std_path()),
+        ArchitectureLease::Cold { .. } | ArchitectureLease::Quiet { .. } => {
+            open_immutable_planning_reader(path.as_std_path())
+        }
         ArchitectureLease::Live { .. } => open_architecture_wal_reader(path.as_std_path()),
     }
     .ok()?;
     if opened_identity(&reader).ok() != Some(main.identity()) {
+        reader.close().ok()?;
+        return None;
+    }
+    if matches!(lease, ArchitectureLease::Quiet { .. }) && !memory_temp_store(&reader) {
         reader.close().ok()?;
         return None;
     }
@@ -656,6 +760,23 @@ pub(super) fn read_architecture_in_phase<T>(
                 && entries_absent(&root, &io, &[ARCH_JOURNAL])
                 && architecture_epoch(&main_file, &wal_file, &guard, &io)? == epoch;
             guard.release() && still_matches
+        }
+        ArchitectureLease::Quiet {
+            exclusive,
+            wal,
+            shm,
+            shm_len,
+            certificate,
+            header,
+            main_len,
+        } => {
+            root.observe_database_entry(ARCH_WAL, &io).ok()? == wal.identity()
+                && root.observe_database_entry(ARCH_SHM, &io).ok()? == shm.identity()
+                && entries_absent(&root, &io, &[ARCH_JOURNAL])
+                && wal.file_len(&io).ok()? == 0
+                && shm.file_len(&io).ok()? == shm_len
+                && shm.read_prefix::<QUIET_CERTIFICATE>(&io).ok()? == certificate
+                && exclusive.database_header(&io).ok()? == (header, main_len)
         }
     };
     (opened_matches && state_matches && checkout_matches && main_matches && layout_matches)

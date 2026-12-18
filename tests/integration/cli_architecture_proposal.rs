@@ -6,6 +6,7 @@
 
 use crate::common::isolated_command;
 use rstest::rstest;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -595,6 +596,107 @@ fn architecture_proposal_refuses_stale_context_and_unsafe_storage__slow() {
         "STORAGE_UNAVAILABLE",
     );
     assert_eq!(snapshot, fixture.snapshot());
+}
+
+fn premise_fail(message: String) -> ! {
+    eprintln!("{message}");
+    panic!("{message}");
+}
+
+fn leave_quiet_pair(fixture: &Fixture) {
+    let connection = match Connection::open_with_flags(
+        fixture.root.join(DB),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(connection) => connection,
+        Err(error) => premise_fail(format!("PREMISE-FAIL leave_quiet_pair open: {error}")),
+    };
+    let _count: i64 =
+        match connection.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0)) {
+            Ok(count) => count,
+            Err(error) => premise_fail(format!("PREMISE-FAIL leave_quiet_pair query: {error}")),
+        };
+    if let Err((_, error)) = connection.close() {
+        premise_fail(format!("PREMISE-FAIL leave_quiet_pair close: {error}"));
+    }
+    let wal = fixture.root.join(format!("{}-wal", DB));
+    let shm = fixture.root.join(format!("{}-shm", DB));
+    let journal = fixture.root.join(format!("{}-journal", DB));
+    let wal_len = fs::metadata(&wal).map(|metadata| metadata.len());
+    let shm_len = fs::metadata(&shm).map(|metadata| metadata.len());
+    let premise = !journal.exists()
+        && wal_len.as_ref().is_ok_and(|&length| length == 0)
+        && shm_len
+            .as_ref()
+            .is_ok_and(|&length| length > 0 && length % 32_768 == 0);
+    if !premise {
+        premise_fail(format!(
+            "PREMISE-FAIL leave_quiet_pair journal={} wal_len={wal_len:?} shm_len={shm_len:?}",
+            journal.exists()
+        ));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(non_snake_case)]
+fn architecture_proposal_admits_a_quiet_pair_without_file_changes__slow() {
+    let fixture = Fixture::new();
+    let head = fixture.index_initial(&fixture.root);
+    let (from, to) = ("src/a.rs", "src/d.rs");
+    let cold_prepare = fixture.packet(from, to, &head, None);
+    let cold_token = prepared(&cold_prepare).to_string();
+    let cold_replay = fixture.packet(from, to, &head, Some(cold_token.as_str()));
+    assert_eq!(cold_replay["status"], "evaluated", "{cold_replay}");
+    leave_quiet_pair(&fixture);
+    let before = fixture.snapshot();
+    let prepare = fixture.packet(from, to, &head, None);
+    if prepare["reasonCodes"] == json!(["STORAGE_UNAVAILABLE"]) {
+        eprintln!("RED-0707 P1 reason=STORAGE_UNAVAILABLE");
+        refuse(&prepare, "STORAGE_UNAVAILABLE");
+        panic!("P1 refused the quiet pair: {prepare}");
+    }
+    if prepare["reasonCodes"] != json!(["CONTEXT_REQUIRED"]) {
+        eprintln!("RED-0707 P1 reason=UNEXPECTED");
+        panic!("P1 unexpected reasonCodes: {prepare}");
+    }
+    let token = prepared(&prepare);
+    let replay = fixture.packet(from, to, &head, Some(token));
+    assert_eq!(replay["status"], "evaluated", "{replay}");
+    assert_eq!(replay["ruleDecision"], cold_replay["ruleDecision"]);
+    assert_eq!(replay["ruleId"], cold_replay["ruleId"]);
+    assert_eq!(replay["cycleEffect"], cold_replay["cycleEffect"]);
+    #[cfg(feature = "mcp")]
+    assert_mcp_parity(&fixture, from, to, &head, &prepare, Some(&replay));
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+#[allow(non_snake_case)]
+fn architecture_proposal_refuses_a_quiet_pair_on_linux__slow() {
+    let fixture = Fixture::new();
+    let head = fixture.index_initial(&fixture.root);
+    let (from, to) = ("src/a.rs", "src/d.rs");
+    let cold_prepare = fixture.packet(from, to, &head, None);
+    let cold_token = prepared(&cold_prepare).to_string();
+    let cold_replay = fixture.packet(from, to, &head, Some(cold_token.as_str()));
+    assert_eq!(cold_replay["status"], "evaluated", "{cold_replay}");
+    leave_quiet_pair(&fixture);
+    let before = fixture.snapshot();
+    let packet = fixture.packet(from, to, &head, None);
+    refuse(&packet, "STORAGE_UNAVAILABLE");
+    assert_eq!(fixture.snapshot(), before);
+    let shm = fixture.root.join(format!("{}-shm", DB));
+    fs::write(&shm, vec![0u8; 32_768]).unwrap();
+    let wal_len = fs::metadata(fixture.root.join(format!("{}-wal", DB)))
+        .unwrap()
+        .len();
+    assert_eq!(wal_len, 0);
+    let before_garbage = fixture.snapshot();
+    let packet = fixture.packet(from, to, &head, None);
+    refuse(&packet, "STORAGE_UNAVAILABLE");
+    assert_eq!(fixture.snapshot(), before_garbage);
 }
 
 #[rstest]
