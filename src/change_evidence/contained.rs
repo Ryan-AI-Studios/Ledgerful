@@ -203,6 +203,28 @@ impl DatabaseEntryLease {
         budget.checkpoint()?;
         Ok((header, len))
     }
+
+    /// Length of the held file, read while the lease is held.
+    pub(super) fn file_len(&self, budget: &ReadBudget<'_>) -> Result<u64, ReadError> {
+        budget.checkpoint()?;
+        Ok(self._lease.file().metadata()?.len())
+    }
+
+    /// A fixed-size, charged read of the first `N` bytes.
+    pub(super) fn read_prefix<const N: usize>(
+        &self,
+        budget: &ReadBudget<'_>,
+    ) -> Result<[u8; N], ReadError> {
+        use std::os::windows::fs::FileExt;
+        budget.checkpoint()?;
+        budget.reserve_file(N)?;
+        let mut bytes = [0u8; N];
+        if self._lease.file().seek_read(&mut bytes, 0)? != N {
+            return Err(ReadError::Unavailable);
+        }
+        budget.checkpoint()?;
+        Ok(bytes)
+    }
 }
 
 pub(crate) struct ContainedRoot {

@@ -60,7 +60,10 @@ mod isolated_readonly_pager;
 ))]
 #[cfg_attr(
     windows,
-    allow(dead_code, reason = "Windows uses only the nonempty WAL validator")
+    allow(
+        dead_code,
+        reason = "Windows uses the nonempty WAL validator and the empty-snapshot check only"
+    )
 )]
 mod published_snapshot;
 
@@ -99,7 +102,7 @@ pub(crate) fn with_architecture_reader<T>(
 }
 
 /// Reuse the native architecture reader under the proposal's ingress deadline.
-/// Only admit the witnessed sidecar-free arrangement on either platform.
+/// Admit the witnessed sidecar-free arrangement on either platform, and on Windows a certified quiet empty pair.
 #[cfg(any(
     windows,
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")

@@ -53,131 +53,6 @@ fn row(
 }
 
 #[test]
-fn quiet_pair_cause_probe() {
-    use super::capture_db::sqlite_open::{ArchitectureWalGuard, open_architecture_input};
-    use crate::change_evidence::contained::{ContainedRoot, ReadBudget};
-    use std::sync::atomic::AtomicBool;
-
-    let f = quiet_fixture();
-    let mut report = Vec::new();
-    report.push(format!("premise={:?}", f.premise));
-    let state_path = f.state();
-    for name in [fx::DB, fx::WAL, fx::SHM] {
-        let length = match std::fs::metadata(state_path.join(name)) {
-            Ok(metadata) => metadata.len().to_string(),
-            Err(error) => format!("error:{error}"),
-        };
-        report.push(format!("len {name}={length}"));
-    }
-    let shm_bytes = std::fs::read(f.path(fx::SHM)).unwrap_or_default();
-    match shm_bytes.get(..136) {
-        Some(bytes) => report.push(format!("shm136={}", hex::encode(bytes))),
-        None => report.push("shm136=short".to_string()),
-    }
-    let main_bytes = std::fs::read(f.path(fx::DB)).unwrap_or_default();
-    let main_len = std::fs::metadata(state_path.join(fx::DB))
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    match (shm_bytes.get(..136), main_bytes.get(..100)) {
-        (Some(shm136), Some(main100)) => {
-            let encoded = u16::from_be_bytes([main100[16], main100[17]]);
-            let expected_page_size = if encoded == 1 {
-                65_536
-            } else {
-                u32::from(encoded)
-            };
-            let verified = super::published_snapshot::verify_empty(
-                shm136,
-                main100,
-                main_len,
-                0,
-                expected_page_size,
-                64 * 1024 * 1024,
-            );
-            report.push(format!("verify_empty={verified:?}"));
-        }
-        _ => report.push("verify_empty=short".to_string()),
-    }
-
-    let interrupted = AtomicBool::new(false);
-    let io = ReadBudget::new(
-        1 << 20,
-        Instant::now() + Duration::from_secs(30),
-        &interrupted,
-    );
-    let root = match ContainedRoot::open(&state_path, &io) {
-        Ok(root) => {
-            report.push("root=ok".to_string());
-            Some(root)
-        }
-        Err(error) => {
-            report.push(format!("root={error:?}"));
-            None
-        }
-    };
-    let shm_identity = match &root {
-        Some(root) => match root.observe_database_entry(fx::SHM, &io) {
-            Ok(identity) => {
-                report.push(format!("shm_identity={identity:?}"));
-                Some(identity)
-            }
-            Err(error) => {
-                report.push(format!("shm_identity={error:?}"));
-                None
-            }
-        },
-        None => {
-            report.push("shm_identity=skipped".to_string());
-            None
-        }
-    };
-    let guard = match shm_identity {
-        Some(identity) => open_architecture_input(&state_path.join(fx::SHM), identity)
-            .and_then(ArchitectureWalGuard::acquire),
-        None => None,
-    };
-    match guard {
-        Some(guard) => {
-            report.push("guard=Some".to_string());
-            let released = guard.release();
-            report.push(format!("guard_release={released}"));
-        }
-        None => report.push("guard=None".to_string()),
-    }
-    let mut leases = Vec::new();
-    if let Some(root) = &root {
-        for name in [fx::DB, fx::WAL, fx::SHM] {
-            match root.retain_database_read_excluding_writers(name, &io) {
-                Ok(lease) => {
-                    report.push(format!("exclusive_{name}=ok"));
-                    leases.push(lease);
-                }
-                Err(error) => report.push(format!("exclusive_{name}={error:?}")),
-            }
-        }
-    } else {
-        report.push("exclusive=skipped".to_string());
-    }
-
-    let budget = CaptureBudget::new();
-    let phase = budget.phase().unwrap();
-    let before = phase.remaining_read_bytes();
-    let check = observe(&f.layout, phase, true);
-    let after = phase.remaining_read_bytes();
-    let debit = before.saturating_sub(after);
-    report.push(format!(
-        "observe_check={check:?} base_refusal_debit={debit}"
-    ));
-    eprintln!("EVIDENCE-0707 base_refusal_debit={debit}");
-    let proposal_budget = CaptureBudget::new();
-    let proposal_phase = proposal_budget.phase().unwrap();
-    let proposal = observe(&f.layout, proposal_phase, false);
-    report.push(format!("observe_proposal={proposal:?}"));
-    drop(leases);
-    panic!("PROBE-0707 {report:?}");
-}
-
-#[test]
 fn quiet_pair_is_read_for_check_and_proposal() {
     let f = quiet_fixture();
     assert!(f.premise.is_empty(), "{:?}", f.premise);
@@ -476,6 +351,7 @@ fn quiet_pair_refusal_table() {
 #[test]
 fn quiet_pair_read_charges_the_certificate() {
     const CERT: usize = 136;
+    assert_eq!(super::passive_db::QUIET_CERTIFICATE, CERT);
     let f = quiet_fixture();
     assert!(f.premise.is_empty(), "{:?}", f.premise);
     for verified in [true, false] {
