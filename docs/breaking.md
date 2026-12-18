@@ -41,6 +41,20 @@ Exit codes, `ok` and `schemaVersion` are unchanged. A script that tested for the
 
 No migration: an older record has no marker and reads as a pass, and an older binary ignores the marker (it can drop `no_checks` from `verify-history.json` when it rewrites that file; the SQLite row and `latest-verify.json` keep it). `verification_must_pass`, the ledger detail run list, `ledgerful review` CI evidence and the `ledger audit` trend still treat such a run as a pass, so the owner's rule is only partly implemented. The published OpenAPI description of the health endpoint is not refreshed by this change.
 
+### Verify result wording and stop on a Node fast check (0705)
+
+**Changed stdout lines; one exit code from 0 to 1 for the new stops and one from 1 to 0 for `CONTRIBUTING.md`; additive `fastCheck.language` value (0.x, no package bump, no migration, no struct change):**
+
+| Before | After |
+| :--- | :--- |
+| `ledgerful verify --scope fast` on a Node-owned project ended a successful quiet run with the line `Verification passed`, whether or not a check ran | a real pass prints `Verification passed: <n> check(s) ran and succeeded (<names>).`; a run that checked nothing prints a line that begins `No checks ran:` and its reason and exits 0 |
+| A lone `.gitignore`, `.npmrc`, `.nvmrc`, `bun.lock`, `bun.lockb`, `.mts` or `.cts` file, a non-document file under `docs/` (`docs/notes.txt`, `docs/Makefile`, `docs/x.mts`), a stray hidden or editor file (`.DS_Store`, `.editorconfig`, `.env`, `.idea/workspace.xml`) or a source file renamed to a document path exited 0 with no check run; this also applied to such changes in a project whose `test` script is not exactly `node --test` (old exit code 0 for the rename, measured by probe B17; old exit code not measured for the other rows) | these changes stop with exit 1, the Node planner's reason naming the path and its remedy sentence; a source renamed to a document path reports `no Node source or test file to run among the changed paths` (measured by probe B17). A change to `package.json`, `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml` already stopped and still does |
+| A lone `CONTRIBUTING.md` change exited 1, refused with `no Node source or test file to run` (measured by probe B4) | it exits 0 as a documents-only change and prints its `No checks ran:` line |
+| A lone `NOTICE` change exited 0 and printed the bare `Verification passed` (measured by probe B16) | it exits 0 as a documents-only change and prints its `No checks ran:` line; the other root project documents (`AUTHORS.md`, `CODE_OF_CONDUCT.md`) are treated the same way (old exit code not measured) |
+| `fastCheck.language` was `deno`, `python` or `go` | `fastCheck.language` gains the value `node`; a Node run that checked nothing is saved with the 0699 "no checks ran" marker (`noChecks` / `no_checks`) |
+
+There is no struct change (`FastLanguage` is `pub(crate)`). Because the pre-push hook runs `ledgerful verify --scope fast`, an untracked, non-ignored `.DS_Store`, `.editorconfig`, `.env` or `.idea/workspace.xml` on a Node project now blocks a push until it is committed or git-ignored; the other remedies are `ledgerful verify --scope fast --allow-full-fallback` and setting `[[verify.steps]]` in the project config. Exit codes of runs that passed by running a check are unchanged, and `--scope full` on a Node project is unchanged.
+
 ### Verify execution assurance (0555)
 
 **Additive JSON; breaking for in-tree callers of `VerifyCliJson::from_report` (no package bump, no migration):**
