@@ -1,6 +1,6 @@
 use super::execute::{
     changes_include_observability_config, compute_pr_scan_affected_flows,
-    compute_pr_scan_test_gaps, graph_is_missing_or_stale, maybe_auto_analyze_graph,
+    compute_pr_scan_test_gaps, graph_is_missing_or_stale, maybe_auto_analyze_graph, pr_range_lines,
     should_print_scan_report_honesty, should_skip_auto_analyze_graph, test_hooks,
 };
 use super::git::{is_missing_base_commit_error, parse_pr_range, resolve_commit_oid};
@@ -28,6 +28,39 @@ fn scan_pr_human_uses_range_label_not_working_tree() {
         !src.contains("\"Working tree:\""),
         "PR human summary must not label range emptiness as Working tree"
     );
+}
+
+#[test]
+fn pr_scan_range_text_says_no_changes_or_has_changes_not_dirty() {
+    let empty = pr_range_lines(true, 0);
+    assert_eq!(
+        empty,
+        vec![
+            ("Range:", "no changes".to_string()),
+            ("Files changed:", "0".to_string()),
+        ]
+    );
+    let nonempty = pr_range_lines(false, 3);
+    assert_eq!(
+        nonempty,
+        vec![
+            ("Range:", "has changes".to_string()),
+            ("Files changed:", "3".to_string()),
+        ]
+    );
+    assert!(
+        empty
+            .iter()
+            .chain(nonempty.iter())
+            .all(|(_, value)| value != "DIRTY" && value != "CLEAN")
+    );
+}
+
+#[test]
+fn pr_scan_summary_keeps_files_changed_line() {
+    let lines = pr_range_lines(false, 1);
+    assert_eq!(lines[0].0, "Range:");
+    assert_eq!(lines[1], ("Files changed:", "1".to_string()));
 }
 
 /// 0174: scan RO honesty must not prefix machine stdout.

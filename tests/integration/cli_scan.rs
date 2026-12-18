@@ -460,6 +460,62 @@ fn scan_with_base_ref_emits_changed_files() {
 }
 
 #[test]
+fn scan_base_ref_human_summary_does_not_say_dirty_or_staged() {
+    use crate::common::{isolated_command, synthetic_home};
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    setup_git_repo(&root);
+
+    fs::write(root.join("base.txt"), "base content").unwrap();
+    git_cmd(&root, &["add", "base.txt"]);
+    git_cmd(&root, &["commit", "-m", "base commit"]);
+
+    fs::write(root.join("tracked.txt"), "tracked content").unwrap();
+    git_cmd(&root, &["add", "tracked.txt"]);
+    git_cmd(&root, &["commit", "-m", "add tracked file"]);
+
+    let home = synthetic_home(tmp.path());
+    let mut cmd = isolated_command(env!("CARGO_BIN_EXE_ledgerful"), &home);
+    let output = cmd
+        .args(["scan", "--base-ref", "HEAD^"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "scan --base-ref on a clean checkout must exit 0; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains("Compared with:") && line.contains("HEAD^")),
+        "compared range summary must name the base ref: {stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains("Files changed:") && line.contains('1')),
+        "compared range summary must report the file count: {stdout}"
+    );
+    assert!(
+        !stdout.contains("DIRTY"),
+        "clean checkout compared with HEAD^ must not say DIRTY: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Staged"),
+        "committed range files must not be listed as Staged: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Unstaged"),
+        "committed range files must not be listed as Unstaged: {stdout}"
+    );
+}
+
+#[test]
 fn scan_with_base_ref_empty_when_no_diff() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
