@@ -485,7 +485,7 @@ pub fn execute_scan_with_opts(
     }
 
     if !write_impact_json {
-        print_scan_summary(&snapshot);
+        print_scan_summary(&snapshot, base_ref.as_deref());
     }
 
     if run_impact {
@@ -791,6 +791,22 @@ pub(crate) fn compute_pr_scan_affected_flows(
     compute_pr_affected_flows_soft(Some(conn), &changes, None, &opts)
 }
 
+/// Range state and Files changed lines for `scan --pr --format text`.
+pub(super) fn pr_range_lines(tree_clean: bool, change_count: u32) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "Range:",
+            if tree_clean {
+                "no changes"
+            } else {
+                "has changes"
+            }
+            .to_string(),
+        ),
+        ("Files changed:", change_count.to_string()),
+    ]
+}
+
 /// Human-readable summary for `scan --pr --format text`.
 fn print_pr_scan_summary(report: &PrScanReport) {
     use owo_colors::{OwoColorize, Stream, Style};
@@ -820,23 +836,26 @@ fn print_pr_scan_summary(report: &PrScanReport) {
         "Branch:".if_supports_color(Stream::Stdout, |s| s.bold()),
         report.branch_name.as_deref().unwrap_or("<none>")
     );
-    println!(
-        "{:<15} {}",
-        "Range:".if_supports_color(Stream::Stdout, |s| s.bold()),
-        match report.tree_clean {
-            true => "CLEAN"
-                .if_supports_color(Stream::Stdout, |s| s.green())
-                .to_string(),
-            false => "DIRTY"
-                .if_supports_color(Stream::Stdout, |s| s.yellow())
-                .to_string(),
+    for (label, value) in pr_range_lines(report.tree_clean, report.change_count) {
+        // Pad the styled label itself: escape codes in a plain string would count as width.
+        let label_text = label.if_supports_color(Stream::Stdout, |s| s.bold());
+        if label == "Range:" {
+            let value_text = if report.tree_clean {
+                value
+                    .as_str()
+                    .if_supports_color(Stream::Stdout, |s| s.green())
+                    .to_string()
+            } else {
+                value
+                    .as_str()
+                    .if_supports_color(Stream::Stdout, |s| s.yellow())
+                    .to_string()
+            };
+            println!("{:<15} {}", label_text, value_text);
+        } else {
+            println!("{:<15} {}", label_text, value);
         }
-    );
-    println!(
-        "{:<15} {}",
-        "Files changed:".if_supports_color(Stream::Stdout, |s| s.bold()),
-        report.change_count
-    );
+    }
 
     let risk_color = match report.risk_level {
         crate::commands::scan_pr::PrRiskLevel::Low => Color::Green,
