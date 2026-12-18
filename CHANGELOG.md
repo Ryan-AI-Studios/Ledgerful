@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Make `ledgerful verify --scope fast` on a Node project say what ran, and stop when it cannot check a change. A run that executed `node --test` now prints `Verification passed: <n> check(s) ran and succeeded (...)`; a clean tree or a documents-only change still exits 0 but prints `No checks ran:` and the reason; and an uncommitted change that is neither a document nor something the Node check can run now stops with exit 1 and a reason that names the file, instead of printing `Verification passed` with no check run. Changes that stop now: a lone `.mts` or `.cts` file, `.gitignore`, `.npmrc`, `.nvmrc`, `bun.lock` or `bun.lockb`, a file under `docs/` that is not a document, a file under `packaging/` or a `scripts/bump-manifests.*` script, a source file renamed to a document path, and any such change in a project with no `node --test` test script. (A change to `package.json`, `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml` already stopped and still does.) A pre-push hook can therefore block a push while such a file is uncommitted or untracked (a stray `.DS_Store`, `.editorconfig` or `.env` counts unless git or the watch-ignore patterns leave it out): commit it, or run `ledgerful verify --scope fast --allow-full-fallback`, or set `[[verify.steps]]` in the project config. A lone `CONTRIBUTING.md` change, which used to stop, now exits 0 as a documents-only change, and other root project documents (`AUTHORS.md`, `CODE_OF_CONDUCT.md`, `NOTICE`) are treated the same way. A Node run that checked nothing is saved as "no checks ran" like Deno, Python and Go runs since 0.2.25. Exit codes of runs that passed by running a check are unchanged. `--scope full` on a Node project is unchanged and can still end in `Verification passed`.
+
 ## [0.2.25] - 2026-12-18
 
 ### Added

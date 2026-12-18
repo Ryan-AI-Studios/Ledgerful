@@ -6877,12 +6877,16 @@ fn fast_planner_owns_repository_true_for_deno_python_go_only() {
 }
 
 #[test]
-fn fast_planner_owns_repository_false_for_node_rust_mixed_and_unmarked() {
-    let package_json = "{\"name\":\"fx\",\"version\":\"1.0.0\"}\n";
+fn fast_planner_owns_repository_true_for_a_node_only_root() {
     assert!(
-        !planner_owns_fixture(&[("package.json", package_json)]),
-        "node"
+        planner_owns_fixture(&[("package.json", "{\"name\":\"fx\",\"version\":\"1.0.0\"}\n")]),
+        "a package.json-only root is planned by Node"
     );
+}
+
+#[test]
+fn fast_planner_owns_repository_false_for_rust_mixed_and_unmarked() {
+    let package_json = "{\"name\":\"fx\",\"version\":\"1.0.0\"}\n";
     assert!(
         !planner_owns_fixture(&[(
             "Cargo.toml",
@@ -11722,19 +11726,13 @@ fn node_full_pin_node_project_full_plan_unchanged() {
 }
 
 #[test]
-fn node_fast_pin_zero_step_passes_unchanged_in_node_project() {
+fn node_fast_zero_step_passes_for_documents_only() {
     let lone = [
         "README.md",
         "CHANGELOG.md",
         "LICENSE",
         "LICENSE.txt",
         "docs/guide.md",
-        "docs/notes.txt",
-        "docs/Makefile",
-        ".gitignore",
-        ".npmrc",
-        ".nvmrc",
-        "bun.lock",
     ];
     let mut files = vec!["src/a.js", "src/a.test.js"];
     files.extend(lone);
@@ -11746,6 +11744,80 @@ fn node_fast_pin_zero_step_passes_unchanged_in_node_project() {
         assert!(plan.steps.is_empty(), "{path}: {plan:?}");
         assert_eq!(plan.fallback_reason, None, "{path}: {plan:?}");
     }
+}
+
+#[test]
+fn node_fast_lone_non_documents_are_refused_with_the_planner_reason() {
+    let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js"]);
+    for path in [
+        ".gitignore",
+        ".npmrc",
+        ".nvmrc",
+        "src/a.mts",
+        "src/a.cts",
+        "docs/notes.txt",
+        "docs/Makefile",
+        "docs/x.mts",
+        "notes.txt",
+        ".DS_Store",
+        ".editorconfig",
+        ".env",
+        ".idea/workspace.xml",
+        "packaging/install.sh",
+        "scripts/bump-manifests.sh",
+    ] {
+        let plan = node_plan(&root, vec![node_change(path)]);
+        assert_node_refused(&plan, &node_unowned(path), path);
+    }
+    for path in [
+        "bun.lock",
+        "bun.lockb",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "package-lock.json",
+    ] {
+        let plan = node_plan(&root, vec![node_change(path)]);
+        assert_node_refused(&plan, &node_manifest(path), path);
+    }
+}
+
+#[test]
+fn node_fast_lone_documents_are_not_refused_and_plan_no_step() {
+    let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js"]);
+    for path in [
+        "README.md",
+        "CHANGELOG.md",
+        "LICENSE",
+        "LICENSE.txt",
+        "docs/guide.md",
+        "docs/img/x.png",
+        "CONTRIBUTING.md",
+        "NOTICE",
+        "AUTHORS.md",
+        "CODE_OF_CONDUCT.md",
+    ] {
+        let plan = node_plan(&root, vec![node_change(path)]);
+        assert!(!plan.refused, "{path}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{path}: {plan:?}");
+        assert_eq!(plan.fallback_reason, None, "{path}: {plan:?}");
+    }
+}
+
+#[test]
+fn node_fast_rename_of_a_source_to_a_document_is_refused_and_document_renames_are_zero_step() {
+    let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js"]);
+    let plan = node_plan(
+        &root,
+        vec![py_change("docs/a.md", "Renamed", Some("src/a.js"))],
+    );
+    assert_node_refused(&plan, NODE_NO_SOURCE, "source renamed to document");
+    let plan = node_plan(
+        &root,
+        vec![py_change("docs/b.md", "Renamed", Some("docs/a.md"))],
+    );
+    assert!(!plan.refused, "{plan:?}");
+    assert!(plan.steps.is_empty(), "{plan:?}");
+    assert_eq!(plan.fallback_reason, None, "{plan:?}");
 }
 
 #[test]
@@ -12536,7 +12608,9 @@ fn node_fast_documents_beside_sources_and_lone_unplanned_docs() {
     let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js"]);
 
     let plan = node_plan(&root, vec![node_change("CONTRIBUTING.md")]);
-    assert_node_refused(&plan, NODE_NO_SOURCE, "(c) lone CONTRIBUTING.md");
+    assert!(!plan.refused, "(c): {plan:?}");
+    assert!(plan.steps.is_empty(), "(c): {plan:?}");
+    assert_eq!(plan.fallback_reason, None, "(c): {plan:?}");
 
     for document in [
         "README.md",
@@ -12563,7 +12637,9 @@ fn node_fast_documents_beside_sources_and_lone_unplanned_docs() {
         &root,
         vec![node_change("README.md"), node_change("CONTRIBUTING.md")],
     );
-    assert_node_refused(&plan, NODE_NO_SOURCE, "(f)");
+    assert!(!plan.refused, "(f): {plan:?}");
+    assert!(plan.steps.is_empty(), "(f): {plan:?}");
+    assert_eq!(plan.fallback_reason, None, "(f): {plan:?}");
 }
 
 #[test]

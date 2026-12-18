@@ -656,6 +656,22 @@ fn cli_verify_assurance_docs_contract() {
         contract.contains("noChecks"),
         "agent contract must document noChecks"
     );
+    assert!(
+        performance.contains("Result wording on the Deno, Python, Go and Node fast check"),
+        "verify-performance must name Node in the wording heading"
+    );
+    assert!(
+        !performance.contains("still passes with no steps either way"),
+        "verify-performance still says a lone .mts passes"
+    );
+    assert!(
+        !performance.contains("The zero-step rules are not changed for Node"),
+        "verify-performance still says Node zero-step rules are unchanged"
+    );
+    assert!(
+        contract.contains("whose fast planner is Deno, Python, Go or Node"),
+        "agent contract must name Node as a fastCheck planner"
+    );
 }
 
 fn dirty_unindexed_rust(root: &std::path::Path) {
@@ -1597,24 +1613,22 @@ fn assert_live_refusal(root: &Path, case: &str, expected: &str) {
 }
 
 #[test]
-fn cli_verify_live_pin_node_config_only_repo_lone_gitignore_passes_zero_step() {
+fn cli_verify_live_pin_node_config_only_repo_lone_gitignore_is_refused() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     setup_git_repo(root);
     write_python_cli_fixture(
         root,
-        &[
-            (
-                "package.json",
-                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n",
-            ),
-            (".gitignore", "bin\n"),
-        ],
+        &[("package.json", NODE_CLI_PACKAGE), (".gitignore", "bin\n")],
     );
     git_add_and_commit(root, "init");
     fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
 
-    assert_live_zero_step_pass(root, "node_lone_gitignore");
+    assert_node_stop_live(
+        root,
+        "node_lone_gitignore",
+        "changed path(s) outside what fast scope covers on a Node project: .gitignore",
+    );
 }
 
 #[test]
@@ -2714,7 +2728,7 @@ fn cli_verify_node_fast_pin_configured_steps_replace_plan() {
 }
 
 #[test]
-fn cli_verify_node_live_pin_zero_step_passes() {
+fn cli_verify_node_live_zero_step_cases() {
     for case in ["gitignore", "readme", "nvmrc"] {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
@@ -2732,29 +2746,45 @@ fn cli_verify_node_live_pin_zero_step_passes() {
         );
         git_add_and_commit(root, "init");
         match case {
-            "gitignore" => fs::write(root.join(".gitignore"), "bin\nobj\n").unwrap(),
-            "readme" => fs::write(root.join("README.md"), "# fx\n\nchanged\n").unwrap(),
-            _ => fs::write(root.join(".nvmrc"), "20\n").unwrap(),
+            "gitignore" => {
+                fs::write(root.join(".gitignore"), "bin\nobj\n").unwrap();
+                assert_node_stop_live(
+                    root,
+                    case,
+                    "changed path(s) outside what fast scope covers on a Node project: .gitignore",
+                );
+            }
+            "readme" => {
+                fs::write(root.join("README.md"), "# fx\n\nchanged\n").unwrap();
+                let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+                let stdout = stdout_text(&out);
+                let stderr = stderr_text(&out);
+                assert!(
+                    out.status.success(),
+                    "{case}: zero-step change must pass; stdout={stdout:?} stderr={stderr:?}"
+                );
+                let lines = nonempty_lines(&stdout);
+                assert!(
+                    lines.len() >= 2,
+                    "{case}: expected assurance then No checks ran: {lines:?}"
+                );
+                let last = lines[lines.len() - 1];
+                let before = lines[lines.len() - 2];
+                assert_eq!(last, NODE_README_ONLY_LINE, "{case}: {lines:?}");
+                assert!(
+                    before.contains("no verification steps planned; nothing executed"),
+                    "{case}: before the trailing result line: {before:?}"
+                );
+            }
+            _ => {
+                fs::write(root.join(".nvmrc"), "20\n").unwrap();
+                assert_node_stop_live(
+                    root,
+                    case,
+                    "changed path(s) outside what fast scope covers on a Node project: .nvmrc",
+                );
+            }
         }
-        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
-        let stdout = stdout_text(&out);
-        let stderr = stderr_text(&out);
-        assert!(
-            out.status.success(),
-            "{case}: zero-step change must pass; stdout={stdout:?} stderr={stderr:?}"
-        );
-        let lines = nonempty_lines(&stdout);
-        assert!(
-            lines.len() >= 2,
-            "{case}: expected assurance then Verification passed: {lines:?}"
-        );
-        let last = lines[lines.len() - 1];
-        let before = lines[lines.len() - 2];
-        assert_eq!(last, "Verification passed", "{case}: {lines:?}");
-        assert!(
-            before.contains("no verification steps planned; nothing executed"),
-            "{case}: before the trailing pass line: {before:?}"
-        );
     }
 }
 
@@ -2931,8 +2961,31 @@ fn assert_bare_pass_and_no_fast_check(files: &[(&str, &str)], scope: &str, case:
 // Push 1: pins. Each passes on the base and must pass unchanged after the change.
 
 #[test]
-fn cli_verify_wording_pin_p1_node_only_clean_fast_keeps_the_bare_pass_line() {
-    assert_bare_pass_and_no_fast_check(&[("package.json", WORDING_NODE_MARKER)], "fast", "node");
+fn cli_verify_wording_pin_p1_node_only_clean_fast_says_no_checks_ran() {
+    let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        line_index(&lines, WORDING_NO_CHANGES_LINE).is_some(),
+        "no line equals {WORDING_NO_CHANGES_LINE:?}: {lines:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+
+    let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+    let stdout = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["fastCheck"]["language"], "node", "{value}");
+    assert_eq!(value["fastCheck"]["coverage"], "none", "{value}");
 }
 
 #[test]
@@ -3668,7 +3721,7 @@ fn cli_verify_stored_verdict_pin_p1_unmarked_clean_fast_stores_no_marker() {
 }
 
 #[test]
-fn cli_verify_stored_verdict_pin_p2_node_clean_fast_stores_no_marker() {
+fn cli_verify_stored_verdict_pin_p2_node_clean_fast_stores_no_examined_changes() {
     let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
     let root = repo.path();
     let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
@@ -3676,15 +3729,16 @@ fn cli_verify_stored_verdict_pin_p2_node_clean_fast_stores_no_marker() {
     let runs = stored_runs(root);
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].0, 1);
-    if let Some(plan_json) = runs[0].1.as_deref() {
-        assert!(!plan_json.contains("noChecks"), "{plan_json}");
-    }
+    assert_eq!(stored_result_rows(root), 0);
+    let plan_json = runs[0].1.as_deref().expect("stored run carries plan_json");
+    let plan: serde_json::Value = serde_json::from_str(plan_json).expect("stored plan_json parses");
+    assert_eq!(plan["noChecks"], "no-examined-changes", "{plan}");
     let latest = read_latest_verify(root).expect("latest-verify.json");
+    assert_eq!(latest["noChecks"], "no-examined-changes", "{latest}");
     assert_eq!(latest["overallPass"], true, "{latest}");
-    assert!(latest.get("noChecks").is_none(), "{latest}");
     let history = last_history_record(root).expect("verify-history record");
+    assert_eq!(history["no_checks"], "no-examined-changes", "{history}");
     assert_eq!(history["passed"], true, "{history}");
-    assert!(history.get("no_checks").is_none(), "{history}");
 }
 
 #[test]
@@ -3804,4 +3858,919 @@ fn cli_verify_stored_verdict_probe_b3_python_lone_node_modules_file_stores_ignor
     let history = last_history_record(root).expect("verify-history record");
     assert_eq!(history["no_checks"], "ignored-paths-only", "{history}");
     assert_eq!(history["passed"], true, "{history}");
+}
+
+// ---- 0705: honest result for the Node fast check ----
+// Push 1: pins. Each passes on the base and must pass unchanged after the change.
+
+const NODE_FILES: &[(&str, &str)] = &[
+    ("package.json", NODE_CLI_PACKAGE),
+    ("src/a.js", "// x\n"),
+    ("src/a.test.js", "// x\n"),
+];
+
+const NODE_CLI_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test` run would skip";
+
+/// A committed Node fixture whose `src/a.js` is modified (and `README.md` too
+/// when `with_readme`), plus a directory holding a succeeding `node` interceptor.
+fn node_changed_repo(with_readme: bool) -> (tempfile::TempDir, tempfile::TempDir) {
+    let mut files = vec![
+        ("package.json", NODE_CLI_PACKAGE),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+    ];
+    if with_readme {
+        files.push(("README.md", "# fx\n"));
+    }
+    let repo = wording_repo(&files);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    if with_readme {
+        fs::write(repo.path().join("README.md"), "# fx\n\nchanged\n").unwrap();
+    }
+    let shim = tempdir().unwrap();
+    let log = shim.path().join("cargo-invocations.log");
+    write_tool_shim(shim.path(), "node", &log, 0);
+    (repo, shim)
+}
+
+/// Dry run: the full refusal text equals `expected` (reason checked first, then
+/// exit 1, refused, scopeExecuted "refused" and no planned step). Live: exit 1,
+/// the assurance refusal line once and no result line.
+fn assert_node_stop_live(root: &Path, case: &str, cause: &str) {
+    assert_live_refusal_exact(
+        root,
+        case,
+        &format!(
+            "fast scope unavailable \u{2014} {cause}; {NODE_CLI_REMEDY}; refusing full suite (~5-8 min)"
+        ),
+    );
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{case}: live refusal must exit 1; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout
+            .matches("refused; no verification commands executed")
+            .count(),
+        1,
+        "{case}: one refusal assurance line expected; stdout={stdout:?} stderr={stderr:?}"
+    );
+    for line in nonempty_lines(&stdout) {
+        assert!(
+            !line.starts_with("Verification passed") && !line.starts_with("No checks ran"),
+            "{case}: refusal must not print a result line: {line:?}; stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+}
+
+fn node_stop_case(case: &str, files: &[(&str, &str)], edit: &dyn Fn(&Path), cause: &str) {
+    let repo = wording_repo(files);
+    edit(repo.path());
+    assert_node_stop_live(repo.path(), case, cause);
+}
+
+#[test]
+fn cli_verify_node_pin_full_scope_clean_keeps_the_bare_pass_line() {
+    assert_bare_pass_and_no_fast_check(
+        &[("package.json", WORDING_NODE_MARKER)],
+        "full",
+        "node_full",
+    );
+}
+
+#[test]
+fn cli_verify_node_pin_manual_git_version_keeps_the_cheap_sentence() {
+    for json in [false, true] {
+        let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+        let mut args = vec!["verify", "git --version", "--scope", "fast"];
+        if json {
+            args.push("--json");
+        }
+        let out = spawn_verify(repo.path(), &args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "json={json}: {}",
+            stdout_text(&out)
+        );
+        if json {
+            let value = parse_json(&out);
+            assert!(value.get("fastCheck").is_none(), "{value}");
+        } else {
+            let stdout = stdout_text(&out);
+            assert!(
+                nonempty_lines(&stdout)
+                    .contains(&"Cheap command recorded: git --version. Not a project-suite pass."),
+                "{stdout}"
+            );
+            assert_no_exact_pass_line(&stdout);
+        }
+    }
+}
+
+#[test]
+fn cli_verify_node_pin_configured_steps_keep_the_bare_pass_line() {
+    for json in [false, true] {
+        let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+        let root = repo.path();
+        let _ = spawn_verify(root, &["init"], None);
+        fs::create_dir_all(root.join(".ledgerful")).unwrap();
+        fs::write(
+            root.join(".ledgerful/config.toml"),
+            "[verify]\nmode = \"explicit\"\n\n[[verify.steps]]\ndescription = \"configured\"\ncommand = \"git diff --check\"\n",
+        )
+        .unwrap();
+        let mut args = vec!["verify", "--scope", "fast"];
+        if json {
+            args.push("--json");
+        }
+        let out = spawn_verify(root, &args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "json={json}: {} {}",
+            stdout_text(&out),
+            stderr_text(&out)
+        );
+        if json {
+            let value = parse_json(&out);
+            assert_eq!(value["ok"], true, "{value}");
+            assert!(value.get("fastCheck").is_none(), "{value}");
+        } else {
+            let stdout = stdout_text(&out);
+            let lines = nonempty_lines(&stdout);
+            assert_eq!(
+                lines.last().copied(),
+                Some("Verification passed"),
+                "{lines:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_verify_node_pin_source_without_test_refuses_with_exit_1() {
+    let repo = wording_repo(&[("package.json", NODE_CLI_PACKAGE), ("src/a.js", "// x\n")]);
+    let root = repo.path();
+    fs::write(root.join("src/a.js"), "// y\n").unwrap();
+
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "live refusal must exit 1; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout
+            .matches("refused; no verification commands executed")
+            .count(),
+        1,
+        "one refusal assurance line expected; stdout={stdout:?} stderr={stderr:?}"
+    );
+    for line in nonempty_lines(&stdout) {
+        assert!(
+            !line.starts_with("Verification passed"),
+            "live refusal must not print a pass line: {line:?}; stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "dry-run refusal must exit 1; stdout={stdout:?} stderr={stderr:?}"
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], true, "{value}");
+    assert_eq!(value["scopeExecuted"], "refused", "{value}");
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("no test file found beside changed Node source file(s)"),
+        "reason={reason:?} value={value}"
+    );
+}
+
+#[test]
+fn cli_verify_node_pin_verbose_keeps_the_per_step_success_line() {
+    let (repo, shim) = node_changed_repo(false);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--verbose"],
+        Some(shim.path()),
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "verbose run must exit 0; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("Verification passed for: node --test src/a.test.js"),
+        "per-step success line expected; stdout={stdout:?} stderr={stderr:?}"
+    );
+    for line in nonempty_lines(&stdout) {
+        assert!(
+            !line.starts_with("Verification passed:"),
+            "verbose run must not print the aggregate colon form: {line:?}; stdout={stdout:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_verify_node_pin_already_stopping_config_and_manifest_rows_refuse_with_exit_1() {
+    let edit_source = |root: &Path| {
+        fs::write(root.join("src/a.js"), "// y\n").unwrap();
+    };
+    let bad_package = [
+        ("package.json", "{ not json\n"),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+    ];
+    let jest_package = [
+        (
+            "package.json",
+            "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest\"}}\n",
+        ),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+    ];
+    let pretest_package = [
+        (
+            "package.json",
+            "{\"name\":\"fx\",\"scripts\":{\"test\":\"node --test\",\"pretest\":\"echo x\"}}\n",
+        ),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+    ];
+    let posttest_package = [
+        (
+            "package.json",
+            "{\"name\":\"fx\",\"scripts\":{\"test\":\"node --test\",\"posttest\":\"echo x\"}}\n",
+        ),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+    ];
+    let manifest_cause = |path: &str| {
+        format!(
+            "changed package manifest or lockfile(s) that can change which tests run or what they load, which fast scope cannot judge: {path}"
+        )
+    };
+
+    node_stop_case(
+        "bad_package_json",
+        &bad_package,
+        &edit_source,
+        "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change",
+    );
+    node_stop_case(
+        "jest_runner_source_change",
+        &jest_package,
+        &edit_source,
+        NODE_CLI_NO_RUNNER,
+    );
+    node_stop_case(
+        "pretest",
+        &pretest_package,
+        &edit_source,
+        NODE_CLI_LIFECYCLE,
+    );
+    node_stop_case(
+        "posttest",
+        &posttest_package,
+        &edit_source,
+        NODE_CLI_LIFECYCLE,
+    );
+
+    let edit_package_json = |root: &Path| {
+        fs::write(
+            root.join("package.json"),
+            "{\"name\":\"fx\",\"version\":\"1.0.0\",\"scripts\":{\"test\":\"node --test\"}}\n",
+        )
+        .unwrap();
+    };
+    node_stop_case(
+        "lone_package_json",
+        &[("package.json", NODE_CLI_PACKAGE)],
+        &edit_package_json,
+        &manifest_cause("package.json"),
+    );
+
+    let edit_package_lock = |root: &Path| {
+        fs::write(root.join("package-lock.json"), "{ }\n").unwrap();
+    };
+    node_stop_case(
+        "lone_package_lock_json",
+        &[
+            ("package.json", NODE_CLI_PACKAGE),
+            ("package-lock.json", "{}\n"),
+        ],
+        &edit_package_lock,
+        &manifest_cause("package-lock.json"),
+    );
+
+    let edit_yarn_lock = |root: &Path| {
+        fs::write(root.join("yarn.lock"), "# y\n").unwrap();
+    };
+    node_stop_case(
+        "lone_yarn_lock",
+        &[("package.json", NODE_CLI_PACKAGE), ("yarn.lock", "# x\n")],
+        &edit_yarn_lock,
+        &manifest_cause("yarn.lock"),
+    );
+    let edit_pnpm_lock = |root: &Path| {
+        fs::write(root.join("pnpm-lock.yaml"), "# y\n").unwrap();
+    };
+    node_stop_case(
+        "lone_pnpm_lock_yaml",
+        &[
+            ("package.json", NODE_CLI_PACKAGE),
+            ("pnpm-lock.yaml", "# x\n"),
+        ],
+        &edit_pnpm_lock,
+        &manifest_cause("pnpm-lock.yaml"),
+    );
+
+    let mut beside_files = NODE_FILES.to_vec();
+    beside_files.push(("package-lock.json", "{}\n"));
+    let edit_beside = |root: &Path| {
+        fs::write(root.join("src/a.js"), "// y\n").unwrap();
+        fs::write(root.join("package-lock.json"), "{ }\n").unwrap();
+    };
+    node_stop_case(
+        "manifest_beside_code",
+        &beside_files,
+        &edit_beside,
+        &manifest_cause("package-lock.json"),
+    );
+}
+
+#[test]
+fn cli_verify_node_pin_already_stopping_path_rows_refuse_with_exit_1() {
+    let edit_b = |root: &Path| {
+        fs::write(root.join("src/b.js"), "// y\n").unwrap();
+    };
+    node_stop_case(
+        "source_without_test",
+        &[("package.json", NODE_CLI_PACKAGE), ("src/b.js", "// x\n")],
+        &edit_b,
+        "no test file found beside changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder): src/b.js",
+    );
+
+    let edit_pkg_a = |root: &Path| {
+        fs::write(root.join("pkg/a.js"), "// y\n").unwrap();
+    };
+    node_stop_case(
+        "nested_package",
+        &[
+            ("package.json", NODE_CLI_PACKAGE),
+            ("pkg/package.json", "{}\n"),
+            ("pkg/a.js", "// x\n"),
+            ("pkg/a.test.js", "// x\n"),
+        ],
+        &edit_pkg_a,
+        "changed Node file(s) in or below a folder that has its own package.json entry (a nested package; a symbolic link or an entry that cannot be inspected counts too), which fast scope does not plan: pkg/a.js",
+    );
+
+    let edit_space_name = |root: &Path| {
+        fs::write(root.join("src/a b.js"), "// y\n").unwrap();
+    };
+    node_stop_case(
+        "special_characters",
+        &[("package.json", NODE_CLI_PACKAGE), ("src/a b.js", "// x\n")],
+        &edit_space_name,
+        "changed Node path(s) contain characters that node or the command line may treat specially: src/a b.js",
+    );
+
+    let mut missing_files = NODE_FILES.to_vec();
+    missing_files.push(("gone/a.js", "// x\n"));
+    missing_files.push(("gone/a.test.js", "// x\n"));
+    let remove_gone = |root: &Path| {
+        fs::remove_dir_all(root.join("gone")).unwrap();
+    };
+    node_stop_case(
+        "missing_folder",
+        &missing_files,
+        &remove_gone,
+        "changed Node folder(s) not found or not readable on disk: ./gone",
+    );
+
+    let mut files: Vec<(String, String)> =
+        vec![("package.json".to_string(), NODE_CLI_PACKAGE.to_string())];
+    let mut source_paths: Vec<String> = Vec::new();
+    let mut test_paths: Vec<String> = Vec::new();
+    for stem_index in 0..90 {
+        let stem = format!("{stem_index:060}");
+        let source = format!("src/{stem}.js");
+        let test = format!("src/{stem}.test.js");
+        files.push((source.clone(), "// x\n".to_string()));
+        files.push((test.clone(), "// x\n".to_string()));
+        source_paths.push(source);
+        test_paths.push(test);
+    }
+    let bytes: usize = test_paths.iter().map(String::len).sum::<usize>() + (test_paths.len() - 1);
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    let edit_sources = |root: &Path| {
+        for path in &source_paths {
+            fs::write(root.join(path), "// y\n").unwrap();
+        }
+    };
+    let argument_cap_cause = format!(
+        "too many test files to pass on one command line (90 files, {bytes} bytes of arguments, limit 6000)"
+    );
+    node_stop_case(
+        "argument_cap",
+        &borrowed,
+        &edit_sources,
+        &argument_cap_cause,
+    );
+
+    if cfg!(unix) {
+        let edit_control = |root: &Path| {
+            fs::write(root.join("src/b\u{1}.js"), "// x\n").unwrap();
+        };
+        node_stop_case(
+            "control_characters",
+            NODE_FILES,
+            &edit_control,
+            "changed path(s) contain control characters: src/b\\u{1}.js",
+        );
+    }
+}
+
+// Push 2: red probes for the Node fast-check wording and stop.
+
+const NODE_README_ONLY_LINE: &str = "No checks ran: the changes the fast check examines are documents or images (README.md). It has no check for them.";
+
+#[test]
+fn cli_verify_node_probe_b1_clean_tree_says_no_checks_ran() {
+    let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        line_index(&lines, WORDING_NO_CHANGES_LINE).is_some(),
+        "{lines:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+}
+
+#[test]
+fn cli_verify_node_probe_b2_clean_tree_json_says_coverage_none_for_node() {
+    let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["fastCheck"]["language"], "node", "{value}");
+    assert_eq!(value["fastCheck"]["coverage"], "none", "{value}");
+    assert_eq!(
+        value["fastCheck"]["reason"], "no-examined-changes",
+        "{value}"
+    );
+}
+
+#[test]
+fn cli_verify_node_probe_b3_readme_only_change_says_documents_only() {
+    let repo = wording_repo(&[
+        ("package.json", WORDING_NODE_MARKER),
+        ("README.md", "# fx\n"),
+    ]);
+    fs::write(repo.path().join("README.md"), "# fx\n\nchanged\n").unwrap();
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        line_index(&lines, NODE_README_ONLY_LINE).is_some(),
+        "{lines:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+}
+
+#[test]
+fn cli_verify_node_probe_b4_contributing_only_change_exits_zero_documents_only() {
+    let repo = wording_repo(&[
+        ("package.json", NODE_CLI_PACKAGE),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+        ("CONTRIBUTING.md", "# c\n"),
+    ]);
+    fs::write(repo.path().join("CONTRIBUTING.md"), "# c\n\nchanged\n").unwrap();
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    let expected = "No checks ran: the changes the fast check examines are documents or images (CONTRIBUTING.md). It has no check for them.";
+    assert!(
+        line_index(&lines, expected).is_some(),
+        "{lines:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+#[test]
+fn cli_verify_node_probe_b5_lone_mts_beside_scanned_source_is_refused() {
+    let repo = wording_repo(&[
+        ("package.json", NODE_CLI_PACKAGE),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+        ("src/a.mts", "export {};\n"),
+    ]);
+    fs::write(repo.path().join("src/a.mts"), "export const a = 1;\n").unwrap();
+    assert_node_stop_live(
+        repo.path(),
+        "mts_beside_source",
+        "changed path(s) outside what fast scope covers on a Node project: src/a.mts",
+    );
+}
+
+#[test]
+fn cli_verify_node_probe_b6_lone_cts_without_scanned_source_is_refused() {
+    let repo = wording_repo(&[
+        ("package.json", NODE_CLI_PACKAGE),
+        ("src/a.cts", "module.exports = {};\n"),
+    ]);
+    fs::write(
+        repo.path().join("src/a.cts"),
+        "module.exports = { a: 1 };\n",
+    )
+    .unwrap();
+    assert_node_stop_live(
+        repo.path(),
+        "cts_without_scanned_source",
+        "changed path(s) outside what fast scope covers on a Node project: src/a.cts",
+    );
+}
+
+#[test]
+fn cli_verify_node_probe_b7_lone_gitignore_in_config_only_repo_is_refused() {
+    let repo = wording_repo(&[("package.json", NODE_CLI_PACKAGE), (".gitignore", "bin/\n")]);
+    fs::write(repo.path().join(".gitignore"), "bin/\nobj/\n").unwrap();
+    fs::create_dir_all(repo.path().join("bin")).unwrap();
+    fs::write(repo.path().join("bin/x.log"), "log\n").unwrap();
+    assert_node_stop_live(
+        repo.path(),
+        "gitignore_config_only",
+        "changed path(s) outside what fast scope covers on a Node project: .gitignore",
+    );
+}
+
+#[test]
+fn cli_verify_node_probe_b8_lone_mts_with_jest_script_names_the_missing_runner() {
+    let repo = wording_repo(&[
+        (
+            "package.json",
+            "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest\"}}\n",
+        ),
+        ("src/a.mts", "export {};\n"),
+    ]);
+    fs::write(repo.path().join("src/a.mts"), "export const a = 1;\n").unwrap();
+    assert_node_stop_live(repo.path(), "mts_jest", NODE_CLI_NO_RUNNER);
+}
+
+#[test]
+fn cli_verify_node_probe_b12_clean_tree_dry_run_json_says_coverage_none() {
+    let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["fastCheck"]["coverage"], "none", "{value}");
+    assert_eq!(value["fastCheck"]["state"], "planned", "{value}");
+}
+
+#[test]
+fn cli_verify_node_probe_b13_full_fallback_whitespace_only_says_so() {
+    let repo = wording_repo(&[
+        ("package.json", NODE_CLI_PACKAGE),
+        ("src/a.cts", "module.exports = {};\n"),
+    ]);
+    fs::write(
+        repo.path().join("src/a.cts"),
+        "module.exports = { a: 1 };\n",
+    )
+    .unwrap();
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--allow-full-fallback"],
+        None,
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    let expected = "Only whitespace checks ran and passed (git diff --cached --check; git diff --check). No Node scripts (lint, test:ci or build) were planned for this project.";
+    assert!(
+        lines.iter().any(|line| line.starts_with(expected)),
+        "{lines:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.starts_with("Verification passed")),
+        "{lines:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+#[test]
+fn cli_verify_node_probe_b14_clean_tree_verbose_says_no_checks_ran() {
+    let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--verbose"],
+        None,
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        lines.iter().any(|line| line.starts_with("No checks ran:")),
+        "{lines:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.contains("SUCCESS Verification passed")),
+        "{lines:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+#[test]
+fn cli_verify_node_probe_b15_clean_tree_stores_no_examined_changes() {
+    let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+    let root = repo.path();
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_text(&out));
+    let runs = stored_runs(root);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, 1);
+    assert_eq!(stored_result_rows(root), 0);
+    let plan_json = runs[0].1.as_deref().expect("stored run carries plan_json");
+    let plan: serde_json::Value = serde_json::from_str(plan_json).expect("stored plan_json parses");
+    assert_eq!(plan["noChecks"], "no-examined-changes", "{plan}");
+    let latest = read_latest_verify(root).expect("latest-verify.json");
+    assert_eq!(latest["noChecks"], "no-examined-changes", "{latest}");
+    assert_eq!(latest["overallPass"], true, "{latest}");
+    let history = last_history_record(root).expect("verify-history record");
+    assert_eq!(history["no_checks"], "no-examined-changes", "{history}");
+    assert_eq!(history["passed"], true, "{history}");
+}
+
+#[test]
+fn cli_verify_node_probe_b16_notice_only_change_exits_zero_documents_only() {
+    let repo = wording_repo(&[
+        ("package.json", NODE_CLI_PACKAGE),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+        ("NOTICE", "Notice text\n"),
+    ]);
+    fs::write(repo.path().join("NOTICE"), "Notice text\n\nchanged\n").unwrap();
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    let expected = "No checks ran: the changes the fast check examines are documents or images (NOTICE). It has no check for them.";
+    assert!(
+        line_index(&lines, expected).is_some(),
+        "{lines:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+#[test]
+fn cli_verify_node_probe_b17_source_renamed_to_a_document_is_refused() {
+    let repo = wording_repo(&[
+        ("package.json", NODE_CLI_PACKAGE),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+        ("docs/index.md", "# docs\n"),
+    ]);
+    crate::common::git_cmd(repo.path(), &["mv", "src/a.js", "docs/a.md"]);
+    assert_node_stop_live(
+        repo.path(),
+        "source_renamed_to_document",
+        "no Node source or test file to run among the changed paths",
+    );
+}
+
+#[test]
+fn cli_verify_node_probe_b18_every_new_unowned_and_manifest_row_refuses_with_exit_1() {
+    for path in [
+        ".npmrc",
+        "docs/notes.txt",
+        "docs/Makefile",
+        "docs/x.mts",
+        ".DS_Store",
+        ".editorconfig",
+        ".env",
+        ".idea/workspace.xml",
+        "notes.txt",
+    ] {
+        let edit = |root: &Path| {
+            fs::write(root.join(path), "y\n").unwrap();
+        };
+        let cause =
+            format!("changed path(s) outside what fast scope covers on a Node project: {path}");
+        node_stop_case(
+            path,
+            &[("package.json", NODE_CLI_PACKAGE), (path, "x\n")],
+            &edit,
+            &cause,
+        );
+    }
+    for path in ["bun.lock", "bun.lockb"] {
+        let edit = |root: &Path| {
+            fs::write(root.join(path), "y\n").unwrap();
+        };
+        let cause = format!(
+            "changed package manifest or lockfile(s) that can change which tests run or what they load, which fast scope cannot judge: {path}"
+        );
+        node_stop_case(
+            path,
+            &[("package.json", NODE_CLI_PACKAGE), (path, "x\n")],
+            &edit,
+            &cause,
+        );
+    }
+}
+
+#[test]
+fn cli_verify_node_probe_b19_packaging_and_bump_script_rows_refuse_with_exit_1() {
+    for path in ["packaging/install.sh", "scripts/bump-manifests.sh"] {
+        let edit = |root: &Path| {
+            fs::write(root.join(path), "y\n").unwrap();
+        };
+        let cause =
+            format!("changed path(s) outside what fast scope covers on a Node project: {path}");
+        node_stop_case(
+            path,
+            &[("package.json", NODE_CLI_PACKAGE), (path, "x\n")],
+            &edit,
+            &cause,
+        );
+    }
+}
+
+#[test]
+fn cli_verify_node_probe_b9_checks_ran_quiet_names_the_check() {
+    let (repo, shim) = node_changed_repo(false);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim.path()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    assert!(
+        log.contains("--test src/a.test.js"),
+        "the interceptor did not run: {log:?}"
+    );
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        lines.iter().any(|line| line.starts_with(
+            "Verification passed: 1 check ran and succeeded (node --test src/a.test.js"
+        )),
+        "{lines:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+}
+
+#[test]
+fn cli_verify_node_probe_b10_checks_ran_quiet_lists_the_unchecked_readme() {
+    let (repo, shim) = node_changed_repo(true);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim.path()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    assert!(
+        log.contains("--test src/a.test.js"),
+        "the interceptor did not run: {log:?}"
+    );
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    let pass_index = lines.iter().position(|line| {
+        line.starts_with(
+            "Verification passed: 1 check ran and succeeded (node --test src/a.test.js",
+        )
+    });
+    assert!(
+        pass_index.is_some(),
+        "no line starts with the pass wording: {lines:?} stdout={stdout:?} stderr={}",
+        stderr_text(&out)
+    );
+    let pass_index = pass_index.expect("pass line index");
+    assert_eq!(
+        line_index(&lines, WORDING_README_LINE),
+        Some(pass_index + 1),
+        "{lines:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+}
+
+#[test]
+fn cli_verify_node_probe_b11_checks_ran_json_names_the_check() {
+    let (repo, shim) = node_changed_repo(false);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--json"],
+        Some(shim.path()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    assert!(
+        log.contains("--test src/a.test.js"),
+        "the interceptor did not run: {log:?}"
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    let fast = &value["fastCheck"];
+    assert_eq!(fast["language"], "node", "{value}");
+    assert_eq!(fast["coverage"], "checks", "{value}");
+    assert_eq!(fast["state"], "ran", "{value}");
+    assert_eq!(fast["checkCount"], 1, "{value}");
+    assert_eq!(
+        fast["checksRan"][0]["command"], "node --test src/a.test.js",
+        "{value}"
+    );
 }
