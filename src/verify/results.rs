@@ -38,6 +38,8 @@ pub struct VerificationReport {
     pub timestamp: String,
     #[serde(default)]
     pub tx_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_checks: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +51,8 @@ pub struct VerifyHistoryRecord {
     pub tx_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_checks: Option<String>,
 }
 
 impl VerificationReport {
@@ -62,6 +66,7 @@ impl VerificationReport {
             overall_pass,
             timestamp: Utc::now().to_rfc3339(),
             tx_id: None,
+            no_checks: None,
         }
     }
 
@@ -137,6 +142,7 @@ fn update_verify_history(layout: &Layout, report: &VerificationReport) -> Result
         duration_secs: total_duration_ms / 1000,
         tx_id: report.tx_id.clone(),
         head: resolve_verify_history_head(layout),
+        no_checks: report.no_checks.clone(),
     });
 
     if history.len() > 100 {
@@ -319,5 +325,74 @@ mod tests {
         let recs = parse_verify_history(&after).expect("history");
         assert_eq!(recs.len(), 1);
         assert!(recs[0].head.is_none(), "{after}");
+    }
+
+    #[test]
+    fn unmarked_report_serializes_the_existing_key_set() {
+        let value = serde_json::to_value(sample_report()).unwrap();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "overallPass",
+                "plan",
+                "predictionWarnings",
+                "results",
+                "suggestedActions",
+                "timestamp",
+                "txId",
+            ]
+        );
+    }
+
+    #[test]
+    fn report_no_checks_serializes_only_when_some() {
+        let mut marked = sample_report();
+        marked.no_checks = Some("no-examined-changes".to_string());
+        let value = serde_json::to_value(&marked).unwrap();
+        assert_eq!(
+            value.get("noChecks").and_then(|v| v.as_str()),
+            Some("no-examined-changes")
+        );
+        let unmarked = serde_json::to_value(sample_report()).unwrap();
+        assert!(unmarked.get("noChecks").is_none());
+        let text = serde_json::to_string(&sample_report()).unwrap();
+        let parsed: VerificationReport = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.no_checks, None);
+    }
+
+    #[test]
+    fn history_record_no_checks_serializes_only_when_some() {
+        let marked = VerifyHistoryRecord {
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            passed: true,
+            duration_secs: 1,
+            tx_id: None,
+            head: None,
+            no_checks: Some("documents-only".to_string()),
+        };
+        let value = serde_json::to_value(&marked).unwrap();
+        assert_eq!(
+            value.get("no_checks").and_then(|v| v.as_str()),
+            Some("documents-only")
+        );
+        assert!(value.get("noChecks").is_none());
+        let unmarked = VerifyHistoryRecord {
+            no_checks: None,
+            ..marked
+        };
+        let value = serde_json::to_value(&unmarked).unwrap();
+        assert!(value.get("no_checks").is_none());
+        let parsed: VerifyHistoryRecord = serde_json::from_str(
+            r#"{"timestamp":"2026-01-01T00:00:00Z","passed":true,"duration_secs":1}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.no_checks, None);
     }
 }

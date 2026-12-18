@@ -5,6 +5,7 @@ use crate::change_evidence::attempt_projection::{
 use crate::commands::verify::AttemptPayload;
 use crate::state::storage::in_memory_storage;
 use crate::state::storage::verification::AttemptIdentity;
+use crate::verify::plan::{PlanSource, VerificationPlan};
 use crate::verify::results::{VerificationReport, VerificationResult};
 use crate::verify::selection_evidence::{PredictionState, SelectionBasis, StepKindJson, StepState};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
@@ -75,6 +76,58 @@ fn attempt(attempt_id: Uuid) -> PreparedExecutedAttempt {
                 timed_out: Some(false),
             })
             .collect(),
+        omissions: vec![],
+        limitation_codes: vec!["selection-soundness-not-established"],
+        partial: false,
+        sample: Sample {
+            complete: true,
+            omitted: 0,
+        },
+    };
+    PreparedExecutedAttempt::new(
+        identity,
+        AttemptPayload::from_storage_test_projection(projection),
+    )
+    .unwrap()
+}
+
+fn execution_without_steps() -> CompletedExecution<'static> {
+    let plan = VerificationPlan {
+        source: Some(PlanSource::AutoPolicy),
+        steps: vec![],
+        fallback_reason: None,
+        refused: false,
+    };
+    let mut report = VerificationReport::new(Some(plan), vec![]);
+    report.timestamp = TIMESTAMP.into();
+    report.no_checks = Some("no-examined-changes".into());
+    CompletedExecution::for_storage_test(report)
+}
+
+fn attempt_without_steps(attempt_id: Uuid) -> PreparedExecutedAttempt {
+    let observed = TIMESTAMP.parse().unwrap();
+    let identity = AttemptIdentity {
+        repo_scope: None,
+        authorize_first_scope: true,
+        scope_guard: [1; 32],
+        attempt_id,
+        head: "a".repeat(40),
+        observed_from: observed,
+        observed_to: observed,
+    };
+    let projection = Projection {
+        schema_version: 1,
+        selection_schema_version: 1,
+        attempt_kind: AttemptKind::Executed,
+        scope_requested: Scope::Fast,
+        scope_executed: Scope::Fast,
+        basis: SelectionBasis::FastNoTestStep,
+        prediction: Prediction {
+            state: PredictionState::NotApplicable,
+            warning_count: 0,
+            impact_freshness: None,
+        },
+        steps: vec![],
         omissions: vec![],
         limitation_codes: vec!["selection-soundness-not-established"],
         partial: false,
@@ -287,4 +340,33 @@ fn failed_outer_commit_returns_no_recorded_acknowledgement_or_rows() {
     );
     assert!(storage.conn.is_autocommit());
     assert_eq!(row_counts(&storage), [0; 5]);
+}
+
+#[test]
+fn capture_writer_stores_the_marker_for_a_zero_step_run() {
+    let storage = storage();
+    let commit = storage.persist_verification_transaction(
+        &execution_without_steps(),
+        attempt_without_steps(Uuid::new_v4()),
+        |_| true,
+    );
+    assert!(matches!(
+        commit,
+        VerificationCaptureCommit::Recorded {
+            confirmed_samples: 0,
+            ..
+        }
+    ));
+    assert_eq!(row_counts(&storage), [1, 0, 1, 1, 0]);
+    let plan_json: Option<String> = storage
+        .conn
+        .query_row("SELECT plan_json FROM verification_runs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        crate::verify::no_checks::marker_from_plan_json(plan_json.as_deref().unwrap_or(""))
+            .as_deref(),
+        Some("no-examined-changes")
+    );
 }

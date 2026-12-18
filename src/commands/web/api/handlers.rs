@@ -16,11 +16,12 @@ use crate::impact::hotspots::query_file_complexities;
 use crate::ledger::db::LedgerDb;
 use crate::ledger::types::LedgerEntry;
 use crate::state::layout::Layout;
-use crate::state::storage::StorageManager;
+use crate::state::storage::{LatestRunsForHealth, StorageManager};
 use crate::verify::assurance::{
     CHEAP_COMMAND_FAILED_SENTENCE, CHEAP_COMMAND_RECORDED_SENTENCE,
     recorded_commands_are_only_git_version,
 };
+use crate::verify::no_checks::health_message;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -105,6 +106,17 @@ pub async fn verify_health_handler(
     Ok(Json(response))
 }
 
+// Health variant H-A (0699): health describes the latest verification run that
+// checked something. When the latest run is not marked no-checks the response is
+// today's response for the latest run. When the latest run is marked no-checks
+// the status, lastRunAt and sentences come from the last older run that is not
+// marked (or DEGRADED with a "No run that checked anything is recorded." tail
+// when none is found in the last 500 runs), and the message carries the note
+// "This status is from the last run that checked something.". A marked latest
+// run with a failing checked run stays FAILING; a stale checked pass is
+// DEGRADED with the stale sentence joined to the note; a fresh checked pass is
+// HEALTHY with the note except when the checked run recorded only
+// `git --version`, which keeps the exact cheap-command sentence alone.
 fn fetch_verify_health(layout: &Layout) -> Result<VerificationHealthResponse> {
     let db_path = layout.state_subdir().join("ledger.db");
     if !db_path.exists() {
@@ -116,52 +128,100 @@ fn fetch_verify_health(layout: &Layout) -> Result<VerificationHealthResponse> {
     }
 
     let storage = StorageManager::open_read_only_sqlite_only(layout)?;
-    let latest = storage.get_latest_verification_run()?;
-
-    let Some((id, timestamp, overall_pass)) = latest else {
+    let Some(runs) = storage.get_latest_verification_runs_for_health()? else {
         return Ok(VerificationHealthResponse {
             status: "DEGRADED".to_string(),
             last_run_at: None,
             message: Some("No verification runs recorded".to_string()),
         });
     };
+    let commands = match &runs.checked {
+        Some((id, _, _)) => read_run_commands(storage.get_connection(), *id)?,
+        None => Vec::new(),
+    };
+    Ok(health_from_runs(&runs, &commands))
+}
 
-    let commands = read_run_commands(storage.get_connection(), id)?;
-    let cheap = recorded_commands_are_only_git_version(&commands);
-
-    if !overall_pass {
-        return Ok(VerificationHealthResponse {
-            status: "FAILING".to_string(),
-            last_run_at: Some(timestamp),
-            message: if cheap {
-                Some(CHEAP_COMMAND_FAILED_SENTENCE.to_string())
-            } else {
-                None
-            },
-        });
-    }
-
-    // Latest run passed — check staleness against the 7-day threshold.
-    // A stale cheap command keeps the stale sentence. Failure already returned.
-    let stale = is_stale_timestamp(&timestamp, STALE_VERIFY_THRESHOLD_SECS);
-    if stale {
-        Ok(VerificationHealthResponse {
-            status: "DEGRADED".to_string(),
-            last_run_at: Some(timestamp),
-            message: Some("Last verification run is stale (older than 7 days)".to_string()),
-        })
-    } else if cheap {
-        Ok(VerificationHealthResponse {
-            status: "HEALTHY".to_string(),
-            last_run_at: Some(timestamp),
-            message: Some(CHEAP_COMMAND_RECORDED_SENTENCE.to_string()),
-        })
-    } else {
-        Ok(VerificationHealthResponse {
+fn health_from_runs(
+    runs: &LatestRunsForHealth,
+    checked_commands: &[String],
+) -> VerificationHealthResponse {
+    let cheap = recorded_commands_are_only_git_version(checked_commands);
+    let Some(reason) = runs.latest_marker.as_deref() else {
+        let (_, timestamp, overall_pass) = runs.latest.clone();
+        if !overall_pass {
+            return VerificationHealthResponse {
+                status: "FAILING".to_string(),
+                last_run_at: Some(timestamp),
+                message: if cheap {
+                    Some(CHEAP_COMMAND_FAILED_SENTENCE.to_string())
+                } else {
+                    None
+                },
+            };
+        }
+        let stale = is_stale_timestamp(&timestamp, STALE_VERIFY_THRESHOLD_SECS);
+        if stale {
+            return VerificationHealthResponse {
+                status: "DEGRADED".to_string(),
+                last_run_at: Some(timestamp),
+                message: Some("Last verification run is stale (older than 7 days)".to_string()),
+            };
+        }
+        if cheap {
+            return VerificationHealthResponse {
+                status: "HEALTHY".to_string(),
+                last_run_at: Some(timestamp),
+                message: Some(CHEAP_COMMAND_RECORDED_SENTENCE.to_string()),
+            };
+        }
+        return VerificationHealthResponse {
             status: "HEALTHY".to_string(),
             last_run_at: Some(timestamp),
             message: None,
-        })
+        };
+    };
+    let base = health_message(reason);
+    let Some((_, timestamp, overall_pass)) = runs.checked.clone() else {
+        return VerificationHealthResponse {
+            status: "DEGRADED".to_string(),
+            last_run_at: Some(runs.latest.1.clone()),
+            message: Some(format!("{base} No run that checked anything is recorded.")),
+        };
+    };
+    let note = format!("{base} This status is from the last run that checked something.");
+    if !overall_pass {
+        return VerificationHealthResponse {
+            status: "FAILING".to_string(),
+            last_run_at: Some(timestamp),
+            message: Some(if cheap {
+                format!("{CHEAP_COMMAND_FAILED_SENTENCE} {note}")
+            } else {
+                note
+            }),
+        };
+    }
+    let stale = is_stale_timestamp(&timestamp, STALE_VERIFY_THRESHOLD_SECS);
+    if stale {
+        return VerificationHealthResponse {
+            status: "DEGRADED".to_string(),
+            last_run_at: Some(timestamp),
+            message: Some(format!(
+                "Last verification run is stale (older than 7 days) {note}"
+            )),
+        };
+    }
+    if cheap {
+        return VerificationHealthResponse {
+            status: "HEALTHY".to_string(),
+            last_run_at: Some(timestamp),
+            message: Some(CHEAP_COMMAND_RECORDED_SENTENCE.to_string()),
+        };
+    }
+    VerificationHealthResponse {
+        status: "HEALTHY".to_string(),
+        last_run_at: Some(timestamp),
+        message: Some(note),
     }
 }
 
@@ -1303,5 +1363,149 @@ mod tests {
             friendly_step_name(Some("   "), "cargo fmt --check"),
             "cargo fmt --check"
         );
+    }
+
+    fn health_runs(
+        latest: (i64, &str, bool),
+        latest_marker: Option<&str>,
+        checked: Option<(i64, &str, bool)>,
+    ) -> LatestRunsForHealth {
+        LatestRunsForHealth {
+            latest: (latest.0, latest.1.to_string(), latest.2),
+            latest_marker: latest_marker.map(str::to_string),
+            checked: checked.map(|(id, ts, pass)| (id, ts.to_string(), pass)),
+        }
+    }
+
+    fn assert_health(
+        response: &VerificationHealthResponse,
+        status: &str,
+        last_run_at: Option<&str>,
+        message: Option<&str>,
+    ) {
+        assert_eq!(response.status, status);
+        assert_eq!(response.last_run_at.as_deref(), last_run_at);
+        assert_eq!(response.message.as_deref(), message);
+    }
+
+    #[test]
+    fn health_from_runs_all_marked_is_degraded_with_the_tail_sentence() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let runs = health_runs((2, &now, true), Some("no-examined-changes"), None);
+        let response = health_from_runs(&runs, &[]);
+        let expected = format!(
+            "{} No run that checked anything is recorded.",
+            health_message("no-examined-changes")
+        );
+        assert_health(&response, "DEGRADED", Some(&now), Some(&expected));
+    }
+
+    #[test]
+    fn health_from_runs_marked_after_fresh_pass_is_healthy_at_the_checked_time_with_note() {
+        let now = chrono::Utc::now();
+        let latest_at = now.to_rfc3339();
+        let checked_at = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let runs = health_runs(
+            (2, &latest_at, true),
+            Some("documents-only"),
+            Some((1, &checked_at, true)),
+        );
+        let response = health_from_runs(&runs, &["cargo test".to_string()]);
+        let expected = format!(
+            "{} This status is from the last run that checked something.",
+            health_message("documents-only")
+        );
+        assert_health(&response, "HEALTHY", Some(&checked_at), Some(&expected));
+    }
+
+    #[test]
+    fn health_from_runs_marked_after_failure_is_failing() {
+        let now = chrono::Utc::now();
+        let latest_at = now.to_rfc3339();
+        let checked_at = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let runs = health_runs(
+            (2, &latest_at, true),
+            Some("documents-only"),
+            Some((1, &checked_at, false)),
+        );
+        let note = format!(
+            "{} This status is from the last run that checked something.",
+            health_message("documents-only")
+        );
+        let response = health_from_runs(&runs, &["cargo test".to_string()]);
+        assert_health(&response, "FAILING", Some(&checked_at), Some(&note));
+        let cheap = health_from_runs(&runs, &["git --version".to_string()]);
+        let expected = format!("{CHEAP_COMMAND_FAILED_SENTENCE} {note}");
+        assert_health(&cheap, "FAILING", Some(&checked_at), Some(&expected));
+    }
+
+    #[test]
+    fn health_from_runs_marked_after_stale_pass_is_degraded_stale_plus_note() {
+        let now = chrono::Utc::now();
+        let latest_at = now.to_rfc3339();
+        let checked_at = (now - chrono::Duration::days(8)).to_rfc3339();
+        let runs = health_runs(
+            (2, &latest_at, true),
+            Some("ignored-paths-only"),
+            Some((1, &checked_at, true)),
+        );
+        let response = health_from_runs(&runs, &["cargo test".to_string()]);
+        let expected = format!(
+            "Last verification run is stale (older than 7 days) {} This status is from the last run that checked something.",
+            health_message("ignored-paths-only")
+        );
+        assert_health(&response, "DEGRADED", Some(&checked_at), Some(&expected));
+    }
+
+    #[test]
+    fn health_from_runs_marked_after_cheap_pass_keeps_the_cheap_sentence() {
+        let now = chrono::Utc::now();
+        let latest_at = now.to_rfc3339();
+        let checked_at = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let runs = health_runs(
+            (2, &latest_at, true),
+            Some("no-steps-planned"),
+            Some((1, &checked_at, true)),
+        );
+        let response = health_from_runs(&runs, &["git --version".to_string()]);
+        assert_health(
+            &response,
+            "HEALTHY",
+            Some(&checked_at),
+            Some(CHEAP_COMMAND_RECORDED_SENTENCE),
+        );
+    }
+
+    #[test]
+    fn health_from_runs_unmarked_latest_keeps_todays_responses() {
+        let now = chrono::Utc::now();
+        let latest_at = now.to_rfc3339();
+        let stale_at = (now - chrono::Duration::days(8)).to_rfc3339();
+
+        let failing = health_runs((1, &latest_at, false), None, Some((1, &latest_at, false)));
+        let response = health_from_runs(&failing, &["cargo test".to_string()]);
+        assert_health(&response, "FAILING", Some(&latest_at), None);
+
+        let stale = health_runs((2, &stale_at, true), None, Some((2, &stale_at, true)));
+        let response = health_from_runs(&stale, &["cargo test".to_string()]);
+        assert_health(
+            &response,
+            "DEGRADED",
+            Some(&stale_at),
+            Some("Last verification run is stale (older than 7 days)"),
+        );
+
+        let cheap = health_runs((3, &latest_at, true), None, Some((3, &latest_at, true)));
+        let response = health_from_runs(&cheap, &["git --version".to_string()]);
+        assert_health(
+            &response,
+            "HEALTHY",
+            Some(&latest_at),
+            Some(CHEAP_COMMAND_RECORDED_SENTENCE),
+        );
+
+        let plain = health_runs((4, &latest_at, true), None, Some((4, &latest_at, true)));
+        let response = health_from_runs(&plain, &["cargo test".to_string()]);
+        assert_health(&response, "HEALTHY", Some(&latest_at), None);
     }
 }

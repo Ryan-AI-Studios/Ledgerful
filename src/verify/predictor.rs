@@ -458,6 +458,7 @@ mod tests {
             warnings: Vec::new(),
             suppress_human_output: true,
             verbose: false,
+            no_checks: None,
         }
     }
 
@@ -538,6 +539,7 @@ mod tests {
             warnings: Vec::new(),
             suppress_human_output: true,
             verbose: false,
+            no_checks: None,
         };
         let result = OutcomePredictor::predict(&mut ctx).unwrap();
         assert!(result.files.is_empty());
@@ -614,6 +616,7 @@ mod no_network_d2_tests {
             warnings: Vec::new(),
             suppress_human_output: true,
             verbose: false,
+            no_checks: None,
         }
     }
 

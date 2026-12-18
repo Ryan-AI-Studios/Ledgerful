@@ -2353,3 +2353,42 @@ fn config_home_env_var_is_respected_for_opt_out_read_path__slow() {
         "load_user_config path must read the disabled flag written via LEDGERFUL_CONFIG_HOME"
     );
 }
+
+fn insert_verification_run(repo_root: &Path, plan_json: &str, overall_pass: bool) {
+    let db_path = repo_root.join(".ledgerful").join("state").join("ledger.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO verification_runs (timestamp, plan_json, overall_pass) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            chrono::Utc::now().to_rfc3339(),
+            plan_json,
+            overall_pass as i32
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+#[serial(env, cwd)]
+#[allow(non_snake_case)]
+fn posture_marked_latest_verification_run_reports_no_checks__slow() {
+    let _env_non_interactive = non_interactive();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    make_fixture_repo(root, "marked", 0, 0, 0);
+    insert_verification_run(
+        &root.join("marked"),
+        r#"{"steps":[],"noChecks":"no-examined-changes"}"#,
+        true,
+    );
+
+    let config = fixture_config(root);
+    let _guard = DirGuard::new(root);
+
+    let parsed = build_global_posture(&config, None, true).unwrap();
+    assert_eq!(
+        parsed.repos[0].last_verify_result.as_deref(),
+        Some("NO_CHECKS")
+    );
+}
