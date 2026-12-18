@@ -641,6 +641,10 @@ fn execute_verify_inner(
         },
     );
 
+    // 0699: a zero-step Deno, Python or Go fast run is saved as "no checks ran".
+    // The engine drops this when a step ran or anything failed.
+    ctx.no_checks = fast_outcome::no_checks_marker(fast_check.as_ref(), dry_run).map(str::to_owned);
+
     // MappingRefuse early path: never execute cargo; force fail (vacuous-pass guard).
     // Dry-run and live share this: refuse → exit 1 / Err.
     let selection = SelectionInvocation {

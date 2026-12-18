@@ -118,10 +118,7 @@ impl StorageManager {
             return rollback(transaction, TransactionStage::Begin);
         }
 
-        let plan_json = report
-            .plan
-            .as_ref()
-            .and_then(|plan| serde_json::to_string(plan).ok());
+        let plan_json = report.plan_json_for_storage();
         let run_id = match self.save_verification_run(
             &report.timestamp,
             plan_json.as_deref(),

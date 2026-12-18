@@ -1253,6 +1253,16 @@ fn ledger_db_to_repo_root(path: &Path) -> Option<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(repo_root.to_path_buf()).ok()
 }
 
+fn verify_result_label(pass: bool, no_checks: bool) -> &'static str {
+    if !pass {
+        "FAIL"
+    } else if no_checks {
+        "NO_CHECKS"
+    } else {
+        "PASS"
+    }
+}
+
 /// Query a single repo's posture. Opens the DB read-only, runs the posture
 /// queries, and closes the connection. Any error is returned so the caller can
 /// warn-and-skip.
@@ -1280,13 +1290,12 @@ fn query_repo_posture(db_path: &Path) -> Result<RepoPosture> {
         .map_err(|e| miette::miette!("failed to read unaudited drift: {}", e))?;
 
     let (last_result, last_at) = match storage.get_latest_verification_run() {
-        Ok(Some((_, ts, pass))) => {
-            let result = if pass {
-                "PASS".to_string()
-            } else {
-                "FAIL".to_string()
-            };
-            (Some(result), Some(ts))
+        Ok(Some((id, ts, pass))) => {
+            let marked = pass && matches!(storage.get_verification_run_no_checks(id), Ok(Some(_)));
+            (
+                Some(verify_result_label(pass, marked).to_string()),
+                Some(ts),
+            )
         }
         _ => (None, None),
     };
@@ -1536,4 +1545,17 @@ pub fn set_global_rollup_enabled(enabled: bool) -> Result<()> {
 
     std::fs::write(&config_path, doc.to_string()).into_diagnostic()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_result_label;
+
+    #[test]
+    fn verify_result_label_never_calls_a_failure_no_checks() {
+        assert_eq!(verify_result_label(true, false), "PASS");
+        assert_eq!(verify_result_label(false, false), "FAIL");
+        assert_eq!(verify_result_label(true, true), "NO_CHECKS");
+        assert_eq!(verify_result_label(false, true), "FAIL");
+    }
 }

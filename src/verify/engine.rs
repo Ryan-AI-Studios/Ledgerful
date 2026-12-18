@@ -39,6 +39,8 @@ pub struct VerificationContext {
     /// progress `info!`. Quiet success (default) keeps FAILURE lines only.
     /// Independent of `suppress_human_output` — never set suppress from `!verbose`.
     pub verbose: bool,
+    /// 0699: the "no checks ran" reason for this run, set by the caller before the run; the engine drops it unless no step ran and nothing failed.
+    pub no_checks: Option<String>,
 }
 
 impl VerificationContext {
@@ -62,6 +64,7 @@ impl VerificationContext {
             warnings: Vec::new(),
             suppress_human_output: false,
             verbose: false,
+            no_checks: None,
         }
     }
 
@@ -339,6 +342,11 @@ impl VerifyEngine {
             .with_warnings(ctx.warnings.clone())
             .with_tx_id(tx_id);
         report.overall_pass = overall_success;
+        report.no_checks = crate::verify::no_checks::marker_for_run(
+            ctx.no_checks.as_deref(),
+            report.results.len(),
+            overall_success,
+        );
 
         write_verify_report(&ctx.layout, &report)?;
         let mut execution = CompletedExecution {
@@ -409,10 +417,7 @@ impl VerifyEngine {
             return;
         }
 
-        let plan_json = report
-            .plan
-            .as_ref()
-            .and_then(|plan| serde_json::to_string(plan).ok());
+        let plan_json = report.plan_json_for_storage();
 
         let Ok(run_id) = storage.save_verification_run(
             &report.timestamp,
@@ -678,5 +683,75 @@ mod tests {
         assert_eq!(report.results.len(), 2, "{:?}", report.results);
         assert_ne!(report.results[0].exit_code, 0);
         assert_eq!(report.results[1].exit_code, 0);
+    }
+
+    #[test]
+    fn engine_writes_the_marker_for_a_zero_step_run() {
+        let (_tmp, mut ctx) = temp_verify_ctx();
+        ctx.no_checks = Some("no-examined-changes".to_string());
+        let plan = VerificationPlan {
+            source: Some(crate::verify::plan::PlanSource::AutoPolicy),
+            steps: vec![],
+            fallback_reason: None,
+            refused: false,
+        };
+        let report = VerifyEngine::execute_with_scope(
+            &mut ctx,
+            Some(plan),
+            &[],
+            false,
+            None,
+            crate::verify::plan::VerifyScope::Fast,
+        )
+        .unwrap();
+        assert!(report.overall_pass);
+        assert_eq!(report.no_checks.as_deref(), Some("no-examined-changes"));
+        let latest_path = ctx
+            .layout
+            .reports_dir()
+            .join(crate::verify::results::LATEST_VERIFY_REPORT);
+        let latest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(latest_path).unwrap()).unwrap();
+        assert_eq!(
+            latest.get("noChecks").and_then(|value| value.as_str()),
+            Some("no-examined-changes")
+        );
+        let history_path = ctx
+            .layout
+            .reports_dir()
+            .join(crate::verify::results::VERIFY_HISTORY);
+        let history: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(history_path).unwrap()).unwrap();
+        let last = history.last().expect("history row");
+        assert_eq!(
+            last.get("no_checks").and_then(|value| value.as_str()),
+            Some("no-examined-changes")
+        );
+        assert_eq!(
+            last.get("passed").and_then(|value| value.as_bool()),
+            Some(true)
+        );
+        let connection =
+            rusqlite::Connection::open(ctx.layout.state_subdir().join("ledger.db").as_std_path())
+                .unwrap();
+        let (plan_json, overall_pass): (Option<String>, i64) = connection
+            .query_row(
+                "SELECT plan_json, overall_pass FROM verification_runs ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::verify::no_checks::marker_from_plan_json(plan_json.as_deref().unwrap_or(""))
+                .as_deref(),
+            Some("no-examined-changes")
+        );
+        assert_eq!(overall_pass, 1);
+        let result_rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM verification_results", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(result_rows, 0);
     }
 }

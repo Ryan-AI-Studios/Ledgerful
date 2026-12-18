@@ -5,6 +5,7 @@ pub mod engine;
 pub mod explanation;
 pub mod fail_block;
 pub mod ipc_verify;
+pub(crate) mod no_checks;
 pub mod plan;
 pub mod predict;
 pub mod predictor;

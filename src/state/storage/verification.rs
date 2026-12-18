@@ -1,4 +1,5 @@
 use crate::state::storage::connection::StorageManager;
+use crate::verify::no_checks::marker_from_plan_json;
 use miette::{IntoDiagnostic, Result};
 use std::collections::HashMap;
 
@@ -12,6 +13,15 @@ pub(crate) use verification_capture::{CaptureUnavailable, VerificationCaptureCom
 pub(crate) use verification_capture_write::{
     AttemptIdentity, PlanningAttemptKind, PlanningCaptureCommit, PreparedExecutedAttempt,
 };
+
+/// The latest verification run, its no-checks marker and the latest run that
+/// checked something (H-A health).
+#[derive(Debug, Clone)]
+pub struct LatestRunsForHealth {
+    pub latest: (i64, String, bool),
+    pub latest_marker: Option<String>,
+    pub checked: Option<(i64, String, bool)>,
+}
 
 /// One row of the per-date verification trend (`/api/verify/history`).
 #[derive(Debug, Clone)]
@@ -103,6 +113,67 @@ impl StorageManager {
         }
     }
 
+    pub fn get_latest_verification_runs_for_health(&self) -> Result<Option<LatestRunsForHealth>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, timestamp, overall_pass, CASE WHEN instr(COALESCE(plan_json, ''), 'noChecks') > 0 THEN plan_json END FROM verification_runs ORDER BY id DESC LIMIT 500",
+            )
+            .into_diagnostic()?;
+        let mut rows = stmt.query([]).into_diagnostic()?;
+        let mut latest: Option<(i64, String, bool)> = None;
+        let mut latest_marker: Option<String> = None;
+        let mut checked: Option<(i64, String, bool)> = None;
+        while let Some(row) = rows.next().into_diagnostic()? {
+            let id = row.get::<_, i64>(0).into_diagnostic()?;
+            let timestamp = row.get::<_, String>(1).into_diagnostic()?;
+            let overall_pass = row.get::<_, i64>(2).into_diagnostic()? != 0;
+            let plan_json = row.get::<_, Option<String>>(3).into_diagnostic()?;
+            let marker = if overall_pass {
+                plan_json.as_deref().and_then(marker_from_plan_json)
+            } else {
+                None
+            };
+            let run = (id, timestamp, overall_pass);
+            if latest.is_none() {
+                if marker.is_none() {
+                    return Ok(Some(LatestRunsForHealth {
+                        latest: run.clone(),
+                        latest_marker: None,
+                        checked: Some(run),
+                    }));
+                }
+                latest_marker = marker;
+                latest = Some(run);
+            } else if marker.is_none() {
+                checked = Some(run);
+                break;
+            }
+        }
+        match latest {
+            Some(latest) => Ok(Some(LatestRunsForHealth {
+                latest,
+                latest_marker,
+                checked,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_verification_run_no_checks(&self, run_id: i64) -> Result<Option<String>> {
+        let result = self.conn.query_row(
+            "SELECT plan_json FROM verification_runs WHERE id = ?1",
+            [run_id],
+            |row| row.get::<_, Option<String>>(0),
+        );
+
+        match result {
+            Ok(Some(text)) => Ok(marker_from_plan_json(&text)),
+            Ok(None) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e).into_diagnostic(),
+        }
+    }
+
     /// Latest verification run with a non-null, non-empty `tx_id` (bound run).
     ///
     /// Bound runs are produced by `verify --tx-id` or commit-path hooks. Unbound
@@ -180,32 +251,61 @@ impl StorageManager {
     /// is lexically `>= cutoff_iso` are included. SQLite's `DATE()` parser
     /// accepts the RFC 3339 form stored by `save_verification_run`.
     pub fn get_verification_history(&self, cutoff_iso: &str) -> Result<Vec<VerificationTrendRow>> {
+        // 0699: a passing run whose plan_json has the top-level noChecks marker
+        // counts as neither passed nor failed, and a date with only marked runs
+        // is omitted. The substring test has no index, so this scans the rows
+        // in the requested date range (no index serves the substring test and
+        // no migration is allowed).
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT DATE(timestamp) AS date, \
-                        SUM(CASE WHEN overall_pass = 1 THEN 1 ELSE 0 END) AS passed, \
-                        SUM(CASE WHEN overall_pass = 0 THEN 1 ELSE 0 END) AS failed \
+                "SELECT DATE(timestamp), overall_pass, \
+                        CASE WHEN instr(COALESCE(plan_json, ''), 'noChecks') > 0 THEN plan_json END \
                  FROM verification_runs \
                  WHERE timestamp >= ?1 \
-                 GROUP BY DATE(timestamp) \
-                 ORDER BY date ASC",
+                 ORDER BY DATE(timestamp) ASC, id ASC",
             )
             .into_diagnostic()?;
 
         let rows = stmt
             .query_map(rusqlite::params![cutoff_iso], |row| {
-                Ok(VerificationTrendRow {
-                    date: row.get(0)?,
-                    passed: row.get::<_, i64>(1)? as u64,
-                    failed: row.get::<_, i64>(2)? as u64,
-                })
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })
             .into_diagnostic()?;
 
-        let mut out = Vec::new();
+        let mut counts: std::collections::BTreeMap<String, (u64, u64)> =
+            std::collections::BTreeMap::new();
         for row in rows {
-            out.push(row.into_diagnostic()?);
+            let (date, overall_pass, candidate_plan) = row.into_diagnostic()?;
+            if overall_pass
+                && candidate_plan
+                    .as_deref()
+                    .is_some_and(|text| marker_from_plan_json(text).is_some())
+            {
+                continue;
+            }
+            let entry = counts.entry(date).or_insert((0, 0));
+            if overall_pass {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+
+        let mut out = Vec::new();
+        for (date, (passed, failed)) in counts {
+            if passed == 0 && failed == 0 {
+                continue;
+            }
+            out.push(VerificationTrendRow {
+                date,
+                passed,
+                failed,
+            });
         }
         Ok(out)
     }
@@ -609,5 +709,143 @@ mod tests {
             .get_verification_history("2025-01-01T00:00:00Z")
             .unwrap();
         assert!(rows.iter().all(|row| row.date != "2026-01-03"), "{rows:?}");
+    }
+
+    #[test]
+    fn get_verification_run_no_checks_reads_the_marker() {
+        let storage = in_memory_storage();
+        let marked = storage
+            .save_verification_run(
+                "2026-01-01T00:00:00Z",
+                Some(r#"{"steps":[],"noChecks":"documents-only"}"#),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            storage.get_verification_run_no_checks(marked).unwrap(),
+            Some("documents-only".to_string())
+        );
+        let unmarked = storage
+            .save_verification_run("2026-01-01T00:00:01Z", Some(r#"{"steps":[]}"#), true, None)
+            .unwrap();
+        assert_eq!(
+            storage.get_verification_run_no_checks(unmarked).unwrap(),
+            None
+        );
+        let no_plan = storage
+            .save_verification_run("2026-01-01T00:00:02Z", None, true, None)
+            .unwrap();
+        assert_eq!(
+            storage.get_verification_run_no_checks(no_plan).unwrap(),
+            None
+        );
+        assert_eq!(
+            storage.get_verification_run_no_checks(999_999).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn history_counts_ignore_a_marker_text_inside_a_step_command_and_keep_failures() {
+        let storage = in_memory_storage();
+        storage
+            .save_verification_run(
+                "2026-01-04T00:00:00Z",
+                Some(
+                    r#"{"steps":[{"command":"echo noChecks","timeout_secs":60,"description":"step text only","shell":false}],"refused":false}"#,
+                ),
+                true,
+                None,
+            )
+            .unwrap();
+        storage
+            .save_verification_run(
+                "2026-01-04T00:00:01Z",
+                Some(r#"{"steps":[],"noChecks":"no-examined-changes"}"#),
+                false,
+                None,
+            )
+            .unwrap();
+        let rows = storage
+            .get_verification_history("2025-01-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].date, "2026-01-04");
+        assert_eq!(rows[0].passed, 1);
+        assert_eq!(rows[0].failed, 1);
+    }
+
+    #[test]
+    fn latest_runs_for_health_walks_past_consecutive_marked_runs() {
+        let storage = in_memory_storage();
+        let older = storage
+            .save_verification_run("2026-01-05T00:00:00Z", Some(r#"{"steps":[]}"#), true, None)
+            .unwrap();
+        storage
+            .save_verification_run(
+                "2026-01-05T00:00:01Z",
+                Some(r#"{"steps":[],"noChecks":"documents-only"}"#),
+                true,
+                None,
+            )
+            .unwrap();
+        let latest = storage
+            .save_verification_run(
+                "2026-01-05T00:00:02Z",
+                Some(r#"{"steps":[],"noChecks":"no-examined-changes"}"#),
+                true,
+                None,
+            )
+            .unwrap();
+        let runs = storage
+            .get_latest_verification_runs_for_health()
+            .unwrap()
+            .unwrap();
+        assert_eq!(runs.latest.0, latest);
+        assert_eq!(runs.latest_marker.as_deref(), Some("no-examined-changes"));
+        let checked = runs.checked.expect("older checked run");
+        assert_eq!(checked.0, older);
+        assert_eq!(checked.1, "2026-01-05T00:00:00Z");
+        assert!(checked.2);
+    }
+
+    #[test]
+    fn latest_runs_for_health_never_marks_a_failure_or_a_step_text() {
+        let failing = in_memory_storage();
+        let failed_id = failing
+            .save_verification_run(
+                "2026-01-06T00:00:00Z",
+                Some(r#"{"steps":[],"noChecks":"no-examined-changes"}"#),
+                false,
+                None,
+            )
+            .unwrap();
+        let runs = failing
+            .get_latest_verification_runs_for_health()
+            .unwrap()
+            .unwrap();
+        assert_eq!(runs.latest.0, failed_id);
+        assert_eq!(runs.latest_marker, None);
+        assert_eq!(runs.checked.map(|run| run.0), Some(failed_id));
+
+        let stepping = in_memory_storage();
+        let step_id = stepping
+            .save_verification_run(
+                "2026-01-06T00:00:01Z",
+                Some(
+                    r#"{"steps":[{"command":"echo noChecks","timeout_secs":60,"description":"step text only","shell":false}],"refused":false}"#,
+                ),
+                true,
+                None,
+            )
+            .unwrap();
+        let runs = stepping
+            .get_latest_verification_runs_for_health()
+            .unwrap()
+            .unwrap();
+        assert_eq!(runs.latest.0, step_id);
+        assert_eq!(runs.latest_marker, None);
+        assert_eq!(runs.checked.map(|run| run.0), Some(step_id));
     }
 }

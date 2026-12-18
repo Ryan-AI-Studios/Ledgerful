@@ -470,6 +470,20 @@ fn reason_label(reason: NoChecksReason) -> &'static str {
     }
 }
 
+pub(super) fn no_checks_marker(
+    outcome: Option<&FastCheckOutcome>,
+    dry_run: bool,
+) -> Option<&'static str> {
+    if dry_run {
+        return None;
+    }
+    let outcome = outcome?;
+    if outcome.kind != FastKind::NoChecks {
+        return None;
+    }
+    outcome.reason.map(reason_label)
+}
+
 fn base_json(outcome: &FastCheckOutcome, coverage: &str, state: &str) -> FastCheckJson {
     FastCheckJson {
         language: outcome.language.label().to_string(),
@@ -1522,5 +1536,148 @@ mod tests {
         assert!(value.get("changesListed").is_none());
         let value = serde_json::to_value(planned_json(&without)).unwrap();
         assert_eq!(value["changesListed"], false);
+    }
+
+    #[test]
+    fn no_checks_marker_gives_each_reason_label_for_a_no_checks_outcome() {
+        for language in LANGUAGES {
+            let clean = classify(language, WorkingTreeMaterial::Clean, &plan(&[]), None);
+            assert_eq!(
+                no_checks_marker(Some(&clean), false),
+                Some("no-examined-changes")
+            );
+            let unavailable =
+                classify(language, WorkingTreeMaterial::Unavailable, &plan(&[]), None);
+            assert_eq!(
+                no_checks_marker(Some(&unavailable), false),
+                Some("git-unavailable")
+            );
+            let empty = packet(&[]);
+            let ignored = dirty(language, &plan(&[]), Some(&empty));
+            assert_eq!(
+                no_checks_marker(Some(&ignored), false),
+                Some("ignored-paths-only")
+            );
+            let no_steps = dirty(language, &plan(&[]), None);
+            assert_eq!(
+                no_checks_marker(Some(&no_steps), false),
+                Some("no-steps-planned")
+            );
+        }
+        let docs = packet(&["README.md"]);
+        let documents = dirty(FastLanguage::Go, &plan(&[]), Some(&docs));
+        assert_eq!(
+            no_checks_marker(Some(&documents), false),
+            Some("documents-only")
+        );
+    }
+
+    #[test]
+    fn no_checks_marker_is_none_for_checked_runs_no_outcome_and_dry_runs() {
+        let checks_plan = plan(&["python -m pytest tests/test_a.py"]);
+        let checks = dirty(
+            FastLanguage::Python,
+            &checks_plan,
+            Some(&packet(&["src/a.py"])),
+        );
+        assert_eq!(checks.kind, FastKind::Checks);
+        assert!(no_checks_marker(Some(&checks), false).is_none());
+
+        let partly_plan = plan(&["go test ./a"]);
+        let partly = dirty(
+            FastLanguage::Go,
+            &partly_plan,
+            Some(&packet(&["a/a.go", "README.md"])),
+        );
+        assert_eq!(partly.kind, FastKind::PartlyChecked);
+        assert!(no_checks_marker(Some(&partly), false).is_none());
+
+        let whitespace = dirty(
+            FastLanguage::Python,
+            &plan(&["git diff --check"]),
+            Some(&packet(&["src/a.py"])),
+        );
+        assert_eq!(whitespace.kind, FastKind::WhitespaceOnly);
+        assert!(no_checks_marker(Some(&whitespace), false).is_none());
+
+        assert!(no_checks_marker(None, false).is_none());
+
+        let no_checks = classify(
+            FastLanguage::Python,
+            WorkingTreeMaterial::Clean,
+            &plan(&[]),
+            None,
+        );
+        assert_eq!(no_checks.kind, FastKind::NoChecks);
+        assert!(no_checks_marker(Some(&no_checks), true).is_none());
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn health_message_clauses_match_the_fast_outcome_lines() {
+        let clean = classify(
+            FastLanguage::Python,
+            WorkingTreeMaterial::Clean,
+            &plan(&[]),
+            None,
+        );
+        let unavailable = classify(
+            FastLanguage::Python,
+            WorkingTreeMaterial::Unavailable,
+            &plan(&[]),
+            None,
+        );
+        let empty = packet(&[]);
+        let ignored = dirty(FastLanguage::Go, &plan(&[]), Some(&empty));
+        let source = packet(&["src/app.py"]);
+        let no_steps = dirty(FastLanguage::Python, &plan(&[]), Some(&source));
+        let prefix = "The latest verification run ran no checks: ";
+        let fixed = [
+            (&clean, "no-examined-changes"),
+            (&unavailable, "git-unavailable"),
+            (&ignored, "ignored-paths-only"),
+            (&no_steps, "no-steps-planned"),
+        ];
+        for (outcome, label) in fixed {
+            let line = no_checks_line(outcome);
+            let clause = line.strip_prefix("No checks ran: ").expect("line prefix");
+            assert_eq!(
+                crate::verify::no_checks::health_message(label),
+                format!("{prefix}{clause}"),
+                "{label}"
+            );
+        }
+        let docs = packet(&["README.md"]);
+        let documents = dirty(FastLanguage::Go, &plan(&[]), Some(&docs));
+        let line = no_checks_line(&documents).replace(" (README.md)", "");
+        let clause = line.strip_prefix("No checks ran: ").expect("line prefix");
+        assert_eq!(
+            crate::verify::no_checks::health_message("documents-only"),
+            format!("{prefix}{clause}")
+        );
+        assert_eq!(
+            crate::verify::no_checks::health_message("no-examined-changes"),
+            "The latest verification run ran no checks: the fast check found no uncommitted changes that it examines. Committed changes are not checked."
+        );
+        assert_eq!(
+            crate::verify::no_checks::health_message("documents-only"),
+            "The latest verification run ran no checks: the changes the fast check examines are documents or images. It has no check for them."
+        );
+        assert_eq!(
+            crate::verify::no_checks::health_message("ignored-paths-only"),
+            "The latest verification run ran no checks: the changed files the fast check found are all in locations it does not examine (the watch ignore list or an exempt directory)."
+        );
+        assert_eq!(
+            crate::verify::no_checks::health_message("git-unavailable"),
+            "The latest verification run ran no checks: this directory is not a git repository, or git could not open it, so no changed files were examined."
+        );
+        assert_eq!(
+            crate::verify::no_checks::health_message("no-steps-planned"),
+            "The latest verification run ran no checks: the fast check planned no steps for these changes."
+        );
+        assert_eq!(
+            crate::verify::no_checks::health_message("something-else"),
+            "The latest verification run ran no checks."
+        );
     }
 }

@@ -334,6 +334,7 @@ mod tests {
             overall_pass: false,
             timestamp: "t".into(),
             tx_id: None,
+            no_checks: None,
         };
         let block = format_fail_block_from_report(&report).expect("fail block");
         assert!(block.contains("step: cargo clippy --all-targets"));

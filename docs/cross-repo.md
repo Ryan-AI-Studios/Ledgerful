@@ -42,7 +42,7 @@ The optional `[global_rollup]` table in `~/.ledgerful/config.toml` controls the 
 | `unsignedEntries` | `number` | Count of ledger entries that fail signature validation. |
 | `pendingTx` | `number` | Count of pending transactions. |
 | `drift` | `number` | Count of unaudited drift transactions. |
-| `lastVerifyResult` | `string \| null` | `PASS` or `FAIL` from the latest verification run, if any. |
+| `lastVerifyResult` | `string \| null` | `PASS`, `FAIL` or `NO_CHECKS` (the last when the latest run checked nothing) from the latest verification run, if any. |
 | `lastVerifyAt` | `string \| null` | ISO-8601-ish timestamp of the latest verification run, if any. |
 
 ### Example
