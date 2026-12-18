@@ -1689,6 +1689,23 @@ to = "ui"
             };
             let fixture = Fixture::new();
             fixture.git_fixture();
+            if tool == "change_context" {
+                // Temporal coupling needs at least ten real commits in history.
+                let original = fs::read_to_string(fixture.root.join(FROM)).unwrap();
+                for index in 0..9 {
+                    fixture.write(FROM, &format!("{original}// history {index}\n"));
+                    git_cmd(&fixture.root, &["add", "-A"]);
+                    let message = format!("quiet history {index}");
+                    git_cmd(&fixture.root, &commit_args(&message));
+                }
+                fixture.write(FROM, &original);
+                git_cmd(&fixture.root, &["add", "-A"]);
+                git_cmd(&fixture.root, &commit_args("quiet history restore"));
+                assert_eq!(
+                    fs::read_to_string(fixture.root.join(FROM)).unwrap(),
+                    original
+                );
+            }
             fixture.init();
             fixture.cli_ok(&["index", "--full"]);
             let db = fixture.database();
