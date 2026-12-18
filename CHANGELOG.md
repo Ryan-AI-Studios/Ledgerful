@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.25] - 2026-12-18
+
 ### Added
 
 - Make `ledgerful verify --scope fast` plan a Deno project: it runs `deno fmt --check` and `deno lint` on the changed script files and `deno test --cached-only` on the changed test files and the test files next to the changed sources, and it stops with the reason when it cannot find a test or meets a change it cannot judge (a config file, a Rust file, a style sheet). No new program is run, and other languages keep the existing refusal.
