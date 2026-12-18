@@ -66,3 +66,13 @@ filter = 'test(/^$/)'
 [[profile.slow.overrides]]
 test-group = "serial"
 filter = 'test(/^$/)'
+
+# 0707: evidence lines of the quiet-pair tests must reach the hosted log. `slow` inherits `ci`.
+[[profile.ci.overrides]]
+filter = 'test(/quiet_pair/)'
+success-output = "final"
+
+# 0707: the writer-exclusion tests spawn a child process; this ends a hang independently of the tests' own bounds.
+[[profile.slow.overrides]]
+filter = 'test(/architecture_quiet_pair_/)'
+slow-timeout = { period = "30s", terminate-after = 4 }

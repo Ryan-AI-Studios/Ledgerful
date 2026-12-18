@@ -19,6 +19,10 @@ pub(crate) mod paired_checkout;
 pub(crate) mod passive_db;
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod proposal_source;
+#[cfg(all(windows, test))]
+pub(crate) mod quiet_pair_fixture;
+#[cfg(all(windows, test))]
+mod quiet_pair_tests;
 #[cfg(target_os = "linux")]
 #[path = "pack_store/stock_vfs.rs"]
 pub(crate) mod stock_vfs;

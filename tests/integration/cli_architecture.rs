@@ -488,6 +488,83 @@ fn architecture_check_cold_wal_keeps_the_complete_inventory__slow() {
 
 #[test]
 #[allow(non_snake_case)]
+fn architecture_check_admits_a_quiet_pair_without_file_changes__slow() {
+    if !native_storage_platform() {
+        return;
+    }
+    let fixture = Fixture::cyclic();
+    fixture.baseline();
+    checkpoint_fixture(&fixture);
+    let cold = fixture.check(&["--baseline", "arch0", "--fail"], 0);
+    leave_quiet_pair(&fixture);
+    let before_files = fixture.files();
+    let before_stamps = quiet_pair_stamps(&fixture);
+    let (out, err, code) = fixture.refusal(BIN, &["--baseline", "arch0", "--fail"]);
+    if code == 0 {
+        assert!(err.is_empty(), "{err}");
+        let verdict: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(verdict["status"], cold["status"]);
+        assert_eq!(verdict["observation"], cold["observation"]);
+        assert_eq!(verdict["regression"], cold["regression"]);
+        assert_eq!(
+            verdict["evidence"]["coverage"]["edgesResolvedCrossFile"],
+            cold["evidence"]["coverage"]["edgesResolvedCrossFile"]
+        );
+        assert_eq!(verdict["baseline"]["name"], cold["baseline"]["name"]);
+        assert_eq!(verdict["baseline"]["status"], cold["baseline"]["status"]);
+    } else if code == 1 && out.is_empty() && err.contains(ARCH_STORAGE_UNAVAILABLE) {
+        eprintln!("RED-0707 C1 reason=refused");
+        panic!("C1 refused the quiet pair: {err}");
+    } else {
+        eprintln!("RED-0707 C1 reason=UNEXPECTED");
+        panic!("C1 unexpected result: code={code} out={out:?} err={err:?}");
+    }
+    assert_eq!(fixture.files(), before_files);
+    assert_eq!(quiet_pair_stamps(&fixture), before_stamps);
+}
+
+fn leave_quiet_pair(fixture: &Fixture) {
+    let db = fixture.db(OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let _count: i64 = db
+        .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+        .unwrap();
+    db.close().unwrap();
+    let wal = fixture.db_path().with_file_name(WAL_SUFFIX);
+    let shm = fixture.db_path().with_file_name(SHM_SUFFIX);
+    let journal = fixture.db_path().with_file_name(JOURNAL_SUFFIX);
+    let wal_len = fs::metadata(&wal).map(|metadata| metadata.len());
+    let shm_len = fs::metadata(&shm).map(|metadata| metadata.len());
+    let premise = !journal.exists()
+        && wal_len.as_ref().is_ok_and(|&length| length == 0)
+        && shm_len
+            .as_ref()
+            .is_ok_and(|&length| length > 0 && length % 32_768 == 0);
+    if !premise {
+        let message = format!(
+            "PREMISE-FAIL leave_quiet_pair journal={} wal_len={wal_len:?} shm_len={shm_len:?}",
+            journal.exists()
+        );
+        eprintln!("{message}");
+        panic!("{message}");
+    }
+}
+
+fn quiet_pair_stamps(fixture: &Fixture) -> [(u64, Option<std::time::SystemTime>); 3] {
+    let path = fixture.db_path();
+    [
+        path.clone(),
+        path.with_file_name(WAL_SUFFIX),
+        path.with_file_name(SHM_SUFFIX),
+    ]
+    .map(|path| {
+        let metadata = fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("PREMISE-FAIL metadata {}: {error}", path.display()));
+        (metadata.len(), metadata.modified().ok())
+    })
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn architecture_check_reads_a_wal_only_baseline_without_file_changes__slow() {
     if !native_storage_platform() {
         return;
