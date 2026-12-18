@@ -1390,9 +1390,7 @@ to = "ui"
 
         #[cfg(windows)]
         fn classify_check(output: &std::process::Output, cold: &Value) -> Outcome {
-            let stderr = String::from_utf8_lossy(&output.stderr)
-                .replace('\n', " ")
-                .replace('\r', " ");
+            let stderr = String::from_utf8_lossy(&output.stderr).replace(['\n', '\r'], " ");
             if output.status.code() == Some(1)
                 && output.stdout.is_empty()
                 && stderr.contains("ARCHITECTURE_STORAGE_UNAVAILABLE")
@@ -1418,9 +1416,7 @@ to = "ui"
             Outcome::Other(format!(
                 "check exit={:?} stdout={} stderr={}",
                 output.status.code(),
-                String::from_utf8_lossy(&output.stdout)
-                    .replace('\n', " ")
-                    .replace('\r', " "),
+                String::from_utf8_lossy(&output.stdout).replace(['\n', '\r'], " "),
                 stderr
             ))
         }
@@ -1520,9 +1516,7 @@ to = "ui"
 
         #[cfg(windows)]
         fn parse_cli_packet(output: std::process::Output, label: &str) -> Result<Value, Outcome> {
-            let stderr = String::from_utf8_lossy(&output.stderr)
-                .replace('\n', " ")
-                .replace('\r', " ");
+            let stderr = String::from_utf8_lossy(&output.stderr).replace(['\n', '\r'], " ");
             if !output.status.success() {
                 return Err(Outcome::Other(format!(
                     "{label} exit={:?} stderr={stderr}",
