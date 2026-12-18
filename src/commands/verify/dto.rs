@@ -38,7 +38,7 @@ pub struct VerifyCliJson {
     /// `executionAssurance`. Absent on legacy payloads. schemaVersion stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_evidence: Option<SelectionEvidenceJson>,
-    /// What a Deno, Python or Go fast run covered (0698). Not the verdict: read
+    /// What a Deno, Python, Go or Node fast run covered (0698). Not the verdict: read
     /// `ok` for that. Absent on every other run and on legacy payloads.
     /// schemaVersion stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "fastCheck")]
@@ -75,12 +75,12 @@ pub struct FastCheckStepJson {
     pub description: Option<String>,
 }
 
-/// Coverage of a Deno, Python or Go fast run (0698). `coverage` says how much
+/// Coverage of a Deno, Python, Go or Node fast run (0698). `coverage` says how much
 /// of the changed set the plan covered; it is not the verdict.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FastCheckJson {
-    /// `deno`, `python` or `go`.
+    /// `deno`, `python`, `go` or `node`.
     pub language: String,
     /// `checks`, `partly-checked`, `whitespace-only`, `none` or `incomplete`.
     pub coverage: String,

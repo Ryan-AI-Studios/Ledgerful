@@ -1,6 +1,6 @@
-//! 0698: honest result wording for the Deno, Python and Go fast check.
+//! 0698, 0705: honest result wording for the Deno, Python, Go and Node fast check.
 //!
-//! A fast run that a Deno, Python or Go planner owns gets one `FastCheckOutcome`,
+//! A fast run that a Deno, Python, Go or Node planner owns gets one `FastCheckOutcome`,
 //! computed from facts the planner already had: the plan, the working-tree
 //! material class and the overlaid change packet. The human lines and the
 //! optional `fastCheck` JSON object are derived from it. Nothing here runs a
@@ -566,8 +566,12 @@ mod tests {
     use std::cell::Cell;
     use std::path::PathBuf;
 
-    const LANGUAGES: [FastLanguage; 3] =
-        [FastLanguage::Deno, FastLanguage::Python, FastLanguage::Go];
+    const LANGUAGES: [FastLanguage; 4] = [
+        FastLanguage::Deno,
+        FastLanguage::Python,
+        FastLanguage::Go,
+        FastLanguage::Node,
+    ];
 
     fn step(command: &str) -> VerificationStep {
         VerificationStep {
@@ -1679,5 +1683,128 @@ mod tests {
             crate::verify::no_checks::health_message("something-else"),
             "The latest verification run ran no checks."
         );
+    }
+
+    #[test]
+    fn node_zero_step_outcomes_cover_every_no_checks_reason() {
+        let zero = plan(&[]);
+        let clean = classify(FastLanguage::Node, WorkingTreeMaterial::Clean, &zero, None);
+        assert_eq!(clean.reason, Some(NoChecksReason::NoExaminedChanges));
+        let unavailable = classify(
+            FastLanguage::Node,
+            WorkingTreeMaterial::Unavailable,
+            &zero,
+            None,
+        );
+        assert_eq!(unavailable.reason, Some(NoChecksReason::GitUnavailable));
+        let docs = dirty(
+            FastLanguage::Node,
+            &zero,
+            Some(&packet(&["docs/b.md", "README.md", "docs/b.md"])),
+        );
+        assert_eq!(docs.reason, Some(NoChecksReason::DocumentsOnly));
+        assert_eq!(docs.unchecked_paths, vec!["README.md", "docs/b.md"]);
+        let ignored = dirty(FastLanguage::Node, &zero, Some(&ImpactPacket::default()));
+        assert_eq!(ignored.reason, Some(NoChecksReason::IgnoredPathsOnly));
+        let source = dirty(FastLanguage::Node, &zero, Some(&packet(&["src/app.js"])));
+        assert_eq!(source.reason, Some(NoChecksReason::NoStepsPlanned));
+        let non_document = dirty(
+            FastLanguage::Node,
+            &zero,
+            Some(&packet(&["docs/notes.txt"])),
+        );
+        assert_eq!(non_document.reason, Some(NoChecksReason::NoStepsPlanned));
+        let renamed = dirty(
+            FastLanguage::Node,
+            &zero,
+            Some(&packet_of(vec![change("docs/a.md", Some("src/a.js"))])),
+        );
+        assert_eq!(renamed.reason, Some(NoChecksReason::NoStepsPlanned));
+        let none = dirty(FastLanguage::Node, &zero, None);
+        assert_eq!(none.reason, Some(NoChecksReason::NoStepsPlanned));
+    }
+
+    #[test]
+    fn node_checks_partly_checked_and_whitespace_only_outcomes() {
+        let one = plan(&["node --test src/a.test.js"]);
+        let checks = dirty(FastLanguage::Node, &one, Some(&packet(&["src/a.js"])));
+        assert_eq!(checks.kind, FastKind::Checks);
+        let partly = dirty(
+            FastLanguage::Node,
+            &one,
+            Some(&packet(&["src/a.js", "README.md"])),
+        );
+        assert_eq!(partly.kind, FastKind::PartlyChecked);
+        assert_eq!(partly.unchecked_paths, vec!["README.md"]);
+        let neutral = plan(&["git diff --cached --check", "git diff --check"]);
+        let whitespace = dirty(FastLanguage::Node, &neutral, Some(&packet(&["src/a.js"])));
+        assert_eq!(whitespace.kind, FastKind::WhitespaceOnly);
+    }
+
+    #[test]
+    fn node_pass_lines_name_the_check_the_documents_and_the_node_scripts() {
+        let one = plan(&["node --test src/a.test.js"]);
+        let checks_outcome = dirty(FastLanguage::Node, &one, Some(&packet(&["src/a.js"])));
+        assert_eq!(
+            pass_lines(&checks_outcome, &passing(&one), false),
+            vec![
+                "Verification passed: 1 check ran and succeeded (node --test src/a.test.js)."
+                    .to_string()
+            ]
+        );
+        let partly = dirty(
+            FastLanguage::Node,
+            &one,
+            Some(&packet(&["src/a.js", "README.md"])),
+        );
+        assert_eq!(
+            pass_lines(&partly, &passing(&one), false),
+            vec![
+                "Verification passed: 1 check ran and succeeded (node --test src/a.test.js)."
+                    .to_string(),
+                "Not checked: README.md (documents or images; no test or lint step covers them)."
+                    .to_string(),
+            ]
+        );
+        let neutral = plan(&["git diff --cached --check", "git diff --check"]);
+        let whitespace = dirty(FastLanguage::Node, &neutral, Some(&packet(&["src/a.js"])));
+        assert_eq!(
+            pass_lines(&whitespace, &passing(&neutral), false),
+            vec![
+                "Only whitespace checks ran and passed (git diff --cached --check; git diff --check). No Node scripts (lint, test:ci or build) were planned for this project."
+                    .to_string()
+            ]
+        );
+        let zero = plan(&[]);
+        let no_checks = [
+            classify(FastLanguage::Node, WorkingTreeMaterial::Clean, &zero, None),
+            classify(
+                FastLanguage::Node,
+                WorkingTreeMaterial::Unavailable,
+                &zero,
+                None,
+            ),
+            dirty(FastLanguage::Node, &zero, Some(&packet(&["README.md"]))),
+            dirty(FastLanguage::Node, &zero, Some(&ImpactPacket::default())),
+            dirty(FastLanguage::Node, &zero, Some(&packet(&["src/a.js"]))),
+        ];
+        for outcome in &no_checks {
+            let lines = pass_lines(outcome, &passing(&zero), false);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("No checks ran:"), "{lines:?}");
+            assert!(!lines[0].contains("passed"), "{lines:?}");
+            assert!(!lines[0].contains("Verification"), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn node_outcome_json_carries_language_node_in_both_builders() {
+        let one = plan(&["node --test src/a.test.js"]);
+        let outcome = dirty(FastLanguage::Node, &one, Some(&packet(&["src/a.js"])));
+        let planned = serde_json::to_value(planned_json(&outcome)).expect("planned json");
+        assert_eq!(planned["language"], "node");
+        let executed =
+            serde_json::to_value(executed_json(&outcome, &passing(&one))).expect("executed json");
+        assert_eq!(executed["language"], "node");
     }
 }

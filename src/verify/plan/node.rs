@@ -157,6 +157,25 @@ fn classify_path(path: &Path) -> NodePath {
     NodePath::Unowned(norm)
 }
 
+/// 0705: true when every change, and every rename source, is a document or an
+/// image by this planner's own rule. A packet with no changes is not "documents only".
+pub(super) fn only_cheap_docs(packet: &ImpactPacket) -> bool {
+    !packet.changes.is_empty()
+        && packet.changes.iter().all(|change| {
+            let old_cheap = match &change.old_path {
+                Some(old) => matches!(classify_path(old), NodePath::CheapDocs),
+                None => true,
+            };
+            matches!(classify_path(&change.path), NodePath::CheapDocs) && old_cheap
+        })
+}
+
+/// 0705: true when this planner takes `path` as a document or image. It gates the
+/// zero-step arm and words the result of a run; it plans nothing.
+pub(super) fn is_cheap_document(path: &Path) -> bool {
+    matches!(classify_path(path), NodePath::CheapDocs)
+}
+
 struct Collected {
     unowned: BTreeSet<String>,
     manifests: BTreeSet<String>,

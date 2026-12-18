@@ -617,7 +617,7 @@ fn execute_verify_inner(
         println!();
     }
 
-    // 0698: one outcome for a Deno, Python or Go fast run, computed after the
+    // 0698: one outcome for a Deno, Python, Go or Node fast run, computed after the
     // plan is ordered and capped so the planned list is the executed order. It
     // is None for every other run, so their output does not change.
     let fast_check = fast_outcome::classify_run(
@@ -641,7 +641,7 @@ fn execute_verify_inner(
         },
     );
 
-    // 0699: a zero-step Deno, Python or Go fast run is saved as "no checks ran".
+    // 0699: a zero-step Deno, Python, Go or Node fast run is saved as "no checks ran".
     // The engine drops this when a step ran or anything failed.
     ctx.no_checks = fast_outcome::no_checks_marker(fast_check.as_ref(), dry_run).map(str::to_owned);
 
@@ -1529,7 +1529,7 @@ fn classify_working_tree_material(
     })
 }
 
-/// 0697: on a repository where a Deno, Python or Go fast planner owns the
+/// 0697: on a repository where a Deno, Python, Go or Node fast planner owns the
 /// project (and Rust is not strict), count and keep every path the strict
 /// definition counts as material, not only the legacy file types. The third
 /// tuple element is the overlay's `non_rust_present` lever; here it means "keep
@@ -1709,7 +1709,7 @@ struct SelectionInvocation<'a> {
     scope: VerifyScope,
     prediction_state: PredictionState,
     impact_freshness: Option<&'a ImpactFreshness>,
-    /// 0698: the Deno, Python or Go fast outcome, when one applies.
+    /// 0698: the Deno, Python, Go or Node fast outcome, when one applies.
     fast_check: Option<&'a fast_outcome::FastCheckOutcome>,
 }
 

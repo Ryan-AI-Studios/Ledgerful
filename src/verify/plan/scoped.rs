@@ -442,6 +442,9 @@ pub(crate) fn classify_fast_plan_prefix(
         Some(FastEcosystem::Go) => {
             emb.needs_mapping.is_empty() && super::go::only_cheap_docs(packet)
         }
+        Some(FastEcosystem::Node) => {
+            emb.needs_mapping.is_empty() && super::node::only_cheap_docs(packet)
+        }
         _ => {
             emb.needs_mapping.is_empty()
                 && (all_non_code_cheap(packet)

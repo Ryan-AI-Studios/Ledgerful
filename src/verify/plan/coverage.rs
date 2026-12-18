@@ -1,4 +1,4 @@
-//! Which Deno, Python or Go fast planner owns a repository, for result wording
+//! Which Deno, Python, Go or Node fast planner owns a repository, for result wording
 //! only (0698). Nothing here plans a step or changes a refusal.
 //!
 //! `fast_language` matches every `FastEcosystem` variant by name and has no
@@ -8,7 +8,7 @@
 
 use super::ecosystem::FastEcosystem;
 use super::embedded::RustCrates;
-use super::{deno, go, python};
+use super::{deno, go, node, python};
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::RepositoryProfile;
 use std::path::Path;
@@ -19,6 +19,7 @@ pub(crate) enum FastLanguage {
     Deno,
     Python,
     Go,
+    Node,
 }
 
 impl FastLanguage {
@@ -28,6 +29,7 @@ impl FastLanguage {
             Self::Deno => "deno",
             Self::Python => "python",
             Self::Go => "go",
+            Self::Node => "node",
         }
     }
 
@@ -37,6 +39,7 @@ impl FastLanguage {
             Self::Deno => "Deno tasks",
             Self::Python => "Python tests",
             Self::Go => "Go tests",
+            Self::Node => "Node scripts (lint, test:ci or build)",
         }
     }
 }
@@ -53,7 +56,8 @@ pub(crate) fn fast_language(
         Some(FastEcosystem::Deno) => Some(FastLanguage::Deno),
         Some(FastEcosystem::Python) => Some(FastLanguage::Python),
         Some(FastEcosystem::Go) => Some(FastLanguage::Go),
-        Some(FastEcosystem::Cargo | FastEcosystem::Node) | None => None,
+        Some(FastEcosystem::Node) => Some(FastLanguage::Node),
+        Some(FastEcosystem::Cargo) | None => None,
     }
 }
 
@@ -63,6 +67,7 @@ pub(crate) fn is_document(language: FastLanguage, path: &Path) -> bool {
         FastLanguage::Deno => deno::is_cheap_document(path),
         FastLanguage::Python => python::is_cheap_document(path),
         FastLanguage::Go => go::is_cheap_document(path),
+        FastLanguage::Node => node::is_cheap_document(path),
     }
 }
 
@@ -73,13 +78,16 @@ pub(crate) fn documents_only(language: FastLanguage, packet: &ImpactPacket) -> b
         FastLanguage::Deno => deno::only_cheap_docs(packet),
         FastLanguage::Python => python::only_cheap_docs(packet),
         FastLanguage::Go => go::only_cheap_docs(packet),
+        FastLanguage::Node => node::only_cheap_docs(packet),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::impact::packet::ChangedFile;
     use std::fs;
+    use std::path::PathBuf;
 
     const PYTHON_MARKER: &str = "[project]\nname = \"fx\"\n";
     const GO_MARKER: &str = "module fx\n\ngo 1.22\n";
@@ -125,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_language_names_the_deno_tie_and_leaves_node_and_unmarked_alone() {
+    fn fast_language_names_a_node_project_and_leaves_mixed_and_unmarked_alone() {
         assert_eq!(
             language_of(&[("deno.json", "{}\n")], RustCrates::Absent),
             Some(FastLanguage::Deno)
@@ -152,8 +160,8 @@ mod tests {
         );
         assert_eq!(
             language_of(&[("package.json", PACKAGE_JSON)], RustCrates::Absent),
-            None,
-            "a Node project keeps its own wording"
+            Some(FastLanguage::Node),
+            "a Node-only root is planned by Node"
         );
         assert_eq!(
             language_of(
@@ -167,6 +175,43 @@ mod tests {
             "a Python marker beside package.json selects no planner"
         );
         assert_eq!(language_of(&[], RustCrates::Absent), None, "unmarked");
+    }
+
+    #[test]
+    fn fast_language_names_a_node_only_root_and_its_label_and_phrase() {
+        assert_eq!(
+            language_of(&[("package.json", PACKAGE_JSON)], RustCrates::Absent),
+            Some(FastLanguage::Node)
+        );
+        assert_eq!(
+            language_of(&[("package.json", PACKAGE_JSON)], RustCrates::Present),
+            None,
+            "a strict nested-crate memo makes Cargo the planner"
+        );
+        assert_eq!(
+            language_of(
+                &[("package.json", PACKAGE_JSON)],
+                RustCrates::Unknown("unreadable")
+            ),
+            None,
+            "an unknown memo is strict too"
+        );
+        assert_eq!(
+            language_of(
+                &[(
+                    "Cargo.toml",
+                    "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n"
+                )],
+                RustCrates::Absent
+            ),
+            None,
+            "a Cargo.toml root is planned by Cargo"
+        );
+        assert_eq!(FastLanguage::Node.label(), "node");
+        assert_eq!(
+            FastLanguage::Node.tests_phrase(),
+            "Node scripts (lint, test:ci or build)"
+        );
     }
 
     #[test]
@@ -194,5 +239,56 @@ mod tests {
         assert!(go::is_cheap_document(Path::new("docs/logo.png")));
         assert!(!go::is_cheap_document(Path::new("a/a.go")));
         assert!(!go::is_cheap_document(Path::new("a/a_test.go")));
+    }
+
+    #[test]
+    fn node_is_cheap_document_and_only_cheap_docs_follow_the_planner_rule() {
+        for path in [
+            "README.md",
+            "CONTRIBUTING.md",
+            "NOTICE",
+            "docs/guide.md",
+            "docs/logo.png",
+        ] {
+            assert!(node::is_cheap_document(Path::new(path)), "{path}");
+        }
+        for path in [
+            "src/app.js",
+            "src/a.mts",
+            ".gitignore",
+            "docs/notes.txt",
+            "package.json",
+        ] {
+            assert!(!node::is_cheap_document(Path::new(path)), "{path}");
+        }
+        let packet_of = |paths: &[(&str, Option<&str>)]| ImpactPacket {
+            changes: paths
+                .iter()
+                .map(|(path, old_path)| ChangedFile {
+                    path: PathBuf::from(path),
+                    status: "Modified".to_string(),
+                    old_path: old_path.map(PathBuf::from),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(node::only_cheap_docs(&packet_of(&[
+            ("README.md", None),
+            ("docs/guide.md", None),
+        ])));
+        assert!(!node::only_cheap_docs(&packet_of(&[])));
+        assert!(!node::only_cheap_docs(&packet_of(&[
+            ("README.md", None),
+            ("src/app.js", None),
+        ])));
+        assert!(!node::only_cheap_docs(&packet_of(&[(
+            "docs/a.md",
+            Some("src/a.js")
+        )])));
+        assert!(node::only_cheap_docs(&packet_of(&[(
+            "docs/b.md",
+            Some("docs/a.md")
+        )])));
     }
 }

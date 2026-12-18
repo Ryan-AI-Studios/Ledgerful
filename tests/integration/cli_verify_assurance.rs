@@ -1613,24 +1613,22 @@ fn assert_live_refusal(root: &Path, case: &str, expected: &str) {
 }
 
 #[test]
-fn cli_verify_live_pin_node_config_only_repo_lone_gitignore_passes_zero_step() {
+fn cli_verify_live_pin_node_config_only_repo_lone_gitignore_is_refused() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     setup_git_repo(root);
     write_python_cli_fixture(
         root,
-        &[
-            (
-                "package.json",
-                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}\n",
-            ),
-            (".gitignore", "bin\n"),
-        ],
+        &[("package.json", NODE_CLI_PACKAGE), (".gitignore", "bin\n")],
     );
     git_add_and_commit(root, "init");
     fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
 
-    assert_live_zero_step_pass(root, "node_lone_gitignore");
+    assert_node_stop_live(
+        root,
+        "node_lone_gitignore",
+        "changed path(s) outside what fast scope covers on a Node project: .gitignore",
+    );
 }
 
 #[test]
@@ -2730,7 +2728,7 @@ fn cli_verify_node_fast_pin_configured_steps_replace_plan() {
 }
 
 #[test]
-fn cli_verify_node_live_pin_zero_step_passes() {
+fn cli_verify_node_live_zero_step_cases() {
     for case in ["gitignore", "readme", "nvmrc"] {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
@@ -2748,29 +2746,45 @@ fn cli_verify_node_live_pin_zero_step_passes() {
         );
         git_add_and_commit(root, "init");
         match case {
-            "gitignore" => fs::write(root.join(".gitignore"), "bin\nobj\n").unwrap(),
-            "readme" => fs::write(root.join("README.md"), "# fx\n\nchanged\n").unwrap(),
-            _ => fs::write(root.join(".nvmrc"), "20\n").unwrap(),
+            "gitignore" => {
+                fs::write(root.join(".gitignore"), "bin\nobj\n").unwrap();
+                assert_node_stop_live(
+                    root,
+                    case,
+                    "changed path(s) outside what fast scope covers on a Node project: .gitignore",
+                );
+            }
+            "readme" => {
+                fs::write(root.join("README.md"), "# fx\n\nchanged\n").unwrap();
+                let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
+                let stdout = stdout_text(&out);
+                let stderr = stderr_text(&out);
+                assert!(
+                    out.status.success(),
+                    "{case}: zero-step change must pass; stdout={stdout:?} stderr={stderr:?}"
+                );
+                let lines = nonempty_lines(&stdout);
+                assert!(
+                    lines.len() >= 2,
+                    "{case}: expected assurance then No checks ran: {lines:?}"
+                );
+                let last = lines[lines.len() - 1];
+                let before = lines[lines.len() - 2];
+                assert_eq!(last, NODE_README_ONLY_LINE, "{case}: {lines:?}");
+                assert!(
+                    before.contains("no verification steps planned; nothing executed"),
+                    "{case}: before the trailing result line: {before:?}"
+                );
+            }
+            _ => {
+                fs::write(root.join(".nvmrc"), "20\n").unwrap();
+                assert_node_stop_live(
+                    root,
+                    case,
+                    "changed path(s) outside what fast scope covers on a Node project: .nvmrc",
+                );
+            }
         }
-        let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
-        let stdout = stdout_text(&out);
-        let stderr = stderr_text(&out);
-        assert!(
-            out.status.success(),
-            "{case}: zero-step change must pass; stdout={stdout:?} stderr={stderr:?}"
-        );
-        let lines = nonempty_lines(&stdout);
-        assert!(
-            lines.len() >= 2,
-            "{case}: expected assurance then Verification passed: {lines:?}"
-        );
-        let last = lines[lines.len() - 1];
-        let before = lines[lines.len() - 2];
-        assert_eq!(last, "Verification passed", "{case}: {lines:?}");
-        assert!(
-            before.contains("no verification steps planned; nothing executed"),
-            "{case}: before the trailing pass line: {before:?}"
-        );
     }
 }
 
@@ -2947,8 +2961,31 @@ fn assert_bare_pass_and_no_fast_check(files: &[(&str, &str)], scope: &str, case:
 // Push 1: pins. Each passes on the base and must pass unchanged after the change.
 
 #[test]
-fn cli_verify_wording_pin_p1_node_only_clean_fast_keeps_the_bare_pass_line() {
-    assert_bare_pass_and_no_fast_check(&[("package.json", WORDING_NODE_MARKER)], "fast", "node");
+fn cli_verify_wording_pin_p1_node_only_clean_fast_says_no_checks_ran() {
+    let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    assert!(
+        line_index(&lines, WORDING_NO_CHANGES_LINE).is_some(),
+        "no line equals {WORDING_NO_CHANGES_LINE:?}: {lines:?}"
+    );
+    assert_no_exact_pass_line(&stdout);
+
+    let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+    let stdout = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["fastCheck"]["language"], "node", "{value}");
+    assert_eq!(value["fastCheck"]["coverage"], "none", "{value}");
 }
 
 #[test]
@@ -3684,7 +3721,7 @@ fn cli_verify_stored_verdict_pin_p1_unmarked_clean_fast_stores_no_marker() {
 }
 
 #[test]
-fn cli_verify_stored_verdict_pin_p2_node_clean_fast_stores_no_marker() {
+fn cli_verify_stored_verdict_pin_p2_node_clean_fast_stores_no_examined_changes() {
     let repo = wording_repo(&[("package.json", WORDING_NODE_MARKER)]);
     let root = repo.path();
     let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
@@ -3692,15 +3729,16 @@ fn cli_verify_stored_verdict_pin_p2_node_clean_fast_stores_no_marker() {
     let runs = stored_runs(root);
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].0, 1);
-    if let Some(plan_json) = runs[0].1.as_deref() {
-        assert!(!plan_json.contains("noChecks"), "{plan_json}");
-    }
+    assert_eq!(stored_result_rows(root), 0);
+    let plan_json = runs[0].1.as_deref().expect("stored run carries plan_json");
+    let plan: serde_json::Value = serde_json::from_str(plan_json).expect("stored plan_json parses");
+    assert_eq!(plan["noChecks"], "no-examined-changes", "{plan}");
     let latest = read_latest_verify(root).expect("latest-verify.json");
+    assert_eq!(latest["noChecks"], "no-examined-changes", "{latest}");
     assert_eq!(latest["overallPass"], true, "{latest}");
-    assert!(latest.get("noChecks").is_none(), "{latest}");
     let history = last_history_record(root).expect("verify-history record");
+    assert_eq!(history["no_checks"], "no-examined-changes", "{history}");
     assert_eq!(history["passed"], true, "{history}");
-    assert!(history.get("no_checks").is_none(), "{history}");
 }
 
 #[test]

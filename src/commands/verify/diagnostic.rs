@@ -57,7 +57,7 @@ pub struct VerifyDryRunJson {
     /// Planned selection evidence (0600). Absent on legacy dry-run payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_evidence: Option<SelectionEvidenceJson>,
-    /// What a Deno, Python or Go fast run would cover (0698). Absent on every
+    /// What a Deno, Python, Go or Node fast run would cover (0698). Absent on every
     /// other run and on legacy payloads. schemaVersion stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "fastCheck")]
     pub fast_check: Option<FastCheckJson>,
