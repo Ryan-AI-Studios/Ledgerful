@@ -1128,3 +1128,48 @@ fn print_doctor_report_ready_includes_scope_line() {
         "block path must omit scope line:\n{blocked_out}"
     );
 }
+
+#[test]
+fn scan_summary_compared_range_prints_ref_and_count_without_tree_state() {
+    use super::scan::{scan_summary_lines, scan_table_headers, scan_table_state};
+
+    let lines = scan_summary_lines(false, 2, Some("HEAD^"));
+    assert_eq!(
+        lines,
+        vec![
+            ("Compared with:", "HEAD^".to_string()),
+            ("Files changed:", "2".to_string()),
+        ]
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|(label, value)| *label != "State:" && value != "DIRTY")
+    );
+    assert_eq!(
+        scan_table_headers(Some("HEAD^")),
+        vec!["Action", "File Path"]
+    );
+    assert_eq!(scan_table_state(true, Some("HEAD^")), None);
+    assert_eq!(scan_table_state(false, Some("HEAD^")), None);
+}
+
+#[test]
+fn scan_summary_working_tree_keeps_state_and_staged_wording() {
+    use super::scan::{scan_summary_lines, scan_table_headers, scan_table_state};
+
+    assert_eq!(
+        scan_summary_lines(true, 0, None),
+        vec![("State:", "CLEAN".to_string())]
+    );
+    assert_eq!(
+        scan_summary_lines(false, 1, None),
+        vec![("State:", "DIRTY".to_string())]
+    );
+    assert_eq!(
+        scan_table_headers(None),
+        vec!["State", "Action", "File Path"]
+    );
+    assert_eq!(scan_table_state(true, None), Some("Staged"));
+    assert_eq!(scan_table_state(false, None), Some("Unstaged"));
+}

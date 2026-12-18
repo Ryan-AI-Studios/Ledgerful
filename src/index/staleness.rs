@@ -714,18 +714,17 @@ pub fn check_index_staleness(
     }
 }
 
-/// Command-layer stderr helper for human `[STALE]` banners (0267 Phase 0).
+/// Wording after the `[STALE]` marker for a staleness warning.
 ///
-/// Kept as `eprintln!` (not `info!(target: "cli_summary")`) so the banner
-/// stays on stderr. CLI `info!` product lines go to stdout and would pollute
-/// `--json`. Callers: search / ask / hotspots / symbols / dead_code.
-pub fn print_staleness_warning(warning: &StalenessWarning) {
-    use owo_colors::{OwoColorize, Stream, Style};
-
+/// A stored `days_since_indexed` of 999 is the no-date sentinel; the message
+/// is chosen from whether `last_indexed_at` is known, never from that number.
+fn staleness_warning_detail(warning: &StalenessWarning) -> String {
+    if warning.last_indexed_at.is_none() {
+        return "No full index has been recorded.".to_string();
+    }
     if warning.is_content_drift && warning.days_since_indexed <= 3 {
-        eprintln!(
-            "\n{} [STALE] Index content drift: {} changed/unindexed file{} (index age {} day{}).",
-            "WARN".if_supports_color(Stream::Stderr, |s| s.style(Style::new().yellow().bold())),
+        format!(
+            "Index content drift: {} changed/unindexed file{} (index age {} day{}).",
             warning.stale_files,
             if warning.stale_files == 1 { "" } else { "s" },
             warning.days_since_indexed,
@@ -734,11 +733,10 @@ pub fn print_staleness_warning(warning: &StalenessWarning) {
             } else {
                 "s"
             },
-        );
+        )
     } else {
-        eprintln!(
-            "\n{} [STALE] Index is {} day{} old with {} indexed file{} and {} unindexed file{}.",
-            "WARN".if_supports_color(Stream::Stderr, |s| s.style(Style::new().yellow().bold())),
+        format!(
+            "Index is {} day{} old with {} indexed file{} and {} unindexed file{}.",
             warning.days_since_indexed,
             if warning.days_since_indexed == 1 {
                 ""
@@ -753,8 +751,32 @@ pub fn print_staleness_warning(warning: &StalenessWarning) {
             } else {
                 "s"
             },
-        );
+        )
     }
+}
+
+/// Command and purpose named by the advice line under a staleness warning.
+fn staleness_warning_remedy(warning: &StalenessWarning) -> (&'static str, &'static str) {
+    if warning.last_indexed_at.is_none() {
+        ("ledgerful index", "to build it")
+    } else {
+        ("ledgerful index --incremental", "to refresh")
+    }
+}
+
+/// Command-layer stderr helper for human `[STALE]` banners (0267 Phase 0).
+///
+/// Kept as `eprintln!` (not `info!(target: "cli_summary")`) so the banner
+/// stays on stderr. CLI `info!` product lines go to stdout and would pollute
+/// `--json`. Callers: search / ask / hotspots / symbols / dead_code.
+pub fn print_staleness_warning(warning: &StalenessWarning) {
+    use owo_colors::{OwoColorize, Stream, Style};
+
+    eprintln!(
+        "\n{} [STALE] {}",
+        "WARN".if_supports_color(Stream::Stderr, |s| s.style(Style::new().yellow().bold())),
+        staleness_warning_detail(warning)
+    );
 
     if !warning.sample_paths.is_empty() {
         eprintln!(
@@ -766,11 +788,12 @@ pub fn print_staleness_warning(warning: &StalenessWarning) {
         );
     }
 
+    let (command, purpose) = staleness_warning_remedy(warning);
     eprintln!(
-        "  {} Results may be degraded. Run {} to refresh (or pass --auto-index on supported commands).",
+        "  {} Results may be degraded. Run {} {} (or pass --auto-index on supported commands).",
         crate::output::table::heavy_arrow().if_supports_color(Stream::Stderr, |s| s.blue()),
-        "ledgerful index --incremental"
-            .if_supports_color(Stream::Stderr, |s| s.style(Style::new().cyan().bold()))
+        command.if_supports_color(Stream::Stderr, |s| s.style(Style::new().cyan().bold())),
+        purpose
     );
 }
 
@@ -790,6 +813,31 @@ pub fn warn_if_stale(storage: &StorageManager, threshold_days: u64) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Wording for the stderr `cli_summary` banner before an incremental auto-index.
+///
+/// An index whose age is not known (no date, or one that cannot be read) says
+/// so. It never prints a made-up number of days.
+fn auto_index_incremental_message(
+    time_stale: bool,
+    drift_stale: bool,
+    days_since_indexed: Option<u64>,
+    changed_or_unindexed: usize,
+) -> String {
+    let file_plural = if changed_or_unindexed == 1 { "" } else { "s" };
+    match (time_stale, days_since_indexed) {
+        (true, None) => "INFO The age of the index is unknown. Running auto-index...".to_string(),
+        (true, Some(days)) if drift_stale => format!(
+            "INFO Index is time-stale ({days} days) and has content drift ({changed_or_unindexed} file{file_plural}). Running auto-index..."
+        ),
+        (true, Some(days)) => {
+            format!("INFO Index is stale ({days} days old). Running auto-index...")
+        }
+        (false, _) => format!(
+            "INFO Index content drift detected ({changed_or_unindexed} changed/unindexed file{file_plural}). Running auto-index..."
+        ),
     }
 }
 
@@ -874,36 +922,13 @@ pub fn try_auto_index(
             time_stale,
             drift_stale,
         } => {
-            if *time_stale && *drift_stale {
-                tracing::warn!(
-                    target: "cli_summary",
-                    "INFO Index is time-stale ({} days) and has content drift ({} file{}). Running auto-index...",
-                    assessment.days_since_indexed.unwrap_or(999),
-                    drift.changed_or_unindexed,
-                    if drift.changed_or_unindexed == 1 {
-                        ""
-                    } else {
-                        "s"
-                    },
-                );
-            } else if *time_stale {
-                tracing::warn!(
-                    target: "cli_summary",
-                    "INFO Index is stale ({} days old). Running auto-index...",
-                    assessment.days_since_indexed.unwrap_or(999)
-                );
-            } else {
-                tracing::warn!(
-                    target: "cli_summary",
-                    "INFO Index content drift detected ({} changed/unindexed file{}). Running auto-index...",
-                    drift.changed_or_unindexed,
-                    if drift.changed_or_unindexed == 1 {
-                        ""
-                    } else {
-                        "s"
-                    },
-                );
-            }
+            let message = auto_index_incremental_message(
+                *time_stale,
+                *drift_stale,
+                assessment.days_since_indexed,
+                drift.changed_or_unindexed,
+            );
+            tracing::warn!(target: "cli_summary", "{}", message);
         }
         AutoIndexAction::None => {}
     }
@@ -1228,6 +1253,93 @@ mod tests {
         assert!(
             !try_body.contains("eprintln!"),
             "try_auto_index must not eprintln (0267 library tracing)"
+        );
+    }
+
+    #[test]
+    fn staleness_warning_without_index_date_names_full_index_not_999() {
+        let warning = StalenessWarning {
+            days_since_indexed: 999,
+            stale_files: 0,
+            unindexed_files: 0,
+            sample_paths: Vec::new(),
+            last_indexed_at: None,
+            is_missing: true,
+            is_content_drift: false,
+        };
+        let message = staleness_warning_detail(&warning);
+        assert!(
+            message.contains("No full index has been recorded"),
+            "no-date warning must say no full index was recorded: {message}"
+        );
+        assert_eq!(
+            staleness_warning_remedy(&warning),
+            ("ledgerful index", "to build it")
+        );
+        assert!(
+            !message.contains("999") && !message.contains("days old"),
+            "no-date warning must not print the 999 sentinel: {message}"
+        );
+    }
+
+    #[test]
+    fn staleness_warning_with_index_date_keeps_age_wording() {
+        let warning = StalenessWarning {
+            days_since_indexed: 10,
+            stale_files: 2,
+            unindexed_files: 1,
+            sample_paths: Vec::new(),
+            last_indexed_at: Some("2026-12-08T00:00:00Z".to_string()),
+            is_missing: false,
+            is_content_drift: false,
+        };
+        assert_eq!(
+            staleness_warning_detail(&warning),
+            "Index is 10 days old with 2 indexed files and 1 unindexed file."
+        );
+        assert_eq!(
+            staleness_warning_remedy(&warning),
+            ("ledgerful index --incremental", "to refresh")
+        );
+
+        let drift = StalenessWarning {
+            days_since_indexed: 0,
+            stale_files: 1,
+            unindexed_files: 0,
+            sample_paths: Vec::new(),
+            last_indexed_at: Some("2026-12-18T00:00:00Z".to_string()),
+            is_missing: false,
+            is_content_drift: true,
+        };
+        assert_eq!(
+            staleness_warning_detail(&drift),
+            "Index content drift: 1 changed/unindexed file (index age 0 days)."
+        );
+    }
+
+    #[test]
+    fn auto_index_message_without_known_age_prints_no_day_count() {
+        for (time_stale, drift_stale) in [(true, true), (true, false)] {
+            assert_eq!(
+                auto_index_incremental_message(time_stale, drift_stale, None, 3),
+                "INFO The age of the index is unknown. Running auto-index..."
+            );
+        }
+    }
+
+    #[test]
+    fn auto_index_message_with_index_date_keeps_old_wording() {
+        assert_eq!(
+            auto_index_incremental_message(true, false, Some(17), 0),
+            "INFO Index is stale (17 days old). Running auto-index..."
+        );
+        assert_eq!(
+            auto_index_incremental_message(true, true, Some(17), 2),
+            "INFO Index is time-stale (17 days) and has content drift (2 files). Running auto-index..."
+        );
+        assert_eq!(
+            auto_index_incremental_message(false, true, None, 1),
+            "INFO Index content drift detected (1 changed/unindexed file). Running auto-index..."
         );
     }
 
