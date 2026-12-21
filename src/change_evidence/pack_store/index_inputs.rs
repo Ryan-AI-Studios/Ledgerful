@@ -64,7 +64,12 @@ impl<'a> Observation<'a> {
         let policy = FileModePolicy::from_local(self.observe_local_git_config()?.file_mode)?;
         let walk = if let Some(budget) = proposal {
             self.observe_staged_index()?;
-            self.walk_tree_with_limit(tree, super::TreePaths::ChangedFiles, Some(budget.entries))?
+            self.walk_tree_with_limit(
+                tree,
+                super::TreePaths::ChangedFiles,
+                super::TreeDecodePolicy::OrdinaryOnly,
+                Some(budget.entries),
+            )?
         } else {
             self.match_staged_tree(tree)?
         };

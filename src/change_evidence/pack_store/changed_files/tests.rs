@@ -2,7 +2,10 @@ use super::{
     ChangedFileCompleteness, ChangedFileInput, ChangedFileKind, ChangedFileLimits,
     ChangedFilesError, Observation, TreePaths,
 };
-use crate::change_evidence::{buffer::MemoryBudget, git::exact_oid};
+use crate::change_evidence::{
+    buffer::MemoryBudget,
+    git::{TreeDecodePolicy, exact_oid},
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -430,7 +433,11 @@ fn changed_files_omit_only_changes_with_unrepresentable_paths() {
     let pair = observation.observe_commit_pair(head, middle).unwrap();
     assert_eq!(
         observation
-            .walk_verified_tree(pair.head_tree, TreePaths::Strict)
+            .walk_verified_tree(
+                pair.head_tree,
+                TreePaths::Strict,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            )
             .err(),
         Some("unsupported-tree-path")
     );
@@ -508,7 +515,11 @@ fn changed_files_omit_case_aliases_and_descendants() {
     let pair = observation.observe_commit_pair(head, middle).unwrap();
     assert_eq!(
         observation
-            .walk_verified_tree(pair.head_tree, TreePaths::Strict)
+            .walk_verified_tree(
+                pair.head_tree,
+                TreePaths::Strict,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            )
             .err(),
         Some("tree-path-alias")
     );
@@ -1039,10 +1050,18 @@ fn many_changed_files_with_a_small_memory_budget_still_project_unmeasured_rows()
             )
             .unwrap();
         let old_tree = observation
-            .walk_verified_tree(pair.parent_tree, TreePaths::ChangedFiles)
+            .walk_verified_tree(
+                pair.parent_tree,
+                TreePaths::ChangedFiles,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            )
             .unwrap();
         let new_tree = observation
-            .walk_verified_tree(pair.head_tree, TreePaths::ChangedFiles)
+            .walk_verified_tree(
+                pair.head_tree,
+                TreePaths::ChangedFiles,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            )
             .unwrap();
         let (mut changes, _table) =
             super::reserve_table(old_tree.files() + new_tree.files(), &mut observation.work)

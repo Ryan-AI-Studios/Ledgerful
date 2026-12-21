@@ -66,7 +66,7 @@ mod platform {
         },
     };
     use crate::change_evidence::{
-        baseline_discovery, buffer::Reservation, inventory::InventoryLimits,
+        baseline_discovery, buffer::Reservation, git::TreeDecodePolicy, inventory::InventoryLimits,
     };
     use crate::commands::baseline::{
         FileEdgeSet, canonical_set_json, compare_edge_sets,
@@ -131,10 +131,18 @@ mod platform {
             .observe_commit_pair(head, base)
             .map_err(|_| reason("pair-unavailable"))?;
         owner
-            .visit_tree(commits.parent_tree, |_| Ok(()))
+            .visit_tree(
+                commits.parent_tree,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+                |_| Ok(()),
+            )
             .map_err(|_| reason("pair-unavailable"))?;
         owner
-            .visit_tree(commits.head_tree, |_| Ok(()))
+            .visit_tree(
+                commits.head_tree,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+                |_| Ok(()),
+            )
             .map_err(|_| reason("pair-unavailable"))?;
         let head_text = head.to_string();
         let base_text = base.to_string();

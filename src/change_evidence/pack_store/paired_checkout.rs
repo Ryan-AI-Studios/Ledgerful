@@ -1,7 +1,7 @@
 //! Compare two independent native checkout observations on one request budget.
 #[cfg(any(windows, target_os = "linux"))]
 use super::super::baseline_discovery::{self, RetainedDiscovery};
-use super::super::git::{ObservedRefs, resolve_paired_head};
+use super::super::git::{ObservedRefs, TreeDecodePolicy, resolve_paired_head};
 use super::super::tracked_attributes::ObservedTrackedAttributes;
 use super::capture_budget::CapturePhase;
 use super::index_inputs::MatchedIndexInputs;
@@ -234,7 +234,11 @@ impl RevisionRequirement for ExactPair {
         // bounded existing tree decoder in each independent pass.
         checked(
             CheckoutInput::ParentTree,
-            observation.visit_tree(commits.parent_tree, |_| Ok(())),
+            observation.visit_tree(
+                commits.parent_tree,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+                |_| Ok(()),
+            ),
         )?;
         Ok(commits)
     }

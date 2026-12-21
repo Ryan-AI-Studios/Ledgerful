@@ -1,18 +1,22 @@
 //! Bounded worklist and path lookup for one tree-to-staged comparison.
 use super::buffer::{Reservation, ReservedBytes};
+use super::git::TreeDecodePolicy;
+use super::opaque::{
+    OpaqueKind, TreeEntryClass, classify_mode, safe_opaque_component, validate_opaque_path,
+};
 use super::pack::Work;
 use gix::ObjectId;
 use gix::index::entry::Mode;
-use gix::objs::tree::{EntryKind, EntryRef};
+use gix::objs::tree::EntryRef;
 use gix::validate::path::{component, component::Options};
 use std::cmp::Ordering;
 use std::mem::size_of;
 
-type TreeIndexResult<T> = Result<T, &'static str>;
+pub(super) type TreeIndexResult<T> = Result<T, &'static str>;
 const MAX_NODES: usize = 4_096;
 const MAX_DEPTH: usize = 32;
-const MAX_PATH_BYTES: usize = 4_094;
-const MAX_COMPONENT_BYTES: usize = 255;
+pub(super) const MAX_PATH_BYTES: usize = 4_094;
+pub(super) const MAX_COMPONENT_BYTES: usize = 255;
 
 pub(crate) fn is_evidence_path(path: &str) -> bool {
     !path.is_empty()
@@ -35,7 +39,7 @@ fn is_evidence_component(name: &[u8]) -> bool {
 struct WalkEntry<'a> {
     path: ReservedBytes<'a>,
     depth: usize,
-    kind: EntryKind,
+    class: TreeEntryClass,
     id: ObjectId,
     checkout_ambiguous: bool,
 }
@@ -59,8 +63,10 @@ pub(super) struct TreeIndexWalk<'a> {
     entries: Vec<WalkEntry<'a>>,
     by_path: Vec<usize>,
     files: usize,
+    opaque: usize,
     limit: usize,
     paths: TreePaths,
+    decode: TreeDecodePolicy,
     unsupported_checkout_path: bool,
     _tables: Reservation<'a>,
 }
@@ -74,15 +80,31 @@ pub(super) enum TreePaths {
 pub(super) enum ExpectedEntry {
     Directory,
     File,
+    Link,
+    Gitlink,
+}
+
+pub(super) enum OrderedEntry<'tree> {
+    File(TreeFile<'tree>),
+    Opaque {
+        path: &'tree [u8],
+        kind: OpaqueKind,
+        id: ObjectId,
+    },
 }
 
 impl<'a> TreeIndexWalk<'a> {
-    pub(super) fn new(paths: TreePaths, work: &mut Work<'a>) -> TreeIndexResult<Self> {
-        Self::with_limit(paths, MAX_NODES, work)
+    pub(super) fn new(
+        paths: TreePaths,
+        decode: TreeDecodePolicy,
+        work: &mut Work<'a>,
+    ) -> TreeIndexResult<Self> {
+        Self::with_limit(paths, decode, MAX_NODES, work)
     }
 
     pub(super) fn with_limit(
         paths: TreePaths,
+        decode: TreeDecodePolicy,
         limit: usize,
         work: &mut Work<'a>,
     ) -> TreeIndexResult<Self> {
@@ -99,8 +121,10 @@ impl<'a> TreeIndexWalk<'a> {
             entries,
             by_path,
             files: 0,
+            opaque: 0,
             limit,
             paths,
+            decode,
             unsupported_checkout_path: false,
             _tables: tables,
         })
@@ -110,12 +134,54 @@ impl<'a> TreeIndexWalk<'a> {
         self.files
     }
 
+    pub(super) fn opaque_count(&self) -> usize {
+        self.opaque
+    }
+
+    pub(super) fn has_opaque(&self) -> bool {
+        self.opaque != 0
+    }
+
     pub(super) fn has_unsupported_checkout_path(&self) -> bool {
         self.unsupported_checkout_path
     }
 
+    pub(super) fn has_ambiguous_special_entries(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.class.is_opaque() && entry.checkout_ambiguous)
+    }
+
+    pub(super) fn opaque_entries(
+        &self,
+    ) -> impl Iterator<Item = (&[u8], OpaqueKind, ObjectId)> + '_ {
+        self.entries.iter().filter_map(|entry| {
+            entry
+                .class
+                .opaque_kind()
+                .map(|kind| (entry.path.as_ref(), kind, entry.id))
+        })
+    }
+
+    pub(super) fn opaque_kind(&self, path: &[u8]) -> Option<OpaqueKind> {
+        self.entries
+            .iter()
+            .find(|entry| entry.path.as_ref() == path)
+            .and_then(|entry| entry.class.opaque_kind())
+    }
+
+    pub(super) fn has_opaque_descendant(&self, directory: &[u8]) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.class.is_opaque()
+                && (directory.is_empty()
+                    || (entry.path.len() > directory.len()
+                        && entry.path.starts_with(directory)
+                        && entry.path.get(directory.len()) == Some(&b'/')))
+        })
+    }
+
     pub(super) fn directory_count(&self) -> usize {
-        self.entries.len() - self.files
+        self.entries.len() - self.files - self.opaque
     }
 
     pub(super) fn expected_entry(
@@ -131,10 +197,11 @@ impl<'a> TreeIndexWalk<'a> {
         if entry.path.as_ref() != path {
             return Err("inventory-tracked-alias");
         }
-        Ok(Some(if entry.kind == EntryKind::Tree {
-            ExpectedEntry::Directory
-        } else {
-            ExpectedEntry::File
+        Ok(Some(match entry.class {
+            TreeEntryClass::Directory => ExpectedEntry::Directory,
+            TreeEntryClass::File | TreeEntryClass::Executable => ExpectedEntry::File,
+            TreeEntryClass::Link => ExpectedEntry::Link,
+            TreeEntryClass::Gitlink => ExpectedEntry::Gitlink,
         }))
     }
 
@@ -180,19 +247,19 @@ impl<'a> TreeIndexWalk<'a> {
         work.charge(self.entries.len())?;
         Ok(self.by_path.iter().filter_map(|&index| {
             let entry = &self.entries[index];
-            (entry.kind == EntryKind::Tree).then_some(entry.path.as_ref())
+            entry.class.is_directory().then_some(entry.path.as_ref())
         }))
     }
 
     pub(super) fn tracked_files(&self) -> impl Iterator<Item = (&[u8], ObjectId, bool)> {
         self.entries
             .iter()
-            .filter(|entry| entry.kind != EntryKind::Tree)
+            .filter(|entry| entry.class.is_file())
             .map(|entry| {
                 (
                     entry.path.as_ref(),
                     entry.id,
-                    entry.kind == EntryKind::BlobExecutable,
+                    entry.class == TreeEntryClass::Executable,
                 )
             })
     }
@@ -204,12 +271,36 @@ impl<'a> TreeIndexWalk<'a> {
         work.charge(self.by_path.len())?;
         Ok(self.by_path.iter().filter_map(|&index| {
             let entry = &self.entries[index];
-            (entry.kind != EntryKind::Tree).then_some(TreeFile {
+            entry.class.is_file().then_some(TreeFile {
                 path: entry.path.as_ref(),
                 id: entry.id,
-                executable: entry.kind == EntryKind::BlobExecutable,
+                executable: entry.class == TreeEntryClass::Executable,
                 checkout_ambiguous: entry.checkout_ambiguous,
             })
+        }))
+    }
+
+    pub(super) fn diff_entries_in_path_order<'tree>(
+        &'tree self,
+        work: &mut Work<'a>,
+    ) -> TreeIndexResult<impl Iterator<Item = OrderedEntry<'tree>> + use<'a, 'tree>> {
+        work.charge(self.by_path.len())?;
+        Ok(self.by_path.iter().filter_map(|&index| {
+            let entry = &self.entries[index];
+            if entry.class.is_file() {
+                Some(OrderedEntry::File(TreeFile {
+                    path: entry.path.as_ref(),
+                    id: entry.id,
+                    executable: entry.class == TreeEntryClass::Executable,
+                    checkout_ambiguous: entry.checkout_ambiguous,
+                }))
+            } else {
+                entry.class.opaque_kind().map(|kind| OrderedEntry::Opaque {
+                    path: entry.path.as_ref(),
+                    kind,
+                    id: entry.id,
+                })
+            }
         }))
     }
 
@@ -219,6 +310,7 @@ impl<'a> TreeIndexWalk<'a> {
         entry: EntryRef<'_>,
         work: &mut Work<'a>,
     ) -> TreeIndexResult<()> {
+        let class = classify_mode(entry.mode)?;
         let prefix = parent.map_or(&[][..], |tree| tree.path.as_ref());
         let depth = parent.map_or(1, |tree| tree.depth + 1);
         if self.entries.len() == self.limit {
@@ -228,22 +320,46 @@ impl<'a> TreeIndexWalk<'a> {
             return Err("tree-depth-cap");
         }
         let name: &[u8] = entry.filename.as_ref();
-        match self.paths {
-            TreePaths::Strict => {
-                if !is_evidence_component(name) {
-                    return Err("unsupported-tree-path");
-                }
-                if path_len(prefix, name) > MAX_PATH_BYTES {
-                    return Err("tree-path-cap");
-                }
+        if class.is_opaque() {
+            if self.decode == TreeDecodePolicy::OrdinaryOnly {
+                return Err("unsupported-tree-mode");
             }
-            // Raw components never reach a filesystem lookup in the diff. Keep the
-            // hierarchy unambiguous while retaining names that cannot be projected.
-            TreePaths::ChangedFiles if name.contains(&b'/') => return Err("invalid-tree-entry"),
-            TreePaths::ChangedFiles => {
-                work.charge(name.len())?;
-                self.unsupported_checkout_path |=
-                    !is_evidence_component(name) || path_len(prefix, name) > MAX_PATH_BYTES;
+            if !safe_opaque_component(name) {
+                return Err("unsupported-tree-path");
+            }
+            let total = path_len(prefix, name);
+            if total > MAX_PATH_BYTES {
+                return Err("tree-path-cap");
+            }
+            let mut joined = [0u8; MAX_PATH_BYTES];
+            joined[..prefix.len()].copy_from_slice(prefix);
+            let mut at = prefix.len();
+            if !prefix.is_empty() {
+                joined[at] = b'/';
+                at += 1;
+            }
+            joined[at..total].copy_from_slice(name);
+            validate_opaque_path(&joined[..total])?;
+        } else {
+            match self.paths {
+                TreePaths::Strict => {
+                    if !is_evidence_component(name) {
+                        return Err("unsupported-tree-path");
+                    }
+                    if path_len(prefix, name) > MAX_PATH_BYTES {
+                        return Err("tree-path-cap");
+                    }
+                }
+                // Raw components never reach a filesystem lookup in the diff. Keep the
+                // hierarchy unambiguous while retaining names that cannot be projected.
+                TreePaths::ChangedFiles if name.contains(&b'/') => {
+                    return Err("invalid-tree-entry");
+                }
+                TreePaths::ChangedFiles => {
+                    work.charge(name.len())?;
+                    self.unsupported_checkout_path |=
+                        !is_evidence_component(name) || path_len(prefix, name) > MAX_PATH_BYTES;
+                }
             }
         }
         let path = copy_path(prefix, name, work)?;
@@ -255,6 +371,7 @@ impl<'a> TreeIndexWalk<'a> {
         .err()
         .ok_or("tree-path-alias")?;
         if matches!(self.paths, TreePaths::ChangedFiles) {
+            let mut ordinary_ambiguous = !class.is_opaque() && checkout_ambiguous;
             // A directory's siblings are all discovered before its children, so
             // descendants inherit any ambiguity already found for their parent.
             for neighbor in [slot.checked_sub(1), Some(slot)].into_iter().flatten() {
@@ -264,19 +381,22 @@ impl<'a> TreeIndexWalk<'a> {
                     if folded_cmp(other.path.as_ref(), path.as_ref()).is_eq() {
                         other.checkout_ambiguous = true;
                         checkout_ambiguous = true;
+                        if !class.is_opaque() || !other.class.is_opaque() {
+                            ordinary_ambiguous = true;
+                        }
                     }
                 }
             }
-            self.unsupported_checkout_path |= checkout_ambiguous;
+            self.unsupported_checkout_path |= ordinary_ambiguous;
         }
         work.charge((self.by_path.len() - slot) * size_of::<usize>())?;
-        let kind = entry.mode.kind();
-        self.files += usize::from(kind != EntryKind::Tree);
+        self.files += usize::from(class.is_file());
+        self.opaque += usize::from(class.is_opaque());
         self.by_path.insert(slot, self.entries.len());
         self.entries.push(WalkEntry {
             path,
             depth,
-            kind,
+            class,
             id: entry.oid.to_owned(),
             checkout_ambiguous,
         });
@@ -291,7 +411,7 @@ impl<'a> TreeIndexWalk<'a> {
         while let Some(entry) = self.entries.get(*cursor) {
             *cursor += 1;
             work.charge(1)?;
-            if entry.kind == EntryKind::Tree {
+            if entry.class.is_directory() {
                 let path = copy_path(&[], entry.path.as_ref(), work)?;
                 return Ok(Some(PendingTree {
                     path,
@@ -315,13 +435,61 @@ impl<'a> TreeIndexWalk<'a> {
             .find_path(path, work)?
             .map_err(|_| "staged-tree-mismatch")?;
         let entry = &self.entries[self.by_path[slot]];
-        let expected_mode = match entry.kind {
-            EntryKind::Blob => Mode::FILE,
-            EntryKind::BlobExecutable => Mode::FILE_EXECUTABLE,
+        let expected_mode = match entry.class {
+            TreeEntryClass::File => Mode::FILE,
+            TreeEntryClass::Executable => Mode::FILE_EXECUTABLE,
             _ => return Err("staged-tree-mismatch"),
         };
         work.charge(path.len())?;
         if entry.path.as_ref() != path || entry.id != id || expected_mode != mode {
+            return Err("staged-tree-mismatch");
+        }
+        Ok(())
+    }
+
+    pub(super) fn compare_special(
+        &self,
+        path: &[u8],
+        kind: OpaqueKind,
+        id: ObjectId,
+        work: &mut Work<'a>,
+    ) -> TreeIndexResult<()> {
+        let slot = self
+            .find_path(path, work)?
+            .map_err(|_| "staged-tree-mismatch")?;
+        let entry = &self.entries[self.by_path[slot]];
+        work.charge(path.len())?;
+        if entry.path.as_ref() != path || entry.class.opaque_kind() != Some(kind) || entry.id != id
+        {
+            return Err("staged-tree-mismatch");
+        }
+        Ok(())
+    }
+
+    pub(super) fn compare_staged_entry(
+        &self,
+        path: &[u8],
+        mode: Mode,
+        id: ObjectId,
+        work: &mut Work<'a>,
+    ) -> TreeIndexResult<()> {
+        let expected = if mode == Mode::FILE {
+            TreeEntryClass::File
+        } else if mode == Mode::FILE_EXECUTABLE {
+            TreeEntryClass::Executable
+        } else if mode == Mode::SYMLINK {
+            TreeEntryClass::Link
+        } else if mode == Mode::COMMIT {
+            TreeEntryClass::Gitlink
+        } else {
+            return Err("staged-tree-mismatch");
+        };
+        let slot = self
+            .find_path(path, work)?
+            .map_err(|_| "staged-tree-mismatch")?;
+        let entry = &self.entries[self.by_path[slot]];
+        work.charge(path.len())?;
+        if entry.path.as_ref() != path || entry.class != expected || entry.id != id {
             return Err("staged-tree-mismatch");
         }
         Ok(())
@@ -337,15 +505,13 @@ impl<'a> TreeIndexWalk<'a> {
         };
         let entry = &self.entries[self.by_path[slot]];
         work.charge(path.len())?;
-        if entry.path.as_ref() != path
-            || !matches!(entry.kind, EntryKind::Blob | EntryKind::BlobExecutable)
-        {
+        if entry.path.as_ref() != path || !entry.class.is_file() {
             return Ok(None);
         }
         Ok(Some(TreeFile {
             path: entry.path.as_ref(),
             id: entry.id,
-            executable: entry.kind == EntryKind::BlobExecutable,
+            executable: entry.class == TreeEntryClass::Executable,
             checkout_ambiguous: entry.checkout_ambiguous,
         }))
     }
@@ -411,4 +577,287 @@ pub(super) fn copy_path<'a>(
 
 fn path_len(prefix: &[u8], name: &[u8]) -> usize {
     prefix.len() + name.len() + usize::from(!prefix.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::change_evidence::buffer::MemoryBudget;
+    use crate::change_evidence::decode::{DecodeError, decode_index};
+    use gix::bstr::ByteSlice;
+    use gix::hash::Kind::Sha1;
+    use gix::objs::tree::{EntryKind, EntryMode};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    fn test_oid() -> ObjectId {
+        ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap()
+    }
+
+    fn push_result(
+        paths: TreePaths,
+        decode: TreeDecodePolicy,
+        mode: EntryMode,
+        name: &[u8],
+    ) -> (Result<(), &'static str>, bool, bool, usize, usize) {
+        let interrupted = AtomicBool::new(false);
+        let memory = MemoryBudget::new(1024 * 1024);
+        let mut work = Work::new(
+            Instant::now() + Duration::from_secs(30),
+            &interrupted,
+            1_000_000,
+            &memory,
+        );
+        let mut walk = TreeIndexWalk::new(paths, decode, &mut work).unwrap();
+        let id = test_oid();
+        let entry = EntryRef {
+            mode,
+            filename: name.as_bstr(),
+            oid: &id,
+        };
+        let result = walk.push(None, entry, &mut work);
+        (
+            result,
+            walk.has_unsupported_checkout_path(),
+            walk.has_opaque(),
+            walk.files(),
+            walk.opaque_count(),
+        )
+    }
+
+    fn push_special_name(
+        paths: TreePaths,
+        decode: TreeDecodePolicy,
+        name: &[u8],
+    ) -> Result<(), &'static str> {
+        push_result(paths, decode, EntryMode::from(EntryKind::Link), name).0
+    }
+
+    fn index_with_link(path: &[u8]) -> Vec<u8> {
+        let mut index = b"DIRC".to_vec();
+        index.extend_from_slice(&2u32.to_be_bytes());
+        index.extend_from_slice(&1u32.to_be_bytes());
+        let mut fixed = [0u8; 62];
+        fixed[24..28].copy_from_slice(&0o120000u32.to_be_bytes());
+        fixed[60..62].copy_from_slice(&(path.len().min(0x0fff) as u16).to_be_bytes());
+        index.extend_from_slice(&fixed);
+        index.extend_from_slice(path);
+        index.push(0);
+        let used = index.len() - 12;
+        let padding = (8 - used % 8) % 8;
+        index.resize(index.len() + padding, 0);
+        let mut hasher = gix::hash::hasher(Sha1);
+        hasher.update(&index);
+        let checksum = hasher.try_finalize().unwrap();
+        index.extend_from_slice(checksum.as_bytes());
+        index
+    }
+
+    #[test]
+    fn strict_and_proposal_walks_have_explicit_special_policy() {
+        let (result, unsupported, has_opaque, files, opaque) = push_result(
+            TreePaths::Strict,
+            TreeDecodePolicy::OrdinaryAndSpecial,
+            EntryMode::from(EntryKind::Link),
+            b"link with space",
+        );
+        assert_eq!(result, Ok(()));
+        assert!(!unsupported);
+        assert!(has_opaque);
+        assert_eq!((files, opaque), (0, 1));
+
+        let (result, _, _, _, _) = push_result(
+            TreePaths::ChangedFiles,
+            TreeDecodePolicy::OrdinaryOnly,
+            EntryMode::from(EntryKind::Commit),
+            b"module",
+        );
+        assert_eq!(result, Err("unsupported-tree-mode"));
+
+        let overlong = vec![b'a'; 256];
+        for name in [
+            b"bad\\name".as_slice(),
+            b"bad\0name".as_slice(),
+            overlong.as_slice(),
+        ] {
+            let (result, unsupported, has_opaque, files, opaque) = push_result(
+                TreePaths::ChangedFiles,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+                EntryMode::from(EntryKind::Link),
+                name,
+            );
+            assert_eq!(result, Err("unsupported-tree-path"));
+            assert!(!unsupported);
+            assert!(!has_opaque);
+            assert_eq!((files, opaque), (0, 0));
+        }
+        let (result, unsupported, has_opaque, _, _) = push_result(
+            TreePaths::ChangedFiles,
+            TreeDecodePolicy::OrdinaryAndSpecial,
+            EntryMode::from(EntryKind::Commit),
+            b"module",
+        );
+        assert_eq!(result, Ok(()));
+        assert!(!unsupported);
+        assert!(has_opaque);
+    }
+
+    #[test]
+    fn special_walk_keeps_opaque_entries_out_of_file_iterators_and_diffs() {
+        let interrupted = AtomicBool::new(false);
+        let memory = MemoryBudget::new(1024 * 1024);
+        let mut work = Work::new(
+            Instant::now() + Duration::from_secs(30),
+            &interrupted,
+            1_000_000,
+            &memory,
+        );
+        let mut walk = TreeIndexWalk::new(
+            TreePaths::Strict,
+            TreeDecodePolicy::OrdinaryAndSpecial,
+            &mut work,
+        )
+        .unwrap();
+        let id = test_oid();
+        for (mode, name) in [
+            (EntryKind::Blob, b"file".as_slice()),
+            (EntryKind::Link, b"link".as_slice()),
+            (EntryKind::Commit, b"module".as_slice()),
+        ] {
+            let entry = EntryRef {
+                mode: EntryMode::from(mode),
+                filename: name.as_bstr(),
+                oid: &id,
+            };
+            walk.push(None, entry, &mut work).unwrap();
+        }
+        assert_eq!(walk.files(), 1);
+        assert_eq!(walk.opaque_count(), 2);
+        assert_eq!(walk.directory_count(), 0);
+        assert!(walk.has_opaque());
+        assert_eq!(walk.tracked_files().count(), 1);
+        assert_eq!(walk.files_in_path_order(&mut work).unwrap().count(), 1);
+        assert!(walk.exact_file(b"link", &mut work).unwrap().is_none());
+        assert_eq!(walk.opaque_kind(b"link"), Some(OpaqueKind::Link));
+        assert_eq!(walk.opaque_kind(b"module"), Some(OpaqueKind::Gitlink));
+        assert!(walk.has_opaque_descendant(b""));
+        let entries: Vec<_> = walk
+            .diff_entries_in_path_order(&mut work)
+            .unwrap()
+            .collect();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(&entries[0], OrderedEntry::File(_)));
+        assert!(matches!(
+            &entries[1],
+            OrderedEntry::Opaque {
+                kind: OpaqueKind::Link,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &entries[2],
+            OrderedEntry::Opaque {
+                kind: OpaqueKind::Gitlink,
+                ..
+            }
+        ));
+        let mut cursor = 0;
+        assert!(walk.next_tree(&mut cursor, &mut work).unwrap().is_none());
+        let collected =
+            crate::change_evidence::opaque::OpaqueEntries::from_walk(&walk, &mut work).unwrap();
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected.exact_kind(b"link"), Some(OpaqueKind::Link));
+        assert_eq!(collected.exact_kind(b"module"), Some(OpaqueKind::Gitlink));
+        assert_eq!(
+            walk.compare_special(b"link", OpaqueKind::Link, id, &mut work),
+            Ok(())
+        );
+        assert_eq!(
+            walk.compare_staged_entry(b"link", Mode::SYMLINK, id, &mut work),
+            Ok(())
+        );
+        assert_eq!(
+            walk.compare_staged_entry(b"link", Mode::FILE, id, &mut work),
+            Err("staged-tree-mismatch")
+        );
+        assert_eq!(
+            walk.compare_staged_entry(b"module", Mode::COMMIT, id, &mut work),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn special_path_validation_identical_in_strict_changed_files_and_staged_index_walks() {
+        let overlong_component = vec![b'a'; 256];
+        let non_utf8: &[u8] = &[0xff];
+        for path in [
+            b".".as_slice(),
+            b"..".as_slice(),
+            b"bad\\name".as_slice(),
+            b".ledgerful/config.toml".as_slice(),
+            overlong_component.as_slice(),
+            non_utf8,
+        ] {
+            assert_eq!(
+                push_special_name(
+                    TreePaths::Strict,
+                    TreeDecodePolicy::OrdinaryAndSpecial,
+                    path
+                ),
+                Err("unsupported-tree-path"),
+                "path={path:?}"
+            );
+            assert_eq!(
+                push_special_name(
+                    TreePaths::ChangedFiles,
+                    TreeDecodePolicy::OrdinaryAndSpecial,
+                    path
+                ),
+                Err("unsupported-tree-path"),
+                "path={path:?}"
+            );
+            let index = index_with_link(path);
+            assert!(matches!(
+                decode_index(&index, 4096, 10),
+                Err(DecodeError::IndexUnsupported)
+            ));
+        }
+
+        for paths in [TreePaths::Strict, TreePaths::ChangedFiles] {
+            let interrupted = AtomicBool::new(false);
+            let memory = MemoryBudget::new(1024 * 1024);
+            let mut work = Work::new(
+                Instant::now() + Duration::from_secs(30),
+                &interrupted,
+                1_000_000,
+                &memory,
+            );
+            let mut walk =
+                TreeIndexWalk::new(paths, TreeDecodePolicy::OrdinaryAndSpecial, &mut work).unwrap();
+            let prefix = copy_path(&[], &vec![b'a'; MAX_PATH_BYTES], &mut work).unwrap();
+            let parent = PendingTree {
+                path: prefix,
+                depth: 1,
+                id: test_oid(),
+                checkout_ambiguous: false,
+            };
+            let id = test_oid();
+            let entry = EntryRef {
+                mode: EntryMode::from(EntryKind::Link),
+                filename: b"x".as_bstr(),
+                oid: &id,
+            };
+            assert_eq!(
+                walk.push(Some(&parent), entry, &mut work),
+                Err("tree-path-cap")
+            );
+            assert!(!walk.has_unsupported_checkout_path());
+        }
+        let long_path = vec![b'a'; MAX_PATH_BYTES + 1];
+        let index = index_with_link(&long_path);
+        assert!(matches!(
+            decode_index(&index, 2 * MAX_PATH_BYTES, 10),
+            Err(DecodeError::IndexUnsupported)
+        ));
+    }
 }

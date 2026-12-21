@@ -1,6 +1,6 @@
 //! Exact path changes between two admitted immutable Git trees.
 use super::super::contained::ReadBudget;
-use super::super::git::read_loose;
+use super::super::git::{TreeDecodePolicy, read_loose};
 use super::super::tree_index::{
     TreeFile, TreeIndexWalk, TreePaths, copy_path, diff_path_cmp, is_evidence_path,
 };
@@ -160,11 +160,19 @@ impl<'a> Observation<'a> {
         )?;
         let old = checked(
             ChangedFileInput::ParentTree,
-            self.walk_verified_tree(pair.parent_tree, TreePaths::ChangedFiles),
+            self.walk_verified_tree(
+                pair.parent_tree,
+                TreePaths::ChangedFiles,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            ),
         )?;
         let new = checked(
             ChangedFileInput::HeadTree,
-            self.walk_verified_tree(pair.head_tree, TreePaths::ChangedFiles),
+            self.walk_verified_tree(
+                pair.head_tree,
+                TreePaths::ChangedFiles,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            ),
         )?;
         let (mut changes, _table) =
             work_result(reserve_table(old.files() + new.files(), &mut self.work))?;

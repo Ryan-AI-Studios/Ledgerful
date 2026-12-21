@@ -26,6 +26,7 @@ mod inventory_transcript;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod native_heap;
 mod nested_ignore;
+mod opaque;
 pub(crate) mod pack;
 pub(crate) mod pack_store;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
