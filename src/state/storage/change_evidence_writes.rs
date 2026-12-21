@@ -331,10 +331,11 @@ pub(crate) fn commit_attestation_guarded(
     if &baseline.set != reproduced || generation.head_hash.as_deref() != Some(key.base) {
         return Err(E::BaselineInvalid);
     }
-    if let AttestationEvidence::Opaque { base, .. } = &evidence
-        && base.to_string() != key.base
-    {
-        return Err(E::InvalidInput);
+    if let AttestationEvidence::Opaque { base, .. } = &evidence {
+        let base = base.to_string();
+        if base != key.base {
+            return Err(E::InvalidInput);
+        }
     }
     let (version, input_identity_json, digest) =
         encode_attestation(baseline, &evidence).map_err(WriteError::from)?;

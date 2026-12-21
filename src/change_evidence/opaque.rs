@@ -138,7 +138,7 @@ pub(crate) struct OpaqueEntries {
 }
 
 impl OpaqueEntries {
-    pub(crate) fn from_walk(walk: &TreeIndexWalk<'_>, work: &mut Work<'_>) -> PackResult<Self> {
+    pub(super) fn from_walk(walk: &TreeIndexWalk<'_>, work: &mut Work<'_>) -> PackResult<Self> {
         let count = walk.opaque_count();
         let mut path_bytes = 0usize;
         for (path, _, _) in walk.opaque_entries() {

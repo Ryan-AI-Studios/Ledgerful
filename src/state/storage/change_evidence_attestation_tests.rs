@@ -7,6 +7,8 @@ use crate::commands::baseline::{
     BaselineIdentity, BaselineScope, EdgeCoverage, FileEdgeSet, InputCompleteness,
     canonical_set_json,
 };
+#[cfg(any(windows, target_os = "linux"))]
+use crate::state::layout::Layout;
 use crate::state::migrations::{get_migrations, get_migrations_count};
 use crate::state::storage::baselines::compute_payload_digest;
 use crate::state::storage::change_evidence::writes::prepared::{
@@ -209,7 +211,7 @@ fn commit_wrapper(
     )
 }
 
-fn expectation(
+fn build_expectation(
     conn: &mut Connection,
     scope: Uuid,
     key: ExactPreparedKey<'_>,
@@ -650,7 +652,7 @@ fn opaque_attestation_rejects_corrupt_swapped_oversized_and_unrecognized_rows() 
             BASE,
             baseline_b.digest(),
             oversized,
-            "blake3:".to_string() + &"0".repeat(64),
+            format!("blake3:{}", "0".repeat(64)),
             TIME
         ],
     )
@@ -856,7 +858,12 @@ fn v1_and_v2_expectations_never_upgrade_or_downgrade() {
     ));
     assert_eq!(
         attestation_row(&conn, "opaque"),
-        (2, v2_input.clone(), v2_stored_digest, v2_observed.clone())
+        (
+            2,
+            v2_input.clone(),
+            v2_stored_digest.clone(),
+            v2_observed.clone()
+        )
     );
     let repeated_v2 =
         commit_guarded(&mut conn, scope, &v2_key, &v2_baseline, LATER, evidence).unwrap();
@@ -896,6 +903,7 @@ fn registered_schema_allows_one_version_per_key_without_migration() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
+    drop(statement);
     let version_column = columns
         .iter()
         .find(|column| column.0 == "attestation_version")
@@ -1149,7 +1157,7 @@ fn prepared_write_requires_matching_v2_attestation() {
     let key = prepared_key("prepared", &digest);
     commit_guarded(&mut conn, scope, &key, &baseline, FIRST, evidence).unwrap();
     let body = prepared_body(&key);
-    let expectation = expectation(
+    let expectation = build_expectation(
         &mut conn,
         scope,
         prepared_key("prepared", &digest),
@@ -1166,7 +1174,7 @@ fn prepared_write_requires_matching_v2_attestation() {
     let key = prepared_key("wrapper", &digest);
     commit_guarded(&mut conn, scope, &key, &baseline, FIRST, evidence).unwrap();
     let body = prepared_body(&key);
-    let expectation = expectation(
+    let expectation = build_expectation(
         &mut conn,
         scope,
         prepared_key("wrapper", &digest),
@@ -1189,7 +1197,7 @@ fn prepared_write_requires_matching_v2_attestation() {
     let baseline = read_verified(&conn, "missing");
     let key = prepared_key("missing", &digest);
     let body = prepared_body(&key);
-    let expectation = expectation(
+    let expectation = build_expectation(
         &mut conn,
         scope,
         prepared_key("missing", &digest),
@@ -1207,7 +1215,7 @@ fn prepared_write_requires_matching_v2_attestation() {
     let key = prepared_key("v1", &digest);
     commit_guarded(&mut conn, scope, &key, &baseline, FIRST, ordinary()).unwrap();
     let body = prepared_body(&key);
-    let expectation = expectation(&mut conn, scope, prepared_key("v1", &digest), &evidence);
+    let expectation = build_expectation(&mut conn, scope, prepared_key("v1", &digest), &evidence);
     assert!(matches!(
         committed_prepared(&mut conn, expectation, &baseline, &generation(BASE), &body),
         Err(WriteError::Corrupt)
@@ -1221,7 +1229,7 @@ fn prepared_write_requires_matching_v2_attestation() {
     commit_guarded(&mut conn, scope, &key, &baseline, FIRST, evidence).unwrap();
     let body = prepared_body(&key);
     let wrong = opaque_at(BASE, OTHER_TREE, 1, [7; 32]);
-    let expectation = expectation(
+    let expectation = build_expectation(
         &mut conn,
         scope,
         prepared_key("wrong-tree", &digest),
@@ -1239,7 +1247,7 @@ fn prepared_write_requires_matching_v2_attestation() {
     let key = prepared_key("v2-ordinary", &digest);
     commit_guarded(&mut conn, scope, &key, &baseline, FIRST, evidence).unwrap();
     let body = prepared_body(&key);
-    let expectation = expectation(
+    let expectation = build_expectation(
         &mut conn,
         scope,
         prepared_key("v2-ordinary", &digest),
