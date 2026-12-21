@@ -60,6 +60,7 @@ mod platform {
             baseline_store::{BaselineCheckout, BaselineStore, LoadError, PreparedInputs},
         },
         changed_files::ChangedFileLimits,
+        is_evidence_budget_failure,
         paired_checkout::{
             CheckoutInput, CheckoutLimits, CheckoutPairError, CheckoutRequest,
             FirstDefaultIndexedHeadPass, HeadCheckoutRequest, observe_prepare_pair,
@@ -453,12 +454,34 @@ mod platform {
     }
 
     fn evidence_reason(reason_code: &'static str) -> Vec<String> {
-        match reason_code {
-            "deadline" | "interrupted" | "work-cap" | "memory-cap" | "read-budget"
-            | "aggregate-cap" | "pack-read-cap" | "allocation" | "allocation-cap" => {
-                reason("capture-budget")
-            }
-            _ => reason("pair-unavailable"),
+        if is_evidence_budget_failure(reason_code) {
+            reason("capture-budget")
+        } else {
+            reason("pair-unavailable")
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn evidence_reason_separates_request_budgets_from_tree_limits() {
+        for code in [
+            "deadline",
+            "interrupted",
+            "work-cap",
+            "memory-cap",
+            "pack-read-cap",
+        ] {
+            assert_eq!(evidence_reason(code), ["capture-budget"], "{code}");
+        }
+        for code in [
+            "tree-path-cap",
+            "tree-depth-cap",
+            "tree-walk-entry-cap",
+            "tree-path-alias",
+            "unsupported-tree-path",
+            "missing-object",
+        ] {
+            assert_eq!(evidence_reason(code), ["pair-unavailable"], "{code}");
         }
     }
 

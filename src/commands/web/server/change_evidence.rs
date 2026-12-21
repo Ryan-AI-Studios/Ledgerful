@@ -7,7 +7,7 @@ use crate::change_evidence::{
     http_worker::{DetachedResponse, WorkerContext, WorkerError},
     opaque::AttestationEvidence,
     pack_store::{
-        Observation,
+        Observation, is_evidence_budget_failure,
         passive_db::{
             PassiveReadError, PassiveSelection, ScopeCause, ScopedExactPair, prove_live_checkout,
         },
@@ -186,30 +186,13 @@ fn scope_error(cause: ScopeCause) -> WorkerError {
 }
 
 /// Map an underivable parent-tree attestation context before any passive
-/// snapshot or SQL lookup. Exhausted budgets are request-budget bounded;
-/// missing, invalid, aliased, unsafe or overlong trees cannot be a known pair.
+/// snapshot or SQL lookup. Exhausted request budgets stay budget failures;
+/// missing, invalid, aliased, unsafe or over-limit trees cannot be a known pair.
 fn attestation_derivation_error(reason: &'static str) -> PassiveReadError {
-    match reason {
-        "deadline"
-        | "interrupted"
-        | "work-cap"
-        | "memory-cap"
-        | "read-budget"
-        | "aggregate-cap"
-        | "pack-read-cap"
-        | "allocation"
-        | "allocation-cap"
-        | "tree-walk-entry-cap"
-        | "tree-depth-cap"
-        | "tree-path-cap"
-        | "tree-byte-cap"
-        | "tree-entry-cap"
-        | "declared-size-cap"
-        | "stored-bytes-cap"
-        | "pack-cap"
-        | "index-entry-cap"
-        | "opaque-entry-cap" => PassiveReadError::RequestBudget,
-        _ => PassiveReadError::PairNotFound,
+    if is_evidence_budget_failure(reason) {
+        PassiveReadError::RequestBudget
+    } else {
+        PassiveReadError::PairNotFound
     }
 }
 
@@ -870,6 +853,41 @@ mod tests {
 
     const QUERY: &str = "repoScope=4826be00-5419-4a5a-9b51-27c0383dad03&head=0123456789abcdef0123456789abcdef01234567&base=abcdef0123456789abcdef0123456789abcdef01";
     const TOKEN: &str = "evidence-router-test";
+
+    #[test]
+    fn attestation_derivation_errors_separate_request_budgets_from_tree_limits() {
+        for code in [
+            "deadline",
+            "interrupted",
+            "work-cap",
+            "memory-cap",
+            "pack-read-cap",
+        ] {
+            assert!(
+                matches!(
+                    attestation_derivation_error(code),
+                    PassiveReadError::RequestBudget
+                ),
+                "{code}"
+            );
+        }
+        for code in [
+            "tree-path-cap",
+            "tree-depth-cap",
+            "tree-walk-entry-cap",
+            "tree-path-alias",
+            "unsupported-tree-path",
+            "missing-object",
+        ] {
+            assert!(
+                matches!(
+                    attestation_derivation_error(code),
+                    PassiveReadError::PairNotFound
+                ),
+                "{code}"
+            );
+        }
+    }
 
     fn app(disabled: bool, restricted: bool) -> Router {
         let mut state = AppState::new(

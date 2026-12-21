@@ -1396,6 +1396,24 @@ fn qualify_layout(layout: &Layout, origin: StateDirOrigin, work: &mut Work<'_>) 
     Ok(())
 }
 
+/// Whether deriving tree evidence stopped because this request ran out of time,
+/// work, memory or read allowance. Every other reason, including a structural
+/// tree cap, is a property of the tree itself and repeats on every attempt.
+pub(crate) fn is_evidence_budget_failure(reason: &str) -> bool {
+    matches!(
+        reason,
+        "deadline"
+            | "interrupted"
+            | "work-cap"
+            | "memory-cap"
+            | "read-budget"
+            | "aggregate-cap"
+            | "pack-read-cap"
+            | "allocation"
+            | "allocation-cap"
+    )
+}
+
 #[cfg(all(test, any(windows, target_os = "linux")))]
 pub(crate) fn reset_baseline_store_open_probe() {
     capture_db::baseline_store::reset_open_probe();
