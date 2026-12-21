@@ -1321,8 +1321,316 @@ mod derivation_fixtures {
         #[cfg(windows)]
         let physical = dunce::canonicalize(dir.path()).expect("canonicalize private fixture");
         #[cfg(not(windows))]
-        let physical = dir.path().to_path_buf();
+        let physical = std::fs::canonicalize(dir.path()).expect("canonicalize private fixture");
         physical
+    }
+
+    pub(super) const FIXTURE_SCOPE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    pub(super) fn observed_scope_guard(
+        root: &Path,
+        head: &str,
+        base: &str,
+    ) -> crate::change_evidence::scope::ScopeGuard {
+        let layout = Layout::new(camino::Utf8Path::from_path(root).expect("utf8 fixture root"));
+        let interrupted = AtomicBool::new(false);
+        let memory = crate::change_evidence::buffer::MemoryBudget::new(4 * 1024 * 1024);
+        let mut observation = Observation::open_scoped(
+            &layout,
+            crate::state::layout::StateDirOrigin::RepositoryLocal,
+            Instant::now() + Duration::from_secs(30),
+            &interrupted,
+            4 * 1024 * 1024,
+            64 * 1024 * 1024,
+            &memory,
+        )
+        .expect("open scoped fixture observation");
+        let pair = observation
+            .observe_scoped_commit_pair(
+                &layout,
+                crate::state::layout::StateDirOrigin::RepositoryLocal,
+                oid(head),
+                oid(base),
+            )
+            .expect("observe fixture commit pair");
+        *pair.guard()
+    }
+
+    pub(super) fn refused_attempt_payload() -> crate::commands::verify::AttemptPayload {
+        use crate::change_evidence::attempt_projection::{
+            AttemptKind, Prediction, Projection, Sample, Scope,
+        };
+        use crate::verify::selection_evidence::{PredictionState, SelectionBasis};
+        let projection = Projection {
+            schema_version: 1,
+            selection_schema_version: 1,
+            attempt_kind: AttemptKind::Refused,
+            scope_requested: Scope::Fast,
+            scope_executed: Scope::Refused,
+            basis: SelectionBasis::Refused,
+            prediction: Prediction {
+                state: PredictionState::NotApplicable,
+                warning_count: 0,
+                impact_freshness: None,
+            },
+            steps: Vec::new(),
+            omissions: vec!["refused-no-commands-run"],
+            limitation_codes: vec!["selection-soundness-not-established"],
+            partial: false,
+            sample: Sample {
+                complete: true,
+                omitted: 0,
+            },
+        };
+        crate::commands::verify::AttemptPayload::from_storage_test_projection(projection)
+    }
+
+    pub(super) fn prepared_fixture_payload() -> (String, String) {
+        let evidence = PreparedEvidence {
+            git: PreparedGit::Partial {
+                files: Vec::new(),
+                total: Some(1),
+                omitted: Some(1),
+                reason_code: Some(GitPartialReason::UnsupportedTreePath),
+            },
+            comparison: PreparedComparison::Unavailable {
+                reason_code: PreparationRefusal::UnsupportedTreePath,
+            },
+            index_marker: None,
+        };
+        let json = serde_json::to_string(&evidence).expect("serialize prepared fixture");
+        let digest = content_digest(&json);
+        (json, digest)
+    }
+
+    #[allow(dead_code, reason = "fields are read by web-gated server tests")]
+    pub(super) struct SeededEvidence {
+        pub(super) scope: Uuid,
+        pub(super) digest: String,
+        pub(super) attempt_id: Uuid,
+    }
+
+    /// Seed one real scope guard, v1 or v2 attestation, prepared row and an
+    /// attempt row for the exact head/base pair.
+    pub(super) fn seed_evidence_database(
+        root: &Path,
+        head: &str,
+        base: &str,
+        name: &str,
+        evidence: &AttestationEvidence,
+    ) -> SeededEvidence {
+        let path = root.join(".ledgerful/state/ledger.db");
+        let mut conn = Connection::open(&path).unwrap();
+        get_migrations().to_latest(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let guard = observed_scope_guard(root, head, base);
+        let scope = Uuid::parse_str(FIXTURE_SCOPE).unwrap();
+        let scope_key = scope.hyphenated().to_string();
+        let existing_scopes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM change_evidence_scopes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        if existing_scopes == 0 {
+            conn.execute(
+                "INSERT INTO change_evidence_scopes(repo_scope,scope_guard,created_at)
+                 VALUES (?1,?2,?3)",
+                params![scope_key, guard.as_bytes().as_slice(), TIME],
+            )
+            .unwrap();
+        } else {
+            let stored: (String, Vec<u8>) = conn
+                .query_row(
+                    "SELECT repo_scope, scope_guard FROM change_evidence_scopes",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(stored.0, scope_key, "fixture reuses one real scope");
+            assert_eq!(stored.1.as_slice(), guard.as_bytes().as_slice());
+        }
+        let identity = identity(base);
+        let digest = insert_baseline_row(&conn, name, &identity);
+        conn.execute(
+            "INSERT INTO change_evidence_names(repo_scope,baseline_name)
+             VALUES (?1,?2)",
+            params![scope_key, name],
+        )
+        .unwrap();
+        let baseline = {
+            let tx = conn.unchecked_transaction().unwrap();
+            let baseline = read_baseline(&tx, guard.as_bytes(), name).unwrap();
+            tx.commit().unwrap();
+            baseline
+        };
+        let (version, input_json, attestation_digest) =
+            encode_attestation(&baseline, evidence).unwrap();
+        conn.execute(
+            "INSERT INTO change_evidence_attestations
+             (repo_scope,base,baseline_name,baseline_digest,attestation_version,
+              input_identity_json,attestation_digest,observed_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                scope_key,
+                base,
+                name,
+                digest,
+                version,
+                input_json,
+                attestation_digest,
+                TIME
+            ],
+        )
+        .unwrap();
+        let (prepared_json, prepared_digest) = prepared_fixture_payload();
+        conn.execute(
+            "INSERT INTO change_evidence_prepared
+             (repo_scope,head,base,baseline_name,baseline_digest,generation,payload_version,
+              payload_json,payload_digest,captured_at)
+             VALUES (?1,?2,?3,?4,?5,1,1,?6,?7,?8)",
+            params![
+                scope_key,
+                head,
+                base,
+                name,
+                digest,
+                prepared_json,
+                prepared_digest,
+                "2020-01-01T00:00:00Z"
+            ],
+        )
+        .unwrap();
+        let attempt_id = Uuid::new_v4();
+        let payload = refused_attempt_payload();
+        conn.execute(
+            "INSERT INTO change_evidence_attempts
+             (repo_scope,attempt_id,head,attempt_kind,originally_bound,run_id,sample_count,
+              payload_version,payload_json,payload_digest,observed_from,observed_to)
+             VALUES (?1,?2,?3,?4,0,NULL,0,?5,?6,?7,?8,?8)",
+            params![
+                scope_key,
+                attempt_id.hyphenated().to_string(),
+                head,
+                payload.kind(),
+                i64::from(payload.version()),
+                payload.json(),
+                payload.digest(),
+                TIME
+            ],
+        )
+        .unwrap();
+        SeededEvidence {
+            scope,
+            digest,
+            attempt_id,
+        }
+    }
+
+    #[cfg(feature = "web")]
+    pub(super) fn run_read_response(
+        layout: Layout,
+        query: crate::change_evidence::http_query::ChangeEvidenceQuery,
+    ) -> Result<
+        crate::change_evidence::http_worker::DetachedResponse,
+        crate::change_evidence::http_worker::WorkerError,
+    > {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let gate = crate::change_evidence::http_worker::WorkerGate::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            gate.try_start(deadline, move |worker| {
+                crate::commands::web::server::read_response_for_test(
+                    query,
+                    &layout,
+                    crate::state::layout::StateDirOrigin::RepositoryLocal,
+                    &worker,
+                )
+            })
+            .unwrap()
+            .wait()
+            .await
+        })
+    }
+
+    #[cfg(feature = "web")]
+    pub(super) fn response_json(
+        result: Result<
+            crate::change_evidence::http_worker::DetachedResponse,
+            crate::change_evidence::http_worker::WorkerError,
+        >,
+    ) -> serde_json::Value {
+        serde_json::from_slice(&result.unwrap().into_bytes()).unwrap()
+    }
+
+    #[cfg(feature = "web")]
+    pub(super) fn assert_restricted_response(
+        body: &serde_json::Value,
+        attempt_id: Uuid,
+        selected: Option<(&str, &str)>,
+    ) {
+        assert_eq!(body["schemaVersion"], 1, "{body}");
+        assert_eq!(body["git"]["status"], "unavailable", "{body}");
+        assert_eq!(body["git"]["reasonCode"], "git-files-unavailable", "{body}");
+        assert_eq!(
+            body["baselineCandidates"]["status"], "unavailable",
+            "{body}"
+        );
+        assert_eq!(
+            body["baselineCandidates"]["reasonCode"], "candidates-unavailable",
+            "{body}"
+        );
+        assert_eq!(body["comparison"]["status"], "unavailable", "{body}");
+        assert_eq!(
+            body["comparison"]["reasonCode"], "live-proof-unavailable",
+            "{body}"
+        );
+        assert_eq!(body["verification"]["status"], "recorded", "{body}");
+        let attempts = body["verification"]["attempts"]
+            .as_array()
+            .expect("verification attempts array");
+        assert_eq!(attempts.len(), 1, "{body}");
+        assert_eq!(
+            attempts[0]["attemptId"],
+            attempt_id.hyphenated().to_string(),
+            "{body}"
+        );
+        assert_eq!(attempts[0]["attemptKind"], "refused", "{body}");
+        assert_eq!(attempts[0]["state"], "refused", "{body}");
+        match selected {
+            Some((name, digest)) => {
+                assert_eq!(body["baselineName"], name, "{body}");
+                assert_eq!(body["baselineDigest"], digest, "{body}");
+            }
+            None => {
+                assert!(body.get("baselineName").is_none(), "{body}");
+                assert!(body.get("baselineDigest").is_none(), "{body}");
+            }
+        }
+    }
+
+    #[cfg(feature = "web")]
+    pub(super) fn assert_zero_forbidden_queries() {
+        let counts = crate::change_evidence::pack_store::passive_db::forbidden_query_probe_counts();
+        assert_eq!(
+            (
+                counts.candidates,
+                counts.selection,
+                counts.prepared,
+                counts.pair_git,
+                counts.recheck,
+            ),
+            (0, 0, 0, 0, 0),
+            "forbidden attestation queries ran on the history-only path"
+        );
+    }
+
+    #[cfg(feature = "web")]
+    pub(super) fn reset_evidence_probes() {
+        crate::change_evidence::pack_store::passive_db::reset_snapshot_probe();
+        crate::change_evidence::pack_store::passive_db::reset_forbidden_query_probe();
     }
 
     pub(super) fn init_repo(root: &Path) {
@@ -1414,44 +1722,9 @@ mod derivation_fixtures {
         .unwrap()
     }
 
-    pub(super) fn seed_v1_database(root: &Path) -> PathBuf {
-        let path = root.join(".ledgerful/state/ledger.db");
-        let mut conn = Connection::open(&path).unwrap();
-        get_migrations().to_latest(&mut conn).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        let identity = identity(BASE);
-        let digest = insert_baseline_row(&conn, "seeded", &identity);
-        let scope = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-        let scope_guard = [9u8; 32];
-        conn.execute(
-            "INSERT INTO change_evidence_scopes(repo_scope,scope_guard,created_at)
-             VALUES (?1,?2,?3)",
-            params![scope, scope_guard.as_slice(), TIME],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO change_evidence_names(repo_scope,baseline_name)
-             VALUES (?1,'seeded')",
-            [scope],
-        )
-        .unwrap();
-        let identity_json = canonical_identity_json(&identity).unwrap();
-        conn.execute(
-            "INSERT INTO change_evidence_attestations
-             (repo_scope,base,baseline_name,baseline_digest,attestation_version,
-              input_identity_json,attestation_digest,observed_at)
-             VALUES (?1,?2,'seeded',?3,1,?4,?5,?6)",
-            params![
-                scope,
-                BASE,
-                digest,
-                identity_json,
-                content_digest(&identity_json),
-                TIME
-            ],
-        )
-        .unwrap();
-        path
+    pub(super) fn seed_v1_database(root: &Path, head: &str, base: &str) -> PathBuf {
+        seed_evidence_database(root, head, base, "seeded", &AttestationEvidence::Ordinary);
+        root.join(".ledgerful/state/ledger.db")
     }
 
     pub(super) fn database_snapshot(path: &Path) -> Vec<String> {
@@ -1491,6 +1764,7 @@ mod derivation_fixtures {
 
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
+#[serial_test::serial(change_evidence_probe)]
 fn prepare_and_server_refuse_before_lookup_when_attestation_context_cannot_be_derived() {
     use derivation_fixtures::*;
 
@@ -1610,13 +1884,22 @@ fn prepare_and_server_refuse_before_lookup_when_attestation_context_cannot_be_de
     let backslash_tree = store_tree(&root, &[entry("120000", b"bad\\name", special_oid())]);
     let ledgerful_tree = store_tree(&root, &[entry("120000", b".ledgerful", special_oid())]);
     let non_utf8_tree = store_tree(&root, &[entry("120000", &[0xff, b'x'], special_oid())]);
+    let special_alias_tree = store_tree(
+        &root,
+        &[
+            entry("120000", b"Docs", special_oid()),
+            entry("100644", b"docs", special_oid()),
+        ],
+    );
     let leaf_name = vec![b'l'; 255];
     let dir_name = vec![b'd'; 255];
     let mut nested = store_tree(&root, &[entry("120000", &leaf_name, special_oid())]);
     for _ in 0..15 {
         nested = store_tree(&root, &[entry("40000", &dir_name, &nested)]);
     }
-    let db_path = seed_v1_database(&root);
+    let seed_base = store_commit(&root, &valid_tree, None, "seed base");
+    let seed_head = store_commit(&root, &valid_tree, Some(&seed_base), "seed head");
+    let db_path = seed_v1_database(&root, &seed_head, &seed_base);
     let before = database_snapshot(&db_path);
     let layout = Layout::new(camino::Utf8Path::from_path(&root).unwrap());
     let malformed_cases = [
@@ -1630,6 +1913,7 @@ fn prepare_and_server_refuse_before_lookup_when_attestation_context_cannot_be_de
         ("backslash", backslash_tree.clone()),
         (".ledgerful", ledgerful_tree.clone()),
         ("non-utf8", non_utf8_tree.clone()),
+        ("special-alias", special_alias_tree.clone()),
     ];
     for (label, parent_tree) in malformed_cases {
         let base = store_commit(&root, &parent_tree, None, "base");
@@ -1656,7 +1940,8 @@ fn prepare_and_server_refuse_before_lookup_when_attestation_context_cannot_be_de
     }
 
     // The HTTP response path derives parent evidence before the first passive
-    // snapshot/read and refuses without any SQL attestation lookup.
+    // snapshot. A non-budget derivation failure reads only scoped attempt
+    // history; the three attestation-dependent sections stay unavailable.
     #[cfg(feature = "web")]
     {
         let dir = tempfile::tempdir().unwrap();
@@ -1669,10 +1954,16 @@ fn prepare_and_server_refuse_before_lookup_when_attestation_context_cannot_be_de
         let base = store_commit(&root, &overlong, None, "base");
         let head = store_commit(&root, &valid_tree, Some(&base), "head");
         point_head(&root, &head);
-        seed_v1_database(&root);
+        let seeded = seed_evidence_database(
+            &root,
+            &head,
+            &base,
+            "seeded",
+            &AttestationEvidence::Ordinary,
+        );
         let layout = Layout::new(camino::Utf8Path::from_path(&root).unwrap());
         let query = crate::change_evidence::http_query::ChangeEvidenceQuery {
-            repo_scope: Uuid::parse_str("4826be00-5419-4a5a-9b51-27c0383dad03").unwrap(),
+            repo_scope: seeded.scope,
             head: oid(&head),
             base: oid(&base),
             baseline_name: None,
@@ -1682,37 +1973,456 @@ fn prepare_and_server_refuse_before_lookup_when_attestation_context_cannot_be_de
             crate::change_evidence::pack_store::passive_db::snapshot_probe_positive_control(),
             1
         );
-        crate::change_evidence::pack_store::passive_db::reset_snapshot_probe();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let result = runtime.block_on(async move {
-            let gate = crate::change_evidence::http_worker::WorkerGate::new();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            gate.try_start(deadline, move |worker| {
-                crate::commands::web::server::read_response_for_test(
-                    query,
-                    &layout,
-                    crate::state::layout::StateDirOrigin::RepositoryLocal,
-                    &worker,
-                )
-            })
-            .unwrap()
-            .wait()
-            .await
-        });
-        assert!(matches!(
-            result,
-            Err(
-                crate::change_evidence::http_worker::WorkerError::PassiveRead(
-                    crate::change_evidence::pack_store::passive_db::PassiveReadError::PairNotFound
-                )
-            )
-        ));
+        reset_evidence_probes();
+        let body = response_json(run_read_response(layout, query));
+        assert_restricted_response(&body, seeded.attempt_id, None);
         assert_eq!(
             crate::change_evidence::pack_store::passive_db::snapshot_probe_count(),
-            0
+            1
+        );
+        assert_zero_forbidden_queries();
+    }
+}
+
+#[cfg(all(feature = "web", any(windows, target_os = "linux")))]
+#[test]
+#[serial_test::serial(change_evidence_probe)]
+fn restricted_history_reads_keep_attempts_and_run_no_forbidden_queries() {
+    use derivation_fixtures::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = physical_root(&dir);
+    let root = fixture.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_repo(&root);
+    let valid_tree = store_tree(&root, &[]);
+    let spaced_tree = store_tree(&root, &[entry("100644", b"with space.txt", special_oid())]);
+    let alias_tree = store_tree(
+        &root,
+        &[
+            entry("100644", b"Docs.txt", special_oid()),
+            entry("100644", b"docs.txt", special_oid()),
+        ],
+    );
+    let many_names: Vec<String> = (0..=4096).map(|index| format!("f{index:04}")).collect();
+    let many_entries: Vec<(&str, &[u8], &str)> = many_names
+        .iter()
+        .map(|name| ("100644", name.as_bytes(), special_oid()))
+        .collect();
+    let many_tree = store_tree(&root, &many_entries);
+    let mut deep_tree = store_tree(&root, &[entry("100644", b"leaf.txt", special_oid())]);
+    for index in 0..36 {
+        let name = format!("d{index:02}");
+        deep_tree = store_tree(&root, &[entry("40000", name.as_bytes(), &deep_tree)]);
+    }
+    let missing_tree = "5555555555555555555555555555555555555555".to_owned();
+    let long_component = vec![b'a'; 256];
+    let overlong_tree = store_tree(&root, &[entry("120000", &long_component, special_oid())]);
+    let backslash_tree = store_tree(&root, &[entry("120000", b"bad\\name", special_oid())]);
+    let ledgerful_tree = store_tree(&root, &[entry("120000", b".ledgerful", special_oid())]);
+    let non_utf8_tree = store_tree(&root, &[entry("120000", &[0xff, b'x'], special_oid())]);
+    let leaf_name = vec![b'l'; 255];
+    let dir_name = vec![b'd'; 255];
+    let mut total_path_tree = store_tree(&root, &[entry("120000", &leaf_name, special_oid())]);
+    for _ in 0..15 {
+        total_path_tree = store_tree(&root, &[entry("40000", &dir_name, &total_path_tree)]);
+    }
+    let special_alias_tree = store_tree(
+        &root,
+        &[
+            entry("120000", b"Docs", special_oid()),
+            entry("100644", b"docs", special_oid()),
+        ],
+    );
+    let parent_trees = [
+        ("spaced", spaced_tree),
+        ("case-alias", alias_tree),
+        ("too-many-entries", many_tree),
+        ("too-deep", deep_tree),
+        ("missing-tree", missing_tree),
+        ("overlong-special", overlong_tree),
+        ("backslash-special", backslash_tree),
+        ("ledgerful-special", ledgerful_tree),
+        ("non-utf8-special", non_utf8_tree),
+        ("total-path-special", total_path_tree),
+        ("special-alias", special_alias_tree),
+    ];
+    let layout = Layout::new(camino::Utf8Path::from_path(&root).unwrap());
+
+    // Positive control: a full read runs the attestation-backed queries that
+    // the restricted history path must never touch.
+    let control_base = store_commit(&root, &valid_tree, None, "control base");
+    let control_head = store_commit(&root, &valid_tree, Some(&control_base), "control head");
+    point_head(&root, &control_head);
+    let control = seed_evidence_database(
+        &root,
+        &control_head,
+        &control_base,
+        "control",
+        &AttestationEvidence::Ordinary,
+    );
+    reset_evidence_probes();
+    let control_body = response_json(run_read_response(
+        layout.clone(),
+        crate::change_evidence::http_query::ChangeEvidenceQuery {
+            repo_scope: control.scope,
+            head: oid(&control_head),
+            base: oid(&control_base),
+            baseline_name: Some("control".to_owned()),
+            baseline_digest: Some(control.digest.clone()),
+        },
+    ));
+    assert_eq!(control_body["verification"]["status"], "recorded");
+    assert_eq!(control_body["baselineCandidates"]["status"], "ready");
+    let counts = crate::change_evidence::pack_store::passive_db::forbidden_query_probe_counts();
+    assert!(counts.candidates >= 1 && counts.selection >= 1);
+    assert!(counts.prepared >= 1 && counts.recheck >= 1);
+    reset_evidence_probes();
+    let _control_pair_git = response_json(run_read_response(
+        layout.clone(),
+        crate::change_evidence::http_query::ChangeEvidenceQuery {
+            repo_scope: control.scope,
+            head: oid(&control_head),
+            base: oid(&control_base),
+            baseline_name: None,
+            baseline_digest: None,
+        },
+    ));
+    let counts = crate::change_evidence::pack_store::passive_db::forbidden_query_probe_counts();
+    assert!(counts.pair_git >= 1 && counts.candidates >= 1);
+
+    let mut restricted_shapes = Vec::new();
+    for (index, (label, parent_tree)) in parent_trees.into_iter().enumerate() {
+        let base = store_commit(&root, &parent_tree, None, "base");
+        let head = store_commit(&root, &valid_tree, Some(&base), "head");
+        point_head(&root, &head);
+        let name = format!("case{index}");
+        let seeded =
+            seed_evidence_database(&root, &head, &base, &name, &AttestationEvidence::Ordinary);
+        for selected in [None, Some((name.clone(), seeded.digest.clone()))] {
+            reset_evidence_probes();
+            let query = crate::change_evidence::http_query::ChangeEvidenceQuery {
+                repo_scope: seeded.scope,
+                head: oid(&head),
+                base: oid(&base),
+                baseline_name: selected.as_ref().map(|(name, _)| name.clone()),
+                baseline_digest: selected.as_ref().map(|(_, digest)| digest.clone()),
+            };
+            let body = response_json(run_read_response(layout.clone(), query));
+            assert_restricted_response(
+                &body,
+                seeded.attempt_id,
+                selected
+                    .as_ref()
+                    .map(|(name, digest)| (name.as_str(), digest.as_str())),
+            );
+            assert_eq!(
+                crate::change_evidence::pack_store::passive_db::snapshot_probe_count(),
+                1,
+                "{label} selected={}",
+                selected.is_some()
+            );
+            assert_zero_forbidden_queries();
+            restricted_shapes.push((
+                label,
+                selected.is_some(),
+                body["git"].clone(),
+                body["baselineCandidates"].clone(),
+                body["comparison"].clone(),
+                body["verification"]["status"].clone(),
+                body["verification"]["attempts"][0]["attemptKind"].clone(),
+                body["verification"]["attempts"][0]["state"].clone(),
+            ));
+        }
+    }
+    let first = restricted_shapes.first().unwrap();
+    for shape in &restricted_shapes {
+        assert_eq!(
+            (&shape.2, &shape.3, &shape.4, &shape.5, &shape.6, &shape.7),
+            (&first.2, &first.3, &first.4, &first.5, &first.6, &first.7),
+            "{} selected={} differs from the restricted shape",
+            shape.0,
+            shape.1
         );
     }
+}
+
+#[cfg(all(feature = "web", any(windows, target_os = "linux")))]
+#[test]
+#[serial_test::serial(change_evidence_probe)]
+fn full_reads_drive_query_probe_and_ordinary_and_v2_reads_still_pass() {
+    use derivation_fixtures::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = physical_root(&dir);
+    let root = fixture.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_repo(&root);
+    let empty_tree = store_tree(&root, &[]);
+    let ordinary_base = store_commit(&root, &empty_tree, None, "ordinary base");
+    let ordinary_head = store_commit(&root, &empty_tree, Some(&ordinary_base), "ordinary head");
+    point_head(&root, &ordinary_head);
+    let ordinary = seed_evidence_database(
+        &root,
+        &ordinary_head,
+        &ordinary_base,
+        "ordinary",
+        &AttestationEvidence::Ordinary,
+    );
+    let special_tree = store_tree(&root, &[entry("120000", b"link", special_oid())]);
+    let opaque_base = store_commit(&root, &special_tree, None, "opaque base");
+    let opaque_head = store_commit(&root, &empty_tree, Some(&opaque_base), "opaque head");
+    let opaque_evidence = {
+        let interrupted = AtomicBool::new(false);
+        let memory = crate::change_evidence::buffer::MemoryBudget::new(4 * 1024 * 1024);
+        let mut observation = open_observation(&root, &interrupted, &memory);
+        observation
+            .attestation_evidence_for_tree(oid(&opaque_base), oid(&special_tree))
+            .unwrap()
+    };
+    assert!(matches!(
+        opaque_evidence,
+        AttestationEvidence::Opaque { count: 1, .. }
+    ));
+    let opaque = seed_evidence_database(
+        &root,
+        &opaque_head,
+        &opaque_base,
+        "opaque",
+        &opaque_evidence,
+    );
+    assert_eq!(ordinary.scope, opaque.scope);
+    let layout = Layout::new(camino::Utf8Path::from_path(&root).unwrap());
+
+    // Positive control: a full read with a selected baseline runs the
+    // attestation-backed candidates, selection, prepared and recheck queries.
+    reset_evidence_probes();
+    let selected_ordinary = response_json(run_read_response(
+        layout.clone(),
+        crate::change_evidence::http_query::ChangeEvidenceQuery {
+            repo_scope: ordinary.scope,
+            head: oid(&ordinary_head),
+            base: oid(&ordinary_base),
+            baseline_name: Some("ordinary".to_owned()),
+            baseline_digest: Some(ordinary.digest.clone()),
+        },
+    ));
+    assert_eq!(selected_ordinary["verification"]["status"], "recorded");
+    assert_eq!(
+        selected_ordinary["verification"]["attempts"][0]["attemptId"],
+        ordinary.attempt_id.hyphenated().to_string()
+    );
+    assert_eq!(selected_ordinary["baselineCandidates"]["status"], "ready");
+    assert_eq!(
+        selected_ordinary["baselineCandidates"]["items"][0]["name"],
+        "ordinary"
+    );
+    assert_eq!(selected_ordinary["git"]["status"], "partial");
+    assert_eq!(selected_ordinary["comparison"]["status"], "unavailable");
+    let counts = crate::change_evidence::pack_store::passive_db::forbidden_query_probe_counts();
+    assert_eq!(counts.candidates, 1);
+    assert_eq!(counts.selection, 1);
+    assert_eq!(counts.prepared, 1);
+    assert_eq!(counts.recheck, 1);
+    assert_eq!(counts.pair_git, 0);
+    assert_eq!(
+        crate::change_evidence::pack_store::passive_db::snapshot_probe_count(),
+        1
+    );
+
+    // A full read without a selected baseline reaches the pair-Git lookup.
+    reset_evidence_probes();
+    let unselected_ordinary = response_json(run_read_response(
+        layout.clone(),
+        crate::change_evidence::http_query::ChangeEvidenceQuery {
+            repo_scope: ordinary.scope,
+            head: oid(&ordinary_head),
+            base: oid(&ordinary_base),
+            baseline_name: None,
+            baseline_digest: None,
+        },
+    ));
+    assert_eq!(unselected_ordinary["verification"]["status"], "recorded");
+    assert_eq!(unselected_ordinary["baselineCandidates"]["status"], "ready");
+    assert_eq!(unselected_ordinary["git"]["status"], "partial");
+    assert_eq!(
+        unselected_ordinary["comparison"]["status"],
+        "selection-required"
+    );
+    let counts = crate::change_evidence::pack_store::passive_db::forbidden_query_probe_counts();
+    assert_eq!(counts.candidates, 1);
+    assert_eq!(counts.selection, 0);
+    assert_eq!(counts.prepared, 0);
+    assert_eq!(counts.recheck, 0);
+    assert_eq!(counts.pair_git, 1);
+
+    // A verified v2 attestation is accepted by the same full read.
+    point_head(&root, &opaque_head);
+    reset_evidence_probes();
+    let selected_opaque = response_json(run_read_response(
+        layout.clone(),
+        crate::change_evidence::http_query::ChangeEvidenceQuery {
+            repo_scope: opaque.scope,
+            head: oid(&opaque_head),
+            base: oid(&opaque_base),
+            baseline_name: Some("opaque".to_owned()),
+            baseline_digest: Some(opaque.digest.clone()),
+        },
+    ));
+    assert_eq!(selected_opaque["verification"]["status"], "recorded");
+    assert_eq!(
+        selected_opaque["verification"]["attempts"][0]["attemptId"],
+        opaque.attempt_id.hyphenated().to_string()
+    );
+    assert_eq!(selected_opaque["baselineCandidates"]["status"], "ready");
+    assert_eq!(
+        selected_opaque["baselineCandidates"]["items"][0]["name"],
+        "opaque"
+    );
+    assert_eq!(selected_opaque["git"]["status"], "partial");
+    assert_eq!(selected_opaque["comparison"]["status"], "unavailable");
+    let counts = crate::change_evidence::pack_store::passive_db::forbidden_query_probe_counts();
+    assert_eq!(counts.candidates, 1);
+    assert_eq!(counts.selection, 1);
+    assert_eq!(counts.prepared, 1);
+    assert_eq!(counts.recheck, 1);
+    assert_eq!(counts.pair_git, 0);
+}
+
+#[cfg(all(feature = "web", any(windows, target_os = "linux")))]
+#[test]
+#[serial_test::serial(change_evidence_probe)]
+fn budget_refusal_and_foreign_scope_keep_passive_request_boundaries() {
+    use derivation_fixtures::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = physical_root(&dir);
+    let root = fixture.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_repo(&root);
+    let empty_tree = store_tree(&root, &[]);
+    let ordinary_base = store_commit(&root, &empty_tree, None, "ordinary base");
+    let ordinary_head = store_commit(&root, &empty_tree, Some(&ordinary_base), "ordinary head");
+    point_head(&root, &ordinary_head);
+    let ordinary = seed_evidence_database(
+        &root,
+        &ordinary_head,
+        &ordinary_base,
+        "ordinary",
+        &AttestationEvidence::Ordinary,
+    );
+
+    // A strict tree whose path-length work exceeds the request work cap while
+    // staying under the entry, depth, path and tree-byte caps.
+    let leaf_names: Vec<String> = (0..300)
+        .map(|index| format!("f{index:04}{}", "b".repeat(165)))
+        .collect();
+    let leaf_entries: Vec<(&str, &[u8], &str)> = leaf_names
+        .iter()
+        .map(|name| ("100644", name.as_bytes(), special_oid()))
+        .collect();
+    let mut deep_work_tree = store_tree(&root, &leaf_entries);
+    let deep_component = "d".repeat(250);
+    for _ in 0..12 {
+        deep_work_tree = store_tree(
+            &root,
+            &[entry("40000", deep_component.as_bytes(), &deep_work_tree)],
+        );
+    }
+    let budget_base = store_commit(&root, &deep_work_tree, None, "budget base");
+    let budget_head = store_commit(&root, &empty_tree, Some(&budget_base), "budget head");
+    let budget = seed_evidence_database(
+        &root,
+        &budget_head,
+        &budget_base,
+        "budget",
+        &AttestationEvidence::Ordinary,
+    );
+    let overlong = store_tree(&root, &[entry("120000", &[b'a'; 256], special_oid())]);
+    let restricted_base = store_commit(&root, &overlong, None, "restricted base");
+    let restricted_head = store_commit(
+        &root,
+        &empty_tree,
+        Some(&restricted_base),
+        "restricted head",
+    );
+    let restricted = seed_evidence_database(
+        &root,
+        &restricted_head,
+        &restricted_base,
+        "restricted",
+        &AttestationEvidence::Ordinary,
+    );
+    let layout = Layout::new(camino::Utf8Path::from_path(&root).unwrap());
+
+    reset_evidence_probes();
+    let budget_result = run_read_response(
+        layout.clone(),
+        crate::change_evidence::http_query::ChangeEvidenceQuery {
+            repo_scope: budget.scope,
+            head: oid(&budget_head),
+            base: oid(&budget_base),
+            baseline_name: None,
+            baseline_digest: None,
+        },
+    );
+    assert!(matches!(
+        budget_result,
+        Err(
+            crate::change_evidence::http_worker::WorkerError::PassiveRead(
+                crate::change_evidence::pack_store::passive_db::PassiveReadError::RequestBudget
+            )
+        )
+    ));
+    assert_eq!(
+        crate::change_evidence::pack_store::passive_db::snapshot_probe_count(),
+        0
+    );
+    assert_zero_forbidden_queries();
+
+    let foreign_scope = Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap();
+    for (label, scope, head, base) in [
+        (
+            "full",
+            foreign_scope,
+            ordinary_head.as_str(),
+            ordinary_base.as_str(),
+        ),
+        (
+            "history",
+            foreign_scope,
+            restricted_head.as_str(),
+            restricted_base.as_str(),
+        ),
+    ] {
+        reset_evidence_probes();
+        let result = run_read_response(
+            layout.clone(),
+            crate::change_evidence::http_query::ChangeEvidenceQuery {
+                repo_scope: scope,
+                head: oid(head),
+                base: oid(base),
+                baseline_name: None,
+                baseline_digest: None,
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(
+                    crate::change_evidence::http_worker::WorkerError::PassiveRead(
+                        crate::change_evidence::pack_store::passive_db::PassiveReadError::PairNotFound
+                    )
+                )
+            ),
+            "{label} foreign scope must be refused"
+        );
+        assert_eq!(
+            crate::change_evidence::pack_store::passive_db::snapshot_probe_count(),
+            1,
+            "{label}"
+        );
+        assert_zero_forbidden_queries();
+    }
+    assert_eq!(ordinary.scope, restricted.scope);
 }

@@ -9,7 +9,8 @@ use crate::change_evidence::{
     pack_store::{
         Observation, is_evidence_budget_failure,
         passive_db::{
-            PassiveReadError, PassiveSelection, ScopeCause, ScopedExactPair, prove_live_checkout,
+            PassiveReadError, PassiveRequest, PassiveSelection, ScopeCause, ScopedExactPair,
+            prove_live_checkout,
         },
     },
 };
@@ -185,14 +186,20 @@ fn scope_error(cause: ScopeCause) -> WorkerError {
     WorkerError::PassiveRead(PassiveReadError::ScopeUnavailable(cause))
 }
 
-/// Map an underivable parent-tree attestation context before any passive
-/// snapshot or SQL lookup. Exhausted request budgets stay budget failures;
-/// missing, invalid, aliased, unsafe or over-limit trees cannot be a known pair.
-fn attestation_derivation_error(reason: &'static str) -> PassiveReadError {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DerivationFailure {
+    RequestBudget,
+    HistoryOnly,
+}
+
+/// Classify an underivable parent-tree attestation context before any passive
+/// snapshot. Exhausted request budgets abort before the snapshot; missing,
+/// invalid, aliased, unsafe or over-limit trees read scoped attempt history only.
+fn attestation_derivation_failure(reason: &'static str) -> DerivationFailure {
     if is_evidence_budget_failure(reason) {
-        PassiveReadError::RequestBudget
+        DerivationFailure::RequestBudget
     } else {
-        PassiveReadError::PairNotFound
+        DerivationFailure::HistoryOnly
     }
 }
 
@@ -445,21 +452,85 @@ fn read_response(
             // Preserve store-unavailable precedence for an invalid pair. A valid
             // pair takes its initial scope and evidence from one read snapshot.
             observation
-                .read_passive_evidence(layout, origin, worker, None)
+                .read_passive_evidence(layout, origin, worker, PassiveRequest::Scope)
                 .map_err(WorkerError::PassiveRead)?;
             return Err(WorkerError::PassiveRead(PassiveReadError::PairNotFound));
         }
         Err(error) => return Err(WorkerError::PassiveRead(error)),
     };
-    let parent_attestation = observation
+    let parent_attestation = match observation
         .attestation_evidence_for_tree(pair.commits().parent, pair.commits().parent_tree)
-        .map_err(|reason| WorkerError::PassiveRead(attestation_derivation_error(reason)))?;
+    {
+        Ok(evidence) => evidence,
+        Err(reason) => match attestation_derivation_failure(reason) {
+            DerivationFailure::RequestBudget => {
+                return Err(WorkerError::PassiveRead(PassiveReadError::RequestBudget));
+            }
+            DerivationFailure::HistoryOnly => {
+                let read = observation
+                    .read_passive_evidence(
+                        layout,
+                        origin,
+                        worker,
+                        PassiveRequest::History {
+                            scope: query.repo_scope,
+                            proof: &pair,
+                        },
+                    )
+                    .map_err(WorkerError::PassiveRead)?;
+                observation
+                    .confirm_pack_inventory()
+                    .map_err(|reason| scope_error(inventory_scope_cause(reason)))?;
+                observation
+                    .confirm_local_git_config()
+                    .map_err(|reason| scope_error(git_config_scope_cause(reason)))?;
+                check()?;
+                let history = match read.history {
+                    Some(Ok(history)) => Some(history),
+                    Some(Err(PassiveReadError::RequestBudget)) => {
+                        return Err(WorkerError::Deadline);
+                    }
+                    Some(Err(_)) | None => None,
+                };
+                let display_name = super::handlers::safe_discovery_label(Some(
+                    layout.root.file_name().unwrap_or_default(),
+                ));
+                let mut response = EvidenceResponse {
+                    schema_version: 1,
+                    repo_scope: read.scope.to_string(),
+                    display_name,
+                    head: pair.commits().head.to_string(),
+                    base: pair.commits().parent.to_string(),
+                    baseline_name: query.baseline_name,
+                    baseline_digest: query.baseline_digest,
+                    git: GitSection::Unavailable {
+                        reason_code: GitReason::GitFilesUnavailable,
+                    },
+                    baseline_candidates: BaselineCandidates::Unavailable {
+                        reason_code: CandidateReason::CandidatesUnavailable,
+                    },
+                    comparison: Comparison::unavailable(BaselineVerdict::LiveProofUnavailable),
+                    verification: VerificationSection::from_history(
+                        history,
+                        Utc::now(),
+                        TimeDelta::days(7),
+                    ),
+                };
+                loop {
+                    match DetachedResponse::serialize(&response) {
+                        Err(WorkerError::TooLarge) if response.trim_sample() => check()?,
+                        result => return result,
+                    }
+                }
+            }
+        },
+    };
     let read = observation
         .read_passive_evidence(
             layout,
             origin,
             worker,
-            Some(PassiveSelection {
+            PassiveRequest::Full(PassiveSelection {
                 scope: query.repo_scope,
                 proof: &pair,
                 baseline: query
@@ -719,7 +790,7 @@ impl ProofRequest<'_> {
                 self.layout,
                 self.origin,
                 self.worker,
-                Some(PassiveSelection {
+                PassiveRequest::Full(PassiveSelection {
                     scope: self.query.repo_scope,
                     proof: self.pair,
                     baseline: self
@@ -855,20 +926,22 @@ mod tests {
     const TOKEN: &str = "evidence-router-test";
 
     #[test]
-    fn attestation_derivation_errors_separate_request_budgets_from_tree_limits() {
+    fn attestation_derivation_failures_abort_on_budgets_and_read_history_for_tree_limits() {
         for code in [
             "deadline",
             "interrupted",
             "work-cap",
             "memory-cap",
+            "read-budget",
+            "aggregate-cap",
             "pack-read-cap",
+            "allocation",
+            "allocation-cap",
         ] {
-            assert!(
-                matches!(
-                    attestation_derivation_error(code),
-                    PassiveReadError::RequestBudget
-                ),
-                "{code}"
+            assert_eq!(
+                attestation_derivation_failure(code),
+                DerivationFailure::RequestBudget,
+                "{code} must abort before the passive snapshot"
             );
         }
         for code in [
@@ -877,14 +950,14 @@ mod tests {
             "tree-walk-entry-cap",
             "tree-path-alias",
             "unsupported-tree-path",
+            "unsupported-tree-mode",
             "missing-object",
+            "invalid-tree-entry",
         ] {
-            assert!(
-                matches!(
-                    attestation_derivation_error(code),
-                    PassiveReadError::PairNotFound
-                ),
-                "{code}"
+            assert_eq!(
+                attestation_derivation_failure(code),
+                DerivationFailure::HistoryOnly,
+                "{code} must read scoped attempt history only"
             );
         }
     }
