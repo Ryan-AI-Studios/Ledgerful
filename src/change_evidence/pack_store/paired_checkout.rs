@@ -577,6 +577,10 @@ impl PairedDefaultIndexedHead {
         self.facts.indexed.head.id
     }
 
+    pub(crate) fn tree(&self) -> ObjectId {
+        self.facts.indexed.head.tree
+    }
+
     pub(super) fn config_digest(&self) -> blake3::Hash {
         self.facts.discovery.config_digest
     }

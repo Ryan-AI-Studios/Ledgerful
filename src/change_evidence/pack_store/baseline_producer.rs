@@ -130,13 +130,9 @@ mod platform {
         let commits = owner
             .observe_commit_pair(head, base)
             .map_err(|_| reason("pair-unavailable"))?;
-        owner
-            .visit_tree(
-                commits.parent_tree,
-                TreeDecodePolicy::OrdinaryAndSpecial,
-                |_| Ok(()),
-            )
-            .map_err(|_| reason("pair-unavailable"))?;
+        let evidence = owner
+            .attestation_evidence_for_tree(commits.parent, commits.parent_tree)
+            .map_err(evidence_reason)?;
         owner
             .visit_tree(
                 commits.head_tree,
@@ -156,7 +152,7 @@ mod platform {
             snapshot,
             expectation,
         } = store
-            .load_prepared_inputs(name, &head_text, &base_text)
+            .load_prepared_inputs(name, &head_text, &base_text, &evidence)
             .map_err(load_reason)?;
         facts.repo_scope = Some(scope);
         facts.baseline_digest = Some(baseline.digest().to_owned());
@@ -375,7 +371,10 @@ mod platform {
         let (scope, baseline, snapshot) = store.load(name).map_err(load_reason)?;
         facts.repo_scope = scope;
         facts.baseline_digest = Some(baseline.digest().to_owned());
-        let base = facts.base.as_deref().expect("exact head already observed");
+        let base = facts
+            .base
+            .as_deref()
+            .ok_or_else(|| reason("baseline-revision-mismatch"))?;
         let saved = &baseline.set().identity;
         if saved.index_head_hash.as_deref() != Some(base) {
             return Err(reason("baseline-revision-mismatch"));
@@ -418,6 +417,10 @@ mod platform {
         }
         drop((identity, payload));
 
+        let evidence = store
+            .observation()
+            .attestation_evidence_for_tree(head, proof.tree())
+            .map_err(evidence_reason)?;
         let key =
             ExactPreparedKey::new(base, base, name, baseline.digest()).map_err(storage_reason)?;
         let checkout = BaselineCheckout {
@@ -436,6 +439,7 @@ mod platform {
                     reproduced: &reproduced,
                     generation: &generation,
                     observed,
+                    evidence,
                 },
                 checkout,
             )
@@ -446,6 +450,16 @@ mod platform {
 
     fn reason(code: &'static str) -> Vec<String> {
         vec![code.to_owned()]
+    }
+
+    fn evidence_reason(reason_code: &'static str) -> Vec<String> {
+        match reason_code {
+            "deadline" | "interrupted" | "work-cap" | "memory-cap" | "read-budget"
+            | "aggregate-cap" | "pack-read-cap" | "allocation" | "allocation-cap" => {
+                reason("capture-budget")
+            }
+            _ => reason("pair-unavailable"),
+        }
     }
 
     fn native_reason(reason_code: &'static str) -> Vec<String> {

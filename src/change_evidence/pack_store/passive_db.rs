@@ -12,6 +12,7 @@ use crate::change_evidence::{
     buffer::MemoryBudget,
     http_worker::WorkerContext,
     inventory::{InventoryError, InventoryLimits},
+    opaque::AttestationEvidence,
     scope::ScopeGuard,
     tracked_attributes::TrackedAttributeError,
 };
@@ -214,6 +215,7 @@ pub(crate) struct PassiveSelection<'a> {
     pub(crate) proof: &'a ScopedExactPair,
     pub(crate) baseline: Option<(&'a str, &'a str)>,
     pub(crate) earlier: Option<&'a PreparedRecord>,
+    pub(crate) attestation: &'a AttestationEvidence,
 }
 
 pub(crate) struct PassiveRead {
@@ -242,6 +244,8 @@ fn read_passive_snapshot(
     guard: &ScopeGuard,
     selected: Option<PassiveSelection<'_>>,
 ) -> Result<PassiveRead, EvidenceStorageError> {
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    snapshot_probe::record();
     let tx = connection
         .unchecked_transaction()
         .map_err(crate::state::storage::change_evidence::sql_error)?;
@@ -281,7 +285,7 @@ fn read_passive_snapshot(
             );
             if let Some(key) = &key {
                 read.selection = Some(
-                    selection_in_tx(&tx, guard.as_bytes(), scope, key)
+                    selection_in_tx(&tx, guard.as_bytes(), scope, key, selected.attestation)
                         .map_err(PassiveReadError::from),
                 );
                 read.prepared = read_prepared_in_tx(&tx, ownership, key).map_err(prepared_error);
@@ -308,8 +312,15 @@ fn read_passive_snapshot(
                 })();
             }
             read.candidates = Some(
-                candidates_in_tx(&tx, guard.as_bytes(), scope, &head, &base)
-                    .map_err(PassiveReadError::from),
+                candidates_in_tx(
+                    &tx,
+                    guard.as_bytes(),
+                    scope,
+                    &head,
+                    &base,
+                    selected.attestation,
+                )
+                .map_err(PassiveReadError::from),
             );
         }
     }
@@ -1094,6 +1105,66 @@ pub(crate) fn prove_live_checkout(
     } else {
         Err(BaselineVerdict::LiveProofUnavailable)
     }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod snapshot_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SNAPSHOTS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn record() {
+        SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn reset() {
+        SNAPSHOTS.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn count() -> usize {
+        SNAPSHOTS.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn reset_snapshot_probe() {
+    snapshot_probe::reset();
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn snapshot_probe_count() -> usize {
+    snapshot_probe::count()
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn snapshot_probe_positive_control() -> usize {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::state::migrations::get_migrations()
+        .to_latest(&mut conn)
+        .unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let guard = crate::change_evidence::scope::ScopeGuard::for_paths(Some(
+        crate::change_evidence::scope::CanonicalScopePaths {
+            worktree: "C:/dev/probe",
+            git: "C:/dev/probe/.git",
+            common: "C:/dev/probe/.git",
+            state: "C:/dev/probe/.ledgerful",
+        },
+    ))
+    .unwrap();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    crate::state::storage::change_evidence::resolve_or_provision_write_tx(
+        &tx,
+        guard.as_bytes(),
+        "2026-11-23T00:00:00Z",
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    snapshot_probe::reset();
+    assert!(read_passive_snapshot(&conn, &guard, None).is_ok());
+    snapshot_probe::count()
 }
 
 #[cfg(test)]

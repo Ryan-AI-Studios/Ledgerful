@@ -160,6 +160,7 @@ use super::inventory::{
 };
 use super::inventory_transcript::{InventoryTranscript, ObservedInventory};
 use super::nested_ignore::{PathIgnoreDecision, PathPolicy};
+use super::opaque::{AttestationEvidence, OpaqueEntries};
 use super::pack::{MAX_INDEX_BYTES, MAX_PACK_BYTES, Pack, Work};
 use super::root_ignore::RootIgnoreSnapshot;
 use super::root_ignore_matcher::RootIgnoreMatcher;
@@ -965,6 +966,26 @@ impl<'a> Observation<'a> {
         Ok(walk)
     }
 
+    /// Derive the exact attestation evidence for one immutable tree.
+    ///
+    /// The strict walk is deterministic: a missing tree or object, an
+    /// unsupported mode, an invalid, unsafe or overlong special path, a case
+    /// alias, a UTF-8 failure or a depth/entry/work/path cap error is returned
+    /// as an error rather than folded into ordinary evidence.
+    pub(crate) fn attestation_evidence_for_tree(
+        &mut self,
+        base: ObjectId,
+        tree: ObjectId,
+    ) -> PackResult<AttestationEvidence> {
+        let walk = self.walk_verified_tree(
+            tree,
+            TreePaths::Strict,
+            TreeDecodePolicy::OrdinaryAndSpecial,
+        )?;
+        let opaque = OpaqueEntries::from_walk(&walk, &mut self.work)?;
+        Ok(opaque.evidence(base, tree))
+    }
+
     fn walk_verified_tree(
         &mut self,
         tree: ObjectId,
@@ -1373,6 +1394,16 @@ fn qualify_layout(layout: &Layout, origin: StateDirOrigin, work: &mut Work<'_>) 
         return Err("scope-origin-unavailable");
     }
     Ok(())
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn reset_baseline_store_open_probe() {
+    capture_db::baseline_store::reset_open_probe();
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn baseline_store_open_probe_count() -> usize {
+    capture_db::baseline_store::open_probe_count()
 }
 
 #[cfg(all(test, any(windows, target_os = "linux")))]

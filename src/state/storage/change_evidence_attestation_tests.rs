@@ -1,0 +1,1710 @@
+use super::*;
+use crate::change_evidence::opaque::AttestationEvidence;
+#[cfg(any(windows, target_os = "linux"))]
+use crate::change_evidence::pack_store::{Observation, baseline_producer};
+use crate::commands::baseline::identity::{BASELINE_SCHEMA, PAYLOAD_KIND};
+use crate::commands::baseline::{
+    BaselineIdentity, BaselineScope, EdgeCoverage, FileEdgeSet, InputCompleteness,
+    canonical_set_json,
+};
+use crate::state::migrations::{get_migrations, get_migrations_count};
+use crate::state::storage::baselines::compute_payload_digest;
+use crate::state::storage::change_evidence::writes::prepared::{
+    GitPartialReason, PreparationRefusal, PreparedComparison, PreparedEvidence, PreparedGit,
+};
+use crate::state::storage::change_evidence::writes::{
+    AttestationInput, Attested, PreparedBody, PreparedCommit, PreparedExpectation, PreparedWrite,
+    ScopeExpectation, VerifiedBaseline, WriteError, WriteScope, commit_attestation,
+    commit_attestation_guarded, commit_prepared, commit_prepared_guarded, read_baseline,
+    read_prepared_expectation, require_prepared_attestation,
+};
+use crate::state::storage::change_evidence::{
+    EvidenceStorageError, ExactPreparedKey, resolve_or_provision_write_tx,
+};
+use chrono::{DateTime, Utc};
+use gix::ObjectId;
+use rusqlite::{Connection, TransactionBehavior, params};
+#[cfg(any(windows, target_os = "linux"))]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(windows, target_os = "linux"))]
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const BASE: &str = "1111111111111111111111111111111111111111";
+const HEAD: &str = "2222222222222222222222222222222222222222";
+const TREE: &str = "3333333333333333333333333333333333333333";
+const OTHER_TREE: &str = "4444444444444444444444444444444444444444";
+const GUARD: [u8; 32] = [8; 32];
+const TIME: &str = "2026-11-23T00:00:00Z";
+const FIRST: &str = "2026-11-23T00:00:01Z";
+const LATER: &str = "2026-11-23T00:00:02Z";
+
+fn oid(hex: &str) -> ObjectId {
+    ObjectId::from_hex(hex.as_bytes()).unwrap()
+}
+
+fn parse_time(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn identity(head: &str) -> BaselineIdentity {
+    BaselineIdentity {
+        baseline_schema: BASELINE_SCHEMA,
+        payload_kind: PAYLOAD_KIND.to_string(),
+        scope: BaselineScope::repo(),
+        parser_version: "1".to_string(),
+        edge_sources: vec!["native".to_string()],
+        ledgerful_version: "0.2.25 (abcdef0)".to_string(),
+        index_head_hash: Some(head.to_string()),
+        input_digest: content_digest("fixture inputs"),
+        input_completeness: InputCompleteness::complete(),
+    }
+}
+
+fn migrated() -> Connection {
+    let mut conn = Connection::open_in_memory().unwrap();
+    get_migrations().to_latest(&mut conn).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    conn
+}
+
+fn insert_baseline_row(conn: &Connection, name: &str, identity: &BaselineIdentity) -> String {
+    let set = FileEdgeSet {
+        identity: identity.clone(),
+        coverage: EdgeCoverage::default(),
+        edges: Vec::new(),
+    };
+    let (identity_json, payload_json) = canonical_set_json(&set).unwrap();
+    let digest = compute_payload_digest(&identity_json, &payload_json);
+    conn.execute(
+        "INSERT INTO analysis_baselines
+         (name,baseline_schema,payload_kind,identity_json,payload_json,payload_digest,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            name,
+            BASELINE_SCHEMA,
+            PAYLOAD_KIND,
+            identity_json,
+            payload_json,
+            digest,
+            TIME
+        ],
+    )
+    .unwrap();
+    digest
+}
+
+fn provision_scope(conn: &mut Connection) -> Uuid {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let scope = resolve_or_provision_write_tx(&tx, &GUARD, TIME).unwrap();
+    tx.commit().unwrap();
+    scope
+}
+
+fn seed_index(conn: &Connection, head: &str) {
+    conn.execute(
+        "INSERT OR REPLACE INTO index_metadata(key,value)
+         VALUES ('head_hash',?1),('parser_version','1'),('last_indexed_at',?2)",
+        params![head, TIME],
+    )
+    .unwrap();
+}
+
+fn setup(name: &str) -> (Connection, Uuid, String) {
+    let mut conn = migrated();
+    let digest = insert_baseline_row(&conn, name, &identity(BASE));
+    let scope = provision_scope(&mut conn);
+    seed_index(&conn, BASE);
+    (conn, scope, digest)
+}
+
+fn read_verified(conn: &Connection, name: &str) -> VerifiedBaseline {
+    let tx = conn.unchecked_transaction().unwrap();
+    let baseline = read_baseline(&tx, &GUARD, name).unwrap();
+    tx.commit().unwrap();
+    baseline
+}
+
+fn prepared_key<'a>(name: &'a str, digest: &'a str) -> ExactPreparedKey<'a> {
+    ExactPreparedKey::new(HEAD, BASE, name, digest).unwrap()
+}
+
+fn generation(head: &str) -> crate::commands::baseline::extract::capture_snapshot::IndexGeneration {
+    crate::commands::baseline::extract::capture_snapshot::IndexGeneration {
+        head_hash: Some(head.to_string()),
+        parser_version: Some("1".to_string()),
+        last_indexed_at: Some(TIME.to_string()),
+    }
+}
+
+fn ordinary() -> AttestationEvidence {
+    AttestationEvidence::Ordinary
+}
+
+fn opaque_at(base: &str, tree: &str, count: usize, commitment: [u8; 32]) -> AttestationEvidence {
+    AttestationEvidence::Opaque {
+        base: oid(base),
+        tree: oid(tree),
+        count,
+        commitment,
+    }
+}
+
+fn commit_guarded(
+    conn: &mut Connection,
+    scope: Uuid,
+    key: &ExactPreparedKey<'_>,
+    baseline: &VerifiedBaseline,
+    observed: &str,
+    evidence: AttestationEvidence,
+) -> std::result::Result<Attested, WriteError> {
+    let reproduced = baseline.set().clone();
+    let generation = generation(BASE);
+    commit_attestation_guarded(
+        conn,
+        WriteScope {
+            guard: &GUARD,
+            expected: ScopeExpectation::Existing(scope),
+        },
+        key,
+        baseline,
+        AttestationInput {
+            reproduced: &reproduced,
+            generation: &generation,
+            observed: parse_time(observed),
+            evidence,
+        },
+        #[cfg(target_os = "linux")]
+        |_| Ok(()),
+        |_| Ok(()),
+    )
+}
+
+fn commit_wrapper(
+    conn: &mut Connection,
+    scope: Uuid,
+    key: &ExactPreparedKey<'_>,
+    baseline: &VerifiedBaseline,
+    observed: &str,
+    evidence: &AttestationEvidence,
+) -> std::result::Result<Attested, WriteError> {
+    let reproduced = baseline.set().clone();
+    let generation = generation(BASE);
+    commit_attestation(
+        conn,
+        WriteScope {
+            guard: &GUARD,
+            expected: ScopeExpectation::Existing(scope),
+        },
+        key,
+        baseline,
+        &reproduced,
+        &generation,
+        parse_time(observed),
+        evidence,
+    )
+}
+
+fn expectation(
+    conn: &mut Connection,
+    scope: Uuid,
+    key: ExactPreparedKey<'_>,
+    evidence: &AttestationEvidence,
+) -> PreparedExpectation {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let expectation = read_prepared_expectation(
+        &tx,
+        WriteScope {
+            guard: &GUARD,
+            expected: ScopeExpectation::Existing(scope),
+        },
+        key,
+        evidence,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    expectation
+}
+
+fn prepared_body(key: &ExactPreparedKey<'_>) -> PreparedBody {
+    PreparedEvidence {
+        git: PreparedGit::Partial {
+            files: Vec::new(),
+            total: Some(1),
+            omitted: Some(1),
+            reason_code: Some(GitPartialReason::UnsupportedTreePath),
+        },
+        comparison: PreparedComparison::Unavailable {
+            reason_code: PreparationRefusal::UnsupportedTreePath,
+        },
+        index_marker: None,
+    }
+    .encode(key)
+    .unwrap()
+}
+
+fn committed_prepared(
+    conn: &mut Connection,
+    expectation: PreparedExpectation,
+    baseline: &VerifiedBaseline,
+    generation: &crate::commands::baseline::extract::capture_snapshot::IndexGeneration,
+    body: &PreparedBody,
+) -> std::result::Result<PreparedCommit, WriteError> {
+    commit_prepared_guarded(
+        conn,
+        expectation,
+        PreparedWrite {
+            baseline,
+            index: generation,
+            body,
+            observed: parse_time(LATER),
+        },
+        #[cfg(target_os = "linux")]
+        |_| Ok(()),
+        |_| Ok(()),
+    )
+}
+
+fn row_count(conn: &Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+fn attestation_row(conn: &Connection, name: &str) -> (i64, String, String, String) {
+    conn.query_row(
+        "SELECT attestation_version,input_identity_json,attestation_digest,observed_at
+         FROM change_evidence_attestations WHERE baseline_name=?1",
+        [name],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .unwrap()
+}
+
+fn compact(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap()
+}
+
+fn check_stored(
+    version: i64,
+    input: &str,
+    digest: &str,
+    key_base: &str,
+    baseline: &VerifiedBaseline,
+    expected: &AttestationEvidence,
+) -> std::result::Result<(), EvidenceStorageError> {
+    validate_stored_attestation(version, input, digest, key_base, baseline, expected)
+}
+
+#[test]
+fn ordinary_attestation_v1_bytes_and_digest_are_frozen() {
+    let conn = migrated();
+    let identity = identity(BASE);
+    let digest = insert_baseline_row(&conn, "fixture", &identity);
+    let baseline = read_verified(&conn, "fixture");
+    let key = prepared_key("fixture", &digest);
+
+    let (version, input, attestation_digest) = encode_attestation(&baseline, &ordinary()).unwrap();
+    assert_eq!(version, ORDINARY_ATTESTATION_VERSION);
+    assert_eq!(version, 1);
+    let expected_identity = canonical_identity_json(&identity).unwrap();
+    assert_eq!(input, expected_identity);
+    assert_eq!(input, baseline.identity_json());
+    assert!(!input.contains("envelopeVersion"));
+    let expected_digest = format!("blake3:{}", blake3::hash(input.as_bytes()).to_hex());
+    assert_eq!(attestation_digest, expected_digest);
+    assert_eq!(attestation_digest, content_digest(&input));
+
+    verify_attestation_v1(1, &input, &attestation_digest, &input, &expected_digest).unwrap();
+    assert!(matches!(
+        verify_attestation_v1(2, &input, &attestation_digest, &input, &expected_digest),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    validate_stored_attestation(
+        1,
+        &input,
+        &attestation_digest,
+        key.base,
+        &baseline,
+        &ordinary(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn opaque_attestation_v2_envelope_is_canonical_bounded_and_domain_separated() {
+    let conn = migrated();
+    let fixture_identity = identity(BASE);
+    insert_baseline_row(&conn, "fixture", &fixture_identity);
+    let baseline = read_verified(&conn, "fixture");
+    let evidence = opaque_at(BASE, TREE, 2, [7; 32]);
+
+    let (version, envelope_json, attestation_digest) =
+        encode_attestation(&baseline, &evidence).unwrap();
+    assert_eq!(version, OPAQUE_ATTESTATION_VERSION);
+    assert_eq!(version, 2);
+    assert!(envelope_json.len() <= MAX_ATTESTATION_ENVELOPE_BYTES);
+    assert!(!envelope_json.contains('\n'));
+    assert!(!envelope_json.contains("links/"));
+    assert!(!envelope_json.contains("canary"));
+    assert_eq!(
+        serde_json::to_string(&serde_json::from_str::<serde_json::Value>(&envelope_json).unwrap())
+            .unwrap(),
+        envelope_json
+    );
+    let value: serde_json::Value = serde_json::from_str(&envelope_json).unwrap();
+    let keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "envelopeVersion",
+            "policyVersion",
+            "identity",
+            "base",
+            "tree",
+            "entryCount",
+            "entryCommitment"
+        ]
+    );
+    assert_eq!(value["envelopeVersion"].as_u64(), Some(2));
+    assert_eq!(value["policyVersion"].as_u64(), Some(1));
+    assert_eq!(
+        value["identity"],
+        serde_json::to_value(&fixture_identity).unwrap()
+    );
+    assert_eq!(value["base"].as_str(), Some(BASE));
+    assert_eq!(value["tree"].as_str(), Some(TREE));
+    assert_eq!(value["entryCount"].as_u64(), Some(2));
+    let expected_commitment = format!("blake3:{}", blake3::Hash::from_bytes([7; 32]).to_hex());
+    assert_eq!(
+        value["entryCommitment"].as_str(),
+        Some(expected_commitment.as_str())
+    );
+    assert!(attestation_digest.starts_with("blake3:"));
+    assert_eq!(
+        attestation_digest,
+        opaque_attestation_digest(&envelope_json)
+    );
+    assert_ne!(attestation_digest, content_digest(&envelope_json));
+    validate_stored_attestation(
+        2,
+        &envelope_json,
+        &attestation_digest,
+        BASE,
+        &baseline,
+        &evidence,
+    )
+    .unwrap();
+
+    for changed in [
+        opaque_at(HEAD, TREE, 2, [7; 32]),
+        opaque_at(BASE, OTHER_TREE, 2, [7; 32]),
+        opaque_at(BASE, TREE, 3, [7; 32]),
+        opaque_at(BASE, TREE, 2, [8; 32]),
+    ] {
+        let (_, changed_json, changed_digest) = encode_attestation(&baseline, &changed).unwrap();
+        assert_ne!(changed_json, envelope_json);
+        assert_ne!(changed_digest, attestation_digest);
+    }
+    let other_identity = identity(HEAD);
+    insert_baseline_row(&conn, "other", &other_identity);
+    let other_baseline = read_verified(&conn, "other");
+    let (_, other_json, other_digest) = encode_attestation(&other_baseline, &evidence).unwrap();
+    assert_ne!(other_json, envelope_json);
+    assert_ne!(other_digest, attestation_digest);
+
+    // The envelope cap is 32 KiB so a near-cap 16 KiB baseline identity still
+    // encodes and verifies, while remaining above the old 16 KiB read bound.
+    let mut near_cap = identity(BASE);
+    let base_len = canonical_identity_json(&near_cap).unwrap().len();
+    let target = 16_300usize;
+    near_cap.ledgerful_version = format!(
+        "{}{}",
+        near_cap.ledgerful_version,
+        "a".repeat(target - base_len)
+    );
+    let near_identity_json = canonical_identity_json(&near_cap).unwrap();
+    assert_eq!(near_identity_json.len(), target);
+    insert_baseline_row(&conn, "near-cap", &near_cap);
+    let near_baseline = read_verified(&conn, "near-cap");
+    let (_, near_json, near_digest) = encode_attestation(&near_baseline, &evidence).unwrap();
+    assert!(near_json.len() > 16 * 1024);
+    assert!(near_json.len() <= MAX_ATTESTATION_ENVELOPE_BYTES);
+    validate_stored_attestation(2, &near_json, &near_digest, BASE, &near_baseline, &evidence)
+        .unwrap();
+}
+
+#[test]
+fn opaque_attestation_rejects_corrupt_swapped_oversized_and_unrecognized_rows() {
+    let mut conn = migrated();
+    let identity_a = identity(BASE);
+    let mut identity_b = identity(BASE);
+    identity_b.ledgerful_version = "0.2.25 (bbbbbbb)".to_string();
+    insert_baseline_row(&conn, "fixture", &identity_a);
+    insert_baseline_row(&conn, "swapped", &identity_b);
+    let baseline_a = read_verified(&conn, "fixture");
+    let baseline_b = read_verified(&conn, "swapped");
+    let scope = provision_scope(&mut conn);
+    seed_index(&conn, BASE);
+    let evidence = opaque_at(BASE, TREE, 1, [7; 32]);
+    let (_, envelope_json, digest) = encode_attestation(&baseline_a, &evidence).unwrap();
+    check_stored(2, &envelope_json, &digest, BASE, &baseline_a, &evidence).unwrap();
+
+    // Identity swap and every expected field mismatch.
+    assert!(matches!(
+        check_stored(2, &envelope_json, &digest, BASE, &baseline_b, &evidence),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    assert!(matches!(
+        check_stored(2, &envelope_json, &digest, HEAD, &baseline_a, &evidence),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    for expected in [
+        opaque_at(HEAD, TREE, 1, [7; 32]),
+        opaque_at(BASE, OTHER_TREE, 1, [7; 32]),
+        opaque_at(BASE, TREE, 2, [7; 32]),
+        opaque_at(BASE, TREE, 1, [8; 32]),
+    ] {
+        assert!(matches!(
+            check_stored(2, &envelope_json, &digest, BASE, &baseline_a, &expected),
+            Err(EvidenceStorageError::Corrupt)
+        ));
+    }
+    assert!(matches!(
+        check_stored(
+            2,
+            &envelope_json,
+            &content_digest(&envelope_json),
+            BASE,
+            &baseline_a,
+            &evidence
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    assert!(matches!(
+        check_stored(3, &envelope_json, &digest, BASE, &baseline_a, &evidence),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    assert!(matches!(
+        check_stored(1, &envelope_json, &digest, BASE, &baseline_a, &evidence),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+
+    // Reordered fields, extra field, whitespace and altered envelope fields.
+    let mut value: serde_json::Value = serde_json::from_str(&envelope_json).unwrap();
+    value["envelopeVersion"] = serde_json::json!(3);
+    let altered = compact(&value);
+    assert!(matches!(
+        check_stored(
+            2,
+            &altered,
+            &opaque_attestation_digest(&altered),
+            BASE,
+            &baseline_a,
+            &evidence
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    let mut value: serde_json::Value = serde_json::from_str(&envelope_json).unwrap();
+    value["policyVersion"] = serde_json::json!(2);
+    let altered = compact(&value);
+    assert!(matches!(
+        check_stored(
+            2,
+            &altered,
+            &opaque_attestation_digest(&altered),
+            BASE,
+            &baseline_a,
+            &evidence
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    let mut value: serde_json::Value = serde_json::from_str(&envelope_json).unwrap();
+    value["extra"] = serde_json::json!(true);
+    let altered = compact(&value);
+    assert!(matches!(
+        check_stored(
+            2,
+            &altered,
+            &opaque_attestation_digest(&altered),
+            BASE,
+            &baseline_a,
+            &evidence
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    let mut value: serde_json::Value = serde_json::from_str(&envelope_json).unwrap();
+    value["identity"] = serde_json::to_value(&identity_b).unwrap();
+    let altered = compact(&value);
+    assert!(matches!(
+        check_stored(
+            2,
+            &altered,
+            &opaque_attestation_digest(&altered),
+            BASE,
+            &baseline_a,
+            &evidence
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    let mut value: serde_json::Value = serde_json::from_str(&envelope_json).unwrap();
+    let object = value.as_object().unwrap();
+    let reordered = [
+        "tree",
+        "envelopeVersion",
+        "policyVersion",
+        "identity",
+        "base",
+        "entryCount",
+        "entryCommitment",
+    ]
+    .iter()
+    .map(|key| ((*key).to_string(), object.get(*key).unwrap().clone()))
+    .collect::<serde_json::Map<_, _>>();
+    let reordered = compact(&serde_json::Value::Object(reordered));
+    assert!(matches!(
+        check_stored(
+            2,
+            &reordered,
+            &opaque_attestation_digest(&reordered),
+            BASE,
+            &baseline_a,
+            &evidence
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    let whitespace = format!(" {envelope_json}");
+    assert!(matches!(
+        check_stored(
+            2,
+            &whitespace,
+            &opaque_attestation_digest(&whitespace),
+            BASE,
+            &baseline_a,
+            &evidence
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    let oversized = format!(
+        "{envelope_json}{}",
+        " ".repeat(MAX_ATTESTATION_ENVELOPE_BYTES + 1)
+    );
+    assert!(matches!(
+        check_stored(
+            2,
+            &oversized,
+            &opaque_attestation_digest(&oversized),
+            BASE,
+            &baseline_a,
+            &evidence
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+
+    // Zero and oversized expectations are rejected by the encoder/validator.
+    assert!(matches!(
+        encode_attestation(&baseline_a, &opaque_at(BASE, TREE, 0, [7; 32])),
+        Err(EvidenceStorageError::InvalidInput)
+    ));
+    assert!(matches!(
+        check_stored(
+            2,
+            &envelope_json,
+            &digest,
+            BASE,
+            &baseline_a,
+            &opaque_at(BASE, TREE, 0, [7; 32])
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+
+    // An oversized stored row is rejected by the SQL reader before parsing.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let scope_key = scope.to_string();
+    tx.execute(
+        "INSERT INTO change_evidence_names(repo_scope,baseline_name) VALUES (?1,'swapped')",
+        params![scope_key],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO change_evidence_attestations
+         (repo_scope,base,baseline_name,baseline_digest,attestation_version,
+          input_identity_json,attestation_digest,observed_at)
+         VALUES (?1,?2,'swapped',?3,2,?4,?5,?6)",
+        params![
+            scope_key,
+            BASE,
+            baseline_b.digest(),
+            oversized,
+            "blake3:".to_string() + &"0".repeat(64),
+            TIME
+        ],
+    )
+    .unwrap();
+    let swapped_key = prepared_key("swapped", baseline_b.digest());
+    assert!(matches!(
+        read_attestation(&tx, &scope_key, &swapped_key, &baseline_b, &evidence),
+        Err(WriteError::Corrupt)
+    ));
+    tx.rollback().unwrap();
+
+    // A digest swap is rejected on the frozen ordinary v1 path too.
+    let (_, json, digest) = encode_attestation(&baseline_a, &ordinary()).unwrap();
+    assert!(matches!(
+        check_stored(1, &json, &digest, BASE, &baseline_a, &ordinary()),
+        Ok(())
+    ));
+    assert!(matches!(
+        check_stored(
+            1,
+            &json,
+            &format!("blake3:{}", "0".repeat(64)),
+            BASE,
+            &baseline_a,
+            &ordinary()
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+}
+
+#[test]
+fn frozen_v1_attestation_reader_refuses_v2_and_accepts_v1() {
+    let (mut conn, scope, digest) = setup("fixture");
+    let baseline = read_verified(&conn, "fixture");
+    let key = prepared_key("fixture", &digest);
+    let identity_json = baseline.identity_json().to_owned();
+    let expected_digest = content_digest(&identity_json);
+
+    verify_attestation_v1(
+        1,
+        &identity_json,
+        &expected_digest,
+        &identity_json,
+        &expected_digest,
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_attestation_v1(
+            2,
+            &identity_json,
+            &expected_digest,
+            &identity_json,
+            &expected_digest
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    assert!(matches!(
+        verify_attestation_v1(
+            2,
+            "not-json",
+            &expected_digest,
+            &identity_json,
+            &expected_digest
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+
+    commit_guarded(&mut conn, scope, &key, &baseline, FIRST, ordinary()).unwrap();
+    let scope_key = scope.to_string();
+    assert_eq!(
+        read_attestation(&conn, &scope_key, &key, &baseline, &ordinary()).unwrap(),
+        Some(parse_time(FIRST))
+    );
+
+    let opaque_digest = insert_baseline_row(&conn, "opaque", &identity(BASE));
+    let opaque_baseline = read_verified(&conn, "opaque");
+    let opaque_key = prepared_key("opaque", &opaque_digest);
+    let evidence = opaque_at(BASE, TREE, 1, [7; 32]);
+    commit_guarded(
+        &mut conn,
+        scope,
+        &opaque_key,
+        &opaque_baseline,
+        FIRST,
+        evidence,
+    )
+    .unwrap();
+    let (version, v2_json, v2_digest) = encode_attestation(&opaque_baseline, &evidence).unwrap();
+    assert_eq!(version, 2);
+    assert!(matches!(
+        verify_attestation_v1(
+            2,
+            &v2_json,
+            &v2_digest,
+            opaque_baseline.identity_json(),
+            &expected_digest
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    assert!(matches!(
+        validate_stored_attestation(2, &v2_json, &v2_digest, BASE, &opaque_baseline, &ordinary()),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    assert!(matches!(
+        read_attestation(
+            &conn,
+            &scope_key,
+            &opaque_key,
+            &opaque_baseline,
+            &ordinary()
+        ),
+        Err(WriteError::Corrupt)
+    ));
+}
+
+#[test]
+fn v1_and_v2_expectations_never_upgrade_or_downgrade() {
+    let (mut conn, scope, digest) = setup("fixture");
+    let baseline = read_verified(&conn, "fixture");
+    let key = prepared_key("fixture", &digest);
+    let scope_key = scope.to_string();
+    let evidence = opaque_at(BASE, TREE, 1, [7; 32]);
+
+    let first = commit_guarded(&mut conn, scope, &key, &baseline, FIRST, ordinary()).unwrap();
+    assert_eq!(first.observed, parse_time(FIRST));
+    let (version, input, stored_digest, observed) = attestation_row(&conn, "fixture");
+    assert_eq!(version, 1);
+    assert_eq!(input, baseline.identity_json());
+    assert_eq!(stored_digest, content_digest(baseline.identity_json()));
+    assert_eq!(parse_time(&observed), parse_time(FIRST));
+
+    // An existing v1 row under the opaque expectation is corrupt even though
+    // its v1 bytes and digest match the baseline identity.
+    assert!(matches!(
+        read_attestation(&conn, &scope_key, &key, &baseline, &evidence),
+        Err(WriteError::Corrupt)
+    ));
+    assert!(matches!(
+        validate_stored_attestation(1, &input, &stored_digest, BASE, &baseline, &evidence),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    assert!(matches!(
+        commit_guarded(&mut conn, scope, &key, &baseline, LATER, evidence),
+        Err(WriteError::Corrupt)
+    ));
+    assert_eq!(
+        attestation_row(&conn, "fixture"),
+        (1, input.clone(), stored_digest.clone(), observed.clone())
+    );
+
+    // Repeated ordinary attestation returns the original observation unchanged.
+    let repeated = commit_guarded(&mut conn, scope, &key, &baseline, LATER, ordinary()).unwrap();
+    assert_eq!(repeated.observed, parse_time(FIRST));
+    assert_eq!(
+        attestation_row(&conn, "fixture"),
+        (1, input, stored_digest, observed)
+    );
+
+    // The immutability trigger refuses UPDATE.
+    let update = conn
+        .execute(
+            "UPDATE change_evidence_attestations SET observed_at=?1 WHERE baseline_name='fixture'",
+            [LATER],
+        )
+        .unwrap_err();
+    assert!(
+        update
+            .to_string()
+            .contains("change-evidence-attestation-immutable")
+    );
+    assert_eq!(
+        parse_time(&attestation_row(&conn, "fixture").3),
+        parse_time(FIRST)
+    );
+
+    // A v2 row under an ordinary expectation is corrupt and never downgraded.
+    let v2_digest = insert_baseline_row(&conn, "opaque", &identity(BASE));
+    let v2_baseline = read_verified(&conn, "opaque");
+    let v2_key = prepared_key("opaque", &v2_digest);
+    let v2_first =
+        commit_guarded(&mut conn, scope, &v2_key, &v2_baseline, FIRST, evidence).unwrap();
+    assert_eq!(v2_first.observed, parse_time(FIRST));
+    let (v2_version, v2_input, v2_stored_digest, v2_observed) = attestation_row(&conn, "opaque");
+    assert_eq!(v2_version, 2);
+    assert!(matches!(
+        read_attestation(&conn, &scope_key, &v2_key, &v2_baseline, &ordinary()),
+        Err(WriteError::Corrupt)
+    ));
+    assert!(matches!(
+        validate_stored_attestation(
+            2,
+            &v2_input,
+            &v2_stored_digest,
+            BASE,
+            &v2_baseline,
+            &ordinary()
+        ),
+        Err(EvidenceStorageError::Corrupt)
+    ));
+    assert!(matches!(
+        commit_guarded(&mut conn, scope, &v2_key, &v2_baseline, LATER, ordinary()),
+        Err(WriteError::Corrupt)
+    ));
+    assert_eq!(
+        attestation_row(&conn, "opaque"),
+        (2, v2_input.clone(), v2_stored_digest, v2_observed.clone())
+    );
+    let repeated_v2 =
+        commit_guarded(&mut conn, scope, &v2_key, &v2_baseline, LATER, evidence).unwrap();
+    assert_eq!(repeated_v2.observed, parse_time(FIRST));
+    assert_eq!(
+        attestation_row(&conn, "opaque"),
+        (2, v2_input, v2_stored_digest, v2_observed)
+    );
+}
+
+#[test]
+fn registered_schema_allows_one_version_per_key_without_migration() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let migration_count = get_migrations_count();
+    // m57 corresponds to schema 61; m58 adds change-evidence storage. No
+    // migration is added for version 2.
+    assert_eq!(migration_count, 63);
+    get_migrations().to_latest(&mut conn).unwrap();
+    assert_eq!(get_migrations_count(), migration_count);
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(user_version, migration_count as i64);
+
+    let mut statement = conn
+        .prepare("PRAGMA table_info(change_evidence_attestations)")
+        .unwrap();
+    let columns: Vec<(String, String, i64, i64)> = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let version_column = columns
+        .iter()
+        .find(|column| column.0 == "attestation_version")
+        .unwrap();
+    assert_eq!(version_column.1, "INTEGER");
+    assert_eq!(version_column.2, 1);
+    assert_eq!(version_column.3, 0);
+    let primary_key: Vec<(i64, &str)> = columns
+        .iter()
+        .filter(|column| column.3 != 0)
+        .map(|column| (column.3, column.0.as_str()))
+        .collect();
+    assert_eq!(
+        primary_key,
+        vec![
+            (1i64, "repo_scope"),
+            (2i64, "base"),
+            (3i64, "baseline_name"),
+            (4i64, "baseline_digest")
+        ]
+    );
+    let table_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='change_evidence_attestations'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(table_sql.contains("attestation_version INTEGER NOT NULL"));
+    assert!(!table_sql.contains("CHECK"));
+    let trigger_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='change_evidence_attestation_immutable'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(trigger_sql.contains("RAISE(ABORT, 'change-evidence-attestation-immutable')"));
+
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let digest = insert_baseline_row(&conn, "fixture", &identity(BASE));
+    let scope = provision_scope(&mut conn);
+    let scope_key = scope.to_string();
+    conn.execute(
+        "INSERT INTO change_evidence_names(repo_scope,baseline_name) VALUES (?1,'fixture')",
+        params![scope_key],
+    )
+    .unwrap();
+    let identity_json = canonical_identity_json(&identity(BASE)).unwrap();
+    conn.execute(
+        "INSERT INTO change_evidence_attestations
+         (repo_scope,base,baseline_name,baseline_digest,attestation_version,
+          input_identity_json,attestation_digest,observed_at)
+         VALUES (?1,?2,'fixture',?3,1,?4,?5,?6)",
+        params![
+            scope_key,
+            BASE,
+            digest,
+            identity_json,
+            content_digest(&identity_json),
+            TIME
+        ],
+    )
+    .unwrap();
+    let duplicate = conn
+        .execute(
+            "INSERT INTO change_evidence_attestations
+             (repo_scope,base,baseline_name,baseline_digest,attestation_version,
+              input_identity_json,attestation_digest,observed_at)
+             VALUES (?1,?2,'fixture',?3,2,?4,?5,?6)",
+            params![
+                scope_key,
+                BASE,
+                digest,
+                identity_json,
+                content_digest(&identity_json),
+                TIME
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        duplicate,
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation
+    ));
+    assert_eq!(row_count(&conn, "change_evidence_attestations"), 1);
+    let update = conn
+        .execute(
+            "UPDATE change_evidence_attestations SET attestation_version=2",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        update
+            .to_string()
+            .contains("change-evidence-attestation-immutable")
+    );
+    let stored_version: i64 = conn
+        .query_row(
+            "SELECT attestation_version FROM change_evidence_attestations",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_version, 1);
+}
+
+#[test]
+fn all_attestation_readers_require_explicit_evidence_and_reject_v1_under_opaque() {
+    let (mut conn, scope, digest) = setup("fixture");
+    let baseline = read_verified(&conn, "fixture");
+    let key = prepared_key("fixture", &digest);
+    let scope_key = scope.to_string();
+    let evidence = opaque_at(BASE, TREE, 1, [7; 32]);
+    commit_guarded(&mut conn, scope, &key, &baseline, FIRST, ordinary()).unwrap();
+
+    assert_eq!(
+        read_attestation(&conn, &scope_key, &key, &baseline, &ordinary()).unwrap(),
+        Some(parse_time(FIRST))
+    );
+    assert!(matches!(
+        read_attestation(&conn, &scope_key, &key, &baseline, &evidence),
+        Err(WriteError::Corrupt)
+    ));
+    require_prepared_attestation(&conn, scope, &key, &baseline, &ordinary()).unwrap();
+    assert!(matches!(
+        require_prepared_attestation(&conn, scope, &key, &baseline, &evidence),
+        Err(WriteError::Corrupt)
+    ));
+
+    let absent_digest = insert_baseline_row(&conn, "absent", &identity(BASE));
+    let absent_baseline = read_verified(&conn, "absent");
+    let absent_key = prepared_key("absent", &absent_digest);
+    assert_eq!(
+        read_attestation(
+            &conn,
+            &scope_key,
+            &absent_key,
+            &absent_baseline,
+            &ordinary()
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        read_attestation(&conn, &scope_key, &absent_key, &absent_baseline, &evidence).unwrap(),
+        None
+    );
+    assert!(matches!(
+        require_prepared_attestation(&conn, scope, &absent_key, &absent_baseline, &ordinary()),
+        Err(WriteError::AttestationMissing)
+    ));
+    assert!(matches!(
+        require_prepared_attestation(&conn, scope, &absent_key, &absent_baseline, &evidence),
+        Err(WriteError::AttestationMissing)
+    ));
+}
+
+#[test]
+fn all_attestation_writers_persist_only_verified_versions_and_never_default_ordinary() {
+    // Wrapper and guarded v1 ordinary write.
+    let (mut conn, scope, digest) = setup("fixture");
+    let baseline = read_verified(&conn, "fixture");
+    let key = prepared_key("fixture", &digest);
+    let written = commit_wrapper(&mut conn, scope, &key, &baseline, FIRST, &ordinary()).unwrap();
+    assert_eq!(written.observed, parse_time(FIRST));
+    let (version, input, stored_digest, observed) = attestation_row(&conn, "fixture");
+    assert_eq!(version, 1);
+    assert_eq!(input, baseline.identity_json());
+    assert_eq!(stored_digest, content_digest(baseline.identity_json()));
+    assert_eq!(observed, parse_time(FIRST).to_rfc3339());
+    let repeated = commit_wrapper(&mut conn, scope, &key, &baseline, LATER, &ordinary()).unwrap();
+    assert_eq!(repeated.observed, parse_time(FIRST));
+    assert_eq!(row_count(&conn, "change_evidence_attestations"), 1);
+
+    // Guarded v2 opaque write.
+    let (mut conn, scope, digest) = setup("opaque");
+    let baseline = read_verified(&conn, "opaque");
+    let key = prepared_key("opaque", &digest);
+    let evidence = opaque_at(BASE, TREE, 1, [7; 32]);
+    let written = commit_guarded(&mut conn, scope, &key, &baseline, FIRST, evidence).unwrap();
+    assert_eq!(written.observed, parse_time(FIRST));
+    let (version, input, stored_digest, observed) = attestation_row(&conn, "opaque");
+    let (encoded_version, encoded_input, encoded_digest) =
+        encode_attestation(&baseline, &evidence).unwrap();
+    assert_eq!(version, encoded_version);
+    assert_eq!(version, 2);
+    assert_eq!(input, encoded_input);
+    assert_eq!(stored_digest, encoded_digest);
+    assert_eq!(parse_time(&observed), parse_time(FIRST));
+    let repeated = commit_guarded(&mut conn, scope, &key, &baseline, LATER, evidence).unwrap();
+    assert_eq!(repeated.observed, parse_time(FIRST));
+    assert_eq!(row_count(&conn, "change_evidence_attestations"), 1);
+
+    // Evidence base mismatch and zero count never insert a row.
+    let (mut conn, scope, digest) = setup("mismatch");
+    let baseline = read_verified(&conn, "mismatch");
+    let key = prepared_key("mismatch", &digest);
+    assert!(matches!(
+        commit_guarded(
+            &mut conn,
+            scope,
+            &key,
+            &baseline,
+            FIRST,
+            opaque_at(HEAD, TREE, 1, [7; 32])
+        ),
+        Err(WriteError::InvalidInput)
+    ));
+    assert_eq!(row_count(&conn, "change_evidence_attestations"), 0);
+    assert!(matches!(
+        commit_guarded(
+            &mut conn,
+            scope,
+            &key,
+            &baseline,
+            FIRST,
+            opaque_at(BASE, TREE, 0, [7; 32])
+        ),
+        Err(WriteError::InvalidInput)
+    ));
+    assert_eq!(row_count(&conn, "change_evidence_attestations"), 0);
+
+    // Existing v1 under Opaque and v2 under Ordinary never update a row.
+    let (mut conn, scope, digest) = setup("v1-existing");
+    let baseline = read_verified(&conn, "v1-existing");
+    let key = prepared_key("v1-existing", &digest);
+    commit_guarded(&mut conn, scope, &key, &baseline, FIRST, ordinary()).unwrap();
+    let before = attestation_row(&conn, "v1-existing");
+    assert!(matches!(
+        commit_guarded(
+            &mut conn,
+            scope,
+            &key,
+            &baseline,
+            LATER,
+            opaque_at(BASE, TREE, 1, [7; 32])
+        ),
+        Err(WriteError::Corrupt)
+    ));
+    assert_eq!(attestation_row(&conn, "v1-existing"), before);
+    assert_eq!(row_count(&conn, "change_evidence_attestations"), 1);
+}
+
+#[test]
+fn prepared_write_requires_matching_v2_attestation() {
+    // Matching v2 attestation and expectation with Git evidence succeeds.
+    let (mut conn, scope, digest) = setup("prepared");
+    let baseline = read_verified(&conn, "prepared");
+    let evidence = opaque_at(BASE, TREE, 1, [7; 32]);
+    let key = prepared_key("prepared", &digest);
+    commit_guarded(&mut conn, scope, &key, &baseline, FIRST, evidence).unwrap();
+    let body = prepared_body(&key);
+    let expectation = expectation(
+        &mut conn,
+        scope,
+        prepared_key("prepared", &digest),
+        &evidence,
+    );
+    let committed =
+        committed_prepared(&mut conn, expectation, &baseline, &generation(BASE), &body).unwrap();
+    assert_eq!(committed.generation, 1);
+    assert_eq!(row_count(&conn, "change_evidence_prepared"), 1);
+
+    // The non-guarded wrapper accepts the same matching v2 expectation.
+    let (mut conn, scope, digest) = setup("wrapper");
+    let baseline = read_verified(&conn, "wrapper");
+    let key = prepared_key("wrapper", &digest);
+    commit_guarded(&mut conn, scope, &key, &baseline, FIRST, evidence).unwrap();
+    let body = prepared_body(&key);
+    let expectation = expectation(
+        &mut conn,
+        scope,
+        prepared_key("wrapper", &digest),
+        &evidence,
+    );
+    let committed = commit_prepared(
+        &mut conn,
+        expectation,
+        &baseline,
+        &generation(BASE),
+        &body,
+        parse_time(LATER),
+    )
+    .unwrap();
+    assert_eq!(committed.generation, 1);
+    assert_eq!(row_count(&conn, "change_evidence_prepared"), 1);
+
+    // Missing attestation writes no prepared record.
+    let (mut conn, scope, digest) = setup("missing");
+    let baseline = read_verified(&conn, "missing");
+    let key = prepared_key("missing", &digest);
+    let body = prepared_body(&key);
+    let expectation = expectation(
+        &mut conn,
+        scope,
+        prepared_key("missing", &digest),
+        &evidence,
+    );
+    assert!(matches!(
+        committed_prepared(&mut conn, expectation, &baseline, &generation(BASE), &body),
+        Err(WriteError::AttestationMissing)
+    ));
+    assert_eq!(row_count(&conn, "change_evidence_prepared"), 0);
+
+    // A v1 attestation under an opaque expectation writes no prepared record.
+    let (mut conn, scope, digest) = setup("v1");
+    let baseline = read_verified(&conn, "v1");
+    let key = prepared_key("v1", &digest);
+    commit_guarded(&mut conn, scope, &key, &baseline, FIRST, ordinary()).unwrap();
+    let body = prepared_body(&key);
+    let expectation = expectation(&mut conn, scope, prepared_key("v1", &digest), &evidence);
+    assert!(matches!(
+        committed_prepared(&mut conn, expectation, &baseline, &generation(BASE), &body),
+        Err(WriteError::Corrupt)
+    ));
+    assert_eq!(row_count(&conn, "change_evidence_prepared"), 0);
+
+    // A mismatched v2 tree evidence also writes no prepared record.
+    let (mut conn, scope, digest) = setup("wrong-tree");
+    let baseline = read_verified(&conn, "wrong-tree");
+    let key = prepared_key("wrong-tree", &digest);
+    commit_guarded(&mut conn, scope, &key, &baseline, FIRST, evidence).unwrap();
+    let body = prepared_body(&key);
+    let wrong = opaque_at(BASE, OTHER_TREE, 1, [7; 32]);
+    let expectation = expectation(
+        &mut conn,
+        scope,
+        prepared_key("wrong-tree", &digest),
+        &wrong,
+    );
+    assert!(matches!(
+        committed_prepared(&mut conn, expectation, &baseline, &generation(BASE), &body),
+        Err(WriteError::Corrupt)
+    ));
+    assert_eq!(row_count(&conn, "change_evidence_prepared"), 0);
+
+    // A matching v2 row under an ordinary expectation is also rejected.
+    let (mut conn, scope, digest) = setup("v2-ordinary");
+    let baseline = read_verified(&conn, "v2-ordinary");
+    let key = prepared_key("v2-ordinary", &digest);
+    commit_guarded(&mut conn, scope, &key, &baseline, FIRST, evidence).unwrap();
+    let body = prepared_body(&key);
+    let expectation = expectation(
+        &mut conn,
+        scope,
+        prepared_key("v2-ordinary", &digest),
+        &ordinary(),
+    );
+    assert!(matches!(
+        committed_prepared(&mut conn, expectation, &baseline, &generation(BASE), &body),
+        Err(WriteError::Corrupt)
+    ));
+    assert_eq!(row_count(&conn, "change_evidence_prepared"), 0);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+mod derivation_fixtures {
+    use super::*;
+    use crate::state::storage::change_evidence::writes::content_digest;
+    use std::fs;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicBool;
+
+    pub(super) fn git_command(root: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("missing-fixture-config"))
+            .env("XDG_CONFIG_HOME", root.join("missing-fixture-xdg-config"))
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_AUTHOR_NAME", "Fixture Operator")
+            .env("GIT_COMMITTER_NAME", "Fixture Operator")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .args(args);
+        command
+    }
+
+    pub(super) fn git(root: &Path, args: &[&str]) -> String {
+        let output = git_command(root, args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    pub(super) fn git_stdin(root: &Path, args: &[&str], input: &[u8]) -> String {
+        let mut child = git_command(root, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    pub(super) fn physical_root(dir: &tempfile::TempDir) -> PathBuf {
+        #[cfg(windows)]
+        let physical = dunce::canonicalize(dir.path()).expect("canonicalize private fixture");
+        #[cfg(not(windows))]
+        let physical = dir.path().to_path_buf();
+        physical
+    }
+
+    pub(super) fn init_repo(root: &Path) {
+        git(
+            root,
+            &["init", "--quiet", "--object-format=sha1", "--template="],
+        );
+        git(root, &["config", "core.autocrlf", "false"]);
+        fs::create_dir_all(root.join(".git/objects/pack")).unwrap();
+        fs::create_dir_all(root.join(".ledgerful/state")).unwrap();
+    }
+
+    pub(super) fn raw_tree(entries: &[(&str, &[u8], &str)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (mode, name, oid) in entries {
+            bytes.extend_from_slice(mode.as_bytes());
+            bytes.push(b' ');
+            bytes.extend_from_slice(name);
+            bytes.push(0);
+            let id = ObjectId::from_hex(oid.as_bytes()).unwrap();
+            bytes.extend_from_slice(id.as_bytes());
+        }
+        bytes
+    }
+
+    pub(super) fn entry<'a>(
+        mode: &'a str,
+        name: &'a [u8],
+        oid: &'a str,
+    ) -> (&'a str, &'a [u8], &'a str) {
+        (mode, name, oid)
+    }
+
+    pub(super) fn store_tree(root: &Path, entries: &[(&str, &[u8], &str)]) -> String {
+        let bytes = raw_tree(entries);
+        git_stdin(
+            root,
+            &["hash-object", "-t", "tree", "-w", "--stdin"],
+            &bytes,
+        )
+    }
+
+    pub(super) fn store_commit(
+        root: &Path,
+        tree: &str,
+        parent: Option<&str>,
+        message: &str,
+    ) -> String {
+        let mut body = format!("tree {tree}\n");
+        if let Some(parent) = parent {
+            body.push_str(&format!("parent {parent}\n"));
+        }
+        body.push_str(
+            "author Fixture Operator <fixture@example.invalid> 1700000000 +0000\n\
+             committer Fixture Operator <fixture@example.invalid> 1700000000 +0000\n\n",
+        );
+        body.push_str(message);
+        body.push('\n');
+        git_stdin(
+            root,
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            body.as_bytes(),
+        )
+    }
+
+    pub(super) fn point_head(root: &Path, commit: &str) {
+        let branch = git(root, &["symbolic-ref", "--short", "HEAD"]);
+        let target = format!("refs/heads/{branch}");
+        git(root, &["update-ref", &target, commit]);
+    }
+
+    pub(super) fn special_oid() -> &'static str {
+        "abababababababababababababababababababab"
+    }
+
+    pub(super) fn open_observation<'a>(
+        root: &Path,
+        interrupted: &'a AtomicBool,
+        memory: &'a crate::change_evidence::buffer::MemoryBudget,
+    ) -> Observation<'a> {
+        Observation::open(
+            root,
+            Instant::now() + Duration::from_secs(30),
+            interrupted,
+            4 * 1024 * 1024,
+            64 * 1024 * 1024,
+            memory,
+        )
+        .unwrap()
+    }
+
+    pub(super) fn seed_v1_database(root: &Path) -> PathBuf {
+        let path = root.join(".ledgerful/state/ledger.db");
+        let mut conn = Connection::open(&path).unwrap();
+        get_migrations().to_latest(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let identity = identity(BASE);
+        let digest = insert_baseline_row(&conn, "seeded", &identity);
+        let scope = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let scope_guard = [9u8; 32];
+        conn.execute(
+            "INSERT INTO change_evidence_scopes(repo_scope,scope_guard,created_at)
+             VALUES (?1,?2,?3)",
+            params![scope, scope_guard.as_slice(), TIME],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_evidence_names(repo_scope,baseline_name)
+             VALUES (?1,'seeded')",
+            [scope],
+        )
+        .unwrap();
+        let identity_json = canonical_identity_json(&identity).unwrap();
+        conn.execute(
+            "INSERT INTO change_evidence_attestations
+             (repo_scope,base,baseline_name,baseline_digest,attestation_version,
+              input_identity_json,attestation_digest,observed_at)
+             VALUES (?1,?2,'seeded',?3,1,?4,?5,?6)",
+            params![
+                scope,
+                BASE,
+                digest,
+                identity_json,
+                content_digest(&identity_json),
+                TIME
+            ],
+        )
+        .unwrap();
+        path
+    }
+
+    pub(super) fn database_snapshot(path: &Path) -> Vec<String> {
+        let conn = Connection::open(path).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT repo_scope,base,baseline_name,baseline_digest,attestation_version,
+                        input_identity_json,attestation_digest,observed_at
+                 FROM change_evidence_attestations ORDER BY baseline_name",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok(format!(
+                    "{:?}",
+                    (
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    )
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap();
+        let prepared = row_count(&conn, "change_evidence_prepared");
+        let mut snapshot = rows;
+        snapshot.push(format!("prepared={prepared}"));
+        snapshot
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn prepare_and_server_refuse_before_lookup_when_attestation_context_cannot_be_derived() {
+    use derivation_fixtures::*;
+
+    // Observation::attestation_evidence_for_tree accepts ordinary and verified
+    // special trees and refuses missing, invalid, unsafe, aliased and capped
+    // trees with concrete errors.
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+    let empty_tree = store_tree(&root, &[]);
+    let special_tree = store_tree(&root, &[entry("120000", b"link", special_oid())]);
+    let unknown_mode_tree = store_tree(&root, &[entry("100664", b"odd", special_oid())]);
+    let long_component = vec![b'a'; 256];
+    let long_component_tree = store_tree(&root, &[entry("120000", &long_component, special_oid())]);
+    let backslash_tree = store_tree(&root, &[entry("120000", b"bad\\name", special_oid())]);
+    let ledgerful_tree = store_tree(&root, &[entry("120000", b".ledgerful", special_oid())]);
+    let non_utf8_tree = store_tree(&root, &[entry("120000", &[0xff, b'x'], special_oid())]);
+    let alias_tree = store_tree(
+        &root,
+        &[
+            entry("120000", b"Docs", special_oid()),
+            entry("120000", b"docs", special_oid()),
+        ],
+    );
+    let leaf_name = vec![b'l'; 255];
+    let dir_name = vec![b'd'; 255];
+    let mut nested = store_tree(&root, &[entry("120000", &leaf_name, special_oid())]);
+    for _ in 0..15 {
+        nested = store_tree(&root, &[entry("40000", &dir_name, &nested)]);
+    }
+    {
+        let interrupted = AtomicBool::new(false);
+        let memory = crate::change_evidence::buffer::MemoryBudget::new(4 * 1024 * 1024);
+        let mut observation = open_observation(&root, &interrupted, &memory);
+        assert_eq!(
+            observation
+                .attestation_evidence_for_tree(oid(BASE), oid(&empty_tree))
+                .unwrap(),
+            ordinary()
+        );
+        let observed = observation
+            .attestation_evidence_for_tree(oid(BASE), oid(&special_tree))
+            .unwrap();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"ledgerful/change-evidence/opaque-tree-entries/v1\0");
+        hasher.update(&1u32.to_be_bytes());
+        hasher.update(oid(BASE).as_bytes());
+        hasher.update(oid(&special_tree).as_bytes());
+        hasher.update(&1u64.to_be_bytes());
+        hasher.update(&4u64.to_be_bytes());
+        hasher.update(b"link");
+        hasher.update(&0o120000u32.to_be_bytes());
+        hasher.update(oid(special_oid()).as_bytes());
+        assert_eq!(
+            observed,
+            AttestationEvidence::Opaque {
+                base: oid(BASE),
+                tree: oid(&special_tree),
+                count: 1,
+                commitment: *hasher.finalize().as_bytes(),
+            }
+        );
+        assert_eq!(
+            observation
+                .attestation_evidence_for_tree(
+                    oid(BASE),
+                    oid("5555555555555555555555555555555555555555")
+                )
+                .err(),
+            Some("missing-object")
+        );
+        assert_eq!(
+            observation
+                .attestation_evidence_for_tree(oid(BASE), oid(&unknown_mode_tree))
+                .err(),
+            Some("unsupported-tree-mode")
+        );
+        assert_eq!(
+            observation
+                .attestation_evidence_for_tree(oid(BASE), oid(&long_component_tree))
+                .err(),
+            Some("unsupported-tree-path")
+        );
+        assert_eq!(
+            observation
+                .attestation_evidence_for_tree(oid(BASE), oid(&nested))
+                .err(),
+            Some("tree-path-cap")
+        );
+        for tree in [&backslash_tree, &ledgerful_tree, &non_utf8_tree] {
+            assert_eq!(
+                observation
+                    .attestation_evidence_for_tree(oid(BASE), oid(tree))
+                    .err(),
+                Some("unsupported-tree-path")
+            );
+        }
+        assert_eq!(
+            observation
+                .attestation_evidence_for_tree(oid(BASE), oid(&alias_tree))
+                .err(),
+            Some("tree-path-alias")
+        );
+    }
+
+    // prepare_in_phase refuses underivable parent trees before opening the
+    // store, leaving the seeded v1 row byte-identical.
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = physical_root(&dir);
+    let root = fixture.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_repo(&root);
+    let valid_tree = store_tree(&root, &[]);
+    let unknown_mode_tree = store_tree(&root, &[entry("100664", b"odd", special_oid())]);
+    let long_component = vec![b'a'; 256];
+    let long_component_tree = store_tree(&root, &[entry("120000", &long_component, special_oid())]);
+    let backslash_tree = store_tree(&root, &[entry("120000", b"bad\\name", special_oid())]);
+    let ledgerful_tree = store_tree(&root, &[entry("120000", b".ledgerful", special_oid())]);
+    let non_utf8_tree = store_tree(&root, &[entry("120000", &[0xff, b'x'], special_oid())]);
+    let leaf_name = vec![b'l'; 255];
+    let dir_name = vec![b'd'; 255];
+    let mut nested = store_tree(&root, &[entry("120000", &leaf_name, special_oid())]);
+    for _ in 0..15 {
+        nested = store_tree(&root, &[entry("40000", &dir_name, &nested)]);
+    }
+    let db_path = seed_v1_database(&root);
+    let before = database_snapshot(&db_path);
+    let layout = Layout::new(camino::Utf8Path::from_path(&root).unwrap());
+    let malformed_cases = [
+        (
+            "missing",
+            "5555555555555555555555555555555555555555".to_owned(),
+        ),
+        ("unknown-mode", unknown_mode_tree.clone()),
+        ("overlong-component", long_component_tree.clone()),
+        ("total-path-cap", nested.clone()),
+        ("backslash", backslash_tree.clone()),
+        (".ledgerful", ledgerful_tree.clone()),
+        ("non-utf8", non_utf8_tree.clone()),
+    ];
+    for (label, parent_tree) in malformed_cases {
+        let base = store_commit(&root, &parent_tree, None, "base");
+        let head = store_commit(&root, &valid_tree, Some(&base), "head");
+        point_head(&root, &head);
+        crate::change_evidence::pack_store::reset_baseline_store_open_probe();
+        let mut facts = baseline_producer::BaselineFacts::default();
+        let result = baseline_producer::prepare(
+            &layout,
+            crate::state::layout::StateDirOrigin::RepositoryLocal,
+            "seeded",
+            &mut facts,
+        );
+        let Err(reasons) = result else {
+            panic!("{label} must refuse before lookup");
+        };
+        assert_eq!(reasons, vec!["pair-unavailable".to_owned()], "{label}");
+        assert_eq!(
+            crate::change_evidence::pack_store::baseline_store_open_probe_count(),
+            0,
+            "{label}"
+        );
+        assert_eq!(database_snapshot(&db_path), before, "{label}");
+    }
+
+    // The HTTP response path derives parent evidence before the first passive
+    // snapshot/read and refuses without any SQL attestation lookup.
+    #[cfg(feature = "web")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = physical_root(&dir);
+        let root = fixture.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        init_repo(&root);
+        let valid_tree = store_tree(&root, &[]);
+        let overlong = store_tree(&root, &[entry("120000", &[b'a'; 256], special_oid())]);
+        let base = store_commit(&root, &overlong, None, "base");
+        let head = store_commit(&root, &valid_tree, Some(&base), "head");
+        point_head(&root, &head);
+        seed_v1_database(&root);
+        let layout = Layout::new(camino::Utf8Path::from_path(&root).unwrap());
+        let query = crate::change_evidence::http_query::ChangeEvidenceQuery {
+            repo_scope: Uuid::parse_str("4826be00-5419-4a5a-9b51-27c0383dad03").unwrap(),
+            head: oid(&head),
+            base: oid(&base),
+            baseline_name: None,
+            baseline_digest: None,
+        };
+        assert_eq!(
+            crate::change_evidence::pack_store::passive_db::snapshot_probe_positive_control(),
+            1
+        );
+        crate::change_evidence::pack_store::passive_db::reset_snapshot_probe();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async move {
+            let gate = crate::change_evidence::http_worker::WorkerGate::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            gate.try_start(deadline, move |worker| {
+                crate::commands::web::server::read_response_for_test(
+                    query,
+                    &layout,
+                    crate::state::layout::StateDirOrigin::RepositoryLocal,
+                    &worker,
+                )
+            })
+            .unwrap()
+            .wait()
+            .await
+        });
+        assert!(matches!(
+            result,
+            Err(
+                crate::change_evidence::http_worker::WorkerError::PassiveRead(
+                    crate::change_evidence::pack_store::passive_db::PassiveReadError::PairNotFound
+                )
+            )
+        ));
+        assert_eq!(
+            crate::change_evidence::pack_store::passive_db::snapshot_probe_count(),
+            0
+        );
+    }
+}

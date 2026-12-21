@@ -5,6 +5,7 @@ use crate::change_evidence::{
     http_query::{ChangeEvidenceQuery, parse_change_evidence_query},
     http_verification::VerificationSection,
     http_worker::{DetachedResponse, WorkerContext, WorkerError},
+    opaque::AttestationEvidence,
     pack_store::{
         Observation,
         passive_db::{
@@ -182,6 +183,34 @@ impl From<WorkerError> for Problem {
 
 fn scope_error(cause: ScopeCause) -> WorkerError {
     WorkerError::PassiveRead(PassiveReadError::ScopeUnavailable(cause))
+}
+
+/// Map an underivable parent-tree attestation context before any passive
+/// snapshot or SQL lookup. Exhausted budgets are request-budget bounded;
+/// missing, invalid, aliased, unsafe or overlong trees cannot be a known pair.
+fn attestation_derivation_error(reason: &'static str) -> PassiveReadError {
+    match reason {
+        "deadline"
+        | "interrupted"
+        | "work-cap"
+        | "memory-cap"
+        | "read-budget"
+        | "aggregate-cap"
+        | "pack-read-cap"
+        | "allocation"
+        | "allocation-cap"
+        | "tree-walk-entry-cap"
+        | "tree-depth-cap"
+        | "tree-path-cap"
+        | "tree-byte-cap"
+        | "tree-entry-cap"
+        | "declared-size-cap"
+        | "stored-bytes-cap"
+        | "pack-cap"
+        | "index-entry-cap"
+        | "opaque-entry-cap" => PassiveReadError::RequestBudget,
+        _ => PassiveReadError::PairNotFound,
+    }
 }
 
 /// The cause of a failed pack-inventory confirmation: the one reason that names a changed
@@ -439,6 +468,9 @@ fn read_response(
         }
         Err(error) => return Err(WorkerError::PassiveRead(error)),
     };
+    let parent_attestation = observation
+        .attestation_evidence_for_tree(pair.commits().parent, pair.commits().parent_tree)
+        .map_err(|reason| WorkerError::PassiveRead(attestation_derivation_error(reason)))?;
     let read = observation
         .read_passive_evidence(
             layout,
@@ -452,6 +484,7 @@ fn read_response(
                     .as_deref()
                     .zip(query.baseline_digest.as_deref()),
                 earlier: None,
+                attestation: &parent_attestation,
             }),
         )
         .map_err(WorkerError::PassiveRead)?;
@@ -495,6 +528,7 @@ fn read_response(
                 worker,
                 memory: &memory,
                 read_bytes: &read_bytes,
+                attestation: &parent_attestation,
             }
             .prove(&mut observation, &record, read.prepared_recheck, now);
             git = Ok(Some(record.evidence.git));
@@ -586,6 +620,16 @@ fn read_response(
     }
 }
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn read_response_for_test(
+    query: ChangeEvidenceQuery,
+    layout: &Layout,
+    origin: StateDirOrigin,
+    worker: &WorkerContext,
+) -> Result<DetachedResponse, WorkerError> {
+    read_response(query, layout, origin, worker)
+}
+
 fn current_guard(
     observation: &mut Observation<'_>,
     pair: &ScopedExactPair,
@@ -651,6 +695,7 @@ struct ProofRequest<'a> {
     worker: &'a WorkerContext,
     memory: &'a MemoryBudget,
     read_bytes: &'a std::sync::atomic::AtomicUsize,
+    attestation: &'a AttestationEvidence,
 }
 
 impl ProofRequest<'_> {
@@ -700,6 +745,7 @@ impl ProofRequest<'_> {
                         .as_deref()
                         .zip(self.query.baseline_digest.as_deref()),
                     earlier: Some(record),
+                    attestation: self.attestation,
                 }),
             )
             .map_err(|_| BaselineVerdict::LiveProofUnavailable)?;
