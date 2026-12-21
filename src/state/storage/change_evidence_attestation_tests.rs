@@ -561,7 +561,7 @@ fn opaque_attestation_rejects_corrupt_swapped_oversized_and_unrecognized_rows() 
         ),
         Err(EvidenceStorageError::Corrupt)
     ));
-    let mut value: serde_json::Value = serde_json::from_str(&envelope_json).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&envelope_json).unwrap();
     let object = value.as_object().unwrap();
     let reordered = [
         "tree",
@@ -1360,7 +1360,7 @@ mod derivation_fixtures {
         let bytes = raw_tree(entries);
         git_stdin(
             root,
-            &["hash-object", "-t", "tree", "-w", "--stdin"],
+            &["hash-object", "--literally", "-t", "tree", "-w", "--stdin"],
             &bytes,
         )
     }
