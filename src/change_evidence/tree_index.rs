@@ -172,11 +172,10 @@ impl<'a> TreeIndexWalk<'a> {
 
     pub(super) fn has_opaque_descendant(&self, directory: &[u8]) -> bool {
         self.entries.iter().any(|entry| {
+            let path: &[u8] = entry.path.as_ref();
             entry.class.is_opaque()
                 && (directory.is_empty()
-                    || (entry.path.len() > directory.len()
-                        && entry.path.starts_with(directory)
-                        && entry.path.get(directory.len()) == Some(&b'/')))
+                    || (path.starts_with(directory) && path.get(directory.len()) == Some(&b'/')))
         })
     }
 
