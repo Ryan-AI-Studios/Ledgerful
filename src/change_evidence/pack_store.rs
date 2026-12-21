@@ -1197,6 +1197,8 @@ fn read_error(error: ReadError) -> &'static str {
         ReadError::Bytes | ReadError::Aggregate => "pack-read-cap",
         ReadError::Memory => "memory-cap",
         ReadError::Deadline | ReadError::Interrupted => "deadline",
+        #[cfg(test)]
+        ReadError::SeamProhibited => "seam-prohibited-filesystem-access",
         _ => "inventory-unavailable",
     }
 }
@@ -1347,6 +1349,8 @@ impl<'a> PackStore<'a> {
         limit: Option<usize>,
         work: &mut Work<'a>,
     ) -> PackResult<ReservedBytes<'a>> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        super::access_probe::before_object(id, kind)?;
         let mut matches = self.packs.iter().filter(|pack| pack.contains(id));
         let pack = matches.next().ok_or("missing-object")?;
         if matches.next().is_some() {

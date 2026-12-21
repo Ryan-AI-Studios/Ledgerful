@@ -2,6 +2,7 @@
 #[cfg(windows)]
 use super::buffer::Reservation;
 use super::buffer::{MemoryBudget, ReservedBytes};
+use super::opaque::OpaqueKind;
 #[cfg(any(windows, target_os = "linux"))]
 use super::pack::Work;
 use std::fs::File;
@@ -50,6 +51,9 @@ pub(crate) enum ReadError {
     Allocation,
     #[error("repository input could not be opened or read")]
     Io(#[from] io::Error),
+    #[cfg(test)]
+    #[error("seam-prohibited-filesystem-access")]
+    SeamProhibited,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -502,6 +506,13 @@ pub(crate) enum EntryKind {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpaqueObservation {
+    Link,
+    SurrogateFile,
+    GitlinkDirectory,
+}
+
 pub(crate) enum NativeDirectoryRow<'a> {
     NameBytes(usize),
     Entry {
@@ -551,12 +562,53 @@ impl ContainedRoot {
         directory: bool,
         budget: &ReadBudget<'_>,
     ) -> Result<Identity, ReadError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        super::access_probe::before_fs(
+            super::access_probe::FsOp::ObserveEntry,
+            relative,
+            super::access_probe::FsContext::Ordinary,
+        )?;
         budget.checkpoint()?;
         validate_relative(relative)?;
         let identity = self.root.observe_entry(relative, directory, budget)?;
         budget.checkpoint()?;
         Ok(identity)
     }
+
+    // 0709-opaque-policy-begin
+    /// Observe one tree-verified opaque entry without following or reading its contents.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the baseline proof in 0709 phase 4 part B"
+        )
+    )]
+    pub(crate) fn observe_opaque_entry(
+        &self,
+        relative: &str,
+        expected: OpaqueKind,
+        symlinks: Option<bool>,
+        budget: &ReadBudget<'_>,
+    ) -> Result<(OpaqueObservation, Identity), ReadError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        let _attribution = {
+            super::access_probe::before_fs(
+                super::access_probe::FsOp::ObserveOpaque,
+                relative,
+                super::access_probe::FsContext::Opaque { expected, symlinks },
+            )?;
+            super::access_probe::attribute_opaque_call(relative)
+        };
+        budget.checkpoint()?;
+        validate_relative(relative)?;
+        let observed = self
+            .root
+            .observe_opaque_entry(relative, expected, symlinks, budget)?;
+        budget.checkpoint()?;
+        Ok(observed)
+    }
+    // 0709-opaque-policy-end
 
     #[cfg(target_os = "linux")]
     pub(crate) fn default_exclude_presence(
@@ -721,6 +773,12 @@ impl ContainedRoot {
         budget: &mut ReadBudget<'_>,
         allocate: impl FnOnce(usize) -> Result<(Vec<u8>, A), ReadError>,
     ) -> Result<(Vec<u8>, A, RegularFileMetadata), ReadError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        super::access_probe::before_fs(
+            super::access_probe::FsOp::Read,
+            relative,
+            super::access_probe::FsContext::Ordinary,
+        )?;
         budget.checkpoint()?;
         validate_relative(relative)?;
         let lease = self.root.file(relative, budget)?;
@@ -744,8 +802,14 @@ impl ContainedRoot {
         entry_limit: usize,
         budget: &ReadBudget<'_>,
     ) -> Result<Vec<DirectoryEntry>, ReadError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        super::access_probe::before_fs(
+            super::access_probe::FsOp::List,
+            relative,
+            super::access_probe::FsContext::Ordinary,
+        )?;
         let mut entries = Vec::new();
-        self.visit_directory(relative, entry_limit, budget, |row| {
+        self.visit_directory_inner(relative, entry_limit, budget, |row| {
             if let NativeDirectoryRow::Entry { name, kind, .. } = row {
                 entries.try_reserve(1).map_err(|_| ReadError::Allocation)?;
                 entries.push(DirectoryEntry {
@@ -768,6 +832,22 @@ impl ContainedRoot {
 
     /// Visit bounded native rows on one held directory. Name cost is offered before decoding.
     pub(crate) fn visit_directory<E>(
+        &mut self,
+        relative: &str,
+        entry_limit: usize,
+        budget: &ReadBudget<'_>,
+        visit: impl FnMut(NativeDirectoryRow<'_>) -> Result<(), E>,
+    ) -> Result<Identity, DirectoryVisitError<E>> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        super::access_probe::before_fs(
+            super::access_probe::FsOp::List,
+            relative,
+            super::access_probe::FsContext::Ordinary,
+        )?;
+        self.visit_directory_inner(relative, entry_limit, budget, visit)
+    }
+
+    fn visit_directory_inner<E>(
         &mut self,
         relative: &str,
         entry_limit: usize,
@@ -928,9 +1008,9 @@ mod platform {
     use super::super::git_config::{MAX_DISCOVERY_HOME_CONFIG_BYTES, admit_discovery_home_config};
     use super::{
         DefaultAncestorAbsence, DirectoryVisitError, EntryKind, File, Identity, MAX_COMPONENTS,
-        MAX_NAME_BYTES, NamedDirectory, NativeDirectoryRow, Path, ReadBudget, ReadError,
-        Reservation, ReservedBytes, ScopeDirectoryNames, Work, allocate_bytes, forward_entry,
-        read_file,
+        MAX_NAME_BYTES, NamedDirectory, NativeDirectoryRow, OpaqueKind, OpaqueObservation, Path,
+        ReadBudget, ReadError, Reservation, ReservedBytes, ScopeDirectoryNames, Work,
+        allocate_bytes, forward_entry, read_file,
     };
     use crate::state::layout::STATE_DIR;
     use std::ffi::c_void;
@@ -1481,6 +1561,423 @@ mod platform {
         }
         confirm().map(Some)
     }
+
+    // 0709-opaque-adapter-begin
+    mod opaque_native {
+        use super::super::{Identity, ReadBudget, ReadError};
+        use super::{
+            ChildSpelling, IoStatusBlock, ObjectAttributes, adjudicate_child_open,
+            verify_child_name,
+        };
+        use std::fs::File;
+        use std::io;
+        use std::mem::{MaybeUninit, size_of};
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+            UNICODE_STRING,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FileIdInfo,
+            GetFileInformationByHandleEx, SYNCHRONIZE,
+        };
+
+        const FILE_OPEN: u32 = 1;
+        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+        const FILE_OPEN_REPARSE_POINT_OPTION: u32 = 0x0020_0000;
+        const FILE_READ_DATA_OR_LIST: u32 = 0x0000_0001;
+        const FILE_WRITE_DATA: u32 = 0x0000_0002;
+        const FILE_APPEND_DATA: u32 = 0x0000_0004;
+        const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(super) enum LeafKind {
+            File,
+            Directory,
+            Other,
+        }
+
+        pub(super) struct LeafObservation {
+            pub(super) kind: LeafKind,
+            pub(super) identity: Identity,
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum LeafPurpose {
+            ObserveMetadata,
+            ReadLeafData,
+            LinkPayload,
+            EnumerateDirectory,
+            DescendantOpen,
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum OpenRole {
+            Ancestor,
+            Leaf,
+        }
+
+        #[derive(Clone)]
+        struct OpenRequest {
+            component: String,
+            role: OpenRole,
+            purpose: LeafPurpose,
+            access: u32,
+            object_attributes: u32,
+            creation_options: u32,
+            disposition: u32,
+            share: u32,
+        }
+
+        fn production_request(component: &str, role: OpenRole) -> OpenRequest {
+            let access = match role {
+                OpenRole::Ancestor => FILE_READ_ATTRIBUTES | SYNCHRONIZE | FILE_TRAVERSE,
+                OpenRole::Leaf => FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            };
+            OpenRequest {
+                component: component.to_owned(),
+                role,
+                purpose: LeafPurpose::ObserveMetadata,
+                access,
+                object_attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+                creation_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_OPTION,
+                disposition: FILE_OPEN,
+                share: FILE_SHARE_READ,
+            }
+        }
+
+        #[cfg(test)]
+        fn mutated_request(mut request: OpenRequest) -> OpenRequest {
+            use crate::change_evidence::access_probe::{OpaqueMutation, take_opaque_mutation};
+            if request.role != OpenRole::Leaf {
+                return request;
+            }
+            let Some(mutation) = take_opaque_mutation() else {
+                return request;
+            };
+            match mutation {
+                OpaqueMutation::RemoveNoFollow => {
+                    request.object_attributes = OBJ_CASE_INSENSITIVE;
+                    request.creation_options = FILE_SYNCHRONOUS_IO_NONALERT;
+                }
+                OpaqueMutation::ReadSurrogate => {
+                    request.purpose = LeafPurpose::ReadLeafData;
+                    request.access = GENERIC_READ_ACCESS;
+                }
+                OpaqueMutation::LinkPayloadRead => {
+                    request.purpose = LeafPurpose::LinkPayload;
+                    request.access = GENERIC_READ_ACCESS | FILE_READ_DATA_OR_LIST;
+                }
+                OpaqueMutation::EnumerateGitlink => {
+                    request.purpose = LeafPurpose::EnumerateDirectory;
+                    request.access = FILE_READ_DATA_OR_LIST;
+                }
+                OpaqueMutation::DescendantOpen => {
+                    request.purpose = LeafPurpose::DescendantOpen;
+                    let component = request.component.clone();
+                    request.component = format!("{component}/descendant");
+                }
+            }
+            request
+        }
+
+        fn invalid_request(request: &OpenRequest) -> Option<&'static str> {
+            if request.purpose != LeafPurpose::ObserveMetadata {
+                return Some("opaque-purpose");
+            }
+            if request.disposition != FILE_OPEN {
+                return Some("opaque-disposition");
+            }
+            if request.object_attributes != (OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE) {
+                return Some("opaque-object-attributes");
+            }
+            if request.creation_options
+                != (FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_OPTION)
+            {
+                return Some("opaque-creation-options");
+            }
+            let expected_access = match request.role {
+                OpenRole::Ancestor => FILE_READ_ATTRIBUTES | SYNCHRONIZE | FILE_TRAVERSE,
+                OpenRole::Leaf => FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            };
+            if request.access != expected_access {
+                return Some("opaque-access-mask");
+            }
+            if request.access
+                & (FILE_READ_DATA_OR_LIST
+                    | FILE_WRITE_DATA
+                    | FILE_APPEND_DATA
+                    | GENERIC_READ_ACCESS)
+                != 0
+            {
+                return Some("opaque-leaf-read-access");
+            }
+            if request.share != FILE_SHARE_READ {
+                return Some("opaque-share-mode");
+            }
+            if !super::scope_component(&request.component) {
+                return Some("opaque-component");
+            }
+            None
+        }
+
+        #[cfg(test)]
+        fn probe_purpose(
+            purpose: LeafPurpose,
+        ) -> crate::change_evidence::access_probe::NativePurpose {
+            use crate::change_evidence::access_probe::NativePurpose;
+            match purpose {
+                LeafPurpose::ObserveMetadata => NativePurpose::ObserveMetadata,
+                LeafPurpose::ReadLeafData => NativePurpose::ReadLeafData,
+                LeafPurpose::LinkPayload => NativePurpose::LinkPayload,
+                LeafPurpose::EnumerateDirectory => NativePurpose::EnumerateDirectory,
+                LeafPurpose::DescendantOpen => NativePurpose::DescendantOpen,
+            }
+        }
+
+        #[cfg(test)]
+        fn probe_call(
+            request: &OpenRequest,
+            purpose: crate::change_evidence::access_probe::NativePurpose,
+        ) -> crate::change_evidence::access_probe::NativeCall {
+            crate::change_evidence::access_probe::NativeCall {
+                purpose,
+                open_flags: 0,
+                access_mask: request.access,
+                resolution_flags: 0,
+                object_attributes: request.object_attributes,
+                creation_options: request.creation_options,
+                disposition: request.disposition,
+            }
+        }
+
+        fn dispatch_open(
+            parent: &File,
+            request: &OpenRequest,
+            logical_path: &str,
+            budget: &ReadBudget<'_>,
+        ) -> Result<File, ReadError> {
+            budget.checkpoint()?;
+            let invalid = invalid_request(request);
+            #[cfg(test)]
+            let call = probe_call(request, probe_purpose(request.purpose));
+            #[cfg(test)]
+            if invalid.is_some() {
+                crate::change_evidence::access_probe::native_dispatch(logical_path, call, invalid)?;
+            }
+            #[cfg(not(test))]
+            if invalid.is_some() {
+                return Err(ReadError::Unavailable);
+            }
+            let mut wide: Vec<u16> = request.component.encode_utf16().collect();
+            let length =
+                u16::try_from(wide.len().saturating_mul(2)).map_err(|_| ReadError::Path)?;
+            let mut name = UNICODE_STRING {
+                Length: length,
+                MaximumLength: length,
+                Buffer: wide.as_mut_ptr(),
+            };
+            let attrs = ObjectAttributes {
+                length: size_of::<ObjectAttributes>() as u32,
+                root: parent.as_raw_handle(),
+                name: &mut name,
+                attributes: request.object_attributes,
+                security_descriptor: null_mut(),
+                security_qos: null_mut(),
+            };
+            let mut handle = null_mut();
+            let mut status = IoStatusBlock {
+                status_or_pointer: 0,
+                information: 0,
+            };
+            #[cfg(test)]
+            {
+                crate::change_evidence::access_probe::native_dispatch(logical_path, call, None)?;
+                crate::change_evidence::access_probe::native_executed(logical_path, call)?;
+            }
+            // SAFETY: the parent, UTF-16 name, attributes and both output buffers
+            // remain live for this synchronous call. The name is one component.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let result = unsafe {
+                super::NtCreateFile(
+                    &mut handle,
+                    request.access,
+                    &attrs,
+                    &mut status,
+                    null(),
+                    0,
+                    request.share,
+                    request.disposition,
+                    request.creation_options,
+                    null(),
+                    0,
+                )
+            };
+            let opened = adjudicate_child_open(result, || {
+                if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                    return Err(ReadError::Unavailable);
+                }
+                // SAFETY: ownership of the accepted handle transfers to File.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                let file = unsafe { File::from_raw_handle(handle) };
+                Ok(file)
+            })?;
+            opened.ok_or_else(|| io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32).into())
+        }
+
+        fn verify_opened_name(
+            file: &File,
+            component: &str,
+            request: &OpenRequest,
+            logical_path: &str,
+            budget: &ReadBudget<'_>,
+        ) -> Result<(), ReadError> {
+            budget.checkpoint()?;
+            let invalid = invalid_request(request);
+            #[cfg(test)]
+            {
+                let call = probe_call(
+                    request,
+                    crate::change_evidence::access_probe::NativePurpose::VerifyName,
+                );
+                crate::change_evidence::access_probe::native_dispatch(logical_path, call, invalid)?;
+                crate::change_evidence::access_probe::native_executed(logical_path, call)?;
+            }
+            #[cfg(not(test))]
+            if invalid.is_some() {
+                return Err(ReadError::Unavailable);
+            }
+            let wide: Vec<u16> = component.encode_utf16().collect();
+            verify_child_name(file, &wide, ChildSpelling::Exact)
+        }
+
+        fn query_kind(
+            file: &File,
+            request: &OpenRequest,
+            logical_path: &str,
+            budget: &ReadBudget<'_>,
+        ) -> Result<LeafKind, ReadError> {
+            budget.checkpoint()?;
+            let invalid = invalid_request(request);
+            #[cfg(test)]
+            {
+                let call = probe_call(
+                    request,
+                    crate::change_evidence::access_probe::NativePurpose::QueryMetadata,
+                );
+                crate::change_evidence::access_probe::native_dispatch(logical_path, call, invalid)?;
+                crate::change_evidence::access_probe::native_executed(logical_path, call)?;
+            }
+            #[cfg(not(test))]
+            if invalid.is_some() {
+                return Err(ReadError::Unavailable);
+            }
+            let metadata = file.metadata()?;
+            let attributes = metadata.file_attributes();
+            if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(ReadError::Redirect);
+            }
+            if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                Ok(LeafKind::Directory)
+            } else if metadata.is_file() {
+                Ok(LeafKind::File)
+            } else {
+                Ok(LeafKind::Other)
+            }
+        }
+
+        fn query_identity(
+            file: &File,
+            request: &OpenRequest,
+            logical_path: &str,
+            root_volume: u64,
+            budget: &ReadBudget<'_>,
+        ) -> Result<Identity, ReadError> {
+            budget.checkpoint()?;
+            let invalid = invalid_request(request);
+            #[cfg(test)]
+            {
+                let call = probe_call(
+                    request,
+                    crate::change_evidence::access_probe::NativePurpose::QueryMetadata,
+                );
+                crate::change_evidence::access_probe::native_dispatch(logical_path, call, invalid)?;
+                crate::change_evidence::access_probe::native_executed(logical_path, call)?;
+            }
+            #[cfg(not(test))]
+            if invalid.is_some() {
+                return Err(ReadError::Unavailable);
+            }
+            let mut id = MaybeUninit::<FILE_ID_INFO>::uninit();
+            // SAFETY: file owns the live handle and id is writable for the exact ABI size.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let status = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileIdInfo,
+                    id.as_mut_ptr().cast(),
+                    size_of::<FILE_ID_INFO>() as u32,
+                )
+            };
+            if status == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            // SAFETY: a successful FileIdInfo query initialized the structure.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let id = unsafe { id.assume_init() };
+            if id.VolumeSerialNumber != root_volume {
+                return Err(ReadError::Redirect);
+            }
+            Ok(Identity {
+                volume: id.VolumeSerialNumber,
+                file: u128::from_le_bytes(id.FileId.Identifier),
+            })
+        }
+
+        pub(super) fn observe_leaf(
+            root: &File,
+            relative: &str,
+            root_volume: u64,
+            budget: &ReadBudget<'_>,
+        ) -> Result<LeafObservation, ReadError> {
+            let mut ancestors = Vec::new();
+            let mut components = relative.split('/').peekable();
+            while let Some(component) = components.next() {
+                let is_leaf = components.peek().is_none();
+                let parent = ancestors.last().unwrap_or(root);
+                let role = if is_leaf {
+                    OpenRole::Leaf
+                } else {
+                    OpenRole::Ancestor
+                };
+                let request = production_request(component, role);
+                #[cfg(test)]
+                let request = if is_leaf {
+                    mutated_request(request)
+                } else {
+                    request
+                };
+                let opened = dispatch_open(parent, &request, relative, budget)?;
+                let kind = query_kind(&opened, &request, relative, budget)?;
+                verify_opened_name(&opened, component, &request, relative, budget)?;
+                if is_leaf {
+                    let identity =
+                        query_identity(&opened, &request, relative, root_volume, budget)?;
+                    return Ok(LeafObservation { kind, identity });
+                }
+                if kind != LeafKind::Directory {
+                    return Err(ReadError::Kind);
+                }
+                query_identity(&opened, &request, relative, root_volume, budget)?;
+                ancestors.push(opened);
+            }
+            Err(ReadError::Path)
+        }
+    }
+    // 0709-opaque-adapter-end
 
     #[cfg(test)]
     #[test]
@@ -2241,6 +2738,30 @@ mod platform {
             inspect(lease.file(), directory, budget)
         }
 
+        // 0709-opaque-policy-begin
+        pub(super) fn observe_opaque_entry(
+            &self,
+            relative: &str,
+            expected: OpaqueKind,
+            symlinks: Option<bool>,
+            budget: &ReadBudget<'_>,
+        ) -> Result<(OpaqueObservation, Identity), ReadError> {
+            let root = self.ancestors.last().ok_or(ReadError::Unavailable)?;
+            let observed =
+                opaque_native::observe_leaf(root, relative, self.identity.volume, budget)?;
+            let observation = match (expected, observed.kind) {
+                (OpaqueKind::Link, opaque_native::LeafKind::File) if symlinks == Some(false) => {
+                    OpaqueObservation::SurrogateFile
+                }
+                (OpaqueKind::Gitlink, opaque_native::LeafKind::Directory) => {
+                    OpaqueObservation::GitlinkDirectory
+                }
+                _ => return Err(ReadError::Kind),
+            };
+            Ok((observation, observed.identity))
+        }
+        // 0709-opaque-policy-end
+
         pub(super) fn visit_directory<E>(
             &mut self,
             relative: &str,
@@ -2345,8 +2866,9 @@ mod platform {
 mod platform {
     use super::super::linux_proc_fds::LinuxProcFds;
     use super::{
-        DirectoryVisitError, EntryKind, File, Identity, NamedDirectory, NativeDirectoryRow, Path,
-        ReadBudget, ReadError, ScopeDirectoryNames, forward_entry,
+        DirectoryVisitError, EntryKind, File, Identity, NamedDirectory, NativeDirectoryRow,
+        OpaqueKind, OpaqueObservation, Path, ReadBudget, ReadError, ScopeDirectoryNames,
+        forward_entry,
     };
     use crate::state::layout::STATE_DIR;
     use nix::errno::Errno;
@@ -2507,6 +3029,245 @@ mod platform {
             _ => io::Error::from_raw_os_error(error as i32).into(),
         }
     }
+
+    // 0709-opaque-adapter-begin
+    mod opaque_native {
+        use super::super::{Identity, ReadBudget, ReadError};
+        use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+        use std::fs::File;
+        use std::os::unix::fs::MetadataExt;
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(super) enum LeafKind {
+            Symlink,
+            File,
+            Directory,
+            Other,
+        }
+
+        pub(super) struct LeafObservation {
+            pub(super) kind: LeafKind,
+            pub(super) identity: Identity,
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum LeafPurpose {
+            ObserveMetadata,
+            ReadLeafData,
+            LinkPayload,
+            EnumerateDirectory,
+            DescendantOpen,
+        }
+
+        #[derive(Clone)]
+        struct OpenRequest {
+            relative: String,
+            purpose: LeafPurpose,
+            flags: OFlag,
+            resolve: ResolveFlag,
+            access_mask: u32,
+        }
+
+        fn production_flags() -> OFlag {
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+        }
+
+        fn production_resolve() -> ResolveFlag {
+            ResolveFlag::RESOLVE_BENEATH
+                | ResolveFlag::RESOLVE_NO_SYMLINKS
+                | ResolveFlag::RESOLVE_NO_XDEV
+        }
+
+        fn production_request(relative: &str) -> OpenRequest {
+            OpenRequest {
+                relative: relative.to_owned(),
+                purpose: LeafPurpose::ObserveMetadata,
+                flags: production_flags(),
+                resolve: production_resolve(),
+                access_mask: 0,
+            }
+        }
+
+        #[cfg(test)]
+        fn mutated_request(mut request: OpenRequest) -> OpenRequest {
+            use crate::change_evidence::access_probe::{OpaqueMutation, take_opaque_mutation};
+            let Some(mutation) = take_opaque_mutation() else {
+                return request;
+            };
+            match mutation {
+                OpaqueMutation::RemoveNoFollow => {
+                    request.flags = OFlag::O_PATH | OFlag::O_CLOEXEC;
+                }
+                OpaqueMutation::ReadSurrogate => {
+                    request.purpose = LeafPurpose::ReadLeafData;
+                    request.flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+                    request.access_mask = 4;
+                }
+                OpaqueMutation::LinkPayloadRead => {
+                    request.purpose = LeafPurpose::LinkPayload;
+                }
+                OpaqueMutation::EnumerateGitlink => {
+                    request.purpose = LeafPurpose::EnumerateDirectory;
+                    request.flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+                }
+                OpaqueMutation::DescendantOpen => {
+                    request.purpose = LeafPurpose::DescendantOpen;
+                    request.relative.push_str("/descendant");
+                }
+            }
+            request
+        }
+
+        fn invalid_request(request: &OpenRequest) -> Option<&'static str> {
+            if request.purpose != LeafPurpose::ObserveMetadata {
+                return Some("opaque-purpose");
+            }
+            if request.flags.bits() != production_flags().bits() {
+                return Some("opaque-open-flags");
+            }
+            if request.resolve.bits() != production_resolve().bits() {
+                return Some("opaque-resolution-flags");
+            }
+            if request.access_mask != 0 || request.flags.bits() & nix::libc::O_ACCMODE != 0 {
+                return Some("opaque-leaf-read-access");
+            }
+            if request.relative.is_empty() {
+                return Some("opaque-empty-path");
+            }
+            None
+        }
+
+        #[cfg(test)]
+        fn probe_purpose(
+            purpose: LeafPurpose,
+        ) -> crate::change_evidence::access_probe::NativePurpose {
+            use crate::change_evidence::access_probe::NativePurpose;
+            match purpose {
+                LeafPurpose::ObserveMetadata => NativePurpose::ObserveMetadata,
+                LeafPurpose::ReadLeafData => NativePurpose::ReadLeafData,
+                LeafPurpose::LinkPayload => NativePurpose::LinkPayload,
+                LeafPurpose::EnumerateDirectory => NativePurpose::EnumerateDirectory,
+                LeafPurpose::DescendantOpen => NativePurpose::DescendantOpen,
+            }
+        }
+
+        #[cfg(test)]
+        fn open_call(request: &OpenRequest) -> crate::change_evidence::access_probe::NativeCall {
+            crate::change_evidence::access_probe::NativeCall {
+                purpose: probe_purpose(request.purpose),
+                open_flags: request.flags.bits() as u32,
+                access_mask: (request.flags.bits() & nix::libc::O_ACCMODE) as u32,
+                resolution_flags: request.resolve.bits() as u32,
+                object_attributes: 0,
+                creation_options: 0,
+                disposition: 0,
+            }
+        }
+
+        #[cfg(test)]
+        fn query_call(request: &OpenRequest) -> crate::change_evidence::access_probe::NativeCall {
+            crate::change_evidence::access_probe::NativeCall {
+                purpose: crate::change_evidence::access_probe::NativePurpose::QueryMetadata,
+                open_flags: request.flags.bits() as u32,
+                access_mask: (request.flags.bits() & nix::libc::O_ACCMODE) as u32,
+                resolution_flags: request.resolve.bits() as u32,
+                object_attributes: 0,
+                creation_options: 0,
+                disposition: 0,
+            }
+        }
+
+        fn dispatch_open(
+            root: &File,
+            request: &OpenRequest,
+            logical_path: &str,
+            budget: &ReadBudget<'_>,
+        ) -> Result<File, ReadError> {
+            budget.checkpoint()?;
+            let invalid = invalid_request(request);
+            #[cfg(test)]
+            let call = open_call(request);
+            let how = {
+                #[cfg(test)]
+                if invalid.is_some() {
+                    crate::change_evidence::access_probe::native_dispatch(
+                        logical_path,
+                        call,
+                        invalid,
+                    )?;
+                }
+                #[cfg(not(test))]
+                if invalid.is_some() {
+                    return Err(ReadError::Unavailable);
+                }
+                OpenHow::new().flags(request.flags).resolve(request.resolve)
+            };
+            #[cfg(test)]
+            {
+                crate::change_evidence::access_probe::native_dispatch(logical_path, call, None)?;
+                crate::change_evidence::access_probe::native_executed(logical_path, call)?;
+            }
+            let entry = openat2(root, request.relative.as_str(), how).map_err(super::failure)?;
+            Ok(File::from(entry))
+        }
+
+        fn dispatch_observation(
+            file: &File,
+            request: &OpenRequest,
+            logical_path: &str,
+            root_volume: u64,
+            budget: &ReadBudget<'_>,
+        ) -> Result<LeafObservation, ReadError> {
+            budget.checkpoint()?;
+            let invalid = invalid_request(request);
+            #[cfg(test)]
+            {
+                let call = query_call(request);
+                crate::change_evidence::access_probe::native_dispatch(logical_path, call, invalid)?;
+                crate::change_evidence::access_probe::native_executed(logical_path, call)?;
+            }
+            #[cfg(not(test))]
+            if invalid.is_some() {
+                return Err(ReadError::Unavailable);
+            }
+            let metadata = file.metadata()?;
+            if metadata.dev() != root_volume {
+                return Err(ReadError::Redirect);
+            }
+            let kind = if metadata.is_symlink() {
+                LeafKind::Symlink
+            } else if metadata.is_dir() {
+                LeafKind::Directory
+            } else if metadata.is_file() {
+                LeafKind::File
+            } else {
+                LeafKind::Other
+            };
+            Ok(LeafObservation {
+                kind,
+                identity: Identity {
+                    volume: metadata.dev(),
+                    file: u128::from(metadata.ino()),
+                },
+            })
+        }
+
+        pub(super) fn observe_leaf(
+            root: &File,
+            relative: &str,
+            root_volume: u64,
+            budget: &ReadBudget<'_>,
+        ) -> Result<LeafObservation, ReadError> {
+            let request = production_request(relative);
+            #[cfg(test)]
+            let request = mutated_request(request);
+            let entry = dispatch_open(root, &request, relative, budget)?;
+            let observed = dispatch_observation(&entry, &request, relative, root_volume, budget)?;
+            drop(entry);
+            Ok(observed)
+        }
+    }
+    // 0709-opaque-adapter-end
 
     fn visit_directory<E>(
         file: &File,
@@ -2856,13 +3617,43 @@ mod platform {
                 },
             )
         }
+
+        // 0709-opaque-policy-begin
+        pub(super) fn observe_opaque_entry(
+            &self,
+            relative: &str,
+            expected: OpaqueKind,
+            symlinks: Option<bool>,
+            budget: &ReadBudget<'_>,
+        ) -> Result<(OpaqueObservation, Identity), ReadError> {
+            let observed = opaque_native::observe_leaf(
+                &self.directory,
+                relative,
+                self.identity.volume,
+                budget,
+            )?;
+            let observation = match (expected, observed.kind) {
+                (OpaqueKind::Link, opaque_native::LeafKind::Symlink) => OpaqueObservation::Link,
+                (OpaqueKind::Link, opaque_native::LeafKind::File) if symlinks == Some(false) => {
+                    OpaqueObservation::SurrogateFile
+                }
+                (OpaqueKind::Gitlink, opaque_native::LeafKind::Directory) => {
+                    OpaqueObservation::GitlinkDirectory
+                }
+                (_, opaque_native::LeafKind::Symlink) => return Err(ReadError::Redirect),
+                _ => return Err(ReadError::Kind),
+            };
+            Ok((observation, observed.identity))
+        }
+        // 0709-opaque-policy-end
     }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::{
-        DirectoryVisitError, File, Identity, NativeDirectoryRow, Path, ReadBudget, ReadError,
+        DirectoryVisitError, File, Identity, NativeDirectoryRow, OpaqueKind, OpaqueObservation,
+        Path, ReadBudget, ReadError,
     };
     pub(super) enum Root {}
     pub(super) struct Lease(File);
@@ -2891,6 +3682,17 @@ mod platform {
         ) -> Result<Identity, ReadError> {
             Err(ReadError::Unavailable)
         }
+        // 0709-opaque-policy-begin
+        pub(super) fn observe_opaque_entry(
+            &self,
+            _: &str,
+            _: OpaqueKind,
+            _: Option<bool>,
+            _: &ReadBudget<'_>,
+        ) -> Result<(OpaqueObservation, Identity), ReadError> {
+            Err(ReadError::Unavailable)
+        }
+        // 0709-opaque-policy-end
         pub(super) fn visit_directory<E>(
             &mut self,
             _: &str,
@@ -3269,6 +4071,587 @@ mod tests {
             verify_child_name(&upper, &folded, ChildSpelling::CurrentDirectoryAsciiAlias).is_ok(),
             "alias spelling also matches the mixed-case sibling: it is case-insensitive, \
              so it must not be used where `Case.rs` and `case.rs` can coexist"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observe_opaque_link_reports_symlink_identity_without_following_to_canary() {
+        use super::{OpaqueKind, OpaqueObservation};
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture_root = fixture_path(&fixture);
+        std::fs::create_dir(fixture_root.join("links")).unwrap();
+        let canary_dir = tempfile::tempdir().unwrap();
+        let canary = canary_dir.path().join("outside-canary");
+        std::fs::write(&canary, b"never-read-link-target").unwrap();
+        let link_path = fixture_root.join("links/current");
+        symlink(&canary, &link_path).unwrap();
+        let interrupted = AtomicBool::new(false);
+        let budget = ReadBudget::new(
+            16 * 1024,
+            Instant::now() + Duration::from_secs(10),
+            &interrupted,
+        );
+        let root = ContainedRoot::open(&fixture_root, &budget).unwrap();
+        let (observed, identity) = root
+            .observe_opaque_entry("links/current", OpaqueKind::Link, None, &budget)
+            .unwrap();
+        assert_eq!(observed, OpaqueObservation::Link);
+        let link_metadata = std::fs::symlink_metadata(&link_path).unwrap();
+        assert_eq!(identity, Identity::from_linux_metadata(&link_metadata));
+        let target_metadata = std::fs::metadata(&canary).unwrap();
+        assert_ne!(identity, Identity::from_linux_metadata(&target_metadata));
+        assert_eq!(std::fs::read(&canary).unwrap(), b"never-read-link-target");
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn observe_opaque_surrogate_file_requires_symlinks_disabled() {
+        use super::{OpaqueKind, OpaqueObservation};
+        use crate::change_evidence::access_probe::{self, FsOp};
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture_root = fixture_path(&fixture);
+        std::fs::create_dir(fixture_root.join("links")).unwrap();
+        let surrogate_path = fixture_root.join("links/current");
+        std::fs::write(&surrogate_path, b"../../canary-bytes").unwrap();
+        let interrupted = AtomicBool::new(false);
+        let budget = ReadBudget::new(
+            16 * 1024,
+            Instant::now() + Duration::from_secs(10),
+            &interrupted,
+        );
+        let root = ContainedRoot::open(&fixture_root, &budget).unwrap();
+        let _probe = access_probe::arm();
+        access_probe::forbid_fs(FsOp::Read, "links/current");
+        let (observed, identity) = root
+            .observe_opaque_entry("links/current", OpaqueKind::Link, Some(false), &budget)
+            .unwrap();
+        assert_eq!(observed, OpaqueObservation::SurrogateFile);
+        assert_eq!(
+            identity,
+            root.observe_entry("links/current", false, &budget).unwrap()
+        );
+        assert_eq!(access_probe::allowed_fs_count(FsOp::Read), 0);
+        assert!(access_probe::violations().is_empty());
+        assert!(matches!(
+            root.observe_opaque_entry("links/current", OpaqueKind::Link, None, &budget),
+            Err(ReadError::Kind)
+        ));
+        assert!(matches!(
+            root.observe_opaque_entry("links/current", OpaqueKind::Link, Some(true), &budget),
+            Err(ReadError::Kind)
+        ));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn observe_opaque_gitlink_directory_does_not_enumerate_children() {
+        use super::{OpaqueKind, OpaqueObservation};
+        use crate::change_evidence::access_probe::{self, FsOp};
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture_root = fixture_path(&fixture);
+        let gitlink = fixture_root.join("modules/sub");
+        std::fs::create_dir_all(gitlink.join(".git")).unwrap();
+        std::fs::write(gitlink.join("canary.txt"), b"submodule-canary").unwrap();
+        let interrupted = AtomicBool::new(false);
+        let budget = ReadBudget::new(
+            16 * 1024,
+            Instant::now() + Duration::from_secs(10),
+            &interrupted,
+        );
+        let root = ContainedRoot::open(&fixture_root, &budget).unwrap();
+        let _probe = access_probe::arm();
+        access_probe::forbid_fs(FsOp::List, "modules/sub");
+        access_probe::forbid_fs(FsOp::Read, "modules/sub/");
+        let (observed, identity) = root
+            .observe_opaque_entry("modules/sub", OpaqueKind::Gitlink, None, &budget)
+            .unwrap();
+        assert_eq!(observed, OpaqueObservation::GitlinkDirectory);
+        assert_eq!(
+            identity,
+            root.observe_entry("modules/sub", true, &budget).unwrap()
+        );
+        assert!(access_probe::violations().is_empty());
+        assert_eq!(access_probe::native_denied_count(), 0);
+        assert!(access_probe::native_allowed_count() >= 1);
+        assert_eq!(access_probe::allowed_fs_count(FsOp::List), 0);
+        assert_eq!(access_probe::denied_fs_count(FsOp::List), 0);
+        assert_eq!(access_probe::allowed_fs_count(FsOp::ObserveOpaque), 1);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn observe_opaque_refuses_wrong_native_kinds() {
+        use super::OpaqueKind;
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture_root = fixture_path(&fixture);
+        std::fs::create_dir(fixture_root.join("plain-dir")).unwrap();
+        std::fs::write(fixture_root.join("plain-file"), b"surrogate").unwrap();
+        let interrupted = AtomicBool::new(false);
+        let budget = ReadBudget::new(
+            16 * 1024,
+            Instant::now() + Duration::from_secs(10),
+            &interrupted,
+        );
+        let root = ContainedRoot::open(&fixture_root, &budget).unwrap();
+        assert!(matches!(
+            root.observe_opaque_entry("plain-dir", OpaqueKind::Link, Some(false), &budget),
+            Err(ReadError::Kind)
+        ));
+        assert!(matches!(
+            root.observe_opaque_entry("plain-file", OpaqueKind::Gitlink, None, &budget),
+            Err(ReadError::Kind)
+        ));
+        assert!(matches!(
+            root.observe_opaque_entry("plain-file", OpaqueKind::Link, None, &budget),
+            Err(ReadError::Kind)
+        ));
+        assert!(matches!(
+            root.observe_opaque_entry("plain-file", OpaqueKind::Link, Some(true), &budget),
+            Err(ReadError::Kind)
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(
+                fixture_root.join("plain-file"),
+                fixture_root.join("links-to-file"),
+            )
+            .unwrap();
+            assert!(matches!(
+                root.observe_opaque_entry("links-to-file", OpaqueKind::Gitlink, None, &budget),
+                Err(ReadError::Redirect)
+            ));
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn opaque_platform_boundary_rejects_internal_access_mutations() {
+        use super::{OpaqueKind, OpaqueObservation};
+        use crate::change_evidence::access_probe::{
+            self, FsOp, NativePurpose, OpaqueMutation, ViolationKind,
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture_root = fixture_path(&fixture);
+        let canary_dir = tempfile::tempdir().unwrap();
+        let canary_path = canary_dir.path().join("outside-canary");
+        std::fs::write(&canary_path, b"mutation-target-canary").unwrap();
+        let link_path = fixture_root.join("link");
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::symlink(&canary_path, &link_path).unwrap();
+        #[cfg(windows)]
+        std::fs::write(&link_path, b"mutation-target-canary").unwrap();
+        let surrogate_path = fixture_root.join("surrogate");
+        std::fs::write(&surrogate_path, b"surrogate-canary-bytes").unwrap();
+        let gitlink_path = fixture_root.join("sub");
+        std::fs::create_dir_all(gitlink_path.join(".git")).unwrap();
+        std::fs::write(gitlink_path.join("canary.txt"), b"submodule-canary").unwrap();
+
+        let interrupted = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let open_budget = ReadBudget::new(16 * 1024, deadline, &interrupted);
+        let root = ContainedRoot::open(&fixture_root, &open_budget).unwrap();
+
+        let unmodified_budget = ReadBudget::new(16 * 1024, deadline, &interrupted);
+        let probe = access_probe::arm();
+        let (observed, _) = root
+            .observe_opaque_entry("link", OpaqueKind::Link, Some(false), &unmodified_budget)
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(observed, OpaqueObservation::Link);
+        #[cfg(windows)]
+        assert_eq!(observed, OpaqueObservation::SurrogateFile);
+        assert!(access_probe::violations().is_empty());
+        assert_eq!(access_probe::native_denied_count(), 0);
+        assert!(access_probe::native_allowed_count() >= 1);
+        assert!(access_probe::native_executed_count() >= 1);
+        assert_eq!(
+            access_probe::native_dispatch_count(),
+            access_probe::native_allowed_count()
+        );
+        assert_eq!(access_probe::allowed_fs_count(FsOp::ObserveOpaque), 1);
+        let calls = access_probe::native_calls();
+        assert!(!calls.is_empty());
+        let first = &calls[0];
+        assert_eq!(first.path, "link");
+        assert_eq!(first.call.purpose, NativePurpose::ObserveMetadata);
+        #[cfg(target_os = "linux")]
+        {
+            use nix::fcntl::{OFlag, ResolveFlag};
+            assert_eq!(
+                first.call.open_flags,
+                (OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits() as u32
+            );
+            assert_eq!(first.call.access_mask, 0);
+            assert_eq!(
+                first.call.resolution_flags,
+                (ResolveFlag::RESOLVE_BENEATH
+                    | ResolveFlag::RESOLVE_NO_SYMLINKS
+                    | ResolveFlag::RESOLVE_NO_XDEV)
+                    .bits() as u32
+            );
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
+            use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, SYNCHRONIZE};
+            assert_eq!(first.call.access_mask, FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+            assert_eq!(
+                first.call.object_attributes,
+                OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE
+            );
+            assert_ne!(first.call.creation_options & 0x0020_0000, 0);
+            assert_ne!(first.call.creation_options & 0x20, 0);
+            assert_eq!(first.call.disposition, 1);
+        }
+        drop(probe);
+
+        let assert_mutation_denied =
+            |path: &str, expected: OpaqueKind, symlinks: Option<bool>, mutation: OpaqueMutation| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let budget = ReadBudget::new(16 * 1024, deadline, &interrupted);
+                let probe = access_probe::arm();
+                access_probe::inject_opaque_mutation(mutation);
+                let result = root.observe_opaque_entry(path, expected, symlinks, &budget);
+                assert!(
+                    matches!(result, Err(ReadError::SeamProhibited)),
+                    "{mutation:?}"
+                );
+                let violations = access_probe::violations();
+                assert_eq!(violations.len(), 1, "{mutation:?}");
+                assert_eq!(violations[0].kind, ViolationKind::Native, "{mutation:?}");
+                assert_eq!(violations[0].path.as_deref(), Some(path), "{mutation:?}");
+                assert_eq!(access_probe::native_dispatch_count(), 1, "{mutation:?}");
+                assert_eq!(access_probe::native_allowed_count(), 0, "{mutation:?}");
+                assert_eq!(access_probe::native_denied_count(), 1, "{mutation:?}");
+                assert_eq!(access_probe::native_executed_count(), 0, "{mutation:?}");
+                assert_eq!(
+                    access_probe::allowed_fs_count(FsOp::ObserveOpaque),
+                    1,
+                    "{mutation:?}"
+                );
+                assert_eq!(
+                    access_probe::denied_fs_count(FsOp::ObserveOpaque),
+                    0,
+                    "{mutation:?}"
+                );
+                assert_eq!(access_probe::allowed_object_count(), 0, "{mutation:?}");
+                drop(probe);
+            };
+
+        let cases = [
+            (
+                "link",
+                OpaqueKind::Link,
+                Some(false),
+                OpaqueMutation::RemoveNoFollow,
+            ),
+            (
+                "surrogate",
+                OpaqueKind::Link,
+                Some(false),
+                OpaqueMutation::ReadSurrogate,
+            ),
+            (
+                "link",
+                OpaqueKind::Link,
+                Some(false),
+                OpaqueMutation::LinkPayloadRead,
+            ),
+            (
+                "sub",
+                OpaqueKind::Gitlink,
+                None,
+                OpaqueMutation::EnumerateGitlink,
+            ),
+            (
+                "sub",
+                OpaqueKind::Gitlink,
+                None,
+                OpaqueMutation::DescendantOpen,
+            ),
+        ];
+        assert_eq!(cases.len(), OpaqueMutation::ALL.len());
+        for (path, expected, symlinks, mutation) in cases {
+            assert_mutation_denied(path, expected, symlinks, mutation);
+        }
+        assert_eq!(
+            std::fs::read(&canary_path).unwrap(),
+            b"mutation-target-canary"
+        );
+        assert_eq!(
+            std::fs::read(&surrogate_path).unwrap(),
+            b"surrogate-canary-bytes"
+        );
+        assert!(gitlink_path.join(".git").is_dir());
+        assert!(gitlink_path.join("canary.txt").is_file());
+        assert!(!gitlink_path.join("descendant").exists());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    const SOURCE_POLICY_BEGIN: &str = "// 0709-opaque-policy-begin";
+    #[cfg(any(windows, target_os = "linux"))]
+    const SOURCE_POLICY_END: &str = "// 0709-opaque-policy-end";
+    #[cfg(any(windows, target_os = "linux"))]
+    const SOURCE_ADAPTER_BEGIN: &str = "// 0709-opaque-adapter-begin";
+    #[cfg(any(windows, target_os = "linux"))]
+    const SOURCE_ADAPTER_END: &str = "// 0709-opaque-adapter-end";
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn source_regions(source: &str, begin: &str, end: &str) -> Result<Vec<String>, String> {
+        let mut regions = Vec::new();
+        let mut collecting: Option<String> = None;
+        for line in source.lines() {
+            if line.trim() == begin {
+                if collecting.is_some() {
+                    return Err(format!("nested {begin} marker"));
+                }
+                collecting = Some(String::new());
+            } else if line.trim() == end {
+                let Some(region) = collecting.take() else {
+                    return Err(format!("unmatched {end} marker"));
+                };
+                regions.push(region);
+            } else if let Some(region) = collecting.as_mut() {
+                region.push_str(line);
+                region.push('\n');
+            }
+        }
+        if collecting.is_some() {
+            return Err(format!("missing {end} marker"));
+        }
+        if regions.is_empty() {
+            return Err(format!("missing {begin} marker"));
+        }
+        Ok(regions)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn opaque_observer_source_violations(source: &str) -> Vec<String> {
+        const POLICY_FORBIDDEN: &[&str] = &[
+            "std::fs",
+            "std::os",
+            "std::process",
+            "std::net",
+            "File::",
+            "OpenOptions",
+            "read_dir",
+            "read_link",
+            "read_to_string",
+            "readlink",
+            "openat",
+            "symlink_metadata",
+            "fstat",
+            "statx",
+            "syscall",
+            "nix::",
+            "libc::",
+            "windows_sys",
+            "NtCreateFile",
+            "CreateFile",
+            "GetFileInformation",
+            "GetFinalPath",
+            "DeviceIoControl",
+            "FindFirstFile",
+            "FindNextFile",
+            "fs::",
+            "Command",
+            "read_loose",
+            "PackStore",
+            "pack_store",
+            ".object(",
+            "object_with_pack_limit",
+            "gix::",
+            ".read(",
+            ".read_to_end(",
+            ".read_exact(",
+            ".bytes(",
+            ".metadata(",
+        ];
+        const ADAPTER_FORBIDDEN: &[&str] = &[
+            "std::fs::read",
+            "std::fs::read_dir",
+            "std::fs::read_link",
+            "std::fs::read_to_string",
+            "File::open(",
+            "File::create(",
+            "OpenOptions::new",
+            "symlink_metadata(",
+            "read_dir(",
+            "read_link(",
+            "read_to_string(",
+            "read_exact(",
+            ".read(",
+            ".read_to_end(",
+            ".bytes(",
+            "openat(",
+            "nix::fcntl::open(",
+            "fstatat(",
+            "statx(",
+            "readlinkat(",
+            "syscall(",
+            "CreateFileW(",
+            "CreateFileA(",
+            "GetFileAttributes",
+            "GetFinalPathNameByHandle",
+            "FindFirstFile",
+            "FindNextFile",
+            "DeviceIoControl(",
+            "SetFile",
+            "read_loose(",
+            "PackStore",
+            "pack_store",
+            ".object(",
+            "std::process::Command",
+            "std::net",
+        ];
+        const ADAPTER_NATIVE_CALLS: &[(&str, usize)] = &[
+            ("openat2(", 1),
+            ("file.metadata()", 2),
+            ("NtCreateFile(", 1),
+            ("GetFileInformationByHandleEx(", 1),
+            ("verify_child_name(", 1),
+        ];
+        let mut violations = Vec::new();
+        let policy_regions = match source_regions(source, SOURCE_POLICY_BEGIN, SOURCE_POLICY_END) {
+            Ok(regions) => regions,
+            Err(error) => {
+                violations.push(error);
+                return violations;
+            }
+        };
+        let adapter_regions = match source_regions(source, SOURCE_ADAPTER_BEGIN, SOURCE_ADAPTER_END)
+        {
+            Ok(regions) => regions,
+            Err(error) => {
+                violations.push(error);
+                return violations;
+            }
+        };
+        if policy_regions.len() < 4 {
+            violations.push(format!(
+                "expected at least 4 policy regions, found {}",
+                policy_regions.len()
+            ));
+        }
+        if adapter_regions.len() < 2 {
+            violations.push(format!(
+                "expected at least 2 adapter regions, found {}",
+                adapter_regions.len()
+            ));
+        }
+        for token in POLICY_FORBIDDEN {
+            for region in &policy_regions {
+                if region.contains(*token) {
+                    violations.push(format!("policy contains forbidden token {token:?}"));
+                }
+            }
+        }
+        for token in ADAPTER_FORBIDDEN {
+            for region in &adapter_regions {
+                if region.contains(*token) {
+                    violations.push(format!("adapter contains forbidden token {token:?}"));
+                }
+            }
+        }
+        for (call, expected) in ADAPTER_NATIVE_CALLS {
+            let count: usize = adapter_regions
+                .iter()
+                .map(|region| region.matches(*call).count())
+                .sum();
+            if count != *expected {
+                violations.push(format!(
+                    "reviewed adapter call {call:?} count {count}, expected {}",
+                    *expected
+                ));
+            }
+        }
+        violations
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn opaque_observer_source_check_rejects_direct_access_and_negative_fixtures() {
+        let source = include_str!("contained.rs");
+        let violations = opaque_observer_source_violations(source);
+        assert!(
+            violations.is_empty(),
+            "production observer violates the boundary: {violations:?}"
+        );
+        let direct_read = source.replacen(
+            SOURCE_POLICY_BEGIN,
+            &format!("{SOURCE_POLICY_BEGIN}\nlet _ = std::fs::read(\"canary\");"),
+            1,
+        );
+        let violations = opaque_observer_source_violations(&direct_read);
+        assert!(
+            !violations.is_empty(),
+            "inserted direct read inside the observer was accepted"
+        );
+        let enumeration = source.replacen(
+            SOURCE_POLICY_BEGIN,
+            &format!("{SOURCE_POLICY_BEGIN}\nlet _ = std::fs::read_dir(\"sub\");"),
+            1,
+        );
+        let violations = opaque_observer_source_violations(&enumeration);
+        assert!(
+            !violations.is_empty(),
+            "inserted directory enumeration inside the observer was accepted"
+        );
+        let adapter_bypass = source.replacen(
+            SOURCE_ADAPTER_BEGIN,
+            &format!("{SOURCE_ADAPTER_BEGIN}\nlet _ = File::open(\"canary\");"),
+            1,
+        );
+        let violations = opaque_observer_source_violations(&adapter_bypass);
+        assert!(
+            !violations.is_empty(),
+            "inserted unenumerated native call inside the adapter was accepted"
+        );
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn changed_production_modules_reject_direct_link_and_target_reads() {
+        const FORBIDDEN: &[&str] = &[
+            "read_link",
+            "symlink_metadata",
+            "std::fs::read",
+            "File::open",
+        ];
+        let modules: &[(&str, &str)] = &[
+            ("opaque.rs", include_str!("opaque.rs")),
+            ("tree_index.rs", include_str!("tree_index.rs")),
+            (
+                "pack_store/changed_files.rs",
+                include_str!("pack_store/changed_files.rs"),
+            ),
+            (
+                "baseline_discovery.rs",
+                include_str!("baseline_discovery.rs"),
+            ),
+            ("inventory.rs", include_str!("inventory.rs")),
+            (
+                "tracked_attributes.rs",
+                include_str!("tracked_attributes.rs"),
+            ),
+            ("git.rs", include_str!("git.rs")),
+        ];
+        for (name, source) in modules {
+            for token in FORBIDDEN {
+                assert!(
+                    !source.contains(*token),
+                    "{name} contains direct link or target read token {token:?}"
+                );
+            }
+        }
+        let negative = "fn inserted() { let _ = File::open(\"canary\"); }";
+        assert!(
+            FORBIDDEN.iter().any(|token| negative.contains(*token)),
+            "negative fixture must be rejected"
         );
     }
 }

@@ -167,6 +167,8 @@ pub(crate) fn read_error(error: ReadError) -> &'static str {
         ReadError::Memory => "memory-cap",
         ReadError::Deadline | ReadError::Interrupted => "deadline",
         ReadError::Changed => "input-changed",
+        #[cfg(test)]
+        ReadError::SeamProhibited => "seam-prohibited-filesystem-access",
         _ => "read-unavailable",
     }
 }
@@ -506,6 +508,8 @@ pub(crate) fn read_loose<'a>(
     work: &mut Work<'a>,
     budget: &mut ReadBudget<'_>,
 ) -> GitResult<ReservedBytes<'a>> {
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    super::access_probe::before_object(id, expected)?;
     if id.kind() != Sha1 {
         return Err("bad-oid");
     }

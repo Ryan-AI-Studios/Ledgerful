@@ -4,6 +4,8 @@
     reason = "The byte readers precede the evidence producer wiring"
 )]
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) mod access_probe;
 pub(crate) mod attempt_projection;
 mod attribute_policy;
 #[cfg(any(windows, target_os = "linux"))]
@@ -27,6 +29,8 @@ mod inventory_transcript;
 mod native_heap;
 mod nested_ignore;
 pub(crate) mod opaque;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod opaque_access_tests;
 pub(crate) mod pack;
 pub(crate) mod pack_store;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
