@@ -280,3 +280,70 @@ fn audit_exact_includes_changed_files_track_entity() {
         "directory neighbor must not be exact: {stdout}"
     );
 }
+
+#[test]
+fn audit_history_no_check_rows_are_not_pass() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::write(root.join("dummy.txt"), "content").unwrap();
+    git_add_and_commit(root, "initial");
+
+    let (init_out, init_err, init_code) = run_cli_isolated(root, &["init"]);
+    assert_eq!(
+        init_code, 0,
+        "ledgerful init failed: stderr={init_err} stdout={init_out}"
+    );
+    let reports = root.join(".ledgerful").join("reports");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(
+        reports.join("verify-history.json"),
+        r#"[
+  {"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-old","no_checks":"SECRET raw log text"},
+  {"timestamp":"2026-09-09T00:00:01Z","passed":true,"duration_secs":1,"tx_id":"real","head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+  {"timestamp":"2026-09-09T00:00:02Z","passed":true,"duration_secs":0,"tx_id":"nc-new","head":"cccccccccccccccccccccccccccccccccccccccc","no_checks":"documents-only"}
+]"#,
+    )
+    .unwrap();
+
+    let (stdout, stderr, code) = run_bin(root, &["ledger", "audit", "--limit", "10", "--json"]);
+    assert_eq!(
+        code, 0,
+        "json audit failed (code {code}): stderr={stderr} stdout={stdout}"
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("audit JSON must parse");
+    assert_eq!(value["ciTrend"], serde_json::json!([true]));
+    let no_checks = value["ciTrendNoChecks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected ciTrendNoChecks array: {stdout}"));
+    assert_eq!(no_checks.len(), 2, "{stdout}");
+    assert_eq!(no_checks[0]["timestamp"], "2026-09-09T00:00:02Z");
+    assert_eq!(no_checks[0]["durationSecs"], 0);
+    assert_eq!(no_checks[0]["txId"], "nc-new");
+    assert_eq!(
+        no_checks[0]["head"],
+        "cccccccccccccccccccccccccccccccccccccccc"
+    );
+    assert_eq!(no_checks[0]["reason"], "documents-only");
+    assert_eq!(no_checks[1]["txId"], "nc-old");
+    assert_eq!(no_checks[1]["reason"], "unknown");
+    assert!(no_checks[1].get("head").is_none(), "{stdout}");
+    assert!(value.get("ciTrendNoChecksTruncated").is_none(), "{stdout}");
+    assert!(!stdout.contains("SECRET"), "{stdout}");
+
+    let (human, herr, hcode) = run_bin(root, &["ledger", "audit", "--limit", "10"]);
+    assert_eq!(
+        hcode, 0,
+        "human audit failed (code {hcode}): stderr={herr} stdout={human}"
+    );
+    assert!(!human.contains("SECRET"), "{human}");
+    assert!(!human.contains("No history yet."), "{human}");
+    let old_at = human.find("NO CHECKS (unknown)").expect(&human);
+    let pass_at = human.find("PASS").expect(&human);
+    let new_at = human.find("NO CHECKS (documents-only)").expect(&human);
+    assert!(
+        old_at < pass_at && pass_at < new_at,
+        "human CI trend must show NO CHECKS in time order: {human}"
+    );
+}

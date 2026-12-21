@@ -767,6 +767,62 @@ fn qualify_review_overlaps_handler_entity(#[case] lang: Lang) {
     assert!(!docs_ids.contains(&tx_id.as_str()), "{docs_review}");
 }
 
+#[test]
+fn qualify_review_no_check_history_is_not_pass() {
+    let repo = prepare(Lang::Rust, 0, 0);
+    let head = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo.root)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_ascii_lowercase();
+    let reports = repo.root.join(".ledgerful").join("reports");
+    fs::create_dir_all(&reports).unwrap();
+    let history = json!([
+        {"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"hist-nc","no_checks":"SECRET raw log text"},
+        {"timestamp":"2026-09-09T00:00:01Z","passed":true,"duration_secs":1,"tx_id":"real","head":head.as_str()},
+        {"timestamp":"2026-09-09T00:00:02Z","passed":true,"duration_secs":0,"tx_id":"current-nc","head":head.as_str(),"no_checks":"documents-only"}
+    ]);
+    fs::write(
+        reports.join("verify-history.json"),
+        serde_json::to_string_pretty(&history).unwrap(),
+    )
+    .unwrap();
+
+    let stdout = run_ok(&repo.root, &["review", "HEAD~1..HEAD", "--json"]);
+    let value: Value = serde_json::from_str(&stdout).expect("review json");
+    let ci = &value["ciEvidence"];
+    assert_eq!(ci["status"], "ok", "{value}");
+    assert_eq!(ci["boundHead"], head.as_str(), "{value}");
+    let items = ci["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{value}");
+    assert_eq!(items[0]["kind"], "verifyHistory");
+    assert_eq!(items[0]["txId"], "real");
+    assert!(items[0].get("noChecks").is_none(), "{value}");
+    assert!(ci.get("historical").is_none(), "{value}");
+    let no_checks = ci["noChecks"].as_array().expect("noChecks");
+    assert_eq!(no_checks.len(), 1, "{value}");
+    assert_eq!(no_checks[0]["reason"], "documents-only");
+    assert_eq!(no_checks[0]["head"], head.as_str());
+    assert_eq!(no_checks[0]["txId"], "current-nc");
+    assert_eq!(no_checks[0]["durationSecs"], 0);
+    assert_eq!(no_checks[0]["timestamp"], "2026-09-09T00:00:02Z");
+    let historical = ci["historicalNoChecks"]
+        .as_array()
+        .expect("historicalNoChecks");
+    assert_eq!(historical.len(), 1, "{value}");
+    assert_eq!(historical[0]["reason"], "unknown");
+    assert_eq!(historical[0]["txId"], "hist-nc");
+    assert!(historical[0].get("head").is_none(), "{value}");
+    assert!(ci.get("noChecksTruncated").is_none(), "{value}");
+    assert!(ci.get("historicalNoChecksTruncated").is_none(), "{value}");
+    assert!(!stdout.contains("SECRET"), "{stdout}");
+}
+
 #[rstest]
 #[case::rust(Lang::Rust)]
 #[case::ts(Lang::Ts)]
