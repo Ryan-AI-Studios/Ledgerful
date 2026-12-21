@@ -11,7 +11,7 @@ use gix::zlib::{Decompress, FlushDecompress, Status};
 
 type GitResult<T> = Result<T, &'static str>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TreeDecodePolicy {
+pub(crate) enum TreeDecodePolicy {
     OrdinaryOnly,
     OrdinaryAndSpecial,
 }
@@ -679,7 +679,7 @@ mod tests {
     #[test]
     fn special_path_component_rules_are_enforced_in_tree_decode() {
         let overlong = vec![b'a'; 256];
-        let non_utf8 = [0xff];
+        let non_utf8 = [0xffu8];
         let invalid: Vec<&[u8]> = vec![
             b".".as_slice(),
             b"..".as_slice(),

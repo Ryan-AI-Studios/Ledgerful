@@ -1,6 +1,8 @@
 use super::*;
 use crate::commands::baseline::{BaselineScope, FileEdge, InputCompleteness, compare_edge_sets};
-use crate::state::storage::change_evidence::writes::ScopeExpectation;
+use crate::state::storage::change_evidence::writes::{
+    PreparedProjection, PreparedStatus, ScopeExpectation,
+};
 use crate::state::{
     migrations::get_migrations, storage::change_evidence::resolve_or_provision_write_tx,
 };
@@ -234,6 +236,175 @@ fn partial_git_reason_preserves_existing_payloads_and_round_trips_new_ones() {
     let parsed: PreparedGit = serde_json::from_str(new).unwrap();
     assert_eq!(serde_json::to_string(&parsed).unwrap(), new);
     parsed.check().unwrap();
+}
+
+fn partial_git_packet() -> PreparedEvidence {
+    PreparedEvidence {
+        git: PreparedGit::Partial {
+            files: vec![PreparedFile {
+                kind: PreparedFileKind::Modified,
+                path: "src/a.rs".to_owned(),
+                old_path: None,
+                additions: None,
+                deletions: None,
+                is_binary: None,
+            }],
+            total: Some(2),
+            omitted: Some(1),
+            reason_code: Some(GitPartialReason::UnsupportedTreePath),
+        },
+        comparison: PreparedComparison::Unavailable {
+            reason_code: PreparationRefusal::UnsupportedTreePath,
+        },
+        index_marker: None,
+    }
+}
+
+#[test]
+fn partial_git_with_omitted_entries_round_trips_and_passes_check() {
+    let payload = r#"{"status":"partial","files":[{"kind":"modified","path":"src/a.rs","additions":null,"deletions":null,"isBinary":null}],"total":2,"omitted":1,"reasonCode":"unsupported-tree-path"}"#;
+    let parsed: PreparedGit = serde_json::from_str(payload).unwrap();
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), payload);
+    parsed.check().unwrap();
+    let PreparedGit::Partial {
+        files,
+        total,
+        omitted,
+        reason_code,
+    } = parsed
+    else {
+        panic!("partial reason with omitted entries must stay partial");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/a.rs");
+    assert_eq!(total, Some(2));
+    assert_eq!(omitted, Some(1));
+    assert_eq!(files.len().checked_add(omitted.unwrap()), total);
+    assert!(matches!(
+        reason_code,
+        Some(GitPartialReason::UnsupportedTreePath)
+    ));
+
+    let contradictory = payload.replace("\"total\":2", "\"total\":3");
+    let invalid: PreparedGit = serde_json::from_str(&contradictory).unwrap();
+    assert!(matches!(invalid.check(), Err(E::Corrupt)));
+}
+
+#[test]
+fn prepared_reader_accepts_new_partial_git_packet_and_never_marks_complete() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    get_migrations().to_latest(&mut conn).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let guard = [8; 32];
+    let scope = resolve_or_provision_write_tx(&tx, &guard, TIME).unwrap();
+    let ownership = WriteScope {
+        guard: &guard,
+        expected: ScopeExpectation::Existing(scope),
+    };
+    let digest = content_digest("strict baseline");
+    let key = ExactPreparedKey::new(HEAD, BASE, "fixture", &digest).unwrap();
+    let packet = partial_git_packet();
+    put(&tx, scope, HEAD, &digest, &packet);
+
+    let record = read_prepared_in_tx(&tx, ownership, &key).unwrap().unwrap();
+    assert_eq!(record.evidence.status(), PreparedStatus::Unavailable);
+    assert_ne!(record.evidence.status(), PreparedStatus::Comparable);
+    assert!(record.evidence.index_marker.is_none());
+    let PreparedGit::Partial {
+        files,
+        total,
+        omitted,
+        reason_code,
+    } = &record.evidence.git
+    else {
+        panic!("reader must preserve the partial Git packet");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/a.rs");
+    assert_eq!(*total, Some(2));
+    assert_eq!(*omitted, Some(1));
+    assert_eq!(files.len().checked_add(omitted.unwrap()), *total);
+    assert!(matches!(
+        reason_code,
+        Some(GitPartialReason::UnsupportedTreePath)
+    ));
+    tx.commit().unwrap();
+}
+
+#[test]
+fn prepared_reader_consumes_new_partial_unavailable_packet_without_attestation_lookup() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    get_migrations().to_latest(&mut conn).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let guard = [8; 32];
+    let scope = resolve_or_provision_write_tx(&tx, &guard, TIME).unwrap();
+    let ownership = WriteScope {
+        guard: &guard,
+        expected: ScopeExpectation::Existing(scope),
+    };
+    let digest = content_digest("strict baseline");
+    let key = ExactPreparedKey::new(HEAD, BASE, "fixture", &digest).unwrap();
+    let packet = PreparedEvidence {
+        git: PreparedGit::Partial {
+            files: Vec::new(),
+            total: Some(1),
+            omitted: Some(1),
+            reason_code: Some(GitPartialReason::UnsupportedTreePath),
+        },
+        comparison: PreparedComparison::Unavailable {
+            reason_code: PreparationRefusal::UnsupportedTreePath,
+        },
+        index_marker: None,
+    };
+    put(&tx, scope, HEAD, &digest, &packet);
+    let attestations: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM change_evidence_attestations",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attestations, 0);
+
+    let record = read_prepared_in_tx(&tx, ownership, &key).unwrap().unwrap();
+    assert_eq!(record.evidence.status(), PreparedStatus::Unavailable);
+    assert!(record.evidence.index_marker.is_none());
+    let PreparedGit::Partial {
+        files,
+        total,
+        omitted,
+        reason_code,
+    } = &record.evidence.git
+    else {
+        panic!("reader must preserve the unavailable partial Git section");
+    };
+    assert!(files.is_empty());
+    assert_eq!(*total, Some(1));
+    assert_eq!(*omitted, Some(1));
+    assert_eq!(files.len().checked_add(omitted.unwrap()), *total);
+    assert!(matches!(
+        reason_code,
+        Some(GitPartialReason::UnsupportedTreePath)
+    ));
+    assert!(matches!(
+        recheck_prepared_in_tx(&tx, ownership, &key, &record),
+        Ok(PreparedRecheck::Current)
+    ));
+    let attestations_after: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM change_evidence_attestations",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attestations_after, 0);
+    tx.commit().unwrap();
 }
 
 #[test]
