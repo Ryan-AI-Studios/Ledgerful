@@ -96,7 +96,7 @@ pub(crate) fn decode_index(
         }
         paths.push(path);
     }
-    paths.sort_unstable_by(|left, right| folded_cmp(*left, *right));
+    paths.sort_unstable_by(|left, right| folded_cmp(left, right));
     if paths
         .windows(2)
         .any(|pair| folded_cmp(pair[0], pair[1]).is_eq())

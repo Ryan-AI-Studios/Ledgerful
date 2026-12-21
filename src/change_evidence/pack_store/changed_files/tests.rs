@@ -1832,7 +1832,12 @@ fn raw_tree_entries(root: &Path, entries: &[RawEntry]) -> String {
         raw.push(0);
         raw.extend_from_slice(&entry.oid);
     }
-    let output = git_with_input(root, &["hash-object", "-t", "tree", "-w", "--stdin"], &raw);
+    // Git's own checks refuse some trees these tests need, such as a linked .gitignore.
+    let output = git_with_input(
+        root,
+        &["hash-object", "--literally", "-t", "tree", "-w", "--stdin"],
+        &raw,
+    );
     String::from_utf8(output).unwrap().trim().to_owned()
 }
 
@@ -1847,8 +1852,31 @@ fn commit_tree_oid(root: &Path, tree: &str, parent: Option<&str>, label: &str) -
     String::from_utf8(output).unwrap().trim().to_owned()
 }
 
+/// Writes one tree object per directory for entries named by their full path.
+fn raw_path_tree(root: &Path, entries: &[RawEntry]) -> String {
+    let mut direct = Vec::new();
+    let mut directories: BTreeMap<Vec<u8>, Vec<RawEntry>> = BTreeMap::new();
+    for entry in entries {
+        match entry.name.iter().position(|byte| *byte == b'/') {
+            Some(at) => directories
+                .entry(entry.name[..at].to_vec())
+                .or_default()
+                .push(RawEntry {
+                    name: entry.name[at + 1..].to_vec(),
+                    ..entry.clone()
+                }),
+            None => direct.push(entry.clone()),
+        }
+    }
+    for (name, children) in directories {
+        let tree = raw_path_tree(root, &children);
+        direct.push(RawEntry::new("40000", &name, &tree));
+    }
+    raw_tree_entries(root, &direct)
+}
+
 fn commit_raw(root: &Path, label: &str, entries: &[RawEntry], parent: Option<&str>) -> String {
-    let tree = raw_tree_entries(root, entries);
+    let tree = raw_path_tree(root, entries);
     commit_tree_oid(root, &tree, parent, label)
 }
 
@@ -2043,7 +2071,7 @@ fn object_read_result(root: &Path, oid: &str, kind: gix::objs::Kind) -> Result<(
 fn nested_directory_tree(root: &Path, components: &[&[u8]], leaf: &RawEntry) -> String {
     let mut tree = raw_tree_entries(root, std::slice::from_ref(leaf));
     for component in components.iter().rev() {
-        let directory = RawEntry::new("40000", *component, &tree);
+        let directory = RawEntry::new("40000", component, &tree);
         tree = raw_tree_entries(root, std::slice::from_ref(&directory));
     }
     tree
@@ -2272,8 +2300,8 @@ fn special_directory_transitions_enumerate_descendants() {
         (ChangedFileKind::Deleted, (None, None, None))
     );
     assert!(!summary.rows.contains_key("docs"));
-    assert!(!summary.head_has_special_entries);
-    assert!(summary.parent_has_special_entries);
+    assert!(summary.head_has_special_entries);
+    assert!(!summary.parent_has_special_entries);
 
     let base = commit_raw(
         &root,
@@ -2299,8 +2327,52 @@ fn special_directory_transitions_enumerate_descendants() {
         (ChangedFileKind::Added, (None, None, None))
     );
     assert!(!summary.rows.contains_key("docs"));
-    assert!(summary.head_has_special_entries);
-    assert!(!summary.parent_has_special_entries);
+    assert!(!summary.head_has_special_entries);
+    assert!(summary.parent_has_special_entries);
+}
+
+#[test]
+fn file_and_directory_transitions_list_both_paths_without_special_entries() {
+    let (_dir, root) = raw_repo();
+    let file = write_blob(&root, b"plain\n");
+    let child = write_blob(&root, b"child\n");
+    let plain = [RawEntry::new("100644", b"docs", &file)];
+    let nested = [RawEntry::new("100644", b"docs/a.md", &child)];
+    for (label, before, after, file_kind, child_kind) in [
+        (
+            "file-to-dir",
+            &plain,
+            &nested,
+            ChangedFileKind::Deleted,
+            ChangedFileKind::Added,
+        ),
+        (
+            "dir-to-file",
+            &nested,
+            &plain,
+            ChangedFileKind::Added,
+            ChangedFileKind::Deleted,
+        ),
+    ] {
+        let base = commit_raw(&root, label, before, None);
+        let head = commit_raw(&root, label, after, Some(&base));
+        let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+        assert_eq!(summary.rows.len(), 2, "{label}");
+        assert_eq!(summary.rows["docs"], (file_kind, (None, None, None)));
+        assert_eq!(summary.rows["docs/a.md"], (child_kind, (None, None, None)));
+        assert_eq!(
+            summary.completeness,
+            ChangedFileCompleteness::Partial {
+                projection_limited: false,
+                paths_omitted: false,
+                entries_omitted: false,
+                rewrites_unresolved: true,
+            }
+        );
+        assert_eq!((summary.total, summary.omitted), (None, None));
+        assert!(!summary.parent_has_special_entries);
+        assert!(!summary.head_has_special_entries);
+    }
 }
 
 #[test]
