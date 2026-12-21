@@ -1276,7 +1276,7 @@ pub(crate) fn snapshot_probe_count() -> usize {
 }
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
-pub(crate) fn snapshot_probe_positive_control() -> usize {
+fn provisioned_memory_store() -> (rusqlite::Connection, ScopeGuard, Uuid) {
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     crate::state::migrations::get_migrations()
         .to_latest(&mut conn)
@@ -1300,7 +1300,14 @@ pub(crate) fn snapshot_probe_positive_control() -> usize {
         "2026-11-23T00:00:00Z",
     )
     .unwrap();
+    let scope = resolve_qualified_tx(&tx, guard.as_bytes()).unwrap();
     tx.commit().unwrap();
+    (conn, guard, scope)
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn snapshot_probe_positive_control() -> usize {
+    let (conn, guard, _) = provisioned_memory_store();
     snapshot_probe::reset();
     assert!(read_passive_snapshot(&conn, &guard, PassiveRequest::Scope).is_ok());
     snapshot_probe::count()
@@ -1396,4 +1403,80 @@ mod scope_cause_tests {
             PassiveReadError::ScopeUnavailable(ScopeCause::WriteScope)
         );
     }
+}
+
+/// SQLite itself names every table a statement reads, so this also catches a
+/// direct query or one inside a helper that the call-site counters would miss.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[test]
+fn history_request_reads_no_baseline_attestation_or_prepared_table() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    const FORBIDDEN: [&str; 4] = [
+        "analysis_baselines",
+        "change_evidence_names",
+        "change_evidence_attestations",
+        "change_evidence_prepared",
+    ];
+    let (mut conn, guard, scope) = provisioned_memory_store();
+    let oid = |digit: &str| gix::ObjectId::from_hex(digit.repeat(40).as_bytes()).unwrap();
+    let proof = ScopedExactPair {
+        guard,
+        pair: CommitPair {
+            head: oid("1"),
+            parent: oid("2"),
+            head_tree: oid("3"),
+            parent_tree: oid("4"),
+        },
+    };
+    let tables = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen = Arc::clone(&tables);
+    conn.authorizer(Some(move |context: AuthContext<'_>| {
+        if let AuthAction::Read { table_name, .. } = context.action {
+            seen.lock().unwrap().insert(table_name.to_owned());
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+
+    let read = read_passive_snapshot(
+        &conn,
+        &guard,
+        PassiveRequest::History {
+            scope,
+            proof: &proof,
+        },
+    )
+    .unwrap();
+    assert!(matches!(read.history, Some(Ok(_))));
+    let history_tables = std::mem::take(&mut *tables.lock().unwrap());
+    assert!(
+        history_tables.contains("change_evidence_attempts"),
+        "{history_tables:?}"
+    );
+    for table in FORBIDDEN {
+        assert!(!history_tables.contains(table), "{table} was read");
+    }
+
+    let evidence = AttestationEvidence::Ordinary;
+    read_passive_snapshot(
+        &conn,
+        &guard,
+        PassiveRequest::Full(PassiveSelection {
+            scope,
+            proof: &proof,
+            baseline: None,
+            earlier: None,
+            attestation: &evidence,
+        }),
+    )
+    .unwrap();
+    let full_tables = std::mem::take(&mut *tables.lock().unwrap());
+    for table in ["change_evidence_attestations", "change_evidence_prepared"] {
+        assert!(full_tables.contains(table), "{table}: {full_tables:?}");
+    }
+    conn.prepare("SELECT name FROM analysis_baselines").unwrap();
+    assert!(tables.lock().unwrap().contains("analysis_baselines"));
 }

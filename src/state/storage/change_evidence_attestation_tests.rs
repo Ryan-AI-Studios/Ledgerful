@@ -1530,7 +1530,7 @@ mod derivation_fixtures {
     pub(super) fn run_read_response(
         layout: Layout,
         query: crate::change_evidence::http_query::ChangeEvidenceQuery,
-    ) -> Result<
+    ) -> std::result::Result<
         crate::change_evidence::http_worker::DetachedResponse,
         crate::change_evidence::http_worker::WorkerError,
     > {
@@ -1557,7 +1557,7 @@ mod derivation_fixtures {
 
     #[cfg(feature = "web")]
     pub(super) fn response_json(
-        result: Result<
+        result: std::result::Result<
             crate::change_evidence::http_worker::DetachedResponse,
             crate::change_evidence::http_worker::WorkerError,
         >,

@@ -1777,6 +1777,8 @@ mod platform {
             logical_path: &str,
             budget: &ReadBudget<'_>,
         ) -> Result<File, ReadError> {
+            #[cfg(not(test))]
+            let _ = logical_path;
             budget.checkpoint()?;
             let invalid = invalid_request(request, expected_component);
             #[cfg(test)]
@@ -1852,6 +1854,8 @@ mod platform {
             logical_path: &str,
             budget: &ReadBudget<'_>,
         ) -> Result<(), ReadError> {
+            #[cfg(not(test))]
+            let _ = logical_path;
             budget.checkpoint()?;
             let invalid = invalid_request(request, component);
             #[cfg(test)]
@@ -1918,6 +1922,8 @@ mod platform {
             logical_path: &str,
             budget: &ReadBudget<'_>,
         ) -> Result<u32, ReadError> {
+            #[cfg(not(test))]
+            let _ = logical_path;
             budget.checkpoint()?;
             let invalid = invalid_request(request, component);
             #[cfg(test)]
@@ -1961,6 +1967,8 @@ mod platform {
             root_volume: u64,
             budget: &ReadBudget<'_>,
         ) -> Result<Identity, ReadError> {
+            #[cfg(not(test))]
+            let _ = logical_path;
             budget.checkpoint()?;
             let invalid = invalid_request(request, component);
             #[cfg(test)]
