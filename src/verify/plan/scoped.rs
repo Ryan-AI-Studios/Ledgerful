@@ -173,7 +173,7 @@ fn is_product_change(change: &crate::impact::packet::ChangedFile) -> bool {
 
 /// Introduces the changed test files whose tests do not all run, at the end of
 /// the description of the nextest step or of a refusal.
-const NOT_RUN: &str = "changed test files with tests that do NOT run (ignored or outside the nextest default filter): ";
+const NOT_RUN: &str = "changed test files with tests that are not known to run (ignored, outside the nextest default filter, or not readable): ";
 
 /// The changed test files of a fast plan whose tests do not all run.
 pub(crate) fn changed_tests_not_run(plan: &VerificationPlan) -> Vec<String> {
