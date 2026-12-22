@@ -4,11 +4,9 @@ mod state;
 mod types;
 
 pub use builder::CallGraphBuilder;
-#[cfg(test)]
-#[cfg(test)]
-pub(crate) use builder::before_write_lock;
-pub(crate) use builder::parse_symbol_kind;
 pub(crate) use builder::{CallerLookupRow, lookup_caller_id};
+#[cfg(test)]
+pub(crate) use builder::{before_write_lock, parse_symbol_kind};
 pub use state::{CallGraphState, call_graph_state};
 pub(crate) use state::{
     build_ms, claim_post_commit_rebuild, generation as call_graph_generation,
