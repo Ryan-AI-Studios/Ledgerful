@@ -2113,24 +2113,41 @@ from `HEAD`, or with `--base-ref` from the merge base of that ref and `HEAD`.
 Signature deltas and runtime usage deltas compare with the same version.
 
 - `riskReasons` call a symbol `added` or `modified` only when that is shown. A
-  symbol whose own text is the same, also after a move, gets no reason and adds
-  no risk weight.
-- A public symbol, entry point or handler that the previous version had and the
-  current one lacks is `Public symbol removed: {name}`, `Entry point removed` or
-  `Handler removed`, with the same weight as a modified one. A symbol that stops
-  being public is `modified`. Removal is claimed only when both versions were
-  read without syntax errors; otherwise the reason says `in a changed file`.
-  A deleted file gets no per-symbol reason, as before.
-- When the previous version cannot be read or parsed, the reasons are
-  `Public symbol in a changed file: {name}`, `Entry point in a changed file: {name}`
-  and `Handler in a changed file: {name}`, with the usual weight.
+  symbol is compared with its leading text: the rest of its first line and the
+  lines directly above it up to a blank line or a line ending in `;`, `{` or `}`
+  (in Python also `:`). Comments and blank lines do not count. A symbol that is
+  the same, also after a move, gets no reason and adds no risk weight.
+- Each file also gets at most one of these, with the weight of one public symbol:
+  `Code outside known symbols changed: {path}` when the lines outside all symbols
+  and their leading text differ (imports, constants, macros, module code); they
+  are compared as a sorted list, so moving them is no change. Else, when no other
+  reason names the file, `Private code changed: {path}` when a symbol that gets
+  no reason of its own was edited, added or removed and the file has public
+  symbols. A test file without public symbols gets neither. New files get either one
+  only when no symbol reason names them.
+- A public symbol that the previous version had and the current one lacks is
+  `Public symbol removed: {name}`, with the same weight as a modified one. A
+  symbol that stops being public is `modified`. Removal is claimed only when both
+  versions were read without syntax errors; otherwise the reason says
+  `in a changed file`.
+- `Entry point ...` and `Handler ...` reasons occur only for a symbol that
+  carries that mark. Change runs read symbols from the source, which sets none.
+- When the previous version cannot be read or parsed, the reason is
+  `Public symbol in a changed file: {name}`, with the usual weight. A file with no
+  public symbol then gets no reason from this comparison.
 - `agentSummary.topSymbols` lists changed symbols only: a symbol that holds
   another changed symbol comes last, then public before private, then by path
-  and position, then removed names. It lists other names only when nothing is known to have changed,
-  and is empty when the files are known to have no changed symbol.
+  and position, then removed names. It lists other names only when nothing is
+  known to have changed. An empty list does not mean that nothing changed: code
+  outside symbols has no name there and shows as the file reason.
+- Not seen: comments that act (`//go:build`, `# type:`), the order of lines
+  outside symbols, and indentation outside symbols except in Python. A deleted
+  file and a file in a language without symbols get no reason from this
+  comparison. A staged edit that the work tree undoes reads as unchanged.
 - `New environment variable dependency: {name}` means the previous version of a
   changed file did not refer to it. Otherwise the reason is
-  `Undeclared environment variable in a changed file: {name}`.
+  `Undeclared environment variable in a changed file: {name}`, and on
+  prospective runs `Undeclared environment variable: {name}`.
 
 `schemaVersion` is unchanged; only values differ.
 

@@ -25,9 +25,9 @@ impl ImpactProvider for EnvironmentImpactProvider {
         for dep in &packet.env_var_deps {
             if !dep.declared {
                 // "New" only when the previous version proves it (0720).
-                let label = if packet.analysis_mode == "prospective"
-                    || packet.change_basis.new_env_vars.contains(&dep.var_name)
-                {
+                let label = if packet.analysis_mode == "prospective" {
+                    "Undeclared environment variable"
+                } else if packet.change_basis.new_env_vars.contains(&dep.var_name) {
                     "New environment variable dependency"
                 } else {
                     "Undeclared environment variable in a changed file"

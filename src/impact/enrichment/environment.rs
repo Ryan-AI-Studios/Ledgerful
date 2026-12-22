@@ -1,5 +1,5 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
-use crate::impact::packet::{ImpactPacket, PreviousContent};
+use crate::impact::packet::{ImpactPacket, PreviousContent, primary_changes};
 use crate::index::env_schema::{EnvSchemaExtractor, EnvVarDep};
 use miette::{IntoDiagnostic, Result};
 use std::collections::HashSet;
@@ -36,7 +36,7 @@ impl EnrichmentProvider for EnvironmentProvider {
 
         // 2. For each changed file, find env var references and check if declared
         previous_version::load(&context.project_root, packet);
-        for change in &packet.changes {
+        for change in primary_changes(&packet.changes) {
             let Some(&file_id) = context.file_id_map.get(&change.path) else {
                 continue;
             };
@@ -168,6 +168,33 @@ mod tests {
         assert_eq!(packet.env_var_deps.len(), 1);
         assert_eq!(packet.env_var_deps[0].var_name, "UNDECLARED_VAR");
         assert!(!packet.env_var_deps[0].declared);
+    }
+
+    #[test]
+    fn prospective_run_never_calls_a_variable_new() {
+        use crate::impact::analysis::ImpactProvider;
+        use crate::impact::analysis::environment::EnvironmentImpactProvider;
+
+        let packet = ImpactPacket {
+            analysis_mode: "prospective".to_string(),
+            env_var_deps: vec![EnvVarDep {
+                var_name: "OLD_VAR".to_string(),
+                declared: false,
+                evidence: "lib.rs".to_string(),
+            }],
+            ..Default::default()
+        };
+        let impact = EnvironmentImpactProvider
+            .analyze(
+                &packet,
+                &Default::default(),
+                &crate::config::model::Config::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            impact.reasons,
+            vec!["Undeclared environment variable: OLD_VAR"]
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::git::RepoSnapshot;
 use crate::git::repo::{get_head_info, merge_base_with_head, open_repo};
 use crate::impact::budget::is_overall_stop;
 use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
-use crate::impact::packet::{ImpactPacket, RiskLevel, SymbolChange};
+use crate::impact::packet::{ImpactPacket, RiskLevel, SymbolChange, primary_changes};
 use crate::index::symbols::Symbol;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
@@ -369,7 +369,7 @@ fn top_symbols(impact: &ImpactPacket) -> Vec<String> {
     let mut changed = Vec::new();
     let mut removed = Vec::new();
     let mut unknown: Vec<String> = Vec::new();
-    for c in &impact.changes {
+    for c in primary_changes(&impact.changes) {
         if let Some(comparison) = impact.symbol_comparison(c)
             && comparison.removal_proven
         {

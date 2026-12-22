@@ -1,6 +1,6 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, RiskImpact, SymbolChange, symbol_id};
+use crate::impact::packet::{ImpactPacket, RiskImpact, SymbolChange, primary_changes, symbol_id};
 use crate::index::signature::SignatureChangeClass;
 use crate::policy::rules::Rules;
 use miette::Result;
@@ -34,7 +34,8 @@ impl ImpactProvider for SemanticImpactProvider {
         }
 
         // 2. Entrypoint and Public Symbol Changes
-        for change in &packet.changes {
+        for change in primary_changes(&packet.changes) {
+            let reasons_before = reasons.len();
             let weight_mult = _config.impact.get_path_weight(&change.path);
             let comparison = packet.symbol_comparison(change);
 
@@ -114,6 +115,31 @@ impl ImpactProvider for SemanticImpactProvider {
                             total_weight += (15.0 * weight_mult) as u32;
                         }
                     }
+                }
+            }
+
+            // What no symbol reason covers still has to show (0720).
+            if let Some(comparison) = comparison {
+                // A new file is already named by its symbols, if it has any.
+                let unnamed = reasons.len() == reasons_before;
+                let path =
+                    crate::impact::path_class::normalize_path(&change.path.to_string_lossy());
+                // Without public symbols a private edit never counted; keep it so.
+                let has_public = change.symbols.iter().flatten().any(|s| s.is_public)
+                    || comparison.missing.iter().any(|s| s.is_public);
+                let label = if comparison.outside_changed
+                    && (unnamed || change.status != "Added")
+                    && (has_public || !crate::index::test_mapping::is_test_path(&path))
+                {
+                    Some("Code outside known symbols changed")
+                } else if comparison.private_changed && unnamed && has_public {
+                    Some("Private code changed")
+                } else {
+                    None
+                };
+                if let Some(label) = label {
+                    reasons.push(format!("{label}: {path}"));
+                    total_weight += (30.0 * weight_mult) as u32;
                 }
             }
         }

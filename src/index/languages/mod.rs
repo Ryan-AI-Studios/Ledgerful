@@ -36,9 +36,15 @@ pub fn parse_symbols(path: &Path, content: &str) -> Result<Option<Vec<Symbol>>> 
     }
 }
 
-/// Whether the grammar could not read all of `content`. Also `true` for a
-/// language that is not supported.
-pub(crate) fn has_syntax_errors(path: &Path, content: &str) -> bool {
+/// What the grammar says about a source text.
+pub(crate) struct SyntaxFacts {
+    pub has_errors: bool,
+    /// Byte ranges of all comments.
+    pub comments: Vec<std::ops::Range<usize>>,
+}
+
+/// `None` for a language that is not supported or cannot be parsed at all.
+pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let language: tree_sitter::Language = match extension {
         "rs" => tree_sitter_rust::LANGUAGE.into(),
@@ -47,15 +53,26 @@ pub(crate) fn has_syntax_errors(path: &Path, content: &str) -> bool {
         "go" => tree_sitter_go::LANGUAGE.into(),
         "java" => tree_sitter_java::LANGUAGE.into(),
         ext if is_cpp_ext(ext) => tree_sitter_cpp::LANGUAGE.into(),
-        _ => return true,
+        _ => return None,
     };
     let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return true;
+    parser.set_language(&language).ok()?;
+    let tree = parser.parse(content, None)?;
+
+    let mut comments = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind().ends_with("comment") {
+            comments.push(node.start_byte()..node.end_byte());
+            continue;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
     }
-    parser
-        .parse(content, None)
-        .is_none_or(|tree| tree.root_node().has_error())
+    Some(SyntaxFacts {
+        has_errors: tree.root_node().has_error(),
+        comments,
+    })
 }
 
 pub fn extract_calls(path: &Path, content: &str, symbols: &[Symbol]) -> Result<Vec<CallEdge>> {

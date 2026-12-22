@@ -4,12 +4,13 @@
 use crate::git::blob::read_blob_at;
 use crate::impact::packet::{
     AnalysisStatus, ChangedFile, FileBasis, ImpactPacket, PreviousContent, SymbolChange,
-    SymbolComparison, symbol_id, symbol_match_key,
+    SymbolComparison, primary_changes, symbol_id, symbol_match_key,
 };
 use crate::index::languages;
 use crate::index::symbols::Symbol;
 use crate::util::fs::{decode_bytes_with_encoding, read_to_string_with_encoding};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 
 /// Fill `packet.change_basis.files`. Does nothing when already filled.
@@ -28,7 +29,7 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
     let comparable = packet.analysis_mode != "prospective";
 
     let mut files = BTreeMap::new();
-    for change in &packet.changes {
+    for change in primary_changes(&packet.changes) {
         // For renames, the previous content lives at old_path.
         let old_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
         let previous = if change.status == "Added" {
@@ -48,11 +49,17 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
             change.analysis_status.symbols,
             AnalysisStatus::ReadFailed | AnalysisStatus::ExtractionFailed
         );
-        if let PreviousContent::Text(text) = &previous
+        // A new file is compared with an empty one.
+        let previous_text = match &previous {
+            PreviousContent::Text(text) => Some(text.as_str()),
+            PreviousContent::Absent => Some(""),
+            PreviousContent::Unknown => None,
+        };
+        if let Some(text) = previous_text
             && (change.symbols.is_some() || unreadable_now)
         {
-            previous_symbols = languages::parse_symbols(old_path, text).ok().flatten();
-            if comparable && let Some(symbols) = &previous_symbols {
+            let parsed = languages::parse_symbols(old_path, text).ok().flatten();
+            if comparable && let Some(symbols) = &parsed {
                 comparison = match &change.symbols {
                     Some(current) => compare_with_worktree(
                         project_root,
@@ -64,6 +71,9 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
                     ),
                     None => nothing_to_compare(symbols),
                 };
+            }
+            if matches!(previous, PreviousContent::Text(_)) {
+                previous_symbols = parsed;
             }
         }
 
@@ -88,7 +98,7 @@ fn nothing_to_compare(previous: &[Symbol]) -> SymbolComparison {
     }
 }
 
-/// Symbols whose removal breaks callers.
+/// Symbols that get a reason of their own, also when they are removed.
 fn is_surface(sym: &Symbol) -> bool {
     sym.is_public || sym.entrypoint_kind.is_some()
 }
@@ -105,37 +115,223 @@ fn compare_with_worktree(
     let Ok(current_text) = read_to_string_with_encoding(&project_root.join(&change.path)) else {
         return nothing_to_compare(previous);
     };
-    let mut result = compare_symbols(previous_text, previous, &current_text, current);
+    let (Some(before), Some(after)) = (
+        languages::syntax_facts(old_path, previous_text),
+        languages::syntax_facts(&change.path, &current_text),
+    ) else {
+        return nothing_to_compare(previous);
+    };
 
-    let edited = result
-        .symbol_changes
-        .values()
-        .any(|c| *c != SymbolChange::Unchanged);
-    if !edited && result.missing.is_empty() {
-        return result;
-    }
+    let python = change.path.extension().is_some_and(|e| e == "py");
+    let old = Version::new(previous_text, previous, &before.comments, python);
+    let new = Version::new(&current_text, current, &after.comments, python);
+    let renamed = old_path != change.path.as_path();
+    let mut result = compare_symbols(&old, &new, renamed);
+    result.outside_changed = old.outside() != new.outside();
+
     // A broken current file cuts symbols short or hides them.
-    let current_broken = languages::has_syntax_errors(&change.path, &current_text);
-    if current_broken {
+    if after.has_errors {
         result
             .symbol_changes
             .retain(|_, c| *c == SymbolChange::Unchanged);
     }
     // A symbol can be missing from a previous version only because the grammar
     // could not read it, so neither "added" nor "removed" is proven then.
-    let added = result
-        .symbol_changes
-        .values()
-        .any(|c| *c == SymbolChange::Added);
-    let previous_broken = (added || !result.missing.is_empty())
-        && languages::has_syntax_errors(old_path, previous_text);
-    if previous_broken {
+    if before.has_errors {
         result
             .symbol_changes
             .retain(|_, c| *c != SymbolChange::Added);
     }
-    result.removal_proven = !current_broken && !previous_broken;
+    result.removal_proven = !after.has_errors && !before.has_errors;
     result
+}
+
+/// One side of the comparison.
+struct Version<'a> {
+    /// The source with comments blanked out, so that offsets still fit.
+    code: String,
+    symbols: &'a [Symbol],
+    /// The bytes each symbol is compared by. What no span holds is compared by
+    /// [`Version::outside`], so no code is left out of both.
+    spans: Vec<Option<Range<usize>>>,
+    python: bool,
+}
+
+impl<'a> Version<'a> {
+    fn new(original: &str, symbols: &'a [Symbol], comments: &[Range<usize>], python: bool) -> Self {
+        let code = blank_out(original, comments);
+        let spans = consumed_spans(original, &code, symbols, python);
+        Self {
+            code,
+            symbols,
+            spans,
+            python,
+        }
+    }
+
+    fn fingerprint(&self, index: usize) -> Option<Fingerprint> {
+        let span = self.spans.get(index)?.clone()?;
+        let sym = self.symbols.get(index)?;
+        Some(Fingerprint {
+            // Also drops the CR of a CRLF work tree.
+            text: self
+                .code
+                .get(span)?
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim_start()
+                .to_string(),
+            is_public: sym.is_public,
+            metadata: sym
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.replace('\r', "")))
+                .collect(),
+        })
+    }
+
+    /// The sorted lines that no symbol span holds, so that moved code compares
+    /// as equal.
+    fn outside(&self) -> Vec<&str> {
+        let mut spans: Vec<&Range<usize>> = self.spans.iter().flatten().collect();
+        spans.sort_by_key(|span| span.start);
+
+        let mut gaps: Vec<&str> = Vec::new();
+        let mut at = 0;
+        for span in spans {
+            if span.start > at {
+                gaps.extend(self.code.get(at..span.start));
+            }
+            at = at.max(span.end);
+        }
+        gaps.extend(self.code.get(at..));
+
+        let mut lines: Vec<&str> = gaps
+            .into_iter()
+            .flat_map(str::lines)
+            // Indentation is code in Python.
+            .map(|line| {
+                if self.python {
+                    line.trim_end()
+                } else {
+                    line.trim()
+                }
+            })
+            // A lone terminator stays behind when the value before it is a symbol.
+            .filter(|line| {
+                !line
+                    .chars()
+                    .all(|c| c.is_whitespace() || c == ';' || c == ',')
+            })
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+}
+
+fn blank_out(content: &str, ranges: &[Range<usize>]) -> String {
+    let mut bytes = content.as_bytes().to_vec();
+    for range in ranges {
+        if let Some(part) = bytes.get_mut(range.clone()) {
+            for byte in part.iter_mut().filter(|b| **b != b'\n') {
+                *byte = b' ';
+            }
+        }
+    }
+    // Whole characters were replaced, so this stays valid UTF-8.
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The range of each symbol, widened by its leading text.
+fn consumed_spans(
+    original: &str,
+    code: &str,
+    symbols: &[Symbol],
+    python: bool,
+) -> Vec<Option<Range<usize>>> {
+    let ranges: Vec<Option<Range<usize>>> = symbols
+        .iter()
+        .map(|sym| {
+            let start = usize::try_from(sym.byte_start?).ok()?;
+            let end = usize::try_from(sym.byte_end?).ok()?;
+            code.get(start..end)?;
+            Some(start..end)
+        })
+        .collect();
+    ranges
+        .iter()
+        .map(|range| {
+            let range = range.as_ref()?;
+            Some(leading_start(original, code, range, &ranges, python)..range.end)
+        })
+        .collect()
+}
+
+/// Where the leading text of a symbol begins: the rest of its first line
+/// (`export default `, `export const X = `) and the lines directly above
+/// (decorators, attributes, `template <..>`), up to a blank line or a line that
+/// ends a statement or opens or closes a block.
+fn leading_start(
+    original: &str,
+    code: &str,
+    own: &Range<usize>,
+    all: &[Option<Range<usize>>],
+    python: bool,
+) -> usize {
+    let line_start = code
+        .get(..own.start)
+        .and_then(|head| head.rfind('\n'))
+        .map_or(0, |at| at + 1);
+    // The text before a nested symbol on its line belongs to the outer one.
+    if all
+        .iter()
+        .flatten()
+        .any(|o| o.start < own.start && o.end >= own.end && o.start >= line_start)
+    {
+        return own.start;
+    }
+    // Never reach into a symbol that ends before this one.
+    let floor = all
+        .iter()
+        .flatten()
+        .filter(|o| o.end <= own.start)
+        .map(|o| o.end)
+        .max()
+        .unwrap_or(0);
+    if floor > line_start {
+        return floor;
+    }
+
+    let mut start = line_start;
+    let mut at = line_start;
+    while at > floor {
+        let begin = code
+            .get(..at.saturating_sub(1))
+            .and_then(|head| head.rfind('\n'))
+            .map_or(0, |found| found + 1);
+        if begin < floor {
+            break;
+        }
+        let (Some(raw), Some(line)) = (original.get(begin..at), code.get(begin..at)) else {
+            break;
+        };
+        let line = line.trim();
+        if raw.trim().is_empty()
+            || line.ends_with([';', '{', '}'])
+            || (python && line.ends_with(':'))
+        {
+            break;
+        }
+        at = begin;
+        // A comment line is blank here and does not widen the span by itself.
+        if !line.is_empty() {
+            start = begin;
+        }
+    }
+    start
 }
 
 #[derive(PartialEq, Eq)]
@@ -145,73 +341,30 @@ struct Fingerprint {
     metadata: Vec<(String, String)>,
 }
 
-fn fingerprint(content: &str, sym: &Symbol) -> Option<Fingerprint> {
-    let start = usize::try_from(sym.byte_start?).ok()?;
-    let end = usize::try_from(sym.byte_end?).ok()?;
-    let body = content.get(start..end)?;
-    let mut text = attributes_before(content, start);
-    text.push_str(body);
-    Some(Fingerprint {
-        // The work tree may use CRLF where the blob uses LF.
-        text: text.replace('\r', ""),
-        is_public: sym.is_public,
-        metadata: sym
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone(), v.replace('\r', "")))
-            .collect(),
-    })
-}
-
-/// One-line attributes and decorators above a symbol; its byte range leaves
-/// them out, and a changed route or derive is a changed symbol.
-fn attributes_before(content: &str, start: usize) -> String {
-    let mut found = String::new();
-    let Some(head) = content.get(..start) else {
-        return found;
-    };
-    for line in head.lines().rev() {
-        let line = line.trim();
-        if line.starts_with("#[") || line.starts_with('@') {
-            found.push_str(line);
-            found.push('\n');
-        } else if !(line.is_empty() || line.starts_with("//") || line.starts_with("# ")) {
-            break;
-        }
-    }
-    found
-}
-
 /// Match by key. A current symbol equal to a not yet used previous one is
 /// unchanged; previous ones beyond the current count are missing. A change
 /// entry is left out when the texts cannot be compared.
-fn compare_symbols(
-    previous_text: &str,
-    previous: &[Symbol],
-    current_text: &str,
-    current: &[Symbol],
-) -> SymbolComparison {
-    let mut unused: HashMap<String, Vec<(Option<Fingerprint>, &Symbol)>> = HashMap::new();
-    for sym in previous {
+fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolComparison {
+    let mut unused: BTreeMap<String, Vec<(Option<Fingerprint>, &Symbol)>> = BTreeMap::new();
+    for (index, sym) in old.symbols.iter().enumerate() {
         unused
             .entry(symbol_match_key(sym))
             .or_default()
-            .push((fingerprint(previous_text, sym), sym));
+            .push((old.fingerprint(index), sym));
     }
     let known: HashSet<String> = unused.keys().cloned().collect();
 
     let mut result = SymbolComparison::default();
+    let mut added = Vec::new();
     let mut edited = Vec::new();
     // Equal texts are paired first, so that an edited twin cannot take them.
-    for sym in current {
+    for (index, sym) in new.symbols.iter().enumerate() {
         let key = symbol_match_key(sym);
+        let mine = new.fingerprint(index);
         if !known.contains(&key) {
-            result
-                .symbol_changes
-                .insert(symbol_id(sym), SymbolChange::Added);
+            added.push((sym, mine));
             continue;
         }
-        let mine = fingerprint(current_text, sym);
         let equal = unused.get_mut(&key).and_then(|candidates| {
             let at = candidates
                 .iter()
@@ -228,6 +381,9 @@ fn compare_symbols(
     }
 
     for (sym, key, mine) in edited {
+        if !is_surface(sym) {
+            result.private_changed = true;
+        }
         let Some(candidates) = unused.get_mut(&key) else {
             continue;
         };
@@ -249,8 +405,32 @@ fn compare_symbols(
         }
     }
 
+    for (sym, mine) in added {
+        // A renamed file changes the key of names built from the path, such as
+        // an anonymous default export.
+        let same = renamed
+            && mine.is_some()
+            && unused.values_mut().any(|candidates| {
+                let at = candidates.iter().position(|(theirs, old)| {
+                    old.kind == sym.kind && old.name == sym.name && *theirs == mine
+                });
+                at.map(|at| candidates.swap_remove(at)).is_some()
+            });
+        let change = if same {
+            SymbolChange::Unchanged
+        } else {
+            if !is_surface(sym) {
+                result.private_changed = true;
+            }
+            SymbolChange::Added
+        };
+        result.symbol_changes.insert(symbol_id(sym), change);
+    }
+
     // What is left over has no counterpart.
-    result.missing = previous
+    result.private_changed |= unused.values().flatten().any(|(_, old)| !is_surface(old));
+    result.missing = old
+        .symbols
         .iter()
         .filter(|sym| {
             is_surface(sym)
@@ -274,6 +454,7 @@ mod tests {
     use crate::impact::packet::RiskImpact;
     use crate::policy::rules::Rules;
     use crate::state::storage::StorageManager;
+    use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
@@ -332,12 +513,35 @@ mod tests {
     }
 
     #[test]
+    fn a_file_without_public_symbols_does_not_count_more_than_before() {
+        let base = "use std::fmt;\n\nfn checks() {\n    1;\n}\n";
+        let edited = base.replace("fmt", "io").replace("1;", "2;");
+
+        let dir = repo_with(base);
+        fs::write(dir.path().join("lib.rs"), base.replace("1;", "2;")).unwrap();
+        let private = score(&loaded(dir.path(), "lib.rs", "Modified", None));
+        assert_eq!((private.weight, private.reasons), (0, Vec::new()));
+        fs::write(dir.path().join("lib.rs"), &edited).unwrap();
+        let outside = score(&loaded(dir.path(), "lib.rs", "Modified", None));
+        assert_eq!(
+            outside.reasons,
+            vec!["Code outside known symbols changed: lib.rs"]
+        );
+
+        // The same edit in a test file.
+        fs::create_dir(dir.path().join("tests")).unwrap();
+        fs::write(dir.path().join("tests").join("t.rs"), &edited).unwrap();
+        let test_file = score(&loaded(dir.path(), "tests/t.rs", "Renamed", Some("lib.rs")));
+        assert_eq!((test_file.weight, test_file.reasons), (0, Vec::new()));
+    }
+
+    #[test]
     fn private_edit_leaves_public_symbols_alone() {
         let dir = repo_with(BASE);
         fs::write(dir.path().join("lib.rs"), BASE.replace("    4", "    40")).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert!(impact.reasons.is_empty(), "{:?}", impact.reasons);
-        assert_eq!(impact.weight, 0);
+        assert_eq!(impact.reasons, vec!["Private code changed: lib.rs"]);
+        assert_eq!(impact.weight, 30);
     }
 
     #[test]
@@ -399,11 +603,152 @@ mod tests {
         let dir = repo_with("}}} ((( not rust\n");
         fs::write(dir.path().join("lib.rs"), "pub fn alpha() {}\n").unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(
-            impact.reasons,
-            vec!["Public symbol in a changed file: alpha"]
+        assert!(
+            impact
+                .reasons
+                .contains(&"Public symbol in a changed file: alpha".to_string()),
+            "{:?}",
+            impact.reasons
         );
-        assert_eq!(impact.weight, 30);
+        assert!(!impact.reasons.iter().any(|r| r.contains("added")));
+    }
+
+    /// Reasons after `file` changes from `before` to `after`.
+    fn edit(file: &str, before: &str, after: &str) -> Vec<String> {
+        let dir = tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        git(dir.path(), &["config", "core.autocrlf", "false"]);
+        fs::write(dir.path().join(file), before).unwrap();
+        git(dir.path(), &["add", file]);
+        git(dir.path(), &["commit", "-m", "base", "--no-gpg-sign"]);
+        fs::write(dir.path().join(file), after).unwrap();
+        score(&loaded(dir.path(), file, "Modified", None)).reasons
+    }
+
+    #[test]
+    fn edited_constant_beside_functions_is_reported() {
+        let before = "pub const MAX_RETRIES: u32 = 3;\n\npub fn a() {}\n\npub fn b() {}\n";
+        assert_eq!(
+            edit("lib.rs", before, &before.replace("= 3", "= 30")),
+            vec!["Code outside known symbols changed: lib.rs"]
+        );
+    }
+
+    #[test]
+    fn edited_macro_is_reported() {
+        let before = "#[macro_export]\nmacro_rules! one {\n    () => {\n        1\n    };\n}\n\npub fn a() {}\n";
+        assert_eq!(
+            edit("lib.rs", before, &before.replace("        1", "        2")),
+            vec!["Code outside known symbols changed: lib.rs"]
+        );
+    }
+
+    #[test]
+    fn file_of_constants_only_is_reported() {
+        assert_eq!(
+            edit(
+                "config.ts",
+                "export const X = 5;\n",
+                "export const X = 50;\n"
+            ),
+            vec!["Code outside known symbols changed: config.ts"]
+        );
+    }
+
+    #[test]
+    fn decorator_above_exported_class_belongs_to_it() {
+        let before = "@Controller('users')\nexport class UsersController {\n  list() {\n    return 1;\n  }\n}\n";
+        assert_eq!(
+            edit("users.ts", before, &before.replace("'users'", "'people'")),
+            vec!["Public symbol modified: UsersController"]
+        );
+    }
+
+    #[test]
+    fn multi_line_decorator_belongs_to_its_function() {
+        let before = "@router.get(\n    \"/users\",\n    response_model=A,\n)\ndef list_users():\n    return 1\n";
+        assert_eq!(
+            edit("routes.py", before, &before.replace("/users", "/people")),
+            vec!["Public symbol modified: list_users"]
+        );
+    }
+
+    #[test]
+    fn default_export_keyword_is_a_change() {
+        assert_eq!(
+            edit(
+                "lib.ts",
+                "export function foo() {}\n",
+                "export default function foo() {}\n"
+            ),
+            vec!["Public symbol modified: foo"]
+        );
+    }
+
+    #[test]
+    fn template_parameter_is_a_change() {
+        let before = "template <typename T>\nint size_of() {\n    return 1;\n}\n";
+        assert_eq!(
+            edit(
+                "lib.cpp",
+                before,
+                &before.replace("typename T>", "typename T, int N>")
+            ),
+            vec!["Public symbol modified: size_of"]
+        );
+    }
+
+    #[test]
+    fn comment_edits_and_moved_constants_give_nothing() {
+        let commented = BASE.replace("    2", "    // why\n    2 // two");
+        assert!(edit("lib.rs", BASE, &commented).is_empty());
+        assert!(
+            edit(
+                "lib.rs",
+                "const LIMIT: u32 = 1;\n\npub fn a() {}\n",
+                "pub fn a() {}\n\nconst LIMIT: u32 = 1;\n"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn edited_import_gives_the_file_reason() {
+        let before = "use std::fs;\n\npub fn a() {}\n";
+        assert_eq!(
+            edit("lib.rs", before, &before.replace("std::fs", "std::io")),
+            vec!["Code outside known symbols changed: lib.rs"]
+        );
+    }
+
+    #[test]
+    fn rename_with_unstaged_edit_is_read_through_the_rename_in_any_order() {
+        let dir = repo_with(BASE);
+        fs::remove_file(dir.path().join("lib.rs")).unwrap();
+        fs::write(dir.path().join("new.rs"), BASE.replace("    2", "    20")).unwrap();
+        for reversed in [false, true] {
+            let mut packet = packet_for(dir.path(), "new.rs", "Renamed", Some("lib.rs"));
+            let mut unstaged = packet_for(dir.path(), "new.rs", "Modified", None);
+            packet.changes.append(&mut unstaged.changes);
+            if reversed {
+                packet.changes.reverse();
+            }
+            load(dir.path(), &mut packet);
+            assert_eq!(score(&packet).reasons, vec!["Public symbol modified: beta"]);
+        }
+    }
+
+    #[test]
+    fn pure_rename_of_an_anonymous_default_export_gives_nothing() {
+        let dir = tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        git(dir.path(), &["config", "core.autocrlf", "false"]);
+        fs::write(dir.path().join("a.ts"), "export default () => 1;\n").unwrap();
+        git(dir.path(), &["add", "a.ts"]);
+        git(dir.path(), &["commit", "-m", "base", "--no-gpg-sign"]);
+        git(dir.path(), &["mv", "a.ts", "b.ts"]);
+        let impact = score(&loaded(dir.path(), "b.ts", "Renamed", Some("a.ts")));
+        assert!(impact.reasons.is_empty(), "{:?}", impact.reasons);
     }
 
     #[test]

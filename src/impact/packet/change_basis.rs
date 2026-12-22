@@ -33,6 +33,10 @@ pub struct SymbolComparison {
     pub missing: Vec<Symbol>,
     /// Both versions were read without syntax errors, so `missing` are removals.
     pub removal_proven: bool,
+    /// Code outside all symbols and their leading text differs.
+    pub outside_changed: bool,
+    /// A symbol that gets no reason of its own was edited, added or removed.
+    pub private_changed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +56,34 @@ pub enum SymbolChange {
 
 /// Survives `finalize`, which re-sorts symbols.
 pub type SymbolId = (String, Option<i32>);
+
+/// One entry per path. A path is listed twice when it is renamed or added in
+/// the index and edited again in the work tree; the rename (or addition) says
+/// where the file came from, whatever the order of the entries.
+pub(crate) fn primary_changes(changes: &[ChangedFile]) -> Vec<&ChangedFile> {
+    fn rank(change: &ChangedFile) -> (u8, Option<&PathBuf>) {
+        let status = match change.status.as_str() {
+            "Renamed" => 0,
+            "Added" => 1,
+            "Modified" => 2,
+            _ => 3,
+        };
+        (status, change.old_path.as_ref())
+    }
+
+    let mut by_path: BTreeMap<&PathBuf, &ChangedFile> = BTreeMap::new();
+    for change in changes {
+        by_path
+            .entry(&change.path)
+            .and_modify(|kept| {
+                if rank(change) < rank(kept) {
+                    *kept = change;
+                }
+            })
+            .or_insert(change);
+    }
+    by_path.into_values().collect()
+}
 
 /// Stable match key: always `Kind:qualified_or_name` so kind is never dropped
 /// when `qualified_name` is set (R1-05).

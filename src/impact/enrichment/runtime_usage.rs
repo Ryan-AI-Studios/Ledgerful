@@ -1,5 +1,5 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
-use crate::impact::packet::{ImpactPacket, PreviousContent, RuntimeUsageDelta};
+use crate::impact::packet::{ImpactPacket, PreviousContent, RuntimeUsageDelta, primary_changes};
 use crate::index::runtime_usage::extract_runtime_usage;
 use miette::Result;
 
@@ -17,7 +17,7 @@ impl EnrichmentProvider for RuntimeUsageProvider {
         };
         let mut deltas = Vec::new();
 
-        for change in &packet.changes {
+        for change in primary_changes(&packet.changes) {
             let current_env_vars = change
                 .runtime_usage
                 .as_ref()

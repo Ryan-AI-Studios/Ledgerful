@@ -219,6 +219,12 @@ fn change_context_base_ref_names_only_the_committed_edit() {
             .any(|r| r.as_str().unwrap_or("").starts_with("Public symbol")),
         "untouched public functions must not be reported: {reasons:?}"
     );
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str() == Some("Private code changed: src/lib.rs")),
+        "the edit itself must show: {reasons:?}"
+    );
     assert_eq!(
         json["agentSummary"]["topSymbols"],
         serde_json::json!(["helper"]),

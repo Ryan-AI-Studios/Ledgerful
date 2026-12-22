@@ -6,7 +6,7 @@
 //! `Command::new("git")` (0088 §2.3).
 
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
-use crate::impact::packet::{ImpactPacket, SignatureDelta, symbol_match_key};
+use crate::impact::packet::{ImpactPacket, SignatureDelta, primary_changes, symbol_match_key};
 use crate::index::signature::{
     METADATA_SIGNATURE, METADATA_SIGNATURE_SHAPE, SymbolSignature, classify_signature_change,
 };
@@ -29,7 +29,7 @@ impl EnrichmentProvider for SignatureDeltaProvider {
             return Ok(());
         };
 
-        for change in &packet.changes {
+        for change in primary_changes(&packet.changes) {
             // No readable and parsed previous version → no delta (never a false positive).
             let Some(prev_symbols) = files
                 .get(&change.path)
