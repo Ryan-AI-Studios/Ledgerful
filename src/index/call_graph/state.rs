@@ -38,10 +38,11 @@ pub fn call_graph_state(conn: &Connection) -> Result<CallGraphState> {
     Ok(CallGraphState::NeverBuilt)
 }
 
-/// The call graph no longer covers the indexed files. Call it inside the
-/// transaction that deletes edges or changes symbols.
+/// The call graph and the links to tests no longer cover the indexed files. Call
+/// it inside the transaction that deletes edges or changes symbols.
 pub(crate) fn invalidate(conn: &Connection) -> Result<()> {
     clear_built(conn)?;
+    crate::index::test_links::mark_missing(conn)?;
     write(conn, GENERATION_KEY, &uuid::Uuid::new_v4().to_string())
 }
 

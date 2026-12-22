@@ -1,3 +1,4 @@
+use crate::index::call_graph::call_graph_generation;
 use crate::index::content_cache::load_source_content;
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
@@ -5,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TestMappingStats {
     pub total_mappings: usize,
@@ -48,8 +49,6 @@ impl IndexedFunction {
     }
 }
 
-const TEST_MAPPING_BATCH_SIZE: usize = 500;
-
 pub struct TestMapper<'a> {
     storage: &'a StorageManager,
     repo_path: PathBuf,
@@ -70,8 +69,23 @@ impl<'a> TestMapper<'a> {
         self
     }
 
+    /// Replace all links. The old ones stay when the build fails or when another
+    /// writer changes the index twice while it runs.
     pub fn extract(&self) -> Result<TestMappingStats> {
+        for _ in 0..2 {
+            if let Some(stats) = self.try_extract()? {
+                return Ok(stats);
+            }
+        }
+        warn!("The index changed while the links to tests were built; the old links stay.");
+        Ok(TestMappingStats::default())
+    }
+
+    /// `None` when another writer changed the index meanwhile.
+    fn try_extract(&self) -> Result<Option<TestMappingStats>> {
         let conn = self.storage.get_connection();
+        // Before the symbols are read.
+        let generation = call_graph_generation(conn)?;
 
         // 1. Query all function symbols (test-set SELECT includes metadata).
         let mut test_stmt = conn
@@ -153,13 +167,6 @@ impl<'a> TestMapper<'a> {
             ));
         }
 
-        // 4. Delete existing
-        {
-            let conn = self.storage.get_connection();
-            conn.execute("DELETE FROM test_mapping", [])
-                .into_diagnostic()?;
-        }
-
         let mut total_mappings = 0usize;
         let mut import_mappings = 0usize;
         let mut naming_convention_mappings = 0usize;
@@ -199,11 +206,6 @@ impl<'a> TestMapper<'a> {
                                 evidence: Some(format!("import: {}", imported)),
                             });
                             import_mappings += 1;
-                            if batch.len() >= TEST_MAPPING_BATCH_SIZE {
-                                total_mappings += batch.len();
-                                self.insert_batch(&batch)?;
-                                batch.clear();
-                            }
                         }
                     }
                 }
@@ -232,11 +234,6 @@ impl<'a> TestMapper<'a> {
                         evidence: Some(format!("same_file: {} -> {}", test.name, prod.name)),
                     });
                     same_file_mappings += 1;
-                    if batch.len() >= TEST_MAPPING_BATCH_SIZE {
-                        total_mappings += batch.len();
-                        self.insert_batch(&batch)?;
-                        batch.clear();
-                    }
                 }
             }
 
@@ -258,11 +255,6 @@ impl<'a> TestMapper<'a> {
                         evidence: Some(format!("naming: {} -> {}", test.name, stripped_name)),
                     });
                     naming_convention_mappings += 1;
-                    if batch.len() >= TEST_MAPPING_BATCH_SIZE {
-                        total_mappings += batch.len();
-                        self.insert_batch(&batch)?;
-                        batch.clear();
-                    }
                 }
             }
         }
@@ -276,19 +268,29 @@ impl<'a> TestMapper<'a> {
             total_mappings += lcov_stats.total_mappings;
         }
 
-        if !batch.is_empty() {
-            total_mappings += batch.len();
-            self.insert_batch(&batch)?;
-        }
+        total_mappings += batch.len();
 
-        Ok(TestMappingStats {
+        // IMMEDIATE: no writer can commit between the comparison and the commit.
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .into_diagnostic()?;
+        if call_graph_generation(&tx)? != generation {
+            return Ok(None);
+        }
+        tx.execute("DELETE FROM test_mapping", [])
+            .into_diagnostic()?;
+        insert_rows(&tx, &batch)?;
+        crate::index::test_links::mark_complete(&tx)?;
+        tx.commit().into_diagnostic()?;
+
+        Ok(Some(TestMappingStats {
             total_mappings,
             import_mappings,
             naming_convention_mappings,
             same_file_mappings,
             coverage_mappings,
             files_processed: processed_test_files.len(),
-        })
+        }))
     }
 
     /// Link a unit-test file to the module it belongs to, such as
@@ -442,34 +444,32 @@ impl<'a> TestMapper<'a> {
             files_processed: 1,
         })
     }
+}
 
-    fn insert_batch(&self, rows: &[TestMappingRow]) -> Result<()> {
-        let conn = self.storage.get_connection();
-        let tx = conn.unchecked_transaction().into_diagnostic()?;
-        let now = chrono::Utc::now().to_rfc3339();
-
-        for row in rows {
-            tx.execute(
-                "INSERT OR IGNORE INTO test_mapping \
-                 (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id, confidence, mapping_kind, evidence, last_indexed_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                rusqlite::params![
-                    row.test_symbol_id,
-                    row.test_file_id,
-                    row.tested_symbol_id,
-                    row.tested_file_id,
-                    row.confidence,
-                    row.mapping_kind,
-                    row.evidence,
-                    now,
-                ],
-            )
+fn insert_rows(conn: &rusqlite::Connection, rows: &[TestMappingRow]) -> Result<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut insert = conn
+        .prepare(
+            "INSERT OR IGNORE INTO test_mapping \
+             (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id, confidence, mapping_kind, evidence, last_indexed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .into_diagnostic()?;
+    for row in rows {
+        insert
+            .execute(rusqlite::params![
+                row.test_symbol_id,
+                row.test_file_id,
+                row.tested_symbol_id,
+                row.tested_file_id,
+                row.confidence,
+                row.mapping_kind,
+                row.evidence,
+                now,
+            ])
             .into_diagnostic()?;
-        }
-
-        tx.commit().into_diagnostic()?;
-        Ok(())
     }
+    Ok(())
 }
 
 /// Path-only test-file heuristic (language-independent).
@@ -935,6 +935,38 @@ end_of_record
             )
             .unwrap();
         assert_eq!(row, (first, tests, None, module));
+    }
+
+    #[test]
+    fn the_links_and_their_mark_change_together() {
+        use crate::index::test_links::{are_missing, mark_missing};
+        let storage = mapper_storage();
+        let conn = storage.get_connection();
+        let module = insert_file(conn, "src/plan/mod.rs");
+        insert_fn(conn, module, "decide", None);
+        let tests = insert_file(conn, "src/plan/tests.rs");
+        insert_fn(conn, tests, "checks_one", Some(r#"{"test":"true"}"#));
+        let links = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM test_mapping", [], |row| row.get(0))
+                .unwrap()
+        };
+        mark_missing(conn).unwrap();
+        extract_mapper(&storage);
+        assert!(!are_missing(conn));
+        assert_eq!(links(), 1);
+
+        // A build that fails leaves the old links and the mark.
+        mark_missing(conn).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail BEFORE INSERT ON main.test_mapping
+             BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        )
+        .unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let failed = TestMapper::new(&storage, repo.path().to_path_buf()).extract();
+        assert!(failed.is_err());
+        assert!(are_missing(conn));
+        assert_eq!(links(), 1);
     }
 
     #[test]

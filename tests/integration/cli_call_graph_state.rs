@@ -238,3 +238,76 @@ fn dead_code_prune_waits_for_a_complete_graph_and_auto_index_builds_it__slow() {
         "complete"
     );
 }
+
+/// The filter of the test command that the quick check plans.
+fn planned_tests(root: &Path) -> String {
+    let out = ledgerful(root, &["verify", "--scope", "fast", "--dry-run", "--json"]);
+    let plan: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(plan["refused"], false, "{plan}");
+    let steps = plan["steps"].as_array().unwrap();
+    steps.last().unwrap()["command"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// 0719: a commit deletes the links of the committed file to its tests. The
+/// quick check builds them again, also when other files kept theirs, and until
+/// then the reports say that links may be missing.
+#[test]
+#[allow(non_snake_case)]
+fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
+    const LINKS: &str = "Links to tests may be missing";
+    let test = |name: &str| format!("#[test]\nfn {name}() {{}}\n");
+    for other_file_keeps_links in [false, true] {
+        let tmp = repo_with_commit_hook();
+        let root = tmp.path();
+        write(
+            root,
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        fs::create_dir_all(root.join("src/util")).unwrap();
+        write(root, "src/util/tests.rs", &test("checks_util"));
+        if other_file_keeps_links {
+            fs::create_dir_all(root.join("src/other")).unwrap();
+            write(root, "src/other/tests.rs", &test("checks_other"));
+        }
+        commit_with_hook(root, "add tests");
+        ledgerful(root, &["index", "--incremental"]);
+        assert_eq!(metadata(root, "test_links_missing"), None);
+
+        commit_an_edit_and_edit_again(root);
+        assert!(metadata(root, "test_links_missing").is_some());
+        let links: i64 = database(root)
+            .query_row("SELECT COUNT(*) FROM test_mapping", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(links, i64::from(other_file_keeps_links));
+        let packet = change_context(root);
+        assert!(
+            packet["testCoverage"]["notes"].to_string().contains(LINKS),
+            "{packet}"
+        );
+        assert!(
+            packet["nextActions"].to_string().contains(COMMAND),
+            "{packet}"
+        );
+
+        if other_file_keeps_links {
+            write(root, "src/other.rs", "pub fn caller() {}\n");
+        }
+        let tests = planned_tests(root);
+        assert!(tests.contains("test(util::tests::)"), "{tests}");
+        assert_eq!(
+            tests.contains("test(other::tests::)"),
+            other_file_keeps_links,
+            "{tests}"
+        );
+        assert_eq!(metadata(root, "test_links_missing"), None);
+        let packet = change_context(root);
+        assert!(
+            !packet["testCoverage"]["notes"].to_string().contains(LINKS),
+            "{packet}"
+        );
+    }
+}
