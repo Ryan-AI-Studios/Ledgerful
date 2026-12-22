@@ -22,7 +22,7 @@ use crate::ledger::ui::{LedgerStatus, get_change_type_icon, get_status_icon, wit
 use crate::output::human::{format_audit_hotspot_line, format_churn_line};
 use crate::output::table::{apply_table_style, resolve_table_style};
 use crate::state::storage::StorageManager;
-use crate::verify::results::VERIFY_HISTORY;
+use crate::verify::results::{VERIFY_HISTORY, VerifyHistoryRecord};
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -42,10 +42,44 @@ pub struct ProjectAuditReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completeness: Option<crate::impact::budget::AnalysisCompleteness>,
     pub ci_trend: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_trend_no_checks: Vec<CiTrendNoCheckItem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ci_trend_no_checks_truncated: bool,
     /// True when `VERIFY_HISTORY` exists but JSON parse failed. Omitted when false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ci_trend_corrupt: bool,
+    /// The last runs of any kind, oldest first, for the text report only.
+    #[serde(skip)]
+    ci_trend_render: Vec<CiTrendRenderOutcome>,
     pub recent_entries: Vec<AuditEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CiTrendNoCheckItem {
+    pub timestamp: String,
+    pub duration_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CiTrendRenderOutcome {
+    Passed,
+    Failed,
+    NoChecks(String),
+}
+
+#[derive(Debug, Default)]
+struct CiTrendProjection {
+    ci_trend: Vec<bool>,
+    ci_trend_no_checks: Vec<CiTrendNoCheckItem>,
+    ci_trend_no_checks_truncated: bool,
+    ci_trend_render: Vec<CiTrendRenderOutcome>,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,7 +206,10 @@ fn empty_project_audit_report(
         hotspots: vec![],
         completeness,
         ci_trend: vec![],
+        ci_trend_no_checks: vec![],
+        ci_trend_no_checks_truncated: false,
         ci_trend_corrupt: false,
+        ci_trend_render: vec![],
         recent_entries: vec![],
     }
 }
@@ -346,6 +383,8 @@ fn report_has_human_body(report: &ProjectAuditReport) -> bool {
         || !report.unaudited_drift.is_empty()
         || !report.hotspots.is_empty()
         || !report.ci_trend.is_empty()
+        || !report.ci_trend_no_checks.is_empty()
+        || !report.ci_trend_render.is_empty()
         || report.ci_trend_corrupt
         || !report.recent_entries.is_empty()
 }
@@ -499,7 +538,10 @@ fn gather_audit_data(
             hotspots: vec![],
             completeness: Some(overall_completeness(stop, overall_secs, "federated")),
             ci_trend: vec![],
+            ci_trend_no_checks: vec![],
+            ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
+            ci_trend_render: vec![],
             recent_entries: vec![],
         });
     }
@@ -520,7 +562,10 @@ fn gather_audit_data(
             hotspots: vec![],
             completeness: Some(overall_completeness(stop, overall_secs, "churn")),
             ci_trend: vec![],
+            ci_trend_no_checks: vec![],
+            ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
+            ci_trend_render: vec![],
             recent_entries: vec![],
         });
     }
@@ -559,7 +604,10 @@ fn gather_audit_data(
             hotspots: vec![],
             completeness: Some(overall_completeness(stop, overall_secs, "hotspots")),
             ci_trend: vec![],
+            ci_trend_no_checks: vec![],
+            ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
+            ci_trend_render: vec![],
             recent_entries: vec![],
         });
     }
@@ -623,7 +671,10 @@ fn gather_audit_data(
             hotspots,
             completeness,
             ci_trend: vec![],
+            ci_trend_no_checks: vec![],
+            ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
+            ci_trend_render: vec![],
             recent_entries: vec![],
         });
     }
@@ -637,22 +688,25 @@ fn gather_audit_data(
             hotspots,
             completeness,
             ci_trend: vec![],
+            ci_trend_no_checks: vec![],
+            ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
+            ci_trend_render: vec![],
             recent_entries: vec![],
         });
     }
 
     let history_path = layout.reports_dir().join(VERIFY_HISTORY);
     let mut ci_trend_corrupt = false;
-    let ci_trend = if history_path.exists() {
+    let CiTrendProjection {
+        ci_trend,
+        ci_trend_no_checks,
+        ci_trend_no_checks_truncated,
+        ci_trend_render,
+    } = if history_path.exists() {
         let content = std::fs::read_to_string(&history_path).into_diagnostic()?;
         match crate::verify::results::parse_verify_history(&content) {
-            Ok(history) => history
-                .into_iter()
-                .rev()
-                .take(limit)
-                .map(|h| h.passed)
-                .collect(),
+            Ok(history) => project_ci_history(history, limit),
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -660,11 +714,11 @@ fn gather_audit_data(
                     "failed to parse verify history JSON"
                 );
                 ci_trend_corrupt = true;
-                vec![]
+                CiTrendProjection::default()
             }
         }
     } else {
-        vec![]
+        CiTrendProjection::default()
     };
 
     if let Some(stop) = poll_overall_stop(overall_deadline, &cancel) {
@@ -676,7 +730,10 @@ fn gather_audit_data(
             hotspots,
             completeness,
             ci_trend,
+            ci_trend_no_checks,
+            ci_trend_no_checks_truncated,
             ci_trend_corrupt,
+            ci_trend_render,
             recent_entries: vec![],
         });
     }
@@ -698,9 +755,56 @@ fn gather_audit_data(
         hotspots,
         completeness,
         ci_trend,
+        ci_trend_no_checks,
+        ci_trend_no_checks_truncated,
         ci_trend_corrupt,
+        ci_trend_render,
         recent_entries,
     })
+}
+
+fn project_ci_history(history: Vec<VerifyHistoryRecord>, limit: usize) -> CiTrendProjection {
+    let mut projection = CiTrendProjection::default();
+    for record in history.into_iter().rev() {
+        let VerifyHistoryRecord {
+            timestamp,
+            passed,
+            duration_secs,
+            tx_id,
+            head,
+            no_checks: stored_reason,
+        } = record;
+        let outcome = if passed && let Some(stored_reason) = stored_reason {
+            let reason = crate::verify::no_checks::reason_label(&stored_reason).to_string();
+            if projection.ci_trend_no_checks.len() < limit {
+                projection.ci_trend_no_checks.push(CiTrendNoCheckItem {
+                    timestamp,
+                    duration_secs,
+                    tx_id,
+                    head,
+                    reason: reason.clone(),
+                });
+            } else {
+                projection.ci_trend_no_checks_truncated = true;
+            }
+            CiTrendRenderOutcome::NoChecks(reason)
+        } else {
+            if projection.ci_trend.len() < limit {
+                projection.ci_trend.push(passed);
+            }
+            if passed {
+                CiTrendRenderOutcome::Passed
+            } else {
+                CiTrendRenderOutcome::Failed
+            }
+        };
+        // The text report shows the last `limit` runs of any kind.
+        if projection.ci_trend_render.len() < limit {
+            projection.ci_trend_render.push(outcome);
+        }
+    }
+    projection.ci_trend_render.reverse();
+    projection
 }
 
 fn audit_entry_from_ledger(
@@ -768,6 +872,45 @@ fn ci_trend_human_placeholder(ci_trend_corrupt: bool) -> &'static str {
     } else {
         "No history yet."
     }
+}
+
+fn push_ci_trend_outcome(trend_str: &mut String, outcome: &CiTrendRenderOutcome) {
+    match outcome {
+        CiTrendRenderOutcome::Passed => {
+            trend_str.push_str(
+                &"PASS"
+                    .if_supports_color(Stream::Stdout, |s| s.green())
+                    .to_string(),
+            );
+        }
+        CiTrendRenderOutcome::Failed => {
+            trend_str.push_str(
+                &"FAIL"
+                    .if_supports_color(Stream::Stdout, |s| s.red())
+                    .to_string(),
+            );
+        }
+        CiTrendRenderOutcome::NoChecks(reason) => {
+            let text = format!("NO CHECKS ({reason})");
+            trend_str.push_str(
+                &text
+                    .if_supports_color(Stream::Stdout, |s| s.yellow())
+                    .to_string(),
+            );
+        }
+    }
+    trend_str.push(' ');
+}
+
+fn ci_trend_human_line(report: &ProjectAuditReport) -> String {
+    if report.ci_trend_corrupt || report.ci_trend_render.is_empty() {
+        return ci_trend_human_placeholder(report.ci_trend_corrupt).to_string();
+    }
+    let mut trend_str = String::new();
+    for outcome in &report.ci_trend_render {
+        push_ci_trend_outcome(&mut trend_str, outcome);
+    }
+    trend_str
 }
 
 fn render_project_audit_human(
@@ -877,28 +1020,7 @@ fn render_project_audit_human(
         format!("CI TREND (Last {})", limit)
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().yellow().bold()))
     );
-    if report.ci_trend_corrupt || report.ci_trend.is_empty() {
-        println!("  {}", ci_trend_human_placeholder(report.ci_trend_corrupt));
-    } else {
-        let mut trend_str = String::new();
-        for passed in report.ci_trend.iter().rev() {
-            if *passed {
-                trend_str.push_str(
-                    &"PASS"
-                        .if_supports_color(Stream::Stdout, |s| s.green())
-                        .to_string(),
-                );
-            } else {
-                trend_str.push_str(
-                    &"FAIL"
-                        .if_supports_color(Stream::Stdout, |s| s.red())
-                        .to_string(),
-                );
-            }
-            trend_str.push(' ');
-        }
-        println!("  {}", trend_str);
-    }
+    println!("  {}", ci_trend_human_line(report));
 
     println!(
         "\n{}",
@@ -1196,6 +1318,7 @@ mod tests {
         completeness_for_overall, completeness_for_walk, is_overall_stop, overall_deadline_fired,
         resolve_audit_overall_budget_secs,
     };
+    use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -1214,7 +1337,10 @@ mod tests {
             hotspots: vec![],
             completeness: None,
             ci_trend: vec![],
+            ci_trend_no_checks: vec![],
+            ci_trend_no_checks_truncated: false,
             ci_trend_corrupt,
+            ci_trend_render: vec![],
             recent_entries: vec![],
         }
     }
@@ -1246,6 +1372,156 @@ mod tests {
     fn verify_history_ci_trend_corrupt_true_is_serialized() {
         let json = serde_json::to_value(empty_audit_report(true)).unwrap();
         assert_eq!(json["ciTrendCorrupt"], true);
+    }
+
+    fn project_rows(rows: &[serde_json::Value], limit: usize) -> CiTrendProjection {
+        let text = serde_json::to_string(rows).expect("history json");
+        let history = crate::verify::results::parse_verify_history(&text).expect("history");
+        project_ci_history(history, limit)
+    }
+
+    fn report_from_projection(projection: CiTrendProjection) -> ProjectAuditReport {
+        let mut report = empty_audit_report(false);
+        report.ci_trend = projection.ci_trend;
+        report.ci_trend_no_checks = projection.ci_trend_no_checks;
+        report.ci_trend_no_checks_truncated = projection.ci_trend_no_checks_truncated;
+        report.ci_trend_render = projection.ci_trend_render;
+        report
+    }
+
+    #[test]
+    fn audit_ci_trend_unmarked_history_json_is_byte_identical() {
+        let projection = project_rows(
+            &[
+                json!({"timestamp":"2026-01-01T00:00:00Z","passed":false,"duration_secs":1,"tx_id":"old"}),
+                json!({"timestamp":"2026-01-02T00:00:00Z","passed":true,"duration_secs":2,"tx_id":"new"}),
+            ],
+            10,
+        );
+        let report = report_from_projection(projection);
+        let serialized = serde_json::to_string(&report).expect("json");
+        assert_eq!(
+            serialized,
+            r#"{"velocity":{"last7Days":0,"last30Days":0,"total":0,"pending":0,"federated":0},"churn":[],"unauditedDrift":[],"hotspots":[],"ciTrend":[true,false],"recentEntries":[]}"#
+        );
+    }
+
+    #[test]
+    fn audit_ci_trend_mixed_rows_at_limit_keep_human_time_order() {
+        let projection = project_rows(
+            &[
+                json!({"timestamp":"2026-09-01T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"real-0"}),
+                json!({"timestamp":"2026-09-02T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-1","no_checks":"documents-only"}),
+                json!({"timestamp":"2026-09-03T00:00:00Z","passed":false,"duration_secs":1,"tx_id":"real-2"}),
+                json!({"timestamp":"2026-09-04T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-3","no_checks":"no-examined-changes"}),
+                json!({"timestamp":"2026-09-05T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"real-4"}),
+                json!({"timestamp":"2026-09-06T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-5","no_checks":"ignored-paths-only"}),
+                json!({"timestamp":"2026-09-07T00:00:00Z","passed":false,"duration_secs":1,"tx_id":"fail-marked","no_checks":"documents-only"}),
+            ],
+            2,
+        );
+        let report = report_from_projection(projection);
+        assert_eq!(report.ci_trend, vec![false, true]);
+        assert_eq!(report.ci_trend_no_checks.len(), 2);
+        assert_eq!(
+            report.ci_trend_no_checks[0].timestamp,
+            "2026-09-06T00:00:00Z"
+        );
+        assert_eq!(report.ci_trend_no_checks[0].reason, "ignored-paths-only");
+        assert_eq!(
+            report.ci_trend_no_checks[1].timestamp,
+            "2026-09-04T00:00:00Z"
+        );
+        assert_eq!(report.ci_trend_no_checks[1].reason, "no-examined-changes");
+        assert!(report.ci_trend_no_checks_truncated);
+        let human = ci_trend_human_line(&report);
+        assert_eq!(human.matches("NO CHECKS").count(), 1, "{human}");
+        assert_eq!(human.matches("FAIL").count(), 1, "{human}");
+        assert!(
+            !human.contains("PASS"),
+            "the text trend holds the last two runs of any kind: {human}"
+        );
+        let no_checks = human.find("NO CHECKS (ignored-paths-only)").expect(&human);
+        let fail = human.find("FAIL").expect(&human);
+        assert!(no_checks < fail, "oldest first: {human}");
+        let value = serde_json::to_value(&report).expect("json");
+        assert_eq!(value["ciTrend"], json!([false, true]));
+        assert_eq!(value["ciTrendNoChecks"][0]["reason"], "ignored-paths-only");
+        assert_eq!(
+            value["ciTrendNoChecks"][0]["timestamp"],
+            "2026-09-06T00:00:00Z"
+        );
+        assert_eq!(value["ciTrendNoChecks"][0]["txId"], "nc-5");
+        assert_eq!(value["ciTrendNoChecks"][0]["durationSecs"], 0);
+        assert!(value["ciTrendNoChecks"][0].get("head").is_none());
+        assert_eq!(value["ciTrendNoChecks"][1]["reason"], "no-examined-changes");
+        assert_eq!(value["ciTrendNoChecksTruncated"], true);
+    }
+
+    #[test]
+    fn audit_ci_trend_text_keeps_time_order_across_both_kinds() {
+        let report = report_from_projection(project_rows(
+            &[
+                json!({"timestamp":"2026-09-01T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-0","no_checks":"documents-only"}),
+                json!({"timestamp":"2026-09-02T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"real-1"}),
+                json!({"timestamp":"2026-09-03T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-2","no_checks":"ignored-paths-only"}),
+                json!({"timestamp":"2026-09-04T00:00:00Z","passed":false,"duration_secs":1,"tx_id":"real-3"}),
+            ],
+            10,
+        ));
+        let human = ci_trend_human_line(&report);
+        let positions = [
+            "NO CHECKS (documents-only)",
+            "PASS",
+            "NO CHECKS (ignored-paths-only)",
+            "FAIL",
+        ]
+        .map(|text| human.find(text).expect(&human));
+        assert!(positions.is_sorted(), "{human}");
+        assert!(!report.ci_trend_no_checks_truncated);
+    }
+
+    #[test]
+    fn audit_ci_trend_all_no_checks_shows_them_and_counts_as_body() {
+        let projection = project_rows(
+            &[
+                json!({"timestamp":"2026-09-01T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-empty","no_checks":""}),
+                json!({"timestamp":"2026-09-02T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-raw","no_checks":"SECRET raw log text"}),
+                json!({"timestamp":"2026-09-03T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-docs","no_checks":"documents-only"}),
+            ],
+            10,
+        );
+        let report = report_from_projection(projection);
+        assert!(report.ci_trend.is_empty());
+        assert_eq!(report.ci_trend_no_checks.len(), 3);
+        let reasons: Vec<&str> = report
+            .ci_trend_no_checks
+            .iter()
+            .map(|item| item.reason.as_str())
+            .collect();
+        assert_eq!(reasons, ["documents-only", "unknown", "unknown"]);
+        assert!(!report.ci_trend_no_checks_truncated);
+        assert!(report_has_human_body(&report));
+        let human = ci_trend_human_line(&report);
+        assert!(!human.contains("No history yet."), "{human}");
+        assert!(!human.contains("SECRET"), "{human}");
+        assert!(!human.contains("PASS"), "{human}");
+        assert!(!human.contains("FAIL"), "{human}");
+        let unknown_at = human.find("NO CHECKS (unknown)").expect(&human);
+        let docs_at = human.find("NO CHECKS (documents-only)").expect(&human);
+        assert!(unknown_at < docs_at, "{human}");
+        let value = serde_json::to_value(&report).expect("json");
+        assert_eq!(value["ciTrend"].as_array().map(Vec::len), Some(0));
+        assert_eq!(value["ciTrendNoChecks"].as_array().map(Vec::len), Some(3));
+        assert!(value.get("ciTrendNoChecksTruncated").is_none());
+        assert!(!value.to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn audit_ci_history_non_string_no_checks_marker_is_malformed() {
+        let text = r#"[{"timestamp":"2026-09-01T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"bad","no_checks":5}]"#;
+        assert!(crate::verify::results::parse_verify_history(text).is_err());
+        assert!(ci_trend_human_line(&empty_audit_report(true)).contains("ciTrendCorrupt"));
     }
 
     #[test]

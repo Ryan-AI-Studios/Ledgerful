@@ -1086,6 +1086,17 @@ fn smoke_yml_installs_without_building_the_spa() {
     let gate = include_str!("../../scripts/check-release-state.sh");
     let docs = include_str!("../../docs/package-distribution.md");
 
+    // Take the pin from ci.yml, so an action update moves both files together.
+    let rust_toolchain_pin = ci
+        .split("dtolnay/rust-toolchain@")
+        .nth(1)
+        .and_then(|rest| rest.get(..40))
+        .expect("ci.yml must pin dtolnay/rust-toolchain to a full commit SHA");
+    assert!(
+        rust_toolchain_pin.bytes().all(|b| b.is_ascii_hexdigit()),
+        "ci.yml must pin dtolnay/rust-toolchain to a full commit SHA, found {rust_toolchain_pin}"
+    );
+
     let required = [
         "cargo install --path . --features mcp,web --locked --force",
         "ledgerful --version",
@@ -1098,7 +1109,7 @@ fn smoke_yml_installs_without_building_the_spa() {
         "CARGO_HTTP_MULTIPLEXING",
         "CARGO_NET_RETRY",
         "3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+        rust_toolchain_pin,
         RUST_CACHE_PIN,
         "toolchain: stable",
     ];

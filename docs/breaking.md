@@ -18,6 +18,15 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Review and audit list runs that checked nothing separately (0712)
+
+| Before | After |
+|---|---|
+| `ledgerful review --json` listed a run saved as "no checks ran" in `ciEvidence.items` or `ciEvidence.historical` as a passed run | The run appears only in `ciEvidence.noChecks` or `ciEvidence.historicalNoChecks` with its reason. When the current commit has only such runs, `ciEvidence.status` is `unverified`, not `ok` |
+| `ledger audit --json` added `true` to `ciTrend` for such a run, and the text report printed `PASS` | `ciTrend` holds only runs that checked something. Such runs are in `ciTrendNoChecks`, and the text report prints `NO CHECKS (reason)` |
+
+A consumer that counts passes from `items`, `historical` or `ciTrend` will see fewer of them on projects with such runs. The new fields are left out when there is nothing to report, so output for a history without the marker is unchanged. A failed run stays a failure even when it carries the marker. A run saved by an older build has no marker and still reads as a pass.
+
 ### Verify result wording on a Deno, Python or Go fast check (0698)
 
 **Changed stdout line; additive JSON; breaking for in-tree struct literals (0.x, no package bump, no migration):**
@@ -39,7 +48,7 @@ Exit codes, `ok` and `schemaVersion` are unchanged. A script that tested for the
 | `GET /api/verify/health` derived its status from the latest run only, and `ledger status --global` reported `PASS` or `FAIL` | Health describes the latest run that checked something and, when the latest run checked nothing, adds a `message` that starts `The latest verification run ran no checks` (a healthy dashboard card does not show the note); `GET /api/verify/history` counts such a run as neither passed nor failed; `lastVerifyResult` gains `NO_CHECKS` as a third value |
 | `VerificationReport`, `VerificationContext` and `VerifyHistoryRecord` had no `no_checks` field | each gains an optional `no_checks` field (`Option<String>`, serialized as `noChecks` on `VerificationReport` and as `no_checks` on `VerifyHistoryRecord`); a library caller that builds any of them by struct literal must add `no_checks: None` |
 
-No migration: an older record has no marker and reads as a pass, and an older binary ignores the marker (it can drop `no_checks` from `verify-history.json` when it rewrites that file; the SQLite row and `latest-verify.json` keep it). `verification_must_pass`, the ledger detail run list, `ledgerful review` CI evidence and the `ledger audit` trend still treat such a run as a pass, so the owner's rule is only partly implemented. The published OpenAPI description of the health endpoint is not refreshed by this change.
+No migration: an older record has no marker and reads as a pass, and an older binary ignores the marker (it can drop `no_checks` from `verify-history.json` when it rewrites that file; the SQLite row and `latest-verify.json` keep it). In 0.2.25, `verification_must_pass`, the ledger detail run list, `ledgerful review` CI evidence and the `ledger audit` trend still treat such a run as a pass, so the owner's rule is only partly implemented. Review and audit changed after 0.2.25; see the 0712 entry. The published OpenAPI description of the health endpoint is not refreshed by this change.
 
 ### Verify result wording and stop on a Node fast check (0705)
 
