@@ -666,7 +666,7 @@ Failed step example with path enrichment (additive; **schemaVersion stays 1**):
 | `baseCommit` | string (omitted without `--base-ref`) | Full id of the merge base of that ref and `HEAD`. The run planned for everything that differs between it and the files on disk. Also on dry-run payloads |
 | `baseUsed` | boolean (omitted unless `false`) | `false` when `--base-ref` was given but `[[verify.steps]]` decided the plan. Also on dry-run payloads |
 
-A `--base-ref` that cannot be compared (unknown ref, shallow clone, no or several merge bases, Git failure, full scope) is an error on stderr with no JSON payload. On a `--base-ref` dry run, `cleanTree: true` means that nothing differs from the merge base.
+A `--base-ref` that cannot be compared (unknown ref, shallow clone, no or several merge bases, Git failure, full scope) is an error on stderr with no JSON payload. On a `--base-ref` dry run, `cleanTree: true` means that nothing the check examines differs from the merge base; with `baseUsed: false` it describes uncommitted changes only.
 
 A step timeout is `status: "fail"`, `exitCode: 124`, `ok: false`. Manual
 `--timeout 0` is an immediate timeout row (`Duration::ZERO`), not a disabled

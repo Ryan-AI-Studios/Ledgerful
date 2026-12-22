@@ -233,11 +233,19 @@ pub(crate) fn files_changed_against_work_tree(
     let live = crate::git::status::get_repo_status(&repo)?;
     let held: HashSet<String> = changes
         .iter()
-        .flat_map(change_paths)
+        .map(|change| normalize_filter_path(&change.path))
+        .collect();
+    let renamed_away: HashSet<String> = changes
+        .iter()
+        .filter_map(old_path)
         .map(normalize_filter_path)
         .collect();
+    // The old path of a rename is not held: a new file can stand there.
     changes.extend(live.into_iter().filter(|change| {
-        change_paths(change).any(|path| !held.contains(&normalize_filter_path(path)))
+        !held.contains(&normalize_filter_path(&change.path))
+            || old_path(change)
+                .map(normalize_filter_path)
+                .is_some_and(|old| !held.contains(&old) && !renamed_away.contains(&old))
     }));
 
     // `git rm --cached` shows as deleted although the file is still on disk.
@@ -255,13 +263,11 @@ pub(crate) fn files_changed_against_work_tree(
     Ok(changes)
 }
 
-/// The path of a change, and the old path of a rename.
-fn change_paths(change: &FileChange) -> impl Iterator<Item = &Path> {
-    let old = match &change.change_type {
+fn old_path(change: &FileChange) -> Option<&Path> {
+    match &change.change_type {
         ChangeType::Renamed { old_path } => Some(old_path.as_path()),
         _ => None,
-    };
-    std::iter::once(change.path.as_path()).chain(old)
+    }
 }
 
 /// Parse `git diff --name-status -z`. Anything unexpected is an error.
@@ -451,6 +457,28 @@ mod work_tree_tests {
                 old_path: PathBuf::from("old_name.txt")
             }
         )));
+    }
+
+    #[test]
+    fn base_compare_keeps_a_new_file_at_the_old_path_of_a_rename() {
+        let tmp = tempdir().expect("tempdir");
+        let dir = tmp.path();
+        repo(dir);
+        git(dir, &["mv", "old_name.txt", "new_name.txt"]);
+        let renamed = (
+            "new_name.txt".to_string(),
+            ChangeType::Renamed {
+                old_path: PathBuf::from("old_name.txt"),
+            },
+        );
+        assert_eq!(compare(dir), std::slice::from_ref(&renamed), "staged");
+
+        commit_all(dir, "rename");
+        write(dir, "old_name.txt", "something else\n");
+        assert_eq!(
+            compare(dir),
+            [renamed, ("old_name.txt".to_string(), ChangeType::Added)]
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ hook uses this scope.
 
 ### Checking committed work with `--base-ref`
 
-Without it, `--scope fast` sees uncommitted and untracked changes only, so a branch that is fully committed looks like a clean tree. `ledgerful verify --scope fast --base-ref <ref>` plans for everything that differs between the merge base of `<ref>` and `HEAD` and the files on disk, because the tests run on the files on disk. That covers committed, staged, unstaged and untracked changes, and leaves out changes made only on `<ref>`. The watch ignore patterns apply as usual. Where this guide says that a committed change is not seen, it describes a run without `--base-ref`.
+Without it, `--scope fast` sees uncommitted and untracked changes only, so a branch that is fully committed looks like a clean tree. `ledgerful verify --scope fast --base-ref <ref>` plans for everything that differs between the merge base of `<ref>` and `HEAD` and the files on disk, because the tests run on the files on disk. That covers committed, staged, unstaged and untracked changes, and leaves out changes made only on `<ref>`. Git does not report edits of files marked `assume-unchanged` or `skip-worktree`, so they are not seen, with or without this option. The watch ignore patterns apply as usual. Where this guide says that a committed change is not seen, it describes a run without `--base-ref`.
 
 - The work tree whitespace check becomes `git diff --check <merge base commit>`, so committed lines are checked too.
 - The run stops with an error for an unknown ref, a ref that starts with `-`, a shallow clone, no merge base, more than one merge base, or a Git failure. It never falls back to a clean tree, a saved impact packet or a full run.
