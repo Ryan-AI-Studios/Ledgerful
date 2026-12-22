@@ -1,20 +1,20 @@
 //! Reads that need no `git` process: the author name and the message of `HEAD`.
 //!
 //! Starting `git` costs 40 to 80 ms on Windows, and a commit asks three times
-//! for these values. Each reader answers only when its answer is what `git`
-//! would print, and starts `git` otherwise.
+//! for these values. The readers start `git` themselves wherever the library is
+//! known to answer differently.
 
 use crate::git::{git_command_with_policy, repo::open_repo};
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
+use gix::Repository;
+use std::ffi::OsString;
 use std::path::Path;
 
 /// `user.name`, or `user.email` when no name is set. Everything that signs a
 /// ledger entry or stores it must use this one function: the author is part of
 /// what is signed.
 pub fn config_author(repo_root: &Path, policy: &ProcessPolicy) -> Option<String> {
-    let repo = may_read_directly(policy)
-        .then(|| open_repo(repo_root).ok())
-        .flatten();
+    let repo = open_for_reading(repo_root, policy).filter(config_is_read_like_git);
     let read = |key: &str| {
         let value = repo
             .as_ref()
@@ -29,9 +29,8 @@ pub fn config_author(repo_root: &Path, policy: &ProcessPolicy) -> Option<String>
 /// [`crate::util::text::clean_commit_msg`]: blank lines at its ends can differ
 /// from what `git log --format=%B` prints.
 pub fn head_message(repo_root: &Path, policy: &ProcessPolicy) -> Option<String> {
-    may_read_directly(policy)
-        .then(|| read_head_message(repo_root))
-        .flatten()
+    open_for_reading(repo_root, policy)
+        .and_then(|repo| read_head_message(&repo))
         .or_else(|| {
             let output = git_output(repo_root, policy, &["log", "-1", "--format=%B"])?;
             Some(String::from_utf8_lossy(&output).into_owned())
@@ -39,8 +38,7 @@ pub fn head_message(repo_root: &Path, policy: &ProcessPolicy) -> Option<String> 
 }
 
 /// `None` when `git log` would convert the message to another encoding.
-fn read_head_message(repo_root: &Path) -> Option<String> {
-    let repo = open_repo(repo_root).ok()?;
+fn read_head_message(repo: &Repository) -> Option<String> {
     let config = repo.config_snapshot();
     if ["i18n.logOutputEncoding", "i18n.commitEncoding"]
         .into_iter()
@@ -56,13 +54,56 @@ fn read_head_message(repo_root: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(commit.message).into_owned())
 }
 
-/// Internal `git` calls drop configuration that the environment adds, and can
-/// be sent to another program or denied. The direct read knows none of that.
-fn may_read_directly(policy: &ProcessPolicy) -> bool {
-    check_policy("git", policy).is_ok()
-        && ["GIT_BINARY", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]
-            .into_iter()
-            .all(|key| std::env::var_os(key).is_none())
+/// `None` when `git` is denied, or when the environment sends an internal `git`
+/// call to another program, configuration or repository.
+fn open_for_reading(repo_root: &Path, policy: &ProcessPolicy) -> Option<Repository> {
+    let variable = |key: &str| std::env::var_os(key);
+    if check_policy("git", policy).is_err() || !environment_is_plain(variable) {
+        return None;
+    }
+    let repo = open_repo(repo_root).ok()?;
+    let same_repository = match variable("GIT_DIR") {
+        Some(git_dir) => {
+            let git_dir = std::fs::canonicalize(git_dir).ok()?;
+            git_dir == std::fs::canonicalize(repo.git_dir()).ok()?
+        }
+        None => true,
+    };
+    same_repository.then_some(repo)
+}
+
+/// The library reads configuration from the environment that internal `git`
+/// calls drop, and does not know `GIT_CONFIG`. On Windows it finds the home
+/// folder in another way than `git` when `HOME` is not set.
+fn environment_is_plain(variable: impl Fn(&str) -> Option<OsString>) -> bool {
+    [
+        "GIT_BINARY",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ]
+    .into_iter()
+    .all(|key| variable(key).is_none())
+        && (!cfg!(windows) || variable("HOME").is_some())
+}
+
+/// The library compares `includeIf "gitdir:"` with the shared folder of a linked
+/// worktree, `git` with the worktree's own folder. It also gives values from a
+/// repository that belongs to another user, which `git` ignores.
+fn config_is_read_like_git(repo: &Repository) -> bool {
+    let snapshot = repo.config_snapshot();
+    let depends_on_folder = snapshot
+        .plumbing()
+        .sections_by_name("includeIf")
+        .into_iter()
+        .flatten()
+        .any(|section| {
+            section
+                .header()
+                .subsection_name()
+                .is_some_and(|condition| condition.starts_with(b"gitdir"))
+        });
+    !depends_on_folder && repo.git_dir_trust() == gix::sec::Trust::Full
 }
 
 fn git_output(repo_root: &Path, policy: &ProcessPolicy, args: &[&str]) -> Option<Vec<u8>> {
@@ -147,6 +188,62 @@ mod tests {
     }
 
     #[test]
+    fn the_email_stands_in_for_a_missing_name() {
+        let dir = repo();
+        git(dir.path(), &["config", "user.name", ""]);
+        assert_eq!(
+            config_author(dir.path(), &ProcessPolicy::default()).as_deref(),
+            Some("local@example.invalid")
+        );
+    }
+
+    #[test]
+    fn a_name_for_one_worktree_is_the_one_git_reports() {
+        let dir = repo();
+        let main = dir.path().join("main");
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "--quiet"]);
+        git(&main, &["config", "user.name", "Main Name"]);
+        git(&main, &["config", "user.email", "main@example.invalid"]);
+        git(&main, &["commit", "--quiet", "--allow-empty", "-m", "x"]);
+        git(&main, &["worktree", "add", "--quiet", "../linked"]);
+        std::fs::write(main.join("linked.cfg"), "[user]\n\tname = Linked Name\n").unwrap();
+        git(
+            &main,
+            &[
+                "config",
+                "includeIf.gitdir:**/worktrees/**.path",
+                "../linked.cfg",
+            ],
+        );
+        for (root, name) in [(&main, "Main Name"), (&linked, "Linked Name")] {
+            assert_eq!(from_git(root, &["config", "user.name"]).trim(), name);
+            assert_eq!(
+                config_author(root, &ProcessPolicy::default()).as_deref(),
+                Some(name)
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_environment_is_left_to_git() {
+        let plain = |key: &str| (key == "HOME").then(|| OsString::from("home"));
+        assert!(environment_is_plain(plain));
+        for changed in [
+            "GIT_BINARY",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            let variable =
+                |key: &str| plain(key).or_else(|| (key == changed).then(|| OsString::from("1")));
+            assert!(!environment_is_plain(variable), "{changed}");
+        }
+        assert_eq!(environment_is_plain(|_| None), !cfg!(windows));
+    }
+
+    #[test]
     fn a_denied_git_gives_no_author_and_no_message() {
         let dir = repo();
         git(
@@ -183,7 +280,8 @@ mod tests {
                 ],
             );
             let expected = from_git(root, &["log", "-1", "--format=%B"]);
-            let read = read_head_message(root).unwrap();
+            let read = read_head_message(&open_repo(root).unwrap())
+                .expect("this test needs a Git configuration without i18n encodings");
             assert_eq!(clean_commit_msg(&read), clean_commit_msg(&expected));
         }
     }
@@ -194,10 +292,10 @@ mod tests {
         let root = dir.path();
         git(root, &["config", "i18n.commitEncoding", "ISO-8859-1"]);
         git(root, &["commit", "--quiet", "--allow-empty", "-m", "plain"]);
-        assert_eq!(read_head_message(root), None);
+        assert_eq!(read_head_message(&open_repo(root).unwrap()), None);
         git(root, &["config", "--unset", "i18n.commitEncoding"]);
         // The commit itself still names its encoding.
-        assert_eq!(read_head_message(root), None);
+        assert_eq!(read_head_message(&open_repo(root).unwrap()), None);
         let message = head_message(root, &ProcessPolicy::default()).unwrap();
         assert_eq!(message.trim(), "plain");
     }

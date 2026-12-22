@@ -1194,8 +1194,8 @@ fn sign_entry_or_warn(
 /// 3. The literal string `"unknown"`
 ///
 /// Per M8 opencode-review M4: the values are read for `repo_root`, so the
-/// result is determined by the
-/// ledger's own repo config, not by the process CWD. This is the
+/// result is determined by the ledger's own repo config, not by the process
+/// CWD. This is the
 /// correct behavior for any non-CLI caller (e.g. the web server
 /// invoking `commit_change`) and removes the need for the
 /// `set_current_dir` hack the original test had to use to make
