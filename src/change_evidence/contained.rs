@@ -2040,8 +2040,10 @@ mod platform {
                     )?;
                     return Ok(LeafObservation { kind, identity });
                 }
-                if kind != LeafKind::Directory {
-                    return Err(ReadError::Kind);
+                match kind {
+                    LeafKind::Directory => {}
+                    LeafKind::Symlink => return Err(ReadError::Redirect),
+                    _ => return Err(ReadError::Kind),
                 }
                 query_identity(&opened, &request, component, relative, root_volume, budget)?;
                 ancestors.push(opened);

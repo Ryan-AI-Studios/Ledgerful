@@ -490,10 +490,52 @@ fn build_special_fixture(outer: &tempfile::TempDir) -> SpecialFixture {
     }
 }
 
+mod env_guard {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/integration/common/env_guard.rs"
+    ));
+}
+
+/// Discovery accepts only a process that runs in the worktree with a plain
+/// home. The previous state returns on drop.
+struct FixtureProcess {
+    original: PathBuf,
+    _env: [env_guard::TempEnv; 5],
+}
+
+impl FixtureProcess {
+    fn enter(root: &Path, home: &Path) -> Self {
+        use env_guard::TempEnv;
+        std::fs::create_dir(home).expect("create fixture home");
+        let home = home.to_str().expect("UTF-8 fixture home");
+        let original = std::env::current_dir().expect("current folder");
+        std::env::set_current_dir(root).expect("enter fixture worktree");
+        Self {
+            original,
+            _env: [
+                TempEnv::set("HOME", home),
+                TempEnv::set("USERPROFILE", home),
+                TempEnv::remove("XDG_CONFIG_HOME"),
+                TempEnv::remove("GIT_CONFIG_GLOBAL"),
+                TempEnv::remove("GIT_CONFIG_SYSTEM"),
+            ],
+        }
+    }
+}
+
+impl Drop for FixtureProcess {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.original);
+    }
+}
+
 #[test]
+#[serial_test::serial(cwd, env)]
 fn strict_walk_baseline_proof_and_attestation_never_access_opaque_targets_or_objects() {
     let outer = tempfile::tempdir().expect("create fixture tempdir");
     let fixture = build_special_fixture(&outer);
+    let _process = FixtureProcess::enter(&fixture.root, &physical_root(&outer).join("home"));
     let layout = layout_for(&fixture.root);
     let snapshot = empty_snapshot(&fixture.head.to_string());
     let limits = InventoryLimits {
@@ -855,6 +897,7 @@ fn absent_gitlink_case() {
     let blob = store_blob(&root, b"ordinary tracked\n");
     std::fs::write(root.join("tracked.txt"), b"ordinary tracked\n")
         .expect("write absent gitlink tracked file");
+    let _process = FixtureProcess::enter(&root, &physical_root(&outer).join("home"));
     let gitlink_text = "4444444444444444444444444444444444444444".to_owned();
     assert_object_absent(&root, &gitlink_text);
     stage_entry(&root, "160000", &gitlink_text, "modules/missing");
