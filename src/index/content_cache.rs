@@ -98,12 +98,17 @@ fn app() -> Router {
 fn test_helper() {}
 "#;
 
+    /// The hash that indexing stores; cached source counts only when it matches.
+    fn indexed_hash(content: &str) -> String {
+        blake3::hash(content.as_bytes()).to_hex().to_string()
+    }
+
     fn seed_files_and_symbols(storage: &StorageManager) {
         let conn = storage.get_connection();
         conn.execute(
             "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            ("src/lib.rs", "Rust", "h1", 200, "OK", "2026-05-01T00:00:00Z"),
+            ("src/lib.rs", "Rust", indexed_hash(LIB_RS), 200, "OK", "2026-05-01T00:00:00Z"),
         )
         .unwrap();
         let lib_id = conn.last_insert_rowid();
@@ -128,7 +133,7 @@ fn test_helper() {}
             (
                 "tests/helper_test.rs",
                 "Rust",
-                "h2",
+                indexed_hash(TEST_RS),
                 80,
                 "OK",
                 "2026-05-01T00:00:00Z",
