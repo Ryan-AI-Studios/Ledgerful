@@ -36,6 +36,19 @@ pub(crate) fn marker_for_run(
     }
 }
 
+/// Fixed display labels for a stored no-check reason. Arbitrary stored text is
+/// never echoed; unknown or empty values collapse to `unknown`.
+pub(crate) fn reason_label(reason: &str) -> &'static str {
+    match reason {
+        "no-examined-changes" => "no-examined-changes",
+        "documents-only" => "documents-only",
+        "ignored-paths-only" => "ignored-paths-only",
+        "git-unavailable" => "git-unavailable",
+        "no-steps-planned" => "no-steps-planned",
+        _ => "unknown",
+    }
+}
+
 #[cfg(feature = "web")]
 pub(crate) fn health_message(reason: &str) -> String {
     match reason {
@@ -115,6 +128,22 @@ mod tests {
         assert_eq!(marker_for_run(Some("no-examined-changes"), 1, true), None);
         assert_eq!(marker_for_run(Some("no-examined-changes"), 0, false), None);
         assert_eq!(marker_for_run(None, 0, true), None);
+    }
+
+    #[test]
+    fn reason_label_keeps_the_five_known_reasons_and_hides_unknown_text() {
+        for label in [
+            "no-examined-changes",
+            "documents-only",
+            "ignored-paths-only",
+            "git-unavailable",
+            "no-steps-planned",
+        ] {
+            assert_eq!(reason_label(label), label);
+        }
+        assert_eq!(reason_label(""), "unknown");
+        assert_eq!(reason_label("something-else"), "unknown");
+        assert_eq!(reason_label("SECRET raw log text"), "unknown");
     }
 
     #[cfg(feature = "web")]

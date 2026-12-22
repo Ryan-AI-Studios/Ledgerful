@@ -20,7 +20,7 @@ use crate::impact::enrichment::test_gaps::TestGapsReport;
 use crate::ledger::db::LedgerDb;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
-use crate::verify::results::{VERIFY_HISTORY, parse_verify_history};
+use crate::verify::results::{VERIFY_HISTORY, VerifyHistoryRecord, parse_verify_history};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use miette::Result;
 use serde::{Deserialize, Serialize};
@@ -228,6 +228,14 @@ pub struct ReviewCiEvidence {
     pub historical: Vec<ReviewCiItem>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub historical_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_checks: Vec<ReviewCiNoCheckItem>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_checks_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub historical_no_checks: Vec<ReviewCiNoCheckItem>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub historical_no_checks_truncated: bool,
 }
 
 impl Default for ReviewCiEvidence {
@@ -239,8 +247,24 @@ impl Default for ReviewCiEvidence {
             bound_head: None,
             historical: Vec::new(),
             historical_truncated: false,
+            no_checks: Vec::new(),
+            no_checks_truncated: false,
+            historical_no_checks: Vec::new(),
+            historical_no_checks_truncated: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewCiNoCheckItem {
+    pub timestamp: String,
+    pub duration_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1793,23 +1817,49 @@ fn load_ci_evidence(
 
     let mut items = Vec::new();
     let mut historical = Vec::new();
+    let mut no_checks = Vec::new();
+    let mut historical_no_checks = Vec::new();
     let history_path = layout.reports_dir().join(VERIFY_HISTORY);
     if history_path.exists() {
         match std::fs::read_to_string(&history_path) {
             Ok(content) => match parse_verify_history(&content) {
                 Ok(recs) => {
                     for r in recs {
-                        let item = ReviewCiItem::VerifyHistory {
-                            timestamp: r.timestamp,
-                            passed: r.passed,
-                            duration_secs: r.duration_secs,
-                            tx_id: r.tx_id,
-                            head: r.head,
-                        };
-                        if verify_history_target_bound(item_head(&item), bound) {
-                            items.push(item);
+                        let VerifyHistoryRecord {
+                            timestamp,
+                            passed,
+                            duration_secs,
+                            tx_id,
+                            head,
+                            no_checks: stored_reason,
+                        } = r;
+                        if passed && let Some(stored_reason) = stored_reason {
+                            let item = ReviewCiNoCheckItem {
+                                timestamp,
+                                duration_secs,
+                                tx_id,
+                                head,
+                                reason: crate::verify::no_checks::reason_label(&stored_reason)
+                                    .to_string(),
+                            };
+                            if verify_history_target_bound(item.head.as_deref(), bound) {
+                                no_checks.push(item);
+                            } else {
+                                historical_no_checks.push(item);
+                            }
                         } else {
-                            historical.push(item);
+                            let item = ReviewCiItem::VerifyHistory {
+                                timestamp,
+                                passed,
+                                duration_secs,
+                                tx_id,
+                                head,
+                            };
+                            if verify_history_target_bound(item_head(&item), bound) {
+                                items.push(item);
+                            } else {
+                                historical.push(item);
+                            }
                         }
                     }
                 }
@@ -1837,13 +1887,19 @@ fn load_ci_evidence(
 
     sort_ci_items(&mut items);
     sort_ci_items(&mut historical);
+    sort_ci_no_check_items(&mut no_checks);
+    sort_ci_no_check_items(&mut historical_no_checks);
     let truncated = items.len() > MAX_CI;
     items.truncate(MAX_CI);
     let historical_truncated = historical.len() > MAX_CI;
     historical.truncate(MAX_CI);
+    let no_checks_truncated = no_checks.len() > MAX_CI;
+    no_checks.truncate(MAX_CI);
+    let historical_no_checks_truncated = historical_no_checks.len() > MAX_CI;
+    historical_no_checks.truncate(MAX_CI);
     let status = if !items.is_empty() {
         "ok"
-    } else if files_changed_len > 0 {
+    } else if !no_checks.is_empty() || files_changed_len > 0 {
         "unverified"
     } else {
         "unavailable"
@@ -1855,6 +1911,10 @@ fn load_ci_evidence(
         bound_head,
         historical,
         historical_truncated,
+        no_checks,
+        no_checks_truncated,
+        historical_no_checks,
+        historical_no_checks_truncated,
     }
 }
 
@@ -1897,6 +1957,19 @@ pub(crate) fn github_checks_target_bound(pr_head_sha: &str, bound_head: Option<&
 
 fn sort_ci_items(items: &mut [ReviewCiItem]) {
     items.sort_by(|a, b| ci_item_ord(a).cmp(&ci_item_ord(b)));
+}
+
+fn sort_ci_no_check_items(items: &mut [ReviewCiNoCheckItem]) {
+    items.sort_by(|a, b| {
+        (
+            Reverse(a.timestamp.as_str()),
+            a.tx_id.as_deref().unwrap_or(""),
+        )
+            .cmp(&(
+                Reverse(b.timestamp.as_str()),
+                b.tx_id.as_deref().unwrap_or(""),
+            ))
+    });
 }
 
 fn ci_item_ord(item: &ReviewCiItem) -> (u8, Reverse<&str>, &str) {
@@ -1999,6 +2072,7 @@ mod tests {
     use crate::cli::args::Cli;
     use camino::Utf8Path;
     use clap::{CommandFactory, Parser};
+    use serde_json::json;
     use std::fs;
     use std::process::Command;
     use std::sync::Arc;
@@ -2669,11 +2743,7 @@ mod tests {
             },
             ci_evidence: ReviewCiEvidence {
                 status: "unavailable".into(),
-                items: vec![],
-                truncated: false,
-                bound_head: None,
-                historical: vec![],
-                historical_truncated: false,
+                ..ReviewCiEvidence::default()
             },
             coordinated: None,
             completeness: None,
@@ -2761,11 +2831,7 @@ mod tests {
             },
             ci_evidence: ReviewCiEvidence {
                 status: "unavailable".into(),
-                items: vec![],
-                truncated: false,
-                bound_head: None,
-                historical: vec![],
-                historical_truncated: false,
+                ..ReviewCiEvidence::default()
             },
             coordinated: None,
             completeness: Some(history),
@@ -3077,6 +3143,32 @@ mod tests {
             .to_ascii_lowercase()
     }
 
+    fn write_history_rows(layout: &Layout, rows: &[serde_json::Value]) {
+        write_history(layout, &serde_json::to_string(rows).expect("history json"));
+    }
+
+    fn load_ci_for_test(
+        layout: &Layout,
+        work: &Path,
+        bound_head: Option<&str>,
+        files_changed_len: usize,
+    ) -> ReviewCiEvidence {
+        let cancel = AtomicBool::new(false);
+        load_ci_evidence(
+            layout,
+            &Config::default().review,
+            work,
+            None,
+            true,
+            bound_head,
+            files_changed_len,
+            DeadlineCancel {
+                deadline: None,
+                cancel: &cancel,
+            },
+        )
+    }
+
     #[test]
     fn review_ci_unbound_history_is_not_ok_on_empty_range() {
         let (_tmp, layout, work, config) = harness();
@@ -3241,6 +3333,275 @@ mod tests {
         let after = fs::read_to_string(layout.reports_dir().join(VERIFY_HISTORY).as_std_path())
             .expect("history file");
         assert_eq!(after, "{not-valid-verify-history");
+    }
+
+    #[test]
+    fn review_ci_current_and_historical_no_check_rows_are_separate() {
+        let (_tmp, layout, work, _config) = harness();
+        let head = rev_parse_head(&work);
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        write_history_rows(
+            &layout,
+            &[
+                json!({"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":3,"tx_id":"current-nc","head":head.as_str(),"no_checks":"documents-only"}),
+                json!({"timestamp":"2026-09-08T00:00:00Z","passed":true,"duration_secs":2,"tx_id":"history-nc","head":other,"no_checks":"no-examined-changes"}),
+                json!({"timestamp":"2026-09-07T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"unbound-nc","no_checks":"git-unavailable"}),
+            ],
+        );
+        let ci = load_ci_for_test(&layout, &work, Some(&head), 0);
+        assert_eq!(ci.status, "unverified");
+        assert!(ci.items.is_empty());
+        assert!(ci.historical.is_empty());
+        assert_eq!(ci.no_checks.len(), 1);
+        assert_eq!(ci.no_checks[0].reason, "documents-only");
+        assert_eq!(ci.no_checks[0].tx_id.as_deref(), Some("current-nc"));
+        assert_eq!(ci.no_checks[0].head.as_deref(), Some(head.as_str()));
+        assert_eq!(ci.no_checks[0].timestamp, "2026-09-09T00:00:00Z");
+        assert_eq!(ci.no_checks[0].duration_secs, 3);
+        assert_eq!(ci.historical_no_checks.len(), 2);
+        assert!(ci.historical_no_checks.iter().any(|item| {
+            item.tx_id.as_deref() == Some("history-nc") && item.reason == "no-examined-changes"
+        }));
+        assert!(ci.historical_no_checks.iter().any(|item| {
+            item.tx_id.as_deref() == Some("unbound-nc") && item.reason == "git-unavailable"
+        }));
+        assert!(!ci.no_checks_truncated);
+        assert!(!ci.historical_no_checks_truncated);
+    }
+
+    #[test]
+    fn review_ci_historical_no_checks_never_set_current_status() {
+        let (_tmp, layout, work, _config) = harness();
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        write_history_rows(
+            &layout,
+            &[
+                json!({"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"other-head","head":other,"no_checks":"documents-only"}),
+                json!({"timestamp":"2026-09-08T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"unbound","no_checks":"no-steps-planned"}),
+            ],
+        );
+        let ci = load_ci_for_test(&layout, &work, Some(&rev_parse_head(&work)), 0);
+        assert_eq!(ci.status, "unavailable");
+        assert!(ci.items.is_empty());
+        assert!(ci.historical.is_empty());
+        assert!(ci.no_checks.is_empty());
+        assert_eq!(ci.historical_no_checks.len(), 2);
+    }
+
+    #[test]
+    fn review_ci_current_marked_with_real_item_is_ok_and_kept_separate() {
+        let (_tmp, layout, work, _config) = harness();
+        let head = rev_parse_head(&work);
+        write_history_rows(
+            &layout,
+            &[
+                json!({"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":3,"tx_id":"real","head":head.as_str()}),
+                json!({"timestamp":"2026-09-08T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"marked","head":head.as_str(),"no_checks":"ignored-paths-only"}),
+            ],
+        );
+        let ci = load_ci_for_test(&layout, &work, Some(&head), 1);
+        assert_eq!(ci.status, "ok");
+        assert_eq!(ci.items.len(), 1);
+        assert!(matches!(
+            &ci.items[0],
+            ReviewCiItem::VerifyHistory {
+                passed: true,
+                tx_id: Some(tx_id),
+                ..
+            } if tx_id == "real"
+        ));
+        assert_eq!(ci.no_checks.len(), 1);
+        assert_eq!(ci.no_checks[0].reason, "ignored-paths-only");
+        assert!(ci.historical.is_empty());
+        assert!(ci.historical_no_checks.is_empty());
+    }
+
+    #[test]
+    fn review_ci_mixed_rows_at_cap_are_capped_independently() {
+        let (_tmp, layout, work, _config) = harness();
+        let head = rev_parse_head(&work);
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut rows = Vec::new();
+        for i in 0..12 {
+            rows.push(json!({"timestamp":format!("2026-09-01T00:00:{i:02}Z"),"passed":i % 2 == 0,"duration_secs":1,"tx_id":format!("current-real-{i}"),"head":head.as_str()}));
+            rows.push(json!({"timestamp":format!("2026-09-02T00:00:{i:02}Z"),"passed":true,"duration_secs":0,"tx_id":format!("current-nc-{i}"),"head":head.as_str(),"no_checks":"documents-only"}));
+            rows.push(json!({"timestamp":format!("2026-09-03T00:00:{i:02}Z"),"passed":true,"duration_secs":1,"tx_id":format!("history-real-{i}"),"head":other}));
+            rows.push(json!({"timestamp":format!("2026-09-04T00:00:{i:02}Z"),"passed":true,"duration_secs":0,"tx_id":format!("history-nc-{i}"),"head":other,"no_checks":"documents-only"}));
+        }
+        write_history_rows(&layout, &rows);
+        let ci = load_ci_for_test(&layout, &work, Some(&head), 1);
+        assert_eq!(ci.status, "ok");
+        assert_eq!(ci.items.len(), MAX_CI);
+        assert_eq!(ci.no_checks.len(), MAX_CI);
+        assert_eq!(ci.historical.len(), MAX_CI);
+        assert_eq!(ci.historical_no_checks.len(), MAX_CI);
+        assert!(ci.truncated);
+        assert!(ci.no_checks_truncated);
+        assert!(ci.historical_truncated);
+        assert!(ci.historical_no_checks_truncated);
+        assert_eq!(
+            ci.items.first().and_then(|item| match item {
+                ReviewCiItem::VerifyHistory { tx_id, .. } => tx_id.as_deref(),
+                ReviewCiItem::GithubCheck { .. } => None,
+            }),
+            Some("current-real-11")
+        );
+        assert_eq!(
+            ci.no_checks.first().and_then(|item| item.tx_id.as_deref()),
+            Some("current-nc-11")
+        );
+        assert_eq!(
+            ci.historical.first().and_then(|item| match item {
+                ReviewCiItem::VerifyHistory { tx_id, .. } => tx_id.as_deref(),
+                ReviewCiItem::GithubCheck { .. } => None,
+            }),
+            Some("history-real-11")
+        );
+        assert_eq!(
+            ci.historical_no_checks
+                .first()
+                .and_then(|item| item.tx_id.as_deref()),
+            Some("history-nc-11")
+        );
+        let current_ids: Vec<&str> = ci
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ReviewCiItem::VerifyHistory { tx_id, .. } => tx_id.as_deref(),
+                ReviewCiItem::GithubCheck { .. } => None,
+            })
+            .collect();
+        assert!(!current_ids.contains(&"current-real-0"));
+        assert!(!current_ids.contains(&"current-real-1"));
+    }
+
+    #[test]
+    fn review_ci_failing_row_with_marker_stays_ordinary_failure() {
+        let (_tmp, layout, work, _config) = harness();
+        let head = rev_parse_head(&work);
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        write_history_rows(
+            &layout,
+            &[
+                json!({"timestamp":"2026-09-09T00:00:00Z","passed":false,"duration_secs":2,"tx_id":"fail-current","head":head.as_str(),"no_checks":"documents-only"}),
+                json!({"timestamp":"2026-09-08T00:00:00Z","passed":false,"duration_secs":1,"tx_id":"fail-history","head":other,"no_checks":"documents-only"}),
+            ],
+        );
+        let ci = load_ci_for_test(&layout, &work, Some(&head), 1);
+        assert_eq!(ci.status, "ok");
+        assert_eq!(ci.items.len(), 1);
+        assert!(matches!(
+            &ci.items[0],
+            ReviewCiItem::VerifyHistory {
+                passed: false,
+                tx_id: Some(tx_id),
+                ..
+            } if tx_id == "fail-current"
+        ));
+        assert_eq!(ci.historical.len(), 1);
+        assert!(matches!(
+            &ci.historical[0],
+            ReviewCiItem::VerifyHistory {
+                passed: false,
+                tx_id: Some(tx_id),
+                ..
+            } if tx_id == "fail-history"
+        ));
+        assert!(ci.no_checks.is_empty());
+        assert!(ci.historical_no_checks.is_empty());
+        let value = serde_json::to_value(&ci).expect("json");
+        assert!(value.get("noChecks").is_none(), "{value}");
+        assert!(value.get("historicalNoChecks").is_none(), "{value}");
+    }
+
+    #[test]
+    fn review_ci_unknown_and_empty_no_check_reasons_become_unknown() {
+        let (_tmp, layout, work, _config) = harness();
+        let head = rev_parse_head(&work);
+        write_history_rows(
+            &layout,
+            &[
+                json!({"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"raw","head":head.as_str(),"no_checks":"SECRET raw log text"}),
+                json!({"timestamp":"2026-09-08T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"empty","head":head.as_str(),"no_checks":""}),
+            ],
+        );
+        let ci = load_ci_for_test(&layout, &work, Some(&head), 0);
+        assert_eq!(ci.status, "unverified");
+        assert_eq!(ci.no_checks.len(), 2);
+        let reasons: Vec<&str> = ci
+            .no_checks
+            .iter()
+            .map(|item| item.reason.as_str())
+            .collect();
+        assert_eq!(reasons, ["unknown", "unknown"]);
+        let text = serde_json::to_string(&ci).expect("json");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("\"reason\":\"unknown\""), "{text}");
+    }
+
+    #[test]
+    fn review_ci_null_or_missing_marker_is_ordinary_history() {
+        let (_tmp, layout, work, _config) = harness();
+        let head = rev_parse_head(&work);
+        write_history_rows(
+            &layout,
+            &[
+                json!({"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"null","head":head.as_str(),"no_checks":null}),
+                json!({"timestamp":"2026-09-08T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"missing","head":head.as_str()}),
+            ],
+        );
+        let ci = load_ci_for_test(&layout, &work, Some(&head), 1);
+        assert_eq!(ci.status, "ok");
+        assert_eq!(ci.items.len(), 2);
+        assert!(ci.no_checks.is_empty());
+        assert!(ci.historical_no_checks.is_empty());
+    }
+
+    #[test]
+    fn review_ci_non_string_no_checks_marker_is_corrupt() {
+        let (_tmp, layout, work, _config) = harness();
+        let head = rev_parse_head(&work);
+        let raw = format!(
+            r#"[{{"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"bad","head":"{head}","no_checks":5}}]"#
+        );
+        write_history(&layout, &raw);
+        let ci = load_ci_for_test(&layout, &work, Some(&head), 1);
+        assert_eq!(ci.status, "unavailable");
+        assert_eq!(ci.bound_head.as_deref(), Some(head.as_str()));
+        assert!(ci.items.is_empty());
+        assert!(ci.historical.is_empty());
+        assert!(ci.no_checks.is_empty());
+        assert!(ci.historical_no_checks.is_empty());
+        assert!(!ci.truncated);
+        assert!(!ci.no_checks_truncated);
+        assert!(!ci.historical_no_checks_truncated);
+        let after = fs::read_to_string(layout.reports_dir().join(VERIFY_HISTORY).as_std_path())
+            .expect("history file");
+        assert_eq!(after, raw);
+    }
+
+    #[test]
+    fn review_ci_unmarked_history_json_is_byte_identical() {
+        let (_tmp, layout, work, _config) = harness();
+        let head = rev_parse_head(&work);
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        write_history_rows(
+            &layout,
+            &[
+                json!({"timestamp":"2026-09-08T00:00:00Z","passed":false,"duration_secs":2,"tx_id":"b","head":other}),
+                json!({"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":3,"tx_id":"a","head":head.as_str()}),
+            ],
+        );
+        let ci = load_ci_for_test(&layout, &work, Some(&head), 2);
+        let serialized = serde_json::to_string(&ci).expect("json");
+        let expected = format!(
+            r#"{{"status":"ok","items":[{{"kind":"verifyHistory","timestamp":"2026-09-09T00:00:00Z","passed":true,"durationSecs":3,"txId":"a","head":"{head}"}}],"boundHead":"{head}","historical":[{{"kind":"verifyHistory","timestamp":"2026-09-08T00:00:00Z","passed":false,"durationSecs":2,"txId":"b","head":"{other}"}}]}}"#
+        );
+        assert_eq!(serialized, expected);
+        assert!(!serialized.contains("noChecks"));
+        assert!(!serialized.contains("historicalNoChecks"));
+        assert!(!serialized.contains("Truncated"));
+        assert!(!serialized.contains("truncated"));
     }
 
     #[test]
@@ -4131,11 +4492,7 @@ mod tests {
             },
             ci_evidence: ReviewCiEvidence {
                 status: "unavailable".into(),
-                items: vec![],
-                truncated: false,
-                bound_head: None,
-                historical: vec![],
-                historical_truncated: false,
+                ..ReviewCiEvidence::default()
             },
             coordinated: None,
             completeness: None,
@@ -4209,11 +4566,7 @@ mod tests {
             },
             ci_evidence: ReviewCiEvidence {
                 status: "unavailable".into(),
-                items: vec![],
-                truncated: false,
-                bound_head: None,
-                historical: vec![],
-                historical_truncated: false,
+                ..ReviewCiEvidence::default()
             },
             coordinated: None,
             completeness: None,
@@ -4406,11 +4759,7 @@ mod tests {
             },
             ci_evidence: ReviewCiEvidence {
                 status: "unavailable".into(),
-                items: vec![],
-                truncated: false,
-                bound_head: None,
-                historical: vec![],
-                historical_truncated: false,
+                ..ReviewCiEvidence::default()
             },
             coordinated: None,
             completeness: None,
