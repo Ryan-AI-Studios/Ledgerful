@@ -5563,6 +5563,9 @@ fn main() {
             }
         }
     }
+    if exe_dir.join("sleep.txt").exists() {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
     let by_ordinal = exe_dir.join(format!("exit-code-{}.txt", ordinal));
     let default_exit = exe_dir.join("exit-code.txt");
     let code_text = if by_ordinal.exists() {
@@ -6631,6 +6634,28 @@ fn cli_verify_vitest_report_probe_a_later_step_writes_nothing_through_a_replaced
         };
         fs::remove_dir(&junction).expect("remove junction");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_a_timed_out_step_leaves_no_files() {
+    let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+    let report = report_json(3, 0, 0, 0);
+    set_shim_report(shim.path(), None, Some(report.as_str()));
+    fs::write(shim.path().join("sleep.txt"), "").unwrap();
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--timeout", "1"],
+        Some(shim.path()),
+    );
+    let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+    assert_eq!(out.status.code(), Some(1), "{combined}");
+    assert!(combined.contains("Step timed out after"), "{combined}");
+    let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+    let left: Vec<std::path::PathBuf> = fs::read_dir(&reports_dir)
+        .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[cfg(windows)]

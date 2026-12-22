@@ -199,18 +199,38 @@ pub(crate) fn recognise(args: &[String]) -> RunnerRecognition {
     RunnerRecognition::Unrelated
 }
 
+/// True for a script inside a `node_modules/vitest` folder, however the path is
+/// spelled. Whole folder names count, so `my_node_modules` is another folder.
+fn names_vitest_script(arg: &str) -> bool {
+    let path = arg.replace('\\', "/").to_ascii_lowercase();
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    let script = parts
+        .last()
+        .is_some_and(|name| name.ends_with(".mjs") || name.ends_with(".js"));
+    script
+        && parts
+            .windows(3)
+            .any(|three| three[0] == "node_modules" && three[1] == "vitest")
+}
+
 fn vitest_recognise(args: &[String]) -> RunnerRecognition {
     let Some(first) = args.first() else {
         return RunnerRecognition::Unrelated;
     };
     let normalized = first.replace('\\', "/").to_ascii_lowercase();
     if !(normalized.contains("vitest.mjs") || normalized.contains("node_modules/vitest")) {
-        // `node -- <entry>` and `node <option> <entry>` start Vitest too.
-        let entry_later = args.iter().any(|arg| {
-            arg.replace('\\', "/")
-                .to_ascii_lowercase()
-                .ends_with(VITEST_ENTRY)
-        });
+        // `node -- <entry>` and `node <option> <entry>` start Vitest too. The
+        // files after `node --test` are tests, whatever their names.
+        let entry_later = first != "--test" && args.iter().any(|arg| names_vitest_script(arg));
         return if entry_later {
             RunnerRecognition::Malformed("the Vitest entry is not the first argument".to_string())
         } else {
@@ -1117,8 +1137,9 @@ pub(crate) fn counts_from_object(
 
 /// Vitest's own verdict must agree with its exit code. A file that fails to
 /// load, or a failing `beforeAll`, is a failed suite with no failed test. The
-/// report must also agree with itself: its total, its counts and its list of
-/// tests. A test that never got a result is counted only in the total.
+/// report must also agree with itself: its totals, its counts and its lists of
+/// files and tests. A test that never got a result is counted only in the
+/// total, so a report with one is refused.
 fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| ParseFault::Unreadable)?;
@@ -1132,18 +1153,22 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
             "numTodoTests",
         ],
     )?;
-    let failed_suites = object
-        .get("numFailedTestSuites")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or(ParseFault::Unreadable)?;
+    let number = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(ParseFault::Unreadable)
+    };
+    let failed_suites = number("numFailedTestSuites")?;
+    let listed_suites = number("numPassedTestSuites")?
+        .saturating_add(failed_suites)
+        .saturating_add(number("numPendingTestSuites")?);
+    let suites = number("numTotalTestSuites")?;
     let success = object
         .get("success")
         .and_then(serde_json::Value::as_bool)
         .ok_or(ParseFault::Unreadable)?;
-    let total = object
-        .get("numTotalTests")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or(ParseFault::Unreadable)?;
+    let total = number("numTotalTests")?;
     // `judge` words failed tests and a run without tests; Vitest also writes
     // `success: false` when it found no test file.
     if counts.failed == 0 {
@@ -1153,7 +1178,10 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
         if !success && counts.executed() > 0 {
             return Err(ParseFault::NotSuccessful);
         }
-        if total != counts.total() || listed_counts(object)? != Some(counts) {
+        if total != counts.total()
+            || suites != listed_suites
+            || listed_counts(object)? != Some(counts)
+        {
             return Err(ParseFault::Inconsistent);
         }
     }
@@ -1167,7 +1195,7 @@ fn array_of(value: Option<&serde_json::Value>) -> &[serde_json::Value] {
         .unwrap_or_default()
 }
 
-/// Counts the tests in `testResults`, or `None` when it holds a failed file.
+/// Counts the tests in `testResults`, or `None` when a file did not pass.
 fn listed_counts(object: &JsonObject) -> Result<Option<TestCounts>, ParseFault> {
     let mut counts = TestCounts {
         passed: 0,
@@ -1176,7 +1204,7 @@ fn listed_counts(object: &JsonObject) -> Result<Option<TestCounts>, ParseFault> 
         todo: 0,
     };
     for file in array_of(object.get("testResults")) {
-        if file.get("status").and_then(serde_json::Value::as_str) == Some("failed") {
+        if file.get("status").and_then(serde_json::Value::as_str) != Some("passed") {
             return Ok(None);
         }
         for test in array_of(file.get("assertionResults")) {
@@ -2029,8 +2057,26 @@ mod tests {
             );
         }
         assert!(matches!(recognise(&[]), RunnerRecognition::Unrelated));
+        for test_file in [
+            "test/fixture_node_modules/vitest/vitest.mjs",
+            "test/vitest/vitest.mjs",
+        ] {
+            let args = ["--test", test_file].map(String::from);
+            assert!(
+                matches!(recognise(&args), RunnerRecognition::Unrelated),
+                "{test_file}"
+            );
+            assert!(!names_vitest_script(test_file), "{test_file}");
+        }
         for option in ["--", "--no-warnings"] {
-            for entry in [VITEST_ENTRY, "Node_Modules\\vitest\\vitest.mjs"] {
+            for entry in [
+                VITEST_ENTRY,
+                "Node_Modules\\vitest\\vitest.mjs",
+                "node_modules/vitest/./vitest.mjs",
+                "node_modules/vitest//vitest.mjs",
+                "node_modules/vitest/dist/../vitest.mjs",
+                "node_modules/vitest/dist/cli.js",
+            ] {
                 let mut args = args_for("src/a.js", release_5, 1);
                 args[0] = entry.to_string();
                 args.insert(0, option.to_string());
@@ -2362,6 +2408,9 @@ mod tests {
                 "\"name\":\"x\",\"status\":\"passed\"",
                 "\"name\":\"x\",\"status\":\"failed\"",
             ),
+            ("\"name\":\"x\",\"status\":\"passed\"", "\"name\":\"x\""),
+            ("\"numTotalTestSuites\":1", "\"numTotalTestSuites\":0"),
+            ("\"numPendingTestSuites\":0", "\"numPendingTestSuites\":1"),
         ] {
             let body = report_json(3, 0, 0, 0);
             assert!(body.contains(from), "{from}");
@@ -2386,6 +2435,9 @@ mod tests {
         assert_eq!(failed.failed, 1);
         for (from, to) in [
             ("\"numTotalTests\":3,", ""),
+            ("\"numTotalTestSuites\":1,", ""),
+            ("\"numPassedTestSuites\":1,", ""),
+            ("\"numPendingTestSuites\":0,", ""),
             ("\"numFailedTestSuites\":0,", ""),
             ("\"numFailedTestSuites\":0", "\"numFailedTestSuites\":\"0\""),
             ("\"success\":true,", ""),
@@ -2614,7 +2666,22 @@ mod tests {
             let (_tmp, invocation, result, observation) = case(
                 &|invocation, ordinal, token| {
                     std::fs::write(receipt_path(invocation, token), good(token, "5.1.2")).unwrap();
-                    let bytes = vec![32u8; (MAX_REPORT_BYTES + 1) as usize];
+                    let mut bytes = report_json(3, 0, 0, 0).into_bytes();
+                    bytes.resize(MAX_REPORT_BYTES as usize, b' ');
+                    std::fs::write(report_path(invocation, ordinal), bytes).unwrap();
+                },
+                0,
+            );
+            assert!(observation.is_some());
+            assert_eq!(result.exit_code, 0);
+            drop(invocation);
+        }
+        {
+            let (_tmp, invocation, result, observation) = case(
+                &|invocation, ordinal, token| {
+                    std::fs::write(receipt_path(invocation, token), good(token, "5.1.2")).unwrap();
+                    let mut bytes = report_json(3, 0, 0, 0).into_bytes();
+                    bytes.resize((MAX_REPORT_BYTES + 1) as usize, b' ');
                     std::fs::write(report_path(invocation, ordinal), bytes).unwrap();
                 },
                 0,

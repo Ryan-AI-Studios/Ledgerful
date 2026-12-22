@@ -12022,6 +12022,29 @@ fn node_fast_sibling_test_plans_one_node_test_step() {
 }
 
 #[test]
+fn node_fast_test_file_named_like_vitest_stays_a_node_test_step() {
+    let file = "test/fixture_node_modules/vitest/vitest.mjs";
+    let (_tmp, root) = node_fixture(&[file]);
+    let plan = deno_plan(
+        &root,
+        vec![node_change(file)],
+        &node_script_profile(),
+        false,
+    );
+    assert_eq!(plan.steps.len(), 1, "{plan:?}");
+    assert_eq!(plan.steps[0].command, format!("node --test {file}"));
+    let prepared = crate::verify::runner::prepare_rule_step(
+        &plan.steps[0],
+        false,
+        &crate::platform::process_policy::ProcessPolicy::default(),
+    )
+    .expect("node --test must prepare Direct");
+    let steps = [(plan.steps[0].command.as_str(), prepared.args.as_slice())];
+    let kept = crate::verify::runner_evidence::preflight_runner_steps(&steps).unwrap();
+    assert!(kept[0].is_none());
+}
+
+#[test]
 fn node_fast_naming_forms_and_negative_names_table() {
     for sibling in [
         "a.test.js",

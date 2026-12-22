@@ -979,6 +979,35 @@ mod tests {
                     .exists()
             );
         }
+        for entry in [
+            "node_modules/vitest/./vitest.mjs",
+            "node_modules/vitest/dist/cli.js",
+        ] {
+            let (_tmp, mut ctx) = temp_verify_ctx();
+            let second_command = vitest_node_command("src/b.js", release_index, 2, false).replacen(
+                runner_evidence::VITEST_ENTRY,
+                &format!("-- {entry}"),
+                1,
+            );
+            let steps = vec![command_step(valid.clone()), command_step(second_command)];
+            let plan = auto_policy_plan(&steps, None);
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected malformed refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(
+                text.contains("the Vitest entry is not the first argument"),
+                "{text}"
+            );
+            assert!(
+                !ctx.layout
+                    .root
+                    .as_std_path()
+                    .join(".ledgerful/tmp/runner-reports")
+                    .exists()
+            );
+        }
         {
             let (_tmp, mut ctx) = temp_verify_ctx();
             let second_command = vitest_node_command("src/b.js", release_index, 1, false);
