@@ -12,6 +12,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `change-context` now says when callers are unknown because the index has no call graph, and lists `ledgerful index --analyze-graph` as a next step. Before, the empty result looked like a change that affects nothing.
 - Give the dashboard graph a readable layout. Nodes that the server sends without positions no longer sit on top of each other, links go around other nodes, long names are shortened with the full name kept for assistive technology, and the page has a search field and a legend. A link with no clear path is not drawn, and the page says how many. The details of a node list its links to other nodes on the page, in full after "Show all" when there are many. Nodes show what they are (a file, a symbol, a recorded change), a recorded change shows its summary and reason, a risk that nobody rated says "Not rated", and a notice says when the server sent only part of the graph.
 - Make the embedded dashboard talk to the daemon that served it, so `ledgerful web` works on a port other than the default. The access token form says which address the token is for.
 - Keep change evidence working in repositories with symbolic links or submodules: changed links and submodules are counted as omitted file rows without being shown or read, comparisons stay unavailable for those pairs, and recorded verification attempts remain visible when a parent tree cannot be checked strictly.

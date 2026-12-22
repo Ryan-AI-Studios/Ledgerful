@@ -451,6 +451,16 @@ pub fn delete_files_index_rows_on(conn: &Connection, file_paths: &[&str]) -> Res
     .into_diagnostic()?;
     conn.execute_batch("DROP TABLE temp.batch_files; DROP TABLE temp.batch_symbols;")
         .into_diagnostic()?;
+    forget_call_graph_build(conn)
+}
+
+/// The call graph no longer covers the indexed files.
+pub(crate) fn forget_call_graph_build(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM main.index_metadata WHERE key = ?1",
+        [crate::index::orchestrator::extraction::CALL_GRAPH_BUILT_KEY],
+    )
+    .into_diagnostic()?;
     Ok(())
 }
 
