@@ -87,23 +87,19 @@ fn environment_is_plain(variable: impl Fn(&str) -> Option<OsString>) -> bool {
         && (!cfg!(windows) || variable("HOME").is_some())
 }
 
-/// The library compares `includeIf "gitdir:"` with the shared folder of a linked
-/// worktree, `git` with the worktree's own folder. It also gives values from a
-/// repository that belongs to another user, which `git` ignores.
+/// False when the configuration includes other files: `git` and the library
+/// disagree about conditions in a linked worktree, about several files in one
+/// section and about the case of the section name. Also false for a repository
+/// of another user, whose values `git` ignores.
 fn config_is_read_like_git(repo: &Repository) -> bool {
     let snapshot = repo.config_snapshot();
-    let depends_on_folder = snapshot
-        .plumbing()
-        .sections_by_name("includeIf")
-        .into_iter()
-        .flatten()
-        .any(|section| {
-            section
-                .header()
-                .subsection_name()
-                .is_some_and(|condition| condition.starts_with(b"gitdir"))
-        });
-    !depends_on_folder && repo.git_dir_trust() == gix::sec::Trust::Full
+    let includes_files = ["include", "includeIf"].into_iter().any(|name| {
+        snapshot
+            .plumbing()
+            .sections_by_name(name)
+            .is_some_and(|mut sections| sections.next().is_some())
+    });
+    !includes_files && repo.git_dir_trust() == gix::sec::Trust::Full
 }
 
 fn git_output(repo_root: &Path, policy: &ProcessPolicy, args: &[&str]) -> Option<Vec<u8>> {
@@ -177,14 +173,31 @@ mod tests {
 
         git(root, &["config", "user.name", "  Zoë \"Z\" # Müller "]);
         same("Zoë \"Z\" # Müller");
+    }
 
-        // The last value wins, also one from a file included after it.
-        std::fs::write(root.join("more.cfg"), "[user]\n\tname = Included\n").unwrap();
-        git(
-            root,
-            &["config", "includeIf.onbranch:**.path", "../more.cfg"],
-        );
-        same("Included");
+    #[test]
+    fn a_name_from_an_included_file_is_the_one_git_reports() {
+        for section in [
+            "[include]\n\tpath = ../one.cfg\n\tpath = ../two.cfg\n",
+            "[Include]\n\tpath = ../two.cfg\n",
+            "[includeif \"onbranch:**\"]\n\tpath = ../two.cfg\n",
+        ] {
+            let dir = repo();
+            let root = dir.path();
+            for name in ["one", "two"] {
+                let file = root.join(format!("{name}.cfg"));
+                std::fs::write(file, format!("[user]\n\tname = {name}\n")).unwrap();
+            }
+            let config = root.join(".git/config");
+            let local = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(&config, format!("{local}{section}")).unwrap();
+            assert_eq!(from_git(root, &["config", "user.name"]).trim(), "two");
+            assert_eq!(
+                config_author(root, &ProcessPolicy::default()).as_deref(),
+                Some("two"),
+                "{section}"
+            );
+        }
     }
 
     #[test]
@@ -204,20 +217,20 @@ mod tests {
         let linked = dir.path().join("linked");
         std::fs::create_dir(&main).unwrap();
         git(&main, &["init", "--quiet"]);
-        git(&main, &["config", "user.name", "Main Name"]);
+        git(&main, &["config", "user.name", "Base Name"]);
         git(&main, &["config", "user.email", "main@example.invalid"]);
         git(&main, &["commit", "--quiet", "--allow-empty", "-m", "x"]);
         git(&main, &["worktree", "add", "--quiet", "../linked"]);
-        std::fs::write(main.join("linked.cfg"), "[user]\n\tname = Linked Name\n").unwrap();
+        std::fs::write(main.join("main.cfg"), "[user]\n\tname = Main Name\n").unwrap();
         git(
             &main,
             &[
                 "config",
-                "includeIf.gitdir:**/worktrees/**.path",
-                "../linked.cfg",
+                "includeIf.gitdir:**/main/.git.path",
+                "../main.cfg",
             ],
         );
-        for (root, name) in [(&main, "Main Name"), (&linked, "Linked Name")] {
+        for (root, name) in [(&main, "Main Name"), (&linked, "Base Name")] {
             assert_eq!(from_git(root, &["config", "user.name"]).trim(), name);
             assert_eq!(
                 config_author(root, &ProcessPolicy::default()).as_deref(),

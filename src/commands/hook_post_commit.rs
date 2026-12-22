@@ -158,7 +158,8 @@ fn promote_pending_ledger_tx(layout: &crate::state::layout::Layout) -> Result<()
         repo_root.as_std_path(),
         &config.verify.effective_process_policy(),
     ) else {
-        // Marked, so that the next commit does not discard or reuse it.
+        // Marked, so that a later commit with another message does not
+        // discard it.
         let error = "the message of HEAD could not be read";
         mark_promote_failed(sidecar_path.as_std_path(), &mut pending, error)?;
         return Err(miette!("{error}"));
