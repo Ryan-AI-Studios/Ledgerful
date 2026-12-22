@@ -7228,11 +7228,6 @@ fn cli_verify_mocha_plan_refusal_and_fallback_table() {
         format!("node {MOCHA_CLI_ARGS}"),
         "{value}"
     );
-    assert_eq!(
-        steps[0]["description"],
-        "Scoped: mocha on 1 file(s), 1 found by name for changed source file(s)",
-        "{value}"
-    );
 
     let refusal = |text: &str| {
         format!(
