@@ -661,6 +661,7 @@ Failed step example with path enrichment (additive; **schemaVersion stays 1**):
 | `steps[].exitCode` | number | That step's exit code (`0` is pass; any other value is fail, including an ordinary command failure). `124` when the step hit its timeout (`failureDetail` contains `Step timed out after`); later steps are omitted. No new `kind`. schemaVersion stays 1 |
 | `timestamp` | ISO 8601 | From the run report |
 | `txId` | string (omitted when null) | Bound pending transaction if any |
+| `changedTestsNotRun` | string[] (omitted when empty) | Changed Rust test files with tests that a fast run did not run: ignored, outside the nextest `default-filter`, or not readable |
 
 A step timeout is `status: "fail"`, `exitCode: 124`, `ok: false`. Manual
 `--timeout 0` is an immediate timeout row (`Duration::ZERO`), not a disabled

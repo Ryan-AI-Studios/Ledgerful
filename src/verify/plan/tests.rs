@@ -748,15 +748,20 @@ fn a_changed_test_that_the_command_leaves_out_proves_nothing() {
         status: "Modified".to_string(),
         ..Default::default()
     };
-    for (config, source, runs) in [
-        (suffix, slow, false),
-        (suffix, both, true),
-        (other, both, false),
-        (by_platform, both, false),
-        ("not toml", both, false),
-        (other_profile, slow, true),
-        ("", slow, true),
-        ("", ignored, false),
+    let on_unix = "#[test]\n#[cfg_attr(windows, ignore)]\nfn checks() {}\n";
+    let by_macro = "macro_rules! case { ($name:ident) => { #[test] fn $name() {} } }\n";
+    // (nextest settings, changed file, is one of its tests run, are all)
+    for (config, source, runs, all) in [
+        (suffix, slow, false, false),
+        (suffix, both, true, false),
+        (other, both, false, false),
+        (by_platform, both, false, false),
+        ("not toml", both, false, false),
+        (other_profile, slow, true, true),
+        ("", slow, true, true),
+        ("", ignored, false, false),
+        ("", on_unix, false, false),
+        ("", by_macro, false, false),
     ] {
         let files = [
             (".config/nextest.toml", config),
@@ -771,10 +776,17 @@ fn a_changed_test_that_the_command_leaves_out_proves_nothing() {
         // Beside linked product code the plan says what it leaves out.
         let plan = fast_plan_with(&files, vec![changed(test), changed("src/a.rs")]);
         assert!(!plan.refused, "{:?}", plan.fallback_reason);
-        let step = plan.steps.last().unwrap();
-        assert_eq!(step.command.contains("test(cli_config)"), runs);
-        assert_eq!(step.description.contains("NOT run"), !runs);
+        let command = &plan.steps.last().unwrap().command;
+        assert_eq!(command.contains("test(cli_config)"), runs);
+        let named = if all { vec![] } else { vec![test] };
+        assert_eq!(changed_tests_not_run(&plan), named, "{config:?} {source:?}");
     }
+    // A link of the test file itself leads to tests of other files.
+    let linked = "tests/integration/linked.rs";
+    let files = [(".config/nextest.toml", suffix), (linked, slow)];
+    let plan = fast_plan_with(&files, vec![changed(linked)]);
+    assert!(plan.refused);
+    assert!(plan.fallback_reason.unwrap().contains(linked));
 }
 
 #[test]

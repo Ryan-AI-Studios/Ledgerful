@@ -164,16 +164,6 @@ pub(crate) fn test_file_to_nextest_stem(path: &str) -> Option<String> {
     })
 }
 
-/// The nextest names of the changed Rust test files that hold tests. A change
-/// to a test runs that test, whatever `test_mapping` knows about it.
-fn changed_test_stems(packet: &ImpactPacket, repo_root: &Path) -> Vec<String> {
-    packet
-        .changes
-        .iter()
-        .flat_map(|change| changed_test_names(&change.path, repo_root))
-        .collect()
-}
-
 /// A changed file, or a renamed file under its old name, that is no test file.
 fn is_product_change(change: &crate::impact::packet::ChangedFile) -> bool {
     std::iter::once(&change.path)
@@ -181,19 +171,49 @@ fn is_product_change(change: &crate::impact::packet::ChangedFile) -> bool {
         .any(|path| !crate::index::test_mapping::is_test_path(&path.to_string_lossy()))
 }
 
-/// Empty when the file holds no tests, none that can be read, or none that the
-/// scoped command would run.
-fn changed_test_names(path: &Path, repo_root: &Path) -> Vec<String> {
+/// Introduces the changed test files whose tests do not all run, at the end of
+/// the description of the nextest step or of a refusal.
+const NOT_RUN: &str = "changed test files with tests that do NOT run (ignored or outside the nextest default filter): ";
+
+/// The changed test files of a fast plan whose tests do not all run.
+pub(crate) fn changed_tests_not_run(plan: &VerificationPlan) -> Vec<String> {
+    plan.steps
+        .iter()
+        .filter_map(|step| step.description.split_once(NOT_RUN))
+        .flat_map(|(_, files)| files.split(", "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What the scoped command does with the tests of a changed Rust test file.
+#[derive(Debug, Default)]
+struct ChangedTests {
+    /// nextest names that select its tests. Empty when none is known to run.
+    names: Vec<String>,
+    /// Some of its tests are ignored, outside the nextest `default-filter`, or
+    /// cannot be read.
+    left_out: bool,
+}
+
+/// A change to a test runs that test, whatever `test_mapping` knows about it.
+fn changed_tests(path: &Path, repo_root: &Path) -> ChangedTests {
     let Some(name) = path.to_str() else {
-        return Vec::new();
+        return ChangedTests::default();
     };
     if !name.ends_with(".rs") || !crate::index::test_mapping::is_test_path(name) {
-        return Vec::new();
+        return ChangedTests::default();
     }
+    // A deleted file has no tests.
     let Ok(content) = std::fs::read_to_string(repo_root.join(path)) else {
-        return Vec::new();
+        return ChangedTests::default();
     };
-    let functions = embedded::test_function_names(&content, name);
+    let Some((functions, mut left_out)) = embedded::test_function_names(&content, name) else {
+        return ChangedTests {
+            names: Vec::new(),
+            left_out: true,
+        };
+    };
+    let all = functions.len();
     let runnable: Vec<String> = match default_filter(repo_root) {
         DefaultFilter::None => functions,
         DefaultFilter::ExcludesSuffix(suffix) => functions
@@ -202,10 +222,13 @@ fn changed_test_names(path: &Path, repo_root: &Path) -> Vec<String> {
             .collect(),
         DefaultFilter::Unknown => Vec::new(),
     };
-    if runnable.is_empty() || !module_follows_file(name, Some(repo_root)) {
-        return runnable;
-    }
-    test_file_to_nextest_stem(name).into_iter().collect()
+    left_out |= runnable.len() < all;
+    let names = if runnable.is_empty() || !module_follows_file(name, Some(repo_root)) {
+        runnable
+    } else {
+        test_file_to_nextest_stem(name).into_iter().collect()
+    };
+    ChangedTests { names, left_out }
 }
 
 /// What the `default-filter` of nextest leaves out. nextest applies it on top
@@ -268,23 +291,6 @@ fn parse_default_filter(config: &str) -> DefaultFilter {
         Some(suffix) => DefaultFilter::ExcludesSuffix(suffix.to_string()),
         None => DefaultFilter::Unknown,
     }
-}
-
-/// Changed Rust test files whose tests the scoped command is not known to run,
-/// because they are ignored or outside the nextest `default-filter`.
-fn changed_tests_not_run(packet: &ImpactPacket, repo_root: &Path) -> Vec<String> {
-    packet
-        .changes
-        .iter()
-        .filter(|change| changed_test_names(&change.path, repo_root).is_empty())
-        .filter_map(|change| change.path.to_str())
-        .filter(|path| path.ends_with(".rs") && crate::index::test_mapping::is_test_path(path))
-        .filter(|path| {
-            std::fs::read_to_string(repo_root.join(path))
-                .is_ok_and(|content| embedded::has_test_functions(&content, path))
-        })
-        .map(str::to_string)
-        .collect()
 }
 
 /// False when the module of a Rust test file cannot be told from its path: the
@@ -1053,33 +1059,47 @@ pub(crate) fn build_fast_mapping_plan(
     repo_root: &Path,
     allow_full_fallback: bool,
 ) -> VerificationPlan {
-    let own_stems = changed_test_stems(packet, repo_root);
-    let only_tests_changed = !own_stems.is_empty()
-        && packet
-            .changes
-            .iter()
-            .filter(|change| embedded::is_source_path(&change.path))
-            .all(|change| {
-                !is_product_change(change)
-                    && !changed_test_names(&change.path, repo_root).is_empty()
-            });
-    let not_run = changed_tests_not_run(packet, repo_root);
+    let mut own_stems = Vec::new();
+    let mut not_run = Vec::new();
+    let mut only_test_files = true;
+    let mut every_test_file_runs = true;
+    for change in &packet.changes {
+        let tests = changed_tests(&change.path, repo_root);
+        if embedded::is_source_path(&change.path) {
+            only_test_files &= !is_product_change(change);
+            every_test_file_runs &= !tests.names.is_empty();
+        }
+        if tests.left_out {
+            not_run.push(change.path.to_string_lossy().replace('\\', "/"));
+        }
+        own_stems.extend(tests.names);
+    }
+    let cannot_run = |trigger: &str| {
+        MappingOutcome::CannotScope(if not_run.is_empty() {
+            trigger.to_string()
+        } else {
+            format!("{trigger}; {NOT_RUN}{}", not_run.join(", "))
+        })
+    };
     let outcome = match decision.0 {
         MappingOutcome::NoMapping { emb, .. }
-            if only_tests_changed && emb.needs_mapping.is_empty() =>
+            if only_test_files
+                && every_test_file_runs
+                && !own_stems.is_empty()
+                && emb.needs_mapping.is_empty() =>
         {
             let stems = emb.stems.clone();
             MappingOutcome::Scoped { stems, emb }
         }
-        MappingOutcome::NoMapping { trigger, .. } => {
-            MappingOutcome::CannotScope(if not_run.is_empty() {
-                trigger.to_string()
-            } else {
-                format!(
-                    "{trigger}; the quick check cannot run the changed tests in {}",
-                    not_run.join(", ")
-                )
-            })
+        MappingOutcome::NoMapping { trigger, .. } => cannot_run(trigger),
+        // A link of the test file leads to tests of other files.
+        MappingOutcome::Scoped { emb, .. }
+            if only_test_files
+                && own_stems.is_empty()
+                && !not_run.is_empty()
+                && emb.stems.is_empty() =>
+        {
+            cannot_run("no changed test can run in the fast scope")
         }
         other => other,
     };
@@ -1095,10 +1115,8 @@ pub(crate) fn build_fast_mapping_plan(
             if !not_run.is_empty()
                 && let Some(step) = plan.steps.last_mut()
             {
-                step.description.push_str(&format!(
-                    "; changed tests NOT run (ignored or outside the nextest default filter): {}",
-                    not_run.join(", ")
-                ));
+                step.description
+                    .push_str(&format!("; {NOT_RUN}{}", not_run.join(", ")));
             }
             plan
         }
