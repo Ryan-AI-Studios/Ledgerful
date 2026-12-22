@@ -705,7 +705,11 @@ fn send_loopback_request(
             )));
         }
         Err(ureq::Error::Transport(transport)) => {
-            if transport_io_kind(&transport).is_some_and(is_timeout_kind) || spent() {
+            // No connection within its own limit means that nothing listens.
+            let connect_failed = transport.kind() == ureq::ErrorKind::ConnectionFailed;
+            if !connect_failed
+                && (transport_io_kind(&transport).is_some_and(is_timeout_kind) || spent())
+            {
                 return Err(DraftSkip::TimedOut);
             }
             return Err(DraftSkip::ModelError(

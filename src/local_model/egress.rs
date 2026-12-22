@@ -963,12 +963,16 @@ pub(crate) fn authorize_loopback(url: &str) -> Result<AuthorizedLoopback, Loopba
     Ok(AuthorizedLoopback { _private: () })
 }
 
+/// Longest wait for a loopback connection. A local server that listens answers
+/// at once; Windows takes about 2 s to report that nothing listens.
+pub(crate) const LOOPBACK_CONNECT_LIMIT: Duration = Duration::from_millis(300);
+
 impl AuthorizedLoopback {
     /// Single-use agent bounded by one absolute deadline: static loopback
-    /// resolver, no redirects, no proxy, and `remaining` as both the connect
-    /// timeout (ureq's 30 s default connect timeout would otherwise override
-    /// the overall deadline for connect) and the overall timeout. For plain
-    /// http, ureq sets the socket write timeout from that deadline at connect
+    /// resolver, no redirects, no proxy, `remaining` as the overall timeout,
+    /// and at most [`LOOPBACK_CONNECT_LIMIT`] of it to connect (ureq's 30 s
+    /// default connect timeout would otherwise override the overall deadline
+    /// for connect). For plain http, ureq sets the socket write timeout from that deadline at connect
     /// and re-derives read timeouts from it for headers and body; callers keep
     /// the request small enough to fit the socket send buffer, so a peer that
     /// never reads cannot block the write.
@@ -977,7 +981,7 @@ impl AuthorizedLoopback {
             .resolver(loopback_resolver())
             .redirects(0)
             .try_proxy_from_env(false)
-            .timeout_connect(remaining)
+            .timeout_connect(remaining.min(LOOPBACK_CONNECT_LIMIT))
             .timeout(remaining)
             .build()
     }

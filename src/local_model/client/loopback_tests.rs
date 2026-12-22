@@ -150,6 +150,38 @@ fn complete_loopback_only_reaches_loopback_listener() {
     assert_eq!(probe.accepts(), 1, "one connection, no TCP precheck");
 }
 
+/// Windows reports a closed loopback port only after about 2 s, which is the
+/// whole budget of the commit hook.
+#[test]
+#[serial_test::serial(env)]
+fn complete_loopback_only_gives_up_soon_when_nothing_listens() {
+    let _flag = flag_unset();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    for host in ["127.0.0.1", "localhost"] {
+        let started = Instant::now();
+        let got = complete_loopback_only(
+            &config(&format!("http://{host}:{port}")),
+            &messages(),
+            &CompletionOptions::default(),
+            Duration::from_secs(10),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            got,
+            Err(DraftSkip::ModelError(
+                "local model not reachable".to_string()
+            )),
+            "{host}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "{host}: returned after {elapsed:?}"
+        );
+    }
+}
+
 #[test]
 #[serial_test::serial(env)]
 fn complete_loopback_only_no_network_zero_connections() {
@@ -273,7 +305,7 @@ fn complete_loopback_only_has_no_cloud_path() {
         ".resolver(loopback_resolver())",
         ".redirects(0)",
         ".try_proxy_from_env(false)",
-        ".timeout_connect(remaining)",
+        ".timeout_connect(remaining.min(LOOPBACK_CONNECT_LIMIT))",
         ".timeout(remaining)",
     ] {
         assert!(
