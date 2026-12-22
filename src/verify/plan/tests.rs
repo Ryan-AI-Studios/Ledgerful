@@ -803,6 +803,26 @@ fn a_test_in_a_changed_product_file_runs_before_the_index_knows_it() {
 }
 
 #[test]
+fn the_default_filter_is_the_one_of_the_selected_nextest_profile() {
+    use super::scoped::{DefaultFilter, parse_default_filter};
+    let config = "[profile.default]\ndefault-filter = 'not (test(/__slow$/))'\n\
+                  [profile.ci]\nretries = 1\n\
+                  [profile.slow]\ndefault-filter = 'test(/__slow$/)'\n\
+                  [profile.night]\ninherits = 'slow'\n";
+    let suffix = || DefaultFilter::ExcludesSuffix("__slow".to_string());
+    for (profile, expected) in [
+        ("", suffix()),
+        ("default", suffix()),
+        ("ci", suffix()),
+        ("slow", DefaultFilter::Unknown),
+        ("night", DefaultFilter::Unknown),
+    ] {
+        assert_eq!(parse_default_filter(config, profile), expected, "{profile}");
+    }
+    assert_eq!(parse_default_filter("", "ci"), DefaultFilter::None);
+}
+
+#[test]
 fn a_selection_that_does_not_fit_on_a_command_line_is_shortened_or_refused() {
     let tests = |name: &dyn Fn(usize) -> String| {
         (0..super::scoped::MAX_TEST_COMMAND_BYTES / 20)

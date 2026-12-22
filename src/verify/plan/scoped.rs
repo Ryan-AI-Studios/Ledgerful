@@ -248,7 +248,7 @@ fn changed_tests(path: &Path, repo_root: &Path) -> ChangedTests {
 /// What the `default-filter` of nextest leaves out. nextest applies it on top
 /// of the filter of the scoped command.
 #[derive(Debug, PartialEq, Eq)]
-enum DefaultFilter {
+pub(super) enum DefaultFilter {
     None,
     /// `not (test(/__slow$/))`
     ExcludesSuffix(String),
@@ -258,27 +258,35 @@ enum DefaultFilter {
 
 fn default_filter(repo_root: &Path) -> DefaultFilter {
     match std::fs::read_to_string(repo_root.join(".config/nextest.toml")) {
-        Ok(config) => parse_default_filter(&config),
+        Ok(config) => {
+            // The test command names no profile, so this variable selects it.
+            let profile = std::env::var("NEXTEST_PROFILE").unwrap_or_default();
+            parse_default_filter(&config, &profile)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => DefaultFilter::None,
         Err(_) => DefaultFilter::Unknown,
     }
 }
 
-fn parse_default_filter(config: &str) -> DefaultFilter {
+/// `profile` is the selected profile; empty for `default`, from which the others
+/// inherit.
+pub(super) fn parse_default_filter(config: &str, profile: &str) -> DefaultFilter {
     let Ok(config) = toml::from_str::<toml::Value>(config) else {
         return DefaultFilter::Unknown;
     };
-    let Some(profile) = config.get("profile").and_then(|p| p.get("default")) else {
-        return DefaultFilter::None;
+    let table = |name: &str| config.get("profile").and_then(|p| p.get(name));
+    let profiles: Vec<_> = [profile, "default"].into_iter().filter_map(table).collect();
+    let is_unclear = |profile: &&toml::Value| {
+        profile.get("inherits").is_some()
+            || profile
+                .get("overrides")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|all| all.iter().any(|o| o.get("default-filter").is_some()))
     };
-    let overridden = profile
-        .get("overrides")
-        .and_then(toml::Value::as_array)
-        .is_some_and(|overrides| overrides.iter().any(|o| o.get("default-filter").is_some()));
-    if overridden {
+    if profiles.iter().any(is_unclear) {
         return DefaultFilter::Unknown;
     }
-    let Some(filter) = profile.get("default-filter") else {
+    let Some(filter) = profiles.iter().find_map(|p| p.get("default-filter")) else {
         return DefaultFilter::None;
     };
     let compact: String = filter
