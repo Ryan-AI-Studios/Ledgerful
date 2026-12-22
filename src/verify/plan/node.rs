@@ -4,7 +4,8 @@
 //! project's `test` script is exactly `node --test`; it never reads any other
 //! file's content, never runs a package manager and never uses the test index.
 //! CI proves the planned commands and refusals, never node's execution. A
-//! project whose script is Vitest or Mocha has its own rules (0701, 0702).
+//! project whose script is Vitest, Mocha or Jest has its own rules (0700, 0701,
+//! 0702).
 
 use super::VerificationStep;
 use super::deno::{
@@ -23,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
+mod jest;
 mod mocha;
 
 const NODE_TEST_COMMAND: &str = "node --test";
@@ -436,14 +438,15 @@ pub(super) fn plan_fast_steps_for_host(
     let script = project.test.as_deref().map(str::trim);
     let vitest = script.is_some_and(|text| VITEST_SCRIPTS.contains(&text));
     let mocha = script == Some(MOCHA_SCRIPT);
-    if !vitest && !mocha && script != Some(NODE_TEST_COMMAND) {
+    let jest = script == Some(JEST_SCRIPT);
+    if !vitest && !mocha && !jest && script != Some(NODE_TEST_COMMAND) {
         return Err(format!(
-            "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change; {REMEDY}"
+            "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change; {REMEDY}"
         ));
     }
     if project.lifecycle {
         return Err(format!(
-            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip; {REMEDY}"
+            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest`, `mocha` or `jest` run would skip; {REMEDY}"
         ));
     }
     if vitest {
@@ -451,6 +454,9 @@ pub(super) fn plan_fast_steps_for_host(
     }
     if mocha {
         return mocha::plan_mocha_steps(packet, repo_root, host, cwd, mocha_options);
+    }
+    if jest {
+        return jest::plan_jest_steps(packet, repo_root, host, cwd);
     }
     let collected = collect(packet);
     if !collected.unowned.is_empty() {
@@ -574,6 +580,7 @@ pub(super) fn plan_fast_steps_for_host(
 }
 
 const MOCHA_SCRIPT: &str = "mocha";
+const JEST_SCRIPT: &str = "jest";
 const VITEST_SCRIPTS: [&str; 2] = ["vitest run", "vitest"];
 const MAX_RUNNER_FILES: usize = 4;
 const RELATED_STEP_TIMEOUT_SECS: u64 = 100;
@@ -593,6 +600,8 @@ struct RelatedRunner {
     /// How a refusal names the settings files that `is_config` takes.
     settings: &'static str,
     is_config: fn(&str) -> bool,
+    /// A settings file that is not a code file, such as `.babelrc`.
+    is_data_config: fn(&str) -> bool,
     /// A path the runner reads as a test by default, so nothing imports it.
     is_test: fn(&str) -> bool,
 }
@@ -601,6 +610,7 @@ static VITEST_RELATED: RelatedRunner = RelatedRunner {
     display: "Vitest",
     settings: "Vitest or Vite",
     is_config: is_vitest_config_name,
+    is_data_config: |_| false,
     is_test: is_default_test_name,
 };
 
@@ -637,6 +647,17 @@ fn is_related_excluded(norm: &str) -> bool {
             .any(|suffix| lower.ends_with(suffix))
 }
 
+fn is_data_config(norm: &str, runner: &RelatedRunner) -> bool {
+    let name = file_name(norm);
+    let folder = norm.strip_suffix(name).unwrap_or(norm);
+    (runner.is_data_config)(name)
+        && has_only_normal_components(norm)
+        && !norm.chars().any(char::is_control)
+        && !folder
+            .split('/')
+            .any(|segment| segment == "node_modules" || segment.starts_with('.'))
+}
+
 fn code_or_config(norm: String, runner: &RelatedRunner) -> RelatedPath {
     if is_related_excluded(&norm) {
         RelatedPath::Unowned(norm)
@@ -655,6 +676,8 @@ fn classify_related_path(path: &Path, runner: &RelatedRunner) -> RelatedPath {
         NodePath::Unowned(norm) => {
             if is_related_candidate(&norm) {
                 code_or_config(norm, runner)
+            } else if is_data_config(&norm, runner) {
+                RelatedPath::Config(norm)
             } else {
                 RelatedPath::Unowned(norm)
             }
@@ -680,6 +703,16 @@ struct CollectedRelated {
     configs: BTreeSet<String>,
     manifests: BTreeSet<String>,
     unowned: BTreeSet<String>,
+}
+
+/// A backslash is part of a file name outside Windows, and the shared
+/// normalisation would read it as a folder.
+fn backslash_name(path: &Path) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    let text = path.to_string_lossy();
+    text.contains('\\').then(|| text.into_owned())
 }
 
 fn collect_related(packet: &ImpactPacket, runner: &RelatedRunner) -> CollectedRelated {

@@ -3,8 +3,9 @@
 //! under `test/`. Selection reads names, never file content.
 
 use super::{
-    Host, NodePath, REMEDY, SCRIPT_EXTS, TEST_TIMEOUT_SECS, classify_path, directory_of, file_name,
-    folder_arg, folder_files, in_nested_package, join_dir, listed, script_stem,
+    Host, NodePath, REMEDY, SCRIPT_EXTS, TEST_TIMEOUT_SECS, backslash_name, classify_path,
+    directory_of, file_name, folder_arg, folder_files, in_nested_package, join_dir, listed,
+    script_stem,
 };
 use crate::impact::packet::ImpactPacket;
 use crate::verify::plan::VerificationStep;
@@ -47,16 +48,6 @@ impl CollectedMocha {
             .chain(self.sources.iter())
             .chain(self.unclear.iter())
     }
-}
-
-/// A backslash is part of a file name outside Windows, and the shared
-/// normalisation would read it as a folder.
-fn backslash_name(path: &Path) -> Option<String> {
-    if cfg!(windows) {
-        return None;
-    }
-    let text = path.to_string_lossy();
-    text.contains('\\').then(|| text.into_owned())
 }
 
 /// New paths select tests; an old path (rename source) is only checked for
