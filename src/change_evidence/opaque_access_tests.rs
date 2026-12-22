@@ -375,11 +375,11 @@ fn forbid_target(path: &str) {
 
 fn touched_fs_path(path: &str) -> bool {
     access_probe::fs_calls().iter().any(|call| {
-        call.path == path
-            || call
-                .path
-                .strip_prefix(path)
-                .is_some_and(|tail| tail.starts_with('/'))
+        // Windows finds a file by any case of its name.
+        let called = call.path.to_ascii_lowercase();
+        called
+            .strip_prefix(&path.to_ascii_lowercase())
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
     })
 }
 
@@ -410,37 +410,6 @@ fn assert_opaque_fs_calls(opaque_paths: &[&str]) {
             call.path
         );
     }
-}
-
-fn assert_only_observe_opaque_calls(path: &str) {
-    let mut observed = 0;
-    for call in access_probe::fs_calls() {
-        if call.path == path
-            || call
-                .path
-                .strip_prefix(path)
-                .is_some_and(|tail| tail.starts_with('/'))
-        {
-            assert_eq!(
-                call.path, path,
-                "descended into opaque policy path {}",
-                call.path
-            );
-            assert_eq!(
-                call.op,
-                FsOp::ObserveOpaque,
-                "unexpected {:?} on opaque policy path {}",
-                call.op,
-                call.path
-            );
-            assert!(call.allowed);
-            observed += 1;
-        }
-    }
-    assert!(
-        observed >= 1,
-        "expected an opaque observation of policy path {path}"
-    );
 }
 
 struct SpecialFixture {
@@ -1001,6 +970,12 @@ fn build_policy_fixture(outer: &tempfile::TempDir, file_path: &str) -> PolicyFix
         .expect("write policy tracked file");
     stage_entry(&root, "120000", &link_text, file_path);
     stage_entry(&root, "100644", &tracked, "tracked.txt");
+    if file_path.starts_with("vendor/") {
+        // An ordinary root rule ignores the folder that holds the opaque file.
+        let rules = store_blob(&root, b"vendor/\n");
+        std::fs::write(root.join(".gitignore"), b"vendor/\n").expect("write ordinary rules");
+        stage_entry(&root, "100644", &rules, ".gitignore");
+    }
     let tree_text = git_text(&root, &["write-tree"]);
     let tree = exact_oid(tree_text.as_bytes()).expect("policy tree oid");
     let head_text = store_commit(&root, &tree_text, None, "policy fixture");
@@ -1021,7 +996,17 @@ fn baseline_discovery_and_inventory_refuse_opaque_policy_inputs_without_reading_
         entries: 4_096,
         directories: 4_096,
     };
-    for file_path in [".gitignore", ".ignore", "sub/.gitignore"] {
+    for file_path in [
+        ".gitignore",
+        ".ignore",
+        ".gitattributes",
+        "sub/.gitignore",
+        "sub/.gitattributes",
+        ".GITATTRIBUTES",
+        "sub/.GitIgnore",
+        "vendor/.gitignore",
+        "vendor/.gitattributes",
+    ] {
         let outer = tempfile::tempdir().expect("create policy fixture tempdir");
         let fixture = build_policy_fixture(&outer, file_path);
         let layout = layout_for(&fixture.root);
@@ -1085,69 +1070,6 @@ fn baseline_discovery_and_inventory_refuse_opaque_policy_inputs_without_reading_
             !touched_fs_path(file_path),
             "inventory touched opaque policy path {file_path}"
         );
-        assert!(
-            access_probe::violations().is_empty(),
-            "{file_path}: {:?}",
-            access_probe::violations()
-        );
-        drop(observation);
-        drop(probe);
-    }
-
-    for file_path in [".gitattributes", "sub/.gitattributes"] {
-        let outer = tempfile::tempdir().expect("create attributes fixture tempdir");
-        let fixture = build_policy_fixture(&outer, file_path);
-        let layout = layout_for(&fixture.root);
-        let snapshot = empty_snapshot(&fixture.head.to_string());
-        let interrupted = AtomicBool::new(false);
-        let memory = MemoryBudget::new(4 * 1024 * 1024);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let probe = access_probe::arm();
-        forbid_opaque(file_path);
-        forbid_target(&fixture.target);
-        access_probe::forbid_object(fixture.link_blob);
-        let mut observation = Observation::open_scoped(
-            &layout,
-            StateDirOrigin::RepositoryLocal,
-            deadline,
-            &interrupted,
-            4 * 1024 * 1024,
-            64 * 1024 * 1024,
-            &memory,
-        )
-        .expect("open attributes fixture observation");
-        let entries = observation
-            .test_opaque_entries_for_tree(fixture.tree)
-            .expect("attributes opaque entries");
-        assert_eq!(
-            entries.exact_kind(file_path.as_bytes()),
-            Some(OpaqueKind::Link)
-        );
-        let symlinks = observation
-            .observe_local_git_config()
-            .expect("local git config")
-            .symlinks;
-        let opaque = OpaqueDiscovery {
-            entries: &entries,
-            symlinks,
-        };
-        access_probe::reset();
-        let discovery = observation
-            .test_observe_discovery(&snapshot, &layout, Some(&opaque))
-            .expect("discovery admits opaque attributes as an opaque entry");
-        assert_eq!(discovery.membership.require_exact(), Ok(0));
-        assert_only_observe_opaque_calls(file_path);
-        assert!(
-            access_probe::violations().is_empty(),
-            "{file_path}: {:?}",
-            access_probe::violations()
-        );
-        access_probe::reset();
-        let inventory = observation
-            .observe_worktree_inventory(fixture.tree, limits)
-            .expect("inventory admits opaque attributes as an opaque entry");
-        assert_eq!(inventory.untracked_files, 0);
-        assert_only_observe_opaque_calls(file_path);
         assert!(
             access_probe::violations().is_empty(),
             "{file_path}: {:?}",

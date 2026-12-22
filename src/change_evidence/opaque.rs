@@ -91,11 +91,15 @@ pub(crate) fn validate_opaque_path(path: &[u8]) -> TreeIndexResult<()> {
     Ok(())
 }
 
+/// Names a file that decides policy. Case is ignored, because a lookup of
+/// `.gitattributes` finds `.GITATTRIBUTES` on a case-insensitive filesystem.
 pub(crate) fn is_policy_config_path(path: &[u8]) -> bool {
-    path == b".ledgerful/config.toml"
-        || path
-            .split(|byte| *byte == b'/')
-            .any(|name| matches!(name, b".ignore" | b".gitignore" | b".gitattributes"))
+    path.eq_ignore_ascii_case(b".ledgerful/config.toml")
+        || path.split(|byte| *byte == b'/').any(|name| {
+            [b".ignore".as_slice(), b".gitignore", b".gitattributes"]
+                .iter()
+                .any(|policy| name.eq_ignore_ascii_case(policy))
+        })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -186,6 +190,12 @@ impl OpaqueEntries {
         &self.entries
     }
 
+    pub(crate) fn has_policy_input(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| is_policy_config_path(&entry.path))
+    }
+
     pub(crate) fn exact_entry(&self, path: &[u8]) -> Option<&OpaqueEntry> {
         self.entries
             .binary_search_by(|entry| entry.path.as_slice().cmp(path))
@@ -193,12 +203,9 @@ impl OpaqueEntries {
             .map(|index| &self.entries[index])
     }
 
+    #[cfg(test)]
     pub(crate) fn exact_kind(&self, path: &[u8]) -> Option<OpaqueKind> {
         self.exact_entry(path).map(OpaqueEntry::kind)
-    }
-
-    pub(crate) fn contains(&self, path: &[u8]) -> bool {
-        self.exact_kind(path).is_some()
     }
 
     pub(crate) fn has_descendant(&self, directory: &[u8]) -> bool {
@@ -311,7 +318,6 @@ mod tests {
         );
         assert_eq!(ordered.len(), 2);
         assert!(!ordered.is_empty());
-        assert!(ordered.contains(b"links/a"));
         assert_eq!(ordered.exact_kind(b"links/a"), Some(OpaqueKind::Link));
         assert_eq!(ordered.exact_kind(b"modules/b"), Some(OpaqueKind::Gitlink));
         assert_eq!(ordered.exact_kind(b"missing"), None);

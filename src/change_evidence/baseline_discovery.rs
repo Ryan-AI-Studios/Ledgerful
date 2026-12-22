@@ -377,12 +377,6 @@ impl<'a, 'observation, 'opaque> DiscoveryWalk<'a, 'observation, 'opaque> {
             if row.name.as_ref().eq_ignore_ascii_case(filename.as_bytes()) {
                 let mut storage = [0_u8; MAX_RELATIVE_BYTES];
                 let path = join(dir, filename, &mut storage, self.work)?;
-                if self
-                    .opaque
-                    .is_some_and(|opaque| opaque.entries.contains(path.as_bytes()))
-                {
-                    return Err("opaque-policy-input");
-                }
                 if row.name.as_ref() != filename.as_bytes() || row.kind != EntryKind::File {
                     return Err("discovery-policy-path-unqualified");
                 }
@@ -559,6 +553,11 @@ fn sample<'a>(
     proposal: Option<ProposalDiscoveryBudget<'a>>,
     opaque: Option<OpaqueDiscovery<'_>>,
 ) -> Result<DiscoverySample<'a>> {
+    // Refuse before the first filesystem call, also for a policy file below an
+    // ignored folder.
+    if opaque.is_some_and(|opaque| opaque.entries.has_policy_input()) {
+        return Err("opaque-policy-input");
+    }
     let env = root.observe_default_policy_environment(
         #[cfg(target_os = "linux")]
         layout_root,
@@ -577,9 +576,6 @@ fn sample<'a>(
     } else {
         CONFIG_BYTES
     };
-    if opaque.is_some_and(|opaque| opaque.entries.contains(CONFIG_PATH.as_bytes())) {
-        return Err("opaque-policy-input");
-    }
     let config_identity = if proposal.is_some() {
         Some(root.observe_entry(CONFIG_PATH, false, io).map_err(native)?)
     } else {

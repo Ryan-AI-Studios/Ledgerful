@@ -7,7 +7,7 @@ use super::contained::{
 use super::directory_rows::{DirectoryRows, OwnedDirectoryRow};
 use super::git::{optional, read_error};
 use super::inventory_transcript::{InventoryTranscript, RowRole};
-use super::opaque::OpaqueKind;
+use super::opaque::{OpaqueKind, is_policy_config_path};
 use super::pack::Work;
 use super::root_ignore::MAX_IGNORE_FILE_BYTES;
 use super::root_ignore_matcher::RootIgnoreMatcher;
@@ -137,7 +137,7 @@ impl<'a> InventoryRead<'_, 'a> {
             }
             cursor += 1;
         }
-        self.confirm_directories(&directories, &mut child_path, tracked)?;
+        self.confirm_directories(&directories, &mut child_path)?;
         for (name, identity) in METADATA_DIRECTORIES.into_iter().zip(metadata) {
             if self.observe_entry(name, true)? != identity {
                 return Err(InventoryError::Changed);
@@ -165,7 +165,7 @@ impl<'a> InventoryRead<'_, 'a> {
             let raw = if visit.pruned {
                 None
             } else {
-                self.read_rules(visit.path, child_path, visit.tracked)?
+                self.read_rules(visit.path, child_path)?
             };
             if self.observe_entry(visit.path, true)? != identity {
                 return Err(InventoryError::Changed);
@@ -214,7 +214,11 @@ impl<'a> InventoryRead<'_, 'a> {
                 row.name.as_ref(),
                 child_path,
             )?;
-            if let Some(kind) = visit.tracked.opaque_kind(child.as_bytes()) {
+            if let Some(kind) = visit
+                .tracked
+                .opaque_kind(child.as_bytes(), self.work)
+                .map_err(reason)?
+            {
                 if METADATA_DIRECTORIES
                     .iter()
                     .any(|name| name.as_bytes().eq_ignore_ascii_case(row.name.as_ref()))
@@ -429,12 +433,8 @@ impl<'a> InventoryRead<'_, 'a> {
         &mut self,
         directory: &str,
         path_store: &mut [u8; MAX_RELATIVE_BYTES],
-        tracked: &TreeIndexWalk<'_>,
     ) -> InventoryResult<Option<(ReservedBytes<'a>, Identity)>> {
         let path = joined(self.work, directory.as_bytes(), IGNORE_NAME, path_store)?;
-        if tracked.opaque_kind(path.as_bytes()).is_some() {
-            return Err(InventoryError::Unsupported("opaque-policy-input"));
-        }
         let raw = {
             let _lookup = self.work.reserve_lookup(path.len()).map_err(reason)?;
             optional(self.root, path, MAX_IGNORE_FILE_BYTES, self.io, self.work).map_err(reason)?
@@ -450,7 +450,6 @@ impl<'a> InventoryRead<'_, 'a> {
         &mut self,
         directories: &[Directory<'a>],
         path_store: &mut [u8; MAX_RELATIVE_BYTES],
-        tracked: &TreeIndexWalk<'_>,
     ) -> InventoryResult<()> {
         for frame in &directories[1..] {
             let path =
@@ -460,7 +459,7 @@ impl<'a> InventoryRead<'_, 'a> {
                 return Err(InventoryError::Changed);
             }
             if !frame.pruned {
-                let current = self.read_rules(path, path_store, tracked)?;
+                let current = self.read_rules(path, path_store)?;
                 let original = frame
                     .rules
                     .as_ref()
@@ -595,9 +594,6 @@ pub(super) fn reason(reason: &'static str) -> InventoryError {
 }
 
 pub(super) fn policy_input_opaque(walk: &TreeIndexWalk<'_>) -> bool {
-    walk.opaque_entries().any(|(path, _, _)| {
-        path.rsplit(|byte| *byte == b'/')
-            .next()
-            .is_some_and(|name| name == b".ignore" || name == b".gitignore")
-    })
+    walk.opaque_entries()
+        .any(|(path, _, _)| is_policy_config_path(path))
 }

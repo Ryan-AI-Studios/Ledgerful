@@ -163,20 +163,36 @@ impl<'a> TreeIndexWalk<'a> {
         })
     }
 
-    pub(super) fn opaque_kind(&self, path: &[u8]) -> Option<OpaqueKind> {
-        self.entries
-            .iter()
-            .find(|entry| entry.path.as_ref() == path)
-            .and_then(|entry| entry.class.opaque_kind())
+    /// A tree without opaque entries answers at once and charges nothing.
+    pub(super) fn opaque_kind(
+        &self,
+        path: &[u8],
+        work: &mut Work<'a>,
+    ) -> TreeIndexResult<Option<OpaqueKind>> {
+        if !self.has_opaque() {
+            return Ok(None);
+        }
+        let Ok(index) = self.find_path(path, work)? else {
+            return Ok(None);
+        };
+        let entry = &self.entries[self.by_path[index]];
+        work.charge(path.len())?;
+        Ok(if entry.path.as_ref() == path {
+            entry.class.opaque_kind()
+        } else {
+            None
+        })
     }
 
     pub(super) fn has_opaque_descendant(&self, directory: &[u8]) -> bool {
-        self.entries.iter().any(|entry| {
-            let path: &[u8] = entry.path.as_ref();
-            entry.class.is_opaque()
-                && (directory.is_empty()
-                    || (path.starts_with(directory) && path.get(directory.len()) == Some(&b'/')))
-        })
+        self.has_opaque()
+            && self.entries.iter().any(|entry| {
+                let path: &[u8] = entry.path.as_ref();
+                entry.class.is_opaque()
+                    && (directory.is_empty()
+                        || (path.starts_with(directory)
+                            && path.get(directory.len()) == Some(&b'/')))
+            })
     }
 
     pub(super) fn directory_count(&self) -> usize {
@@ -737,8 +753,15 @@ mod tests {
         assert_eq!(walk.tracked_files().count(), 1);
         assert_eq!(walk.files_in_path_order(&mut work).unwrap().count(), 1);
         assert!(walk.exact_file(b"link", &mut work).unwrap().is_none());
-        assert_eq!(walk.opaque_kind(b"link"), Some(OpaqueKind::Link));
-        assert_eq!(walk.opaque_kind(b"module"), Some(OpaqueKind::Gitlink));
+        for (path, kind) in [
+            (b"link".as_slice(), Some(OpaqueKind::Link)),
+            (b"module", Some(OpaqueKind::Gitlink)),
+            (b"file", None),
+            (b"LINK", None),
+            (b"missing", None),
+        ] {
+            assert_eq!(walk.opaque_kind(path, &mut work), Ok(kind));
+        }
         assert!(walk.has_opaque_descendant(b""));
         let entries: Vec<_> = walk
             .diff_entries_in_path_order(&mut work)
