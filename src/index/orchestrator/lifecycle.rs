@@ -727,6 +727,7 @@ fn clear_pinned_inner(
                 .into_diagnostic()?;
         }
     }
+    row_helpers::forget_call_graph_build(&tx)?;
 
     // The retained records: exactly the live history-referenced ones.
     let retained: Vec<(i64, String)> = {

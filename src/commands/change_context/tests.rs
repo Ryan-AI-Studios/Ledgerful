@@ -2124,4 +2124,27 @@ fn build_says_when_callers_of_a_new_function_are_unknown() {
         "{:?}",
         packet.next_actions
     );
+
+    // Indexing the changed file again, as after a commit, builds no graph.
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn first() {\n    second();\n}\n\npub fn second() {}\n",
+    )
+    .unwrap();
+    indexer.incremental_index().unwrap();
+    let packet = build_change_context(
+        &ChangeContextOpts::default(),
+        &layout,
+        indexer.storage(),
+        &Config::default(),
+    )
+    .unwrap();
+    assert!(
+        packet
+            .next_actions
+            .iter()
+            .any(|action| action == "ledgerful index --analyze-graph"),
+        "{:?}",
+        packet.next_actions
+    );
 }

@@ -12,7 +12,8 @@ use miette::{IntoDiagnostic, Result};
 use std::path::PathBuf;
 
 /// Set in `index_metadata` once a call graph was built, so that a project without
-/// a single call is not told to build it again.
+/// a single call is not told to build it again. Indexing a file again removes it,
+/// because that drops the edges of the file and does not build new ones.
 pub(crate) const CALL_GRAPH_BUILT_KEY: &str = "call_graph_built";
 
 pub fn build_call_graph(
