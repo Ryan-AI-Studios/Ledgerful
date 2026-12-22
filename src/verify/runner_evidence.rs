@@ -2031,7 +2031,8 @@ mod tests {
 
     #[test]
     fn runner_evidence_vitest_counts_parse_table() {
-        let token = "0123456789abcdef0123456789abcdef";
+        let counting = "0123456789abcdef0123456789abcdef";
+        let token = counting;
         let expect = expectation(token, "5.1.2");
         let receipt_bytes = good(token, "5.1.2").into_bytes();
         let receipt = FileRead::Bytes(receipt_bytes);
@@ -3642,7 +3643,8 @@ mod tests {
             import_lines,
             vec!["import fs from 'node:fs';", "import url from 'node:url';"]
         );
-        let token = "0123456789abcdef0123456789abcdef";
+        let counting = "0123456789abcdef0123456789abcdef";
+        let token = counting;
         let expect = expectation(token, "5.1.2");
         let body = good(token, "5.1.2");
         assert_eq!(vitest_receipt_check(body.as_bytes(), &expect), Ok(()));
