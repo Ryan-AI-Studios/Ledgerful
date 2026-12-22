@@ -81,8 +81,13 @@ impl CouplingProvider {
             debug!(
                 "structural_edges empty/missing; test_coverage may still be set; no blast edges"
             );
-            // Honesty-only blast when seeds were expected but graph is absent.
-            if !seeds.is_empty() || !test_hints.is_empty() {
+            // Honesty-only blast when seeds were expected but graph is absent. A
+            // symbol that is not indexed yet binds no seed; its callers are unknown too.
+            let has_changed_symbols = packet
+                .changes
+                .iter()
+                .any(|change| change.symbols.as_ref().is_some_and(|s| !s.is_empty()));
+            if has_changed_symbols || !seeds.is_empty() || !test_hints.is_empty() {
                 let blast = crate::impact::packet::BlastRadius {
                     depth_requested: context.config.impact.blast_depth.max(1),
                     depth_applied: context.config.impact.blast_depth.max(1),
@@ -593,6 +598,35 @@ mod tests {
                 metadata: std::collections::BTreeMap::new(),
             }]),
             ..ChangedFile::default()
+        }
+    }
+
+    #[test]
+    fn blast_honesty_without_a_call_graph_covers_symbols_not_indexed_yet() {
+        let storage = storage_with_edge(false);
+        let config = crate::config::model::Config::default();
+        let context = context_for(&storage, &config);
+        let without_symbols = ChangedFile {
+            path: PathBuf::from("docs/guide.md"),
+            status: "Modified".to_string(),
+            symbols: Some(Vec::new()),
+            ..ChangedFile::default()
+        };
+        for (change, notes) in [
+            (
+                changed_symbol("src/new.rs", "ghost", Some("crate::ghost"), None),
+                Some(vec![NO_CALL_GRAPH_NOTE.to_string()]),
+            ),
+            (without_symbols, None),
+        ] {
+            let mut packet = ImpactPacket {
+                changes: vec![change],
+                ..Default::default()
+            };
+            CouplingProvider
+                .enrich_structural_with(&context, &mut packet, &BlastAugment::silent())
+                .unwrap();
+            assert_eq!(packet.blast_radius.map(|blast| blast.honesty_notes), notes);
         }
     }
 

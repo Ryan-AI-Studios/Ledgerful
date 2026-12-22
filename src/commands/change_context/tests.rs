@@ -2039,3 +2039,59 @@ fn change_context_says_when_callers_are_unknown() {
         );
     }
 }
+
+/// The whole packet, for a new function that the index does not know yet.
+#[test]
+fn build_says_when_callers_of_a_new_function_are_unknown() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let root = camino::Utf8Path::from_path(dir).unwrap();
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}");
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "t@t.com"]);
+    git(&["config", "user.name", "T"]);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn first() {}\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "init"]);
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn first() {}\n\npub fn second() {}\n",
+    )
+    .unwrap();
+
+    let layout = Layout::new(root);
+    layout.ensure_state_dir().unwrap();
+    let storage =
+        StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path()).unwrap();
+    let packet = build_change_context(
+        &ChangeContextOpts::default(),
+        &layout,
+        &storage,
+        &Config::default(),
+    )
+    .unwrap();
+    assert_eq!(packet.status, "ready");
+    assert!(
+        packet
+            .summary
+            .ends_with(" Callers are unknown: the index has no call graph."),
+        "{}",
+        packet.summary
+    );
+    assert!(
+        packet
+            .next_actions
+            .iter()
+            .any(|action| action == "ledgerful index --analyze-graph"),
+        "{:?}",
+        packet.next_actions
+    );
+}
