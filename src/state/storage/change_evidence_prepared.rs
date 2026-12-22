@@ -104,11 +104,16 @@ impl PreparedGit {
                 omitted: 0,
                 files: rows,
             },
-            ChangedFileCompleteness::Partial { paths_omitted, .. } => Self::Partial {
+            ChangedFileCompleteness::Partial {
+                paths_omitted,
+                entries_omitted,
+                ..
+            } => Self::Partial {
                 files: rows,
                 total: files.total,
                 omitted: files.omitted,
-                reason_code: paths_omitted.then_some(GitPartialReason::UnsupportedTreePath),
+                reason_code: (paths_omitted || entries_omitted)
+                    .then_some(GitPartialReason::UnsupportedTreePath),
             },
         };
         sample.check()?;

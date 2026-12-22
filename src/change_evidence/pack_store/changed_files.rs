@@ -1,8 +1,9 @@
 //! Exact path changes between two admitted immutable Git trees.
 use super::super::contained::ReadBudget;
-use super::super::git::read_loose;
+use super::super::git::{TreeDecodePolicy, read_loose};
+use super::super::opaque::is_policy_config_path;
 use super::super::tree_index::{
-    TreeFile, TreeIndexWalk, TreePaths, copy_path, diff_path_cmp, is_evidence_path,
+    OrderedEntry, TreeFile, TreeIndexWalk, TreePaths, copy_path, diff_path_cmp, is_evidence_path,
 };
 use super::{MAX_TRACKED_BLOB_BYTES, Observation, PackResult, Reservation, ReservedBytes, Work};
 use gix::{ObjectId, objs::Kind};
@@ -76,12 +77,13 @@ fn projectable_path(path: &[u8]) -> bool {
     std::str::from_utf8(path).is_ok_and(is_evidence_path)
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ChangedFileCompleteness {
     Complete,
     Partial {
         projection_limited: bool,
         paths_omitted: bool,
+        entries_omitted: bool,
         rewrites_unresolved: bool,
     },
 }
@@ -92,7 +94,25 @@ pub(crate) struct ChangedFiles<'a> {
     pub(crate) total: Option<usize>,
     pub(crate) omitted: Option<usize>,
     pub(super) head_has_unsupported_checkout_path: bool,
+    pub(super) parent_has_special_entries: bool,
+    pub(super) head_has_special_entries: bool,
+    pub(super) has_ambiguous_special_entries: bool,
+    pub(super) has_opaque_policy_input: bool,
     _table: Reservation<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct SpecialEntryFlags {
+    parent: bool,
+    head: bool,
+    ambiguous: bool,
+    policy_input: bool,
+}
+
+fn walk_has_opaque_policy_input(walk: &TreeIndexWalk<'_>) -> bool {
+    walk.opaque_entries()
+        .any(|(path, _, _)| is_policy_config_path(path))
+        || walk.has_opaque_descendant(b".ledgerful")
 }
 
 impl<'a> ChangedFiles<'a> {
@@ -160,15 +180,30 @@ impl<'a> Observation<'a> {
         )?;
         let old = checked(
             ChangedFileInput::ParentTree,
-            self.walk_verified_tree(pair.parent_tree, TreePaths::ChangedFiles),
+            self.walk_verified_tree(
+                pair.parent_tree,
+                TreePaths::ChangedFiles,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            ),
         )?;
         let new = checked(
             ChangedFileInput::HeadTree,
-            self.walk_verified_tree(pair.head_tree, TreePaths::ChangedFiles),
+            self.walk_verified_tree(
+                pair.head_tree,
+                TreePaths::ChangedFiles,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            ),
         )?;
-        let (mut changes, _table) =
-            work_result(reserve_table(old.files() + new.files(), &mut self.work))?;
-        let rewrites_unresolved = work_result(collect(&old, &new, &mut changes, &mut self.work))?;
+        let special_flags = SpecialEntryFlags {
+            parent: old.has_opaque(),
+            head: new.has_opaque(),
+            ambiguous: old.has_ambiguous_special_entries() || new.has_ambiguous_special_entries(),
+            policy_input: walk_has_opaque_policy_input(&old) || walk_has_opaque_policy_input(&new),
+        };
+        let capacity = work_result(old.files().checked_add(new.files()).ok_or("aggregate-cap"))?;
+        let (mut changes, _table) = work_result(reserve_table(capacity, &mut self.work))?;
+        let (skipped, rewrites_unresolved) =
+            work_result(collect(&old, &new, &mut changes, &mut self.work))?;
         work_result(self.work.charge(changes.len()))?;
         let mut measurement = Measurement::new(measure_stats, limits.rows.min(MAX_ROWS));
         let mut gate = ProjectionGate::new(limits);
@@ -189,7 +224,9 @@ impl<'a> Observation<'a> {
         let mut files = work_result(project(
             &changes,
             rewrites_unresolved,
+            skipped,
             new.has_unsupported_checkout_path(),
+            special_flags,
             limits,
             &mut self.work,
         ))?;
@@ -534,44 +571,85 @@ fn reserve_table<'a, T>(
     Ok((rows, held))
 }
 
+fn add_skipped(skipped: &mut usize) -> PackResult<()> {
+    *skipped = skipped.checked_add(1).ok_or("aggregate-cap")?;
+    Ok(())
+}
+
 fn collect<'a, 'tree>(
     old: &'tree TreeIndexWalk<'a>,
     new: &'tree TreeIndexWalk<'a>,
     changes: &mut Vec<Option<Change<'tree>>>,
     work: &mut Work<'a>,
-) -> PackResult<bool> {
-    let mut left = old.files_in_path_order(work)?.peekable();
-    let mut right = new.files_in_path_order(work)?.peekable();
+) -> PackResult<(usize, bool)> {
+    let mut left = old.diff_entries_in_path_order(work)?.peekable();
+    let mut right = new.diff_entries_in_path_order(work)?.peekable();
+    let mut skipped = 0usize;
     loop {
         work.charge(1)?;
         let order = match (left.peek(), right.peek()) {
             (Some(a), Some(b)) => {
-                work.charge(2 * (a.path.len().min(b.path.len()) + 1))?;
-                diff_path_cmp(a.path, b.path)
+                let a_path: &[u8] = match a {
+                    OrderedEntry::File(file) => file.path,
+                    OrderedEntry::Opaque { path, .. } => path,
+                };
+                let b_path: &[u8] = match b {
+                    OrderedEntry::File(file) => file.path,
+                    OrderedEntry::Opaque { path, .. } => path,
+                };
+                work.charge(2 * (a_path.len().min(b_path.len()) + 1))?;
+                diff_path_cmp(a_path, b_path)
             }
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => break,
         };
-        let change = match order {
-            Ordering::Less => left.next().map(Change::Deleted),
-            Ordering::Greater => right.next().map(Change::Added),
-            Ordering::Equal => left.next().zip(right.next()).and_then(|(a, b)| {
-                (a.id != b.id || a.executable != b.executable).then_some(Change::Modified(a, b))
-            }),
-        };
-        if let Some(change) = change {
-            changes.push(Some(change));
+        match order {
+            Ordering::Less => match left.next() {
+                Some(OrderedEntry::File(file)) => changes.push(Some(Change::Deleted(file))),
+                Some(OrderedEntry::Opaque { .. }) => add_skipped(&mut skipped)?,
+                None => {}
+            },
+            Ordering::Greater => match right.next() {
+                Some(OrderedEntry::File(file)) => changes.push(Some(Change::Added(file))),
+                Some(OrderedEntry::Opaque { .. }) => add_skipped(&mut skipped)?,
+                None => {}
+            },
+            Ordering::Equal => {
+                if let Some((left_entry, right_entry)) = left.next().zip(right.next()) {
+                    match (left_entry, right_entry) {
+                        (OrderedEntry::File(a), OrderedEntry::File(b)) => {
+                            if a.id != b.id || a.executable != b.executable {
+                                changes.push(Some(Change::Modified(a, b)));
+                            }
+                        }
+                        (
+                            OrderedEntry::Opaque {
+                                kind: left_kind,
+                                id: left_id,
+                                ..
+                            },
+                            OrderedEntry::Opaque {
+                                kind: right_kind,
+                                id: right_id,
+                                ..
+                            },
+                        ) if left_kind == right_kind && left_id == right_id => {}
+                        _ => add_skipped(&mut skipped)?,
+                    }
+                }
+            }
         }
     }
     match_exact_rewrites(old, new, changes, work)?;
     work.charge(2 * changes.len())?;
-    Ok(changes
+    let rewrites_unresolved = changes
         .iter()
         .any(|change| matches!(change, Some(Change::Added(_))))
         && changes
             .iter()
-            .any(|change| matches!(change, Some(Change::Deleted(_)))))
+            .any(|change| matches!(change, Some(Change::Deleted(_))));
+    Ok((skipped, rewrites_unresolved))
 }
 
 fn match_exact_rewrites<'a, 'tree>(
@@ -693,12 +771,15 @@ impl ProjectionGate {
 fn project<'a>(
     changes: &[Option<Change<'_>>],
     rewrites_unresolved: bool,
+    skipped: usize,
     head_has_unsupported_checkout_path: bool,
+    special_flags: SpecialEntryFlags,
     limits: ChangedFileLimits,
     work: &mut Work<'a>,
 ) -> PackResult<ChangedFiles<'a>> {
     work.charge(2 * changes.len())?;
     let count = changes.iter().flatten().count();
+    let total_count = count.checked_add(skipped).ok_or("aggregate-cap")?;
     let row_limit = limits.rows.min(MAX_ROWS).min(count);
     let mut gate = ProjectionGate::new(limits);
     let (mut files, table) = reserve_table(row_limit, work)?;
@@ -728,19 +809,28 @@ fn project<'a>(
         });
     }
     let projection_limited = gate.is_limited();
-    let completeness = if projection_limited || paths_omitted || rewrites_unresolved {
-        ChangedFileCompleteness::Partial {
-            projection_limited,
-            paths_omitted,
-            rewrites_unresolved,
-        }
-    } else {
-        ChangedFileCompleteness::Complete
-    };
+    let entries_omitted = skipped > 0;
+    let completeness =
+        if projection_limited || paths_omitted || entries_omitted || rewrites_unresolved {
+            ChangedFileCompleteness::Partial {
+                projection_limited,
+                paths_omitted,
+                entries_omitted,
+                rewrites_unresolved,
+            }
+        } else {
+            ChangedFileCompleteness::Complete
+        };
     let (total, omitted) = if rewrites_unresolved {
         (None, None)
     } else {
-        (Some(count), Some(count - files.len()))
+        let omitted = total_count
+            .checked_sub(files.len())
+            .ok_or("aggregate-cap")?;
+        if files.len().checked_add(omitted) != Some(total_count) {
+            return Err("aggregate-cap");
+        }
+        (Some(total_count), Some(omitted))
     };
     work.charge(0)?;
     Ok(ChangedFiles {
@@ -749,6 +839,10 @@ fn project<'a>(
         total,
         omitted,
         head_has_unsupported_checkout_path,
+        parent_has_special_entries: special_flags.parent,
+        head_has_special_entries: special_flags.head,
+        has_ambiguous_special_entries: special_flags.ambiguous,
+        has_opaque_policy_input: special_flags.policy_input,
         _table: table,
     })
 }

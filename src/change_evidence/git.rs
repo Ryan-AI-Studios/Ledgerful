@@ -1,6 +1,7 @@
 //! Read exact refs and loose objects from the retained checkout.
 use super::buffer::{Reservation, ReservedBytes};
 use super::contained::{ContainedRoot, ReadBudget, ReadError};
+use super::opaque::safe_opaque_component;
 use super::pack::{Work, verify_hash};
 use gix::ObjectId;
 use gix::bstr::ByteSlice;
@@ -9,6 +10,11 @@ use gix::objs::{CommitRefIter, Kind, TreeRefIter, commit::ref_iter::Token, tree:
 use gix::zlib::{Decompress, FlushDecompress, Status};
 
 type GitResult<T> = Result<T, &'static str>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TreeDecodePolicy {
+    OrdinaryOnly,
+    OrdinaryAndSpecial,
+}
 pub(super) const MAX_COMMIT_BYTES: usize = 16 * 1024;
 pub(super) const MAX_TREE_BYTES: usize = 1024 * 1024;
 const MAX_TREE_ENTRIES: usize = 4_096;
@@ -85,6 +91,7 @@ pub(super) fn decode_commit_facts(raw: &[u8], work: &mut Work<'_>) -> GitResult<
 pub(super) fn visit_tree_entries<'a>(
     raw: &[u8],
     work: &mut Work<'a>,
+    policy: TreeDecodePolicy,
     mut visit: impl FnMut(EntryRef<'_>, &mut Work<'a>) -> GitResult<()>,
 ) -> GitResult<usize> {
     if raw.len() > MAX_TREE_BYTES {
@@ -101,10 +108,22 @@ pub(super) fn visit_tree_entries<'a>(
         }
         work.charge(1)?;
         let record = &raw[offset..];
-        let mode_bytes = if record.starts_with(b"40000 ") {
-            6
-        } else if record.starts_with(b"100644 ") || record.starts_with(b"100755 ") {
-            7
+        let (mode_bytes, expected_mode, special) = if record.starts_with(b"40000 ") {
+            (6, 0o40000u16, false)
+        } else if record.starts_with(b"100644 ") {
+            (7, 0o100644u16, false)
+        } else if record.starts_with(b"100755 ") {
+            (7, 0o100755u16, false)
+        } else if record.starts_with(b"120000 ") || record.starts_with(b"160000 ") {
+            if policy == TreeDecodePolicy::OrdinaryOnly {
+                return Err("unsupported-tree-mode");
+            }
+            let expected = if record.starts_with(b"120000 ") {
+                0o120000u16
+            } else {
+                0o160000u16
+            };
+            (7, expected, true)
         } else {
             return Err("unsupported-tree-mode");
         };
@@ -112,6 +131,9 @@ pub(super) fn visit_tree_entries<'a>(
             .next()
             .ok_or("invalid-tree")?
             .map_err(|_| "invalid-tree")?;
+        if entry.mode.value() != expected_mode {
+            return Err("invalid-tree-entry");
+        }
         let name_bytes = entry.filename.len();
         if name_bytes == 0 || name_bytes > MAX_TREE_NAME_BYTES || entry.oid.is_null() {
             return Err("invalid-tree-entry");
@@ -124,6 +146,9 @@ pub(super) fn visit_tree_entries<'a>(
             return Err("tree-entry-order");
         }
         previous = Some(entry);
+        if special && !safe_opaque_component(entry.filename.as_ref()) {
+            return Err("unsupported-tree-path");
+        }
         visit(entry, work)?;
         offset = end;
         count += 1;
@@ -142,6 +167,8 @@ pub(crate) fn read_error(error: ReadError) -> &'static str {
         ReadError::Memory => "memory-cap",
         ReadError::Deadline | ReadError::Interrupted => "deadline",
         ReadError::Changed => "input-changed",
+        #[cfg(test)]
+        ReadError::SeamProhibited => "seam-prohibited-filesystem-access",
         _ => "read-unavailable",
     }
 }
@@ -481,6 +508,8 @@ pub(crate) fn read_loose<'a>(
     work: &mut Work<'a>,
     budget: &mut ReadBudget<'_>,
 ) -> GitResult<ReservedBytes<'a>> {
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    super::access_probe::before_object(id, expected)?;
     if id.kind() != Sha1 {
         return Err("bad-oid");
     }
@@ -563,6 +592,129 @@ pub(crate) fn read_loose<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::change_evidence::buffer::MemoryBudget;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    fn raw_tree(mode: &[u8], name: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(mode);
+        raw.push(b' ');
+        raw.extend_from_slice(name);
+        raw.push(0);
+        raw.extend_from_slice(&[0x11; 20]);
+        raw
+    }
+
+    fn decode_entries(
+        raw: &[u8],
+        policy: TreeDecodePolicy,
+    ) -> Result<Vec<(u16, Vec<u8>)>, &'static str> {
+        let interrupted = AtomicBool::new(false);
+        let memory = MemoryBudget::new(1024 * 1024);
+        let mut work = Work::new(
+            Instant::now() + Duration::from_secs(30),
+            &interrupted,
+            1_000_000,
+            &memory,
+        );
+        let mut seen = Vec::new();
+        visit_tree_entries(raw, &mut work, policy, |entry, _| {
+            let filename: &[u8] = entry.filename.as_ref();
+            seen.push((entry.mode.value(), filename.to_vec()));
+            Ok(())
+        })?;
+        Ok(seen)
+    }
+
+    #[test]
+    fn ordinary_only_refuses_special_and_unknown_modes() {
+        for mode in [
+            b"120000".as_slice(),
+            b"160000".as_slice(),
+            b"100664".as_slice(),
+            b"040000".as_slice(),
+        ] {
+            let raw = raw_tree(mode, b"entry");
+            assert_eq!(
+                decode_entries(&raw, TreeDecodePolicy::OrdinaryOnly).err(),
+                Some("unsupported-tree-mode")
+            );
+        }
+        for mode in [
+            b"40000".as_slice(),
+            b"100644".as_slice(),
+            b"100755".as_slice(),
+        ] {
+            let raw = raw_tree(mode, b"entry");
+            assert_eq!(
+                decode_entries(&raw, TreeDecodePolicy::OrdinaryOnly)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_policy_admits_exactly_link_and_commit_modes() {
+        for (mode, value) in [
+            (b"120000".as_slice(), 0o120000u16),
+            (b"160000".as_slice(), 0o160000u16),
+        ] {
+            let raw = raw_tree(mode, b"entry");
+            let seen = decode_entries(&raw, TreeDecodePolicy::OrdinaryAndSpecial).unwrap();
+            assert_eq!(seen, vec![(value, b"entry".to_vec())]);
+        }
+        for mode in [
+            b"100664".as_slice(),
+            b"040000".as_slice(),
+            b"140000".as_slice(),
+            b"120001".as_slice(),
+        ] {
+            let raw = raw_tree(mode, b"entry");
+            assert_eq!(
+                decode_entries(&raw, TreeDecodePolicy::OrdinaryAndSpecial).err(),
+                Some("unsupported-tree-mode")
+            );
+        }
+    }
+
+    #[test]
+    fn special_path_component_rules_are_enforced_in_tree_decode() {
+        let overlong = vec![b'a'; 256];
+        let non_utf8 = [0xffu8];
+        let invalid: Vec<&[u8]> = vec![
+            b".".as_slice(),
+            b"..".as_slice(),
+            b".ledgerful".as_slice(),
+            b".LEDGERFUL".as_slice(),
+            b"bad/name".as_slice(),
+            b"bad\\name".as_slice(),
+            overlong.as_slice(),
+            non_utf8.as_slice(),
+        ];
+        assert!(!safe_opaque_component(b"bad\0name"));
+        for name in invalid {
+            for mode in [b"120000".as_slice(), b"160000".as_slice()] {
+                let raw = raw_tree(mode, name);
+                assert_eq!(
+                    decode_entries(&raw, TreeDecodePolicy::OrdinaryAndSpecial).err(),
+                    Some("unsupported-tree-path"),
+                    "mode={mode:?} name={name:?}"
+                );
+            }
+        }
+        for mode in [b"120000".as_slice(), b"160000".as_slice()] {
+            let raw = raw_tree(mode, b"link name");
+            assert_eq!(
+                decode_entries(&raw, TreeDecodePolicy::OrdinaryAndSpecial)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn head_targets_are_exact_hashes_or_local_branch_refs() {

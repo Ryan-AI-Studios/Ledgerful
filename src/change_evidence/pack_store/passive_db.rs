@@ -12,6 +12,7 @@ use crate::change_evidence::{
     buffer::MemoryBudget,
     http_worker::WorkerContext,
     inventory::{InventoryError, InventoryLimits},
+    opaque::AttestationEvidence,
     scope::ScopeGuard,
     tracked_attributes::TrackedAttributeError,
 };
@@ -214,6 +215,34 @@ pub(crate) struct PassiveSelection<'a> {
     pub(crate) proof: &'a ScopedExactPair,
     pub(crate) baseline: Option<(&'a str, &'a str)>,
     pub(crate) earlier: Option<&'a PreparedRecord>,
+    pub(crate) attestation: &'a AttestationEvidence,
+}
+
+/// The three explicit passive-read requests. There is no optional selection and
+/// no implicit attestation evidence: only `Full` may run the attestation-backed
+/// queries, while `History` reads scoped attempt history for a proven pair.
+#[allow(
+    dead_code,
+    reason = "used by the feature-gated server and platform readers"
+)]
+pub(crate) enum PassiveRequest<'a> {
+    Scope,
+    History {
+        scope: Uuid,
+        proof: &'a ScopedExactPair,
+    },
+    Full(PassiveSelection<'a>),
+}
+
+impl PassiveRequest<'_> {
+    #[allow(dead_code, reason = "used by the platform passive readers")]
+    fn proof(&self) -> Option<&ScopedExactPair> {
+        match self {
+            Self::Scope => None,
+            Self::History { proof, .. } => Some(proof),
+            Self::Full(selected) => Some(selected.proof),
+        }
+    }
 }
 
 pub(crate) struct PassiveRead {
@@ -237,11 +266,31 @@ fn prepared_error(error: WriteError) -> PassiveReadError {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
+fn record_forbidden_query(query: ForbiddenQuery) {
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    forbidden_query_probe::record(query);
+    #[cfg(not(all(test, any(windows, target_os = "linux"))))]
+    let _ = query;
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum ForbiddenQuery {
+    Candidates,
+    Selection,
+    Prepared,
+    PairGit,
+    Recheck,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 fn read_passive_snapshot(
     connection: &rusqlite::Connection,
     guard: &ScopeGuard,
-    selected: Option<PassiveSelection<'_>>,
+    request: PassiveRequest<'_>,
 ) -> Result<PassiveRead, EvidenceStorageError> {
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    snapshot_probe::record();
     let tx = connection
         .unchecked_transaction()
         .map_err(crate::state::storage::change_evidence::sql_error)?;
@@ -255,62 +304,96 @@ fn read_passive_snapshot(
         pair_git: Ok(None),
         prepared_recheck: None,
     };
-    if let Some(selected) = selected {
-        if selected.scope != scope {
-            return Err(EvidenceStorageError::ForeignScope);
-        }
-        let proof = selected.proof.commits();
-        let head = proof.head.to_string();
-        let base = proof.parent.to_string();
-        let ownership = WriteScope {
-            guard: guard.as_bytes(),
-            expected: ScopeExpectation::Existing(scope),
-        };
-        let key = selected
-            .baseline
-            .map(|(name, digest)| ExactPreparedKey::new(&head, &base, name, digest))
-            .transpose()?;
-        if let Some(earlier) = selected.earlier {
-            let key = key.as_ref().ok_or(EvidenceStorageError::InvalidInput)?;
-            read.prepared_recheck =
-                Some(recheck_prepared_in_tx(&tx, ownership, key, earlier).map_err(prepared_error));
-        } else {
+    match request {
+        PassiveRequest::Scope => {}
+        PassiveRequest::History {
+            scope: requested_scope,
+            proof,
+        } => {
+            if requested_scope != scope {
+                return Err(EvidenceStorageError::ForeignScope);
+            }
             read.history = Some(
-                attempt_history_in_tx(&tx, guard.as_bytes(), scope, proof)
+                attempt_history_in_tx(&tx, guard.as_bytes(), scope, proof.commits())
                     .map_err(PassiveReadError::from),
             );
-            if let Some(key) = &key {
-                read.selection = Some(
-                    selection_in_tx(&tx, guard.as_bytes(), scope, key)
+            // No attestation-backed query runs on this path. Keep the Git section
+            // unavailable rather than claiming that no prepared row exists.
+            read.pair_git = Err(PassiveReadError::Internal);
+        }
+        PassiveRequest::Full(selected) => {
+            if selected.scope != scope {
+                return Err(EvidenceStorageError::ForeignScope);
+            }
+            let proof = selected.proof.commits();
+            let head = proof.head.to_string();
+            let base = proof.parent.to_string();
+            let ownership = WriteScope {
+                guard: guard.as_bytes(),
+                expected: ScopeExpectation::Existing(scope),
+            };
+            let key = selected
+                .baseline
+                .map(|(name, digest)| ExactPreparedKey::new(&head, &base, name, digest))
+                .transpose()?;
+            if let Some(earlier) = selected.earlier {
+                let key = key.as_ref().ok_or(EvidenceStorageError::InvalidInput)?;
+                record_forbidden_query(ForbiddenQuery::Recheck);
+                read.prepared_recheck = Some(
+                    recheck_prepared_in_tx(&tx, ownership, key, earlier).map_err(prepared_error),
+                );
+            } else {
+                read.history = Some(
+                    attempt_history_in_tx(&tx, guard.as_bytes(), scope, proof)
                         .map_err(PassiveReadError::from),
                 );
-                read.prepared = read_prepared_in_tx(&tx, ownership, key).map_err(prepared_error);
-                if let Ok(Some(record)) = &read.prepared
-                    && record.captured_at.is_some()
-                {
-                    read.prepared_recheck = Some(
-                        recheck_prepared_in_tx(&tx, ownership, key, record).map_err(prepared_error),
+                if let Some(key) = &key {
+                    record_forbidden_query(ForbiddenQuery::Selection);
+                    read.selection = Some(
+                        selection_in_tx(&tx, guard.as_bytes(), scope, key, selected.attestation)
+                            .map_err(PassiveReadError::from),
                     );
+                    record_forbidden_query(ForbiddenQuery::Prepared);
+                    read.prepared =
+                        read_prepared_in_tx(&tx, ownership, key).map_err(prepared_error);
+                    if let Ok(Some(record)) = &read.prepared
+                        && record.captured_at.is_some()
+                    {
+                        record_forbidden_query(ForbiddenQuery::Recheck);
+                        read.prepared_recheck = Some(
+                            recheck_prepared_in_tx(&tx, ownership, key, record)
+                                .map_err(prepared_error),
+                        );
+                    }
                 }
-            }
-            if !matches!(&read.prepared, Ok(Some(_))) {
-                read.pair_git = (|| {
-                    let Some((name, digest)) =
-                        pair_git_key(&tx, scope, &head, &base).map_err(PassiveReadError::from)?
-                    else {
-                        return Ok(None);
-                    };
-                    let key = ExactPreparedKey::new(&head, &base, &name, &digest)
-                        .map_err(PassiveReadError::from)?;
-                    read_prepared_in_tx(&tx, ownership, &key)
-                        .map(|row| row.map(|row| row.evidence.git))
-                        .map_err(prepared_error)
-                })();
-            }
-            read.candidates = Some(
-                candidates_in_tx(&tx, guard.as_bytes(), scope, &head, &base)
+                if !matches!(&read.prepared, Ok(Some(_))) {
+                    read.pair_git = (|| {
+                        record_forbidden_query(ForbiddenQuery::PairGit);
+                        let Some((name, digest)) = pair_git_key(&tx, scope, &head, &base)
+                            .map_err(PassiveReadError::from)?
+                        else {
+                            return Ok(None);
+                        };
+                        let key = ExactPreparedKey::new(&head, &base, &name, &digest)
+                            .map_err(PassiveReadError::from)?;
+                        read_prepared_in_tx(&tx, ownership, &key)
+                            .map(|row| row.map(|row| row.evidence.git))
+                            .map_err(prepared_error)
+                    })();
+                }
+                record_forbidden_query(ForbiddenQuery::Candidates);
+                read.candidates = Some(
+                    candidates_in_tx(
+                        &tx,
+                        guard.as_bytes(),
+                        scope,
+                        &head,
+                        &base,
+                        selected.attestation,
+                    )
                     .map_err(PassiveReadError::from),
-            );
+                );
+            }
         }
     }
     tx.commit()
@@ -851,13 +934,10 @@ impl Observation<'_> {
         layout: &Layout,
         origin: StateDirOrigin,
         worker: &WorkerContext,
-        selected: Option<PassiveSelection<'_>>,
+        request: PassiveRequest<'_>,
     ) -> Result<PassiveRead, PassiveReadError> {
         let guard = self.passive_scope(layout, origin)?;
-        if selected
-            .as_ref()
-            .is_some_and(|selected| selected.proof.guard != guard)
-        {
+        if request.proof().is_some_and(|proof| proof.guard != guard) {
             return Err(PassiveReadError::PairNotFound);
         }
         // A read-only SQLite main connection may still create WAL companions.
@@ -925,7 +1005,7 @@ impl Observation<'_> {
             }
             _ => PassiveReadError::Internal,
         })?;
-        let result = read_passive_snapshot(registered.connection(), &guard, selected);
+        let result = read_passive_snapshot(registered.connection(), &guard, request);
         drop(registered);
         drop(reader);
         if matches!(lease, SidecarLease::Cold { .. }) {
@@ -950,7 +1030,7 @@ impl Observation<'_> {
         layout: &Layout,
         origin: StateDirOrigin,
         worker: &WorkerContext,
-        selected: Option<PassiveSelection<'_>>,
+        request: PassiveRequest<'_>,
     ) -> Result<PassiveRead, PassiveReadError> {
         use super::isolated_passive::{SNAPSHOTS_PER_REQUEST, observe};
         use super::linux_capture::LinuxReadScope;
@@ -958,7 +1038,7 @@ impl Observation<'_> {
             PassiveReadError::ScopeUnavailable(ScopeCause::HeapUnavailable),
         )?;
         let guard = self.passive_scope(layout, origin)?;
-        if selected.as_ref().is_some_and(|s| s.proof.guard != guard) {
+        if request.proof().is_some_and(|proof| proof.guard != guard) {
             return Err(PassiveReadError::PairNotFound);
         }
         let storage = self
@@ -1004,7 +1084,7 @@ impl Observation<'_> {
                 .ok_or(PassiveReadError::ScopeUnavailable(ScopeCause::HeapMissing))?,
             worker,
             |connection| {
-                read_passive_snapshot(connection, &guard, selected).map_err(PassiveReadError::from)
+                read_passive_snapshot(connection, &guard, request).map_err(PassiveReadError::from)
             },
         )?;
         // Success includes checked close and helper join. A ticket held
@@ -1035,7 +1115,7 @@ impl Observation<'_> {
         _: &Layout,
         _: StateDirOrigin,
         _: &WorkerContext,
-        _: Option<PassiveSelection<'_>>,
+        _: PassiveRequest<'_>,
     ) -> Result<PassiveRead, PassiveReadError> {
         Err(PassiveReadError::ScopeUnavailable(
             ScopeCause::ReadUnsupported,
@@ -1094,6 +1174,143 @@ pub(crate) fn prove_live_checkout(
     } else {
         Err(BaselineVerdict::LiveProofUnavailable)
     }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod forbidden_query_probe {
+    use super::{ForbiddenQuery, ForbiddenQueryCounts};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CANDIDATES: AtomicUsize = AtomicUsize::new(0);
+    static SELECTION: AtomicUsize = AtomicUsize::new(0);
+    static PREPARED: AtomicUsize = AtomicUsize::new(0);
+    static PAIR_GIT: AtomicUsize = AtomicUsize::new(0);
+    static RECHECK: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn record(query: ForbiddenQuery) {
+        match query {
+            ForbiddenQuery::Candidates => {
+                CANDIDATES.fetch_add(1, Ordering::Relaxed);
+            }
+            ForbiddenQuery::Selection => {
+                SELECTION.fetch_add(1, Ordering::Relaxed);
+            }
+            ForbiddenQuery::Prepared => {
+                PREPARED.fetch_add(1, Ordering::Relaxed);
+            }
+            ForbiddenQuery::PairGit => {
+                PAIR_GIT.fetch_add(1, Ordering::Relaxed);
+            }
+            ForbiddenQuery::Recheck => {
+                RECHECK.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn reset() {
+        CANDIDATES.store(0, Ordering::Relaxed);
+        SELECTION.store(0, Ordering::Relaxed);
+        PREPARED.store(0, Ordering::Relaxed);
+        PAIR_GIT.store(0, Ordering::Relaxed);
+        RECHECK.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn counts() -> ForbiddenQueryCounts {
+        ForbiddenQueryCounts {
+            candidates: CANDIDATES.load(Ordering::Relaxed),
+            selection: SELECTION.load(Ordering::Relaxed),
+            prepared: PREPARED.load(Ordering::Relaxed),
+            pair_git: PAIR_GIT.load(Ordering::Relaxed),
+            recheck: RECHECK.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ForbiddenQueryCounts {
+    pub(crate) candidates: usize,
+    pub(crate) selection: usize,
+    pub(crate) prepared: usize,
+    pub(crate) pair_git: usize,
+    pub(crate) recheck: usize,
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn reset_forbidden_query_probe() {
+    forbidden_query_probe::reset();
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn forbidden_query_probe_counts() -> ForbiddenQueryCounts {
+    forbidden_query_probe::counts()
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod snapshot_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SNAPSHOTS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn record() {
+        SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn reset() {
+        SNAPSHOTS.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn count() -> usize {
+        SNAPSHOTS.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn reset_snapshot_probe() {
+    snapshot_probe::reset();
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn snapshot_probe_count() -> usize {
+    snapshot_probe::count()
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+fn provisioned_memory_store() -> (rusqlite::Connection, ScopeGuard, Uuid) {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::state::migrations::get_migrations()
+        .to_latest(&mut conn)
+        .unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let guard = crate::change_evidence::scope::ScopeGuard::for_paths(Some(
+        crate::change_evidence::scope::CanonicalScopePaths {
+            worktree: "C:/dev/probe",
+            git: "C:/dev/probe/.git",
+            common: "C:/dev/probe/.git",
+            state: "C:/dev/probe/.ledgerful",
+        },
+    ))
+    .unwrap();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    crate::state::storage::change_evidence::resolve_or_provision_write_tx(
+        &tx,
+        guard.as_bytes(),
+        "2026-11-23T00:00:00Z",
+    )
+    .unwrap();
+    let scope = resolve_qualified_tx(&tx, guard.as_bytes()).unwrap();
+    tx.commit().unwrap();
+    (conn, guard, scope)
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn snapshot_probe_positive_control() -> usize {
+    let (conn, guard, _) = provisioned_memory_store();
+    snapshot_probe::reset();
+    assert!(read_passive_snapshot(&conn, &guard, PassiveRequest::Scope).is_ok());
+    snapshot_probe::count()
 }
 
 #[cfg(test)]
@@ -1186,4 +1403,80 @@ mod scope_cause_tests {
             PassiveReadError::ScopeUnavailable(ScopeCause::WriteScope)
         );
     }
+}
+
+/// SQLite itself names every table a statement reads, so this also catches a
+/// direct query or one inside a helper that the call-site counters would miss.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[test]
+fn history_request_reads_no_baseline_attestation_or_prepared_table() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    const FORBIDDEN: [&str; 4] = [
+        "analysis_baselines",
+        "change_evidence_names",
+        "change_evidence_attestations",
+        "change_evidence_prepared",
+    ];
+    let (mut conn, guard, scope) = provisioned_memory_store();
+    let oid = |digit: &str| gix::ObjectId::from_hex(digit.repeat(40).as_bytes()).unwrap();
+    let proof = ScopedExactPair {
+        guard,
+        pair: CommitPair {
+            head: oid("1"),
+            parent: oid("2"),
+            head_tree: oid("3"),
+            parent_tree: oid("4"),
+        },
+    };
+    let tables = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen = Arc::clone(&tables);
+    conn.authorizer(Some(move |context: AuthContext<'_>| {
+        if let AuthAction::Read { table_name, .. } = context.action {
+            seen.lock().unwrap().insert(table_name.to_owned());
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+
+    let read = read_passive_snapshot(
+        &conn,
+        &guard,
+        PassiveRequest::History {
+            scope,
+            proof: &proof,
+        },
+    )
+    .unwrap();
+    assert!(matches!(read.history, Some(Ok(_))));
+    let history_tables = std::mem::take(&mut *tables.lock().unwrap());
+    assert!(
+        history_tables.contains("change_evidence_attempts"),
+        "{history_tables:?}"
+    );
+    for table in FORBIDDEN {
+        assert!(!history_tables.contains(table), "{table} was read");
+    }
+
+    let evidence = AttestationEvidence::Ordinary;
+    read_passive_snapshot(
+        &conn,
+        &guard,
+        PassiveRequest::Full(PassiveSelection {
+            scope,
+            proof: &proof,
+            baseline: None,
+            earlier: None,
+            attestation: &evidence,
+        }),
+    )
+    .unwrap();
+    let full_tables = std::mem::take(&mut *tables.lock().unwrap());
+    for table in ["change_evidence_attestations", "change_evidence_prepared"] {
+        assert!(full_tables.contains(table), "{table}: {full_tables:?}");
+    }
+    conn.prepare("SELECT name FROM analysis_baselines").unwrap();
+    assert!(tables.lock().unwrap().contains("analysis_baselines"));
 }

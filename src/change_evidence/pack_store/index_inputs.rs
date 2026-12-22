@@ -1,4 +1,5 @@
 //! Match same-snapshot indexed witnesses to verified regular blobs and raw checkout files.
+use super::super::opaque::OpaqueEntries;
 use super::{
     FileModePolicy, MAX_TRACKED_BLOB_BYTES, Observation, PackResult, charge_proposal_limit,
     exact_oid,
@@ -19,9 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 type HeadRules<'work, 'path> = BTreeMap<&'path str, [Option<RuleFrame<'work, 'path>>; 2]>;
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct MatchedIndexInputs {
-    pub(super) rows: usize,
-    pub(super) digest: blake3::Hash,
+pub(crate) struct MatchedIndexInputs {
+    pub(crate) rows: usize,
+    pub(crate) digest: blake3::Hash,
+    pub(crate) opaque: OpaqueEntries,
 }
 
 #[derive(Clone, Copy)]
@@ -31,7 +33,7 @@ pub(super) struct ProposalSourceBudget<'a> {
 }
 
 impl<'a> Observation<'a> {
-    pub(super) fn match_index_inputs(
+    pub(crate) fn match_index_inputs(
         &mut self,
         head: ObjectId,
         tree: ObjectId,
@@ -64,7 +66,12 @@ impl<'a> Observation<'a> {
         let policy = FileModePolicy::from_local(self.observe_local_git_config()?.file_mode)?;
         let walk = if let Some(budget) = proposal {
             self.observe_staged_index()?;
-            self.walk_tree_with_limit(tree, super::TreePaths::ChangedFiles, Some(budget.entries))?
+            self.walk_tree_with_limit(
+                tree,
+                super::TreePaths::ChangedFiles,
+                super::TreeDecodePolicy::OrdinaryOnly,
+                Some(budget.entries),
+            )?
         } else {
             self.match_staged_tree(tree)?
         };
@@ -118,6 +125,7 @@ impl<'a> Observation<'a> {
             }
             max_path_len = max_path_len.max(witness.path.len());
         }
+        let opaque = OpaqueEntries::from_walk(&walk, &mut self.work)?;
         drop(walk);
 
         // Verified hashes and parser versions are byte-identical to these SQL
@@ -144,7 +152,11 @@ impl<'a> Observation<'a> {
             .ok_or("index-input-digest-mismatch")?;
         let digest = blake3::Hash::from_hex(hex).map_err(|_| "index-input-digest-mismatch")?;
         self.work.charge(0)?;
-        Ok(MatchedIndexInputs { rows, digest })
+        Ok(MatchedIndexInputs {
+            rows,
+            digest,
+            opaque,
+        })
     }
 
     fn confirm_proposal_staged_path(

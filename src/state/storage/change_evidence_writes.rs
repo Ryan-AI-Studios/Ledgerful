@@ -2,11 +2,13 @@
 //! the native database lease. This module performs no filesystem or graph work.
 
 use super::{
-    EvidenceStorageError, ExactPreparedKey, integer, require_foreign_keys,
-    resolve_optional_qualified_tx, resolve_or_provision_write_tx, sql_error, text,
+    EvidenceStorageError, ExactPreparedKey, attestation::encode_attestation,
+    attestation::read_attestation, integer, require_foreign_keys, resolve_optional_qualified_tx,
+    resolve_or_provision_write_tx, sql_error, text,
 };
+use crate::change_evidence::opaque::AttestationEvidence;
 use crate::commands::baseline::{
-    BaselineError, canonical_set_json, decode_verified_baseline_row,
+    BaselineError, BaselineIdentity, canonical_set_json, decode_verified_baseline_row,
     extract::capture_snapshot::{CaptureSnapshotError, IndexGeneration, read_generation},
     identity::FileEdgeSet,
 };
@@ -98,7 +100,7 @@ fn bounded_timestamp(value: &str) -> Result<DateTime<Utc>> {
         .map_err(|_| E::Corrupt)
 }
 
-fn content_digest(body: &str) -> String {
+pub(super) fn content_digest(body: &str) -> String {
     format!("blake3:{}", blake3::hash(body.as_bytes()).to_hex())
 }
 
@@ -181,6 +183,14 @@ impl VerifiedBaseline {
         &self.row.payload_digest
     }
 
+    pub(super) fn identity_json(&self) -> &str {
+        &self.row.identity_json
+    }
+
+    pub(super) fn identity(&self) -> &BaselineIdentity {
+        &self.set.identity
+    }
+
     fn confirm(&self, conn: &Connection) -> Result<()> {
         let row = &self.row;
         ensure_baseline_shape(conn, &row.name)?;
@@ -208,7 +218,7 @@ impl VerifiedBaseline {
         Ok(())
     }
 
-    fn require_attestable(&self, key: &ExactPreparedKey<'_>) -> Result<()> {
+    pub(super) fn require_attestable(&self, key: &ExactPreparedKey<'_>) -> Result<()> {
         let identity = &self.set.identity;
         if identity.index_head_hash.as_deref() != Some(key.base)
             || !identity.input_completeness.is_complete()
@@ -250,53 +260,6 @@ fn key_params<'a>(scope: &'a str, key: &'a ExactPreparedKey<'a>) -> [&'a str; 5]
     ]
 }
 
-fn read_attestation(
-    conn: &Connection,
-    scope: &str,
-    key: &ExactPreparedKey<'_>,
-    baseline: &VerifiedBaseline,
-    expected_digest: &str,
-) -> Result<Option<DateTime<Utc>>> {
-    let mut statement = conn
-        .prepare(
-            "SELECT attestation_version,
-                CASE WHEN typeof(input_identity_json)='text'
-                          AND octet_length(input_identity_json) BETWEEN 1 AND ?5
-                     THEN input_identity_json END,
-                CASE WHEN typeof(attestation_digest)='text' AND octet_length(attestation_digest)=71
-                     THEN attestation_digest END,
-                CASE WHEN typeof(observed_at)='text' AND octet_length(observed_at) BETWEEN 1 AND 64
-                     THEN observed_at END
-         FROM change_evidence_attestations
-         WHERE repo_scope=?1 AND base=?2 AND baseline_name=?3 AND baseline_digest=?4",
-        )
-        .map_err(sql_error)?;
-    let mut rows = statement
-        .query(params![
-            scope,
-            key.base,
-            key.baseline_name,
-            key.baseline_digest,
-            IDENTITY_CAP
-        ])
-        .map_err(sql_error)?;
-    let Some(row) = rows.next().map_err(sql_error)? else {
-        return Ok(None);
-    };
-    baseline.require_attestable(key)?;
-    if integer(row, 0)? != VERSION
-        || text(row, 1)? != baseline.row.identity_json
-        || text(row, 2)? != expected_digest
-    {
-        return Err(E::Corrupt);
-    }
-    let observed = bounded_timestamp(text(row, 3)?)?;
-    if rows.next().map_err(sql_error)?.is_some() {
-        return Err(E::Corrupt);
-    }
-    Ok(Some(observed))
-}
-
 fn require_one(affected: usize) -> Result<()> {
     if affected != 1 {
         return Err(E::WriteConflict);
@@ -313,6 +276,7 @@ pub(crate) struct Attested {
 /// The producer has already reproved the immutable baseline for the exact
 /// parent. Repeated attestation of the same verified row returns the original
 /// committed observation rather than rewriting its evidence.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_attestation(
     conn: &mut Connection,
     ownership: WriteScope<'_>,
@@ -321,6 +285,7 @@ pub(crate) fn commit_attestation(
     reproduced: &FileEdgeSet,
     generation: &IndexGeneration,
     observed: DateTime<Utc>,
+    evidence: &AttestationEvidence,
 ) -> Result<Attested> {
     commit_attestation_guarded(
         conn,
@@ -331,6 +296,7 @@ pub(crate) fn commit_attestation(
             reproduced,
             generation,
             observed,
+            evidence: *evidence,
         },
         #[cfg(target_os = "linux")]
         |_| Ok(()),
@@ -342,6 +308,7 @@ pub(crate) struct AttestationInput<'a> {
     pub(crate) reproduced: &'a FileEdgeSet,
     pub(crate) generation: &'a IndexGeneration,
     pub(crate) observed: DateTime<Utc>,
+    pub(crate) evidence: AttestationEvidence,
 }
 
 pub(crate) fn commit_attestation_guarded(
@@ -357,13 +324,21 @@ pub(crate) fn commit_attestation_guarded(
         reproduced,
         generation,
         observed,
+        evidence,
     } = input;
     baseline.require_key(key)?;
     baseline.require_attestable(key)?;
     if &baseline.set != reproduced || generation.head_hash.as_deref() != Some(key.base) {
         return Err(E::BaselineInvalid);
     }
-    let digest = content_digest(&baseline.row.identity_json);
+    if let AttestationEvidence::Opaque { base, .. } = &evidence {
+        let base = base.to_string();
+        if base != key.base {
+            return Err(E::InvalidInput);
+        }
+    }
+    let (version, input_identity_json, digest) =
+        encode_attestation(baseline, &evidence).map_err(WriteError::from)?;
     let observed_at = observed.to_rfc3339();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -376,7 +351,7 @@ pub(crate) fn commit_attestation_guarded(
     confirm_index_generation(&tx, generation)?;
     let scope = ownership.provision(&tx, existing, &observed_at)?;
     let scope_key = scope.hyphenated().to_string();
-    if let Some(observed) = read_attestation(&tx, &scope_key, key, baseline, &digest)? {
+    if let Some(observed) = read_attestation(&tx, &scope_key, key, baseline, &evidence)? {
         confirm_native(&tx)?;
         tx.commit().map_err(sql_error)?;
         return Ok(Attested { scope, observed });
@@ -408,7 +383,7 @@ pub(crate) fn commit_attestation_guarded(
              attestation_version,input_identity_json,attestation_digest,observed_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![scope_key, key.base, key.baseline_name, key.baseline_digest,
-                VERSION, baseline.row.identity_json, digest, observed_at],
+                version, input_identity_json, digest, observed_at],
     ).map_err(sql_error)?)?;
     confirm_native(&tx)?;
     tx.commit().map_err(sql_error)?;
@@ -537,12 +512,14 @@ pub(crate) struct PreparedExpectation {
     name: String,
     digest: String,
     stamp: Option<PreparedStamp>,
+    attestation: AttestationEvidence,
 }
 
 pub(crate) fn read_prepared_expectation(
     conn: &Connection,
     ownership: WriteScope<'_>,
     key: ExactPreparedKey<'_>,
+    evidence: &AttestationEvidence,
 ) -> Result<PreparedExpectation> {
     let stamp = match ownership.verify(conn)? {
         Some(id) => prepared_stamp(conn, &id.hyphenated().to_string(), &key)?,
@@ -556,6 +533,7 @@ pub(crate) fn read_prepared_expectation(
         name: key.baseline_name.to_owned(),
         digest: key.baseline_digest.to_owned(),
         stamp,
+        attestation: *evidence,
     })
 }
 
@@ -564,16 +542,16 @@ pub(crate) fn require_prepared_attestation(
     scope: Uuid,
     key: &ExactPreparedKey<'_>,
     baseline: &VerifiedBaseline,
+    evidence: &AttestationEvidence,
 ) -> Result<()> {
     baseline.require_key(key)?;
     baseline.require_attestable(key)?;
-    let digest = content_digest(&baseline.row.identity_json);
     if read_attestation(
         conn,
         &scope.hyphenated().to_string(),
         key,
         baseline,
-        &digest,
+        evidence,
     )?
     .is_none()
     {
@@ -644,7 +622,6 @@ pub(crate) fn commit_prepared_guarded(
         expected: expected.scope,
     };
     baseline.require_key(key)?;
-    let attestation_digest = content_digest(&baseline.row.identity_json);
     let observed_at = observed.to_rfc3339();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -658,7 +635,7 @@ pub(crate) fn commit_prepared_guarded(
     let scope = ownership.provision(&tx, existing, &observed_at)?;
     let scope_key = scope.hyphenated().to_string();
     if (body.status != PreparedStatus::Unavailable || body.has_git_evidence)
-        && read_attestation(&tx, &scope_key, key, baseline, &attestation_digest)?.is_none()
+        && read_attestation(&tx, &scope_key, key, baseline, &expected.attestation)?.is_none()
     {
         return Err(E::AttestationMissing);
     }

@@ -1,7 +1,10 @@
 use super::{
-    EvidenceStorageError as E, ExactPreparedKey, Result, integer, sql_error, text,
+    EvidenceStorageError as E, ExactPreparedKey, Result,
+    attestation::{MAX_ATTESTATION_ENVELOPE_BYTES, validate_stored_attestation},
+    integer, sql_error, text,
     writes::{VerifiedBaseline, WriteError, read_baseline},
 };
+use crate::change_evidence::opaque::AttestationEvidence;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -95,10 +98,12 @@ fn read_attested_time(
     name: &str,
     digest: &str,
     baseline: &VerifiedBaseline,
+    expected: &AttestationEvidence,
 ) -> Result<Option<DateTime<Utc>>> {
+    let envelope_cap = i64::try_from(MAX_ATTESTATION_ENVELOPE_BYTES).map_err(|_| E::Corrupt)?;
     let mut statement = conn.prepare(
         "SELECT attestation_version,
-            CASE WHEN typeof(input_identity_json)='text' AND octet_length(input_identity_json) BETWEEN 1 AND 16384
+            CASE WHEN typeof(input_identity_json)='text' AND octet_length(input_identity_json) BETWEEN 1 AND ?5
                  THEN input_identity_json END,
             CASE WHEN typeof(attestation_digest)='text' AND octet_length(attestation_digest)=71
                  THEN attestation_digest END,
@@ -110,18 +115,22 @@ fn read_attested_time(
          LIMIT 1",
     ).map_err(sql_error)?;
     let mut rows = statement
-        .query(params![scope, base, name, digest])
+        .query(params![scope, base, name, digest, envelope_cap])
         .map_err(sql_error)?;
     let Some(row) = rows.next().map_err(sql_error)? else {
         return Ok(None);
     };
-    let identity = serde_json::to_string(&baseline.set().identity).map_err(|_| E::Corrupt)?;
-    if integer(row, 0)? != 1
-        || text(row, 1)? != identity
-        || text(row, 2)? != format!("blake3:{}", blake3::hash(identity.as_bytes()).to_hex())
-    {
-        return Err(E::Corrupt);
-    }
+    let version = integer(row, 0)?;
+    let input_identity_json = text(row, 1)?;
+    let stored_digest = text(row, 2)?;
+    validate_stored_attestation(
+        version,
+        input_identity_json,
+        stored_digest,
+        base,
+        baseline,
+        expected,
+    )?;
     DateTime::parse_from_rfc3339(text(row, 3)?)
         .map(|time| Some(time.with_timezone(&Utc)))
         .map_err(|_| E::Corrupt)
@@ -133,6 +142,7 @@ pub(crate) fn candidates_in_tx(
     scope: Uuid,
     head: &str,
     base: &str,
+    expected: &AttestationEvidence,
 ) -> Result<CandidatePage> {
     let scope = scope.to_string();
     let mut statement = conn.prepare(
@@ -175,7 +185,8 @@ pub(crate) fn candidates_in_tx(
         {
             continue;
         }
-        if let Some(observed_at) = read_attested_time(conn, &scope, base, name, digest, &baseline)?
+        if let Some(observed_at) =
+            read_attested_time(conn, &scope, base, name, digest, &baseline, expected)?
         {
             items.push(BaselineCandidate {
                 name: name.to_owned(),
@@ -196,6 +207,7 @@ pub(crate) fn selection_in_tx(
     guard: &[u8; 32],
     scope: Uuid,
     key: &ExactPreparedKey<'_>,
+    expected: &AttestationEvidence,
 ) -> Result<SelectionMetadata> {
     let scope = scope.to_string();
     let absent = |verdict| Ok(SelectionMetadata::Unavailable(verdict));
@@ -223,6 +235,7 @@ pub(crate) fn selection_in_tx(
         key.baseline_name,
         key.baseline_digest,
         &baseline,
+        expected,
     )?
     .is_none()
     {
@@ -254,3 +267,7 @@ pub(crate) fn pair_git_key(
     .optional()
     .map_err(sql_error)
 }
+
+#[cfg(test)]
+#[path = "change_evidence_http_tests.rs"]
+mod tests;

@@ -4,6 +4,7 @@ use super::buffer::{Reservation, ReservedBytes};
 use super::contained::{ContainedRoot, Identity, ReadBudget, ReadError};
 use super::filemode::FileModePolicy;
 use super::git::{optional, read_error};
+use super::opaque::is_policy_config_path;
 use super::pack::Work;
 use super::tree_index::{TreeIndexWalk, folded_cmp};
 use super::witness_stream::WitnessStream;
@@ -133,6 +134,12 @@ impl<'a, 'tree> TrackedAttributes<'a, 'tree> {
         walk: &'tree TreeIndexWalk<'a>,
         read: &mut AttributeRead<'_, 'a>,
     ) -> AttributeResult<Self> {
+        if walk
+            .opaque_entries()
+            .any(|(path, _, _)| is_policy_config_path(path))
+        {
+            return Err(TrackedAttributeError::PolicyInput("opaque-policy-input"));
+        }
         read.require_no_info_attributes()?;
         let count = 1 + walk.directory_count();
         let table_bytes = count * size_of::<DirectoryPolicy<'a, 'tree>>();

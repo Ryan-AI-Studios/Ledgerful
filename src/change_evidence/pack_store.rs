@@ -149,8 +149,8 @@ use super::decode::{DecodeError, decode_index};
 use super::directory_rows::DirectoryRows;
 use super::filemode::FileModePolicy;
 use super::git::{
-    CommitFacts, MAX_COMMIT_BYTES, MAX_TREE_BYTES, decode_commit_facts, exact_oid,
-    read_error as git_read_error, read_loose, resolve_head, visit_tree_entries,
+    CommitFacts, MAX_COMMIT_BYTES, MAX_TREE_BYTES, TreeDecodePolicy, decode_commit_facts,
+    exact_oid, read_error as git_read_error, read_loose, resolve_head, visit_tree_entries,
 };
 use super::git_config::{
     LocalGitConfigError, LocalGitPolicy, MAX_LOCAL_GIT_CONFIG_BYTES, admit_local_git_config_with,
@@ -160,6 +160,7 @@ use super::inventory::{
 };
 use super::inventory_transcript::{InventoryTranscript, ObservedInventory};
 use super::nested_ignore::{PathIgnoreDecision, PathPolicy};
+use super::opaque::{AttestationEvidence, OpaqueEntries};
 use super::pack::{MAX_INDEX_BYTES, MAX_PACK_BYTES, Pack, Work};
 use super::root_ignore::RootIgnoreSnapshot;
 use super::root_ignore_matcher::RootIgnoreMatcher;
@@ -179,7 +180,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-type PackResult<T> = Result<T, &'static str>;
+pub(super) type PackResult<T> = Result<T, &'static str>;
 
 pub(super) fn charge_proposal_limit(
     remaining: &Cell<usize>,
@@ -578,9 +579,16 @@ impl<'a> Observation<'a> {
         limits: InventoryLimits,
         mut transcript: Option<&mut InventoryTranscript>,
     ) -> Result<InventoryPass, InventoryError> {
-        let ignore_case = self.prepare_root_ignore().map_err(inventory_error)?;
         let walk = self.match_staged_tree(tree).map_err(inventory_error)?;
         self.confirm_staged_index().map_err(inventory_error)?;
+        if super::inventory::policy_input_opaque(&walk) {
+            return Err(inventory_error("opaque-policy-input"));
+        }
+        let ignore_case = self.prepare_root_ignore().map_err(inventory_error)?;
+        let symlinks = self
+            .observe_local_git_config()
+            .map_err(inventory_error)?
+            .symlinks;
         if let Some(transcript) = transcript.as_deref_mut() {
             let config = self
                 .git_config
@@ -609,6 +617,7 @@ impl<'a> Observation<'a> {
             work: &mut self.work,
             root_matcher,
             ignore_case,
+            symlinks,
         }
         .capture(&walk, limits, transcript)?;
         drop(walk);
@@ -746,24 +755,26 @@ impl<'a> Observation<'a> {
     pub(crate) fn visit_tree(
         &mut self,
         id: ObjectId,
+        decode: TreeDecodePolicy,
         mut visit: impl FnMut(EntryRef<'_>) -> PackResult<()>,
     ) -> PackResult<usize> {
-        self.visit_tree_with_work(id, |entry, _| visit(entry))
+        self.visit_tree_with_work(id, decode, |entry, _| visit(entry))
     }
 
     fn visit_tree_with_work(
         &mut self,
         id: ObjectId,
+        decode: TreeDecodePolicy,
         visit: impl FnMut(EntryRef<'_>, &mut Work<'a>) -> PackResult<()>,
     ) -> PackResult<usize> {
         let raw = self.object(id, Kind::Tree, MAX_TREE_BYTES)?;
-        visit_tree_entries(raw.as_ref(), &mut self.work, visit)
+        visit_tree_entries(raw.as_ref(), &mut self.work, decode, visit)
     }
 
     /// Compare one tree hierarchy with the exact staged snapshot and recheck the index.
     pub(crate) fn compare_tree_to_staged_index(&mut self, tree: ObjectId) -> PackResult<usize> {
         let walk = self.match_staged_tree(tree)?;
-        let count = walk.files();
+        let count = walk.files() + walk.opaque_count();
         drop(walk);
         self.confirm_staged_index()?;
         Ok(count)
@@ -939,9 +950,13 @@ impl<'a> Observation<'a> {
         Ok((blob, actual.mtime_ns))
     }
 
-    fn match_staged_tree(&mut self, tree: ObjectId) -> PackResult<TreeIndexWalk<'a>> {
+    pub(super) fn match_staged_tree(&mut self, tree: ObjectId) -> PackResult<TreeIndexWalk<'a>> {
         self.observe_staged_index()?;
-        let walk = self.walk_verified_tree(tree, TreePaths::Strict)?;
+        let walk = self.walk_verified_tree(
+            tree,
+            TreePaths::Strict,
+            TreeDecodePolicy::OrdinaryAndSpecial,
+        )?;
         let staged = self
             .staged_index
             .as_ref()
@@ -950,32 +965,54 @@ impl<'a> Observation<'a> {
             .map_err(|error| *error)?;
         let entries = staged.entries();
         let count = entries.len();
-        if count != walk.files() {
+        if count != walk.files() + walk.opaque_count() {
             return Err("staged-tree-mismatch");
         }
         for entry in entries {
-            walk.compare_file(entry.path, entry.mode, entry.id, &mut self.work)?;
+            walk.compare_staged_entry(entry.path, entry.mode, entry.id, &mut self.work)?;
         }
         Ok(walk)
+    }
+
+    /// Derive the exact attestation evidence for one immutable tree.
+    ///
+    /// The strict walk is deterministic: a missing tree or object, an
+    /// unsupported mode, an invalid, unsafe or overlong special path, a case
+    /// alias, a UTF-8 failure or a depth/entry/work/path cap error is returned
+    /// as an error rather than folded into ordinary evidence.
+    pub(crate) fn attestation_evidence_for_tree(
+        &mut self,
+        base: ObjectId,
+        tree: ObjectId,
+    ) -> PackResult<AttestationEvidence> {
+        let walk = self.walk_verified_tree(
+            tree,
+            TreePaths::Strict,
+            TreeDecodePolicy::OrdinaryAndSpecial,
+        )?;
+        let opaque = OpaqueEntries::from_walk(&walk, &mut self.work)?;
+        Ok(opaque.evidence(base, tree))
     }
 
     fn walk_verified_tree(
         &mut self,
         tree: ObjectId,
         paths: TreePaths,
+        decode: TreeDecodePolicy,
     ) -> PackResult<TreeIndexWalk<'a>> {
-        self.walk_tree_with_limit(tree, paths, None)
+        self.walk_tree_with_limit(tree, paths, decode, None)
     }
 
     fn walk_tree_with_limit(
         &mut self,
         tree: ObjectId,
         paths: TreePaths,
+        decode: TreeDecodePolicy,
         remaining: Option<&Cell<usize>>,
     ) -> PackResult<TreeIndexWalk<'a>> {
         let mut walk = match remaining {
-            Some(limit) => TreeIndexWalk::with_limit(paths, limit.get(), &mut self.work)?,
-            None => TreeIndexWalk::new(paths, &mut self.work)?,
+            Some(limit) => TreeIndexWalk::with_limit(paths, decode, limit.get(), &mut self.work)?,
+            None => TreeIndexWalk::new(paths, decode, &mut self.work)?,
         };
         let charge_entry = || -> PackResult<()> {
             if let Some(limit) = remaining {
@@ -983,13 +1020,13 @@ impl<'a> Observation<'a> {
             }
             Ok(())
         };
-        self.visit_tree_with_work(tree, |entry, work| {
+        self.visit_tree_with_work(tree, decode, |entry, work| {
             charge_entry()?;
             walk.push(None, entry, work)
         })?;
         let mut cursor = 0;
         while let Some(dir) = walk.next_tree(&mut cursor, &mut self.work)? {
-            let count = self.visit_tree_with_work(dir.id, |entry, work| {
+            let count = self.visit_tree_with_work(dir.id, decode, |entry, work| {
                 charge_entry()?;
                 walk.push(Some(&dir), entry, work)
             })?;
@@ -1168,6 +1205,8 @@ fn read_error(error: ReadError) -> &'static str {
         ReadError::Bytes | ReadError::Aggregate => "pack-read-cap",
         ReadError::Memory => "memory-cap",
         ReadError::Deadline | ReadError::Interrupted => "deadline",
+        #[cfg(test)]
+        ReadError::SeamProhibited => "seam-prohibited-filesystem-access",
         _ => "inventory-unavailable",
     }
 }
@@ -1318,6 +1357,8 @@ impl<'a> PackStore<'a> {
         limit: Option<usize>,
         work: &mut Work<'a>,
     ) -> PackResult<ReservedBytes<'a>> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        super::access_probe::before_object(id, kind)?;
         let mut matches = self.packs.iter().filter(|pack| pack.contains(id));
         let pack = matches.next().ok_or("missing-object")?;
         if matches.next().is_some() {
@@ -1365,4 +1406,247 @@ fn qualify_layout(layout: &Layout, origin: StateDirOrigin, work: &mut Work<'_>) 
         return Err("scope-origin-unavailable");
     }
     Ok(())
+}
+
+/// Whether deriving tree evidence stopped because this request ran out of time,
+/// work, memory or read allowance. Every other reason, including a structural
+/// tree cap, is a property of the tree itself and repeats on every attempt.
+pub(crate) fn is_evidence_budget_failure(reason: &str) -> bool {
+    matches!(
+        reason,
+        "deadline"
+            | "interrupted"
+            | "work-cap"
+            | "memory-cap"
+            | "read-budget"
+            | "aggregate-cap"
+            | "pack-read-cap"
+            | "allocation"
+            | "allocation-cap"
+    )
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+impl<'a> Observation<'a> {
+    pub(super) fn test_observe_discovery(
+        &mut self,
+        snapshot: &crate::commands::baseline::extract::capture_snapshot::CaptureSnapshot,
+        layout: &Layout,
+        opaque: Option<&super::baseline_discovery::OpaqueDiscovery<'_>>,
+    ) -> PackResult<super::baseline_discovery::RetainedDiscovery> {
+        #[cfg(windows)]
+        let _ = layout;
+        super::baseline_discovery::observe(
+            &mut self.root,
+            &mut self.io,
+            &mut self.work,
+            #[cfg(target_os = "linux")]
+            layout.root.as_std_path(),
+            snapshot,
+            opaque,
+        )
+    }
+
+    pub(super) fn test_opaque_entries_for_tree(
+        &mut self,
+        tree: ObjectId,
+    ) -> PackResult<OpaqueEntries> {
+        let walk = self.walk_verified_tree(
+            tree,
+            TreePaths::Strict,
+            TreeDecodePolicy::OrdinaryAndSpecial,
+        )?;
+        OpaqueEntries::from_walk(&walk, &mut self.work)
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn reset_baseline_store_open_probe() {
+    capture_db::baseline_store::reset_open_probe();
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn baseline_store_open_probe_count() -> usize {
+    capture_db::baseline_store::open_probe_count()
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod tests {
+    use super::{Observation, TreeDecodePolicy, TreePaths};
+    use crate::change_evidence::buffer::MemoryBudget;
+    use crate::change_evidence::git::exact_oid;
+    use gix::ObjectId;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    fn git_bytes(root: &Path, args: &[&str]) -> Vec<u8> {
+        let result = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("missing-fixture-config"))
+            .env("XDG_CONFIG_HOME", root.join("missing-fixture-xdg-config"))
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_AUTHOR_NAME", "Fixture Operator")
+            .env("GIT_COMMITTER_NAME", "Fixture Operator")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {:?}", result.stderr);
+        result.stdout
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        String::from_utf8(git_bytes(root, args))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn physical_root(dir: &tempfile::TempDir) -> PathBuf {
+        #[cfg(windows)]
+        let physical = dunce::canonicalize(dir.path()).expect("canonicalize private fixture");
+        #[cfg(not(windows))]
+        let physical = dir.path().to_path_buf();
+        physical
+    }
+
+    fn init_repo(root: &Path) {
+        git(
+            root,
+            &["init", "--quiet", "--object-format=sha1", "--template="],
+        );
+        git(root, &["config", "core.autocrlf", "false"]);
+    }
+
+    fn open_observation<'a>(
+        root: &Path,
+        interrupted: &'a AtomicBool,
+        memory: &'a MemoryBudget,
+    ) -> Observation<'a> {
+        Observation::open(
+            root,
+            Instant::now() + Duration::from_secs(30),
+            interrupted,
+            4 * 1024 * 1024,
+            64 * 1024 * 1024,
+            memory,
+        )
+        .unwrap()
+    }
+
+    fn staged_counts(root: &Path, tree: ObjectId) -> Result<(usize, usize), &'static str> {
+        let interrupted = AtomicBool::new(false);
+        let memory = MemoryBudget::new(4 * 1024 * 1024);
+        let mut observation = open_observation(root, &interrupted, &memory);
+        observation
+            .match_staged_tree(tree)
+            .map(|walk| (walk.files(), walk.opaque_count()))
+    }
+
+    #[test]
+    fn staged_index_match_requires_exact_special_mode_path_and_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = physical_root(&dir);
+        init_repo(&root);
+        fs::write(root.join("link-target.tmp"), b"targets/a").unwrap();
+        let link_blob = git(&root, &["hash-object", "-w", "link-target.tmp"]);
+        fs::remove_file(root.join("link-target.tmp")).unwrap();
+        let gitlink = "1111111111111111111111111111111111111111";
+        let link_entry = format!("120000,{link_blob},links/current");
+        git(
+            &root,
+            &["update-index", "--add", "--cacheinfo", link_entry.as_str()],
+        );
+        let gitlink_entry = format!("160000,{gitlink},sub");
+        git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                gitlink_entry.as_str(),
+            ],
+        );
+        let tree = exact_oid(git(&root, &["write-tree"]).as_bytes()).unwrap();
+        assert_eq!(staged_counts(&root, tree), Ok((0, 2)));
+
+        {
+            let interrupted = AtomicBool::new(false);
+            let memory = MemoryBudget::new(4 * 1024 * 1024);
+            let mut observation = open_observation(&root, &interrupted, &memory);
+            let walk = observation
+                .walk_verified_tree(
+                    tree,
+                    TreePaths::Strict,
+                    TreeDecodePolicy::OrdinaryAndSpecial,
+                )
+                .unwrap();
+            assert_eq!(walk.opaque_count(), 2);
+            drop(walk);
+            assert_eq!(
+                observation
+                    .walk_verified_tree(
+                        tree,
+                        TreePaths::ChangedFiles,
+                        TreeDecodePolicy::OrdinaryOnly,
+                    )
+                    .err(),
+                Some("unsupported-tree-mode")
+            );
+        }
+
+        let mode_entry = format!("100644,{link_blob},links/current");
+        git(
+            &root,
+            &["update-index", "--add", "--cacheinfo", mode_entry.as_str()],
+        );
+        assert_eq!(staged_counts(&root, tree), Err("staged-tree-mismatch"));
+
+        let restore_link = format!("120000,{link_blob},links/current");
+        git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                restore_link.as_str(),
+            ],
+        );
+        fs::write(root.join("other-target.tmp"), b"targets/b").unwrap();
+        let other_blob = git(&root, &["hash-object", "-w", "other-target.tmp"]);
+        fs::remove_file(root.join("other-target.tmp")).unwrap();
+        let oid_entry = format!("120000,{other_blob},links/current");
+        git(
+            &root,
+            &["update-index", "--add", "--cacheinfo", oid_entry.as_str()],
+        );
+        assert_eq!(staged_counts(&root, tree), Err("staged-tree-mismatch"));
+
+        let restore_link = format!("120000,{link_blob},links/current");
+        git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                restore_link.as_str(),
+            ],
+        );
+        git(&root, &["update-index", "--force-remove", "links/current"]);
+        let moved_link = format!("120000,{link_blob},links/other");
+        git(
+            &root,
+            &["update-index", "--add", "--cacheinfo", moved_link.as_str()],
+        );
+        assert_eq!(staged_counts(&root, tree), Err("staged-tree-mismatch"));
+    }
 }

@@ -394,3 +394,6 @@ pub(crate) mod writes;
 
 #[path = "change_evidence_http.rs"]
 pub(crate) mod http;
+
+#[path = "change_evidence_attestation.rs"]
+pub(crate) mod attestation;
