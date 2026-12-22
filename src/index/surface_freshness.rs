@@ -129,6 +129,8 @@ pub struct SurfaceTableProbe {
     pub exists: bool,
     pub rows: i64,
     pub query_failed: bool,
+    /// Rows were deleted since the table was built (0719).
+    pub rows_missing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +245,7 @@ pub fn probe_named_table(conn: &Connection, table: &str) -> SurfaceTableProbe {
             exists: false,
             rows: 0,
             query_failed: false,
+            rows_missing: false,
         };
     }
     let sql = format!("SELECT count(*) FROM {table}");
@@ -251,11 +254,13 @@ pub fn probe_named_table(conn: &Connection, table: &str) -> SurfaceTableProbe {
             exists: true,
             rows,
             query_failed: false,
+            rows_missing: table == "test_mapping" && crate::index::test_links::are_missing(conn),
         },
         Err(_) => SurfaceTableProbe {
             exists: true,
             rows: 0,
             query_failed: true,
+            rows_missing: false,
         },
     }
 }
@@ -369,6 +374,19 @@ fn derived_table_row(
             status: SurfaceFreshnessStatus::Unavailable,
             source: SurfaceFreshnessSource::TableMissing,
             reason: format!("{id} table missing"),
+            refresh: refresh_cmd(REFRESH_INDEX_INCREMENTAL, false, permission_denied),
+            indexed_head: omit_head(indexed_head),
+            compared_head: omit_head(compared_head),
+        };
+    }
+    if probe.rows_missing {
+        return SurfaceFreshness {
+            id: id.into(),
+            status: SurfaceFreshnessStatus::Stale,
+            source: SurfaceFreshnessSource::IndexHead,
+            reason: format!(
+                "{noun} may be missing: files were indexed again since they were built"
+            ),
             refresh: refresh_cmd(REFRESH_INDEX_INCREMENTAL, false, permission_denied),
             indexed_head: omit_head(indexed_head),
             compared_head: omit_head(compared_head),
@@ -553,14 +571,31 @@ mod tests {
                 exists: true,
                 rows: 3,
                 query_failed: false,
+                rows_missing: false,
             },
             routes: SurfaceTableProbe {
                 exists: true,
                 rows: 0,
                 query_failed: false,
+                rows_missing: false,
             },
             embeddings: EmbeddingsProbe::NotConfigured,
             permission_denied: false,
+        }
+    }
+
+    #[test]
+    fn missing_links_are_stale_whatever_the_heads_and_the_row_count_say() {
+        for rows in [0, 3] {
+            let mut input = mapping_stale_input();
+            input.compared_head = input.indexed_head;
+            input.mapping.rows = rows;
+            input.mapping.rows_missing = true;
+            let all = classify_surface_freshness(input);
+            let mapping = row(&all, "mapping");
+            assert_eq!(mapping.status, SurfaceFreshnessStatus::Stale);
+            assert!(mapping.reason.contains("may be missing"), "{mapping:?}");
+            assert!(mapping.refresh.is_some());
         }
     }
 
@@ -781,6 +816,7 @@ mod tests {
             exists: true,
             rows: 0,
             query_failed: false,
+            rows_missing: false,
         };
         let rows = classify_surface_freshness(input);
         let mapping = row(&rows, "mapping");
@@ -879,6 +915,7 @@ mod tests {
             exists: false,
             rows: 0,
             query_failed: false,
+            rows_missing: false,
         };
         let rows = classify_surface_freshness(input);
         let routes = row(&rows, "routes");

@@ -1812,6 +1812,10 @@ fn test_should_attempt_mapping_repair_behavior_table() {
         MappingFreshness::HeadMismatch,
         true
     ));
+    assert!(should_attempt_mapping_repair(
+        MappingFreshness::LinksMissing,
+        false
+    ));
     assert!(!should_attempt_mapping_repair(
         MappingFreshness::Empty,
         false

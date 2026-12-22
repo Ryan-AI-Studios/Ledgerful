@@ -579,14 +579,17 @@ fn execute_verify_inner(
                     let display = resolved_path
                         .as_deref()
                         .unwrap_or(normalized_entity.as_str());
+                    let links_missing = crate::index::test_links::are_missing(conn);
                     println!(
-                        "  '{}' is indexed, but no tests currently map to it.",
-                        display
+                        "  {}",
+                        crate::commands::test_mapping::no_tests_message(display, links_missing)
                     );
-                    println!(
-                        "  This may be accurate (no covering tests yet) -- use `ledgerful search \"{}\"` to confirm test coverage manually.",
-                        display
-                    );
+                    if !links_missing {
+                        println!(
+                            "  This may be accurate (no covering tests yet) -- use `ledgerful search \"{}\"` to confirm test coverage manually.",
+                            display
+                        );
+                    }
                 }
                 TestMappingState::Mapped {
                     tests,

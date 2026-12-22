@@ -3,6 +3,7 @@ use crate::impact::analysis::dead_code::ConfidenceScorer;
 use crate::impact::packet::DeadCodeFinding;
 use crate::index::call_graph::{CallGraphState, call_graph_state};
 use crate::index::staleness::{check_index_staleness, warn_if_stale};
+use crate::index::test_links;
 use crate::ledger::provenance::{ProvenanceAction, TokenProvenance};
 use crate::ledger::transaction::TransactionManager;
 use crate::ledger::types::{Category, TransactionRequest};
@@ -33,6 +34,9 @@ pub struct DeadCodeJsonEnvelope {
     pub heuristic_note: String,
     /// Whether the findings rest on a complete call graph (0715).
     pub call_graph_state: CallGraphState,
+    /// Links to tests were lost since they were built (0719); left out when not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub test_links_missing: bool,
 }
 
 const DEAD_CODE_HEURISTIC_NOTE: &str = "Heuristic evidence — not proof of dead code. Factors include reachability, git activity, and test coverage.";
@@ -149,7 +153,7 @@ pub fn execute_dead_code_with_prompt(
         };
         let (storage, _) =
             crate::index::staleness::try_auto_index(storage, threshold_days, &layout)?;
-        build_call_graph_unless_complete(storage, &layout, &config)?
+        complete_index(storage, &layout, &config)?
     } else {
         let storage = crate::state::storage::StorageManager::open_read_only(&layout)?;
         // Under --json, no [STALE] banner on stderr (machine purity).
@@ -159,24 +163,31 @@ pub fn execute_dead_code_with_prompt(
         storage
     };
 
-    // Without a complete graph a called function can look dead.
+    // Without a complete graph a called function can look dead, and without all
+    // links a tested one.
     let graph_state = call_graph_state(storage.get_connection())?;
-    if let Some(problem) = call_graph_problem(graph_state) {
+    let test_links_missing = test_links::are_missing(storage.get_connection());
+    if let Some(problem) = index_problem(graph_state, test_links_missing) {
         // After --auto-index a build was already tried; its warnings name the file.
         let advice = if auto_index {
             "The rebuild did not finish or did not cover every code file; see the warnings above."
         } else {
             "Run `ledgerful index --incremental`, or pass --auto-index."
         };
+        let effect = if graph_state == CallGraphState::Complete {
+            "tested code can be listed as untested"
+        } else {
+            "live code can be listed as dead"
+        };
         if prune {
             return Err(miette::miette!(
-                "dead-code --prune refused: {problem}, so live code can be listed as dead. {advice}"
+                "dead-code --prune refused: {problem}, so {effect}. {advice}"
             ));
         }
         // `--json` carries the state in its own field and keeps stderr quiet.
         if !json {
             eprintln!(
-                "{} {problem}, so live code can be listed as dead. {advice}",
+                "{} {problem}, so {effect}. {advice}",
                 "WARN".if_supports_color(Stream::Stderr, |s| s.style(Style::new().yellow().bold()))
             );
         }
@@ -252,6 +263,7 @@ pub fn execute_dead_code_with_prompt(
             findings: all_findings,
             heuristic_note: DEAD_CODE_HEURISTIC_NOTE.to_string(),
             call_graph_state: graph_state,
+            test_links_missing,
         };
         crate::output::json::emit(&envelope)?;
         return Ok(());
@@ -341,30 +353,39 @@ pub fn execute_dead_code_with_prompt(
     Ok(())
 }
 
-/// `None` when the graph is complete.
-fn call_graph_problem(state: CallGraphState) -> Option<&'static str> {
-    match state {
-        CallGraphState::Complete => None,
-        CallGraphState::Incomplete => Some("the call graph is incomplete"),
-        CallGraphState::NeverBuilt => Some("the call graph was never built"),
+/// `None` when the graph and the links to tests are complete.
+fn index_problem(state: CallGraphState, test_links_missing: bool) -> Option<&'static str> {
+    match (state, test_links_missing) {
+        (CallGraphState::Complete, false) => None,
+        (CallGraphState::Complete, true) => Some("links to tests are missing"),
+        (CallGraphState::Incomplete, _) => Some("the call graph is incomplete"),
+        (CallGraphState::NeverBuilt, _) => Some("the call graph was never built"),
     }
 }
 
 /// `--auto-index` repair. `try_auto_index` returns read-only storage and builds
-/// no graph, so the build needs its own writable indexer.
-fn build_call_graph_unless_complete(
+/// neither the graph nor the links to tests, so the build needs its own writable
+/// indexer.
+fn complete_index(
     storage: crate::state::storage::StorageManager,
     layout: &crate::state::layout::Layout,
     config: &crate::config::model::Config,
 ) -> Result<crate::state::storage::StorageManager> {
-    if call_graph_state(storage.get_connection())? == CallGraphState::Complete {
+    let graph_complete = call_graph_state(storage.get_connection())? == CallGraphState::Complete;
+    let test_links_missing = test_links::are_missing(storage.get_connection());
+    if graph_complete && !test_links_missing {
         return Ok(storage);
     }
     drop(storage);
     let writable = crate::state::storage::StorageManager::init_with_layout(layout)?;
     let mut indexer =
         crate::index::ProjectIndexer::new(writable, layout.root.clone(), config.clone());
-    indexer.build_call_graph()?;
+    if !graph_complete {
+        indexer.build_call_graph()?;
+    }
+    if test_links_missing {
+        indexer.extract_test_mappings()?;
+    }
     indexer.shutdown_storage()?;
     crate::state::storage::StorageManager::open_read_only(layout)
 }
@@ -1518,6 +1539,7 @@ mod tests {
             findings: vec![],
             heuristic_note: DEAD_CODE_HEURISTIC_NOTE.to_string(),
             call_graph_state: CallGraphState::Complete,
+            test_links_missing: false,
         };
         let text = serde_json::to_string_pretty(&envelope).expect("serialize");
         let v: serde_json::Value = serde_json::from_str(&text).expect("parse");
@@ -1565,6 +1587,7 @@ mod tests {
             findings,
             heuristic_note: DEAD_CODE_HEURISTIC_NOTE.to_string(),
             call_graph_state: CallGraphState::Complete,
+            test_links_missing: false,
         };
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
@@ -1604,6 +1627,7 @@ mod tests {
             findings,
             heuristic_note: DEAD_CODE_HEURISTIC_NOTE.to_string(),
             call_graph_state: CallGraphState::Complete,
+            test_links_missing: false,
         };
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();

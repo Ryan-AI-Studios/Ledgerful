@@ -196,6 +196,8 @@ pub enum MappingFreshness {
     HeadMismatch,
     /// count>0, packet head missing, indexed head present (conservative).
     PacketHeadMissing,
+    /// Files were indexed again since the links were built (0719).
+    LinksMissing,
 }
 
 /// Classify `test_mapping` freshness against the impact packet's `head_hash`.
@@ -208,10 +210,14 @@ pub enum MappingFreshness {
 /// | **indexed head missing** + count>0 | **Ok** (unknown ≠ force-stale) |
 /// | **packet head missing** + indexed present + count>0 | PacketHeadMissing |
 /// | both missing + count>0 | Ok |
+/// | files indexed again since the links were built, any count | LinksMissing |
 pub fn classify_test_mapping_freshness(
     conn: &rusqlite::Connection,
     packet: &ImpactPacket,
 ) -> MappingFreshness {
+    if crate::index::test_links::are_missing(conn) {
+        return MappingFreshness::LinksMissing;
+    }
     let total: i64 = conn
         .query_row("SELECT count(*) FROM test_mapping", [], |row| row.get(0))
         .unwrap_or(0);

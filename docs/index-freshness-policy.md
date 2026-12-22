@@ -111,7 +111,11 @@ serialize:
 **Ban:** `FreshPopulated` with top-level `staleFiles > 0`. Human and JSON agree.
 
 Additive `surfaces[]` (0313) reports derived-table provenance. `mapping` /
-`routes` compare against `index_metadata.head_hash`. **embeddings** does
+`routes` compare against `index_metadata.head_hash`. `mapping` is also `stale`,
+whatever the head and the row count, while links to tests may be missing (0719):
+after a commit, `--auto-index` or `watch` indexed code again, until the next quick check or
+`ledgerful index --incremental`. `index --check --strict` then exits 1.
+**embeddings** does
 **not** use that HEAD: it classifies stored `semantic_file_hash` and
 `snippet_embedding` paths against the current semantic walk, and compares each
 stored `semantic_file_hash` with the current file content (`contentHash`, 0536).
@@ -122,7 +126,7 @@ the Full `--check` byte walk. Mapping/route/embeddings lag cannot flip
 `unavailable` does not fail `--strict`. Embeddings `stale` refreshes with
 `ledgerful index --semantic`.
 `symbols.reason` agrees with copied files status (match vs drifted). Empty
-mapping/route rows stay `available` and claim “up to date with index head”
+mapping/route rows stay `available` (`mapping` unless links are missing, see above) and claim “up to date with index head”
 only when both heads are present and equal. Empty embeddings stay
 `available` with reason `0 snippet_embedding rows`.
 

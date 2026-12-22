@@ -42,6 +42,7 @@ pub fn execute_tests_for_entity(args: TestsForEntityArgs) -> Result<()> {
 
     let state = explain_test_mappings(conn, &normalized_entity);
     let freshness = mapping_freshness_row(conn, &layout);
+    let links_missing = crate::index::test_links::are_missing(conn);
 
     if args.json {
         let output = match state {
@@ -109,7 +110,7 @@ pub fn execute_tests_for_entity(args: TestsForEntityArgs) -> Result<()> {
                     || {
                         (
                             crate::output::empty::EmptyReason::NoMatches,
-                            format!("'{display}' is indexed, but no tests currently map to it."),
+                            no_tests_message(display, links_missing),
                         )
                     },
                 )
@@ -200,13 +201,15 @@ pub fn execute_tests_for_entity(args: TestsForEntityArgs) -> Result<()> {
                     .unwrap_or(normalized_entity.as_str());
                 println!(
                     "  {}",
-                    format!("'{display}' is indexed, but no tests currently map to it.")
+                    no_tests_message(display, links_missing)
                         .if_supports_color(Stream::Stdout, |s| s.yellow())
                 );
-                println!(
-                    "  This may be accurate (no covering tests yet) -- use `ledgerful search \"{}\"` to confirm test coverage manually.",
-                    display
-                );
+                if !links_missing {
+                    println!(
+                        "  This may be accurate (no covering tests yet) -- use `ledgerful search \"{}\"` to confirm test coverage manually.",
+                        display
+                    );
+                }
             }
             TestMappingState::Mapped {
                 tests,
@@ -259,6 +262,15 @@ fn mapped_test_json(mapped: &MappedTest, runner_nextest: bool) -> serde_json::Va
         },
         "selector": selector,
     })
+}
+
+pub(crate) fn no_tests_message(display: &str, links_missing: bool) -> String {
+    if links_missing {
+        return format!(
+            "'{display}' is indexed, but its links to tests may be missing. Run `ledgerful index --incremental` to build them."
+        );
+    }
+    format!("'{display}' is indexed, but no tests currently map to it.")
 }
 
 fn mapping_freshness_row(

@@ -463,6 +463,14 @@ pub(super) fn dead_code_response(
             ),
         }));
     }
+    if crate::index::test_links::are_missing(storage.get_connection())
+        && let Some(content) = response["content"].as_array_mut()
+    {
+        content.push(serde_json::json!({
+            "type": "text",
+            "text": "testLinksMissing: true. Links to tests may be missing, so tested code can be listed as untested. `ledgerful index --incremental` rebuilds them.",
+        }));
+    }
     Ok(response)
 }
 
