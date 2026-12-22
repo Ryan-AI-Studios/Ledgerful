@@ -1,6 +1,6 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, RiskImpact};
+use crate::impact::packet::{ImpactPacket, RiskImpact, SymbolChange, symbol_id};
 use crate::index::signature::SignatureChangeClass;
 use crate::policy::rules::Rules;
 use miette::Result;
@@ -35,6 +35,33 @@ impl ImpactProvider for SemanticImpactProvider {
 
         // 2. Entrypoint and Public Symbol Changes
         for change in &packet.changes {
+            let weight_mult = _config.impact.get_path_weight(&change.path);
+            let comparison = packet.symbol_comparison(change);
+
+            // Symbols that the previous version had and this one lacks.
+            if let Some(comparison) = comparison {
+                let suffix = if comparison.removal_proven {
+                    "removed"
+                } else {
+                    "in a changed file"
+                };
+                for sym in &comparison.missing {
+                    if sym.is_public {
+                        reasons.push(format!("Public symbol {suffix}: {}", sym.name));
+                        total_weight += (30.0 * weight_mult) as u32;
+                    }
+                    if let Some(ref kind) = sym.entrypoint_kind {
+                        if kind == "ENTRYPOINT" {
+                            reasons.push(format!("Entry point {suffix}: {}", sym.name));
+                            total_weight += (20.0 * weight_mult) as u32;
+                        } else if kind == "HANDLER" {
+                            reasons.push(format!("Handler {suffix}: {}", sym.name));
+                            total_weight += (15.0 * weight_mult) as u32;
+                        }
+                    }
+                }
+            }
+
             if let Some(ref symbols) = change.symbols {
                 // Prospective --paths (0284): presence is not "modified".
                 // File-level continue skips the whole per-symbol loop
@@ -51,27 +78,39 @@ impl ImpactProvider for SemanticImpactProvider {
                     }
                     continue;
                 }
-                let weight_mult = _config.impact.get_path_weight(&change.path);
                 for sym in symbols {
-                    if sym.is_public {
-                        // Status-aware verb (0129): match ChangedFile.status string
-                        // literals. Weights unchanged; still every public symbol
-                        // in a touched file (0088 precision deferred).
-                        let verb = match change.status.as_str() {
-                            "Added" => "added",
-                            "Deleted" => "deleted",
-                            "Renamed" => "renamed",
-                            _ => "modified",
+                    let state = packet.symbol_change(change, sym);
+                    // Not edited: no claim and no weight (0720).
+                    if state == Some(SymbolChange::Unchanged) {
+                        continue;
+                    }
+                    // Public before counts too: losing access breaks callers.
+                    let narrowed = comparison.is_some_and(|c| c.narrowed.contains(&symbol_id(sym)));
+                    if sym.is_public || narrowed {
+                        let verb = match (change.status.as_str(), state) {
+                            ("Added", _) | (_, Some(SymbolChange::Added)) => Some("added"),
+                            ("Deleted", _) => Some("deleted"),
+                            (_, Some(_)) => Some("modified"),
+                            (_, None) => None,
                         };
-                        reasons.push(format!("Public symbol {verb}: {}", sym.name));
+                        reasons.push(match verb {
+                            Some(verb) => format!("Public symbol {verb}: {}", sym.name),
+                            None => format!("Public symbol in a changed file: {}", sym.name),
+                        });
                         total_weight += (30.0 * weight_mult) as u32;
                     }
                     if let Some(ref kind) = sym.entrypoint_kind {
+                        let known = state.is_some() || change.status == "Deleted";
+                        let suffix = if known {
+                            "changed"
+                        } else {
+                            "in a changed file"
+                        };
                         if kind == "ENTRYPOINT" {
-                            reasons.push(format!("Entry point changed: {}", sym.name));
+                            reasons.push(format!("Entry point {suffix}: {}", sym.name));
                             total_weight += (20.0 * weight_mult) as u32;
                         } else if kind == "HANDLER" {
-                            reasons.push(format!("Handler changed: {}", sym.name));
+                            reasons.push(format!("Handler {suffix}: {}", sym.name));
                             total_weight += (15.0 * weight_mult) as u32;
                         }
                     }
@@ -199,7 +238,7 @@ mod public_symbol_verb_tests {
     }
 
     #[test]
-    fn modified_status_uses_public_symbol_modified_verb() {
+    fn modified_status_without_previous_version_claims_no_change() {
         let packet = packet_with_status("Modified", "existing");
         let impact = SemanticImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
@@ -208,18 +247,18 @@ mod public_symbol_verb_tests {
             impact
                 .reasons
                 .iter()
-                .any(|r| r == "Public symbol modified: existing"),
-            "expected Public symbol modified, got {:?}",
+                .any(|r| r == "Public symbol in a changed file: existing"),
+            "expected the in-a-changed-file wording, got {:?}",
             impact.reasons
         );
         assert!(impact.weight >= 30);
     }
 
     #[test]
-    fn deleted_and_renamed_status_use_status_aware_verbs() {
+    fn deleted_and_renamed_status_wording() {
         for (status, prefix) in [
             ("Deleted", "Public symbol deleted:"),
-            ("Renamed", "Public symbol renamed:"),
+            ("Renamed", "Public symbol in a changed file:"),
         ] {
             let packet = packet_with_status(status, "sym");
             let impact = SemanticImpactProvider

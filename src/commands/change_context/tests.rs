@@ -2168,3 +2168,81 @@ fn build_says_when_callers_of_a_new_function_are_unknown() {
         "{notes:?}"
     );
 }
+
+#[test]
+fn top_symbols_lists_changed_symbols_before_their_container() {
+    use crate::impact::packet::{
+        FileBasis, PreviousContent, SymbolChange, SymbolComparison, SymbolId, symbol_id,
+    };
+    use crate::index::symbols::{Symbol, SymbolKind};
+    use std::collections::BTreeMap;
+
+    let sym = |name: &str, is_public: bool, start: i32, end: i32| Symbol {
+        name: name.to_string(),
+        kind: SymbolKind::Function,
+        is_public,
+        cognitive_complexity: None,
+        cyclomatic_complexity: None,
+        line_start: None,
+        line_end: None,
+        qualified_name: None,
+        byte_start: Some(start),
+        byte_end: Some(end),
+        entrypoint_kind: None,
+        metadata: Default::default(),
+    };
+    let symbols = vec![
+        sym("Container", true, 0, 100),
+        sym("hidden", false, 10, 20),
+        sym("zulu", true, 30, 40),
+        sym("alpha_untouched", true, 50, 60),
+    ];
+    let symbol_changes: BTreeMap<SymbolId, SymbolChange> = symbols
+        .iter()
+        .map(|s| {
+            let change = if s.name == "alpha_untouched" {
+                SymbolChange::Unchanged
+            } else {
+                SymbolChange::Modified
+            };
+            (symbol_id(s), change)
+        })
+        .collect();
+
+    let gone = sym("gone", true, 70, 80);
+    let mut file = make_changed("src/lib.rs");
+    file.symbols = Some(symbols);
+    let mut impact = ImpactPacket {
+        changes: vec![file],
+        ..ImpactPacket::default()
+    };
+
+    let unknown = build_agent_summary(&impact, None, "low");
+    assert_eq!(
+        unknown.top_symbols,
+        vec!["Container", "alpha_untouched", "hidden", "zulu"]
+    );
+
+    impact.change_basis.files = Some(
+        [(
+            PathBuf::from("src/lib.rs"),
+            FileBasis {
+                previous: PreviousContent::Unknown,
+                previous_symbols: None,
+                comparison: SymbolComparison {
+                    symbol_changes,
+                    missing: vec![gone],
+                    removal_proven: true,
+                    ..Default::default()
+                },
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let known = build_agent_summary(&impact, None, "low");
+    assert_eq!(
+        known.top_symbols,
+        vec!["zulu", "hidden", "Container", "gone"]
+    );
+}

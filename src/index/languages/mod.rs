@@ -36,6 +36,28 @@ pub fn parse_symbols(path: &Path, content: &str) -> Result<Option<Vec<Symbol>>> 
     }
 }
 
+/// Whether the grammar could not read all of `content`. Also `true` for a
+/// language that is not supported.
+pub(crate) fn has_syntax_errors(path: &Path, content: &str) -> bool {
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let language: tree_sitter::Language = match extension {
+        "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "ts" | "tsx" | "js" | "jsx" => typescript::select_ts_language(Some(path)),
+        "py" => tree_sitter_python::LANGUAGE.into(),
+        "go" => tree_sitter_go::LANGUAGE.into(),
+        "java" => tree_sitter_java::LANGUAGE.into(),
+        ext if is_cpp_ext(ext) => tree_sitter_cpp::LANGUAGE.into(),
+        _ => return true,
+    };
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&language).is_err() {
+        return true;
+    }
+    parser
+        .parse(content, None)
+        .is_none_or(|tree| tree.root_node().has_error())
+}
+
 pub fn extract_calls(path: &Path, content: &str, symbols: &[Symbol]) -> Result<Vec<CallEdge>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_calls(path, content, symbols),

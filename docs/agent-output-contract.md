@@ -2101,6 +2101,35 @@ structure, doctor readiness, open ledger work, and a budgeted `readSet`.
   freeform `summary`, risk, readSet count, readyForPublish, a short
   `freshness:` block when any row is not `available`, then next steps.
 
+### Changed symbols (0720)
+
+For `working_tree` and `base_ref` runs, each symbol of a changed or renamed file
+is compared with the previous version of that file. The previous version comes
+from `HEAD`, or with `--base-ref` from the merge base of that ref and `HEAD`.
+Signature deltas and runtime usage deltas compare with the same version.
+
+- `riskReasons` call a symbol `added` or `modified` only when that is shown. A
+  symbol whose own text is the same, also after a move, gets no reason and adds
+  no risk weight.
+- A public symbol, entry point or handler that the previous version had and the
+  current one lacks is `Public symbol removed: {name}`, `Entry point removed` or
+  `Handler removed`, with the same weight as a modified one. A symbol that stops
+  being public is `modified`. Removal is claimed only when both versions were
+  read without syntax errors; otherwise the reason says `in a changed file`.
+  A deleted file gets no per-symbol reason, as before.
+- When the previous version cannot be read or parsed, the reasons are
+  `Public symbol in a changed file: {name}`, `Entry point in a changed file: {name}`
+  and `Handler in a changed file: {name}`, with the usual weight.
+- `agentSummary.topSymbols` lists changed symbols only: a symbol that holds
+  another changed symbol comes last, then public before private, then by path
+  and position, then removed names. It lists other names only when nothing is known to have changed,
+  and is empty when the files are known to have no changed symbol.
+- `New environment variable dependency: {name}` means the previous version of a
+  changed file did not refer to it. Otherwise the reason is
+  `Undeclared environment variable in a changed file: {name}`.
+
+`schemaVersion` is unchanged; only values differ.
+
 ### Path mode (code vs governance) — 0173 / 0202
 
 Default **`pathMode=code`**: process/governance temporal couplings (conductor /

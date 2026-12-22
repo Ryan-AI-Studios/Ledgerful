@@ -74,30 +74,30 @@ Previous content is read with **gix** (`git::read_head_blob`) — not a
 rename via `old_path`, unparseable) degrade to **no delta**, never a false
 positive “signature changed”.
 
-Matching is by `(kind, qualified_name || name)`. Unmatched symbols are
+Both use the same previous version. Matching is by `(kind, qualified_name || name)`. Unmatched symbols are
 adds/deletes, not signature changes.
 
 ## Coexistence with public-symbol risk wording
 
-Public-symbol risk reasons use a **status-aware verb** (0129) from
-`ChangedFile.status`:
+A public symbol gets a risk reason only when it changed or when that cannot be
+told. Each symbol is compared with the previous version of its file (`HEAD`, or
+the merge base of a `--base-ref` run):
 
-| File status | Reason prefix |
-|---|---|
-| `Added` | `Public symbol added: {name}` |
-| `Deleted` | `Public symbol deleted: {name}` |
-| `Renamed` | `Public symbol renamed: {name}` |
-| `Modified` / other | `Public symbol modified: {name}` |
+| What is known | Reason | Weight |
+|---|---|---|
+| New file or new symbol | `Public symbol added: {name}` | yes |
+| Its own text changed | `Public symbol modified: {name}` | yes |
+| Removed from a file that is still there | `Public symbol removed: {name}` | yes |
+| Stopped being public | `Public symbol modified: {name}` | yes |
+| Deleted file | none (its symbols are not read) | none |
+| Previous version not readable or not parsed | `Public symbol in a changed file: {name}` | yes |
+| Unchanged, also when moved or in a renamed file | none | none |
 
-The reason still fires for **every public symbol in a touched file** (not only
-symbols whose body actually changed) when `analysisMode` is `working_tree` or
-`base_ref`. On **prospective** `--paths` (`analysisMode=prospective`), the
-semantic provider emits one file-level
+On **prospective** `--paths` (`analysisMode=prospective`), the semantic provider
+emits one file-level
 `Public API present (prospective): {path} ({n} public symbol(s))` at weight 0
-instead of the status-aware verbs (0284). Signature shape risk sits **beside**
-it with distinct wording (`Signature changed: …`). Filtering working-tree
-reasons to symbols that actually changed remains deferred (0088 residual —
-risk weight distribution).
+instead (0284). Signature shape risk sits **beside** these reasons with distinct
+wording (`Signature changed: …`).
 
 ## See also
 

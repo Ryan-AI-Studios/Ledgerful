@@ -1,6 +1,6 @@
-use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
-use crate::impact::packet::ImpactPacket;
-use crate::index::env_schema::EnvVarDep;
+use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
+use crate::impact::packet::{ImpactPacket, PreviousContent};
+use crate::index::env_schema::{EnvSchemaExtractor, EnvVarDep};
 use miette::{IntoDiagnostic, Result};
 use std::collections::HashSet;
 use tracing::debug;
@@ -35,6 +35,7 @@ impl EnrichmentProvider for EnvironmentProvider {
             .into_diagnostic()?;
 
         // 2. For each changed file, find env var references and check if declared
+        previous_version::load(&context.project_root, packet);
         for change in &packet.changes {
             let Some(&file_id) = context.file_id_map.get(&change.path) else {
                 continue;
@@ -50,6 +51,24 @@ impl EnrichmentProvider for EnvironmentProvider {
                 })
                 .into_diagnostic()?;
 
+            // `None` when the previous version of this file is not known.
+            let old_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
+            let previous_names: Option<HashSet<String>> = packet
+                .change_basis
+                .files
+                .as_ref()
+                .and_then(|files| files.get(&change.path))
+                .and_then(|basis| match &basis.previous {
+                    PreviousContent::Absent => Some(HashSet::new()),
+                    PreviousContent::Text(content) => Some(
+                        EnvSchemaExtractor::extract_references_from_source(old_path, content)
+                            .into_iter()
+                            .map(|r| r.var_name)
+                            .collect(),
+                    ),
+                    PreviousContent::Unknown => None,
+                });
+
             for res in refs {
                 let (var_name, reference_kind) = res.into_diagnostic()?;
 
@@ -58,6 +77,12 @@ impl EnrichmentProvider for EnvironmentProvider {
                 }
 
                 if !declared_names.contains(&var_name) {
+                    if previous_names
+                        .as_ref()
+                        .is_some_and(|names| !names.contains(&var_name))
+                    {
+                        packet.change_basis.new_env_vars.insert(var_name.clone());
+                    }
                     packet.env_var_deps.push(EnvVarDep {
                         var_name: var_name.clone(),
                         declared: false,
@@ -143,5 +168,90 @@ mod tests {
         assert_eq!(packet.env_var_deps.len(), 1);
         assert_eq!(packet.env_var_deps[0].var_name, "UNDECLARED_VAR");
         assert!(!packet.env_var_deps[0].declared);
+    }
+
+    #[test]
+    fn only_a_reference_the_previous_version_lacks_is_new() {
+        use crate::impact::analysis::ImpactProvider;
+        use crate::impact::analysis::environment::EnvironmentImpactProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "fn a() { std::env::var(\"OLD_VAR\").ok(); }\n",
+        )
+        .unwrap();
+        git(&["add", "lib.rs"]);
+        git(&["commit", "-m", "base", "--no-gpg-sign"]);
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        get_migrations().to_latest(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
+             VALUES ('lib.rs', 'Rust', 'hash', 1, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let file_id = conn.last_insert_rowid();
+        for name in ["OLD_VAR", "NEW_VAR"] {
+            conn.execute(
+                "INSERT INTO env_references (file_id, var_name, reference_kind, last_indexed_at)
+                 VALUES (?1, ?2, 'READ', '2026-01-01T00:00:00Z')",
+                rusqlite::params![file_id, name],
+            )
+            .unwrap();
+        }
+
+        let storage = StorageManager::init_from_conn(conn);
+        let config = crate::config::model::Config::default();
+        let context = EnrichmentContext {
+            storage: &storage,
+            config: &config,
+            file_id_map: HashMap::from([(PathBuf::from("lib.rs"), file_id)]),
+            project_root: dir.path().to_path_buf(),
+            warnings: Arc::new(Mutex::new(Vec::new())),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+            skip_git_history_enrichment: false,
+            history_budget: None,
+            overall_deadline: None,
+        };
+        let mut packet = ImpactPacket {
+            changes: vec![ChangedFile {
+                path: PathBuf::from("lib.rs"),
+                status: "Modified".to_string(),
+                ..ChangedFile::default()
+            }],
+            ..Default::default()
+        };
+
+        EnvironmentProvider.enrich(&context, &mut packet).unwrap();
+        let impact = EnvironmentImpactProvider
+            .analyze(&packet, &Default::default(), &config)
+            .unwrap();
+
+        assert!(
+            impact
+                .reasons
+                .contains(&"New environment variable dependency: NEW_VAR".to_string())
+        );
+        assert!(
+            impact.reasons.contains(
+                &"Undeclared environment variable in a changed file: OLD_VAR".to_string()
+            )
+        );
+        assert_eq!(impact.weight, 30);
     }
 }

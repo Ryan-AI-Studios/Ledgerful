@@ -1,3 +1,6 @@
+mod change_basis;
+pub use self::change_basis::*;
+
 mod changed_file;
 pub use self::changed_file::*;
 

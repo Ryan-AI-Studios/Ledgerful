@@ -1,21 +1,18 @@
-//! Signature-delta enrichment: compare function signatures between HEAD and the
-//! working tree for changed files.
+//! Signature-delta enrichment: compare function signatures between the previous
+//! version (HEAD, or the base of a `--base-ref` run) and the working tree.
 //!
-//! Modelled on [`RuntimeUsageProvider`](super::runtime_usage::RuntimeUsageProvider)
-//! (read previous content → re-run the same extractor → emit deltas) but uses the
-//! `gix` HEAD-blob helper — **never** `Command::new("git")` (0088 §2.3).
+//! The previous version comes from
+//! [`previous_version`](super::previous_version): `gix`, **never**
+//! `Command::new("git")` (0088 §2.3).
 
-use crate::git::read_head_blob;
-use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
-use crate::impact::packet::{ImpactPacket, SignatureDelta};
-use crate::index::languages;
+use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
+use crate::impact::packet::{ImpactPacket, SignatureDelta, symbol_match_key};
 use crate::index::signature::{
     METADATA_SIGNATURE, METADATA_SIGNATURE_SHAPE, SymbolSignature, classify_signature_change,
 };
 use crate::index::symbols::Symbol;
 use miette::Result;
 use std::collections::HashMap;
-use std::path::Path;
 
 pub struct SignatureDeltaProvider;
 
@@ -27,41 +24,31 @@ impl EnrichmentProvider for SignatureDeltaProvider {
     fn enrich(&self, context: &EnrichmentContext, packet: &mut ImpactPacket) -> Result<()> {
         let mut deltas = Vec::new();
 
-        for change in &packet.changes {
-            // One HEAD read per changed file. For renames, content lives at old_path.
-            let head_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
+        previous_version::load(&context.project_root, packet);
+        let Some(files) = packet.change_basis.files.as_ref() else {
+            return Ok(());
+        };
 
-            let Some(prev_content) = read_head_blob(&context.project_root, head_path) else {
-                // No HEAD / added file / unreadable → no delta (never a false positive).
+        for change in &packet.changes {
+            // No readable and parsed previous version → no delta (never a false positive).
+            let Some(prev_symbols) = files
+                .get(&change.path)
+                .and_then(|basis| basis.previous_symbols.as_deref())
+            else {
                 continue;
             };
 
-            let prev_symbols = match extract_symbols_for_path(head_path, &prev_content) {
-                Ok(syms) => syms,
-                Err(_) => {
-                    // Unparseable previous content → no delta.
-                    continue;
-                }
-            };
-
-            let curr_symbols = change.symbols.clone().unwrap_or_default();
+            let curr_symbols = change.symbols.as_deref().unwrap_or_default();
             deltas.extend(diff_signatures(
                 &change.path.to_string_lossy(),
-                &prev_symbols,
-                &curr_symbols,
+                prev_symbols,
+                curr_symbols,
             ));
         }
 
         deltas.sort_unstable();
         packet.set_signature_deltas(deltas);
         Ok(())
-    }
-}
-
-fn extract_symbols_for_path(path: &Path, content: &str) -> Result<Vec<Symbol>> {
-    match languages::parse_symbols(path, content)? {
-        Some(syms) => Ok(syms),
-        None => Ok(Vec::new()),
     }
 }
 
@@ -120,13 +107,6 @@ fn diff_signatures(
     }
 
     deltas
-}
-
-/// Stable match key: always `Kind:qualified_or_name` so kind is never dropped
-/// when `qualified_name` is set (R1-05).
-fn symbol_match_key(sym: &Symbol) -> String {
-    let name = sym.qualified_name.as_deref().unwrap_or(sym.name.as_str());
-    format!("{:?}:{}", sym.kind, name)
 }
 
 fn symbol_signature(sym: &Symbol) -> Option<SymbolSignature> {

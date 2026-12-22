@@ -12,5 +12,6 @@ pub use observability::{
 };
 pub use routes::extract_routes;
 pub use symbols::extract_symbols;
+pub(crate) use symbols::select_ts_language;
 
 // Tests are co-located in their respective sub-modules.

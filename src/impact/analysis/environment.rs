@@ -24,10 +24,15 @@ impl ImpactProvider for EnvironmentImpactProvider {
         // 1. Env Var Risk
         for dep in &packet.env_var_deps {
             if !dep.declared {
-                reasons.push(format!(
-                    "New environment variable dependency: {}",
-                    dep.var_name
-                ));
+                // "New" only when the previous version proves it (0720).
+                let label = if packet.analysis_mode == "prospective"
+                    || packet.change_basis.new_env_vars.contains(&dep.var_name)
+                {
+                    "New environment variable dependency"
+                } else {
+                    "Undeclared environment variable in a changed file"
+                };
+                reasons.push(format!("{label}: {}", dep.var_name));
                 total_weight += 15;
             }
         }

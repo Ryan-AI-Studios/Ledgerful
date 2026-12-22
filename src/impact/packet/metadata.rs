@@ -122,6 +122,9 @@ pub struct ImpactPacket {
     /// `prospective` and `tree_clean` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_note: Option<String>,
+    /// Previous versions of the changed files, for this run only (0720).
+    #[serde(skip)]
+    pub change_basis: super::ChangeBasis,
 }
 
 fn default_path_mode() -> String {
@@ -396,6 +399,7 @@ impl Default for ImpactPacket {
             glossary: None,
             hotspot_provenance: None,
             scope_note: None,
+            change_basis: Default::default(),
         }
     }
 }
