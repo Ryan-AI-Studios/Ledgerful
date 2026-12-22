@@ -7669,7 +7669,7 @@ fn cli_verify_jest_pass_counts_the_tests_of_each_step() {
     let text = stdout_text(&out);
     assert_eq!(out.status.code(), Some(0), "{text} {}", stderr_text(&out));
     assert!(
-        text.contains("Verification passed: 1 check ran and succeeded (jest --findRelatedTests src/a.js); 3 tests ran, as the runner reported; a quick check can miss affected tests."),
+        text.contains("Verification passed: 1 check ran and succeeded (Scoped: jest --findRelatedTests src/a.js); 3 tests ran, as the runner reported; a quick check can miss affected tests."),
         "{text}"
     );
     assert_eq!(ran.len(), 1, "{ran:?}");

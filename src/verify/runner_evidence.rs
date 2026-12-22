@@ -2717,7 +2717,7 @@ mod tests {
                 assert_eq!(step.expected_version, release.version);
             }
         }
-        for first in ["node", "other.mjs", "node_modules/jest/bin/jest.js"] {
+        for first in ["node", "other.mjs", "node_modules/ava/entrypoints/cli.mjs"] {
             let args = vec![
                 first.to_string(),
                 "related".to_string(),
@@ -4334,7 +4334,7 @@ mod tests {
             ("unrelated after", "node", unrelated_args.as_slice()),
         ];
         assert!(preflight_runner_steps(&mixed).is_err());
-        // Any node command but the two planned kinds is refused.
+        // Any node command but the planned kinds is refused.
         for command in [
             "-- node_modules/vitest/vitest.mjs related src/a.js",
             "--no-warnings node_modules/vitest/vitest.mjs related src/a.js",
@@ -4342,7 +4342,7 @@ mod tests {
             "-- node_modules/vitest./vitest.mjs related src/a.js",
             "-- C:node_modules/vitest/vitest.mjs related src/a.js",
             "-- ./vitest.mjs related src/a.js",
-            "node_modules/jest/bin/jest.js",
+            "node_modules/ava/entrypoints/cli.mjs",
             "",
         ] {
             let args: Vec<String> = command.split_whitespace().map(String::from).collect();
