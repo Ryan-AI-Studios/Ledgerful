@@ -174,7 +174,7 @@ fn next_actions_missing_doctor_does_not_claim_block_findings() {
         pending_count: 0,
         active_tx: Vec::new(),
     };
-    let actions = compose_next_actions("empty", &doctor, &ledger, false, false, None);
+    let actions = compose_next_actions("empty", &doctor, &ledger, false, false, false, None);
     assert!(
         actions.iter().any(|a| a.contains("ledgerful doctor")),
         "missing doctor should suggest refresh: {actions:?}"
@@ -201,7 +201,7 @@ fn next_actions_block_count_suggests_resolve() {
         pending_count: 0,
         active_tx: Vec::new(),
     };
-    let actions = compose_next_actions("ready", &doctor, &ledger, false, true, None);
+    let actions = compose_next_actions("ready", &doctor, &ledger, false, true, false, None);
     assert!(
         actions
             .iter()
@@ -1528,7 +1528,7 @@ fn change_hints_greenfield_on_pure_add_fixture() {
         "summary must mention greenfield: {summary}"
     );
 
-    let actions = compose_next_actions("ready", &doctor, &ledger, false, true, Some(&hints));
+    let actions = compose_next_actions("ready", &doctor, &ledger, false, true, false, Some(&hints));
     if !hints.suggested_tests.is_empty() {
         assert!(
             actions
@@ -1971,5 +1971,180 @@ fn change_context_embeddings_edited_file_is_stale_content_hash() {
     assert_eq!(
         embeddings.reason,
         "1 file(s) drifted from the stored semantic hash"
+    );
+}
+
+#[test]
+fn change_context_says_when_callers_are_unknown() {
+    use crate::impact::packet::BlastRadius;
+    const COMMAND: &str = "ledgerful index --analyze-graph";
+    let blast = |note: &str| {
+        Some(BlastRadius {
+            honesty_notes: vec![note.to_string()],
+            ..Default::default()
+        })
+    };
+    let doctor = DoctorSection {
+        status: "ok".into(),
+        ready_for_publish: true,
+        block: 0,
+        warn: 0,
+        info: 0,
+        top_findings: vec![],
+    };
+    let ledger = LedgerSection {
+        pending_count: 0,
+        active_tx: vec![],
+    };
+    for (label, blast_radius, unknown) in [
+        (
+            "no call graph",
+            blast(
+                "structural_edges table empty or missing; blast edges unavailable (index with call-graph analysis)",
+            ),
+            true,
+        ),
+        ("another note", blast("native resolution included"), false),
+        ("no blast radius", None, false),
+    ] {
+        let impact = ImpactPacket {
+            blast_radius,
+            ..ImpactPacket::default()
+        };
+        let summary = compose_summary("ready", true, &impact, &ledger, &doctor, None);
+        assert_eq!(
+            summary.ends_with(" Callers are unknown: the index has no call graph."),
+            unknown,
+            "{label}: {summary}"
+        );
+        let actions = compose_next_actions(
+            "ready",
+            &doctor,
+            &ledger,
+            false,
+            true,
+            call_graph_missing(&impact),
+            None,
+        );
+        assert_eq!(
+            actions.iter().any(|action| action == COMMAND),
+            unknown,
+            "{label}: {actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| action.contains("verify --scope fast")),
+            "{label}: {actions:?}"
+        );
+    }
+}
+
+/// The whole packet, for a new function that the index does not know yet.
+#[test]
+fn build_says_when_callers_of_a_new_function_are_unknown() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let root = camino::Utf8Path::from_path(dir).unwrap();
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}");
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "t@t.com"]);
+    git(&["config", "user.name", "T"]);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn first() {}\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "init"]);
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn first() {}\n\npub fn second() {}\n",
+    )
+    .unwrap();
+
+    let layout = Layout::new(root);
+    layout.ensure_state_dir().unwrap();
+    let storage =
+        StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path()).unwrap();
+    let packet = build_change_context(
+        &ChangeContextOpts::default(),
+        &layout,
+        &storage,
+        &Config::default(),
+    )
+    .unwrap();
+    assert_eq!(packet.status, "ready");
+    assert!(
+        packet
+            .summary
+            .ends_with(" Callers are unknown: the index has no call graph."),
+        "{}",
+        packet.summary
+    );
+    assert!(
+        packet
+            .next_actions
+            .iter()
+            .any(|action| action == "ledgerful index --analyze-graph"),
+        "{:?}",
+        packet.next_actions
+    );
+
+    // A finished build that found no call: building again would change nothing.
+    let mut indexer = crate::index::orchestrator::ProjectIndexer::new(
+        storage,
+        root.to_path_buf(),
+        Config::default(),
+    );
+    indexer.full_index().unwrap();
+    indexer.build_call_graph().unwrap();
+    let packet = build_change_context(
+        &ChangeContextOpts::default(),
+        &layout,
+        indexer.storage(),
+        &Config::default(),
+    )
+    .unwrap();
+    assert_eq!(packet.status, "ready");
+    assert!(
+        !packet.summary.contains("Callers are unknown"),
+        "{}",
+        packet.summary
+    );
+    assert!(
+        !packet
+            .next_actions
+            .iter()
+            .any(|action| action.contains("--analyze-graph")),
+        "{:?}",
+        packet.next_actions
+    );
+
+    // Indexing the changed file again, as after a commit, builds no graph.
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn first() {\n    second();\n}\n\npub fn second() {}\n",
+    )
+    .unwrap();
+    indexer.incremental_index().unwrap();
+    let packet = build_change_context(
+        &ChangeContextOpts::default(),
+        &layout,
+        indexer.storage(),
+        &Config::default(),
+    )
+    .unwrap();
+    assert!(
+        packet
+            .next_actions
+            .iter()
+            .any(|action| action == "ledgerful index --analyze-graph"),
+        "{:?}",
+        packet.next_actions
     );
 }

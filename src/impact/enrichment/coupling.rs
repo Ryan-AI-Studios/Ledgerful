@@ -13,6 +13,21 @@ use crate::impact::temporal::{GixHistoryProvider, TemporalEngine};
 use miette::Result;
 use tracing::{debug, warn};
 
+/// The only honesty note of a blast radius built without any caller data.
+pub(crate) const NO_CALL_GRAPH_NOTE: &str = "structural_edges table empty or missing; blast edges unavailable (index with call-graph analysis)";
+
+/// The graph was built and is empty: building it again changes nothing.
+pub(crate) const EMPTY_CALL_GRAPH_NOTE: &str = "the call graph was built and holds no calls";
+
+fn call_graph_was_built(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM index_metadata WHERE key = ?1",
+        [crate::index::orchestrator::extraction::CALL_GRAPH_BUILT_KEY],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 pub struct CouplingProvider;
 
 impl EnrichmentProvider for CouplingProvider {
@@ -78,16 +93,23 @@ impl CouplingProvider {
             debug!(
                 "structural_edges empty/missing; test_coverage may still be set; no blast edges"
             );
-            // Honesty-only blast when seeds were expected but graph is absent.
-            if !seeds.is_empty() || !test_hints.is_empty() {
+            // Honesty-only blast when seeds were expected but graph is absent. A
+            // symbol that is not indexed yet binds no seed; its callers are unknown too.
+            let has_changed_symbols = packet
+                .changes
+                .iter()
+                .any(|change| change.symbols.as_ref().is_some_and(|s| !s.is_empty()));
+            if has_changed_symbols || !seeds.is_empty() || !test_hints.is_empty() {
+                let note = if call_graph_was_built(conn) {
+                    EMPTY_CALL_GRAPH_NOTE
+                } else {
+                    NO_CALL_GRAPH_NOTE
+                };
                 let blast = crate::impact::packet::BlastRadius {
                     depth_requested: context.config.impact.blast_depth.max(1),
                     depth_applied: context.config.impact.blast_depth.max(1),
                     test_hints,
-                    honesty_notes: vec![
-                        "structural_edges table empty or missing; blast edges unavailable (index with call-graph analysis)"
-                            .to_string(),
-                    ],
+                    honesty_notes: vec![note.to_string()],
                     ..Default::default()
                 };
                 if !blast.is_empty_for_serde() {
@@ -593,6 +615,35 @@ mod tests {
                 metadata: std::collections::BTreeMap::new(),
             }]),
             ..ChangedFile::default()
+        }
+    }
+
+    #[test]
+    fn blast_honesty_without_a_call_graph_covers_symbols_not_indexed_yet() {
+        let storage = storage_with_edge(false);
+        let config = crate::config::model::Config::default();
+        let context = context_for(&storage, &config);
+        let without_symbols = ChangedFile {
+            path: PathBuf::from("docs/guide.md"),
+            status: "Modified".to_string(),
+            symbols: Some(Vec::new()),
+            ..ChangedFile::default()
+        };
+        for (change, notes) in [
+            (
+                changed_symbol("src/new.rs", "ghost", Some("crate::ghost"), None),
+                Some(vec![NO_CALL_GRAPH_NOTE.to_string()]),
+            ),
+            (without_symbols, None),
+        ] {
+            let mut packet = ImpactPacket {
+                changes: vec![change],
+                ..Default::default()
+            };
+            CouplingProvider
+                .enrich_structural_with(&context, &mut packet, &BlastAugment::silent())
+                .unwrap();
+            assert_eq!(packet.blast_radius.map(|blast| blast.honesty_notes), notes);
         }
     }
 

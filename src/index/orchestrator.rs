@@ -67,7 +67,7 @@ pub struct ProjectIndexer {
 mod centrality;
 mod discovery;
 mod docs;
-mod extraction;
+pub(crate) mod extraction;
 pub(crate) mod git_meta;
 pub(crate) mod graph;
 pub(crate) mod lifecycle;
