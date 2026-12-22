@@ -45,6 +45,22 @@ fn a_source_whose_own_tests_run_and_files_that_are_not_code_are_not_named() {
 }
 
 #[test]
+fn a_source_whose_changed_test_file_runs_is_not_named() {
+    let test = "#[test]\nfn runs() {}\n";
+    let module = ("src/c.rs", "#[cfg(test)]\nmod tests;\n");
+    for file in ["src/c/tests.rs", "src/c_tests.rs"] {
+        let plan = fast_plan_for(&[A, module, (file, test)], &[]);
+        assert!(named(&plan).is_empty(), "{file}");
+    }
+    // The tests of another module, and a test file without a test that runs.
+    let ignored = "#[test]\n#[ignore]\nfn waits() {}\n";
+    for file in [("src/d/tests.rs", test), ("src/c/tests.rs", ignored)] {
+        let plan = fast_plan_for(&[A, module, file], &[]);
+        assert_eq!(named(&plan), ["src/c.rs"], "{file:?}");
+    }
+}
+
+#[test]
 fn both_lists_of_a_fast_plan_are_read_apart() {
     let test = "tests/integration/cli_config.rs";
     let files = [

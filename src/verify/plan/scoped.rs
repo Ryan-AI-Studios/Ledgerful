@@ -1190,7 +1190,7 @@ pub(crate) fn build_fast_mapping_plan(
     let mut not_run = Vec::new();
     let mut only_test_files = true;
     let mut every_test_file_runs = true;
-    let mut tested_inside = Vec::new();
+    let mut files_with_tests: Vec<String> = Vec::new();
     for change in &packet.changes {
         let tests = changed_tests(&change.path, repo_root);
         if embedded::is_source_path(&change.path) {
@@ -1201,7 +1201,7 @@ pub(crate) fn build_fast_mapping_plan(
             not_run.push(change.path.to_string_lossy().replace('\\', "/"));
         }
         if !tests.names.is_empty() {
-            tested_inside.push(&change.path);
+            files_with_tests.push(change.path.to_string_lossy().replace('\\', "/"));
         }
         own_stems.extend(tests.names);
     }
@@ -1269,8 +1269,13 @@ pub(crate) fn build_fast_mapping_plan(
                 build_fast_scoped_plan(packet, &stems, inject, config.suite_timeout_secs, &emb);
             let mut no_known_test: Vec<String> = unlinked
                 .iter()
-                .filter(|path| !tested_inside.contains(path))
                 .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .filter(|path| {
+                    !files_with_tests.iter().any(|tests| {
+                        tests == path
+                            || crate::index::test_mapping::is_module_of_test_file(path, tests)
+                    })
+                })
                 .collect();
             no_known_test.sort();
             if let Some(step) = plan.steps.last_mut() {
