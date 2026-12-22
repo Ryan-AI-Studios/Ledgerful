@@ -1351,6 +1351,7 @@ SUCCESS lines, and stale-index banners are off under `--json`.
 | `findings[].factors` | **mixed shape** | Unit variants serialize as **camelCase strings** (`"noTestCoverage"`, `"unreachableFromEntrypoints"`); `GitInactive` is an object `{"gitInactive":{"daysSinceLastCommit":N}}`. **Do not** flatten to string-only. **0363:** labeled trait-impl callables omit `unreachableFromEntrypoints` when dispatch is Ambiguous/unresolved (unknown reachability). No new finding keys. With `includeTests: false`, the list omits `is_test_path` symbols (basename `tests.rs` included) and callables enclosed by an indexed exact `#[cfg(test)]` item in the same file. Enclosure reads the single stored `metadata.cfg` string. That string is exact `#[cfg(test)]` when any preceding attribute is exact `cfg(test)`. A feature-only stack still stores the farthest `#[cfg(`. A stored feature string does not enclose until re-index. `--include-tests` restores them. A restored row, and the same symbol under `--explain`, has no `noTestCoverage` factor. Reachability and git factors stay. Dropping the test-coverage weight can add or remove those restored rows. `heuristicNote` is unchanged. Impact enrichment uses the default omit. MCP `dead_code` still passes include-tests and include-vendor. `schemaVersion` stays 1. A symbol with no byte range is not treated as enclosed. |
 | `heuristicNote` | string | Always present; findings are heuristic, not proof |
 | `callGraphState` | `complete` \| `incomplete` \| `neverBuilt` | Additive 0715; always present, schemaVersion stays 1. Unless `complete`, callers may be missing and live code can be listed |
+| `testLinksMissing` | `true` | Additive 0719; present only when links to tests were lost since they were built, so tested code can be listed. `ledgerful index --incremental` or `--auto-index` rebuilds them |
 
 **Empty results:** `findings: []`, `findingCount: 0`, exit **0**.
 
@@ -1387,9 +1388,12 @@ can take a minute or more. A database from an earlier release counts as
 - **`dead-code`:** unless the graph is complete it prints one warning on stderr
   (also with `--explain`; `--json` has `callGraphState` instead) and refuses `--prune`. `--auto-index`
   builds the graph first, also when it was never built or no file changed.
+  Missing links to tests (0719) are treated in the same way: a warning, or
+  `testLinksMissing` in `--json`; no `--prune`; `--auto-index` builds them.
 - **MCP `dead_code`:** the first text block stays the findings array. Unless the
   graph is complete, a second text block starts with `callGraphState: incomplete.`
-  or `callGraphState: neverBuilt.` and names the command.
+  or `callGraphState: neverBuilt.` and names the command. A block that starts
+  with `testLinksMissing: true.` does the same for the links.
 
 ---
 

@@ -190,10 +190,15 @@ fn query_mapped_tests_by_symbol(conn: &rusqlite::Connection, name: &str) -> Vec<
 /// `tested_file_id`). Path resolution: exact → module/extensionless alias →
 /// unique-only full-input suffix → symbol (shared by `tests -e` and
 /// `verify --explain --entity`).
+///
+/// Warns on stderr when links may be missing.
 pub fn explain_test_mappings(
     conn: &rusqlite::Connection,
     normalized_entity: &str,
 ) -> TestMappingState {
+    if crate::index::test_links::are_missing(conn) {
+        tracing::warn!(target: "cli_summary", "{}", crate::index::test_links::MISSING_NOTE);
+    }
     let total: i64 = match conn.query_row("SELECT count(*) FROM test_mapping", [], |row| row.get(0))
     {
         Ok(c) => c,

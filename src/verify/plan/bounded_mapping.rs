@@ -49,6 +49,9 @@ impl<'a, 'connection> BoundedMapping<'a, 'connection> {
         if indexed_head.as_deref() != Some(expected_head) {
             return Err(MappingUnproved);
         }
+        if crate::index::test_links::are_missing(tx) {
+            return Err(MappingUnproved);
+        }
         // An empty catalog is governed by the ordinary freshness/repair policy.
         tx.query_row("SELECT 1 FROM test_mapping LIMIT 1", [], |_| Ok(()))
             .map_err(|_| MappingUnproved)?;

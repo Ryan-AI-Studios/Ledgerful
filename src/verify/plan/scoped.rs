@@ -917,11 +917,13 @@ pub(crate) fn build_plan_scoped_with_rust_crates(
     };
 
     // 4. Freshness gate — must run before trusting stems.
-    // HeadMismatch auto-repairs once (no flag). Empty still needs --auto-index.
+    // HeadMismatch and LinksMissing auto-repair once (no flag). Empty still needs --auto-index.
     const EMPTY_REMEDIATION: &str =
         "test_mapping is empty; run `ledgerful index --incremental` or use `--auto-index`";
     const HEAD_LAG_REMEDIATION: &str =
         "test_mapping head_hash lags HEAD; run `ledgerful index --incremental`";
+    const LINKS_REMEDIATION: &str =
+        "test_mapping lacks the links of files indexed again; run `ledgerful index --incremental`";
     const UNVERIFIABLE_REMEDIATION: &str = "test_mapping freshness unverifiable; run `ledgerful index --incremental` or use `--auto-index`";
 
     // 0549 D3(d): production includers without inline tests are resolved
@@ -938,6 +940,7 @@ pub(crate) fn build_plan_scoped_with_rust_crates(
                     MappingFreshness::HeadMismatch => "test_mapping head_hash lags HEAD",
                     MappingFreshness::Empty => "test_mapping empty",
                     MappingFreshness::PacketHeadMissing => "test_mapping freshness unverifiable",
+                    MappingFreshness::LinksMissing => "test_mapping lacks links",
                     MappingFreshness::Ok => "test_mapping",
                 };
                 let trigger = format!("auto-index failed ({e}); {class_hint}");
@@ -964,6 +967,7 @@ pub(crate) fn build_plan_scoped_with_rust_crates(
                 MappingFreshness::Empty => EMPTY_REMEDIATION,
                 MappingFreshness::HeadMismatch => HEAD_LAG_REMEDIATION,
                 MappingFreshness::PacketHeadMissing => UNVERIFIABLE_REMEDIATION,
+                MappingFreshness::LinksMissing => LINKS_REMEDIATION,
                 MappingFreshness::Ok => EMPTY_REMEDIATION, // unreachable
             };
             return mapping_cannot_scope_outcome(
@@ -1515,6 +1519,7 @@ pub(crate) fn is_test_mapping_stale(conn: &rusqlite::Connection, packet: &Impact
         MappingFreshness::Empty
             | MappingFreshness::HeadMismatch
             | MappingFreshness::PacketHeadMissing
+            | MappingFreshness::LinksMissing
     )
 }
 
@@ -1525,6 +1530,7 @@ pub(crate) fn is_test_mapping_stale(conn: &rusqlite::Connection, packet: &Impact
 /// | freshness            | auto_index | attempt |
 /// | Ok                   | *          | false   |
 /// | HeadMismatch         | *          | true    |
+/// | LinksMissing         | *          | true    |
 /// | Empty                | false      | false   |
 /// | Empty                | true       | true    |
 /// | PacketHeadMissing    | false      | false   |
@@ -1532,7 +1538,7 @@ pub(crate) fn is_test_mapping_stale(conn: &rusqlite::Connection, packet: &Impact
 pub(crate) fn should_attempt_mapping_repair(freshness: MappingFreshness, auto_index: bool) -> bool {
     match freshness {
         MappingFreshness::Ok => false,
-        MappingFreshness::HeadMismatch => true,
+        MappingFreshness::HeadMismatch | MappingFreshness::LinksMissing => true,
         MappingFreshness::Empty | MappingFreshness::PacketHeadMissing => auto_index,
     }
 }
@@ -1544,10 +1550,10 @@ pub(crate) fn should_attempt_mapping_repair(freshness: MappingFreshness, auto_in
 /// Uses `layout.state_dir` for the DB (shared across linked worktrees) and
 /// `layout.root` as the analysis root — never invents `Layout::new(repo_root)`.
 ///
-/// `packet` is retained for call-site symmetry / future delta-scoped repair;
-/// head_hash is **not** written from the packet (trust store_index_metadata).
+/// `packet` only tells whether the links must be built; head_hash is **not**
+/// written from it (trust store_index_metadata).
 fn run_incremental_index_for_changed_files(
-    _packet: &ImpactPacket,
+    packet: &ImpactPacket,
     layout: &crate::state::layout::Layout,
     config: &VerifyConfig,
 ) -> Result<(), String> {
@@ -1568,6 +1574,17 @@ fn run_incremental_index_for_changed_files(
     indexer
         .incremental_index()
         .map_err(|e| format!("incremental index failed: {e}"))?;
+    // Indexing a file again deletes its links to tests (0719). An older release
+    // left no note of that, so an empty table is built too.
+    let conn = indexer.storage().get_connection();
+    if matches!(
+        classify_test_mapping_freshness(conn, packet),
+        MappingFreshness::LinksMissing | MappingFreshness::Empty
+    ) {
+        indexer
+            .extract_test_mappings()
+            .map_err(|e| format!("links to tests could not be built: {e}"))?;
+    }
 
     // Trust `store_index_metadata` from incremental_index (writes current git
     // HEAD). Do **not** overwrite with packet.head_hash — a stale packet head

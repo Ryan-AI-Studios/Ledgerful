@@ -238,3 +238,133 @@ fn dead_code_prune_waits_for_a_complete_graph_and_auto_index_builds_it__slow() {
         "complete"
     );
 }
+
+/// The filter of the test command that the quick check plans.
+fn planned_tests(root: &Path) -> String {
+    let out = ledgerful(root, &["verify", "--scope", "fast", "--dry-run", "--json"]);
+    let plan: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(plan["refused"], false, "{plan}");
+    let steps = plan["steps"].as_array().unwrap();
+    steps.last().unwrap()["command"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+const MANIFEST: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+/// The freshness row that `tests --json` reports.
+fn mapping_freshness(root: &Path) -> serde_json::Value {
+    let out = ledgerful(root, &["tests", "src/util.rs", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    report["freshness"].clone()
+}
+
+/// 0719: a commit deletes the links of the committed file to its tests. The
+/// quick check builds them again, also when other files kept theirs, and until
+/// then the reports say that links may be missing.
+#[test]
+#[allow(non_snake_case)]
+fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
+    const LINKS: &str = "Links to tests may be missing";
+    let test = |name: &str| format!("#[test]\nfn {name}() {{}}\n");
+    for other_file_keeps_links in [false, true] {
+        let tmp = repo_with_commit_hook();
+        let root = tmp.path();
+        write(root, "Cargo.toml", MANIFEST);
+        fs::create_dir_all(root.join("src/util")).unwrap();
+        write(root, "src/util/tests.rs", &test("checks_util"));
+        if other_file_keeps_links {
+            fs::create_dir_all(root.join("src/other")).unwrap();
+            write(root, "src/other/tests.rs", &test("checks_other"));
+        }
+        commit_with_hook(root, "add tests");
+        ledgerful(root, &["index", "--incremental"]);
+        assert_eq!(metadata(root, "test_links_missing"), None);
+
+        commit_an_edit_and_edit_again(root);
+        assert!(metadata(root, "test_links_missing").is_some());
+        let links: i64 = database(root)
+            .query_row("SELECT COUNT(*) FROM test_mapping", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(links, i64::from(other_file_keeps_links));
+        let packet = change_context(root);
+        assert!(
+            packet["testCoverage"]["notes"].to_string().contains(LINKS),
+            "{packet}"
+        );
+        assert!(
+            packet["nextActions"].to_string().contains(COMMAND),
+            "{packet}"
+        );
+        let row = mapping_freshness(root);
+        assert_eq!(row["status"], "stale", "{row}");
+        let report = ledgerful(root, &["tests", "src/util.rs", "--json"]);
+        assert!(!report.contains("no tests currently map"), "{report}");
+        let dead_code = ledgerful(root, &["dead-code", "--json"]);
+        assert!(dead_code.contains("testLinksMissing"), "{dead_code}");
+        let (stdout, stderr, code) = run_cli_isolated(root, &["dead-code", "--prune"]);
+        assert_ne!(code, 0, "stdout={stdout} stderr={stderr}");
+        assert!(stderr.contains("refused"), "{stderr}");
+
+        if other_file_keeps_links {
+            write(root, "src/other.rs", "pub fn caller() {}\n");
+        }
+        let tests = planned_tests(root);
+        assert!(tests.contains("test(util::tests::)"), "{tests}");
+        assert_eq!(
+            tests.contains("test(other::tests::)"),
+            other_file_keeps_links,
+            "{tests}"
+        );
+        assert_eq!(metadata(root, "test_links_missing"), None);
+        let row = mapping_freshness(root);
+        assert_eq!(row["status"], "available", "{row}");
+        let dead_code = ledgerful(root, &["dead-code", "--json"]);
+        assert!(!dead_code.contains("testLinksMissing"), "{dead_code}");
+        let packet = change_context(root);
+        assert!(
+            !packet["testCoverage"]["notes"].to_string().contains(LINKS),
+            "{packet}"
+        );
+    }
+}
+
+/// 0719: `dead-code --auto-index` builds missing links itself, and the quick
+/// check with `--auto-index` fills an empty table.
+#[test]
+#[allow(non_snake_case)]
+fn dead_code_auto_index_builds_missing_links_to_tests__slow() {
+    let tmp = repo_with_commit_hook();
+    let root = tmp.path();
+    write(root, "Cargo.toml", MANIFEST);
+    fs::create_dir_all(root.join("src/util")).unwrap();
+    write(root, "src/util/tests.rs", "#[test]\nfn checks_util() {}\n");
+    commit_with_hook(root, "add tests");
+    ledgerful(root, &["index", "--incremental"]);
+    commit_an_edit_and_edit_again(root);
+    assert!(metadata(root, "test_links_missing").is_some());
+
+    let out = ledgerful(root, &["dead-code", "--auto-index", "--json"]);
+    assert!(!out.contains("testLinksMissing"), "{out}");
+    assert_eq!(metadata(root, "test_links_missing"), None);
+    let links: i64 = database(root)
+        .query_row("SELECT COUNT(*) FROM test_mapping", [], |row| row.get(0))
+        .unwrap();
+    assert!(links > 0);
+
+    // Release 0.2.25 could leave an empty table without the mark.
+    database(root)
+        .execute("DELETE FROM test_mapping", [])
+        .unwrap();
+    let args = [
+        "verify",
+        "--scope",
+        "fast",
+        "--dry-run",
+        "--json",
+        "--auto-index",
+    ];
+    let plan: serde_json::Value = serde_json::from_str(ledgerful(root, &args).trim()).unwrap();
+    assert_eq!(plan["refused"], false, "{plan}");
+}

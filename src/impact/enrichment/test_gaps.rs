@@ -186,6 +186,9 @@ fn collect_extra_notes(conn: &Connection, opts: &TestGapsOpts) -> Vec<String> {
     if let Some(note) = staleness_note(conn, opts.head_hash.as_deref()) {
         extra.push(note);
     }
+    if crate::index::test_links::are_missing(conn) {
+        extra.push(crate::index::test_links::MISSING_NOTE.to_string());
+    }
     extra
 }
 
