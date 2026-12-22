@@ -226,16 +226,17 @@ pub(super) fn plan_mocha_steps(
             }
         }
         let mirror = mirror_directory(dir);
-        if !listings.contains_key(&mirror) {
-            match mirror_files(&root, &mirror) {
-                Some(names) => {
-                    if !in_nested_package(&root, &mirror) {
-                        listings.insert(mirror, names);
-                    }
+        if listings.contains_key(&mirror) {
+            continue;
+        }
+        match mirror_files(&root, &mirror) {
+            Some(names) => {
+                if !in_nested_package(&root, &mirror) {
+                    listings.insert(mirror, names);
                 }
-                None => {
-                    unreadable_mirrors.insert(folder_arg(&mirror));
-                }
+            }
+            None => {
+                unreadable_mirrors.insert(folder_arg(&mirror));
             }
         }
     }
