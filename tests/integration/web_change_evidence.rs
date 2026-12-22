@@ -96,9 +96,13 @@ impl Checkout {
     }
 
     pub(super) fn attest(&self, base: &str) -> Value {
+        self.attest_named("parent", base)
+    }
+
+    pub(super) fn attest_named(&self, name: &str, base: &str) -> Value {
         let output = self
             .command(BIN)
-            .args(["change-evidence", "attest-baseline", "parent", "--json"])
+            .args(["change-evidence", "attest-baseline", name, "--json"])
             .output()
             .expect("run baseline attestation");
         let attested: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);

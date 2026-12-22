@@ -1452,6 +1452,23 @@ fn linux_real_symlink_escape_and_initialized_submodule_canary_are_never_read__sl
         serde_json::from_str(&original_rows[0].input_identity_json).expect("envelope");
     assert_eq!(envelope["entryCount"], 2);
 
+    // A refused repeat leaves the stored row alone. HEAD still equals the base here.
+    let link_path = checkout.root.join("links/escape");
+    remove_fixture_entry(&link_path);
+    fs::create_dir_all(&link_path).expect("wrong-kind link directory");
+    let refused = checkout.cli_json(
+        &["change-evidence", "attest-baseline", "parent", "--json"],
+        1,
+    );
+    assert_eq!(refused["status"], "unavailable", "{refused}");
+    assert_eq!(
+        refused["reasonCodes"],
+        json!(["index-discovery-unavailable"])
+    );
+    assert_eq!(checkout.attestations(), original_rows);
+    remove_fixture_tree(&link_path);
+    checkout.place_link("links/escape", target);
+
     checkout.write_changed_sources();
     checkout.stage_changed_sources();
     let head = checkout.commit_staged("head");
@@ -1489,53 +1506,7 @@ fn linux_real_symlink_escape_and_initialized_submodule_canary_are_never_read__sl
     }
     assert!(!packet_text.contains("links/escape"));
     assert!(!packet_text.contains("modules/nested"));
-
-    checkout.reset_index_to(&base);
-    checkout.write_base_sources();
-    let link_path = checkout.root.join("links/escape");
-    let gitlink_path = checkout.root.join("modules/nested");
-    remove_fixture_entry(&link_path);
-    fs::create_dir_all(&link_path).expect("wrong-kind link directory");
-    let refused = checkout.cli_json(
-        &["change-evidence", "attest-baseline", "parent", "--json"],
-        1,
-    );
-    assert_eq!(refused["status"], "unavailable", "{refused}");
-    assert_eq!(
-        refused["reasonCodes"],
-        json!(["index-discovery-unavailable"])
-    );
-    assert_eq!(checkout.attestations(), original_rows);
-
-    remove_fixture_tree(&link_path);
-    checkout.place_link("links/escape", target);
-    remove_fixture_tree(&gitlink_path);
-    let outside_dir = checkout.fixture.join("outside-dir");
-    fs::create_dir_all(&outside_dir).expect("outside directory");
-    std::os::unix::fs::symlink(&outside_dir, &gitlink_path)
-        .expect("symlink directory at gitlink path");
-    let refused = checkout.cli_json(
-        &["change-evidence", "attest-baseline", "parent", "--json"],
-        1,
-    );
-    assert_eq!(refused["status"], "unavailable", "{refused}");
-    assert_eq!(
-        refused["reasonCodes"],
-        json!(["index-discovery-unavailable"])
-    );
-    assert_eq!(checkout.attestations(), original_rows);
-
-    remove_fixture_entry(&gitlink_path);
-    let refused = checkout.cli_json(
-        &["change-evidence", "attest-baseline", "parent", "--json"],
-        1,
-    );
-    assert_eq!(refused["status"], "unavailable", "{refused}");
-    assert_eq!(
-        refused["reasonCodes"],
-        json!(["index-discovery-unavailable"])
-    );
-    assert_eq!(checkout.attestations(), original_rows);
+    // The wrong-kind test covers a folder, file or outside link at these paths.
 }
 
 fn policy_input_special_refused(entry_name: &str) {
@@ -2239,7 +2210,7 @@ fn bad_special_paths_parent_only(category: &str) {
             .to_string(),
     );
     let seed_head = checkout.git(&["rev-parse", "HEAD"]).trim().to_owned();
-    let seed_attested = checkout.attest(&seed_head);
+    let seed_attested = checkout.attest_named("seed", &seed_head);
     cli_outputs.push(seed_attested.to_string());
 
     let mut base_entries = vec![
@@ -2449,7 +2420,7 @@ fn unattestable_parent_context_refuses_before_store_lookup__slow() {
     let seed_base = checkout.commit("seed baseline");
     checkout.cli(&["index", "--full"], 0);
     checkout.cli_json(&["baseline", "create", "seed", "--json"], 0);
-    let seed_attested = checkout.attest(&seed_base);
+    let seed_attested = checkout.attest_named("seed", &seed_base);
     let scope = seed_attested["repoScope"]
         .as_str()
         .expect("scope")
@@ -2639,7 +2610,7 @@ fn restricted_reads_keep_history_through_the_daemon__slow() {
     checkout.cli(&["init"], 0);
     checkout.cli(&["index", "--full"], 0);
     checkout.cli_json(&["baseline", "create", "seed", "--json"], 0);
-    let seeded = checkout.attest(&seed_base);
+    let seeded = checkout.attest_named("seed", &seed_base);
     let scope = seeded["repoScope"].as_str().expect("scope").to_owned();
     let seed_digest = seeded["baselineDigest"]
         .as_str()
@@ -2714,11 +2685,11 @@ fn restricted_reads_keep_history_through_the_daemon__slow() {
             packet["baselineCandidates"].clone(),
             packet["comparison"].clone(),
         );
-        if first_sections.is_none() {
-            first_sections = Some(sections);
-        } else {
-            let first = first_sections.as_ref().expect("first restricted shape");
-            assert_eq!(&sections, first, "{label} differs from restricted shape");
+        match &first_sections {
+            Some(first) => {
+                assert_eq!(&sections, first, "{label} differs from restricted shape");
+            }
+            None => first_sections = Some(sections),
         }
         let foreign = daemon.get(&query(UNKNOWN_SCOPE, head, base), true, None);
         foreign.problem(404, "pair-not-found");
