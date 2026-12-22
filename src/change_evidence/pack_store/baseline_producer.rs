@@ -158,7 +158,7 @@ mod platform {
         facts.repo_scope = Some(scope);
         facts.baseline_digest = Some(baseline.digest().to_owned());
 
-        let (projection, unsupported_path) = {
+        let (projection, git_only_preparation) = {
             let owner = store.observation();
             match owner.observe_changed_files(
                 head,
@@ -168,19 +168,33 @@ mod platform {
                     path_bytes: 100 * 1024,
                 },
             ) {
-                Ok(files) => (
-                    PreparedGit::from_files(&files).map_err(write_reason)?,
-                    files.head_has_unsupported_checkout_path,
-                ),
+                Ok(files) => {
+                    let special_present =
+                        files.parent_has_special_entries || files.head_has_special_entries;
+                    if special_present && files.has_ambiguous_special_entries {
+                        return Err(reason("pair-unavailable"));
+                    }
+                    if special_present && files.has_opaque_policy_input {
+                        return Err(reason("scope-unavailable"));
+                    }
+                    let git_only_preparation =
+                        special_present || files.head_has_unsupported_checkout_path;
+                    (
+                        PreparedGit::from_files(&files).map_err(write_reason)?,
+                        git_only_preparation,
+                    )
+                }
                 Err(_) => (PreparedGit::Unavailable, false),
             }
         };
         let observed = Utc::now();
         let mut held_comparison = None;
-        let (generation, comparison, marker, project_config) = if unsupported_path {
-            // This proof covers immutable Git objects only. The strict checkout
-            // proof cannot admit the HEAD, so no comparison or index marker is kept.
+        let (generation, comparison, marker, project_config) = if git_only_preparation {
+            // This proof covers immutable Git objects only. A tree with an
+            // unsupported checkout path, or with a link or submodule entry, is
+            // kept as Git-only evidence without a comparison or index marker.
             let owner = store.observation();
+            // A project config that is a link in either tree was refused above.
             let (_, _, config) = baseline_discovery::read_project_config(
                 &owner.root,
                 &mut owner.io,
