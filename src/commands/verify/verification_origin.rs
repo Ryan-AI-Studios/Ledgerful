@@ -248,6 +248,9 @@ pub(super) fn emit_verify_dry_run_json(
         matched_steps,
         dataset_keys,
         steps: planned,
+        changed_sources_without_tests: plan
+            .map(crate::verify::plan::changed_sources_without_tests)
+            .unwrap_or_default(),
         execution_assurance: Some(assurance.clone()),
         selection_evidence: Some(selection.build(steps, &[], plan, true, warning_count)),
         fast_check: selection.fast_check.map(fast_outcome::planned_json),

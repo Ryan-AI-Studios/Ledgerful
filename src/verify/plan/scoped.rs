@@ -175,6 +175,32 @@ fn is_product_change(change: &crate::impact::packet::ChangedFile) -> bool {
 /// the description of the nextest step or of a refusal.
 const NOT_RUN: &str = "changed test files with tests that are not known to run (ignored, outside the nextest default filter, or not readable): ";
 
+/// Introduces the changed Rust sources for which no test is known, in the
+/// description of the nextest step. It stands before [`NOT_RUN`].
+const NO_KNOWN_TEST: &str = "changed sources with no known test: ";
+
+/// The changed Rust sources of a fast plan for which no test is known.
+pub(crate) fn changed_sources_without_tests(plan: &VerificationPlan) -> Vec<String> {
+    plan.steps
+        .iter()
+        .filter_map(|step| step.description.split_once(NO_KNOWN_TEST))
+        .map(|(_, rest)| {
+            rest.split_once(NOT_RUN)
+                .map_or(rest, |(files, _)| files.trim_end_matches("; "))
+        })
+        .flat_map(|files| files.split(", "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A changed file that is named when no test is known for it. Test files are
+/// reported through [`NOT_RUN`], and `docs/` and `packaging/` are not code.
+fn is_rust_source(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "rs")
+        && !crate::index::test_mapping::is_test_path(&path.to_string_lossy())
+        && !is_non_code_cheap_path(path)
+}
+
 /// The changed test files of a fast plan whose tests do not all run.
 pub(crate) fn changed_tests_not_run(plan: &VerificationPlan) -> Vec<String> {
     plan.steps
@@ -1032,6 +1058,8 @@ enum MappingOutcome {
     Scoped {
         stems: Vec<String>,
         emb: EmbeddedDecision,
+        /// Changed Rust sources without a link to a test.
+        unlinked: Vec<std::path::PathBuf>,
     },
 }
 
@@ -1110,6 +1138,23 @@ fn decide_fast_mapping<E>(
     if refusal_only && scoped_stems.is_some() {
         return Ok(None);
     }
+    let mut unlinked = Vec::new();
+    if scoped_stems.is_some() {
+        for change in packet
+            .changes
+            .iter()
+            .filter(|change| is_rust_source(&change.path))
+        {
+            let single = ImpactPacket {
+                changes: vec![change.clone()],
+                head_hash: packet.head_hash.clone(),
+                ..ImpactPacket::default()
+            };
+            if lookup(&single)?.is_none() {
+                unlinked.push(change.path.clone());
+            }
+        }
+    }
     if let Some(stems) = scoped_stems.as_mut() {
         stems.extend(includer_stems);
         stems.extend(emb.stems.iter().cloned());
@@ -1117,7 +1162,11 @@ fn decide_fast_mapping<E>(
         stems.dedup();
     }
     let outcome = match scoped_stems {
-        Some(stems) => MappingOutcome::Scoped { stems, emb },
+        Some(stems) => MappingOutcome::Scoped {
+            stems,
+            emb,
+            unlinked,
+        },
         None => MappingOutcome::NoMapping {
             trigger: "test_mapping has no mappings for the changed files",
             emb,
@@ -1141,6 +1190,7 @@ pub(crate) fn build_fast_mapping_plan(
     let mut not_run = Vec::new();
     let mut only_test_files = true;
     let mut every_test_file_runs = true;
+    let mut tested_inside = Vec::new();
     for change in &packet.changes {
         let tests = changed_tests(&change.path, repo_root);
         if embedded::is_source_path(&change.path) {
@@ -1149,6 +1199,9 @@ pub(crate) fn build_fast_mapping_plan(
         }
         if tests.left_out {
             not_run.push(change.path.to_string_lossy().replace('\\', "/"));
+        }
+        if !tests.names.is_empty() {
+            tested_inside.push(&change.path);
         }
         own_stems.extend(tests.names);
     }
@@ -1167,7 +1220,11 @@ pub(crate) fn build_fast_mapping_plan(
                 && emb.needs_mapping.is_empty() =>
         {
             let stems = emb.stems.clone();
-            MappingOutcome::Scoped { stems, emb }
+            MappingOutcome::Scoped {
+                stems,
+                emb,
+                unlinked: Vec::new(),
+            }
         }
         MappingOutcome::NoMapping { trigger, .. } => cannot_run(trigger),
         // A link of the test file leads to tests of other files.
@@ -1183,7 +1240,11 @@ pub(crate) fn build_fast_mapping_plan(
     };
     match outcome {
         MappingOutcome::NoMapping { .. } => unreachable!("resolved above"),
-        MappingOutcome::Scoped { mut stems, emb } => {
+        MappingOutcome::Scoped {
+            mut stems,
+            emb,
+            unlinked,
+        } => {
             stems.extend(own_stems);
             stems.sort();
             stems.dedup();
@@ -1206,11 +1267,21 @@ pub(crate) fn build_fast_mapping_plan(
             }
             let mut plan =
                 build_fast_scoped_plan(packet, &stems, inject, config.suite_timeout_secs, &emb);
-            if !not_run.is_empty()
-                && let Some(step) = plan.steps.last_mut()
-            {
-                step.description
-                    .push_str(&format!("; {NOT_RUN}{}", not_run.join(", ")));
+            let mut no_known_test: Vec<String> = unlinked
+                .iter()
+                .filter(|path| !tested_inside.contains(path))
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .collect();
+            no_known_test.sort();
+            if let Some(step) = plan.steps.last_mut() {
+                if !no_known_test.is_empty() {
+                    step.description
+                        .push_str(&format!("; {NO_KNOWN_TEST}{}", no_known_test.join(", ")));
+                }
+                if !not_run.is_empty() {
+                    step.description
+                        .push_str(&format!("; {NOT_RUN}{}", not_run.join(", ")));
+                }
             }
             plan
         }

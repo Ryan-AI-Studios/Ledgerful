@@ -921,6 +921,9 @@ fn execute_verify_inner(
                 &assurance,
             );
         }
+        if let Some(plan) = plan.as_ref() {
+            print_sources_without_tests(plan);
+        }
         if let Some(line) = &base_line {
             println!("{line}");
         }
@@ -1376,10 +1379,42 @@ fn announce_live_plan(plan: &VerificationPlan, json: bool, dry_run: bool, verbos
                 "ℹ".if_supports_color(Stream::Stdout, |s| s.cyan())
             );
         }
+        print_sources_without_tests(plan);
     }
     if verbose && !json && !dry_run {
         print_verify_plan(plan);
     }
+}
+
+fn print_sources_without_tests(plan: &VerificationPlan) {
+    let files = crate::verify::plan::changed_sources_without_tests(plan);
+    if let Some(line) = sources_without_tests_line(&files) {
+        println!(
+            "{} {line}",
+            "ℹ".if_supports_color(Stream::Stdout, |s| s.cyan())
+        );
+    }
+}
+
+/// A few names, then how many there are. JSON lists all of them.
+fn sources_without_tests_line(files: &[String]) -> Option<String> {
+    const SHOWN: usize = 3;
+    if files.is_empty() {
+        return None;
+    }
+    let names = files
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rest = match files.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(" and {more} more ({} in all)", files.len()),
+    };
+    Some(format!(
+        "Changed sources with no known test: {names}{rest}."
+    ))
 }
 
 fn print_fallback_announcement(reason: &str, refused: bool) {
@@ -1950,6 +1985,22 @@ fn manual_step(command: String, timeout_secs: u64) -> VerificationStep {
 mod material_verify_path_tests {
     use super::is_material_verify_path;
     use std::path::Path;
+
+    #[test]
+    fn sources_without_tests_line_names_a_few_then_the_number() {
+        let files: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(super::sources_without_tests_line(&[]), None);
+        assert_eq!(
+            super::sources_without_tests_line(&files[..1]).as_deref(),
+            Some("Changed sources with no known test: a.rs.")
+        );
+        assert_eq!(
+            super::sources_without_tests_line(&files).as_deref(),
+            Some("Changed sources with no known test: a.rs, b.rs, c.rs and 2 more (5 in all).")
+        );
+    }
 
     #[test]
     fn cpp_source_and_header_are_material() {

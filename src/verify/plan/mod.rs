@@ -101,7 +101,9 @@ mod shared_infra;
 
 pub use full::{build_plan, resolve_default_test_command, resolve_doctest_command};
 pub use scoped::{build_plan_scoped, build_plan_scoped_with_options};
-pub(crate) use scoped::{build_plan_scoped_with_rust_crates, changed_tests_not_run};
+pub(crate) use scoped::{
+    build_plan_scoped_with_rust_crates, changed_sources_without_tests, changed_tests_not_run,
+};
 
 pub(crate) use coverage::{FastLanguage, documents_only, fast_language, is_document};
 pub(crate) use ecosystem::fast_planner_owns_repository;

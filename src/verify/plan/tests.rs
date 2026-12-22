@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 mod jest;
 mod mocha;
+mod no_known_test;
 
 fn empty_packet() -> ImpactPacket {
     ImpactPacket {
