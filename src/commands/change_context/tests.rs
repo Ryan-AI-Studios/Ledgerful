@@ -2141,10 +2141,30 @@ fn build_says_when_callers_of_a_new_function_are_unknown() {
     .unwrap();
     assert!(
         packet
+            .summary
+            .ends_with(" Callers may be missing: the call graph is incomplete."),
+        "{}",
+        packet.summary
+    );
+    assert!(
+        packet
             .next_actions
             .iter()
-            .any(|action| action == "ledgerful index --analyze-graph"),
+            .any(|action| action == "ledgerful index --incremental"),
         "{:?}",
         packet.next_actions
+    );
+    let notes = packet.blast.expect("blast").honesty_notes;
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.starts_with("Callers may be missing")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes
+            .iter()
+            .any(|note| note.contains("No reverse callers found")),
+        "{notes:?}"
     );
 }

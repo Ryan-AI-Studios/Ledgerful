@@ -147,6 +147,13 @@ fn seed_dead_code_fixture(root: &Path, _symbol_count: usize) {
     // No structural edges touch symbol id=1, so it is unreachable from the
     // entrypoint. This is the deterministic prune target.
 
+    // Hand-seeded edges stand for a finished build.
+    conn.execute(
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '1')",
+        [],
+    )
+    .unwrap();
+
     storage.shutdown().unwrap();
 }
 
@@ -307,6 +314,13 @@ fn seed_dead_symbols_in_lib(root: &Path, symbols: &[(&str, i64, i64)]) {
         )
         .unwrap();
     }
+
+    // Hand-seeded edges stand for a finished build.
+    conn.execute(
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '1')",
+        [],
+    )
+    .unwrap();
 
     storage.shutdown().unwrap();
 }

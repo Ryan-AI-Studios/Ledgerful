@@ -21,7 +21,8 @@ index already exists. It does **not** index, does not run SCIP, and is **not** t
 forbidden idle background indexer.
 
 **Note (not a product tier):** the post-commit hook may call `incremental_index`
-when installed. That is not user-facing `--auto-index`.
+when installed, and then rebuilds a call graph that builds quickly. That is not
+user-facing `--auto-index`.
 
 ## Forbidden
 
@@ -75,6 +76,10 @@ Cozo native).
 | Age-fresh + content-hash clean | No-op |
 
 Never SCIP. Never `--analyze-graph` on this path.
+
+The shared refresh builds no call graph. `dead-code --auto-index` then builds
+the native call graph unless it is complete, also when no file changed (see
+**Call graph state (0715)** in `docs/agent-output-contract.md`).
 
 ## Drift-stale vs time-stale
 
