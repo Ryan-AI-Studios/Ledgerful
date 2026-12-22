@@ -111,6 +111,28 @@ fn mirror_directory(dir: &str) -> String {
     }
 }
 
+/// The files of a mirror folder whose every segment is spelled as on disk: a
+/// lookup alone would take `Test` for `test` on Windows. A missing folder or a
+/// link has none; `None` when a folder cannot be listed.
+fn mirror_files(root: &Path, dir: &str) -> Option<BTreeSet<String>> {
+    let mut current = root.to_path_buf();
+    for segment in dir.split('/') {
+        let mut is_folder = false;
+        for entry in std::fs::read_dir(&current).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_name() == *segment {
+                is_folder = entry.file_type().ok()?.is_dir();
+                break;
+            }
+        }
+        if !is_folder {
+            return Some(BTreeSet::new());
+        }
+        current.push(segment);
+    }
+    folder_files(root, dir)
+}
+
 fn refuse(text: String) -> String {
     format!("{text}; {REMEDY}")
 }
@@ -166,6 +188,7 @@ pub(super) fn plan_mocha_steps(
 
     let mut listings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut unreadable: BTreeSet<String> = BTreeSet::new();
+    let mut unreadable_mirrors: BTreeSet<String> = BTreeSet::new();
     for source in &collected.sources {
         let dir = directory_of(source.as_str());
         match folder_files(&root, dir) {
@@ -178,13 +201,23 @@ pub(super) fn plan_mocha_steps(
         }
         let mirror = mirror_directory(dir);
         if !listings.contains_key(&mirror) && !in_nested_package(&root, &mirror) {
-            let names = folder_files(&root, &mirror).unwrap_or_default();
-            listings.insert(mirror, names);
+            match mirror_files(&root, &mirror) {
+                Some(names) => {
+                    listings.insert(mirror, names);
+                }
+                None => {
+                    unreadable_mirrors.insert(folder_arg(&mirror));
+                }
+            }
         }
     }
     refuse_listed(
         &unreadable,
         "changed Node folder(s) not found or not readable on disk",
+    )?;
+    refuse_listed(
+        &unreadable_mirrors,
+        "matching test folder(s) that could not be listed",
     )?;
 
     let mut selected: BTreeSet<String> = collected

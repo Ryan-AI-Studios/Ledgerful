@@ -1060,6 +1060,31 @@ fn mocha_fast_selection_table() {
             &format!("case differs {file}"),
         );
     }
+    // A folder is spelled exactly as well, also where the disk ignores case.
+    for (source, file) in [
+        ("src/a.js", "Test/a.test.js"),
+        ("src/User/a.js", "test/user/a.test.js"),
+    ] {
+        for changed in [vec![source], vec![source, file]] {
+            let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &[source, file]);
+            let changes = changed.iter().map(|path| node_change(path)).collect();
+            assert_mocha_err(
+                mocha_at_root(&root, changes),
+                &mocha_rm6(source),
+                &format!("folder case differs {changed:?}"),
+            );
+        }
+    }
+    {
+        let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &["src/a.js", "test/a.test.js"]);
+        let renamed = py_change("src/a.js", "Renamed", Some("src/old.js"));
+        assert_mocha_step(
+            mocha_at_root(&root, vec![renamed]),
+            &["test/a.test.js"],
+            &mocha_found_description(1, 1),
+            "a renamed source selects by its new name",
+        );
+    }
     {
         let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &["test.js"]);
         let result = mocha_at_root(&root, vec![node_change("test.js")]);
@@ -1355,6 +1380,28 @@ fn mocha_fast_unix_links_and_real_ancestors() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn mocha_fast_refuses_a_mirror_folder_it_cannot_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = ["src/a.js", "src/a.test.js", "test/a.test.js"];
+    let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &files);
+    let mirror = root.join("test");
+    let set = |mode| fs::set_permissions(&mirror, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o111);
+    let locked = fs::read_dir(&mirror).is_err();
+    let result = mocha_at_root(&root, vec![node_change("src/a.js")]);
+    set(0o755);
+    // The superuser can list it anyway.
+    if locked {
+        assert_mocha_err(
+            result,
+            "matching test folder(s) that could not be listed: ./test",
+            "unreadable mirror",
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn mocha_fast_windows_link_containment() {
@@ -1437,6 +1484,30 @@ fn mocha_fast_windows_link_containment() {
         let result = mocha_at_root(&root, vec![node_change("src/a.js")]);
         fs::remove_dir(&link).unwrap();
         assert_mocha_err(result, MOCHA_RM3, "prefix sibling junction");
+    }
+    {
+        // The settings stand only above the junction, not above the real folder.
+        let (tmp, root) = mocha_fixture_under("real/repo", MOCHA_PKG, "12.0.3", &files);
+        let outer = tmp.path().join("outer");
+        fs::create_dir_all(&outer).unwrap();
+        fs::write(outer.join(".mocharc.json"), "{}\n").unwrap();
+        let alias = outer.join("alias");
+        make_junction(&alias, root.as_std_path());
+        let result = mocha_steps(
+            &root,
+            vec![node_change("src/a.js")],
+            Host::Windows,
+            &alias,
+            None,
+        );
+        fs::remove_dir(&alias).unwrap();
+        let shown = dunce::canonicalize(&outer).unwrap();
+        let shown = shown.display().to_string().replace('\\', "/");
+        assert_mocha_err(
+            result,
+            &mocha_rm4(&format!("{shown}/.mocharc.json")),
+            "settings above the junction",
+        );
     }
     {
         let (_tmp, root) = mocha_fixture_under("repo", MOCHA_PKG, "12.0.3", &files);

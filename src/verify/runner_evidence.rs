@@ -1730,6 +1730,21 @@ fn mocha_count_word(line: &str) -> Option<usize> {
     })
 }
 
+/// `line` without its escape sequences.
+fn without_escapes(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            plain.push(ch);
+        } else if chars.next_if_eq(&'[').is_some() {
+            while chars.next_if(|ch| !ch.is_ascii_alphabetic()).is_some() {}
+            chars.next();
+        }
+    }
+    plain
+}
+
 /// The number of one well-formed summary line.
 fn mocha_count(line: &str, word: usize) -> Option<u64> {
     let (number, tail) = line.strip_prefix("  ")?.split_once(' ')?;
@@ -1763,6 +1778,15 @@ fn mocha_counts(stdout: &str) -> Result<TestCounts, ParseFault> {
         .enumerate()
         .filter_map(|(index, line)| mocha_count_word(line).map(|word| (index, word, line)))
         .collect();
+    // A count that an unknown escape sequence hides must not vanish.
+    let hidden = text.split('\n').any(|line| {
+        line.contains('\u{1b}')
+            && mocha_count_word(line).is_none()
+            && mocha_count_word(&without_escapes(line)).is_some()
+    });
+    if hidden {
+        return Err(ParseFault::Unreadable);
+    }
     let passing = lines.iter().filter(|(_, word, _)| *word == 0).count();
     if passing == 0 {
         return Err(ParseFault::Unreadable);
@@ -2188,14 +2212,19 @@ pub(crate) fn jest_project_gate(root: &Path, launch: &Path) -> Result<PathBuf, S
             "the installed Jest is version {version}; fast scope plans Jest 28.0.0 to 30.5.2 only (five releases were tried, and other releases have not been checked)"
         ));
     }
+    read_root_manifest(&root, "jest")?;
     Ok(root)
 }
 
-/// True when the root `package.json` has a `mocha` key, with any value.
-fn has_mocha_key(root: &Path) -> Result<bool, String> {
+/// The root `package.json`, when its `test` script is still `script` and npm
+/// would still run nothing around it.
+fn read_root_manifest(root: &Path, script: &str) -> Result<JsonObject, String> {
+    let path = root.join("package.json");
     let mut bytes = Vec::new();
-    std::fs::File::open(root.join("package.json"))
+    let object = std::fs::symlink_metadata(&path)
         .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|_| std::fs::File::open(&path).ok())
         .and_then(|file| {
             file.take(MAX_PACKAGE_BYTES + 1)
                 .read_to_end(&mut bytes)
@@ -2203,10 +2232,24 @@ fn has_mocha_key(root: &Path) -> Result<bool, String> {
         })
         .filter(|_| bytes.len() as u64 <= MAX_PACKAGE_BYTES)
         .and_then(|_| serde_json::from_slice::<JsonObject>(&bytes).ok())
-        .map(|object| object.contains_key("mocha"))
         .ok_or_else(|| {
             "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change".to_string()
-        })
+        })?;
+    let scripts = object.get("scripts").and_then(serde_json::Value::as_object);
+    let test = scripts
+        .and_then(|map| map.get("test"))
+        .and_then(serde_json::Value::as_str);
+    if test.map(str::trim) != Some(script) {
+        return Err(format!(
+            "the `test` script of package.json is not exactly `{script}`"
+        ));
+    }
+    if scripts.is_some_and(|map| map.contains_key("pretest") || map.contains_key("posttest")) {
+        return Err(format!(
+            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `{script}` run would skip"
+        ));
+    }
+    Ok(object)
 }
 
 fn entry_exists(path: &Path) -> std::io::Result<bool> {
@@ -2219,15 +2262,19 @@ fn entry_exists(path: &Path) -> std::io::Result<bool> {
 
 /// Mocha takes the nearest settings file from its folder upwards, without
 /// stopping at the repository, so every parent folder counts. `root` is
-/// canonical.
+/// canonical. A folder reached through a Windows junction has other parents
+/// than the real one, and Mocha may see either, so both are checked.
 fn scan_mocha_settings(
     root: &Path,
+    launch: &Path,
     has_key: bool,
     exists: &dyn Fn(&Path) -> std::io::Result<bool>,
 ) -> Result<(), String> {
     let mut found: Vec<String> = Vec::new();
     let mut unknown: Option<String> = None;
-    'folders: for (depth, dir) in root.ancestors().enumerate() {
+    let chains = settings_search_chains(root, launch, true);
+    let folders = chains.iter().flat_map(|chain| chain.iter().enumerate());
+    'folders: for (depth, dir) in folders {
         if depth > MAX_SETTINGS_PARENTS {
             unknown = Some(format!(
                 "fast scope stopped looking for Mocha settings after {MAX_SETTINGS_PARENTS} parent folders, so it cannot tell which test files would run"
@@ -2236,7 +2283,12 @@ fn scan_mocha_settings(
         }
         for name in MOCHA_SETTINGS_NAMES {
             match exists(&dir.join(name)) {
-                Ok(true) => found.push(settings_file_text(root, dir, name)),
+                Ok(true) => {
+                    let text = settings_file_text(root, dir, name);
+                    if !found.contains(&text) {
+                        found.push(text);
+                    }
+                }
                 Ok(false) => {}
                 Err(_) => {
                     unknown = Some(format!(
@@ -2247,7 +2299,7 @@ fn scan_mocha_settings(
                 }
             }
         }
-        if depth == 0 && has_key {
+        if dir == root && has_key {
             found.push("package.json (mocha key)".to_string());
         }
     }
@@ -2272,7 +2324,8 @@ pub(crate) fn mocha_project_gate(
         return Err(text);
     }
     read_mocha_install(&root)?;
-    scan_mocha_settings(&root, has_mocha_key(&root)?, &entry_exists)?;
+    let has_key = read_root_manifest(&root, "mocha")?.contains_key("mocha");
+    scan_mocha_settings(&root, launch, has_key, &entry_exists)?;
     let blank = |text: &std::ffi::OsStr| text.to_str().is_some_and(|text| text.trim().is_empty());
     if options.is_some_and(|text| !blank(text)) {
         return Err("MOCHA_OPTIONS is set in the environment, which Mocha reads as extra options on top of the command line, so fast scope cannot tell what the run would do".to_string());
@@ -4917,6 +4970,11 @@ mod tests {
                 unread,
             ),
             (
+                "escape inside the failing line",
+                "\n  1 passing (3ms)\n  1 \u{1b}[Kfailing\n".to_string(),
+                unread,
+            ),
+            (
                 "two summaries",
                 "\n  1 passing (3ms)\n\n  2 passing (3ms)\n".to_string(),
                 ambiguous,
@@ -5008,7 +5066,7 @@ mod tests {
             assert_eq!(recheck_before_spawn(&step, &root, &root), Ok(()));
         }
         type Change = fn(&Path);
-        let changes: [(&str, Change); 5] = [
+        let changes: [(&str, Change); 8] = [
             ("version", |root| {
                 std::fs::write(
                     root.join("node_modules/mocha/package.json"),
@@ -5024,6 +5082,27 @@ mod tests {
             }),
             ("parent settings", |root| {
                 std::fs::write(root.parent().unwrap().join(".mocharc.yml"), "x: 1\n").unwrap();
+            }),
+            ("other script", |root| {
+                std::fs::write(
+                    root.join("package.json"),
+                    "{\"scripts\":{\"test\":\"mocha --recursive\"}}\n",
+                )
+                .unwrap();
+            }),
+            ("pretest", |root| {
+                std::fs::write(
+                    root.join("package.json"),
+                    "{\"scripts\":{\"pretest\":\"node x.js\",\"test\":\"mocha\"}}\n",
+                )
+                .unwrap();
+            }),
+            ("posttest", |root| {
+                std::fs::write(
+                    root.join("package.json"),
+                    "{\"scripts\":{\"posttest\":\"node x.js\",\"test\":\"mocha\"}}\n",
+                )
+                .unwrap();
             }),
             ("package key", |root| {
                 std::fs::write(
@@ -5047,6 +5126,10 @@ mod tests {
                 "removed" => not_installed.to_string(),
                 "root settings" => settings(".mocharc.json"),
                 "parent settings" => settings(&format!("{parent}/.mocharc.yml")),
+                "other script" => {
+                    "the `test` script of package.json is not exactly `mocha`".to_string()
+                }
+                "pretest" | "posttest" => "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `mocha` run would skip".to_string(),
                 _ => settings("package.json (mocha key)"),
             };
             assert_eq!(
@@ -5085,17 +5168,20 @@ mod tests {
             }
         };
         assert_eq!(
-            scan_mocha_settings(&root, false, &denied),
+            scan_mocha_settings(&root, &root, false, &denied),
             Err(format!(
                 "fast scope could not check {shown} for Mocha settings, so it cannot tell which test files would run"
             ))
         );
         // Settings that were found are named, whatever else is unknown.
         assert_eq!(
-            scan_mocha_settings(&root, true, &denied),
+            scan_mocha_settings(&root, &root, true, &denied),
             Err("the project has Mocha settings (package.json (mocha key)), which can add test files to, drop test files from or change the result of a run, so fast scope cannot tell which test files would run".to_string())
         );
-        assert_eq!(scan_mocha_settings(&root, false, &entry_exists), Ok(()));
+        assert_eq!(
+            scan_mocha_settings(&root, &root, false, &entry_exists),
+            Ok(())
+        );
     }
 
     // ---- 0700: Jest. The totals and status words are those of the reports of
@@ -5394,6 +5480,7 @@ mod tests {
             let root = dunce::canonicalize(tmp.path()).unwrap();
             std::fs::create_dir_all(root.join("node_modules/jest/bin")).unwrap();
             for (name, body) in [
+                ("package.json", "{\"scripts\":{\"test\":\"jest\"}}\n"),
                 (
                     "node_modules/jest/package.json",
                     "{\"name\":\"jest\",\"version\":\"30.5.2\"}\n",
@@ -5404,6 +5491,30 @@ mod tests {
             }
             (tmp, root)
         };
+        for (scripts, reason) in [
+            (
+                "{\"test\":\"jest --bail\"}",
+                "the `test` script of package.json is not exactly `jest`",
+            ),
+            (
+                "{\"pretest\":\"node x.js\",\"test\":\"jest\"}",
+                "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `jest` run would skip",
+            ),
+        ] {
+            let (_tmp, root) = project();
+            std::fs::write(
+                root.join("package.json"),
+                format!("{{\"scripts\":{scripts}}}\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                recheck_before_spawn(&step, &root, &root),
+                Err(format!(
+                    "refusing to start Jest: the project changed after planning, {reason}"
+                )),
+                "{scripts}"
+            );
+        }
         let (_tmp, root) = project();
         assert_eq!(recheck_before_spawn(&step, &root, &root), Ok(()));
         std::fs::write(
