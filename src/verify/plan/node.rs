@@ -606,6 +606,9 @@ struct RelatedRunner {
     is_test: fn(&str) -> bool,
     /// The runner is planned only where file names ignore letter case.
     names_ignore_case: bool,
+    /// A file that stands under the old name of a renamed one gets its own run.
+    /// Otherwise it stops the check, like any renamed source.
+    runs_file_under_old_name: bool,
 }
 
 static VITEST_RELATED: RelatedRunner = RelatedRunner {
@@ -615,6 +618,7 @@ static VITEST_RELATED: RelatedRunner = RelatedRunner {
     is_data_config: |_| false,
     is_test: is_default_test_name,
     names_ignore_case: true,
+    runs_file_under_old_name: false,
 };
 
 /// Vitest is planned only on Windows, whose file names ignore case, so
@@ -835,8 +839,7 @@ fn select_related(
         }
     }
     for path in &collected.renamed_away {
-        // A new file can stand where the renamed one was.
-        if is_regular_file_within(root, path.as_str()) {
+        if runner.runs_file_under_old_name && is_regular_file_within(root, path.as_str()) {
             selected.insert(path.clone());
         } else if !(absent_on_disk(root, path.as_str()) && (runner.is_test)(path.as_str())) {
             missing.insert(path.clone());

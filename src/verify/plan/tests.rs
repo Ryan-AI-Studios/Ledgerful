@@ -13680,6 +13680,12 @@ fn vitest_fast_deleted_renamed_and_non_regular_files_table() {
         )
         .expect_err("rename from a source must be refused");
         assert_eq!(error, vt5("src/old.js"));
+        // The same when a new file already stands under the old name.
+        for old in ["src/old.js", "src/old.test.js"] {
+            let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/new.js", old]);
+            let renamed = py_change("src/new.js", "Renamed", Some(old));
+            assert_eq!(vitest_steps(&root, vec![renamed], true), Err(vt5(old)));
+        }
     }
     {
         let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/new.js"]);

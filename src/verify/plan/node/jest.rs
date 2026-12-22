@@ -20,6 +20,7 @@ static JEST_RELATED: RelatedRunner = RelatedRunner {
     },
     is_test: is_jest_test_path,
     names_ignore_case: false,
+    runs_file_under_old_name: true,
 };
 
 /// `jest.config`, `jest.setup` and `babel.config`, also with a middle part such

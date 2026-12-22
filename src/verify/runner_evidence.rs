@@ -2518,7 +2518,14 @@ pub(crate) fn vitest_project_gate(
 /// step starts another copy. Vitest steps carry their planned release instead.
 pub(crate) fn pin_installs(steps: &mut [Option<RunnerStep>], root: &Path) {
     for step in steps.iter_mut().flatten() {
-        step.installed = installed_copy(step.kind, root);
+        if std::ptr::eq(step.kind, &MOCHA) || std::ptr::eq(step.kind, &JEST) {
+            // One that cannot be read now equals no copy that appears later.
+            let unread = || InstalledCopy {
+                version: "none".to_string(),
+                folder: PathBuf::new(),
+            };
+            step.installed = Some(installed_copy(step.kind, root).unwrap_or_else(unread));
+        }
     }
 }
 
@@ -5728,6 +5735,22 @@ mod tests {
             }
             manifest(first);
             assert_eq!(same_install(step, &root), Ok(()));
+            // Not there when the run starts, and back before the step starts.
+            let away = root.join("away");
+            std::fs::rename(&folder, &away).unwrap();
+            let RunnerRecognition::Runner(again) = recognise(&mocha_words(words)) else {
+                panic!("the planned command must be recognised: {package}");
+            };
+            let mut late = [Some(again)];
+            pin_installs(&mut late, &root);
+            std::fs::rename(&away, &folder).unwrap();
+            assert_eq!(
+                same_install(late[0].as_ref().unwrap(), &root),
+                Err(format!(
+                    "the installed {} is not the copy this run started with (version none then, {first} now)",
+                    step.kind.display
+                ))
+            );
             #[cfg(unix)]
             {
                 let copy = root.join("store");
