@@ -13532,6 +13532,9 @@ fn vitest_fast_path_classification_table() {
         "src/a.d.ts",
         "src/a.d.mts",
         "src/a.d.cts",
+        "src/a.D.ts",
+        "Node_Modules/x/y.js",
+        "Node_Modules/x/y.ts",
         "src/a.vue",
         "src/a.svelte",
         "src/a.json",
@@ -13561,6 +13564,12 @@ fn vitest_fast_path_classification_table() {
         "vite.custom.config.ts",
         "vitest.unit.config.js",
         "sub/vitest.config.js",
+        "Vitest.config.ts",
+        "Vite.Config.js",
+        "VITEST.setup.ts",
+        "Vitest.Workspace.ts",
+        "vitest.Projects.ts",
+        "vitest.unit.e2e.config.ts",
     ] {
         let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &[path]);
         let error = vitest_steps(&root, vec![node_change(path)], true)

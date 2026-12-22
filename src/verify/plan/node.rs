@@ -569,13 +569,15 @@ enum VitestPath {
     Unowned(String),
 }
 
+/// Vitest is planned only on Windows, whose file names ignore case, so
+/// `Vitest.Config.ts` is the same settings file as `vitest.config.ts`.
 pub(super) fn is_vitest_config_name(name: &str) -> bool {
-    let Some((stem, _ext)) = split_name(name) else {
+    let lower = name.to_ascii_lowercase();
+    let Some((stem, _ext)) = split_name(&lower) else {
         return false;
     };
     let parts: Vec<&str> = stem.split('.').collect();
-    matches!(parts.as_slice(), ["vitest" | "vite", "config"])
-        || matches!(parts.as_slice(), ["vitest" | "vite", middle, "config"] if !middle.is_empty())
+    matches!(parts.as_slice(), ["vitest" | "vite", .., "config"])
         || matches!(
             parts.as_slice(),
             ["vitest", "workspace" | "projects" | "setup"]
@@ -586,17 +588,24 @@ fn is_vitest_candidate(norm: &str) -> bool {
     has_only_normal_components(norm)
         && !norm.chars().any(char::is_control)
         && !is_packaging_or_bump_script(Path::new(norm))
-        && !norm
-            .split('/')
-            .any(|segment| segment == "node_modules" || segment.starts_with('.'))
+        && !norm.split('/').any(|segment| segment.starts_with('.'))
         && split_name(file_name(norm)).is_some_and(|(_, ext)| VITEST_CODE_EXTS.contains(&ext))
-        && !norm.ends_with(".d.ts")
-        && !norm.ends_with(".d.mts")
-        && !norm.ends_with(".d.cts")
+}
+
+/// Installed packages and declaration files, in any letter case (see
+/// `is_vitest_config_name`).
+fn is_vitest_excluded(norm: &str) -> bool {
+    let lower = norm.to_ascii_lowercase();
+    lower.split('/').any(|segment| segment == "node_modules")
+        || [".d.ts", ".d.mts", ".d.cts"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
 }
 
 fn code_or_config(norm: String) -> VitestPath {
-    if is_vitest_config_name(file_name(&norm)) {
+    if is_vitest_excluded(&norm) {
+        VitestPath::Unowned(norm)
+    } else if is_vitest_config_name(file_name(&norm)) {
         VitestPath::Config(norm)
     } else {
         VitestPath::Code(norm)
@@ -700,7 +709,7 @@ fn plan_vitest_steps(
         Err(_) => {
             let text = match vitest_project_gate(repo_root, cwd) {
                 Err(text) => text,
-                Ok(_) => String::new(),
+                Ok(_) => "the repository root could not be resolved".to_string(),
             };
             return Err(format!("{text}; {REMEDY}"));
         }

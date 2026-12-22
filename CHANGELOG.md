@@ -8,7 +8,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Let `ledgerful verify --scope fast` check a Vitest project on Windows: for Vitest 5.1.2 and 4.1.12 it runs `vitest related` on each changed code file (at most 4), declines before running anything when a Vitest or Vite settings file that Vitest looks up by name mentions `mergeReports` or cannot be read as text, has a small Ledgerful reporter record whether Vitest replayed saved results, stops with `Could not verify:` when no test actually ran, when a setting computed at run time or hidden in another file made Vitest replay saved results, or when its JSON report or run receipt is missing or unreadable, and otherwise passes and says how many tests ran and that a quick check can miss some. Vitest was observed by hand on one Windows machine; CI never runs it.
+- Let `ledgerful verify --scope fast` check a Vitest project on Windows: for Vitest 5.1.2 and 4.1.12 it runs `vitest related` on each changed code file (at most 4), declines before running anything when a Vitest or Vite settings file that Vitest looks up by name mentions `mergeReports` or cannot be read as text, has a small Ledgerful reporter record whether Vitest replayed saved results, stops with `Could not verify:` when no test actually ran, when a setting hidden in another file made Vitest replay saved results, or when its JSON report or run receipt is missing, unreadable or contradicts the exit code, and otherwise passes and says how many tests ran and that a quick check can miss some. Vitest was observed by hand on one Windows machine; CI never runs it.
 
 ### Fixed
 

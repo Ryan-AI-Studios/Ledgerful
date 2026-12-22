@@ -5998,6 +5998,30 @@ fn cli_verify_vitest_report_probe_stops_when_no_test_ran_table() {
             "Could not verify: Vitest's test report lists 1 failed test(s) although Vitest exited 0. The step cannot be counted as a pass.",
         ],
     );
+    let failed_suite = report_json(3, 0, 0, 0)
+        .replace("\"numFailedTestSuites\":0", "\"numFailedTestSuites\":1")
+        .replace("\"success\":true", "\"success\":false");
+    let out = run_row(Some(&failed_suite), Some(&good), &[]);
+    stop(
+        "failed_suite",
+        &out,
+        &[
+            "Could not verify: Vitest's test report lists 1 failed test file(s) or suite(s) although Vitest exited 0. The step cannot be counted as a pass.",
+        ],
+    );
+    let out = run_row(Some(&positive), Some(&good), &["--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["steps"][0]["exitCode"], 0, "{value}");
+    let assurance = &value["executionAssurance"];
+    assert_eq!(assurance["testCaseCountStatus"], "unavailable", "{value}");
+    assert!(assurance["testCasesRun"].is_null(), "{value}");
     let json_body = report_json(0, 0, 2, 0);
     let out = run_row(Some(&json_body), Some(&good), &["--json"]);
     assert_eq!(

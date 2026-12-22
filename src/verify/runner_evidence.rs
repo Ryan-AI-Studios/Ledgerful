@@ -543,6 +543,8 @@ impl ReportInvocation {
                 ));
             }
         };
+        // Recorded at once, so that every later error still removes the file.
+        self.written.push(module_name.clone());
         if let Err(error) = file.write_all(reporter_source.as_bytes()) {
             return Err(format!(
                 "{}'s run receipt module could not be written: {error}",
@@ -606,7 +608,6 @@ impl ReportInvocation {
             ));
         }
         self.written.push(report_name);
-        self.written.push(module_name);
         self.written.push(receipt_name);
         self.tokens.push((ordinal, token));
         Ok(())
@@ -1027,6 +1028,8 @@ pub(crate) enum ParseFault {
     FileModuleCache,
     ReportMissing,
     Unreadable,
+    FailedSuites(u64),
+    NotSuccessful,
     #[cfg(test)]
     Ambiguous,
 }
@@ -1045,10 +1048,12 @@ impl TestCounts {
     }
 }
 
-pub(crate) fn counts_from_json(bytes: &[u8], keys: [&str; 4]) -> Result<TestCounts, ParseFault> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| ParseFault::Unreadable)?;
-    let object = value.as_object().ok_or(ParseFault::Unreadable)?;
+type JsonObject = serde_json::Map<String, serde_json::Value>;
+
+pub(crate) fn counts_from_object(
+    object: &JsonObject,
+    keys: [&str; 4],
+) -> Result<TestCounts, ParseFault> {
     let mut numbers = [0u64; 4];
     for (index, key) in keys.iter().enumerate() {
         let number = object
@@ -1084,6 +1089,42 @@ pub(crate) fn counts_from_json(bytes: &[u8], keys: [&str; 4]) -> Result<TestCoun
             {
                 return Err(ParseFault::Unreadable);
             }
+        }
+    }
+    Ok(counts)
+}
+
+/// Vitest's own verdict must agree with its exit code. A file that fails to
+/// load, or a failing `beforeAll`, is a failed suite with no failed test.
+fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| ParseFault::Unreadable)?;
+    let object = value.as_object().ok_or(ParseFault::Unreadable)?;
+    let counts = counts_from_object(
+        object,
+        [
+            "numPassedTests",
+            "numFailedTests",
+            "numPendingTests",
+            "numTodoTests",
+        ],
+    )?;
+    let failed_suites = object
+        .get("numFailedTestSuites")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(ParseFault::Unreadable)?;
+    let success = object
+        .get("success")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or(ParseFault::Unreadable)?;
+    // `judge` words failed tests and a run without tests; Vitest also writes
+    // `success: false` when it found no test file.
+    if counts.failed == 0 {
+        if failed_suites > 0 {
+            return Err(ParseFault::FailedSuites(failed_suites));
+        }
+        if !success && counts.executed() > 0 {
+            return Err(ParseFault::NotSuccessful);
         }
     }
     Ok(counts)
@@ -1151,15 +1192,7 @@ fn vitest_parse(evidence: &RunnerEvidence<'_>) -> Result<TestCounts, ParseFault>
             match report {
                 FileRead::Missing => Err(ParseFault::ReportMissing),
                 FileRead::Unreadable => Err(ParseFault::Unreadable),
-                FileRead::Bytes(bytes) => counts_from_json(
-                    bytes,
-                    [
-                        "numPassedTests",
-                        "numFailedTests",
-                        "numPendingTests",
-                        "numTodoTests",
-                    ],
-                ),
+                FileRead::Bytes(bytes) => vitest_counts(bytes),
             }
         }
         #[cfg(test)]
@@ -1244,6 +1277,12 @@ fn reason_for_fault(step: &RunnerStep, invocation: &ReportInvocation, fault: Par
                 ParseFault::Unreadable => {
                     format!("{display}'s test report at {report_path} could not be read")
                 }
+                ParseFault::FailedSuites(count) => format!(
+                    "{display}'s test report lists {count} failed test file(s) or suite(s) although {display} exited 0"
+                ),
+                ParseFault::NotSuccessful => format!(
+                    "{display}'s test report says the run did not succeed although {display} exited 0"
+                ),
                 #[cfg(test)]
                 ParseFault::Ambiguous => format!("{display}'s test summary is ambiguous"),
             }
@@ -1387,6 +1426,12 @@ fn vitest_outside_repository_text() -> String {
 }
 
 pub(crate) fn read_vitest_install(root: &Path) -> Result<&'static VitestRelease, String> {
+    // One path form on both sides: `dunce` keeps the long form only for long
+    // paths, so a deep package store would look like another place.
+    let root_canonical = match std::fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(_) => return Err(vitest_not_installed_text()),
+    };
     let install_folder = root.join("node_modules").join("vitest");
     let meta = match std::fs::metadata(&install_folder) {
         Ok(meta) => meta,
@@ -1395,19 +1440,19 @@ pub(crate) fn read_vitest_install(root: &Path) -> Result<&'static VitestRelease,
     if !meta.is_dir() {
         return Err(vitest_not_installed_text());
     }
-    let canonical_folder = match dunce::canonicalize(&install_folder) {
+    let canonical_folder = match std::fs::canonicalize(&install_folder) {
         Ok(path) => path,
         Err(_) => return Err(vitest_not_installed_text()),
     };
-    if !canonical_folder.starts_with(root) {
+    if !canonical_folder.starts_with(&root_canonical) {
         return Err(vitest_outside_repository_text());
     }
     let package_path = canonical_folder.join("package.json");
-    let package_canonical = match dunce::canonicalize(&package_path) {
+    let package_canonical = match std::fs::canonicalize(&package_path) {
         Ok(path) => path,
         Err(_) => return Err(vitest_not_installed_text()),
     };
-    if !package_canonical.starts_with(root) {
+    if !package_canonical.starts_with(&root_canonical) {
         return Err(vitest_outside_repository_text());
     }
     let package_meta = match std::fs::metadata(&package_path) {
@@ -1453,11 +1498,11 @@ pub(crate) fn read_vitest_install(root: &Path) -> Result<&'static VitestRelease,
         return Err(vitest_not_installed_text());
     };
     let entry_path = canonical_folder.join("vitest.mjs");
-    let entry_canonical = match dunce::canonicalize(&entry_path) {
+    let entry_canonical = match std::fs::canonicalize(&entry_path) {
         Ok(path) => path,
         Err(_) => return Err(vitest_not_installed_text()),
     };
-    if !entry_canonical.starts_with(root) {
+    if !entry_canonical.starts_with(&root_canonical) {
         return Err(vitest_outside_repository_text());
     }
     let entry_meta = match std::fs::metadata(&entry_path) {
@@ -2031,8 +2076,8 @@ mod tests {
 
     #[test]
     fn runner_evidence_vitest_counts_parse_table() {
-        let counting = "0123456789abcdef0123456789abcdef";
-        let token = counting;
+        let counting = "0123456789abcdef".repeat(2);
+        let token = counting.as_str();
         let expect = expectation(token, "5.1.2");
         let receipt_bytes = good(token, "5.1.2").into_bytes();
         let receipt = FileRead::Bytes(receipt_bytes);
@@ -2174,6 +2219,54 @@ mod tests {
         assert_eq!(max_counts.passed, u64::MAX);
         assert_eq!(max_counts.failed, u64::MAX);
         assert_eq!(max_counts.executed(), u64::MAX);
+    }
+
+    #[test]
+    fn runner_evidence_report_verdict_must_agree_with_the_exit_code() {
+        let suites = |body: String, count: u64| {
+            body.replace(
+                "\"numFailedTestSuites\":0",
+                &format!("\"numFailedTestSuites\":{count}"),
+            )
+        };
+        let unsuccessful = |body: String| body.replace("\"success\":true", "\"success\":false");
+        let parse = |body: String| vitest_counts(body.as_bytes());
+        assert_eq!(
+            parse(unsuccessful(suites(report_json(3, 0, 0, 0), 1))),
+            Err(ParseFault::FailedSuites(1))
+        );
+        assert_eq!(
+            parse(suites(report_json(3, 0, 0, 0), 2)),
+            Err(ParseFault::FailedSuites(2))
+        );
+        assert_eq!(
+            parse(unsuccessful(suites(report_json(0, 0, 0, 0), 1))),
+            Err(ParseFault::FailedSuites(1))
+        );
+        assert_eq!(
+            parse(unsuccessful(report_json(3, 0, 0, 0))),
+            Err(ParseFault::NotSuccessful)
+        );
+        // Vitest reports a run that found no test file this way.
+        let empty = parse(unsuccessful(report_json(0, 0, 0, 0))).unwrap();
+        assert_eq!(empty.executed(), 0);
+        // Failed tests keep their own message.
+        let failed = parse(unsuccessful(suites(report_json(2, 1, 0, 0), 1))).unwrap();
+        assert_eq!(failed.failed, 1);
+        for (from, to) in [
+            ("\"numFailedTestSuites\":0,", ""),
+            ("\"numFailedTestSuites\":0", "\"numFailedTestSuites\":\"0\""),
+            ("\"success\":true,", ""),
+            ("\"success\":true", "\"success\":1"),
+        ] {
+            let body = report_json(3, 0, 0, 0);
+            assert!(body.contains(from), "{from}");
+            assert_eq!(
+                parse(body.replace(from, to)),
+                Err(ParseFault::Unreadable),
+                "{from}"
+            );
+        }
     }
 
     #[test]
@@ -3643,8 +3736,8 @@ mod tests {
             import_lines,
             vec!["import fs from 'node:fs';", "import url from 'node:url';"]
         );
-        let counting = "0123456789abcdef0123456789abcdef";
-        let token = counting;
+        let counting = "0123456789abcdef".repeat(2);
+        let token = counting.as_str();
         let expect = expectation(token, "5.1.2");
         let body = good(token, "5.1.2");
         assert_eq!(vitest_receipt_check(body.as_bytes(), &expect), Ok(()));
