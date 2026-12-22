@@ -1,8 +1,10 @@
 //! 0555 — execution assurance on verify CLI JSON, human lines, and MCP preview.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::Mutex;
 
 use tempfile::tempdir;
 
@@ -91,9 +93,9 @@ fn write_cargo_shims(bin_dir: &Path, log: &Path) {
     #[cfg(windows)]
     {
         let _ = script;
-        let shim_rs = bin_dir.join("cargo_shim.rs");
-        fs::write(
-            &shim_rs,
+        install_program(
+            bin_dir,
+            "cargo",
             r#"use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -114,17 +116,39 @@ fn main() {
     std::process::exit(if ok { 0 } else { 1 });
 }
 "#,
-        )
-        .expect("shim source");
-        let exe = bin_dir.join("cargo.exe");
+        );
+    }
+}
+
+/// Compile `source` and put the program into `bin_dir` as `name`, on Windows as
+/// `<name>.exe` and without an extension. A test that asks for the same source
+/// again gets the same program: compiling takes seconds on Windows.
+fn install_program(bin_dir: &Path, name: &str, source: &str) {
+    static COMPILED: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+    let mut compiled = COMPILED.lock().expect("compiled programs");
+    let program: &[u8] = compiled.entry(source.to_string()).or_insert_with(|| {
+        let dir = tempdir().expect("compile folder");
+        let source_file = dir.path().join("shim.rs");
+        let exe = dir.path().join("shim.exe");
+        fs::write(&source_file, source).expect("shim source");
         let status = Command::new("rustc")
-            .arg(&shim_rs)
+            .arg(&source_file)
             .arg("-o")
             .arg(&exe)
             .status()
             .expect("rustc");
-        assert!(status.success(), "rustc cargo shim");
-        fs::copy(&exe, bin_dir.join("cargo")).expect("extensionless cargo pe");
+        assert!(status.success(), "rustc {name} shim");
+        fs::read(&exe).expect("compiled shim")
+    });
+    if cfg!(windows) {
+        fs::write(bin_dir.join(format!("{name}.exe")), program).expect("shim program");
+    }
+    let plain = bin_dir.join(name);
+    fs::write(&plain, program).expect("shim program");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 }
 
@@ -3212,7 +3236,6 @@ fn write_tool_shim(bin_dir: &Path, name: &str, log: &Path, sleep_seconds: u64) {
     #[cfg(windows)]
     {
         let _ = script;
-        let shim_rs = bin_dir.join(format!("{name}_shim.rs"));
         let source = r#"use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -3231,16 +3254,7 @@ fn main() {
 }
 "#
         .replace("SLEEP_SECONDS_TOKEN", &sleep_seconds.to_string());
-        fs::write(&shim_rs, source).expect("shim source");
-        let exe = bin_dir.join(format!("{name}.exe"));
-        let status = Command::new("rustc")
-            .arg(&shim_rs)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .expect("rustc");
-        assert!(status.success(), "rustc {name} shim");
-        fs::copy(&exe, bin_dir.join(name)).expect("extensionless pe");
+        install_program(bin_dir, name, &source);
     }
 }
 
@@ -5344,9 +5358,9 @@ const REPORTER_FLAG_PREFIX: &str = "--reporter=./";
 #[cfg(windows)]
 fn write_report_shim(bin_dir: &Path) {
     fs::create_dir_all(bin_dir).expect("shim dir");
-    let shim_rs = bin_dir.join("node_shim.rs");
-    fs::write(
-        &shim_rs,
+    install_program(
+        bin_dir,
+        "node",
         r#"use std::env;
 use std::fs;
 use std::io::Write;
@@ -5587,17 +5601,7 @@ fn main() {
     std::process::exit(code);
 }
 "#,
-    )
-    .expect("shim source");
-    let exe = bin_dir.join("node.exe");
-    let status = Command::new("rustc")
-        .arg(&shim_rs)
-        .arg("-o")
-        .arg(&exe)
-        .status()
-        .expect("rustc");
-    assert!(status.success(), "rustc node shim");
-    fs::copy(&exe, bin_dir.join("node")).expect("extensionless pe");
+    );
 }
 
 #[cfg(windows)]
@@ -7094,9 +7098,9 @@ fn mocha_spawn(root: &Path, args: &[&str], shim: Option<&Path>, options: Option<
 /// or hangs with a child that keeps writing `beats.txt`. A `jest-<n>.json` beside
 /// it is copied to the `--outputFile` of that name.
 fn write_mocha_shim(bin_dir: &Path) {
-    let shim_rs = bin_dir.join("node_shim.rs");
-    fs::write(
-        &shim_rs,
+    install_program(
+        bin_dir,
+        "node",
         r#"use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -7150,19 +7154,7 @@ fn main() {
     std::process::exit(code);
 }
 "#,
-    )
-    .expect("shim source");
-    let exe = bin_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
-    let status = Command::new("rustc")
-        .arg(&shim_rs)
-        .arg("-o")
-        .arg(&exe)
-        .status()
-        .expect("rustc");
-    assert!(status.success(), "rustc node shim");
-    if cfg!(windows) {
-        fs::copy(&exe, bin_dir.join("node")).expect("extensionless pe");
-    }
+    );
 }
 
 /// One live run in a fresh repository with the files of `edits` changed. The
