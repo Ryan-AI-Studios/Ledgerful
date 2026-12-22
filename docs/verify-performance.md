@@ -20,6 +20,10 @@ When scoped selection succeeds, the plan includes three steps
 3. Scoped `cargo nextest` (or equivalent) selected via `test_mapping` for
    changed files — **this** is the only part that is scoped
 
+The tests in every changed Rust file are selected, also new ones that the index does not hold yet. A unit-test file also belongs to its module: a change of `plan/mod.rs` or `plan.rs` selects `plan/tests.rs` and the files in `plan/tests/`, and a change of `state.rs` selects `state_tests.rs`. Changed tests that are ignored, or left out by the `default-filter` of nextest, are not run; a run names the changed test files that hold such tests (`changedTestsNotRun` in JSON; a dry run does not), and the check refuses when no changed test can run and nothing else changed. The filter is read from `.config/nextest.toml`, for the profile in `NEXTEST_PROFILE` or `default`. Of the possible filters only `not (test(/<suffix>$/))` is understood; with another one no changed test counts as run.
+
+A changed test does not stand in for changed product code: when none of the changed product files is linked to a test, the check refuses. One linked file is enough, so an unlinked file beside it is not reported. It also refuses when the names of the tests do not fit on one command line (32,000 bytes on Windows, 120,000 elsewhere). The links are found from names and imports, so a quick check can miss affected tests.
+
 So a successful scoped fast run still shows fmt → clippy → tests. That is
 intentional: fmt and clippy are cheap and catch issues the test suite does not.
 

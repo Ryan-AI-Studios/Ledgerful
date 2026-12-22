@@ -800,6 +800,12 @@ mod tests {
             [main_id, file_id, helper_id, file_id],
         )
         .unwrap();
+        // A link to a whole file names no symbol. Reading all links must skip it.
+        conn.execute(
+            "INSERT INTO test_mapping (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id, mapping_kind, last_indexed_at) VALUES (?1, ?2, NULL, ?2, 'MODULE', '2026-01-01')",
+            [main_id, file_id],
+        )
+        .unwrap();
     }
 
     fn make_symbol_with_kind(name: &str, kind: SymbolKind, metadata: Vec<(&str, &str)>) -> Symbol {
