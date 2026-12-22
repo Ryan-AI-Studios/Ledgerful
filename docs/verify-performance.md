@@ -131,7 +131,7 @@ What the result says. Mocha's own summary is read from its output: one `N passin
 |---|---|
 | No test ran, or all were pending | `Could not verify: Mocha ran no tests for this step (report: 0 passed, 0 failed, 2 skipped, 0 todo). The step cannot be counted as a pass.` |
 | No readable summary | `Could not verify: Mocha's test summary could not be read. The step cannot be counted as a pass.` |
-| More than one line that is a whole count, for example because a test prints `2 pending`; a longer line such as `3 pending invoices` or `3 pending, 7 paid` does not count | `Could not verify: Mocha's test summary is ambiguous. The step cannot be counted as a pass.` |
+| More than one line that is a whole count, for example because a test prints `2 pending`; a longer line such as `3 pending invoices` or `3 pending, 7 paid` does not count, unless it stands directly below the summary with two blanks in front | `Could not verify: Mocha's test summary is ambiguous. The step cannot be counted as a pass.` |
 | More output than the Engine keeps for one step (1 MiB) | `Could not verify: Mocha's output was cut before its test summary. The step cannot be counted as a pass.` |
 | Failed tests, although the exit code is 0 | `Could not verify: Mocha's test report lists 1 failed test(s) although Mocha exited 0. The step cannot be counted as a pass.` |
 
@@ -139,7 +139,7 @@ For a changed `src/a.js` whose test was found by name the names read `Scoped: mo
 
 A failing run keeps Mocha's own exit code and its output. The code is normally the number of failed tests, up to 255, so 124 can mean 124 failed tests and not a timeout; a file that cannot be loaded gives 1, and an error thrown after the tests can give another code. Of a long output only a window of about 500 characters is shown, so a failure message far down in chatty output can be cut. The output can start with the sequence that clears a terminal, and its error lines can carry colours. A real timeout after 400 seconds prints the general hint about cold builds, which does not concern Mocha.
 
-What a quick check can miss, and what is not constrained. Selection is by name, so tests that import a changed file under another name do not run. A test file without any test is not noticed when another file in the same run has one, and a skipped test beside a passing one is accepted. The count is Mocha's own statement: test code that prints a complete summary itself and then exits with code 0 is believed. `NODE_OPTIONS` and the rest of the environment are passed on, and there is no sandbox.
+What a quick check can miss, and what is not constrained. Selection is by name, so tests that import a changed file under another name do not run. A test file without any test is not noticed when another file in the same run has one, and a skipped test beside a passing one is accepted. The version is the one that the installed package's own `package.json` states; a changed package that states another version defeats that check. The count is Mocha's own statement: test code that prints a complete summary itself and then exits with code 0 is believed. `NODE_OPTIONS` and the rest of the environment are passed on, and there is no sandbox.
 
 What was observed, and what was not. Mocha 11.0.0, 11.8.0, 12.0.0 and 12.0.3 were tried by hand on Windows with Node 24.15.0 and on Ubuntu under WSL with Node 22.22.2. The releases between them are accepted without a trial. The Engine's own tests use a stand-in program and never start a real Mocha.
 

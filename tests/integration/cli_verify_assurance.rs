@@ -7434,6 +7434,9 @@ fn cli_verify_mocha_outcome_table() {
     let value = parse_json(&out);
     assert_eq!(value["ok"], true, "{value}");
     assert_eq!(value["steps"][0]["exitCode"], 0, "{value}");
+    let assurance = &value["executionAssurance"];
+    assert_eq!(assurance["testCaseCountStatus"], "unavailable", "{value}");
+    assert!(assurance["testCasesRun"].is_null(), "{value}");
 
     let long = format!("{}\n  3 passing (3ms)\n", "chatty line\n".repeat(120_000));
     for (label, stdout, reason) in [
