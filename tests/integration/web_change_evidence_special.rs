@@ -710,6 +710,20 @@ impl Checkout {
         );
     }
 
+    /// Puts the base sources back with the times the index recorded, so a later
+    /// refusal is about the entry under test and not about a stale index.
+    #[cfg(windows)]
+    fn restore_base_sources(&self, times: &[(&str, std::time::SystemTime)]) {
+        self.write_base_sources();
+        for (path, time) in times {
+            fs::File::options()
+                .write(true)
+                .open(self.root.join(path))
+                .and_then(|file| file.set_modified(*time))
+                .expect("restore fixture time");
+        }
+    }
+
     fn write_changed_sources(&self) {
         self.write_bytes(
             "src/calls.rs",
@@ -1273,6 +1287,10 @@ fn windows_core_symlinks_false_surrogate_is_opaque_and_never_read__slow() {
     let base = checkout.commit_staged("baseline");
     checkout.assert_tree_entry(&base, "links/surrogate", "120000", &link_old);
 
+    let base_times = ["src/lib.rs", "src/target.rs", "src/calls.rs"].map(|path| {
+        let time = fs::metadata(checkout.root.join(path)).and_then(|meta| meta.modified());
+        (path, time.expect("fixture time"))
+    });
     let mut cli_outputs = Vec::new();
     cli_outputs.push(checkout.cli(&["init"], 0));
     cli_outputs.push(checkout.cli(&["index", "--full"], 0));
@@ -1340,7 +1358,7 @@ fn windows_core_symlinks_false_surrogate_is_opaque_and_never_read__slow() {
     assert!(!packet_text.contains("links/surrogate"));
 
     checkout.reset_index_to(&base);
-    checkout.write_base_sources();
+    checkout.restore_base_sources(&base_times);
     checkout.place_link("links/surrogate", &old_target);
     checkout.set_core_symlinks("true");
     let refused = checkout.cli_json(
