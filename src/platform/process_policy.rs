@@ -117,13 +117,17 @@ impl ProcessPolicyError {
 }
 
 pub fn check_policy(command: &str, policy: &ProcessPolicy) -> Result<(), ProcessPolicyError> {
+    check_policy_with(command, policy, &resolve_executable)
+}
+
+fn check_policy_with(
+    command: &str,
+    policy: &ProcessPolicy,
+    resolve: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<(), ProcessPolicyError> {
     let normalized = command.trim();
 
-    if policy
-        .denied_commands
-        .iter()
-        .any(|denied| matches_command(normalized, denied))
-    {
+    if matches_any(normalized, &policy.denied_commands, resolve) {
         return Err(ProcessPolicyError::denied(normalized, "explicitly denied"));
     }
 
@@ -137,11 +141,7 @@ pub fn check_policy(command: &str, policy: &ProcessPolicy) -> Result<(), Process
         return Ok(());
     }
 
-    if policy
-        .allowed_commands
-        .iter()
-        .any(|allowed| matches_command(normalized, allowed))
-    {
+    if matches_any(normalized, &policy.allowed_commands, resolve) {
         Ok(())
     } else {
         Err(ProcessPolicyError::denied(
@@ -152,6 +152,25 @@ pub fn check_policy(command: &str, policy: &ProcessPolicy) -> Result<(), Process
 }
 
 fn matches_command(command: &str, pattern: &str) -> bool {
+    matches_name(command, pattern)
+        || matches_resolved(command, std::iter::once(pattern), &resolve_executable)
+}
+
+/// Same answer as [`matches_command`] on each pattern. Every name is compared
+/// before any path is resolved: resolving searches all of `PATH`, which took
+/// most of the time of a hook's Git call on Windows (0717).
+fn matches_any(
+    command: &str,
+    patterns: &[String],
+    resolve: &dyn Fn(&str) -> Option<PathBuf>,
+) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| matches_name(command, pattern))
+        || matches_resolved(command, patterns.iter().map(String::as_str), resolve)
+}
+
+fn matches_name(command: &str, pattern: &str) -> bool {
     let pattern = pattern.trim();
     let command = command.trim();
 
@@ -163,23 +182,26 @@ fn matches_command(command: &str, pattern: &str) -> bool {
     // like "cargo" match "cargo.exe" and absolute resolved paths.
     let command_base = command_basename(command);
     let pattern_base = command_basename(pattern);
-    if !command_base.is_empty()
+    !command_base.is_empty()
         && !pattern_base.is_empty()
         && command_base.eq_ignore_ascii_case(pattern_base)
-    {
-        return true;
-    }
+}
 
-    let command_path = resolve_executable(command);
-    let pattern_path = resolve_executable(pattern);
-
-    if let (Some(cmd_path), Some(pat_path)) = (command_path.as_deref(), pattern_path.as_deref())
-        && cmd_path == pat_path
-    {
-        return true;
-    }
-
-    false
+/// True when the command and one of the patterns are the same file on disk.
+fn matches_resolved<'a>(
+    command: &str,
+    mut patterns: impl Iterator<Item = &'a str>,
+    resolve: &dyn Fn(&str) -> Option<PathBuf>,
+) -> bool {
+    let Some(first) = patterns.next() else {
+        return false;
+    };
+    let Some(command_path) = resolve(command.trim()) else {
+        return false;
+    };
+    std::iter::once(first)
+        .chain(patterns)
+        .any(|pattern| resolve(pattern.trim()).as_ref() == Some(&command_path))
 }
 
 /// Basename of a command path (handles `/` and `\` on all platforms).
@@ -504,6 +526,78 @@ mod windows_unlock {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn a_command_allowed_by_name_searches_no_path() {
+        for command in [
+            "git",
+            "GIT.exe",
+            "C:/Program Files/Git/cmd/git.exe",
+            "cargo",
+        ] {
+            let searched = std::cell::Cell::new(0);
+            let resolve = |_: &str| {
+                searched.set(searched.get() + 1);
+                None
+            };
+            assert!(check_policy_with(command, &ProcessPolicy::default(), &resolve).is_ok());
+            assert_eq!(searched.get(), 0, "{command}");
+        }
+    }
+
+    #[test]
+    fn the_same_file_under_another_name_is_still_recognised() {
+        let policy = |allowed: &[&str], denied: &[&str]| ProcessPolicy {
+            allowed_commands: allowed.iter().map(ToString::to_string).collect(),
+            denied_commands: denied.iter().map(ToString::to_string).collect(),
+            ..ProcessPolicy::default()
+        };
+        let searched = std::cell::RefCell::new(Vec::new());
+        let resolve = |name: &str| {
+            searched.borrow_mut().push(name.to_string());
+            match name {
+                "alias" | "tool" => Some(PathBuf::from("/bin/tool")),
+                "other" => Some(PathBuf::from("/bin/other")),
+                _ => None,
+            }
+        };
+        let check = |command: &str, policy: &ProcessPolicy| {
+            check_policy_with(command, policy, &resolve).is_ok()
+        };
+
+        assert!(check("alias", &policy(&["other", "tool"], &[])));
+        assert_eq!(
+            searched.take(),
+            ["alias", "other", "tool"],
+            "the command itself is resolved once"
+        );
+        assert!(!check("alias", &policy(&["other"], &[])));
+        // A denied file stays denied under a name that is on the allowlist.
+        assert!(!check("alias", &policy(&["alias"], &["tool"])));
+        assert!(check("alias", &policy(&["alias"], &["other"])));
+        // Two names that are not on disk are not the same file.
+        assert!(!check("absent", &policy(&["missing"], &[])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_denied_program_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool");
+        let link = dir.path().join("harmless");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink(&tool, &link).unwrap();
+        let name = |path: &std::path::Path| path.to_str().unwrap().to_string();
+        let mut policy = ProcessPolicy {
+            allowed_commands: vec![name(&link)],
+            ..ProcessPolicy::default()
+        };
+        assert!(check_policy(&name(&link), &policy).is_ok());
+        policy.denied_commands = vec![name(&tool)];
+        assert!(check_policy(&name(&link), &policy).is_err());
+    }
 
     #[test]
     fn test_default_policy_is_strict_with_builtin_allowlist() {
