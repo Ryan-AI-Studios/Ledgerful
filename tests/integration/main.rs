@@ -240,9 +240,3 @@ mod web_change_evidence_special;
 mod web_security;
 #[cfg(feature = "web")]
 mod web_verification_evidence;
-
-#[cfg(windows)]
-#[test]
-fn temporary_proof_that_a_failed_part_blocks() {
-    panic!("temporary: removed in the next commit");
-}
