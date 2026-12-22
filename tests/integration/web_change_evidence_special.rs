@@ -2396,7 +2396,7 @@ fn bad_special_paths_head_only(category: &str) {
     );
     assert_eq!(
         preparation["reasonCodes"],
-        json!(["index-input-unavailable"]),
+        json!(["pair-unavailable"]),
         "{category}: {preparation}"
     );
     assert_eq!(checkout.evidence_snapshot(), before);
