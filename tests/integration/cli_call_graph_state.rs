@@ -251,6 +251,8 @@ fn planned_tests(root: &Path) -> String {
         .to_string()
 }
 
+const MANIFEST: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
 /// The freshness row that `tests --json` reports.
 fn mapping_freshness(root: &Path) -> serde_json::Value {
     let out = ledgerful(root, &["tests", "src/util.rs", "--json"]);
@@ -269,11 +271,7 @@ fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
     for other_file_keeps_links in [false, true] {
         let tmp = repo_with_commit_hook();
         let root = tmp.path();
-        write(
-            root,
-            "Cargo.toml",
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        );
+        write(root, "Cargo.toml", MANIFEST);
         fs::create_dir_all(root.join("src/util")).unwrap();
         write(root, "src/util/tests.rs", &test("checks_util"));
         if other_file_keeps_links {
@@ -339,6 +337,7 @@ fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
 fn dead_code_auto_index_builds_missing_links_to_tests__slow() {
     let tmp = repo_with_commit_hook();
     let root = tmp.path();
+    write(root, "Cargo.toml", MANIFEST);
     fs::create_dir_all(root.join("src/util")).unwrap();
     write(root, "src/util/tests.rs", "#[test]\nfn checks_util() {}\n");
     commit_with_hook(root, "add tests");

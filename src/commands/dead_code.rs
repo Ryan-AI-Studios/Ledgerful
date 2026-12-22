@@ -174,15 +174,20 @@ pub fn execute_dead_code_with_prompt(
         } else {
             "Run `ledgerful index --incremental`, or pass --auto-index."
         };
+        let effect = if graph_state == CallGraphState::Complete {
+            "tested code can be listed as untested"
+        } else {
+            "live code can be listed as dead"
+        };
         if prune {
             return Err(miette::miette!(
-                "dead-code --prune refused: {problem}, so live code can be listed as dead. {advice}"
+                "dead-code --prune refused: {problem}, so {effect}. {advice}"
             ));
         }
         // `--json` carries the state in its own field and keeps stderr quiet.
         if !json {
             eprintln!(
-                "{} {problem}, so live code can be listed as dead. {advice}",
+                "{} {problem}, so {effect}. {advice}",
                 "WARN".if_supports_color(Stream::Stderr, |s| s.style(Style::new().yellow().bold()))
             );
         }
