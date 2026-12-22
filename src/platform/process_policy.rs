@@ -579,6 +579,26 @@ mod tests {
         assert!(!check("absent", &policy(&["missing"], &[])));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_denied_program_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool");
+        let link = dir.path().join("harmless");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink(&tool, &link).unwrap();
+        let name = |path: &std::path::Path| path.to_str().unwrap().to_string();
+        let mut policy = ProcessPolicy {
+            allowed_commands: vec![name(&link)],
+            ..ProcessPolicy::default()
+        };
+        assert!(check_policy(&name(&link), &policy).is_ok());
+        policy.denied_commands = vec![name(&tool)];
+        assert!(check_policy(&name(&link), &policy).is_err());
+    }
+
     #[test]
     fn test_default_policy_is_strict_with_builtin_allowlist() {
         let policy = ProcessPolicy::default();
