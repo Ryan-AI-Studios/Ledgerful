@@ -385,7 +385,7 @@ fn module_follows_file(path: &str, repo_root: Option<&Path>) -> bool {
 /// Longest test command that is started. Windows allows 32,767 characters for a
 /// command line, with the path of the program; Linux 131,072 bytes for one
 /// argument.
-pub(super) const MAX_TEST_COMMAND_BYTES: usize = if cfg!(windows) { 30_000 } else { 120_000 };
+pub(super) const MAX_TEST_COMMAND_BYTES: usize = if cfg!(windows) { 32_000 } else { 120_000 };
 
 /// Shorten a selection that does not fit on a command line. `test()` matches a
 /// part of a name, so a name that contains another selected name adds nothing.
