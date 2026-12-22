@@ -1,5 +1,6 @@
-use crate::index::content_cache::load_source_content;
+use crate::index::content_cache::load_indexed_source;
 use crate::index::languages;
+use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::resolve::{
     ResolveCandidate, ResolveInput, build_resolve_maps, is_callable_kind, resolve_callee,
     resolve_candidate_from_row,
@@ -7,12 +8,15 @@ use crate::index::resolve::{
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
+use rusqlite::TransactionBehavior;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{info, warn};
 
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edge_batch};
+use super::state;
 use super::types::{CallGraphStats, ResolutionStatus};
 
 /// One `project_symbols` row used to attach a caller. Query order is preserved
@@ -55,6 +59,16 @@ pub struct CallGraphBuilder<'a> {
 
 const EDGE_CAP_PER_FILE: usize = 50_000;
 const EDGE_BATCH_SIZE: usize = 500;
+/// A build that another writer overtakes starts over this many times in total.
+const BUILD_ATTEMPTS: usize = 2;
+
+// Test seam fired after the symbols were read and before the write lock is
+// taken, so a test can play another writer at that point.
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_SYMBOL_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 impl<'a> CallGraphBuilder<'a> {
     pub fn new(storage: &'a StorageManager, repo_path: PathBuf) -> Self {
@@ -70,11 +84,47 @@ impl<'a> CallGraphBuilder<'a> {
         self
     }
 
+    /// Rebuild the native edges and record the graph as complete, unless an
+    /// indexed code file could not be read. If another writer changes the index
+    /// twice while this runs, the old edges stay and the graph is not complete.
     pub fn build(&self) -> Result<CallGraphStats> {
-        let conn = self.storage.get_connection();
+        for attempt in 0..BUILD_ATTEMPTS {
+            // After another writer's change the cache may be out of date.
+            let cache = if attempt == 0 {
+                self.content_cache
+            } else {
+                None
+            };
+            if let Some(stats) = self.build_once(cache)? {
+                return Ok(stats);
+            }
+        }
+        warn!(
+            target: "cli_summary",
+            "Call graph not rebuilt: the index changed during the build. Run `ledgerful index --incremental` again."
+        );
+        Ok(CallGraphStats {
+            total_edges: 0,
+            resolved_edges: 0,
+            unresolved_edges: 0,
+            ambiguous_edges: 0,
+            files_processed: 0,
+            files_skipped: 0,
+        })
+    }
 
-        // 1. Query all project_symbols first. Empty skip must not DELETE leftover
-        // natives — there is nothing to rebuild from.
+    /// `None` when the index changed between the read and the write lock.
+    fn build_once(
+        &self,
+        content_cache: Option<&HashMap<String, Arc<str>>>,
+    ) -> Result<Option<CallGraphStats>> {
+        let conn = self.storage.get_connection();
+        let started = Instant::now();
+        // Read before the symbols: a later writer changes this value.
+        let generation = state::generation(conn)?;
+
+        // 1. Query all project_symbols first. Without symbols, leftover natives
+        // are not deleted: there is nothing to rebuild from.
         let mut stmt = conn
             .prepare(
                 "SELECT id, file_id, symbol_name, symbol_kind, is_public, qualified_name \
@@ -99,21 +149,9 @@ impl<'a> CallGraphBuilder<'a> {
 
         drop(stmt);
 
-        if symbol_rows.is_empty() {
-            info!("No project symbols indexed; skipping call graph.");
-            return Ok(CallGraphStats {
-                total_edges: 0,
-                resolved_edges: 0,
-                unresolved_edges: 0,
-                ambiguous_edges: 0,
-                files_processed: 0,
-                files_skipped: 0,
-            });
-        }
-
         // 2. Query all project_files
         let mut file_stmt = conn
-            .prepare("SELECT id, file_path, language FROM project_files")
+            .prepare("SELECT id, file_path, parse_status FROM project_files")
             .into_diagnostic()?;
 
         let file_rows: Vec<(i64, String, Option<String>)> = file_stmt
@@ -180,10 +218,31 @@ impl<'a> CallGraphBuilder<'a> {
         }
         let bindings_by_file = crate::index::rows::load_all_file_bindings(conn)?;
 
-        // Native DELETE + all INSERTs share this transaction. Failure before
-        // commit rolls back the wipe so leftover natives remain.
-        let tx = conn.unchecked_transaction().into_diagnostic()?;
-        clear_native_structural_edges(&tx)?;
+        #[cfg(test)]
+        AFTER_SYMBOL_READ.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        let read_time = started.elapsed();
+
+        // Native DELETE, all INSERTs and the state share this transaction.
+        // Failure before commit rolls back the wipe so leftover natives remain.
+        // IMMEDIATE: no writer can commit between the comparison and the commit.
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .into_diagnostic()?;
+        let locked = Instant::now();
+        if state::generation(&tx)? != generation {
+            return Ok(None);
+        }
+        state::clear_built(&tx)?;
+        let has_symbols = !symbol_rows.is_empty();
+        if has_symbols {
+            clear_native_structural_edges(&tx)?;
+        } else {
+            info!("No project symbols indexed; skipping call graph.");
+        }
+        let mut unreadable_code_file = false;
 
         // 4. Iterate over source files
         let mut total_edges = 0usize;
@@ -194,15 +253,25 @@ impl<'a> CallGraphBuilder<'a> {
         let mut files_skipped = 0usize;
         let mut edge_batch: Vec<EdgeRow> = Vec::new();
 
-        for (file_id, file_path, _language) in &file_rows {
-            let content = match load_source_content(self.content_cache, file_path, &self.repo_path)
-            {
+        for (file_id, file_path, parse_status) in &file_rows {
+            let content = match load_indexed_source(content_cache, file_path, &self.repo_path) {
                 Ok(c) => c,
-                Err(_) => {
-                    files_skipped += 1;
+                Err(e) => {
+                    if parse_status.as_deref() != Some("DELETED")
+                        && is_supported_code_source_path(&file_path.replace('\\', "/"))
+                    {
+                        warn!("Call graph: cannot read {file_path}: {e}");
+                        unreadable_code_file = true;
+                    }
+                    if has_symbols {
+                        files_skipped += 1;
+                    }
                     continue;
                 }
             };
+            if !has_symbols {
+                continue;
+            }
 
             let path = PathBuf::from(file_path);
             let file_symbols = symbols_by_file
@@ -355,6 +424,25 @@ impl<'a> CallGraphBuilder<'a> {
             }
         }
 
+        // Without symbols, leftover native edges describe nothing that is indexed.
+        let leftover_natives = !has_symbols
+            && tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM structural_edges \
+                     WHERE IFNULL(evidence, '') NOT LIKE 'scip:%')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .into_diagnostic()?;
+        if !unreadable_code_file && !leftover_natives {
+            state::set_built(&tx)?;
+        }
+        // Without the wait for the write lock.
+        let build_time = read_time + locked.elapsed();
+        state::set_build_ms(
+            &tx,
+            u64::try_from(build_time.as_millis()).unwrap_or(u64::MAX),
+        )?;
         tx.commit().into_diagnostic()?;
 
         info!(
@@ -362,14 +450,14 @@ impl<'a> CallGraphBuilder<'a> {
             total_edges, resolved_edges, ambiguous_edges, unresolved_edges, files_processed
         );
 
-        Ok(CallGraphStats {
+        Ok(Some(CallGraphStats {
             total_edges,
             resolved_edges,
             unresolved_edges,
             ambiguous_edges,
             files_processed,
             files_skipped,
-        })
+        }))
     }
 }
 

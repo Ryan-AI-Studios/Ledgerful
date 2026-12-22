@@ -373,7 +373,7 @@ pub fn delete_file_index_dependents(conn: &Connection, file_path: &str) -> Resul
     ] {
         conn.execute(&statement, [file_path]).into_diagnostic()?;
     }
-    Ok(())
+    forget_call_graph_build(conn)
 }
 
 /// Dependent-row deletes for [`delete_files_index_rows_on`]: one statement
@@ -456,12 +456,7 @@ pub fn delete_files_index_rows_on(conn: &Connection, file_paths: &[&str]) -> Res
 
 /// The call graph no longer covers the indexed files.
 pub(crate) fn forget_call_graph_build(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "DELETE FROM main.index_metadata WHERE key = ?1",
-        [crate::index::orchestrator::extraction::CALL_GRAPH_BUILT_KEY],
-    )
-    .into_diagnostic()?;
-    Ok(())
+    crate::index::call_graph::invalidate_call_graph(conn)
 }
 
 /// Replace all bindings for a file (delete then insert, deterministic order).

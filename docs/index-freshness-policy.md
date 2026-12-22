@@ -76,6 +76,10 @@ Cozo native).
 
 Never SCIP. Never `--analyze-graph` on this path.
 
+The shared refresh builds no call graph. `dead-code --auto-index` then builds
+the native call graph unless it is complete, also when no file changed (see
+**Call graph state (0715)** in `docs/agent-output-contract.md`).
+
 ## Drift-stale vs time-stale
 
 - **Time-stale:** `last_indexed_at` older than `index.stale_threshold_days` (default **3**).

@@ -23,6 +23,22 @@ pub(crate) fn load_source_content(
     std::fs::read_to_string(repo_path.join(&key)).map(Arc::from)
 }
 
+/// [`load_source_content`] with the indexer's decoder on a miss, so that a file
+/// the indexer read (UTF-16, a byte order mark) is read here too.
+pub(crate) fn load_indexed_source(
+    cache: Option<&HashMap<String, Arc<str>>>,
+    file_path: &str,
+    repo_path: &Path,
+) -> std::io::Result<Arc<str>> {
+    let key = file_path.replace('\\', "/");
+    if let Some(cache) = cache
+        && let Some(content) = cache.get(&key)
+    {
+        return Ok(Arc::clone(content));
+    }
+    crate::util::fs::read_to_string_with_encoding(&repo_path.join(&key)).map(Arc::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

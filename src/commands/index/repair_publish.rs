@@ -523,6 +523,8 @@ fn publish_steps(
         live.execute(&format!("DELETE FROM main.{}", quote_ident(table)), [])
             .into_diagnostic()?;
     }
+    // 0715: the call graph build duration outlives the edges it measured.
+    let call_graph_build_ms = crate::index::call_graph::build_ms(live)?;
     live.execute("DELETE FROM main.index_metadata", [])
         .into_diagnostic()?;
     opts.inject(PublishStage::DerivedDeleted, live)?;
@@ -698,6 +700,11 @@ fn publish_steps(
         ],
     )
     .into_diagnostic()?;
+    // 0715: the publish deleted edges and changed symbols.
+    crate::index::call_graph::invalidate_call_graph(live)?;
+    if let Some(millis) = call_graph_build_ms {
+        crate::index::call_graph::set_build_ms(live, millis)?;
+    }
     live.execute_batch("DROP TABLE temp.repair_ref_ids; DROP TABLE temp.repair_file_map;")
         .into_diagnostic()?;
 

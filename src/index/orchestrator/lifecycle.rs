@@ -829,6 +829,8 @@ pub(crate) fn insert_batch_pinned(
     //    in the common case.
     let refs: Vec<&str> = existing_paths.iter().map(String::as_str).collect();
     row_helpers::delete_files_index_rows_on(&tx, &refs)?;
+    // Every batch changes symbols, also one with no earlier rows to delete.
+    row_helpers::forget_call_graph_build(&tx)?;
 
     // 3. Which id survives, then 4. symbols and bindings under it.
     for (i, pf) in files.iter().enumerate() {
@@ -1059,7 +1061,7 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 }
 
 /// Code sources that `discover_files` can see (not enrichment-only rows).
-fn is_supported_code_source_path(relative_path: &str) -> bool {
+pub(crate) fn is_supported_code_source_path(relative_path: &str) -> bool {
     let ext = std::path::Path::new(relative_path)
         .extension()
         .and_then(|e| e.to_str())
