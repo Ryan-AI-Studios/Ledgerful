@@ -974,3 +974,33 @@ fn api_and_mcp_stay_arrays() {
     assert!(api_json[0].get("scoreUnit").is_none());
     assert!(api_json.get("scoreUnit").is_none());
 }
+
+#[test]
+fn dead_code_result_names_the_call_graph_state() {
+    let mut conn = rusqlite::Connection::open_in_memory().expect("open");
+    crate::state::migrations::get_migrations()
+        .to_latest(&mut conn)
+        .expect("migrate");
+    let storage = crate::state::storage::StorageManager::init_from_conn(conn);
+    let config = crate::config::model::Config::default();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let blocks = || {
+        let response = super::handlers::dead_code_response(&storage, &config, dir.path(), 5)
+            .expect("dead_code");
+        // The first block stays the findings array.
+        assert!(parse_mcp_inner_json(&response).is_array());
+        response["content"].as_array().expect("content").clone()
+    };
+    let note = |blocks: &[serde_json::Value]| blocks[1]["text"].as_str().expect("note").to_string();
+
+    let conn = storage.get_connection();
+    assert!(note(&blocks()).starts_with("callGraphState: neverBuilt."));
+    crate::index::call_graph::set_build_ms(conn, 1).expect("duration");
+    assert!(note(&blocks()).starts_with("callGraphState: incomplete."));
+    conn.execute(
+        "INSERT INTO index_metadata (key, value) VALUES ('call_graph_built', '1')",
+        [],
+    )
+    .expect("built");
+    assert_eq!(blocks().len(), 1);
+}

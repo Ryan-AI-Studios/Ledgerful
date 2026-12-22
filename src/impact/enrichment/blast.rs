@@ -136,7 +136,7 @@ pub(crate) enum BlastPathClass {
 
 const NO_SEED_NOTE: &str =
     "No seed symbols bound to the index (file+name or qualified_name required)";
-const NO_CALLER_NOTE: &str = "No reverse callers found for bound seeds (native resolution included; zero edges is not isolation)";
+pub(crate) const NO_CALLER_NOTE: &str = "No reverse callers found for bound seeds (native resolution included; zero edges is not isolation)";
 
 fn unavailable_sentence(label: &str, exe: &str) -> String {
     format!(

@@ -193,4 +193,6 @@ Operator `@id` → indexed endpoint (not a live PDP; daemon auth is Bearer). Hum
 
 ## `ledgerful dead-code`
 
+Unless the call graph is complete, it warns and refuses `--prune`. `ledgerful index --incremental` or `--auto-index` builds the graph.
+
 Default output omits test paths, including basename `tests.rs`, and Rust callables enclosed by an indexed `#[cfg(test)]` item. Enclosure reads the one stored `metadata.cfg` string. That string is exact `#[cfg(test)]` when any preceding attribute is exact `cfg(test)`. A feature-only stack still stores the farthest `#[cfg(`. A stored feature string does not enclose until re-index. `--include-tests` restores the enclosed private symbols without `noTestCoverage`. That restore can add or remove rows relative to the old three-weight score. `--explain` still lists symbols that meet the threshold and also omits that factor. The heuristic note is unchanged. `schemaVersion` stays 1. MCP `dead_code` still includes tests and vendor.

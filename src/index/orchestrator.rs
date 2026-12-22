@@ -258,10 +258,6 @@ impl ProjectIndexer {
         topology::index_topology(self)
     }
 
-    pub fn classify_entrypoints(&mut self) -> Result<crate::index::entrypoint::EntrypointStats> {
-        topology::classify_entrypoints(self)
-    }
-
     pub fn infer_services(&mut self) -> Result<ServiceIndexStats> {
         topology::infer_services(self)
     }
@@ -270,8 +266,20 @@ impl ProjectIndexer {
     // Extraction
     // -----------------------------------------------------------------------
 
+    /// Classify the entry points and build the call graph from the same index.
+    /// The graph is recorded as complete only when both are current (0715).
+    pub fn classify_and_build_call_graph(
+        &self,
+    ) -> Result<(
+        crate::index::entrypoint::EntrypointStats,
+        crate::index::call_graph::CallGraphStats,
+    )> {
+        extraction::classify_and_build_call_graph(self)
+    }
+
+    /// [`Self::classify_and_build_call_graph`] for callers that report the graph only.
     pub fn build_call_graph(&self) -> Result<crate::index::call_graph::CallGraphStats> {
-        extraction::build_call_graph(self)
+        self.classify_and_build_call_graph().map(|(_, graph)| graph)
     }
 
     pub fn extract_routes(&self) -> Result<crate::index::routes::RouteStats> {

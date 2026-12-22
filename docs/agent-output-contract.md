@@ -1349,6 +1349,7 @@ SUCCESS lines, and stale-index banners are off under `--json`.
 | `findings` | array | Sorted confidence desc; reuses `DeadCodeFinding` Serialize |
 | `findings[].factors` | **mixed shape** | Unit variants serialize as **camelCase strings** (`"noTestCoverage"`, `"unreachableFromEntrypoints"`); `GitInactive` is an object `{"gitInactive":{"daysSinceLastCommit":N}}`. **Do not** flatten to string-only. **0363:** labeled trait-impl callables omit `unreachableFromEntrypoints` when dispatch is Ambiguous/unresolved (unknown reachability). No new finding keys. With `includeTests: false`, the list omits `is_test_path` symbols (basename `tests.rs` included) and callables enclosed by an indexed exact `#[cfg(test)]` item in the same file. Enclosure reads the single stored `metadata.cfg` string. That string is exact `#[cfg(test)]` when any preceding attribute is exact `cfg(test)`. A feature-only stack still stores the farthest `#[cfg(`. A stored feature string does not enclose until re-index. `--include-tests` restores them. A restored row, and the same symbol under `--explain`, has no `noTestCoverage` factor. Reachability and git factors stay. Dropping the test-coverage weight can add or remove those restored rows. `heuristicNote` is unchanged. Impact enrichment uses the default omit. MCP `dead_code` still passes include-tests and include-vendor. `schemaVersion` stays 1. A symbol with no byte range is not treated as enclosed. |
 | `heuristicNote` | string | Always present; findings are heuristic, not proof |
+| `callGraphState` | `complete` \| `incomplete` \| `neverBuilt` | Additive 0715; always present, schemaVersion stays 1. Unless `complete`, callers may be missing and live code can be listed |
 
 **Empty results:** `findings: []`, `findingCount: 0`, exit **0**.
 
@@ -1357,6 +1358,37 @@ SUCCESS lines, and stale-index banners are off under `--json`.
 ```powershell
 ledgerful dead-code --json --threshold 0.75 --limit 50
 ```
+
+### Call graph state (0715)
+
+The state covers the native call graph only, not SCIP edges.
+
+| State | Meaning |
+|---|---|
+| `complete` | A finished build covers the indexed files. |
+| `incomplete` | Edges may be missing: files were indexed again since the build, `watch` stored edges without a build, a build did not finish or could not read an indexed code file, or the database is from a release that did not record builds. |
+| `neverBuilt` | No build, no edges and no recorded build duration. |
+
+`ledgerful index --incremental` rebuilds the graph; in a large repository this
+can take a minute or more. A database from an earlier release counts as
+`incomplete` (or `neverBuilt`) until the next `ledgerful index`.
+
+- **After a commit** the post-commit hook indexes the changed files and then
+  rebuilds the whole native graph, but only when the last build took at most a
+  third of what is left of the hook's 10 s budget. A commit can therefore take
+  about 3 s longer; indexing and rebuilding stop with the 10 s budget. When the hook does
+  not rebuild, the graph stays `incomplete`. After an attempt that did not
+  finish, the hook does not try again until another command has built the graph.
+- **Entry points:** every build first restores the entry points of files that
+  were indexed again, so `complete` covers both.
+- **Tip:** running `ledgerful index --incremental` just before a commit keeps
+  the graph complete, because the hook then finds nothing to index.
+- **`dead-code`:** unless the graph is complete it prints one warning on stderr
+  (also with `--explain`; `--json` has `callGraphState` instead) and refuses `--prune`. `--auto-index`
+  builds the graph first, also when it was never built or no file changed.
+- **MCP `dead_code`:** the first text block stays the findings array. Unless the
+  graph is complete, a second text block starts with `callGraphState: incomplete.`
+  or `callGraphState: neverBuilt.` and names the command.
 
 ---
 
@@ -2041,7 +2073,7 @@ structure, doctor readiness, open ledger work, and a budgeted `readSet`.
 | `schemaVersion` | u32 | Always **`1`** for this packet (doctor/verify style) |
 | `impactSchemaVersion` | string | Forwarded from `ImpactPacket.schema_version` (different field/type) |
 | `status` | string | `ready` \| `empty` \| `not_ready` |
-| `summary` | string | Freeform one-line human/JSON summary (0114+). **Unchanged** by 0173. When changed symbols were found but the index holds no current call graph, it ends with `Callers are unknown: the index has no call graph.` and `nextActions` lists `ledgerful index --analyze-graph`; `status` stays `ready`. |
+| `summary` | string | Freeform one-line human/JSON summary (0114+). **Unchanged** by 0173. When changed symbols were found but the index holds no current call graph, it ends with `Callers are unknown: the index has no call graph.` and `nextActions` lists `ledgerful index --analyze-graph`; `status` stays `ready`. **0715:** when the call graph was built and files were indexed again since (or `watch` stored edges without a build), it ends with `Callers may be missing: the call graph is incomplete.`, when symbols changed, `blast.honestyNotes` carries `Callers may be missing: the call graph does not cover every indexed file. ...` (also beside callers that are listed, and in place of `No reverse callers found`), and `nextActions` lists `ledgerful index --incremental`. See **Call graph state (0715)**. |
 | `agentSummary` | object | **0173** structured scannable header. **Coexists** with `summary` — does not replace it. Present on `ready`/`empty`; **omitted** on `not_ready`. Fields: `riskOneLiner`, `changed` (`total`/`code`/`governance`/`contract`), `topSymbols` (≤5), `mustTouchSample` (≤5), `suggestedTestsSample` (≤3), `demotedTemporalCount`, `pathMode` (`code`\|`all`), `analysisMode` (`working_tree`\|`base_ref`\|`prospective`). |
 | `readSetCapped` / `readSetTotalCandidates` | bool / usize | **Required**; `true` / total when truncated by `--max-files` |
 | `blast` | object | **Counts only** — not full edges. Always includes nested `confidenceSummary` (class counts: `scipBound`, `resolved`, `ambiguous`, `unresolved`, `capped`, `unknown`, `expandable`, `total`) at both `minimal` and `standard` detail. Same shape as ImpactPacket `blastRadius.confidenceSummary`. Full edges remain on `impact --json` only (0114 token-budget fence). Omit-empty `honestyNotes` copies impact `blastRadius.honestyNotes` when the vec is non-empty. The object still has no `edges` array. |
