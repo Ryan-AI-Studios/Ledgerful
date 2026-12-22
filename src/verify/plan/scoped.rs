@@ -185,33 +185,40 @@ pub(crate) fn changed_tests_not_run(plan: &VerificationPlan) -> Vec<String> {
         .collect()
 }
 
-/// What the scoped command does with the tests of a changed Rust test file.
+/// What the scoped command does with the tests of a changed Rust file.
 #[derive(Debug, Default)]
 struct ChangedTests {
     /// nextest names that select its tests. Empty when none is known to run.
     names: Vec<String>,
-    /// Some of its tests are ignored, outside the nextest `default-filter`, or
-    /// cannot be read.
+    /// It is a test file, and some of its tests are ignored, outside the nextest
+    /// `default-filter`, or cannot be read.
     left_out: bool,
 }
 
-/// A change to a test runs that test, whatever `test_mapping` knows about it.
+/// A change to a test runs that test, whatever `test_mapping` knows about it: the
+/// index may not hold a test that was just added to a product file.
 fn changed_tests(path: &Path, repo_root: &Path) -> ChangedTests {
     let Some(name) = path.to_str() else {
         return ChangedTests::default();
     };
-    if !name.ends_with(".rs") || !crate::index::test_mapping::is_test_path(name) {
+    if !name.ends_with(".rs") {
         return ChangedTests::default();
     }
-    // A deleted file has no tests.
-    let Ok(content) = std::fs::read_to_string(repo_root.join(path)) else {
-        return ChangedTests::default();
+    let is_test_file = crate::index::test_mapping::is_test_path(name);
+    let unreadable = ChangedTests {
+        names: Vec::new(),
+        left_out: is_test_file,
+    };
+    let content = match std::fs::read_to_string(repo_root.join(path)) {
+        Ok(content) => content,
+        // A deleted file has no tests.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ChangedTests::default();
+        }
+        Err(_) => return unreadable,
     };
     let Some((functions, mut left_out)) = embedded::test_function_names(&content, name) else {
-        return ChangedTests {
-            names: Vec::new(),
-            left_out: true,
-        };
+        return unreadable;
     };
     let all = functions.len();
     let runnable: Vec<String> = match default_filter(repo_root) {
@@ -223,12 +230,19 @@ fn changed_tests(path: &Path, repo_root: &Path) -> ChangedTests {
         DefaultFilter::Unknown => Vec::new(),
     };
     left_out |= runnable.len() < all;
-    let names = if runnable.is_empty() || !module_follows_file(name, Some(repo_root)) {
+    let names = if runnable.is_empty()
+        || !is_test_file
+        || !module_follows_file(name, Some(repo_root))
+        || is_loaded_by_path(name, repo_root)
+    {
         runnable
     } else {
         test_file_to_nextest_stem(name).into_iter().collect()
     };
-    ChangedTests { names, left_out }
+    ChangedTests {
+        names,
+        left_out: left_out && is_test_file,
+    }
 }
 
 /// What the `default-filter` of nextest leaves out. nextest applies it on top
@@ -291,6 +305,31 @@ fn parse_default_filter(config: &str) -> DefaultFilter {
         Some(suffix) => DefaultFilter::ExcludesSuffix(suffix.to_string()),
         None => DefaultFilter::Unknown,
     }
+}
+
+/// True when a Rust file in the same folder or the one above names this file in a
+/// `#[path]` attribute, so that its module can have any name.
+fn is_loaded_by_path(path: &str, repo_root: &Path) -> bool {
+    let file = repo_root.join(path);
+    let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
+    let names_file = |line: &str| {
+        let line = line.trim_start();
+        line.starts_with("#[path")
+            && (line.contains(&format!("\"{name}\"")) || line.contains(&format!("/{name}\"")))
+    };
+    file.ancestors()
+        .skip(1)
+        .take(2)
+        .filter(|folder| folder.starts_with(repo_root))
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|entry| entry.extension().is_some_and(|extension| extension == "rs"))
+        .filter_map(|entry| std::fs::read_to_string(entry).ok())
+        .any(|content| content.lines().any(names_file))
 }
 
 /// False when the module of a Rust test file cannot be told from its path: the

@@ -790,6 +790,38 @@ fn a_changed_test_that_the_command_leaves_out_proves_nothing() {
 }
 
 #[test]
+fn a_test_in_a_changed_product_file_runs_before_the_index_knows_it() {
+    let new = "pub fn run() {}\n#[cfg(test)]\nmod tests {\n#[test]\nfn is_new() {}\n}\n";
+    let plan = fast_plan_for(&[("src/a.rs", new)], &[]);
+    let command = &plan.steps.last().unwrap().command;
+    assert!(
+        command.contains("test(is_new) + test(it_works)"),
+        "{command}"
+    );
+    // It says nothing about the code when no link exists.
+    assert!(fast_plan_for(&[("src/b.rs", new)], &[]).refused);
+}
+
+#[test]
+fn a_tests_file_loaded_under_another_name_is_selected_by_its_functions() {
+    let files = [
+        ("src/plan/tests.rs", A_TEST),
+        (
+            "src/plan/mod.rs",
+            "#[cfg(test)]\n#[path = \"tests.rs\"]\nmod other;\n",
+        ),
+    ];
+    let changed = ChangedFile {
+        path: PathBuf::from("src/plan/tests.rs"),
+        status: "Modified".to_string(),
+        ..Default::default()
+    };
+    let plan = fast_plan_with(&files, vec![changed]);
+    let command = &plan.steps.last().unwrap().command;
+    assert!(command.ends_with("-E 'test(checks)'"), "{command}");
+}
+
+#[test]
 fn a_test_file_whose_module_is_unknown_is_selected_by_its_functions() {
     // Test programs of their own, and a file that `#[path]` can load as anything.
     let source = "fn repo() {}\n#[test]\nfn first() {}\n#[tokio::test]\nasync fn second() {}\n";
