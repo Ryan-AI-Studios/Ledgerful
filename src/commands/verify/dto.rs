@@ -30,6 +30,11 @@ pub struct VerifyCliJson {
     /// schemaVersion stays **1** (additive optional field).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_steps: Option<usize>,
+    /// Changed Rust test files whose tests a fast run did not all run: ignored,
+    /// or outside the nextest `default-filter`. Omitted when empty.
+    /// schemaVersion stays 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_tests_not_run: Vec<String>,
     /// Which commands recorded results. Absent on legacy payloads (unknown),
     /// never a fabricated pass. schemaVersion stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +178,9 @@ impl VerifyCliJson {
             timestamp: report.timestamp.clone(),
             tx_id: report.tx_id.clone(),
             matched_steps,
+            changed_tests_not_run: plan
+                .map(crate::verify::plan::changed_tests_not_run)
+                .unwrap_or_default(),
             execution_assurance: Some(execution_assurance),
             selection_evidence: None,
             fast_check: None,

@@ -118,9 +118,7 @@ impl<'a, 'connection> BoundedMapping<'a, 'connection> {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             previous = Some(mapping_id);
-            if let Some(stem) = super::mapping_row_stem(&test_path, Some(symbol)) {
-                stems.insert(stem);
-            }
+            stems.extend(super::mapping_row_names(&test_path, Some(symbol)));
         }
         Ok(stems)
     }

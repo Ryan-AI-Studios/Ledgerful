@@ -630,6 +630,324 @@ fn test_test_file_to_nextest_stem() {
 }
 
 #[test]
+fn a_test_file_with_a_general_name_selects_its_module_only() {
+    for (path, expected) in [
+        ("src/verify/plan/tests.rs", "plan::tests::"),
+        ("src/verify/plan/tests/mod.rs", "plan::tests::"),
+        ("src/verify/plan/tests/mocha.rs", "mocha"),
+        ("src/index/call_graph/state_tests.rs", "call_graph::state"),
+        ("crates/ledger/src/export/tests.rs", "export::tests::"),
+        ("tests/common/mod.rs", "common::"),
+        ("tests/integration/state_tests.rs", "state_tests"),
+        ("tests/tests.rs", "tests"),
+        ("tests/integration/tests.rs", "tests"),
+        ("tests/integration/common/tests.rs", "common::tests::"),
+        ("src/tests.rs", "tests"),
+    ] {
+        assert_eq!(
+            test_file_to_nextest_stem(path).as_deref(),
+            Some(expected),
+            "{path}"
+        );
+    }
+}
+
+/// `src/a.rs` is tested by `it_works` inside it; `src/b.rs` has no test.
+/// `tests/integration/linked.rs` has a link itself, as a file with helpers can.
+fn fast_plan_for(files: &[(&str, &str)], deleted: &[&str]) -> VerificationPlan {
+    let changes = files
+        .iter()
+        .map(|(path, _)| *path)
+        .chain(deleted.iter().copied())
+        .map(|path| ChangedFile {
+            path: PathBuf::from(path),
+            status: "Modified".to_string(),
+            ..Default::default()
+        })
+        .collect();
+    fast_plan_with(files, changes)
+}
+
+fn fast_plan_with(files: &[(&str, &str)], changes: Vec<ChangedFile>) -> VerificationPlan {
+    let dir = tempfile::tempdir().unwrap();
+    // `tests/integration/` is one test program.
+    std::fs::create_dir_all(dir.path().join("tests/integration")).unwrap();
+    std::fs::write(dir.path().join("tests/integration/main.rs"), "").unwrap();
+    for (path, content) in files {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE test_mapping (test_symbol_id INTEGER, test_file_id INTEGER,
+             tested_symbol_id INTEGER, tested_file_id INTEGER);
+         CREATE TABLE project_files (id INTEGER PRIMARY KEY, file_path TEXT);
+         CREATE TABLE project_symbols (id INTEGER PRIMARY KEY, symbol_name TEXT, file_id INTEGER);
+         CREATE TABLE index_metadata (key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO index_metadata VALUES ('head_hash', 'abc123');
+         INSERT INTO project_files VALUES (1, 'src/a.rs'), (2, 'src/b.rs'),
+             (3, 'tests/integration/linked.rs');
+         INSERT INTO project_symbols VALUES (10, 'it_works', 1);
+         INSERT INTO test_mapping VALUES (10, 1, 20, 1), (10, 1, 30, 3);",
+    )
+    .unwrap();
+    let packet = ImpactPacket {
+        head_hash: Some("abc123".to_string()),
+        changes,
+        ..ImpactPacket::default()
+    };
+    build_plan_scoped(
+        &packet,
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &rust_profile(),
+        VerifyScope::Fast,
+        Some(&conn),
+        &crate::state::layout::Layout::new(dir.path().to_str().unwrap()),
+    )
+}
+
+const A_TEST: &str = "#[tokio::test(flavor = \"current_thread\")]\nasync fn checks() {}\n";
+
+#[test]
+fn a_changed_test_file_is_added_to_the_fast_plan() {
+    let filter = |plan: &VerificationPlan| plan.steps.last().unwrap().command.clone();
+
+    let plan = fast_plan_for(
+        &[("src/a.rs", ""), ("tests/integration/cli_scan.rs", A_TEST)],
+        &[],
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(filter(&plan).contains("test(cli_scan) + test(it_works)"));
+
+    // Only tests changed: they are the plan.
+    let plan = fast_plan_for(&[("src/x/tests.rs", "#[rstest]\nfn checks() {}\n")], &[]);
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(
+        filter(&plan).ends_with("-E 'test(x::tests::)'"),
+        "{}",
+        filter(&plan)
+    );
+}
+
+#[test]
+fn a_changed_test_that_the_command_leaves_out_proves_nothing() {
+    let slow = "#[test]\nfn builds__slow() {}\n";
+    let both = "#[test]\nfn builds__slow() {}\n#[test]\nfn quick() {}\n";
+    let ignored = "#[test]\n#[ignore = \"needs a server\"]\nfn checks() {}\n";
+    let suffix = "[profile.default]\ndefault-filter = 'not (test(/__slow$/))'\n";
+    let other = "[profile.default]\ndefault-filter = 'not binary(ui)'\n";
+    let by_platform =
+        "[[profile.default.overrides]]\nplatform = 'cfg(unix)'\ndefault-filter = 'all()'\n";
+    let other_profile = "[profile.slow]\ndefault-filter = 'test(/__slow$/)'\n";
+    let test = "tests/integration/cli_config.rs";
+    let changed = |path: &str| ChangedFile {
+        path: PathBuf::from(path),
+        status: "Modified".to_string(),
+        ..Default::default()
+    };
+    let on_unix = "#[test]\n#[cfg_attr(windows, ignore)]\nfn checks() {}\n";
+    let by_macro = "macro_rules! case { ($name:ident) => { #[test] fn $name() {} } }\n";
+    // (nextest settings, changed file, is one of its tests run, are all)
+    for (config, source, runs, all) in [
+        (suffix, slow, false, false),
+        (suffix, both, true, false),
+        (other, both, false, false),
+        (by_platform, both, false, false),
+        ("not toml", both, false, false),
+        (other_profile, slow, true, true),
+        ("", slow, true, true),
+        ("", ignored, false, false),
+        ("", on_unix, false, false),
+        ("", by_macro, false, false),
+    ] {
+        let files = [
+            (".config/nextest.toml", config),
+            (test, source),
+            ("src/a.rs", ""),
+        ];
+        let plan = fast_plan_with(&files, vec![changed(test)]);
+        assert_eq!(plan.refused, !runs, "{config:?} {source:?}");
+        if !runs {
+            assert!(plan.fallback_reason.unwrap().contains(test));
+        }
+        // Beside linked product code the plan says what it leaves out.
+        let plan = fast_plan_with(&files, vec![changed(test), changed("src/a.rs")]);
+        assert!(!plan.refused, "{:?}", plan.fallback_reason);
+        let command = &plan.steps.last().unwrap().command;
+        assert_eq!(command.contains("test(cli_config)"), runs);
+        let named = if all { vec![] } else { vec![test] };
+        assert_eq!(changed_tests_not_run(&plan), named, "{config:?} {source:?}");
+    }
+    // A link of the test file itself leads to tests of other files.
+    let linked = "tests/integration/linked.rs";
+    let files = [(".config/nextest.toml", suffix), (linked, slow)];
+    let plan = fast_plan_with(&files, vec![changed(linked)]);
+    assert!(plan.refused);
+    assert!(plan.fallback_reason.unwrap().contains(linked));
+}
+
+#[test]
+fn a_test_in_a_changed_product_file_runs_before_the_index_knows_it() {
+    let new = "pub fn run() {}\n#[cfg(test)]\nmod tests {\n#[test]\nfn is_new() {}\n}\n";
+    let plan = fast_plan_for(&[("src/a.rs", new)], &[]);
+    let command = &plan.steps.last().unwrap().command;
+    assert!(
+        command.contains("test(is_new) + test(it_works)"),
+        "{command}"
+    );
+    // It says nothing about the code when no link exists.
+    assert!(fast_plan_for(&[("src/b.rs", new)], &[]).refused);
+}
+
+#[test]
+fn the_default_filter_is_the_one_of_the_selected_nextest_profile() {
+    use super::scoped::{DefaultFilter, parse_default_filter};
+    let config = "[profile.default]\ndefault-filter = 'not (test(/__slow$/))'\n\
+                  [profile.ci]\nretries = 1\n\
+                  [profile.slow]\ndefault-filter = 'test(/__slow$/)'\n\
+                  [profile.night]\ninherits = 'slow'\n";
+    let suffix = || DefaultFilter::ExcludesSuffix("__slow".to_string());
+    for (profile, expected) in [
+        ("", suffix()),
+        ("default", suffix()),
+        ("ci", suffix()),
+        ("slow", DefaultFilter::Unknown),
+        ("night", DefaultFilter::Unknown),
+    ] {
+        assert_eq!(parse_default_filter(config, profile), expected, "{profile}");
+    }
+    assert_eq!(parse_default_filter("", "ci"), DefaultFilter::None);
+}
+
+#[test]
+fn a_selection_that_does_not_fit_on_a_command_line_is_shortened_or_refused() {
+    let tests = |name: &dyn Fn(usize) -> String| {
+        (0..super::scoped::MAX_TEST_COMMAND_BYTES / 20)
+            .map(|n| format!("#[test]\nfn {}() {{}}\n", name(n)))
+            .collect::<String>()
+    };
+    // Every name contains `case_`, which is a test of its own.
+    let covered = tests(&|n| format!("case_{n:06}")) + "#[test]\nfn case_() {}\n";
+    let plan = fast_plan_for(&[("src/a.rs", &covered)], &[]);
+    let command = &plan.steps.last().unwrap().command;
+    assert!(
+        command.ends_with("-E 'test(case_) + test(it_works)'"),
+        "{}",
+        command.len()
+    );
+
+    let plan = fast_plan_for(&[("src/a.rs", &tests(&|n| format!("case_{n:06}")))], &[]);
+    assert!(plan.refused);
+    let reason = plan.fallback_reason.unwrap();
+    assert!(
+        reason.contains("too many tests to name on one command line"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_tests_file_loaded_under_another_name_is_selected_by_its_functions() {
+    let files = [
+        ("src/plan/tests.rs", A_TEST),
+        (
+            "src/plan/mod.rs",
+            "#[cfg(test)]\n#[path = \"tests.rs\"]\nmod other;\n",
+        ),
+    ];
+    let changed = ChangedFile {
+        path: PathBuf::from("src/plan/tests.rs"),
+        status: "Modified".to_string(),
+        ..Default::default()
+    };
+    let plan = fast_plan_with(&files, vec![changed]);
+    let command = &plan.steps.last().unwrap().command;
+    assert!(command.ends_with("-E 'test(checks)'"), "{command}");
+}
+
+#[test]
+fn a_test_file_whose_module_is_unknown_is_selected_by_its_functions() {
+    // Test programs of their own, and a file that `#[path]` can load as anything.
+    let source = "fn repo() {}\n#[test]\nfn first() {}\n#[tokio::test]\nasync fn second() {}\n";
+    for path in [
+        "tests/api.rs",
+        "tests/ci/allowlist.rs",
+        "tests/integration/main.rs",
+        "src/client/origin_tests.rs",
+    ] {
+        let plan = fast_plan_for(&[(path, source)], &[]);
+        assert!(!plan.refused, "{path}: {:?}", plan.fallback_reason);
+        let command = &plan.steps.last().unwrap().command;
+        assert!(
+            command.contains("test(first) + test(second)") && !command.contains("repo"),
+            "{path}: {command}"
+        );
+    }
+    // The same for linked tests, where only the path is known.
+    for (path, names) in [
+        ("tests/api.rs", vec!["api", "first"]),
+        (
+            "src/client/origin_tests.rs",
+            vec!["client::origin", "first"],
+        ),
+        ("tests/integration/cli_scan.rs", vec!["cli_scan"]),
+        ("src/plan/tests.rs", vec!["plan::tests::"]),
+        ("src/plan.rs", vec!["first"]),
+    ] {
+        assert_eq!(
+            super::scoped::mapping_row_names(path, Some("first".to_string())),
+            names,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_test_never_stands_in_for_unmapped_product_code() {
+    let plan = fast_plan_for(
+        &[("src/b.rs", ""), ("tests/integration/cli_scan.rs", A_TEST)],
+        &[],
+    );
+    assert!(plan.refused);
+    // Nor does a link of the test file itself.
+    let plan = fast_plan_for(
+        &[("src/b.rs", ""), ("tests/integration/linked.rs", A_TEST)],
+        &[],
+    );
+    assert!(plan.refused);
+    // Nor a test file that was product code before.
+    let plan = fast_plan_with(
+        &[("src/b_tests.rs", A_TEST)],
+        vec![ChangedFile {
+            path: PathBuf::from("src/b_tests.rs"),
+            old_path: Some(PathBuf::from("src/b.rs")),
+            status: "Renamed".to_string(),
+            ..Default::default()
+        }],
+    );
+    assert!(plan.refused);
+    // A helper file without tests, and a deleted test file, select nothing.
+    for (files, deleted) in [
+        (
+            &[("tests/common/mod.rs", "pub fn testing() {}\n")][..],
+            &[][..],
+        ),
+        (&[][..], &["tests/integration/cli_scan.rs"][..]),
+        (
+            &[("tests/integration/cli_scan.rs", A_TEST)][..],
+            &["tests/integration/cli_old.rs"][..],
+        ),
+    ] {
+        assert!(
+            fast_plan_for(files, deleted).refused,
+            "{files:?} {deleted:?}"
+        );
+    }
+}
+
+#[test]
 fn test_query_scoped_test_files_product_path_uses_symbol_name() {
     let packet = ImpactPacket {
         changes: vec![ChangedFile {

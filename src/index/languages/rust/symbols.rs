@@ -188,8 +188,8 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                                         if node.kind() == "function_item" {
                                             let attr_path = extract_rust_attr_path(attr_text);
                                             if matches!(
-                                                attr_path.as_str(),
-                                                "test" | "tokio::test" | "rstest"
+                                                attr_path.rsplit("::").next(),
+                                                Some("test" | "rstest")
                                             ) {
                                                 metadata
                                                     .insert("test".to_string(), "true".to_string());

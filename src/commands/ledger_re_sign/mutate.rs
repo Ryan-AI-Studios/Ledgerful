@@ -483,24 +483,10 @@ fn insert_maintenance_transaction(
 
 fn current_actor(repo_root: &Layout, config: &crate::config::model::Config) -> String {
     let from_git = || {
-        let policy = config.verify.effective_process_policy();
-        let read = |key: &str| -> Option<String> {
-            crate::git::git_command_with_policy(&policy)
-                .ok()?
-                .args(["config", key])
-                .current_dir(repo_root.root.as_path())
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                        if s.is_empty() { None } else { Some(s) }
-                    } else {
-                        None
-                    }
-                })
-        };
-        read("user.name").or_else(|| read("user.email"))
+        crate::git::local_read::config_author(
+            repo_root.root.as_std_path(),
+            &config.verify.effective_process_policy(),
+        )
     };
 
     from_git()

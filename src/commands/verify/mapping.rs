@@ -3,7 +3,7 @@
 pub struct MappedTest {
     /// Compat `"path::symbol"` string.
     pub test: String,
-    /// Stored `mapping_kind`: `IMPORT` | `SAME_FILE` | `NAMING_CONVENTION`.
+    /// Stored `mapping_kind`: `IMPORT` | `SAME_FILE` | `NAMING_CONVENTION` | `MODULE`.
     pub kind: String,
     pub file: String,
     pub symbol: String,

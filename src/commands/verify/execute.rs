@@ -1298,6 +1298,14 @@ fn announce_live_plan(plan: &VerificationPlan, json: bool, dry_run: bool, verbos
     {
         print_fallback_announcement(reason, plan.refused);
     }
+    if !json && !dry_run {
+        for path in crate::verify::plan::changed_tests_not_run(plan) {
+            println!(
+                "{} Not all changed tests in {path} are known to run: some are ignored, outside the nextest default filter, or not readable.",
+                "ℹ".if_supports_color(Stream::Stdout, |s| s.cyan())
+            );
+        }
+    }
     if verbose && !json && !dry_run {
         print_verify_plan(plan);
     }

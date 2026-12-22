@@ -157,6 +157,9 @@ fn is_test_file_path(rel: &str) -> bool {
 struct TestLayout {
     /// `(name, body_start, body_end)` for every `#[test]`-like fn.
     fns: Vec<(String, usize, usize)>,
+    /// Names of the test functions that are ignored, on some platform at least,
+    /// or whose name a macro fills in (`fn $name()`).
+    left_out: BTreeSet<String>,
     /// `(start, end, is_mod)` for every `#[cfg(test)]` item.
     cfg_items: Vec<(usize, usize, bool)>,
 }
@@ -246,6 +249,7 @@ fn analyze_tests(src: &str, rel: &str) -> Result<TestLayout, String> {
         }
         let mut is_test = false;
         let mut is_cfg_test = false;
+        let mut is_ignored = false;
         let mut group_end = i;
         while let Some(close) = end_of_bracket(src, j, rel)? {
             let compact: String = src[j + 1..close]
@@ -254,6 +258,12 @@ fn analyze_tests(src: &str, rel: &str) -> Result<TestLayout, String> {
                 .collect();
             if attr_is_test(&compact) {
                 is_test = true;
+            }
+            if compact == "ignore"
+                || compact.starts_with("ignore=")
+                || (compact.starts_with("cfg_attr(") && compact.contains(",ignore"))
+            {
+                is_ignored = true;
             }
             if compact == "cfg(test)" {
                 is_cfg_test = true;
@@ -288,6 +298,9 @@ fn analyze_tests(src: &str, rel: &str) -> Result<TestLayout, String> {
                 && let Some(name) = words.get(pos + 1)
             {
                 layout.fns.push(((*name).to_string(), item_start, end));
+                if is_ignored || header.contains(&format!("${name}")) {
+                    layout.left_out.insert((*name).to_string());
+                }
             }
             if is_cfg_test {
                 layout.cfg_items.push((item_start, end, is_mod));
@@ -310,6 +323,15 @@ fn names_in(layout: &TestLayout, lo: usize, hi: usize) -> Vec<String> {
 
 fn all_names(layout: &TestLayout) -> Vec<String> {
     names_in(layout, 0, usize::MAX)
+}
+
+/// The test functions of a Rust source: those that run, in name order, and
+/// whether others are left out. `None` when the source cannot be read reliably.
+pub(crate) fn test_function_names(src: &str, rel: &str) -> Option<(Vec<String>, bool)> {
+    let layout = analyze_tests(src, rel).ok()?;
+    let mut names = all_names(&layout);
+    names.retain(|name| !layout.left_out.contains(name));
+    Some((names, !layout.left_out.is_empty()))
 }
 
 fn tests_or_none(names: Vec<String>) -> Resolution {

@@ -76,25 +76,23 @@ pub fn execute_hook_post_commit_for_layout(layout: &crate::state::layout::Layout
             let outcome = record_hotspot_trends_with_budget(&repo_root, &db_path, &budget);
             let _ = outcome_tx.send(outcome);
 
-            if deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(1) {
-                if let Ok(storage) = StorageManager::init_with_layout(&layout_for_worker)
-                    && let Err(e) = catch_up_project_trends(&storage, 90)
-                {
+            if deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(1)
+                && let Ok(storage) = StorageManager::init_with_layout(&layout_for_worker)
+            {
+                if let Err(e) = catch_up_project_trends(&storage, 90) {
                     tracing::debug!("Post-commit hook: catch-up failed: {}", e);
                 }
-                if let Ok(storage) = StorageManager::init_with_layout(&layout_for_worker) {
-                    let config = load_ledger_config(&layout_for_worker).unwrap_or_default();
-                    let mut indexer =
-                        crate::index::ProjectIndexer::new(storage, repo_root.clone(), config);
-                    match indexer.incremental_index() {
-                        Ok(_) => rebuild_call_graph_after_commit(&indexer, deadline),
-                        Err(e) => {
-                            tracing::debug!("Post-commit hook: incremental index failed: {}", e);
-                        }
+                let config = load_ledger_config(&layout_for_worker).unwrap_or_default();
+                let mut indexer =
+                    crate::index::ProjectIndexer::new(storage, repo_root.clone(), config);
+                match indexer.incremental_index() {
+                    Ok(_) => rebuild_call_graph_after_commit(&indexer, deadline),
+                    Err(e) => {
+                        tracing::debug!("Post-commit hook: incremental index failed: {}", e);
                     }
-                    if let Err(e) = indexer.shutdown_storage() {
-                        tracing::debug!("Post-commit hook: storage shutdown failed: {}", e);
-                    }
+                }
+                if let Err(e) = indexer.shutdown_storage() {
+                    tracing::debug!("Post-commit hook: storage shutdown failed: {}", e);
                 }
             }
             let _ = done_tx.send(());
@@ -156,13 +154,16 @@ fn promote_pending_ledger_tx(layout: &crate::state::layout::Layout) -> Result<()
 
     // Verify commit hash (message-hash heuristic; not git oid).
     let repo_root = layout.root.clone();
-    let output = crate::git::git_command_with_policy(&config.verify.effective_process_policy())?
-        .args(["log", "-1", "--format=%B"])
-        .current_dir(repo_root.as_std_path())
-        .output()
-        .into_diagnostic()?;
-
-    let current_commit_msg = String::from_utf8_lossy(&output.stdout).to_string();
+    let Some(current_commit_msg) = crate::git::local_read::head_message(
+        repo_root.as_std_path(),
+        &config.verify.effective_process_policy(),
+    ) else {
+        // Marked, so that a later commit with another message does not
+        // discard it.
+        let error = "the message of HEAD could not be read";
+        mark_promote_failed(sidecar_path.as_std_path(), &mut pending, error)?;
+        return Err(miette!("{error}"));
+    };
     let cleaned_msg = crate::util::text::clean_commit_msg(&current_commit_msg);
     let current_hash = hash_message(&cleaned_msg);
 
