@@ -219,6 +219,14 @@ pub(crate) struct RunnerStep {
     pub(crate) kind: &'static RunnerKind,
     pub(crate) source: EvidenceSource,
     pub(crate) expected_version: &'static str,
+    /// The Mocha or Jest this run started with; see `pin_installs`.
+    pub(crate) installed: Option<InstalledCopy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstalledCopy {
+    version: String,
+    folder: PathBuf,
 }
 
 #[derive(Debug)]
@@ -302,6 +310,7 @@ fn vitest_recognise(args: &[String]) -> RunnerRecognition {
                     ordinal,
                 },
                 expected_version: release.version,
+                installed: None,
             });
         }
     }
@@ -352,6 +361,7 @@ fn mocha_recognise(args: &[String]) -> RunnerRecognition {
         kind: &MOCHA,
         source: EvidenceSource::CapturedStdout,
         expected_version: "",
+        installed: None,
     })
 }
 
@@ -401,17 +411,20 @@ fn jest_recognise(args: &[String]) -> RunnerRecognition {
             ordinal,
         },
         expected_version: "",
+        installed: None,
     })
 }
 
-/// True when a failed Jest step of an automatic plan says that no test imports
-/// the changed file.
+/// True when a planned Jest step failed because Jest found no test for the file.
 pub(crate) fn is_jest_without_tests(command: &str, exit_code: i32, stderr: &str) -> bool {
+    let mut words = command.split_whitespace().map(str::to_string);
     exit_code == 1
-        && command
-            .strip_prefix("node ")
-            .is_some_and(|rest| rest.starts_with(JEST_ENTRY))
-        && stderr.lines().any(|line| line.trim_end() == JEST_NO_TESTS)
+        && words.next().as_deref() == Some("node")
+        && matches!(
+            jest_recognise(&words.collect::<Vec<_>>()),
+            RunnerRecognition::Runner(_)
+        )
+        && stderr.lines().any(|line| line == JEST_NO_TESTS)
 }
 
 fn report_ordinal(arg: &str, stem: &str) -> Option<u32> {
@@ -1529,9 +1542,10 @@ fn jest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
             .and_then(serde_json::Value::as_bool)
             .ok_or(ParseFault::Unreadable)
     };
+    let passed_suites = number("numPassedTestSuites")?;
     let failed_suites = number("numFailedTestSuites")?;
     let pending_suites = number("numPendingTestSuites")?;
-    let listed_suites = number("numPassedTestSuites")?
+    let listed_suites = passed_suites
         .checked_add(failed_suites)
         .and_then(|sum| sum.checked_add(pending_suites));
     let suites = number("numTotalTestSuites")?;
@@ -1558,6 +1572,7 @@ fn jest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
     if total != counts.total()
         || listed_suites != Some(suites)
         || suites != files.len() as u64
+        || (counts.passed > 0 && passed_suites == 0)
         || listed_counts(object, true)? != Some(counts)
     {
         return Err(ParseFault::Inconsistent);
@@ -2499,6 +2514,42 @@ pub(crate) fn vitest_project_gate(
     Ok(release)
 }
 
+/// Records which Mocha or Jest is installed when the run starts, so that no later
+/// step starts another copy. Vitest steps carry their planned release instead.
+pub(crate) fn pin_installs(steps: &mut [Option<RunnerStep>], root: &Path) {
+    for step in steps.iter_mut().flatten() {
+        step.installed = installed_copy(step.kind, root);
+    }
+}
+
+fn installed_copy(kind: &RunnerKind, root: &Path) -> Option<InstalledCopy> {
+    let install = if std::ptr::eq(kind, &MOCHA) {
+        &MOCHA_INSTALL
+    } else if std::ptr::eq(kind, &JEST) {
+        &JEST_INSTALL
+    } else {
+        return None;
+    };
+    let (version, _) = read_install(root, install).ok()?;
+    let folder = std::fs::canonicalize(root.join("node_modules").join(install.package)).ok()?;
+    Some(InstalledCopy { version, folder })
+}
+
+fn same_install(step: &RunnerStep, root: &Path) -> Result<(), String> {
+    let Some(then) = &step.installed else {
+        return Ok(());
+    };
+    let now = installed_copy(step.kind, root);
+    if now.as_ref() == Some(then) {
+        return Ok(());
+    }
+    let now = now.map_or_else(|| "none".to_string(), |copy| copy.version);
+    Err(format!(
+        "the installed {} is not the copy this run started with (version {} then, {now} now)",
+        step.kind.display, then.version
+    ))
+}
+
 pub(crate) fn recheck_before_spawn(
     step: &RunnerStep,
     root: &Path,
@@ -2511,11 +2562,13 @@ pub(crate) fn recheck_before_spawn(
     if std::ptr::eq(step.kind, &MOCHA) {
         let options = std::env::var_os("MOCHA_OPTIONS");
         return mocha_project_gate(root, launch, options.as_deref())
-            .map(|_| ())
+            .and_then(|_| same_install(step, root))
             .map_err(refuse);
     }
     if std::ptr::eq(step.kind, &JEST) {
-        return jest_project_gate(root, launch).map(|_| ()).map_err(refuse);
+        return jest_project_gate(root, launch)
+            .and_then(|_| same_install(step, root))
+            .map_err(refuse);
     }
     let canonical_root = match dunce::canonicalize(root) {
         Ok(path) => path,
@@ -5351,8 +5404,35 @@ mod tests {
         ));
     }
 
+    /// Reports that five real Jest releases wrote in the 0700 trials, unchanged.
     #[test]
-    fn runner_evidence_jest_real_report_table() {
+    fn runner_evidence_jest_observed_reports() {
+        let mut releases = std::collections::BTreeMap::<String, usize>::new();
+        for line in include_str!("../../tests/fixtures/jest_reports/observed.jsonl").lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let text = |key: &str| row[key].as_str().unwrap().to_string();
+            let (release, case, report) = (text("release"), text("case"), text("report"));
+            let expected = match case.as_str() {
+                "a" => Ok([1, 0, 0, 0]),
+                "mix" => Ok([2, 0, 1, 1]),
+                "only" => Ok([1, 0, 1, 0]),
+                "d-skipped" => Ok([0, 0, 1, 1]),
+                // The project rewrote the totals of a failing run; exit code 0.
+                "trp-pass-f" => Err(ParseFault::FailedSuites(1)),
+                "f-fail" => Ok([1, 1, 0, 0]),
+                other => panic!("unknown case {other}"),
+            };
+            assert_eq!(jest_counts_of(&report), expected, "{release} {case}");
+            *releases.entry(release).or_default() += 1;
+        }
+        assert_eq!(
+            releases.into_iter().collect::<Vec<_>>(),
+            ["28.0.0", "28.1.3", "29.7.0", "30.0.0", "30.5.2"].map(|v| (v.to_string(), 6))
+        );
+    }
+
+    #[test]
+    fn runner_evidence_jest_report_table() {
         for (label, report, expected) in [
             (
                 "pass",
@@ -5504,6 +5584,15 @@ mod tests {
             assert_ne!(report, good, "{from}");
             assert_eq!(jest_counts_of(&report), Err(fault), "{from} -> {to}");
         }
+        // The sum of the suites still agrees, but no suite passed.
+        let none_passed = good
+            .replacen("\"numPassedTestSuites\":2", "\"numPassedTestSuites\":0", 1)
+            .replacen(
+                "\"numPendingTestSuites\":0",
+                "\"numPendingTestSuites\":2",
+                1,
+            );
+        assert_eq!(jest_counts_of(&none_passed), Err(ParseFault::Inconsistent));
         for text in ["", "[]", "{}", "not json"] {
             assert_eq!(jest_counts_of(text), Err(ParseFault::Unreadable), "{text}");
         }
@@ -5585,5 +5674,67 @@ mod tests {
                 jest_not_installed_text()
             ))
         );
+    }
+
+    /// Another accepted release, or another copy of the same one, must not take
+    /// the place of the installation the run started with.
+    #[test]
+    fn runner_evidence_a_run_keeps_the_mocha_or_jest_it_started_with() {
+        let mocha = format!("{MOCHA_PLANNED} test/a.test.js");
+        for (package, words, first, second) in [
+            ("jest", JEST_WORDS, "30.5.2", "29.7.0"),
+            ("mocha", mocha.as_str(), "12.0.3", "11.8.0"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(tmp.path()).unwrap();
+            let folder = root.join("node_modules").join(package);
+            std::fs::create_dir_all(folder.join("bin")).unwrap();
+            let manifest = |version: &str| {
+                std::fs::write(
+                    folder.join("package.json"),
+                    format!("{{\"name\":\"{package}\",\"version\":\"{version}\"}}\n"),
+                )
+                .unwrap();
+            };
+            manifest(first);
+            std::fs::write(folder.join(format!("bin/{package}.js")), "// x\n").unwrap();
+            std::fs::write(
+                root.join("package.json"),
+                format!("{{\"scripts\":{{\"test\":\"{package}\"}}}}\n"),
+            )
+            .unwrap();
+            let RunnerRecognition::Runner(step) = recognise(&mocha_words(words)) else {
+                panic!("the planned command must be recognised: {package}");
+            };
+            let mut steps = [None, Some(step)];
+            pin_installs(&mut steps, &root);
+            let step = steps[1].as_ref().unwrap();
+            assert_eq!(step.installed.as_ref().unwrap().version, first);
+            assert_eq!(same_install(step, &root), Ok(()));
+            manifest(second);
+            assert_eq!(
+                same_install(step, &root),
+                Err(format!(
+                    "the installed {} is not the copy this run started with (version {first} then, {second} now)",
+                    step.kind.display
+                ))
+            );
+            if package == "jest" {
+                assert!(
+                    recheck_before_spawn(step, &root, &root)
+                        .unwrap_err()
+                        .contains("is not the copy this run started with")
+                );
+            }
+            manifest(first);
+            assert_eq!(same_install(step, &root), Ok(()));
+            #[cfg(unix)]
+            {
+                let copy = root.join("store");
+                std::fs::rename(&folder, &copy).unwrap();
+                std::os::unix::fs::symlink(&copy, &folder).unwrap();
+                assert!(same_install(step, &root).is_err(), "{package}");
+            }
+        }
     }
 }

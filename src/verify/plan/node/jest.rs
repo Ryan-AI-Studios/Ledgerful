@@ -19,13 +19,13 @@ static JEST_RELATED: RelatedRunner = RelatedRunner {
         matches!(name, "jest.config.json" | "babel.config.json") || name.starts_with(".babelrc")
     },
     is_test: is_jest_test_path,
+    names_ignore_case: false,
 };
 
 /// `jest.config`, `jest.setup` and `babel.config`, also with a middle part such
 /// as `jest.config.ci.js`.
 fn is_jest_config_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let Some((stem, _ext)) = split_name(&lower) else {
+    let Some((stem, _ext)) = split_name(name) else {
         return false;
     };
     let parts: Vec<&str> = stem.split('.').collect();
@@ -35,12 +35,15 @@ fn is_jest_config_name(name: &str) -> bool {
     )
 }
 
-/// Jest's own default: a `.test` or `.spec` name, or any file in `__tests__`.
+/// Jest's own default: `test`, `spec`, a `.test` or `.spec` name, or any file in
+/// `__tests__`.
 fn is_jest_test_path(path: &str) -> bool {
     let in_folder = path
         .strip_suffix(file_name(path))
         .is_some_and(|dir| dir.split('/').any(|segment| segment == "__tests__"));
-    in_folder || is_default_test_name(path)
+    in_folder
+        || is_default_test_name(path)
+        || split_name(file_name(path)).is_some_and(|(stem, _ext)| matches!(stem, "test" | "spec"))
 }
 
 pub(super) fn plan_jest_steps(

@@ -273,7 +273,13 @@ fn jest_fast_refusal_table_and_order() {
     }
 
     // A test that is gone needs no run; nothing can import it by Jest's rule.
-    for gone in ["src/a.test.js", "src/a.spec.tsx", "src/__tests__/a.js"] {
+    for gone in [
+        "src/a.test.js",
+        "src/a.spec.tsx",
+        "src/__tests__/a.js",
+        "test.js",
+        "src/spec.ts",
+    ] {
         let steps = jest_on_linux(
             &root,
             vec![py_change(gone, "Deleted", None), node_change("src/a.js")],
@@ -294,6 +300,16 @@ fn jest_fast_refusal_table_and_order() {
         &missing("src/o.js"),
         "renamed source",
     );
+    for near in ["src/latest.js", "src/tests.js", "src/test.a.js"] {
+        assert_jest_err(
+            jest_on_linux(
+                &root,
+                vec![py_change(near, "Deleted", None), node_change("src/a.js")],
+            ),
+            &missing(near),
+            near,
+        );
+    }
 
     for (package, reason) in [
         (
@@ -312,6 +328,45 @@ fn jest_fast_refusal_table_and_order() {
             jest_on_linux(&root, vec![node_change("src/a.js")]),
             reason,
             package,
+        );
+    }
+}
+
+fn jest_files(result: Result<Vec<VerificationStep>, String>) -> Vec<String> {
+    result
+        .expect("planned")
+        .iter()
+        .map(|step| step.command.rsplit(' ').next().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn jest_fast_plans_renamed_tests_and_a_new_file_under_an_old_name() {
+    let (_tmp, root) = jest_fixture(JEST_PKG, "30.5.2", &["calculator.test.js"]);
+    for old in ["test.js", "src/spec.ts"] {
+        let renamed = py_change("calculator.test.js", "Renamed", Some(old));
+        assert_eq!(
+            jest_files(jest_on_linux(&root, vec![renamed])),
+            ["calculator.test.js"],
+            "{old}"
+        );
+    }
+    let (_tmp, root) = jest_fixture(JEST_PKG, "30.5.2", &["src/a.js", "src/b.js"]);
+    let renamed = py_change("src/b.js", "Renamed", Some("src/a.js"));
+    assert_eq!(
+        jest_files(jest_on_linux(&root, vec![renamed])),
+        ["src/a.js", "src/b.js"]
+    );
+}
+
+/// Linux tells `D.ts` from `d.ts`; the planner compares names as Jest does.
+#[test]
+fn jest_fast_compares_names_with_their_letter_case() {
+    for name in ["src/grade.D.ts", "Node_Modules/a.js", "src/Jest.Config.js"] {
+        let (_tmp, root) = jest_fixture(JEST_PKG, "30.5.2", &[name]);
+        assert_eq!(
+            jest_files(jest_on_linux(&root, vec![node_change(name)])),
+            [name]
         );
     }
 }

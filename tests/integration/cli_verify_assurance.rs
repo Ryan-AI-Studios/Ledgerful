@@ -7737,8 +7737,7 @@ fn cli_verify_jest_exit_zero_without_proof_is_not_a_pass() {
 fn cli_verify_jest_failure_keeps_the_exit_code_and_hints_at_a_missing_test() {
     let shim = tempdir().unwrap();
     write_mocha_shim(shim.path());
-    let hint =
-        "hint: no test imports this file; add one that does, or set [[verify.steps]] in config";
+    let hint = "hint: Jest found no test for this file; add one that imports it, or set [[verify.steps]] in config";
     let none =
         "No tests found, exiting with code 1\nRun with `--passWithNoTests` to exit with code 0\n";
     for (label, stderr, code, hinted) in [
@@ -7760,7 +7759,7 @@ fn cli_verify_jest_failure_keeps_the_exit_code_and_hints_at_a_missing_test() {
     let value = parse_json(&out);
     assert_eq!(value["steps"][0]["exitCode"], 1, "{value}");
     assert!(
-        !value.to_string().contains("hint: no test imports"),
+        !value.to_string().contains("hint: Jest found no test"),
         "{value}"
     );
 }

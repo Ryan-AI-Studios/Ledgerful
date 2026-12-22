@@ -604,6 +604,8 @@ struct RelatedRunner {
     is_data_config: fn(&str) -> bool,
     /// A path the runner reads as a test by default, so nothing imports it.
     is_test: fn(&str) -> bool,
+    /// The runner is planned only where file names ignore letter case.
+    names_ignore_case: bool,
 }
 
 static VITEST_RELATED: RelatedRunner = RelatedRunner {
@@ -612,6 +614,7 @@ static VITEST_RELATED: RelatedRunner = RelatedRunner {
     is_config: is_vitest_config_name,
     is_data_config: |_| false,
     is_test: is_default_test_name,
+    names_ignore_case: true,
 };
 
 /// Vitest is planned only on Windows, whose file names ignore case, so
@@ -637,14 +640,17 @@ fn is_related_candidate(norm: &str) -> bool {
         && split_name(file_name(norm)).is_some_and(|(_, ext)| RELATED_CODE_EXTS.contains(&ext))
 }
 
-/// Installed packages and declaration files, in any letter case (see
-/// `is_vitest_config_name`).
-fn is_related_excluded(norm: &str) -> bool {
-    let lower = norm.to_ascii_lowercase();
-    lower.split('/').any(|segment| segment == "node_modules")
+/// Installed packages and declaration files.
+fn is_related_excluded(norm: &str, runner: &RelatedRunner) -> bool {
+    let name = if runner.names_ignore_case {
+        norm.to_ascii_lowercase()
+    } else {
+        norm.to_string()
+    };
+    name.split('/').any(|segment| segment == "node_modules")
         || [".d.ts", ".d.mts", ".d.cts"]
             .iter()
-            .any(|suffix| lower.ends_with(suffix))
+            .any(|suffix| name.ends_with(suffix))
 }
 
 fn is_data_config(norm: &str, runner: &RelatedRunner) -> bool {
@@ -659,7 +665,7 @@ fn is_data_config(norm: &str, runner: &RelatedRunner) -> bool {
 }
 
 fn code_or_config(norm: String, runner: &RelatedRunner) -> RelatedPath {
-    if is_related_excluded(&norm) {
+    if is_related_excluded(&norm, runner) {
         RelatedPath::Unowned(norm)
     } else if (runner.is_config)(file_name(&norm)) {
         RelatedPath::Config(norm)
@@ -829,7 +835,10 @@ fn select_related(
         }
     }
     for path in &collected.renamed_away {
-        if !(absent_on_disk(root, path.as_str()) && (runner.is_test)(path.as_str())) {
+        // A new file can stand where the renamed one was.
+        if is_regular_file_within(root, path.as_str()) {
+            selected.insert(path.clone());
+        } else if !(absent_on_disk(root, path.as_str()) && (runner.is_test)(path.as_str())) {
             missing.insert(path.clone());
         }
     }
