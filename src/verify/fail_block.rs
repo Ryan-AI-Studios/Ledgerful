@@ -379,10 +379,10 @@ mod tests {
             format_fail_block_from_report(&VerificationReport::new(plan, vec![result]))
                 .expect("fail block")
         };
-        let automatic = Some(PlanSource::AutoPolicy);
+        let automatic = || Some(PlanSource::AutoPolicy);
         let after_a_warning = format!("Validation Warning:\n\n{NONE}");
         for stderr in [NONE, after_a_warning.as_str()] {
-            let shown = block(automatic, JEST, 1, stderr);
+            let shown = block(automatic(), JEST, 1, stderr);
             assert!(shown.ends_with(&format!("\n{HINT}")), "{shown}");
         }
         for (label, source, command, exit_code, stderr) in [
@@ -397,16 +397,22 @@ mod tests {
             ("no plan", None, JEST, 1, NONE),
             (
                 "another runner",
-                automatic,
+                automatic(),
                 "node node_modules/mocha/bin/mocha.js",
                 1,
                 NONE,
             ),
-            ("another exit", automatic, JEST, 125, NONE),
-            ("a failed test", automatic, JEST, 1, "FAIL src/a.test.js\n"),
+            ("another exit", automatic(), JEST, 125, NONE),
+            (
+                "a failed test",
+                automatic(),
+                JEST,
+                1,
+                "FAIL src/a.test.js\n",
+            ),
             (
                 "a quoted line",
-                automatic,
+                automatic(),
                 JEST,
                 1,
                 "log: No tests found, exiting with code 1\n",
