@@ -18,6 +18,28 @@ use std::time::{Duration, Instant};
 /// embeddings `data`, and rerank `results` (which reverses a 2-chunk order).
 pub(crate) const UNIVERSAL_MODEL_BODY: &str = r#"{"choices":[{"message":{"content":"probe-ok"},"finish_reason":"stop"}],"message":{"role":"assistant","content":"probe-ok"},"done_reason":"stop","candidates":[{"content":{"parts":[{"text":"probe-ok"}]}}],"data":[{"embedding":[0.25,0.5,0.75]}],"results":[{"index":1,"relevance_score":0.99},{"index":0,"relevance_score":0.01}]}"#;
 
+/// A loopback port on which nothing listens and which no other process can
+/// take while this value lives: the client end of an open connection.
+pub(crate) struct ClosedPort {
+    held: TcpStream,
+    _listener: TcpListener,
+}
+
+impl ClosedPort {
+    pub(crate) fn reserve() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener address");
+        Self {
+            held: TcpStream::connect(addr).expect("connect to own listener"),
+            _listener: listener,
+        }
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.held.local_addr().expect("held address").port()
+    }
+}
+
 struct Shared {
     /// Peer address of every accepted connection, in accept order.
     peers: Mutex<Vec<SocketAddr>>,

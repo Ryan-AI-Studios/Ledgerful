@@ -6,7 +6,7 @@ use super::complete::{DraftSkip, complete_loopback_only, verified_loopback_targe
 use crate::config::model::LocalModelConfig;
 use crate::local_model::client::{ChatMessage, CompletionOptions};
 use crate::local_model::egress::loopback_resolve;
-use crate::test_support::conn_probe::ConnProbe;
+use crate::test_support::conn_probe::{ClosedPort, ConnProbe};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -156,11 +156,8 @@ fn complete_loopback_only_reaches_loopback_listener() {
 #[serial_test::serial(env)]
 fn complete_loopback_only_gives_up_soon_when_nothing_listens() {
     let _flag = flag_unset();
-    // The port of an open client socket: nothing listens on it, and no other
-    // process can take it during the test.
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let held = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let port = held.local_addr().unwrap().port();
+    let closed = ClosedPort::reserve();
+    let port = closed.port();
     for host in ["127.0.0.1", "localhost"] {
         let started = Instant::now();
         let got = complete_loopback_only(
