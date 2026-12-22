@@ -49,6 +49,7 @@ pub struct ProjectAuditReport {
     /// True when `VERIFY_HISTORY` exists but JSON parse failed. Omitted when false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ci_trend_corrupt: bool,
+    /// The last runs of any kind, oldest first, for the text report only.
     #[serde(skip)]
     ci_trend_render: Vec<CiTrendRenderOutcome>,
     pub recent_entries: Vec<AuditEntry>,
@@ -763,10 +764,7 @@ fn gather_audit_data(
 }
 
 fn project_ci_history(history: Vec<VerifyHistoryRecord>, limit: usize) -> CiTrendProjection {
-    let mut ci_trend = Vec::new();
-    let mut ci_trend_no_checks = Vec::new();
-    let mut render_newest_first = Vec::new();
-    let mut no_check_count = 0usize;
+    let mut projection = CiTrendProjection::default();
     for record in history.into_iter().rev() {
         let VerifyHistoryRecord {
             timestamp,
@@ -776,36 +774,37 @@ fn project_ci_history(history: Vec<VerifyHistoryRecord>, limit: usize) -> CiTren
             head,
             no_checks: stored_reason,
         } = record;
-        if passed && let Some(stored_reason) = stored_reason {
-            no_check_count = no_check_count.saturating_add(1);
-            if ci_trend_no_checks.len() < limit {
-                let reason = crate::verify::no_checks::reason_label(&stored_reason).to_string();
-                ci_trend_no_checks.push(CiTrendNoCheckItem {
+        let outcome = if passed && let Some(stored_reason) = stored_reason {
+            let reason = crate::verify::no_checks::reason_label(&stored_reason).to_string();
+            if projection.ci_trend_no_checks.len() < limit {
+                projection.ci_trend_no_checks.push(CiTrendNoCheckItem {
                     timestamp,
                     duration_secs,
                     tx_id,
                     head,
                     reason: reason.clone(),
                 });
-                render_newest_first.push(CiTrendRenderOutcome::NoChecks(reason));
+            } else {
+                projection.ci_trend_no_checks_truncated = true;
             }
-        } else if ci_trend.len() < limit {
-            ci_trend.push(passed);
-            render_newest_first.push(if passed {
+            CiTrendRenderOutcome::NoChecks(reason)
+        } else {
+            if projection.ci_trend.len() < limit {
+                projection.ci_trend.push(passed);
+            }
+            if passed {
                 CiTrendRenderOutcome::Passed
             } else {
                 CiTrendRenderOutcome::Failed
-            });
+            }
+        };
+        // The text report shows the last `limit` runs of any kind.
+        if projection.ci_trend_render.len() < limit {
+            projection.ci_trend_render.push(outcome);
         }
     }
-    let ci_trend_no_checks_truncated = no_check_count > limit;
-    render_newest_first.reverse();
-    CiTrendProjection {
-        ci_trend,
-        ci_trend_no_checks,
-        ci_trend_no_checks_truncated,
-        ci_trend_render: render_newest_first,
-    }
+    projection.ci_trend_render.reverse();
+    projection
 }
 
 fn audit_entry_from_ledger(
@@ -892,8 +891,7 @@ fn push_ci_trend_outcome(trend_str: &mut String, outcome: &CiTrendRenderOutcome)
             );
         }
         CiTrendRenderOutcome::NoChecks(reason) => {
-            let label = crate::verify::no_checks::reason_label(reason);
-            let text = format!("NO CHECKS ({label})");
+            let text = format!("NO CHECKS ({reason})");
             trend_str.push_str(
                 &text
                     .if_supports_color(Stream::Stdout, |s| s.yellow())
@@ -905,33 +903,12 @@ fn push_ci_trend_outcome(trend_str: &mut String, outcome: &CiTrendRenderOutcome)
 }
 
 fn ci_trend_human_line(report: &ProjectAuditReport) -> String {
-    if report.ci_trend_corrupt {
-        return ci_trend_human_placeholder(true).to_string();
-    }
-    if !report.ci_trend_render.is_empty() {
-        let mut trend_str = String::new();
-        for outcome in &report.ci_trend_render {
-            push_ci_trend_outcome(&mut trend_str, outcome);
-        }
-        return trend_str;
-    }
-    if report.ci_trend.is_empty() && report.ci_trend_no_checks.is_empty() {
-        return ci_trend_human_placeholder(false).to_string();
+    if report.ci_trend_corrupt || report.ci_trend_render.is_empty() {
+        return ci_trend_human_placeholder(report.ci_trend_corrupt).to_string();
     }
     let mut trend_str = String::new();
-    for passed in report.ci_trend.iter().rev() {
-        let outcome = if *passed {
-            CiTrendRenderOutcome::Passed
-        } else {
-            CiTrendRenderOutcome::Failed
-        };
-        push_ci_trend_outcome(&mut trend_str, &outcome);
-    }
-    for item in report.ci_trend_no_checks.iter().rev() {
-        push_ci_trend_outcome(
-            &mut trend_str,
-            &CiTrendRenderOutcome::NoChecks(item.reason.clone()),
-        );
+    for outcome in &report.ci_trend_render {
+        push_ci_trend_outcome(&mut trend_str, outcome);
     }
     trend_str
 }
@@ -1458,18 +1435,15 @@ mod tests {
         assert_eq!(report.ci_trend_no_checks[1].reason, "no-examined-changes");
         assert!(report.ci_trend_no_checks_truncated);
         let human = ci_trend_human_line(&report);
+        assert_eq!(human.matches("NO CHECKS").count(), 1, "{human}");
+        assert_eq!(human.matches("FAIL").count(), 1, "{human}");
         assert!(
-            !human.contains("NO CHECKS (documents-only)"),
-            "capped no-check row must not be rendered: {human}"
+            !human.contains("PASS"),
+            "the text trend holds the last two runs of any kind: {human}"
         );
-        let older_no_checks = human.find("NO CHECKS (no-examined-changes)").expect(&human);
-        let pass = human.find("PASS").expect(&human);
-        let newer_no_checks = human.find("NO CHECKS (ignored-paths-only)").expect(&human);
+        let no_checks = human.find("NO CHECKS (ignored-paths-only)").expect(&human);
         let fail = human.find("FAIL").expect(&human);
-        assert!(
-            older_no_checks < pass && pass < newer_no_checks && newer_no_checks < fail,
-            "human CI trend must be chronological across both lists: {human}"
-        );
+        assert!(no_checks < fail, "oldest first: {human}");
         let value = serde_json::to_value(&report).expect("json");
         assert_eq!(value["ciTrend"], json!([false, true]));
         assert_eq!(value["ciTrendNoChecks"][0]["reason"], "ignored-paths-only");
@@ -1482,6 +1456,29 @@ mod tests {
         assert!(value["ciTrendNoChecks"][0].get("head").is_none());
         assert_eq!(value["ciTrendNoChecks"][1]["reason"], "no-examined-changes");
         assert_eq!(value["ciTrendNoChecksTruncated"], true);
+    }
+
+    #[test]
+    fn audit_ci_trend_text_keeps_time_order_across_both_kinds() {
+        let report = report_from_projection(project_rows(
+            &[
+                json!({"timestamp":"2026-09-01T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-0","no_checks":"documents-only"}),
+                json!({"timestamp":"2026-09-02T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"real-1"}),
+                json!({"timestamp":"2026-09-03T00:00:00Z","passed":true,"duration_secs":0,"tx_id":"nc-2","no_checks":"ignored-paths-only"}),
+                json!({"timestamp":"2026-09-04T00:00:00Z","passed":false,"duration_secs":1,"tx_id":"real-3"}),
+            ],
+            10,
+        ));
+        let human = ci_trend_human_line(&report);
+        let positions = [
+            "NO CHECKS (documents-only)",
+            "PASS",
+            "NO CHECKS (ignored-paths-only)",
+            "FAIL",
+        ]
+        .map(|text| human.find(text).expect(&human));
+        assert!(positions.is_sorted(), "{human}");
+        assert!(!report.ci_trend_no_checks_truncated);
     }
 
     #[test]
