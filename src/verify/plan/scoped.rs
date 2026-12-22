@@ -374,6 +374,33 @@ fn module_follows_file(path: &str, repo_root: Option<&Path>) -> bool {
     })
 }
 
+/// Longest test command that is started. Windows allows 32,767 characters for a
+/// command line, with the path of the program; Linux 131,072 bytes for one
+/// argument.
+pub(super) const MAX_TEST_COMMAND_BYTES: usize = if cfg!(windows) { 30_000 } else { 120_000 };
+
+/// Shorten a selection that does not fit on a command line. `test()` matches a
+/// part of a name, so a name that contains another selected name adds nothing.
+/// Returns the length of the command when it is still too long.
+fn fit_on_command_line(stems: &mut Vec<String>) -> Result<(), usize> {
+    if build_scoped_nextest_command(stems).len() <= MAX_TEST_COMMAND_BYTES {
+        return Ok(());
+    }
+    let all = std::mem::take(stems);
+    *stems = all
+        .iter()
+        .filter(|name| {
+            !all.iter()
+                .any(|other| other != *name && name.contains(other.as_str()))
+        })
+        .cloned()
+        .collect();
+    match build_scoped_nextest_command(stems).len() {
+        length if length > MAX_TEST_COMMAND_BYTES => Err(length),
+        _ => Ok(()),
+    }
+}
+
 /// Build a scoped nextest command using filterset predicates for the given
 /// test file stems. Uses `test()` with the default contains matcher.
 ///
@@ -1149,6 +1176,22 @@ pub(crate) fn build_fast_mapping_plan(
             stems.sort();
             stems.dedup();
             let inject = union_cheap_inject_stems(packet, profile, repo_root, &mut stems);
+            if let Err(length) = fit_on_command_line(&mut stems) {
+                return mapping_cannot_scope_outcome(
+                    &format!(
+                        "too many tests to name on one command line ({} names, {length} bytes, limit {MAX_TEST_COMMAND_BYTES})",
+                        stems.len()
+                    ),
+                    allow_full_fallback,
+                    packet,
+                    rules,
+                    predicted,
+                    config,
+                    profile,
+                    VerifyScope::Fast,
+                    repo_root,
+                );
+            }
             let mut plan =
                 build_fast_scoped_plan(packet, &stems, inject, config.suite_timeout_secs, &emb);
             if !not_run.is_empty()

@@ -803,6 +803,32 @@ fn a_test_in_a_changed_product_file_runs_before_the_index_knows_it() {
 }
 
 #[test]
+fn a_selection_that_does_not_fit_on_a_command_line_is_shortened_or_refused() {
+    let tests = |name: &dyn Fn(usize) -> String| {
+        (0..super::scoped::MAX_TEST_COMMAND_BYTES / 20)
+            .map(|n| format!("#[test]\nfn {}() {{}}\n", name(n)))
+            .collect::<String>()
+    };
+    // Every name contains `case_`, which is a test of its own.
+    let covered = tests(&|n| format!("case_{n:06}")) + "#[test]\nfn case_() {}\n";
+    let plan = fast_plan_for(&[("src/a.rs", &covered)], &[]);
+    let command = &plan.steps.last().unwrap().command;
+    assert!(
+        command.ends_with("-E 'test(case_) + test(it_works)'"),
+        "{}",
+        command.len()
+    );
+
+    let plan = fast_plan_for(&[("src/a.rs", &tests(&|n| format!("case_{n:06}")))], &[]);
+    assert!(plan.refused);
+    let reason = plan.fallback_reason.unwrap();
+    assert!(
+        reason.contains("too many tests to name on one command line"),
+        "{reason}"
+    );
+}
+
+#[test]
 fn a_tests_file_loaded_under_another_name_is_selected_by_its_functions() {
     let files = [
         ("src/plan/tests.rs", A_TEST),
