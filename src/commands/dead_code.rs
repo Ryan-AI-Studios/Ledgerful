@@ -164,7 +164,7 @@ pub fn execute_dead_code_with_prompt(
     if let Some(problem) = call_graph_problem(graph_state) {
         // After --auto-index a build was already tried; its warnings name the file.
         let advice = if auto_index {
-            "The rebuild did not cover every code file; see the warnings above."
+            "The rebuild did not finish or did not cover every code file; see the warnings above."
         } else {
             "Run `ledgerful index --incremental`, or pass --auto-index."
         };

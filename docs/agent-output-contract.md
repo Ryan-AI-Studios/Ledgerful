@@ -1376,7 +1376,7 @@ can take a minute or more. A database from an earlier release counts as
 - **After a commit** the post-commit hook indexes the changed files and then
   rebuilds the whole native graph, but only when the last build took at most a
   third of what is left of the hook's 10 s budget. A commit can therefore take
-  about 3 s longer; the hook never takes more than its 10 s. When the hook does
+  about 3 s longer; indexing and rebuilding stop with the 10 s budget. When the hook does
   not rebuild, the graph stays `incomplete`. After an attempt that did not
   finish, the hook does not try again until another command has built the graph.
 - **Entry points:** every build first restores the entry points of files that
