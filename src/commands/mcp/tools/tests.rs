@@ -1003,4 +1003,6 @@ fn dead_code_result_names_the_call_graph_state() {
     )
     .expect("built");
     assert_eq!(blocks().len(), 1);
+    crate::index::test_links::mark_missing(conn).expect("mark");
+    assert!(note(&blocks()).starts_with("testLinksMissing: true."));
 }

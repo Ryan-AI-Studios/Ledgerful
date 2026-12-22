@@ -124,7 +124,9 @@ pub fn build_change_context(
         call_graph_missing(&impact),
         change_hints.as_ref(),
     );
-    if call_graph_incomplete(&impact) {
+    if call_graph_incomplete(&impact)
+        || crate::index::test_links::are_missing(storage.get_connection())
+    {
         next_actions.push("ledgerful index --incremental".to_string());
         next_actions.sort();
         next_actions.dedup();
