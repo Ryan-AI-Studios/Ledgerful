@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Let `ledgerful verify --scope fast` check a Vitest project on Windows: for Vitest 5.1.2 and 4.1.12 it runs `vitest related` on each changed code file (at most 4), declines before running anything when a Vitest or Vite settings file that Vitest looks up by name mentions `mergeReports` or cannot be read as text, has a small Ledgerful reporter record whether Vitest replayed saved results, stops with `Could not verify:` when no test actually ran, when a setting computed at run time or hidden in another file made Vitest replay saved results, or when its JSON report or run receipt is missing or unreadable, and otherwise passes and says how many tests ran and that a quick check can miss some. Vitest was observed by hand on one Windows machine; CI never runs it.
+
 ### Fixed
 
 - Keep no-check verification runs out of pass counts in `ledgerful review` and `ledger audit`: `review --json` reports marked history only in omit-empty `ciEvidence.noChecks` / `historicalNoChecks` with omit-false `noChecksTruncated` / `historicalNoChecksTruncated`, `audit` reports it only in omit-empty `ciTrendNoChecks` with omit-false `ciTrendNoChecksTruncated` and prints `NO CHECKS (reason)` in the human trend instead of `PASS`, a current-head no-check row alone leaves review status `unverified` even with zero changed files, failing rows with a marker stay ordinary failures, unknown or empty reasons render as `unknown` without echoing stored text, and histories without a marker serialize byte-identically.
