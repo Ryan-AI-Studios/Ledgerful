@@ -6,7 +6,7 @@ use super::complete::{DraftSkip, complete_loopback_only, verified_loopback_targe
 use crate::config::model::LocalModelConfig;
 use crate::local_model::client::{ChatMessage, CompletionOptions};
 use crate::local_model::egress::loopback_resolve;
-use crate::test_support::conn_probe::ConnProbe;
+use crate::test_support::conn_probe::{ClosedPort, ConnProbe};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -150,6 +150,39 @@ fn complete_loopback_only_reaches_loopback_listener() {
     assert_eq!(probe.accepts(), 1, "one connection, no TCP precheck");
 }
 
+/// Windows reports a closed loopback port only after about 2 s, which is the
+/// whole budget of the commit hook.
+#[test]
+#[serial_test::serial(env)]
+fn complete_loopback_only_gives_up_soon_when_nothing_listens() {
+    let _flag = flag_unset();
+    let closed = ClosedPort::reserve();
+    let port = closed.port();
+    for host in ["127.0.0.1", "localhost"] {
+        let started = Instant::now();
+        let got = complete_loopback_only(
+            &config(&format!("http://{host}:{port}")),
+            &messages(),
+            &CompletionOptions::default(),
+            Duration::from_secs(10),
+        );
+        let elapsed = started.elapsed();
+        let unreachable = Err(DraftSkip::ModelError(
+            "local model not reachable".to_string(),
+        ));
+        // `localhost` has two addresses. A slow machine can use up the connect
+        // limit on the first; the HTTP client then reports a plain timeout.
+        assert!(
+            got == unreachable || (host == "localhost" && got == Err(DraftSkip::TimedOut)),
+            "{host}: {got:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "{host}: returned after {elapsed:?}"
+        );
+    }
+}
+
 #[test]
 #[serial_test::serial(env)]
 fn complete_loopback_only_no_network_zero_connections() {
@@ -273,7 +306,7 @@ fn complete_loopback_only_has_no_cloud_path() {
         ".resolver(loopback_resolver())",
         ".redirects(0)",
         ".try_proxy_from_env(false)",
-        ".timeout_connect(remaining)",
+        ".timeout_connect(remaining.min(LOOPBACK_CONNECT_LIMIT))",
         ".timeout(remaining)",
     ] {
         assert!(

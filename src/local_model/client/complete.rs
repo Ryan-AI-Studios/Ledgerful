@@ -513,9 +513,10 @@ pub enum DraftSkip {
     RequestTooLarge,
     /// No local model URL is configured.
     NotConfigured,
-    /// The draft budget elapsed (connect, send, headers or body).
+    /// The draft budget elapsed (send, headers or body).
     TimedOut,
-    /// The local model answered with an error, a redirect or an unusable reply.
+    /// The local model could not be reached, or answered with an error, a
+    /// redirect or an unusable reply.
     ModelError(String),
 }
 
@@ -626,9 +627,10 @@ const LOOPBACK_MAX_REPLY_BYTES: u64 = 1024 * 1024;
 /// never enters the cloud cascade: only the configured local URL, and only
 /// when it is a verified plain-http loopback destination. One agent is built
 /// right before the single send with a static loopback resolver (no DNS), no
-/// redirects, no proxy, and `budget` (minus time already spent) as both
-/// connect and overall timeout, so connect, request write, headers and body
-/// share one absolute deadline. No 503 retry; any 3xx is refused.
+/// redirects, no proxy, and `budget` (minus time already spent) as the overall
+/// timeout, so connect, request write, headers and body share one absolute
+/// deadline. Connecting takes at most `egress::LOOPBACK_CONNECT_LIMIT` of it.
+/// No 503 retry; any 3xx is refused.
 ///
 /// Errors are typed end to end and carry fixed reasons only: no URL, response
 /// body or model reply ever reaches the reason, and the transport runs with
@@ -676,7 +678,8 @@ pub fn complete_loopback_only(
 
 /// One POST with the deadline agent; reads the whole reply under the same
 /// deadline. Fixed-reason errors; timeouts (io `TimedOut`/`WouldBlock`, or the
-/// budget spent) are [`DraftSkip::TimedOut`].
+/// budget spent) are [`DraftSkip::TimedOut`], except that a failed connection
+/// is "not reachable".
 fn send_loopback_request(
     agent: &ureq::Agent,
     url: &str,
@@ -705,7 +708,11 @@ fn send_loopback_request(
             )));
         }
         Err(ureq::Error::Transport(transport)) => {
-            if transport_io_kind(&transport).is_some_and(is_timeout_kind) || spent() {
+            // No connection within its own limit: treat the model as absent.
+            let connect_failed = transport.kind() == ureq::ErrorKind::ConnectionFailed;
+            if !connect_failed
+                && (transport_io_kind(&transport).is_some_and(is_timeout_kind) || spent())
+            {
                 return Err(DraftSkip::TimedOut);
             }
             return Err(DraftSkip::ModelError(
