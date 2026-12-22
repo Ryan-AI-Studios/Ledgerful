@@ -1032,6 +1032,12 @@ mod tests {
     ) {
         let fx = fixture();
         fx.write("src/new.rs", "pub fn new_fn() {}\n");
+        fx.conn()
+            .execute_batch(
+                "INSERT OR REPLACE INTO index_metadata (key, value) \
+                 VALUES ('call_graph_built', '1'), ('call_graph_build_ms', '5')",
+            )
+            .expect("call graph state");
         let before = full_snapshot(&fx.conn());
 
         let err = run_repair_pipeline(&fx.layout, &Config::default(), &fast_opts(Some(fault)))
@@ -1053,6 +1059,15 @@ mod tests {
         assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
         assert!(symbol_names(&fx.conn()).contains(&"new_fn".to_string()));
         assert!(fx.staging_dirs().is_empty());
+        // The publish changed symbols: the graph is incomplete, its duration stays.
+        assert_eq!(
+            crate::index::call_graph::call_graph_state(&fx.conn()).expect("state"),
+            crate::index::call_graph::CallGraphState::Incomplete
+        );
+        assert_eq!(
+            crate::index::call_graph::build_ms(&fx.conn()).expect("duration"),
+            Some(5)
+        );
     }
 
     #[test]

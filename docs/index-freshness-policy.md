@@ -21,7 +21,8 @@ index already exists. It does **not** index, does not run SCIP, and is **not** t
 forbidden idle background indexer.
 
 **Note (not a product tier):** the post-commit hook may call `incremental_index`
-when installed. That is not user-facing `--auto-index`.
+when installed, and then rebuilds a call graph that builds quickly. That is not
+user-facing `--auto-index`.
 
 ## Forbidden
 

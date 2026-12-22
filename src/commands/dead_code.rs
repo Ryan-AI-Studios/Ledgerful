@@ -162,15 +162,21 @@ pub fn execute_dead_code_with_prompt(
     // Without a complete graph a called function can look dead.
     let graph_state = call_graph_state(storage.get_connection())?;
     if let Some(problem) = call_graph_problem(graph_state) {
+        // After --auto-index a build was already tried; its warnings name the file.
+        let advice = if auto_index {
+            "The rebuild did not cover every code file; see the warnings above."
+        } else {
+            "Run `ledgerful index --incremental`, or pass --auto-index."
+        };
         if prune {
             return Err(miette::miette!(
-                "dead-code --prune refused: {problem}, so live code can be listed as dead. Run `ledgerful index --incremental`, or pass --auto-index."
+                "dead-code --prune refused: {problem}, so live code can be listed as dead. {advice}"
             ));
         }
         // `--json` carries the state in its own field and keeps stderr quiet.
         if !json {
             eprintln!(
-                "{} {problem}, so live code can be listed as dead. Run `ledgerful index --incremental`, or pass --auto-index.",
+                "{} {problem}, so live code can be listed as dead. {advice}",
                 "WARN".if_supports_color(Stream::Stderr, |s| s.style(Style::new().yellow().bold()))
             );
         }

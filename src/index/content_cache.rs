@@ -24,15 +24,20 @@ pub(crate) fn load_source_content(
 }
 
 /// [`load_source_content`] with the indexer's decoder on a miss, so that a file
-/// the indexer read (UTF-16, a byte order mark) is read here too.
+/// the indexer read (UTF-16, a byte order mark) is read here too. Cached text is
+/// used only when it is what the index holds: another process may have indexed a
+/// newer version since.
 pub(crate) fn load_indexed_source(
     cache: Option<&HashMap<String, Arc<str>>>,
     file_path: &str,
+    indexed_hash: Option<&str>,
     repo_path: &Path,
 ) -> std::io::Result<Arc<str>> {
     let key = file_path.replace('\\', "/");
     if let Some(cache) = cache
         && let Some(content) = cache.get(&key)
+        && indexed_hash
+            .is_none_or(|hash| hash == blake3::hash(content.as_bytes()).to_hex().as_str())
     {
         return Ok(Arc::clone(content));
     }

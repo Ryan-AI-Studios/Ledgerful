@@ -1376,8 +1376,11 @@ can take a minute or more. A database from an earlier release counts as
 - **After a commit** the post-commit hook indexes the changed files and then
   rebuilds the whole native graph, but only when the last build took at most a
   third of what is left of the hook's 10 s budget. A commit can therefore take
-  up to about 3 s longer. When the hook does not rebuild, the graph stays
-  `incomplete`.
+  about 3 s longer; the hook never takes more than its 10 s. When the hook does
+  not rebuild, the graph stays `incomplete`. After an attempt that did not
+  finish, the hook does not try again until another command has built the graph.
+- **Entry points:** every build first restores the entry points of files that
+  were indexed again, so `complete` covers both.
 - **Tip:** running `ledgerful index --incremental` just before a commit keeps
   the graph complete, because the hook then finds nothing to index.
 - **`dead-code`:** unless the graph is complete it prints one warning on stderr
@@ -2070,7 +2073,7 @@ structure, doctor readiness, open ledger work, and a budgeted `readSet`.
 | `schemaVersion` | u32 | Always **`1`** for this packet (doctor/verify style) |
 | `impactSchemaVersion` | string | Forwarded from `ImpactPacket.schema_version` (different field/type) |
 | `status` | string | `ready` \| `empty` \| `not_ready` |
-| `summary` | string | Freeform one-line human/JSON summary (0114+). **Unchanged** by 0173. When changed symbols were found but the index holds no current call graph, it ends with `Callers are unknown: the index has no call graph.` and `nextActions` lists `ledgerful index --analyze-graph`; `status` stays `ready`. **0715:** when the call graph was built and files were indexed again since (or `watch` stored edges without a build), it ends with `Callers may be missing: the call graph is incomplete.`, when symbols changed, `blast.honestyNotes` carries `Callers may be missing: files were indexed again since the call graph was built. ...` (also beside callers that are listed, and in place of `No reverse callers found`), and `nextActions` lists `ledgerful index --incremental`. See **Call graph state (0715)**. |
+| `summary` | string | Freeform one-line human/JSON summary (0114+). **Unchanged** by 0173. When changed symbols were found but the index holds no current call graph, it ends with `Callers are unknown: the index has no call graph.` and `nextActions` lists `ledgerful index --analyze-graph`; `status` stays `ready`. **0715:** when the call graph was built and files were indexed again since (or `watch` stored edges without a build), it ends with `Callers may be missing: the call graph is incomplete.`, when symbols changed, `blast.honestyNotes` carries `Callers may be missing: the call graph does not cover every indexed file. ...` (also beside callers that are listed, and in place of `No reverse callers found`), and `nextActions` lists `ledgerful index --incremental`. See **Call graph state (0715)**. |
 | `agentSummary` | object | **0173** structured scannable header. **Coexists** with `summary` — does not replace it. Present on `ready`/`empty`; **omitted** on `not_ready`. Fields: `riskOneLiner`, `changed` (`total`/`code`/`governance`/`contract`), `topSymbols` (≤5), `mustTouchSample` (≤5), `suggestedTestsSample` (≤3), `demotedTemporalCount`, `pathMode` (`code`\|`all`), `analysisMode` (`working_tree`\|`base_ref`\|`prospective`). |
 | `readSetCapped` / `readSetTotalCandidates` | bool / usize | **Required**; `true` / total when truncated by `--max-files` |
 | `blast` | object | **Counts only** — not full edges. Always includes nested `confidenceSummary` (class counts: `scipBound`, `resolved`, `ambiguous`, `unresolved`, `capped`, `unknown`, `expandable`, `total`) at both `minimal` and `standard` detail. Same shape as ImpactPacket `blastRadius.confidenceSummary`. Full edges remain on `impact --json` only (0114 token-budget fence). Omit-empty `honestyNotes` copies impact `blastRadius.honestyNotes` when the vec is non-empty. The object still has no `edges` array. |

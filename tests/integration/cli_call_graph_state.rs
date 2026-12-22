@@ -50,6 +50,7 @@ fn repo_with_commit_hook() -> tempfile::TempDir {
     write(root, ".git/info/exclude", "home/\n");
     fs::create_dir_all(root.join("src")).unwrap();
     write(root, "src/lib.rs", "mod other;\nmod util;\n");
+    write(root, "src/main.rs", "fn main() {}\n");
     write(root, "src/util.rs", &helper(0));
     write(
         root,
@@ -147,6 +148,14 @@ fn a_slow_graph_is_reported_incomplete_after_a_commit_until_it_is_rebuilt__slow(
     let packet = change_context(root);
     assert!(!notes(&packet).contains(MISSING), "{packet}");
     assert_eq!(packet["blast"]["mustTouchFileCount"], 1, "{packet}");
+
+    // The sentence also stands beside callers that are listed.
+    database(root)
+        .execute_batch("DELETE FROM index_metadata WHERE key = 'call_graph_built'")
+        .unwrap();
+    let packet = change_context(root);
+    assert!(notes(&packet).contains(MISSING), "{packet}");
+    assert_eq!(packet["blast"]["mustTouchFileCount"], 1, "{packet}");
 }
 
 #[test]
@@ -160,6 +169,32 @@ fn the_commit_hook_keeps_a_fast_graph_complete__slow() {
     let packet = change_context(root);
     assert!(!notes(&packet).contains(MISSING), "{packet}");
     assert_eq!(packet["blast"]["mustTouchFileCount"], 1, "{packet}");
+}
+
+/// A graph that is called complete rests on known entry points: without them,
+/// code that only `main` calls would be offered for deletion.
+#[test]
+#[allow(non_snake_case)]
+fn the_commit_hook_keeps_the_entry_points_of_a_changed_file__slow() {
+    let tmp = repo_with_commit_hook();
+    let root = tmp.path();
+
+    write(
+        root,
+        "src/main.rs",
+        "fn main() {\n    let _edited = 1;\n}\n",
+    );
+    commit_with_hook(root, "edit main");
+    assert_eq!(metadata(root, "call_graph_built").as_deref(), Some("1"));
+    let (kind, line_end): (String, i64) = database(root)
+        .query_row(
+            "SELECT entrypoint_kind, line_end FROM project_symbols WHERE symbol_name = 'main'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(line_end, 3, "the hook indexed the edited file");
+    assert_eq!(kind, "ENTRYPOINT");
 }
 
 #[test]

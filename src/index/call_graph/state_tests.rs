@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::config::model::Config;
-use crate::index::call_graph::builder::AFTER_SYMBOL_READ;
+use crate::index::call_graph::builder::BEFORE_WRITE_LOCK;
 use crate::index::incremental::IncrementalSyncEngine;
 use crate::index::orchestrator::ProjectIndexer;
 use crate::state::storage::StorageManager;
@@ -205,7 +205,7 @@ fn a_failed_build_leaves_the_graph_incomplete() {
 /// the first `times` attempts.
 fn interrupt_builds(db: std::path::PathBuf, times: usize) {
     let mut left = times;
-    AFTER_SYMBOL_READ.with(|hook| {
+    BEFORE_WRITE_LOCK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             if left > 0 {
                 left -= 1;
@@ -217,7 +217,7 @@ fn interrupt_builds(db: std::path::PathBuf, times: usize) {
 }
 
 fn stop_interrupting() {
-    AFTER_SYMBOL_READ.with(|hook| *hook.borrow_mut() = None);
+    BEFORE_WRITE_LOCK.with(|hook| *hook.borrow_mut() = None);
 }
 
 #[test]
@@ -254,6 +254,47 @@ fn an_unreadable_code_file_prevents_the_key() {
     let indexer = fixture.indexer();
     indexer.build_call_graph().expect("build");
     assert_ne!(state(&indexer), CallGraphState::Complete);
+}
+
+#[test]
+fn cached_source_that_the_index_no_longer_holds_is_not_used() {
+    let fixture = Fixture::new();
+    // This indexer keeps the source it read: `caller` calls `helper`.
+    let mut indexer = fixture.indexer();
+    indexer.full_index().expect("full index");
+    // Another process indexes a version without the call before the build starts.
+    fixture.write("src/other.rs", "pub fn caller() {}\n");
+    fixture.indexer().incremental_index().expect("other writer");
+
+    indexer.build_call_graph().expect("build");
+    assert_eq!(edges(&indexer), 0);
+    assert_eq!(state(&indexer), CallGraphState::Complete);
+}
+
+#[test]
+fn a_build_restores_the_entry_points_of_files_indexed_again() {
+    let fixture = Fixture::new();
+    fixture.write("src/main.rs", "fn main() {}\n");
+    let mut indexer = fixture.built();
+    let main_kind = |indexer: &ProjectIndexer| -> String {
+        indexer
+            .storage()
+            .get_connection()
+            .query_row(
+                "SELECT entrypoint_kind FROM project_symbols WHERE symbol_name = 'main'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("main")
+    };
+    assert_eq!(main_kind(&indexer), "ENTRYPOINT");
+
+    fixture.write("src/main.rs", "fn main() {\n    let _edited = 1;\n}\n");
+    indexer.incremental_index().expect("incremental");
+    assert_eq!(state(&indexer), CallGraphState::Incomplete);
+    indexer.build_call_graph().expect("build");
+    assert_eq!(state(&indexer), CallGraphState::Complete);
+    assert_eq!(main_kind(&indexer), "ENTRYPOINT");
 }
 
 #[test]

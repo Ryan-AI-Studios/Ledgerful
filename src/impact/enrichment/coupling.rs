@@ -20,9 +20,9 @@ pub(crate) const NO_CALL_GRAPH_NOTE: &str = "structural_edges table empty or mis
 /// The graph was built and is empty: building it again changes nothing.
 pub(crate) const EMPTY_CALL_GRAPH_NOTE: &str = "the call graph was built and holds no calls";
 
-/// Files were indexed again after the build: callers may be missing, whether or
+/// The graph does not cover every indexed file: callers may be missing, whether or
 /// not some are listed.
-pub(crate) const INCOMPLETE_CALL_GRAPH_NOTE: &str = "Callers may be missing: files were indexed again since the call graph was built. `ledgerful index --incremental` rebuilds it; this can take a minute or more in a large repository.";
+pub(crate) const INCOMPLETE_CALL_GRAPH_NOTE: &str = "Callers may be missing: the call graph does not cover every indexed file. `ledgerful index --incremental` rebuilds it; this can take a minute or more in a large repository.";
 
 pub struct CouplingProvider;
 
