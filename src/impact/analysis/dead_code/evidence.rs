@@ -726,9 +726,7 @@ impl<'a> ConfidenceScorer<'a> {
 
         let mut stmt = conn
             // Links to a whole file (module, coverage) name no symbol.
-            .prepare(
-                "SELECT tested_symbol_id FROM test_mapping WHERE tested_symbol_id IS NOT NULL",
-            )
+            .prepare("SELECT tested_symbol_id FROM test_mapping WHERE tested_symbol_id IS NOT NULL")
             .into_diagnostic()?;
         let rows = stmt
             .query_map([], |row| row.get::<_, i64>(0))
