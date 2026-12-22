@@ -24,27 +24,29 @@ static JEST_RELATED: RelatedRunner = RelatedRunner {
 };
 
 /// `jest.config`, `jest.setup` and `babel.config`, also with a middle part such
-/// as `jest.config.ci.js`.
+/// as `jest.config.ci.js`. `jest.setup.test.js` is a test.
 fn is_jest_config_name(name: &str) -> bool {
     let Some((stem, _ext)) = split_name(name) else {
         return false;
     };
     let parts: Vec<&str> = stem.split('.').collect();
+    if matches!(parts.last(), Some(&("test" | "spec"))) {
+        return false;
+    }
     matches!(
         parts.as_slice(),
         ["jest", "config" | "setup", ..] | ["jest", .., "config" | "setup"] | ["babel", "config"]
     )
 }
 
-/// Jest's own default: `test`, `spec`, a `.test` or `.spec` name, or any file in
-/// `__tests__`.
+/// A `.test` or `.spec` name, or any file in `__tests__`. Jest also runs a file
+/// named just `test.js` or `spec.js`, but a module can have that name too, so its
+/// deletion is not taken for a deleted test.
 fn is_jest_test_path(path: &str) -> bool {
     let in_folder = path
         .strip_suffix(file_name(path))
         .is_some_and(|dir| dir.split('/').any(|segment| segment == "__tests__"));
-    in_folder
-        || is_default_test_name(path)
-        || split_name(file_name(path)).is_some_and(|(stem, _ext)| matches!(stem, "test" | "spec"))
+    in_folder || is_default_test_name(path)
 }
 
 pub(super) fn plan_jest_steps(

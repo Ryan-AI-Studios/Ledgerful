@@ -277,8 +277,7 @@ fn jest_fast_refusal_table_and_order() {
         "src/a.test.js",
         "src/a.spec.tsx",
         "src/__tests__/a.js",
-        "test.js",
-        "src/spec.ts",
+        "src/__tests__/spec.js",
     ] {
         let steps = jest_on_linux(
             &root,
@@ -300,7 +299,14 @@ fn jest_fast_refusal_table_and_order() {
         &missing("src/o.js"),
         "renamed source",
     );
-    for near in ["src/latest.js", "src/tests.js", "src/test.a.js"] {
+    // `spec.js` can be a module that a test imports.
+    for near in [
+        "src/latest.js",
+        "src/tests.js",
+        "src/test.a.js",
+        "lib/spec.js",
+        "test.js",
+    ] {
         assert_jest_err(
             jest_on_linux(
                 &root,
@@ -343,12 +349,22 @@ fn jest_files(result: Result<Vec<VerificationStep>, String>) -> Vec<String> {
 #[test]
 fn jest_fast_plans_renamed_tests_and_a_new_file_under_an_old_name() {
     let (_tmp, root) = jest_fixture(JEST_PKG, "30.5.2", &["calculator.test.js"]);
+    let renamed = |old| vec![py_change("calculator.test.js", "Renamed", Some(old))];
+    assert_eq!(
+        jest_files(jest_on_linux(&root, renamed("sum.test.js"))),
+        ["calculator.test.js"]
+    );
     for old in ["test.js", "src/spec.ts"] {
-        let renamed = py_change("calculator.test.js", "Renamed", Some(old));
+        assert!(jest_on_linux(&root, renamed(old)).is_err(), "{old}");
+    }
+    for test in [
+        "src/__tests__/jest.setup.test.js",
+        "src/jest.config.spec.js",
+    ] {
+        let (_tmp, root) = jest_fixture(JEST_PKG, "30.5.2", &[test]);
         assert_eq!(
-            jest_files(jest_on_linux(&root, vec![renamed])),
-            ["calculator.test.js"],
-            "{old}"
+            jest_files(jest_on_linux(&root, vec![node_change(test)])),
+            [test]
         );
     }
     let (_tmp, root) = jest_fixture(JEST_PKG, "30.5.2", &["src/a.js", "src/b.js"]);
