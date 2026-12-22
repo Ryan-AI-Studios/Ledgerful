@@ -5,7 +5,7 @@
 use super::{
     Host, NodePath, REMEDY, SCRIPT_EXTS, TEST_TIMEOUT_SECS, backslash_name, classify_path,
     directory_of, file_name, folder_arg, folder_files, in_nested_package, join_dir, listed,
-    script_stem,
+    real_directory, script_stem,
 };
 use crate::impact::packet::ImpactPacket;
 use crate::verify::plan::VerificationStep;
@@ -48,6 +48,28 @@ impl CollectedMocha {
             .chain(self.sources.iter())
             .chain(self.unclear.iter())
     }
+
+    fn add_code(&mut self, norm: String) {
+        let is_test = script_stem(file_name(&norm)).is_some_and(is_mocha_test_stem);
+        if is_test {
+            self.tests.insert(norm);
+        } else if is_in_test_folder(&norm) {
+            self.unclear.insert(norm);
+        } else {
+            self.sources.insert(norm);
+        }
+    }
+
+    /// Every rule compares names exactly, so each code path is first spelled as
+    /// on disk.
+    fn respell(&mut self, root: &Path) {
+        let mut paths = std::mem::take(&mut self.tests);
+        paths.append(&mut self.sources);
+        paths.append(&mut self.unclear);
+        for path in paths {
+            self.add_code(spelled_as_on_disk(root, &path));
+        }
+    }
 }
 
 /// New paths select tests; an old path (rename source) is only checked for
@@ -69,14 +91,7 @@ fn collect_mocha(packet: &ImpactPacket) -> CollectedMocha {
                     collected.manifests.insert(norm);
                 }
                 NodePath::Test(norm) | NodePath::Source(norm) if is_new => {
-                    let is_test = script_stem(file_name(&norm)).is_some_and(is_mocha_test_stem);
-                    if is_test {
-                        collected.tests.insert(norm);
-                    } else if is_in_test_folder(&norm) {
-                        collected.unclear.insert(norm);
-                    } else {
-                        collected.sources.insert(norm);
-                    }
+                    collected.add_code(norm);
                 }
                 NodePath::Test(_) | NodePath::Source(_) | NodePath::CheapDocs => {}
             }
@@ -133,10 +148,23 @@ fn mirror_files(root: &Path, dir: &str) -> Option<BTreeSet<String>> {
     folder_files(root, dir)
 }
 
-/// `path`, an existing file, spelled as on disk. After a rename that only
-/// changes letter case, Git on Windows still reports the old spelling, and the
-/// same file must not be selected twice. The path itself when no entry matches.
+/// `path` spelled as on disk. After a rename that only changes letter case, Git
+/// on Windows still reports the old spelling, and the same file must not be
+/// selected twice. For a deleted file only the folder is looked up. The path
+/// itself when neither exists, so where letter case counts nothing changes.
 fn spelled_as_on_disk(root: &Path, path: &str) -> String {
+    if is_regular_file_within(root, path) {
+        return existing_spelling(root, path);
+    }
+    let dir = directory_of(path);
+    if dir.is_empty() || real_directory(root, dir).is_none() {
+        return path.to_string();
+    }
+    join_dir(&existing_spelling(root, dir), file_name(path))
+}
+
+/// `path`, which exists, spelled as in the folder listings.
+fn existing_spelling(root: &Path, path: &str) -> String {
     let mut current = root.to_path_buf();
     let mut spelled: Vec<String> = Vec::new();
     for segment in path.split('/') {
@@ -198,6 +226,7 @@ pub(super) fn plan_mocha_steps(
         &collected.special,
         "changed Node path(s) contain characters that node or the command line may treat specially",
     )?;
+    collected.respell(&root);
     let nested: BTreeSet<String> = collected
         .code()
         .filter(|path| in_nested_package(&root, directory_of(path.as_str())))
@@ -253,7 +282,7 @@ pub(super) fn plan_mocha_steps(
         .tests
         .iter()
         .filter(|path| is_regular_file_within(&root, path.as_str()))
-        .map(|path| spelled_as_on_disk(&root, path))
+        .cloned()
         .collect();
     let changed_count = selected.len();
     let mut without_tests: BTreeSet<String> = BTreeSet::new();

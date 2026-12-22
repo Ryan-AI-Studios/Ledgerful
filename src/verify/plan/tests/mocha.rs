@@ -1419,6 +1419,55 @@ fn mocha_fast_selects_a_file_with_an_old_spelling_once() {
     }
 }
 
+/// The same for a changed source: its folder decides where tests are looked up.
+#[cfg(windows)]
+#[test]
+fn mocha_fast_finds_the_tests_of_a_source_with_an_old_spelling() {
+    let beside = ["src/a.js", "src/a.test.js"];
+    let mirrored = ["src/a.js", "test/a.test.js"];
+    let found = mocha_found_description(1, 1);
+    let changed = mocha_changed_description(1);
+    for (files, changes, selected, description) in [
+        (
+            beside,
+            vec!["Src/a.js", "Src/a.test.js"],
+            "src/a.test.js",
+            &changed,
+        ),
+        (beside, vec!["Src/A.js"], "src/a.test.js", &found),
+        (mirrored, vec!["Src/a.js"], "test/a.test.js", &found),
+        // Deleted sources: only the folder is still on disk.
+        (
+            ["src/b.js", "src/a.test.js"],
+            vec!["Src/a.js"],
+            "src/a.test.js",
+            &found,
+        ),
+        (
+            ["src/b.js", "test/a.test.js"],
+            vec!["Src/a.js"],
+            "test/a.test.js",
+            &found,
+        ),
+    ] {
+        let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &files);
+        let label = format!("{files:?} {changes:?}");
+        let changes = changes.into_iter().map(node_change).collect();
+        assert_mocha_step(
+            mocha_at_root(&root, changes),
+            &[selected],
+            description,
+            &label,
+        );
+    }
+    let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &["test/helper.js", "test/a.test.js"]);
+    assert_mocha_err(
+        mocha_at_root(&root, vec![node_change("Test/helper.js")]),
+        &mocha_rm5("test/helper.js"),
+        "a helper under the old spelling of test",
+    );
+}
+
 /// Where letter case counts, the old spelling is a deleted file.
 #[cfg(target_os = "linux")]
 #[test]

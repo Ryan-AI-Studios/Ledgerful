@@ -1728,36 +1728,59 @@ fn without_colours(text: &str) -> String {
 /// The order in which Mocha prints its counts.
 const MOCHA_COUNT_WORDS: [&str; 3] = ["passing", "pending", "failing"];
 
-/// A line that starts like a count: digits, one space and one of the words. It
-/// may still be malformed.
-struct MochaCountLine {
-    /// The place in `MOCHA_COUNT_WORDS`.
-    word: usize,
-    /// More words follow, as in `3 pending invoices`. Mocha never writes that.
-    prose: bool,
+/// `3ms`, `2s`, `1m`, `1h` or `1d`.
+fn is_mocha_duration(text: &str) -> bool {
+    ["ms", "s", "m", "h", "d"].iter().any(|unit| {
+        text.strip_suffix(*unit).is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    })
 }
 
-fn mocha_count_line(line: &str) -> Option<MochaCountLine> {
-    let after = line
-        .trim_start()
-        .trim_start_matches(|ch: char| ch.is_ascii_digit());
-    if after.len() == line.trim_start().len() {
+/// The place in `MOCHA_COUNT_WORDS` when the whole line reads like a count, such
+/// as `3 pending` or `1 passing (3ms)`. It may still be malformed. A line with
+/// anything more, as in `3 pending, 7 paid`, is something a test printed.
+fn mocha_count_line(line: &str) -> Option<usize> {
+    let line = line.trim();
+    let after = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if after.len() == line.len() {
         return None;
     }
     let after = after.strip_prefix(' ')?;
-    MOCHA_COUNT_WORDS
-        .iter()
-        .enumerate()
-        .find_map(|(word, text)| {
-            let tail = after.strip_prefix(*text)?;
-            if tail.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_') {
-                return None;
-            }
-            let prose = tail
-                .strip_prefix(' ')
-                .is_some_and(|rest| rest.starts_with(char::is_alphabetic));
-            Some(MochaCountLine { word, prose })
+    MOCHA_COUNT_WORDS.iter().position(|word| {
+        after.strip_prefix(*word).is_some_and(|tail| {
+            tail.is_empty()
+                || tail
+                    .strip_prefix(" (")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .is_some_and(is_mocha_duration)
         })
+    })
+}
+
+/// A line that stands where the summary goes on and starts like a count: two
+/// blanks, a number, and one of the words, whole or cut off. Mocha leaves the
+/// line below its summary empty, so this is a damaged count and not other output.
+fn is_damaged_mocha_count(line: &str) -> bool {
+    let Some(line) = line.strip_prefix("  ") else {
+        return false;
+    };
+    let after = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if after.len() == line.len() || !(after.is_empty() || after.starts_with(char::is_whitespace)) {
+        return false;
+    }
+    let after = after.trim_start();
+    if after.is_empty() {
+        return true;
+    }
+    let end = after
+        .find(|ch: char| !ch.is_alphabetic())
+        .unwrap_or(after.len());
+    let text = &after[..end];
+    !text.is_empty()
+        && MOCHA_COUNT_WORDS
+            .iter()
+            .any(|word| word.starts_with(text) || text.starts_with(*word))
 }
 
 /// `line` without its escape sequences.
@@ -1785,10 +1808,7 @@ fn mocha_count(line: &str, word: usize) -> Option<u64> {
     }
     let tail = tail.strip_prefix(MOCHA_COUNT_WORDS[word])?;
     let complete = if word == 0 {
-        let duration = tail.strip_prefix(" (")?.strip_suffix(')')?;
-        ["ms", "s", "m", "h", "d"]
-            .iter()
-            .any(|unit| duration.strip_suffix(*unit).is_some_and(is_number))
+        is_mocha_duration(tail.strip_prefix(" (")?.strip_suffix(')')?)
     } else {
         tail.is_empty()
     };
@@ -1797,7 +1817,7 @@ fn mocha_count(line: &str, word: usize) -> Option<u64> {
 
 /// Mocha's summary is one passing line, then at most one pending and one
 /// failing line, each directly below the one before. A test can print anything,
-/// so one more line that reads like a count makes the summary ambiguous. A
+/// so one more line that is a whole count makes the summary ambiguous. A
 /// sentence such as `3 pending invoices` does not, unless it stands where the
 /// summary would go on.
 fn mocha_counts(stdout: &str) -> Result<TestCounts, ParseFault> {
@@ -1808,25 +1828,20 @@ fn mocha_counts(stdout: &str) -> Result<TestCounts, ParseFault> {
     );
     let mut lines: Vec<(usize, usize, &str)> = Vec::new();
     for (index, line) in text.split('\n').enumerate() {
-        let Some(count) = mocha_count_line(line) else {
+        if let Some(word) = mocha_count_line(line) {
+            lines.push((index, word, line));
             continue;
-        };
-        let goes_on = line.starts_with("  ")
-            && lines
-                .last()
-                .is_some_and(|(previous, _, _)| previous + 1 == index);
-        if !count.prose || goes_on {
-            lines.push((index, count.word, line));
         }
-    }
-    // A count that an unknown escape sequence hides must not vanish.
-    let hidden = text.split('\n').any(|line| {
-        line.contains('\u{1b}')
-            && mocha_count_line(line).is_none()
-            && mocha_count_line(&without_escapes(line)).is_some_and(|count| !count.prose)
-    });
-    if hidden {
-        return Err(ParseFault::Unreadable);
+        // A count that an unknown escape sequence hides must not vanish.
+        if line.contains('\u{1b}') && mocha_count_line(&without_escapes(line)).is_some() {
+            return Err(ParseFault::Unreadable);
+        }
+        let below_a_count = lines
+            .last()
+            .is_some_and(|(previous, _, _)| previous + 1 == index);
+        if below_a_count && is_damaged_mocha_count(line) {
+            return Err(ParseFault::Unreadable);
+        }
     }
     let passing = lines.iter().filter(|(_, word, _)| *word == 0).count();
     if passing == 0 {
@@ -4997,6 +5012,27 @@ mod tests {
                 2,
             ),
             (
+                "punctuation after the word",
+                format!(
+                    "{MOCHA_CLEAR}3 pending, 7 paid\n  3 pending: invoices\n\n  1 passing (3ms)\n\n3 pending (of 10 invoices)\n2 failing.\n"
+                ),
+                1,
+                0,
+            ),
+            (
+                "blanks after the word",
+                "3 pending  invoices\n4 passing\tgrades\n\n  1 passing (3ms)\n\n  3 failing  sensors\n"
+                    .to_string(),
+                1,
+                0,
+            ),
+            (
+                "a number directly below the summary",
+                "\n  1 passing (3ms)\n  3 people\n  4) d\n".to_string(),
+                1,
+                0,
+            ),
+            (
                 "a sentence directly below the summary",
                 "\n  1 passing (3ms)\n3 pending invoices\n".to_string(),
                 1,
@@ -5062,6 +5098,21 @@ mod tests {
             (
                 "text after the pending count",
                 "\n  1 passing (3ms)\n  1 pending now\n".to_string(),
+                unread,
+            ),
+            (
+                "two blanks inside the failing line",
+                "\n  1 passing (3ms)\n  1  failing\n".to_string(),
+                unread,
+            ),
+            (
+                "cut-off failing line",
+                "\n  1 passing (3ms)\n  1 fail".to_string(),
+                unread,
+            ),
+            (
+                "cut-off line below the pending count",
+                "\n  1 passing (3ms)\n  1 pending\n  1 ".to_string(),
                 unread,
             ),
             (
