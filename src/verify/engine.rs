@@ -236,11 +236,12 @@ impl VerifyEngine {
                     &policy,
                 )?);
             }
-            let items: Vec<(&str, &[String])> = all
+            let items: Vec<(&str, &str, &[String])> = all
                 .iter()
                 .map(|p| {
                     (
                         p.display_command.as_str(),
+                        p.executable.as_str(),
                         if p.execution_mode == ExecutionMode::Direct {
                             p.args.as_slice()
                         } else {
@@ -982,6 +983,7 @@ mod tests {
         for entry in [
             "node_modules/vitest/./vitest.mjs",
             "node_modules/vitest/dist/cli.js",
+            "C:node_modules/vitest/vitest.mjs",
         ] {
             let (_tmp, mut ctx) = temp_verify_ctx();
             let second_command = vitest_node_command("src/b.js", release_index, 2, false).replacen(
@@ -996,10 +998,7 @@ mod tests {
                 Err(error) => error,
             };
             let text = format!("{error}");
-            assert!(
-                text.contains("the Vitest entry is not the first argument"),
-                "{text}"
-            );
+            assert!(text.contains("not a planned node command"), "{text}");
             assert!(
                 !ctx.layout
                     .root

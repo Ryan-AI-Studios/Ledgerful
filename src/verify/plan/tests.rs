@@ -12039,7 +12039,11 @@ fn node_fast_test_file_named_like_vitest_stays_a_node_test_step() {
         &crate::platform::process_policy::ProcessPolicy::default(),
     )
     .expect("node --test must prepare Direct");
-    let steps = [(plan.steps[0].command.as_str(), prepared.args.as_slice())];
+    let steps = [(
+        plan.steps[0].command.as_str(),
+        prepared.executable.as_str(),
+        prepared.args.as_slice(),
+    )];
     let kept = crate::verify::runner_evidence::preflight_runner_steps(&steps).unwrap();
     assert!(kept[0].is_none());
 }

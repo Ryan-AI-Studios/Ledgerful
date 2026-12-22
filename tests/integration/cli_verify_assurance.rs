@@ -5564,6 +5564,12 @@ fn main() {
         }
     }
     if exe_dir.join("sleep.txt").exists() {
+        let written = target_path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(|folder| fs::read_dir(folder).ok())
+            .map_or(0, |entries| entries.count());
+        let _ = fs::write(exe_dir.join("slept.txt"), written.to_string());
         std::thread::sleep(std::time::Duration::from_secs(30));
     }
     let by_ordinal = exe_dir.join(format!("exit-code-{}.txt", ordinal));
@@ -6645,16 +6651,21 @@ fn cli_verify_vitest_report_probe_a_timed_out_step_leaves_no_files() {
     fs::write(shim.path().join("sleep.txt"), "").unwrap();
     let out = spawn_verify(
         repo.path(),
-        &["verify", "--scope", "fast", "--timeout", "1"],
+        &["verify", "--scope", "fast", "--timeout", "8"],
         Some(shim.path()),
     );
     let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
     assert_eq!(out.status.code(), Some(1), "{combined}");
     assert!(combined.contains("Step timed out after"), "{combined}");
+    // The reporter, the report and the receipt were there when the time ran out.
+    let written = fs::read_to_string(shim.path().join("slept.txt")).expect("the stand-in slept");
+    assert_eq!(written, "3", "{combined}");
     let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
-    let left: Vec<std::path::PathBuf> = fs::read_dir(&reports_dir)
-        .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
-        .unwrap_or_default();
+    let left: Vec<std::path::PathBuf> = match fs::read_dir(&reports_dir) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read {}: {error}", reports_dir.display()),
+    };
     assert!(left.is_empty(), "{left:?}");
 }
 

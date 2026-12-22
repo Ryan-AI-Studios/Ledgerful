@@ -199,43 +199,13 @@ pub(crate) fn recognise(args: &[String]) -> RunnerRecognition {
     RunnerRecognition::Unrelated
 }
 
-/// True for a script inside a `node_modules/vitest` folder, however the path is
-/// spelled. Whole folder names count, so `my_node_modules` is another folder.
-fn names_vitest_script(arg: &str) -> bool {
-    let path = arg.replace('\\', "/").to_ascii_lowercase();
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(part),
-        }
-    }
-    let script = parts
-        .last()
-        .is_some_and(|name| name.ends_with(".mjs") || name.ends_with(".js"));
-    script
-        && parts
-            .windows(3)
-            .any(|three| three[0] == "node_modules" && three[1] == "vitest")
-}
-
 fn vitest_recognise(args: &[String]) -> RunnerRecognition {
     let Some(first) = args.first() else {
         return RunnerRecognition::Unrelated;
     };
     let normalized = first.replace('\\', "/").to_ascii_lowercase();
     if !(normalized.contains("vitest.mjs") || normalized.contains("node_modules/vitest")) {
-        // `node -- <entry>` and `node <option> <entry>` start Vitest too. The
-        // files after `node --test` are tests, whatever their names.
-        let entry_later = first != "--test" && args.iter().any(|arg| names_vitest_script(arg));
-        return if entry_later {
-            RunnerRecognition::Malformed("the Vitest entry is not the first argument".to_string())
-        } else {
-            RunnerRecognition::Unrelated
-        };
+        return RunnerRecognition::Unrelated;
     }
     if first != VITEST_ENTRY {
         return RunnerRecognition::Malformed("entry path is not the planned form".to_string());
@@ -1020,13 +990,33 @@ fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+/// The runner step behind one command of an automatic fast plan. Such a plan
+/// holds only two kinds of `node` command: `node --test` with its files, and a
+/// planned runner command. Any other `node` command is refused, so nobody has to
+/// guess what it would start. Other programs are not looked at.
+fn recognise_command(executable: &str, args: &[String]) -> RunnerRecognition {
+    let is_node = Path::new(executable)
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("node"));
+    if !is_node || args.first().is_some_and(|first| first == "--test") {
+        return RunnerRecognition::Unrelated;
+    }
+    match recognise(args) {
+        RunnerRecognition::Unrelated => {
+            RunnerRecognition::Malformed("not a planned node command".to_string())
+        }
+        answer => answer,
+    }
+}
+
+/// Each item is a command as shown, its program and its arguments.
 pub(crate) fn preflight_runner_steps(
-    items: &[(&str, &[String])],
+    items: &[(&str, &str, &[String])],
 ) -> Result<Vec<Option<RunnerStep>>, String> {
     let mut result: Vec<Option<RunnerStep>> = Vec::with_capacity(items.len());
     let mut seen: Vec<((&'static str, u32), &str)> = Vec::new();
-    for &(display, args) in items {
-        let step = match recognise(args) {
+    for &(display, executable, args) in items {
+        let step = match recognise_command(executable, args) {
             RunnerRecognition::Unrelated => None,
             RunnerRecognition::Malformed(reason) => {
                 return Err(format!(
@@ -1160,10 +1150,13 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
             .ok_or(ParseFault::Unreadable)
     };
     let failed_suites = number("numFailedTestSuites")?;
+    let pending_suites = number("numPendingTestSuites")?;
     let listed_suites = number("numPassedTestSuites")?
-        .saturating_add(failed_suites)
-        .saturating_add(number("numPendingTestSuites")?);
+        .checked_add(failed_suites)
+        .and_then(|sum| sum.checked_add(pending_suites));
     let suites = number("numTotalTestSuites")?;
+    // Vitest counts every test file as a suite, and each `describe` in it.
+    let files = array_of(object.get("testResults")).len() as u64;
     let success = object
         .get("success")
         .and_then(serde_json::Value::as_bool)
@@ -1179,7 +1172,8 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
             return Err(ParseFault::NotSuccessful);
         }
         if total != counts.total()
-            || suites != listed_suites
+            || listed_suites != Some(suites)
+            || suites < files
             || listed_counts(object)? != Some(counts)
         {
             return Err(ParseFault::Inconsistent);
@@ -2057,32 +2051,6 @@ mod tests {
             );
         }
         assert!(matches!(recognise(&[]), RunnerRecognition::Unrelated));
-        for test_file in [
-            "test/fixture_node_modules/vitest/vitest.mjs",
-            "test/vitest/vitest.mjs",
-        ] {
-            let args = ["--test", test_file].map(String::from);
-            assert!(
-                matches!(recognise(&args), RunnerRecognition::Unrelated),
-                "{test_file}"
-            );
-            assert!(!names_vitest_script(test_file), "{test_file}");
-        }
-        for option in ["--", "--no-warnings"] {
-            for entry in [
-                VITEST_ENTRY,
-                "Node_Modules\\vitest\\vitest.mjs",
-                "node_modules/vitest/./vitest.mjs",
-                "node_modules/vitest//vitest.mjs",
-                "node_modules/vitest/dist/../vitest.mjs",
-                "node_modules/vitest/dist/cli.js",
-            ] {
-                let mut args = args_for("src/a.js", release_5, 1);
-                args[0] = entry.to_string();
-                args.insert(0, option.to_string());
-                assert_malformed(&args, "the Vitest entry is not the first argument");
-            }
-        }
         for first in [
             "./node_modules/vitest/vitest.mjs",
             "node_modules\\vitest\\vitest.mjs",
@@ -2393,6 +2361,30 @@ mod tests {
             let body = report_json(3, 0, 1, 1)
                 .replace("\"numTotalTests\":5", &format!("\"numTotalTests\":{total}"));
             assert_eq!(parse(body), Err(ParseFault::Inconsistent), "{total}");
+        }
+        // No suite at all beside a listed file, and a sum that overflows.
+        let suites_of = |total: u64, passed: u64, pending: u64| {
+            report_json(3, 0, 0, 0)
+                .replace(
+                    "\"numTotalTestSuites\":1",
+                    &format!("\"numTotalTestSuites\":{total}"),
+                )
+                .replace(
+                    "\"numPassedTestSuites\":1",
+                    &format!("\"numPassedTestSuites\":{passed}"),
+                )
+                .replace(
+                    "\"numPendingTestSuites\":0",
+                    &format!("\"numPendingTestSuites\":{pending}"),
+                )
+        };
+        assert!(parse(suites_of(4, 3, 1)).is_ok());
+        for (total, passed, pending) in [(0, 0, 0), (u64::MAX, u64::MAX, 1)] {
+            assert_eq!(
+                parse(suites_of(total, passed, pending)),
+                Err(ParseFault::Inconsistent),
+                "{total}"
+            );
         }
         // The totals agree, but the list holds one skipped and one to do.
         let unlisted = report_json(0, 0, 1, 1)
@@ -3706,24 +3698,20 @@ mod tests {
             "src/a.js".to_string(),
             "--run".to_string(),
         ];
-        let empty: &[(&str, &[String])] = &[];
+        let empty: &[(&str, &str, &[String])] = &[];
         assert!(preflight_runner_steps(empty).unwrap().is_empty());
-        let one = [("valid one", valid_args.as_slice())];
+        let one = [("valid one", "node", valid_args.as_slice())];
         let kept = preflight_runner_steps(&one).unwrap();
         assert_eq!(kept.len(), 1);
         assert!(kept[0].is_some());
-        let unrelated_args = vec![
-            "node".to_string(),
-            "--test".to_string(),
-            "src/a.test.js".to_string(),
-        ];
-        let unrelated = [("unrelated", unrelated_args.as_slice())];
+        let unrelated_args = vec!["--test".to_string(), "src/a.test.js".to_string()];
+        let unrelated = [("unrelated", "node", unrelated_args.as_slice())];
         let kept = preflight_runner_steps(&unrelated).unwrap();
         assert_eq!(kept.len(), 1);
         assert!(kept[0].is_none());
         let valid_then_malformed = [
-            ("valid first", valid_args.as_slice()),
-            ("bad second", malformed_args.as_slice()),
+            ("valid first", "node", valid_args.as_slice()),
+            ("bad second", "node", malformed_args.as_slice()),
         ];
         let err = preflight_runner_steps(&valid_then_malformed).unwrap_err();
         assert!(
@@ -3733,8 +3721,8 @@ mod tests {
         assert!(err.contains("bad second"), "{err}");
         assert!(!err.contains("valid first"), "{err}");
         let malformed_then_valid = [
-            ("bad first", malformed_args.as_slice()),
-            ("valid second", valid_args.as_slice()),
+            ("bad first", "node", malformed_args.as_slice()),
+            ("valid second", "node", valid_args.as_slice()),
         ];
         let err = preflight_runner_steps(&malformed_then_valid).unwrap_err();
         assert!(
@@ -3744,8 +3732,8 @@ mod tests {
         assert!(err.contains("bad first"), "{err}");
         let args_second = args_for("src/b.js", release_5, 1);
         let duplicate = [
-            ("first duplicate", valid_args.as_slice()),
-            ("second duplicate", args_second.as_slice()),
+            ("first duplicate", "node", valid_args.as_slice()),
+            ("second duplicate", "node", args_second.as_slice()),
         ];
         let err = preflight_runner_steps(&duplicate).unwrap_err();
         assert!(
@@ -3754,18 +3742,51 @@ mod tests {
         );
         let args_two = args_for("src/b.js", release_5, 2);
         let distinct = [
-            ("first distinct", valid_args.as_slice()),
-            ("second distinct", args_two.as_slice()),
+            ("first distinct", "node", valid_args.as_slice()),
+            ("second distinct", "node", args_two.as_slice()),
         ];
         let kept = preflight_runner_steps(&distinct).unwrap();
         assert_eq!(kept.len(), 2);
         assert!(kept[0].is_some() && kept[1].is_some());
         let mixed = [
-            ("unrelated before", unrelated_args.as_slice()),
-            ("bad among unrelated", malformed_args.as_slice()),
-            ("unrelated after", unrelated_args.as_slice()),
+            ("unrelated before", "node", unrelated_args.as_slice()),
+            ("bad among unrelated", "node", malformed_args.as_slice()),
+            ("unrelated after", "node", unrelated_args.as_slice()),
         ];
         assert!(preflight_runner_steps(&mixed).is_err());
+        // Any node command but the two planned kinds is refused.
+        for command in [
+            "-- node_modules/vitest/vitest.mjs related src/a.js",
+            "--no-warnings node_modules/vitest/vitest.mjs related src/a.js",
+            "-- node_modules/vitest/./vitest.mjs related src/a.js",
+            "-- node_modules/vitest./vitest.mjs related src/a.js",
+            "-- C:node_modules/vitest/vitest.mjs related src/a.js",
+            "-- ./vitest.mjs related src/a.js",
+            "node_modules/jest/bin/jest.js",
+            "",
+        ] {
+            let args: Vec<String> = command.split_whitespace().map(String::from).collect();
+            for node in ["node", "Node.exe", "/usr/bin/node"] {
+                let err = preflight_runner_steps(&[(command, node, args.as_slice())]).unwrap_err();
+                assert!(
+                    err.contains("(not a planned node command)"),
+                    "{command}: {err}"
+                );
+            }
+        }
+        // The files of `node --test` and the commands of other programs may
+        // have any name.
+        for (program, command) in [
+            ("node", "--test test/node_modules/vitest/vitest.mjs"),
+            ("go", "test ./fixtures/node_modules/vitest/parser.js"),
+            ("deno", "fmt --check tests/node_modules/vitest/a.test.js"),
+            ("deno", "test --cached-only node_modules/vitest/vitest.mjs"),
+            ("cargo", "test"),
+        ] {
+            let args: Vec<String> = command.split_whitespace().map(String::from).collect();
+            let kept = preflight_runner_steps(&[(command, program, args.as_slice())]).unwrap();
+            assert!(kept[0].is_none(), "{program} {command}");
+        }
         assert_eq!(parse_vitest_version("5.1.2"), Some((5, 1, 2)));
         assert_eq!(parse_vitest_version("4.1.12"), Some((4, 1, 12)));
         assert_eq!(
