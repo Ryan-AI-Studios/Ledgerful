@@ -2,18 +2,25 @@ use super::{
     ChangedFileCompleteness, ChangedFileInput, ChangedFileKind, ChangedFileLimits,
     ChangedFilesError, Observation, TreePaths,
 };
-use crate::change_evidence::{buffer::MemoryBudget, git::exact_oid};
+use crate::change_evidence::{
+    buffer::MemoryBudget,
+    git::{TreeDecodePolicy, exact_oid},
+};
+use crate::state::storage::change_evidence::writes::prepared::{GitPartialReason, PreparedGit};
 use std::{
+    cmp::Ordering,
     collections::BTreeMap,
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
-fn git_bytes(root: &Path, args: &[&str]) -> Vec<u8> {
-    let result = Command::new("git")
+fn git_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
         .current_dir(root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("missing-fixture-config"))
@@ -27,11 +34,47 @@ fn git_bytes(root: &Path, args: &[&str]) -> Vec<u8> {
         .env("GIT_COMMITTER_NAME", "Fixture Operator")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .args(args)
-        .output()
-        .unwrap();
+        .args(args);
+    command
+}
+
+fn git_bytes(root: &Path, args: &[&str]) -> Vec<u8> {
+    let result = git_command(root, args).output().unwrap();
     assert!(result.status.success(), "{:?}: {:?}", args, result.stderr);
     result.stdout
+}
+
+fn git_with_input(root: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    let mut child = git_command(root, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).unwrap();
+    }
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    result.stdout
+}
+
+fn git_status_success(root: &Path, args: &[&str]) -> bool {
+    git_command(root, args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn git_object_exists(root: &Path, oid: &str) -> bool {
+    git_status_success(root, &["cat-file", "-e", oid])
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -418,6 +461,7 @@ fn changed_files_omit_only_changes_with_unrepresentable_paths() {
         ChangedFileCompleteness::Partial {
             projection_limited: false,
             paths_omitted: true,
+            entries_omitted: false,
             rewrites_unresolved: false,
         }
     );
@@ -430,7 +474,11 @@ fn changed_files_omit_only_changes_with_unrepresentable_paths() {
     let pair = observation.observe_commit_pair(head, middle).unwrap();
     assert_eq!(
         observation
-            .walk_verified_tree(pair.head_tree, TreePaths::Strict)
+            .walk_verified_tree(
+                pair.head_tree,
+                TreePaths::Strict,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            )
             .err(),
         Some("unsupported-tree-path")
     );
@@ -497,6 +545,7 @@ fn changed_files_omit_case_aliases_and_descendants() {
         ChangedFileCompleteness::Partial {
             projection_limited: false,
             paths_omitted: true,
+            entries_omitted: false,
             rewrites_unresolved: false,
         }
     );
@@ -508,7 +557,11 @@ fn changed_files_omit_case_aliases_and_descendants() {
     let pair = observation.observe_commit_pair(head, middle).unwrap();
     assert_eq!(
         observation
-            .walk_verified_tree(pair.head_tree, TreePaths::Strict)
+            .walk_verified_tree(
+                pair.head_tree,
+                TreePaths::Strict,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            )
             .err(),
         Some("tree-path-alias")
     );
@@ -776,7 +829,7 @@ fn changed_file_identical_blob_rows_match_git_numstat() {
 }
 
 #[test]
-fn symlink_tree_mode_is_withheld() {
+fn removed_link_keeps_other_rows_and_counts_the_link() {
     let dir = tempfile::tempdir().unwrap();
     let root = physical_root(&dir);
     init_repo(&root);
@@ -800,12 +853,30 @@ fn symlink_tree_mode_is_withheld() {
     git(&root, &["commit", "--quiet", "-m", "head"]);
     let head = head_hex(&root);
 
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
     assert_eq!(
-        observed(&root, &base, &head, 4 * 1024 * 1024, 10 * 1024 * 1024).err(),
-        Some(ChangedFilesError::Withheld(
-            ChangedFileInput::ParentTree,
-            "unsupported-tree-mode"
-        ))
+        summary.completeness,
+        ChangedFileCompleteness::Partial {
+            projection_limited: false,
+            paths_omitted: false,
+            entries_omitted: true,
+            rewrites_unresolved: false,
+        }
+    );
+    assert_eq!(summary.total, Some(2));
+    assert_eq!(summary.omitted, Some(1));
+    assert_eq!(summary.rows.len(), 1);
+    assert_eq!(
+        summary.rows["tracked.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert!(summary.parent_has_special_entries);
+    assert!(!summary.head_has_special_entries);
+    assert!(
+        !summary
+            .rows
+            .keys()
+            .any(|path| path.contains("links/current"))
     );
 }
 
@@ -1039,10 +1110,18 @@ fn many_changed_files_with_a_small_memory_budget_still_project_unmeasured_rows()
             )
             .unwrap();
         let old_tree = observation
-            .walk_verified_tree(pair.parent_tree, TreePaths::ChangedFiles)
+            .walk_verified_tree(
+                pair.parent_tree,
+                TreePaths::ChangedFiles,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            )
             .unwrap();
         let new_tree = observation
-            .walk_verified_tree(pair.head_tree, TreePaths::ChangedFiles)
+            .walk_verified_tree(
+                pair.head_tree,
+                TreePaths::ChangedFiles,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            )
             .unwrap();
         let (mut changes, _table) =
             super::reserve_table(old_tree.files() + new_tree.files(), &mut observation.work)
@@ -1704,4 +1783,1390 @@ fn packed_modified_pairs_are_measured_with_counts_matching_git_numstat() {
         counts_only(observed(&root, &base, &head, 4 * 1024 * 1024, 10 * 1024 * 1024).unwrap());
     assert_eq!(actual, expected);
     assert_eq!(actual["text/keep.txt"], (Some(2), Some(1), Some(false)));
+}
+
+#[derive(Clone)]
+struct RawEntry {
+    mode: &'static str,
+    name: Vec<u8>,
+    oid: [u8; 20],
+}
+
+impl RawEntry {
+    fn new(mode: &'static str, name: &[u8], oid: &str) -> Self {
+        let oid: [u8; 20] = hex::decode(oid).unwrap().try_into().unwrap();
+        Self {
+            mode,
+            name: name.to_vec(),
+            oid,
+        }
+    }
+}
+
+fn raw_entry_cmp(left: &RawEntry, right: &RawEntry) -> Ordering {
+    let common = left.name.len().min(right.name.len());
+    match left.name[..common].cmp(&right.name[..common]) {
+        Ordering::Equal => {
+            let left_next = left.name[common..]
+                .first()
+                .copied()
+                .unwrap_or(if left.mode == "40000" { b'/' } else { 0 });
+            let right_next = right.name[common..]
+                .first()
+                .copied()
+                .unwrap_or(if right.mode == "40000" { b'/' } else { 0 });
+            left_next.cmp(&right_next)
+        }
+        other => other,
+    }
+}
+
+fn raw_tree_entries(root: &Path, entries: &[RawEntry]) -> String {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(raw_entry_cmp);
+    let mut raw = Vec::new();
+    for entry in &sorted {
+        raw.extend_from_slice(entry.mode.as_bytes());
+        raw.push(b' ');
+        raw.extend_from_slice(&entry.name);
+        raw.push(0);
+        raw.extend_from_slice(&entry.oid);
+    }
+    // Git's own checks refuse some trees these tests need, such as a linked .gitignore.
+    let output = git_with_input(
+        root,
+        &["hash-object", "--literally", "-t", "tree", "-w", "--stdin"],
+        &raw,
+    );
+    String::from_utf8(output).unwrap().trim().to_owned()
+}
+
+fn commit_tree_oid(root: &Path, tree: &str, parent: Option<&str>, label: &str) -> String {
+    let mut args = vec!["commit-tree", tree];
+    if let Some(parent) = parent {
+        args.push("-p");
+        args.push(parent);
+    }
+    args.extend(["-m", label]);
+    let output = git_with_input(root, &args, b"");
+    String::from_utf8(output).unwrap().trim().to_owned()
+}
+
+/// Writes one tree object per directory for entries named by their full path.
+fn raw_path_tree(root: &Path, entries: &[RawEntry]) -> String {
+    let mut direct = Vec::new();
+    let mut directories: BTreeMap<Vec<u8>, Vec<RawEntry>> = BTreeMap::new();
+    for entry in entries {
+        match entry.name.iter().position(|byte| *byte == b'/') {
+            Some(at) => directories
+                .entry(entry.name[..at].to_vec())
+                .or_default()
+                .push(RawEntry {
+                    name: entry.name[at + 1..].to_vec(),
+                    ..entry.clone()
+                }),
+            None => direct.push(entry.clone()),
+        }
+    }
+    for (name, children) in directories {
+        let tree = raw_path_tree(root, &children);
+        direct.push(RawEntry::new("40000", &name, &tree));
+    }
+    raw_tree_entries(root, &direct)
+}
+
+fn commit_raw(root: &Path, label: &str, entries: &[RawEntry], parent: Option<&str>) -> String {
+    let tree = raw_path_tree(root, entries);
+    commit_tree_oid(root, &tree, parent, label)
+}
+
+fn write_blob(root: &Path, bytes: &[u8]) -> String {
+    let output = git_with_input(root, &["hash-object", "-w", "--stdin"], bytes);
+    String::from_utf8(output).unwrap().trim().to_owned()
+}
+
+fn missing_blob(root: &Path, bytes: &[u8]) -> String {
+    let output = git_with_input(root, &["hash-object", "--stdin"], bytes);
+    String::from_utf8(output).unwrap().trim().to_owned()
+}
+
+fn absent_commit(root: &Path, tag: &str) -> String {
+    let empty_tree = raw_tree_entries(root, &[]);
+    let raw = format!(
+        "tree {empty_tree}\nauthor Fixture Operator <fixture@example.invalid> 0 +0000\ncommitter Fixture Operator <fixture@example.invalid> 0 +0000\n\nabsent {tag}\n"
+    );
+    let output = git_with_input(
+        root,
+        &["hash-object", "-t", "commit", "--stdin"],
+        raw.as_bytes(),
+    );
+    String::from_utf8(output).unwrap().trim().to_owned()
+}
+
+fn present_commit(root: &Path, label: &str) -> String {
+    let empty_tree = raw_tree_entries(root, &[]);
+    commit_tree_oid(root, &empty_tree, None, label)
+}
+
+fn raw_repo() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = physical_root(&dir);
+    init_repo(&root);
+    (dir, root)
+}
+
+fn has_special(entries: &[RawEntry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| matches!(entry.mode, "120000" | "160000"))
+}
+
+#[derive(Clone, Copy)]
+struct ObserveBudget {
+    read_bytes: usize,
+    memory_bytes: usize,
+    work_units: usize,
+    measured: bool,
+}
+
+impl ObserveBudget {
+    fn standard() -> Self {
+        Self {
+            read_bytes: 16 * 1024 * 1024,
+            memory_bytes: 32 * 1024 * 1024,
+            work_units: 64 * 1024 * 1024,
+            measured: false,
+        }
+    }
+
+    fn metered() -> Self {
+        Self {
+            measured: true,
+            ..Self::standard()
+        }
+    }
+}
+
+struct ChangedSummary {
+    rows: ObservedRows,
+    completeness: ChangedFileCompleteness,
+    total: Option<usize>,
+    omitted: Option<usize>,
+    parent_has_special_entries: bool,
+    head_has_special_entries: bool,
+    has_ambiguous_special_entries: bool,
+    has_opaque_policy_input: bool,
+    head_has_unsupported_checkout_path: bool,
+}
+
+impl ChangedSummary {
+    fn assert_partial_entries(&self, total: usize, omitted: usize) {
+        assert_eq!(
+            self.completeness,
+            ChangedFileCompleteness::Partial {
+                projection_limited: false,
+                paths_omitted: false,
+                entries_omitted: true,
+                rewrites_unresolved: false,
+            }
+        );
+        assert_eq!(self.total, Some(total));
+        assert_eq!(self.omitted, Some(omitted));
+        assert_eq!(self.rows.len().checked_add(omitted), Some(total));
+        assert_eq!(total.checked_sub(omitted), Some(self.rows.len()));
+    }
+}
+
+fn observe_summary(
+    root: &Path,
+    base: &str,
+    head: &str,
+    budget: ObserveBudget,
+) -> Result<ChangedSummary, ChangedFilesError> {
+    let interrupted = AtomicBool::new(false);
+    let memory = MemoryBudget::new(budget.memory_bytes);
+    let mut observation = Observation::open(
+        root,
+        Instant::now() + Duration::from_secs(60),
+        &interrupted,
+        budget.read_bytes,
+        budget.work_units,
+        &memory,
+    )
+    .unwrap();
+    let head = exact_oid(head.as_bytes()).unwrap();
+    let base = exact_oid(base.as_bytes()).unwrap();
+    let limits = ChangedFileLimits {
+        rows: 100,
+        path_bytes: 100 * 1024,
+    };
+    let changed = if budget.measured {
+        observation.observe_changed_files(head, base, limits)?
+    } else {
+        observation.observe_changed_files_unmeasured(head, base, limits)?
+    };
+    let rows = rows_from(&changed);
+    Ok(ChangedSummary {
+        rows,
+        completeness: changed.completeness,
+        total: changed.total,
+        omitted: changed.omitted,
+        parent_has_special_entries: changed.parent_has_special_entries,
+        head_has_special_entries: changed.head_has_special_entries,
+        has_ambiguous_special_entries: changed.has_ambiguous_special_entries,
+        has_opaque_policy_input: changed.has_opaque_policy_input,
+        head_has_unsupported_checkout_path: changed.head_has_unsupported_checkout_path,
+    })
+}
+
+fn strict_walk_error(root: &Path, head: &str, base: &str, use_head: bool) -> Option<&'static str> {
+    let interrupted = AtomicBool::new(false);
+    let memory = MemoryBudget::new(16 * 1024 * 1024);
+    let mut observation = Observation::open(
+        root,
+        Instant::now() + Duration::from_secs(60),
+        &interrupted,
+        8 * 1024 * 1024,
+        32 * 1024 * 1024,
+        &memory,
+    )
+    .unwrap();
+    let pair = observation
+        .observe_commit_pair(
+            exact_oid(head.as_bytes()).unwrap(),
+            exact_oid(base.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let tree = if use_head {
+        pair.head_tree
+    } else {
+        pair.parent_tree
+    };
+    observation
+        .walk_verified_tree(
+            tree,
+            TreePaths::Strict,
+            TreeDecodePolicy::OrdinaryAndSpecial,
+        )
+        .err()
+}
+
+fn object_read_result(root: &Path, oid: &str, kind: gix::objs::Kind) -> Result<(), &'static str> {
+    let interrupted = AtomicBool::new(false);
+    let memory = MemoryBudget::new(16 * 1024 * 1024);
+    let mut observation = Observation::open(
+        root,
+        Instant::now() + Duration::from_secs(60),
+        &interrupted,
+        8 * 1024 * 1024,
+        32 * 1024 * 1024,
+        &memory,
+    )
+    .unwrap();
+    observation
+        .object(exact_oid(oid.as_bytes()).unwrap(), kind, 4096)
+        .map(|_| ())
+}
+
+fn nested_directory_tree(root: &Path, components: &[&[u8]], leaf: &RawEntry) -> String {
+    let mut tree = raw_tree_entries(root, std::slice::from_ref(leaf));
+    for component in components.iter().rev() {
+        let directory = RawEntry::new("40000", component, &tree);
+        tree = raw_tree_entries(root, std::slice::from_ref(&directory));
+    }
+    tree
+}
+
+#[test]
+fn unchanged_link_and_gitlink_are_not_changes() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let link_oid = missing_blob(&root, b"targets/a");
+    let gitlink_oid = absent_commit(&root, "unchanged-gitlink");
+    assert!(!git_object_exists(&root, &link_oid));
+    assert!(!git_object_exists(&root, &gitlink_oid));
+    let base = commit_raw(
+        &root,
+        "unchanged-base",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &old_blob),
+            RawEntry::new("120000", b"links/current", &link_oid),
+            RawEntry::new("160000", b"modules/sub", &gitlink_oid),
+        ],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "unchanged-head",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &new_blob),
+            RawEntry::new("120000", b"links/current", &link_oid),
+            RawEntry::new("160000", b"modules/sub", &gitlink_oid),
+        ],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    assert_eq!(summary.completeness, ChangedFileCompleteness::Complete);
+    assert_eq!(summary.total, Some(1));
+    assert_eq!(summary.omitted, Some(0));
+    assert_eq!(summary.rows.len(), 1);
+    assert_eq!(
+        summary.rows["tracked.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert!(summary.parent_has_special_entries);
+    assert!(summary.head_has_special_entries);
+    assert!(!summary.has_ambiguous_special_entries);
+    assert!(!summary.has_opaque_policy_input);
+    assert!(
+        !summary
+            .rows
+            .keys()
+            .any(|path| path.contains("links/current") || path.contains("modules/sub"))
+    );
+}
+
+#[test]
+fn special_add_change_remove_and_kind_changes_are_counted_not_shown() {
+    let (_dir, root) = raw_repo();
+    let tracked = write_blob(&root, b"tracked\n");
+    let link_one = missing_blob(&root, b"targets/one");
+    let link_two = missing_blob(&root, b"targets/two");
+    let gitlink_one = absent_commit(&root, "one");
+    let gitlink_two = absent_commit(&root, "two");
+    let cases: [(&str, Vec<RawEntry>, Vec<RawEntry>); 7] = [
+        (
+            "link-add",
+            vec![RawEntry::new("100644", b"tracked.txt", &tracked)],
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("120000", b"links/current", &link_one),
+            ],
+        ),
+        (
+            "link-remove",
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("120000", b"links/current", &link_one),
+            ],
+            vec![RawEntry::new("100644", b"tracked.txt", &tracked)],
+        ),
+        (
+            "link-change",
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("120000", b"links/current", &link_one),
+            ],
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("120000", b"links/current", &link_two),
+            ],
+        ),
+        (
+            "link-to-gitlink",
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("120000", b"links/current", &link_one),
+            ],
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("160000", b"links/current", &gitlink_one),
+            ],
+        ),
+        (
+            "gitlink-add",
+            vec![RawEntry::new("100644", b"tracked.txt", &tracked)],
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("160000", b"modules/sub", &gitlink_one),
+            ],
+        ),
+        (
+            "gitlink-change",
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("160000", b"modules/sub", &gitlink_one),
+            ],
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("160000", b"modules/sub", &gitlink_two),
+            ],
+        ),
+        (
+            "gitlink-remove",
+            vec![
+                RawEntry::new("100644", b"tracked.txt", &tracked),
+                RawEntry::new("160000", b"modules/sub", &gitlink_one),
+            ],
+            vec![RawEntry::new("100644", b"tracked.txt", &tracked)],
+        ),
+    ];
+    for (label, base_entries, head_entries) in cases {
+        let base_has = has_special(&base_entries);
+        let head_has = has_special(&head_entries);
+        let base = commit_raw(&root, &format!("{label}-base"), &base_entries, None);
+        let head = commit_raw(&root, &format!("{label}-head"), &head_entries, Some(&base));
+        let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+        assert!(
+            summary.rows.is_empty(),
+            "scenario {label} must not publish a row"
+        );
+        summary.assert_partial_entries(1, 1);
+        assert_eq!(summary.parent_has_special_entries, base_has, "{label}");
+        assert_eq!(summary.head_has_special_entries, head_has, "{label}");
+        assert!(!summary.has_ambiguous_special_entries, "{label}");
+        assert!(!summary.has_opaque_policy_input, "{label}");
+    }
+}
+
+#[test]
+fn file_and_special_type_changes_yield_one_skipped_change() {
+    let (_dir, root) = raw_repo();
+    let file_blob = write_blob(&root, b"plain file\n");
+    let link_blob = missing_blob(&root, b"targets/a");
+    let base = commit_raw(
+        &root,
+        "file-to-link-base",
+        &[RawEntry::new("100644", b"thing", &file_blob)],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "file-to-link-head",
+        &[RawEntry::new("120000", b"thing", &link_blob)],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    assert!(summary.rows.is_empty());
+    summary.assert_partial_entries(1, 1);
+    assert!(!summary.parent_has_special_entries);
+    assert!(summary.head_has_special_entries);
+
+    let base = commit_raw(
+        &root,
+        "link-to-file-base",
+        &[RawEntry::new("120000", b"thing", &link_blob)],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "link-to-file-head",
+        &[RawEntry::new("100644", b"thing", &file_blob)],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    assert!(summary.rows.is_empty());
+    summary.assert_partial_entries(1, 1);
+    assert!(summary.parent_has_special_entries);
+    assert!(!summary.head_has_special_entries);
+}
+
+#[test]
+fn special_directory_transitions_enumerate_descendants() {
+    let (_dir, root) = raw_repo();
+    let file_a = write_blob(&root, b"a\n");
+    let file_b = write_blob(&root, b"b\n");
+    let docs_tree = raw_tree_entries(
+        &root,
+        &[
+            RawEntry::new("100644", b"a.md", &file_a),
+            RawEntry::new("100644", b"b.md", &file_b),
+        ],
+    );
+    let link_oid = missing_blob(&root, b"docs-target");
+
+    let base = commit_raw(
+        &root,
+        "dir-to-link-base",
+        &[RawEntry::new("40000", b"docs", &docs_tree)],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "dir-to-link-head",
+        &[RawEntry::new("120000", b"docs", &link_oid)],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(3, 1);
+    assert_eq!(summary.rows.len(), 2);
+    assert_eq!(
+        summary.rows["docs/a.md"],
+        (ChangedFileKind::Deleted, (None, None, None))
+    );
+    assert_eq!(
+        summary.rows["docs/b.md"],
+        (ChangedFileKind::Deleted, (None, None, None))
+    );
+    assert!(!summary.rows.contains_key("docs"));
+    assert!(summary.head_has_special_entries);
+    assert!(!summary.parent_has_special_entries);
+
+    let base = commit_raw(
+        &root,
+        "link-to-dir-base",
+        &[RawEntry::new("120000", b"docs", &link_oid)],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "link-to-dir-head",
+        &[RawEntry::new("40000", b"docs", &docs_tree)],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(3, 1);
+    assert_eq!(summary.rows.len(), 2);
+    assert_eq!(
+        summary.rows["docs/a.md"],
+        (ChangedFileKind::Added, (None, None, None))
+    );
+    assert_eq!(
+        summary.rows["docs/b.md"],
+        (ChangedFileKind::Added, (None, None, None))
+    );
+    assert!(!summary.rows.contains_key("docs"));
+    assert!(!summary.head_has_special_entries);
+    assert!(summary.parent_has_special_entries);
+}
+
+#[test]
+fn file_and_directory_transitions_list_both_paths_without_special_entries() {
+    let (_dir, root) = raw_repo();
+    let file = write_blob(&root, b"plain\n");
+    let child = write_blob(&root, b"child\n");
+    let plain = [RawEntry::new("100644", b"docs", &file)];
+    let nested = [RawEntry::new("100644", b"docs/a.md", &child)];
+    for (label, before, after, file_kind, child_kind) in [
+        (
+            "file-to-dir",
+            &plain,
+            &nested,
+            ChangedFileKind::Deleted,
+            ChangedFileKind::Added,
+        ),
+        (
+            "dir-to-file",
+            &nested,
+            &plain,
+            ChangedFileKind::Added,
+            ChangedFileKind::Deleted,
+        ),
+    ] {
+        let base = commit_raw(&root, label, before, None);
+        let head = commit_raw(&root, label, after, Some(&base));
+        let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+        assert_eq!(summary.rows.len(), 2, "{label}");
+        assert_eq!(summary.rows["docs"], (file_kind, (None, None, None)));
+        assert_eq!(summary.rows["docs/a.md"], (child_kind, (None, None, None)));
+        assert_eq!(
+            summary.completeness,
+            ChangedFileCompleteness::Partial {
+                projection_limited: false,
+                paths_omitted: false,
+                entries_omitted: false,
+                rewrites_unresolved: true,
+            }
+        );
+        assert_eq!((summary.total, summary.omitted), (None, None));
+        assert!(!summary.parent_has_special_entries);
+        assert!(!summary.head_has_special_entries);
+    }
+}
+
+#[test]
+fn link_blob_equal_to_deleted_file_is_not_paired_as_a_rename() {
+    let (_dir, root) = raw_repo();
+    let blob = write_blob(&root, b"shared bytes\n");
+    let base = commit_raw(
+        &root,
+        "link-equal-base",
+        &[RawEntry::new("100644", b"src/old.txt", &blob)],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "link-equal-head",
+        &[RawEntry::new("120000", b"links/target", &blob)],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(2, 1);
+    assert_eq!(summary.rows.len(), 1);
+    assert_eq!(
+        summary.rows["src/old.txt"],
+        (ChangedFileKind::Deleted, (None, None, None))
+    );
+    assert!(
+        !summary
+            .rows
+            .values()
+            .any(|(kind, _)| *kind == ChangedFileKind::Rewrite)
+    );
+    assert!(!summary.rows.contains_key("links/target"));
+
+    let base = commit_raw(
+        &root,
+        "link-equal-reverse-base",
+        &[RawEntry::new("120000", b"links/target", &blob)],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "link-equal-reverse-head",
+        &[RawEntry::new("100644", b"src/new.txt", &blob)],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(2, 1);
+    assert_eq!(summary.rows.len(), 1);
+    assert_eq!(
+        summary.rows["src/new.txt"],
+        (ChangedFileKind::Added, (None, None, None))
+    );
+    assert!(!summary.rows.contains_key("links/target"));
+}
+
+#[test]
+fn special_entries_with_odd_names_are_counted_and_never_named() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let link_oid = missing_blob(&root, b"targets/odd");
+    let gitlink_oid = absent_commit(&root, "odd-gitlink");
+    let base = commit_raw(
+        &root,
+        "odd-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "odd-head",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &new_blob),
+            RawEntry::new("120000", b"link name with space", &link_oid),
+            RawEntry::new("160000", "module-\u{e9}".as_bytes(), &gitlink_oid),
+        ],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(3, 2);
+    assert_eq!(summary.rows.len(), 1);
+    assert_eq!(
+        summary.rows["tracked.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert!(summary.head_has_special_entries);
+    assert!(!summary.parent_has_special_entries);
+    assert!(!summary.has_ambiguous_special_entries);
+    assert!(!summary.has_opaque_policy_input);
+    assert!(
+        !summary
+            .rows
+            .keys()
+            .any(|path| path.contains("link name with space") || path.contains("module-"))
+    );
+}
+
+#[test]
+fn opaque_policy_inputs_are_flagged_from_parent_and_head_walks() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let special_oid = missing_blob(&root, b"targets/policy");
+
+    let base = commit_raw(
+        &root,
+        "policy-base",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &old_blob),
+            RawEntry::new("120000", b".gitignore", &special_oid),
+        ],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "policy-head",
+        &[RawEntry::new("100644", b"tracked.txt", &new_blob)],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(2, 1);
+    assert!(summary.parent_has_special_entries);
+    assert!(!summary.head_has_special_entries);
+    assert!(summary.has_opaque_policy_input);
+
+    let nested = raw_tree_entries(
+        &root,
+        &[RawEntry::new("120000", b".gitattributes", &special_oid)],
+    );
+    let base = commit_raw(
+        &root,
+        "nested-policy-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "nested-policy-head",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &new_blob),
+            RawEntry::new("40000", b"config", &nested),
+        ],
+        Some(&base),
+    );
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(2, 1);
+    assert!(!summary.parent_has_special_entries);
+    assert!(summary.head_has_special_entries);
+    assert!(summary.has_opaque_policy_input);
+}
+
+#[test]
+fn prepared_git_from_files_marks_entry_omissions_partial_unsupported_tree_path() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let link_oid = missing_blob(&root, b"targets/a");
+    let base = commit_raw(
+        &root,
+        "prepared-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "prepared-head",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &new_blob),
+            RawEntry::new("120000", b"links/current", &link_oid),
+        ],
+        Some(&base),
+    );
+    let interrupted = AtomicBool::new(false);
+    let memory = MemoryBudget::new(16 * 1024 * 1024);
+    let mut observation = Observation::open(
+        &root,
+        Instant::now() + Duration::from_secs(60),
+        &interrupted,
+        8 * 1024 * 1024,
+        32 * 1024 * 1024,
+        &memory,
+    )
+    .unwrap();
+    let changed = observation
+        .observe_changed_files_unmeasured(
+            exact_oid(head.as_bytes()).unwrap(),
+            exact_oid(base.as_bytes()).unwrap(),
+            ChangedFileLimits {
+                rows: 100,
+                path_bytes: 100 * 1024,
+            },
+        )
+        .unwrap();
+    let prepared = PreparedGit::from_files(&changed).unwrap();
+    let PreparedGit::Partial {
+        files,
+        total,
+        omitted,
+        reason_code,
+    } = prepared
+    else {
+        panic!("entry omissions must produce a partial Git section");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "tracked.txt");
+    assert_eq!(total, Some(2));
+    assert_eq!(omitted, Some(1));
+    assert!(matches!(
+        reason_code,
+        Some(GitPartialReason::UnsupportedTreePath)
+    ));
+}
+
+#[test]
+fn overlong_special_component_parent_only_and_child_only_abort_without_omission() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let overlong_name = vec![b'a'; 256];
+    let special_oid = absent_commit(&root, "overlong-component");
+    let normal_base = commit_raw(
+        &root,
+        "overlong-normal-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+    let normal_head_tree =
+        raw_tree_entries(&root, &[RawEntry::new("100644", b"tracked.txt", &new_blob)]);
+    for mode in ["120000", "160000"] {
+        let bad_tree = raw_tree_entries(
+            &root,
+            &[
+                RawEntry::new("100644", b"tracked.txt", &old_blob),
+                RawEntry::new(mode, &overlong_name, &special_oid),
+            ],
+        );
+        let bad_parent = commit_tree_oid(
+            &root,
+            &bad_tree,
+            None,
+            &format!("overlong-component-parent-{mode}"),
+        );
+        let child = commit_tree_oid(
+            &root,
+            &normal_head_tree,
+            Some(&bad_parent),
+            &format!("overlong-component-child-{mode}"),
+        );
+        assert_eq!(
+            observe_summary(&root, &bad_parent, &child, ObserveBudget::standard()).err(),
+            Some(ChangedFilesError::Withheld(
+                ChangedFileInput::ParentTree,
+                "unsupported-tree-path"
+            )),
+            "mode {mode}"
+        );
+
+        let bad_child_tree = raw_tree_entries(
+            &root,
+            &[
+                RawEntry::new("100644", b"tracked.txt", &new_blob),
+                RawEntry::new(mode, &overlong_name, &special_oid),
+            ],
+        );
+        let bad_child = commit_tree_oid(
+            &root,
+            &bad_child_tree,
+            Some(&normal_base),
+            &format!("overlong-component-bad-child-{mode}"),
+        );
+        assert_eq!(
+            observe_summary(&root, &normal_base, &bad_child, ObserveBudget::standard()).err(),
+            Some(ChangedFilesError::Withheld(
+                ChangedFileInput::HeadTree,
+                "unsupported-tree-path"
+            )),
+            "mode {mode}"
+        );
+    }
+}
+
+#[test]
+fn overlong_special_total_path_parent_only_and_child_only_abort_without_omission() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let special_oid = absent_commit(&root, "overlong-total");
+    let long_component = vec![b'd'; 250];
+    let components = vec![long_component.as_slice(); 17];
+    let normal_base = commit_raw(
+        &root,
+        "overlong-total-normal-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+    let normal_head_tree =
+        raw_tree_entries(&root, &[RawEntry::new("100644", b"tracked.txt", &new_blob)]);
+    for mode in ["120000", "160000"] {
+        let leaf = RawEntry::new(mode, b"x", &special_oid);
+        let deep_tree = nested_directory_tree(&root, &components, &leaf);
+        let bad_parent = commit_tree_oid(
+            &root,
+            &deep_tree,
+            None,
+            &format!("overlong-total-parent-{mode}"),
+        );
+        let child = commit_tree_oid(
+            &root,
+            &normal_head_tree,
+            Some(&bad_parent),
+            &format!("overlong-total-child-{mode}"),
+        );
+        assert_eq!(
+            observe_summary(&root, &bad_parent, &child, ObserveBudget::standard()).err(),
+            Some(ChangedFilesError::Budget("tree-path-cap")),
+            "mode {mode}"
+        );
+
+        let bad_child = commit_tree_oid(
+            &root,
+            &deep_tree,
+            Some(&normal_base),
+            &format!("overlong-total-bad-child-{mode}"),
+        );
+        assert_eq!(
+            observe_summary(&root, &normal_base, &bad_child, ObserveBudget::standard()).err(),
+            Some(ChangedFilesError::Budget("tree-path-cap")),
+            "mode {mode}"
+        );
+    }
+}
+
+#[test]
+fn unsafe_special_paths_parent_only_and_child_only_abort_without_omission() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let special_oid = absent_commit(&root, "unsafe-special");
+    let normal_base = commit_raw(
+        &root,
+        "unsafe-normal-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+    let normal_head_tree =
+        raw_tree_entries(&root, &[RawEntry::new("100644", b"tracked.txt", &new_blob)]);
+    let non_utf8 = [b'x', 0xff];
+    let invalid: [&[u8]; 5] = [
+        b"bad\\name".as_slice(),
+        b".ledgerful".as_slice(),
+        non_utf8.as_slice(),
+        b"bad\x01name".as_slice(),
+        b"line\nbreak".as_slice(),
+    ];
+    for (index, bad_name) in invalid.into_iter().enumerate() {
+        for mode in ["120000", "160000"] {
+            let bad_tree = raw_tree_entries(
+                &root,
+                &[
+                    RawEntry::new("100644", b"tracked.txt", &old_blob),
+                    RawEntry::new(mode, bad_name, &special_oid),
+                ],
+            );
+            let bad_parent = commit_tree_oid(
+                &root,
+                &bad_tree,
+                None,
+                &format!("unsafe-parent-{index}-{mode}"),
+            );
+            let child = commit_tree_oid(
+                &root,
+                &normal_head_tree,
+                Some(&bad_parent),
+                &format!("unsafe-child-{index}-{mode}"),
+            );
+            assert_eq!(
+                observe_summary(&root, &bad_parent, &child, ObserveBudget::standard()).err(),
+                Some(ChangedFilesError::Withheld(
+                    ChangedFileInput::ParentTree,
+                    "unsupported-tree-path"
+                )),
+                "path {bad_name:?} mode {mode}"
+            );
+
+            let bad_child_tree = raw_tree_entries(
+                &root,
+                &[
+                    RawEntry::new("100644", b"tracked.txt", &new_blob),
+                    RawEntry::new(mode, bad_name, &special_oid),
+                ],
+            );
+            let bad_child = commit_tree_oid(
+                &root,
+                &bad_child_tree,
+                Some(&normal_base),
+                &format!("unsafe-bad-child-{index}-{mode}"),
+            );
+            assert_eq!(
+                observe_summary(&root, &normal_base, &bad_child, ObserveBudget::standard()).err(),
+                Some(ChangedFilesError::Withheld(
+                    ChangedFileInput::HeadTree,
+                    "unsupported-tree-path"
+                )),
+                "path {bad_name:?} mode {mode}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parent_only_or_child_only_missing_link_blob_is_never_read() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let missing = missing_blob(&root, b"targets/absent");
+    assert!(!git_object_exists(&root, &missing));
+    assert!(!loose_object_path(&root, &missing).exists());
+    let normal_base = commit_raw(
+        &root,
+        "missing-link-normal-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+
+    let bad_parent = commit_raw(
+        &root,
+        "missing-link-parent",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &old_blob),
+            RawEntry::new("120000", b"links/missing", &missing),
+        ],
+        None,
+    );
+    let child = commit_raw(
+        &root,
+        "missing-link-child",
+        &[RawEntry::new("100644", b"tracked.txt", &new_blob)],
+        Some(&bad_parent),
+    );
+    let summary = observe_summary(&root, &bad_parent, &child, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(2, 1);
+    assert_eq!(
+        summary.rows["tracked.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert!(summary.parent_has_special_entries);
+    assert!(!summary.head_has_special_entries);
+    assert!(
+        !summary
+            .rows
+            .keys()
+            .any(|path| path.contains("links/missing"))
+    );
+
+    let bad_child = commit_raw(
+        &root,
+        "missing-link-bad-child",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &new_blob),
+            RawEntry::new("120000", b"links/missing", &missing),
+        ],
+        Some(&normal_base),
+    );
+    let summary =
+        observe_summary(&root, &normal_base, &bad_child, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(2, 1);
+    assert_eq!(
+        summary.rows["tracked.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert!(!summary.parent_has_special_entries);
+    assert!(summary.head_has_special_entries);
+    assert!(
+        !summary
+            .rows
+            .keys()
+            .any(|path| path.contains("links/missing"))
+    );
+    assert!(object_read_result(&root, &missing, gix::objs::Kind::Blob).is_err());
+}
+
+#[test]
+fn initialized_and_uninitialized_gitlink_foreign_oids_are_never_read_or_descended() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let nested = root.join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    init_repo(&nested);
+    write_bytes(&nested, "canary.txt", b"canary-secret-0709");
+    git(&nested, &["add", "--", "canary.txt"]);
+    git(&nested, &["commit", "--quiet", "-m", "nested"]);
+    let foreign = head_hex(&nested);
+    assert!(nested.join(".git").exists());
+    assert_eq!(
+        fs::read(nested.join("canary.txt")).unwrap().as_slice(),
+        b"canary-secret-0709"
+    );
+    assert!(!git_object_exists(&root, &foreign));
+    fs::create_dir_all(root.join("empty_dir")).unwrap();
+    let absent_dir = root.join("absent_dir");
+    assert!(!absent_dir.exists());
+
+    let normal_base = commit_raw(
+        &root,
+        "gitlink-normal-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+    let cases: [(&str, &[u8]); 3] = [
+        ("initialized", b"sub".as_slice()),
+        ("uninitialized-empty", b"empty_dir".as_slice()),
+        ("uninitialized-absent", b"absent_dir".as_slice()),
+    ];
+    for (label, path) in cases {
+        let bad_parent = commit_raw(
+            &root,
+            &format!("{label}-parent"),
+            &[
+                RawEntry::new("100644", b"tracked.txt", &old_blob),
+                RawEntry::new("160000", path, &foreign),
+            ],
+            None,
+        );
+        let child = commit_raw(
+            &root,
+            &format!("{label}-child"),
+            &[RawEntry::new("100644", b"tracked.txt", &new_blob)],
+            Some(&bad_parent),
+        );
+        let summary =
+            observe_summary(&root, &bad_parent, &child, ObserveBudget::standard()).unwrap();
+        summary.assert_partial_entries(2, 1);
+        assert_eq!(
+            summary.rows["tracked.txt"],
+            (ChangedFileKind::Modified, (None, None, None))
+        );
+        assert!(summary.parent_has_special_entries, "{label}");
+        assert!(!summary.head_has_special_entries, "{label}");
+        assert_eq!(summary.rows.len(), 1, "{label}");
+
+        let bad_child = commit_raw(
+            &root,
+            &format!("{label}-bad-child"),
+            &[
+                RawEntry::new("100644", b"tracked.txt", &new_blob),
+                RawEntry::new("160000", path, &foreign),
+            ],
+            Some(&normal_base),
+        );
+        let summary =
+            observe_summary(&root, &normal_base, &bad_child, ObserveBudget::standard()).unwrap();
+        summary.assert_partial_entries(2, 1);
+        assert_eq!(
+            summary.rows["tracked.txt"],
+            (ChangedFileKind::Modified, (None, None, None))
+        );
+        assert!(!summary.parent_has_special_entries, "{label}");
+        assert!(summary.head_has_special_entries, "{label}");
+        assert_eq!(summary.rows.len(), 1, "{label}");
+    }
+    assert!(!git_object_exists(&root, &foreign));
+    assert!(object_read_result(&root, &foreign, gix::objs::Kind::Commit).is_err());
+}
+
+#[test]
+fn submodule_pointer_change_never_reads_gitlink_object() {
+    let (_dir, root) = raw_repo();
+    let present_one = present_commit(&root, "present-one");
+    let present_two = present_commit(&root, "present-two");
+    let absent_one = absent_commit(&root, "absent-one");
+    let absent_two = absent_commit(&root, "absent-two");
+    assert!(git_object_exists(&root, &present_one));
+    assert!(git_object_exists(&root, &present_two));
+    assert!(!git_object_exists(&root, &absent_one));
+    assert!(!git_object_exists(&root, &absent_two));
+    for (label, from_oid, to_oid) in [
+        ("present", &present_one, &present_two),
+        ("absent", &absent_one, &absent_two),
+    ] {
+        let base = commit_raw(
+            &root,
+            &format!("{label}-pointer-base"),
+            &[RawEntry::new("160000", b"sub", from_oid)],
+            None,
+        );
+        let head = commit_raw(
+            &root,
+            &format!("{label}-pointer-head"),
+            &[RawEntry::new("160000", b"sub", to_oid)],
+            Some(&base),
+        );
+        let summary = observe_summary(&root, &base, &head, ObserveBudget::standard()).unwrap();
+        assert!(summary.rows.is_empty(), "{label}");
+        summary.assert_partial_entries(1, 1);
+        assert!(summary.parent_has_special_entries, "{label}");
+        assert!(summary.head_has_special_entries, "{label}");
+    }
+    assert!(object_read_result(&root, &present_one, gix::objs::Kind::Commit).is_ok());
+    assert!(object_read_result(&root, &absent_one, gix::objs::Kind::Commit).is_err());
+}
+
+#[test]
+fn line_counts_stay_aligned_with_rows_around_special_entries() {
+    let (_dir, root) = raw_repo();
+    let modified_old = write_blob(&root, b"one\ntwo\nthree\n");
+    let modified_new = write_blob(&root, b"one\nTWO\nthree\nfour\n");
+    let added_new = write_blob(&root, b"new1\nnew2\n");
+    let unchanged = write_blob(&root, b"keep\n");
+    let link_old = write_blob(&root, b"targets/old");
+    let link_new = write_blob(&root, b"targets/new");
+    let gitold = present_commit(&root, "line-old");
+    let gitnew = present_commit(&root, "line-new");
+    let base = commit_raw(
+        &root,
+        "line-base",
+        &[
+            RawEntry::new("100644", b"text/modified.txt", &modified_old),
+            RawEntry::new("100644", b"text/unchanged.txt", &unchanged),
+            RawEntry::new("120000", b"links/current", &link_old),
+            RawEntry::new("160000", b"modules/sub", &gitold),
+        ],
+        None,
+    );
+    let head = commit_raw(
+        &root,
+        "line-head",
+        &[
+            RawEntry::new("100644", b"text/modified.txt", &modified_new),
+            RawEntry::new("100644", b"text/added.txt", &added_new),
+            RawEntry::new("100644", b"text/unchanged.txt", &unchanged),
+            RawEntry::new("120000", b"links/current", &link_new),
+            RawEntry::new("160000", b"modules/added", &gitnew),
+        ],
+        Some(&base),
+    );
+    let expected: BTreeMap<String, Counts> = numstat_oracle(&root, &base, &head, "--no-renames")
+        .into_iter()
+        .filter(|(path, _)| matches!(path.as_str(), "text/modified.txt" | "text/added.txt"))
+        .collect();
+    let _hook = OptionalStatsHook::pinned();
+    let summary = observe_summary(&root, &base, &head, ObserveBudget::metered()).unwrap();
+    summary.assert_partial_entries(5, 3);
+    assert_eq!(counts_only(summary.rows.clone()), expected);
+    let modified = summary.rows["text/modified.txt"];
+    let added = summary.rows["text/added.txt"];
+    assert_eq!(modified.0, ChangedFileKind::Modified);
+    assert_eq!(added.0, ChangedFileKind::Added);
+    assert_eq!(summary.rows.len(), 2);
+}
+
+#[test]
+fn special_entries_spend_entry_depth_and_work_budgets() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let missing = missing_blob(&root, b"targets/budget");
+    let normal_base = commit_raw(
+        &root,
+        "budget-normal-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+
+    let leaf = RawEntry::new("120000", b"p", &missing);
+    let mut chain = raw_tree_entries(&root, std::slice::from_ref(&leaf));
+    for _ in 0..31 {
+        let directory = RawEntry::new("40000", b"d", &chain);
+        chain = raw_tree_entries(&root, std::slice::from_ref(&directory));
+    }
+    let deep_tree = raw_tree_entries(
+        &root,
+        &[
+            RawEntry::new("100644", b"tracked.txt", &new_blob),
+            RawEntry::new("40000", b"d", &chain),
+        ],
+    );
+    let deep_head = commit_tree_oid(&root, &deep_tree, Some(&normal_base), "deep-head");
+    assert_eq!(
+        observe_summary(&root, &normal_base, &deep_head, ObserveBudget::standard()).err(),
+        Some(ChangedFilesError::Budget("tree-depth-cap"))
+    );
+
+    let special_entries: Vec<RawEntry> = (0..4096)
+        .map(|index| {
+            let name = format!("z{index:04}");
+            RawEntry::new("120000", name.as_bytes(), &missing)
+        })
+        .collect();
+    let specials_tree = raw_tree_entries(&root, &special_entries);
+    let entry_cap_tree = raw_tree_entries(
+        &root,
+        &[
+            RawEntry::new("100644", b"tracked.txt", &new_blob),
+            RawEntry::new("40000", b"specials", &specials_tree),
+        ],
+    );
+    let entry_cap_head =
+        commit_tree_oid(&root, &entry_cap_tree, Some(&normal_base), "entry-cap-head");
+    assert_eq!(
+        observe_summary(
+            &root,
+            &normal_base,
+            &entry_cap_head,
+            ObserveBudget::standard()
+        )
+        .err(),
+        Some(ChangedFilesError::Budget("tree-walk-entry-cap"))
+    );
+
+    let work_head = commit_raw(
+        &root,
+        "work-head",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &new_blob),
+            RawEntry::new("120000", b"links/current", &missing),
+        ],
+        Some(&normal_base),
+    );
+    let tight = ObserveBudget {
+        work_units: 1,
+        ..ObserveBudget::standard()
+    };
+    assert_eq!(
+        observe_summary(&root, &normal_base, &work_head, tight).err(),
+        Some(ChangedFilesError::Budget("work-cap"))
+    );
+}
+
+#[test]
+fn special_case_alias_collisions_are_refused_by_strict_walk_and_flagged_by_diff() {
+    let (_dir, root) = raw_repo();
+    let old_blob = write_blob(&root, b"base\n");
+    let new_blob = write_blob(&root, b"head\n");
+    let link_one = missing_blob(&root, b"targets/upper");
+    let link_two = missing_blob(&root, b"targets/lower");
+    let normal_base = commit_raw(
+        &root,
+        "alias-normal-base",
+        &[RawEntry::new("100644", b"tracked.txt", &old_blob)],
+        None,
+    );
+    let bad_head = commit_raw(
+        &root,
+        "alias-head",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &new_blob),
+            RawEntry::new("120000", b"Docs", &link_one),
+            RawEntry::new("120000", b"docs", &link_two),
+        ],
+        Some(&normal_base),
+    );
+    let summary =
+        observe_summary(&root, &normal_base, &bad_head, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(3, 2);
+    assert_eq!(summary.rows.len(), 1);
+    assert_eq!(
+        summary.rows["tracked.txt"],
+        (ChangedFileKind::Modified, (None, None, None))
+    );
+    assert!(!summary.parent_has_special_entries);
+    assert!(summary.head_has_special_entries);
+    assert!(summary.has_ambiguous_special_entries);
+    assert!(!summary.head_has_unsupported_checkout_path);
+    assert_eq!(
+        strict_walk_error(&root, &bad_head, &normal_base, true),
+        Some("tree-path-alias")
+    );
+
+    let bad_parent = commit_raw(
+        &root,
+        "alias-parent",
+        &[
+            RawEntry::new("100644", b"tracked.txt", &old_blob),
+            RawEntry::new("120000", b"Docs", &link_one),
+            RawEntry::new("120000", b"docs", &link_two),
+        ],
+        None,
+    );
+    let normal_head = commit_raw(
+        &root,
+        "alias-normal-head",
+        &[RawEntry::new("100644", b"tracked.txt", &new_blob)],
+        Some(&bad_parent),
+    );
+    let summary =
+        observe_summary(&root, &bad_parent, &normal_head, ObserveBudget::standard()).unwrap();
+    summary.assert_partial_entries(3, 2);
+    assert_eq!(summary.rows.len(), 1);
+    assert!(summary.parent_has_special_entries);
+    assert!(!summary.head_has_special_entries);
+    assert!(summary.has_ambiguous_special_entries);
+    assert_eq!(
+        strict_walk_error(&root, &normal_head, &bad_parent, false),
+        Some("tree-path-alias")
+    );
 }

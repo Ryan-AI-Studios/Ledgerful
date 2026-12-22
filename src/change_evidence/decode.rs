@@ -1,7 +1,9 @@
 //! Typed Git decoders over caller-owned, bounded bytes.
+use super::opaque::{safe_opaque_component, validate_opaque_path};
+use super::tree_index::{MAX_PATH_BYTES, folded_cmp};
 use gix::hash::Kind::Sha1;
-use gix::index::entry::{Flags, Stage};
-use gix::objs::{Kind, ObjectRef, tree::EntryKind};
+use gix::index::entry::{Flags, Mode, Stage};
+use gix::objs::{Kind, ObjectRef};
 use std::borrow::Cow;
 
 #[derive(Debug, thiserror::Error)]
@@ -75,16 +77,45 @@ pub(crate) fn decode_index(
         .map_err(|_| DecodeError::IndexUnsupported)?;
 
     let unsupported = Flags::SKIP_WORKTREE | Flags::ASSUME_VALID | Flags::INTENT_TO_ADD;
-    if index.entries().iter().any(|entry| {
-        entry.flags.intersects(unsupported)
-            || entry.stage() != Stage::Unconflicted
-            || !entry.mode.to_tree_entry_mode().is_some_and(|mode| {
-                matches!(mode.kind(), EntryKind::Blob | EntryKind::BlobExecutable)
-            })
-    }) {
+    let mut paths = Vec::new();
+    paths
+        .try_reserve_exact(index.entries().len())
+        .map_err(|_| DecodeError::Allocation)?;
+    for entry in index.entries() {
+        if entry.flags.intersects(unsupported) || entry.stage() != Stage::Unconflicted {
+            return Err(DecodeError::IndexUnsupported);
+        }
+        let path: &[u8] = entry.path(&index).as_ref();
+        let mode = entry.mode;
+        if mode == Mode::FILE || mode == Mode::FILE_EXECUTABLE {
+            validate_ordinary_index_path(path)?;
+        } else if mode == Mode::SYMLINK || mode == Mode::COMMIT {
+            validate_opaque_path(path).map_err(|_| DecodeError::IndexUnsupported)?;
+        } else {
+            return Err(DecodeError::IndexUnsupported);
+        }
+        paths.push(path);
+    }
+    paths.sort_unstable_by(|left, right| folded_cmp(left, right));
+    if paths
+        .windows(2)
+        .any(|pair| folded_cmp(pair[0], pair[1]).is_eq())
+    {
         return Err(DecodeError::IndexUnsupported);
     }
+    drop(paths);
     Ok(index)
+}
+
+fn validate_ordinary_index_path(path: &[u8]) -> Result<(), DecodeError> {
+    if path.is_empty()
+        || path.len() > MAX_PATH_BYTES
+        || std::str::from_utf8(path).is_err()
+        || !path.split(|byte| *byte == b'/').all(safe_opaque_component)
+    {
+        return Err(DecodeError::IndexUnsupported);
+    }
+    Ok(())
 }
 
 fn index_checksum(body: &[u8]) -> Result<gix::ObjectId, DecodeError> {
@@ -106,9 +137,8 @@ fn be32(bytes: &[u8], at: usize) -> Result<u32, DecodeError> {
 
 fn index_entry_end(bytes: &[u8], start: usize, version: u32) -> Result<usize, DecodeError> {
     const FIXED: usize = 62;
-    const MAX_PATH: usize = 4_096;
     let fixed = bytes.get(start..start + FIXED).ok_or(DecodeError::Index)?;
-    if !matches!(be32(fixed, 24)?, 0o100644 | 0o100755) {
+    if !matches!(be32(fixed, 24)?, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
         return Err(DecodeError::IndexUnsupported);
     }
     let flags = u16::from_be_bytes([fixed[60], fixed[61]]);
@@ -127,7 +157,7 @@ fn index_entry_end(bytes: &[u8], start: usize, version: u32) -> Result<usize, De
     let window = bytes.get(name..).ok_or(DecodeError::Index)?;
     let len = window
         .iter()
-        .take(MAX_PATH + 1)
+        .take(MAX_PATH_BYTES + 1)
         .position(|byte| *byte == 0)
         .ok_or(DecodeError::IndexUnsupported)?;
     if len == 0 || flags & 0x0fff != (len.min(0x0fff) as u16) {
@@ -232,14 +262,31 @@ mod tests {
     }
 
     fn one_entry(version: u32, mode: u32) -> Vec<u8> {
+        entry_with_path(version, mode, b"src")
+    }
+
+    fn entry_with_path(version: u32, mode: u32, path: &[u8]) -> Vec<u8> {
         let mut bytes = header(version, 1);
         let mut fixed = [0; 62];
         fixed[24..28].copy_from_slice(&mode.to_be_bytes());
-        fixed[60..62].copy_from_slice(&3u16.to_be_bytes());
+        fixed[60..62].copy_from_slice(&(path.len().min(0x0fff) as u16).to_be_bytes());
         bytes.extend_from_slice(&fixed);
-        bytes.extend_from_slice(b"src\0");
-        bytes.extend_from_slice(&[0; 6]);
+        bytes.extend_from_slice(path);
+        bytes.push(0);
+        let used = bytes.len() - 12;
+        let padding = (8 - used % 8) % 8;
+        bytes.resize(bytes.len() + padding, 0);
         bytes
+    }
+
+    fn index_with(version: u32, entries: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut body = header(version, entries.len() as u32);
+        for (mode, path) in entries {
+            let mut entry = entry_with_path(version, *mode, path);
+            entry.drain(..12);
+            body.extend_from_slice(&entry);
+        }
+        seal(body)
     }
 
     fn append_extension(bytes: &mut Vec<u8>, name: &[u8; 4], payload: &[u8]) {
@@ -350,5 +397,128 @@ mod tests {
             decode_index(&seal(body), 1024, 10),
             Err(DecodeError::Index)
         ));
+    }
+
+    #[test]
+    fn admits_exact_special_index_modes_only() {
+        for (raw, expected) in [
+            (0o100644u32, Mode::FILE),
+            (0o100755, Mode::FILE_EXECUTABLE),
+            (0o120000, Mode::SYMLINK),
+            (0o160000, Mode::COMMIT),
+        ] {
+            let index = seal(entry_with_path(2, raw, b"links/current"));
+            let state = decode_index(&index, 1024, 10).unwrap();
+            assert_eq!(state.entries().len(), 1);
+            assert_eq!(state.entries()[0].mode, expected);
+        }
+        for mode in [
+            0o100664u32,
+            0o040000,
+            0o140000,
+            0o120777,
+            0o160001,
+            0o110644,
+        ] {
+            let index = seal(entry_with_path(2, mode, b"links/current"));
+            assert!(
+                matches!(
+                    decode_index(&index, 1024, 10),
+                    Err(DecodeError::IndexUnsupported)
+                ),
+                "mode={mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bad_index_paths_and_case_aliases() {
+        const NON_UTF8: &[u8] = &[0xff];
+        let invalid: Vec<&[u8]> = vec![
+            b"a\\b".as_slice(),
+            b".".as_slice(),
+            b"..".as_slice(),
+            b"/src".as_slice(),
+            b"src/".as_slice(),
+            b"a//b".as_slice(),
+            b"a/../b".as_slice(),
+            b".ledgerful/config.toml".as_slice(),
+            NON_UTF8,
+        ];
+        for path in invalid {
+            for mode in [0o100644u32, 0o120000, 0o160000] {
+                let index = seal(entry_with_path(2, mode, path));
+                assert!(
+                    matches!(
+                        decode_index(&index, 4096, 10),
+                        Err(DecodeError::IndexUnsupported)
+                    ),
+                    "mode={mode:o} path={path:?}"
+                );
+            }
+        }
+        for entries in [
+            vec![
+                (0o100644u32, b"Docs".as_slice()),
+                (0o120000u32, b"docs".as_slice()),
+            ],
+            vec![
+                (0o100644u32, b"Docs".as_slice()),
+                (0o100644u32, b"Docs0".as_slice()),
+                (0o120000u32, b"docs".as_slice()),
+            ],
+            vec![
+                (0o100644u32, b"a".as_slice()),
+                (0o100644u32, b"a".as_slice()),
+            ],
+            vec![
+                (0o100644u32, b"b".as_slice()),
+                (0o100644u32, b"a".as_slice()),
+            ],
+        ] {
+            let index = index_with(2, &entries);
+            assert!(matches!(
+                decode_index(&index, 4096, 10),
+                Err(DecodeError::IndexUnsupported)
+            ));
+        }
+    }
+
+    #[test]
+    fn special_index_path_rules_match_tree_walk_rules() {
+        const NON_UTF8: &[u8] = &[0xff];
+        let overlong_component = vec![b'a'; 256];
+        let invalid: Vec<&[u8]> = vec![
+            b".".as_slice(),
+            b"..".as_slice(),
+            b"bad\\name".as_slice(),
+            b".ledgerful/config.toml".as_slice(),
+            overlong_component.as_slice(),
+            NON_UTF8,
+        ];
+        for path in invalid {
+            assert_eq!(
+                validate_opaque_path(path),
+                Err("unsupported-tree-path"),
+                "path={path:?}"
+            );
+            let index = seal(entry_with_path(2, 0o120000, path));
+            assert!(matches!(
+                decode_index(&index, 4096, 10),
+                Err(DecodeError::IndexUnsupported)
+            ));
+        }
+        let overlong_path = vec![b'a'; MAX_PATH_BYTES + 1];
+        assert_eq!(validate_opaque_path(&overlong_path), Err("tree-path-cap"));
+        let index = seal(entry_with_path(2, 0o160000, &overlong_path));
+        assert!(matches!(
+            decode_index(&index, 2 * MAX_PATH_BYTES, 10),
+            Err(DecodeError::IndexUnsupported)
+        ));
+        for path in [b"links/current".as_slice(), b"sub/module".as_slice()] {
+            assert_eq!(validate_opaque_path(path), Ok(()));
+            let index = seal(entry_with_path(2, 0o120000, path));
+            assert_eq!(decode_index(&index, 1024, 10).unwrap().entries().len(), 1);
+        }
     }
 }

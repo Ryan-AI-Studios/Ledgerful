@@ -8,6 +8,7 @@ use super::{
 };
 use crate::change_evidence::{
     baseline_discovery,
+    opaque::AttestationEvidence,
     pack_store::{Observation, capture_budget::CapturePhase},
     scope::ScopeGuard,
 };
@@ -126,6 +127,8 @@ impl<'a> BaselineStore<'a> {
         guard: &ScopeGuard,
         phase: CapturePhase<'a>,
     ) -> Result<Self, CaptureDbUnavailable> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        open_probe::record();
         let BeforeExecution(mut store) =
             BeforeExecution::open_bound(observation, layout, origin, head, guard, None)?;
         let deadline = phase.deadline;
@@ -161,6 +164,7 @@ impl<'a> BaselineStore<'a> {
         name: &str,
         head: &str,
         base: &str,
+        evidence: &AttestationEvidence,
     ) -> Result<PreparedInputs, LoadError> {
         self.read_snapshot(|connection, guard| {
             let tx = connection
@@ -172,7 +176,7 @@ impl<'a> BaselineStore<'a> {
             let baseline = read_baseline(&tx, guard, name).map_err(LoadError::Baseline)?;
             let key = ExactPreparedKey::new(head, base, name, baseline.digest())
                 .map_err(|error| LoadError::Baseline(error.into()))?;
-            require_prepared_attestation(&tx, scope, &key, &baseline)
+            require_prepared_attestation(&tx, scope, &key, &baseline, evidence)
                 .map_err(LoadError::Baseline)?;
             let expectation = read_prepared_expectation(
                 &tx,
@@ -181,6 +185,7 @@ impl<'a> BaselineStore<'a> {
                     expected: ScopeExpectation::Existing(scope),
                 },
                 key,
+                evidence,
             )
             .map_err(LoadError::Baseline)?;
             let snapshot =
@@ -342,6 +347,35 @@ impl<'a> BaselineStore<'a> {
 
 #[cfg(test)]
 mod lock_wait_tests;
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod open_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static OPENS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn record() {
+        OPENS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn reset() {
+        OPENS.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn count() -> usize {
+        OPENS.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn reset_open_probe() {
+    open_probe::reset();
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn open_probe_count() -> usize {
+    open_probe::count()
+}
 
 #[cfg(target_os = "linux")]
 fn admit_native_writer(conn: &Connection) -> Result<(), WriteError> {

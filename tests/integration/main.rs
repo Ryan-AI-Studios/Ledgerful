@@ -234,6 +234,8 @@ mod openapi_contract;
 mod web_api;
 #[cfg(feature = "web")]
 mod web_change_evidence;
+#[cfg(all(feature = "web", any(windows, target_os = "linux")))]
+mod web_change_evidence_special;
 #[cfg(feature = "web")]
 mod web_security;
 #[cfg(feature = "web")]

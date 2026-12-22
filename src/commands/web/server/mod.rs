@@ -11,6 +11,8 @@ pub mod sse;
 pub mod startup;
 
 pub(crate) use change_evidence::__path_get_change_evidence;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) use change_evidence::read_response_for_test;
 
 pub use handlers::{
     __path_changes_handler, __path_config_handler, __path_health_handler, __path_hotspots_handler,

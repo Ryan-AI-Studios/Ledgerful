@@ -60,13 +60,14 @@ mod platform {
             baseline_store::{BaselineCheckout, BaselineStore, LoadError, PreparedInputs},
         },
         changed_files::ChangedFileLimits,
+        is_evidence_budget_failure,
         paired_checkout::{
             CheckoutInput, CheckoutLimits, CheckoutPairError, CheckoutRequest,
             FirstDefaultIndexedHeadPass, HeadCheckoutRequest, observe_prepare_pair,
         },
     };
     use crate::change_evidence::{
-        baseline_discovery, buffer::Reservation, inventory::InventoryLimits,
+        baseline_discovery, buffer::Reservation, git::TreeDecodePolicy, inventory::InventoryLimits,
     };
     use crate::commands::baseline::{
         FileEdgeSet, canonical_set_json, compare_edge_sets,
@@ -130,11 +131,15 @@ mod platform {
         let commits = owner
             .observe_commit_pair(head, base)
             .map_err(|_| reason("pair-unavailable"))?;
+        let evidence = owner
+            .attestation_evidence_for_tree(commits.parent, commits.parent_tree)
+            .map_err(evidence_reason)?;
         owner
-            .visit_tree(commits.parent_tree, |_| Ok(()))
-            .map_err(|_| reason("pair-unavailable"))?;
-        owner
-            .visit_tree(commits.head_tree, |_| Ok(()))
+            .visit_tree(
+                commits.head_tree,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+                |_| Ok(()),
+            )
             .map_err(|_| reason("pair-unavailable"))?;
         let head_text = head.to_string();
         let base_text = base.to_string();
@@ -148,12 +153,12 @@ mod platform {
             snapshot,
             expectation,
         } = store
-            .load_prepared_inputs(name, &head_text, &base_text)
+            .load_prepared_inputs(name, &head_text, &base_text, &evidence)
             .map_err(load_reason)?;
         facts.repo_scope = Some(scope);
         facts.baseline_digest = Some(baseline.digest().to_owned());
 
-        let (projection, unsupported_path) = {
+        let (projection, git_only_preparation) = {
             let owner = store.observation();
             match owner.observe_changed_files(
                 head,
@@ -163,19 +168,33 @@ mod platform {
                     path_bytes: 100 * 1024,
                 },
             ) {
-                Ok(files) => (
-                    PreparedGit::from_files(&files).map_err(write_reason)?,
-                    files.head_has_unsupported_checkout_path,
-                ),
+                Ok(files) => {
+                    let special_present =
+                        files.parent_has_special_entries || files.head_has_special_entries;
+                    if special_present && files.has_ambiguous_special_entries {
+                        return Err(reason("pair-unavailable"));
+                    }
+                    if special_present && files.has_opaque_policy_input {
+                        return Err(reason("scope-unavailable"));
+                    }
+                    let git_only_preparation =
+                        special_present || files.head_has_unsupported_checkout_path;
+                    (
+                        PreparedGit::from_files(&files).map_err(write_reason)?,
+                        git_only_preparation,
+                    )
+                }
                 Err(_) => (PreparedGit::Unavailable, false),
             }
         };
         let observed = Utc::now();
         let mut held_comparison = None;
-        let (generation, comparison, marker, project_config) = if unsupported_path {
-            // This proof covers immutable Git objects only. The strict checkout
-            // proof cannot admit the HEAD, so no comparison or index marker is kept.
+        let (generation, comparison, marker, project_config) = if git_only_preparation {
+            // This proof covers immutable Git objects only. A tree with an
+            // unsupported checkout path, or with a link or submodule entry, is
+            // kept as Git-only evidence without a comparison or index marker.
             let owner = store.observation();
+            // A tree whose project config is a link never gets here.
             let (_, _, config) = baseline_discovery::read_project_config(
                 &owner.root,
                 &mut owner.io,
@@ -367,7 +386,10 @@ mod platform {
         let (scope, baseline, snapshot) = store.load(name).map_err(load_reason)?;
         facts.repo_scope = scope;
         facts.baseline_digest = Some(baseline.digest().to_owned());
-        let base = facts.base.as_deref().expect("exact head already observed");
+        let base = facts
+            .base
+            .as_deref()
+            .ok_or_else(|| reason("baseline-revision-mismatch"))?;
         let saved = &baseline.set().identity;
         if saved.index_head_hash.as_deref() != Some(base) {
             return Err(reason("baseline-revision-mismatch"));
@@ -410,6 +432,7 @@ mod platform {
         }
         drop((identity, payload));
 
+        let evidence = proof.attestation_evidence();
         let key =
             ExactPreparedKey::new(base, base, name, baseline.digest()).map_err(storage_reason)?;
         let checkout = BaselineCheckout {
@@ -428,6 +451,7 @@ mod platform {
                     reproduced: &reproduced,
                     generation: &generation,
                     observed,
+                    evidence,
                 },
                 checkout,
             )
@@ -438,6 +462,38 @@ mod platform {
 
     fn reason(code: &'static str) -> Vec<String> {
         vec![code.to_owned()]
+    }
+
+    fn evidence_reason(reason_code: &'static str) -> Vec<String> {
+        if is_evidence_budget_failure(reason_code) {
+            reason("capture-budget")
+        } else {
+            reason("pair-unavailable")
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn evidence_reason_separates_request_budgets_from_tree_limits() {
+        for code in [
+            "deadline",
+            "interrupted",
+            "work-cap",
+            "memory-cap",
+            "pack-read-cap",
+        ] {
+            assert_eq!(evidence_reason(code), ["capture-budget"], "{code}");
+        }
+        for code in [
+            "tree-path-cap",
+            "tree-depth-cap",
+            "tree-walk-entry-cap",
+            "tree-path-alias",
+            "unsupported-tree-path",
+            "missing-object",
+        ] {
+            assert_eq!(evidence_reason(code), ["pair-unavailable"], "{code}");
+        }
     }
 
     fn native_reason(reason_code: &'static str) -> Vec<String> {

@@ -13,17 +13,17 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ledgerful");
-const UNKNOWN_SCOPE: &str = "00000000-0000-0000-0000-00000000002a";
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_ledgerful");
+pub(super) const UNKNOWN_SCOPE: &str = "00000000-0000-0000-0000-00000000002a";
 
-struct Checkout {
+pub(super) struct Checkout {
     _temp: tempfile::TempDir,
-    fixture: PathBuf,
-    root: PathBuf,
+    pub(super) fixture: PathBuf,
+    pub(super) root: PathBuf,
 }
 
 impl Checkout {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = tempfile::tempdir().expect("private fixture");
         // The Windows scope proof requires the native spelling of each component.
         #[cfg(windows)]
@@ -62,7 +62,7 @@ impl Checkout {
         checkout
     }
 
-    fn command(&self, program: &str) -> Command {
+    pub(super) fn command(&self, program: &str) -> Command {
         let home = self.fixture.join("home");
         let mut command = isolated_command(program, &home);
         for (key, _) in std::env::vars_os() {
@@ -83,22 +83,26 @@ impl Checkout {
         command
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub(super) fn git(&self, args: &[&str]) -> String {
         Self::run(self.command("git"), args, 0)
     }
 
-    fn cli(&self, args: &[&str], exit: i32) -> String {
+    pub(super) fn cli(&self, args: &[&str], exit: i32) -> String {
         Self::run(self.command(BIN), args, exit)
     }
 
-    fn cli_json(&self, args: &[&str], exit: i32) -> Value {
+    pub(super) fn cli_json(&self, args: &[&str], exit: i32) -> Value {
         serde_json::from_str(&self.cli(args, exit)).expect("CLI JSON")
     }
 
-    fn attest(&self, base: &str) -> Value {
+    pub(super) fn attest(&self, base: &str) -> Value {
+        self.attest_named("parent", base)
+    }
+
+    pub(super) fn attest_named(&self, name: &str, base: &str) -> Value {
         let output = self
             .command(BIN)
-            .args(["change-evidence", "attest-baseline", "parent", "--json"])
+            .args(["change-evidence", "attest-baseline", name, "--json"])
             .output()
             .expect("run baseline attestation");
         let attested: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
@@ -152,7 +156,7 @@ impl Checkout {
         git_details
     }
 
-    fn run(mut command: Command, args: &[&str], expected: i32) -> String {
+    pub(super) fn run(mut command: Command, args: &[&str], expected: i32) -> String {
         let output = command.args(args).output().expect("run fixture command");
         assert_eq!(
             output.status.code(),
@@ -164,14 +168,14 @@ impl Checkout {
         String::from_utf8(output.stdout).expect("fixture command emits UTF-8")
     }
 
-    fn write(&self, relative: &str, contents: &str) {
+    pub(super) fn write(&self, relative: &str, contents: &str) {
         let path = self.root.join(relative);
         fs::create_dir_all(path.parent().expect("fixture path parent"))
             .expect("fixture directories");
         fs::write(path, contents).expect("write fixture input");
     }
 
-    fn commit(&self, message: &str) -> String {
+    pub(super) fn commit(&self, message: &str) -> String {
         self.git(&["add", "--", "."]);
         let hooks = format!("core.hooksPath={}", self.fixture.join("template").display());
         self.git(&[
@@ -197,22 +201,22 @@ impl Checkout {
 
 /// Use the public foreground startup so state origin and peer information come
 /// from production. Port zero avoids a reserve-and-release loopback race.
-struct Daemon<'a> {
+pub(super) struct Daemon<'a> {
     child: Child,
     repo: &'a Path,
     stdout: Option<thread::JoinHandle<()>>,
-    addr: SocketAddr,
-    token: String,
-    http: ureq::Agent,
-    log: PathBuf,
+    pub(super) addr: SocketAddr,
+    pub(super) token: String,
+    pub(super) http: ureq::Agent,
+    pub(super) log: PathBuf,
 }
 
-struct Packet {
-    status: u16,
-    cache_control: Option<String>,
-    body: String,
+pub(super) struct Packet {
+    pub(super) status: u16,
+    pub(super) cache_control: Option<String>,
+    pub(super) body: String,
     /// The daemon's stderr file, so a status mismatch can show its tail.
-    log: PathBuf,
+    pub(super) log: PathBuf,
 }
 
 /// The last 4 KiB of the daemon log, lossy (0626 diagnostics).
@@ -227,7 +231,7 @@ fn log_tail(path: &Path) -> String {
 }
 
 impl Daemon<'_> {
-    fn start(checkout: &Checkout, disabled: bool) -> Daemon<'_> {
+    pub(super) fn start(checkout: &Checkout, disabled: bool) -> Daemon<'_> {
         let token = generate_token();
         let mut command = checkout.command(BIN);
         command
@@ -272,7 +276,7 @@ impl Daemon<'_> {
         daemon
     }
 
-    fn get(&self, path: &str, authenticated: bool, origin: Option<&str>) -> Packet {
+    pub(super) fn get(&self, path: &str, authenticated: bool, origin: Option<&str>) -> Packet {
         let mut request = self.http.get(&format!("http://{}{path}", self.addr));
         if authenticated {
             request = request.set("Authorization", &format!("Bearer {}", self.token));
@@ -310,7 +314,7 @@ impl Drop for Daemon<'_> {
 }
 
 impl Packet {
-    fn evidence(&self, status: u16) -> Value {
+    pub(super) fn evidence(&self, status: u16) -> Value {
         if self.status != status {
             // 0626: make a hosted mismatch (such as a 503 scope-unavailable)
             // attributable from its own panic text.
@@ -329,7 +333,7 @@ impl Packet {
         serde_json::from_str(&self.body).expect("evidence JSON")
     }
 
-    fn problem(&self, status: u16, reason: &str) {
+    pub(super) fn problem(&self, status: u16, reason: &str) {
         let body = self.evidence(status);
         assert_eq!(body["reasonCode"], reason);
         assert!(body.get("repoScope").is_none());
@@ -337,11 +341,11 @@ impl Packet {
     }
 }
 
-fn query(scope: &str, head: &str, base: &str) -> String {
+pub(super) fn query(scope: &str, head: &str, base: &str) -> String {
     format!("/api/change-evidence?repoScope={scope}&head={head}&base={base}")
 }
 
-fn git_row<'a>(packet: &'a Value, path: &str) -> &'a Value {
+pub(super) fn git_row<'a>(packet: &'a Value, path: &str) -> &'a Value {
     packet["git"]["files"]
         .as_array()
         .expect("git rows")

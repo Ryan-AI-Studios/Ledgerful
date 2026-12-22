@@ -401,7 +401,10 @@ async fn discovery(
             use crate::change_evidence::{
                 buffer::MemoryBudget,
                 http_worker::{DetachedResponse, WorkerError},
-                pack_store::{Observation, passive_db::PassiveReadError},
+                pack_store::{
+                    Observation,
+                    passive_db::{PassiveReadError, PassiveRequest},
+                },
             };
             let memory = MemoryBudget::new(32 * 1024 * 1024);
             let read_bytes = std::sync::atomic::AtomicUsize::new(64 * 1024 * 1024);
@@ -433,7 +436,14 @@ async fn discovery(
                         crate::change_evidence::pack_store::passive_db::ScopeCause::GitConfigObserve,
                     )
                 })
-                .and_then(|()| observation.read_passive_evidence(&layout, origin, &worker, None));
+                .and_then(|()| {
+                    observation.read_passive_evidence(
+                        &layout,
+                        origin,
+                        &worker,
+                        PassiveRequest::Scope,
+                    )
+                });
             let (capability, keys) = match result {
                 Ok(read) => {
                     let canonical = std::fs::canonicalize(layout.root.as_std_path()).ok();
@@ -461,7 +471,12 @@ async fn discovery(
                     if observation.confirm_pack_inventory().is_err()
                         || observation.confirm_local_git_config().is_err()
                         || observation
-                            .read_passive_evidence(&layout, origin, &worker, None)
+                            .read_passive_evidence(
+                                &layout,
+                                origin,
+                                &worker,
+                                PassiveRequest::Scope,
+                            )
                             .map(|r| r.scope.to_string())
                             .ok()
                             .as_deref()
