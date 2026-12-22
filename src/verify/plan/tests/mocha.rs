@@ -1468,6 +1468,38 @@ fn mocha_fast_finds_the_tests_of_a_source_with_an_old_spelling() {
     );
 }
 
+/// The extension belongs to the name on disk too, in both directions.
+#[cfg(windows)]
+#[test]
+fn mocha_fast_reads_the_extension_as_spelled_on_disk() {
+    let found = mocha_found_description(1, 1);
+    let direct = mocha_changed_description(1);
+    for (extension, old) in [("js", "JS"), ("cjs", "Cjs"), ("mjs", "MJS")] {
+        let source = format!("src/a.{extension}");
+        let test = format!("test/a.test.{extension}");
+        for (changed, description) in [
+            (format!("src/a.{old}"), &found),
+            (format!("test/a.test.{old}"), &direct),
+        ] {
+            let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &[&source, &test]);
+            assert_mocha_step(
+                mocha_at_root(&root, vec![node_change(&changed)]),
+                &[&test],
+                description,
+                &changed,
+            );
+        }
+        let upper = format!("src/a.{old}");
+        let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &[&upper, &test]);
+        let error = mocha_at_root(&root, vec![node_change(&source)]).expect_err("not covered");
+        assert!(
+            error.starts_with("changed path(s) outside what fast scope covers")
+                && error.contains(&upper),
+            "{error}"
+        );
+    }
+}
+
 /// Where letter case counts, the old spelling is a deleted file.
 #[cfg(target_os = "linux")]
 #[test]

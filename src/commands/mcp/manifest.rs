@@ -151,7 +151,7 @@ pub const INVENTORY: &[ToolDescriptor] = &[
     },
     ToolDescriptor {
         name: "dead_code",
-        description: "Identify likely unused functions and types based on graph reachability.",
+        description: "Identify likely unused functions and types based on graph reachability. A second text block says when the call graph is not complete: live code can then be listed as unused, and `ledgerful index --incremental` rebuilds the graph.",
         schema_json: r#"{
             "type": "object",
             "properties": {

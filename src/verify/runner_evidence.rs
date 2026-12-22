@@ -1739,7 +1739,8 @@ fn is_mocha_duration(text: &str) -> bool {
 
 /// The place in `MOCHA_COUNT_WORDS` when the whole line reads like a count, such
 /// as `3 pending` or `1 passing (3ms)`. It may still be malformed. A line with
-/// anything more, as in `3 pending, 7 paid`, is something a test printed.
+/// anything more, as in `3 pending, 7 paid`, is something a test printed; only
+/// the passing line has a duration.
 fn mocha_count_line(line: &str) -> Option<usize> {
     let line = line.trim();
     let after = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
@@ -1747,15 +1748,19 @@ fn mocha_count_line(line: &str) -> Option<usize> {
         return None;
     }
     let after = after.strip_prefix(' ')?;
-    MOCHA_COUNT_WORDS.iter().position(|word| {
-        after.strip_prefix(*word).is_some_and(|tail| {
-            tail.is_empty()
-                || tail
-                    .strip_prefix(" (")
-                    .and_then(|rest| rest.strip_suffix(')'))
-                    .is_some_and(is_mocha_duration)
+    let has_duration = |tail: &str| {
+        tail.strip_prefix(" (")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(is_mocha_duration)
+    };
+    MOCHA_COUNT_WORDS
+        .iter()
+        .enumerate()
+        .position(|(place, word)| {
+            after
+                .strip_prefix(*word)
+                .is_some_and(|tail| tail.is_empty() || (place == 0 && has_duration(tail)))
         })
-    })
 }
 
 /// A line that stands where the summary goes on and starts like a count: two
@@ -1766,7 +1771,7 @@ fn is_damaged_mocha_count(line: &str) -> bool {
         return false;
     };
     let after = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
-    if after.len() == line.len() || !(after.is_empty() || after.starts_with(char::is_whitespace)) {
+    if after.len() == line.len() {
         return false;
     }
     let after = after.trim_start();
@@ -1821,11 +1826,14 @@ fn mocha_count(line: &str, word: usize) -> Option<u64> {
 /// sentence such as `3 pending invoices` does not, unless it stands where the
 /// summary would go on.
 fn mocha_counts(stdout: &str) -> Result<TestCounts, ParseFault> {
-    let text = without_colours(
-        &stdout
-            .replace("\r\n", "\n")
-            .replace(MOCHA_CLEAR_SCREEN, "\n"),
-    );
+    let plain = without_colours(&stdout.replace("\r\n", "\n"));
+    // Mocha clears the screen before the tests; a count above that is not its own.
+    if let Some((_, own)) = plain.split_once(MOCHA_CLEAR_SCREEN)
+        && !own.lines().any(|line| mocha_count_line(line) == Some(0))
+    {
+        return Err(ParseFault::Unreadable);
+    }
+    let text = plain.replace(MOCHA_CLEAR_SCREEN, "\n");
     let mut lines: Vec<(usize, usize, &str)> = Vec::new();
     for (index, line) in text.split('\n').enumerate() {
         if let Some(word) = mocha_count_line(line) {
@@ -5014,8 +5022,14 @@ mod tests {
             (
                 "punctuation after the word",
                 format!(
-                    "{MOCHA_CLEAR}3 pending, 7 paid\n  3 pending: invoices\n\n  1 passing (3ms)\n\n3 pending (of 10 invoices)\n2 failing.\n"
+                    "{MOCHA_CLEAR}3 pending, 7 paid\n  3 pending: invoices\n\n  1 passing (3ms)\n\n3 pending (of 10 invoices)\n2 failing.\n2 failing (15ms)\n"
                 ),
+                1,
+                0,
+            ),
+            (
+                "a queue status with a time",
+                format!("{MOCHA_CLEAR}3 pending (2s)\n\n  1 passing (3ms)\n"),
                 1,
                 0,
             ),
@@ -5103,6 +5117,16 @@ mod tests {
             (
                 "two blanks inside the failing line",
                 "\n  1 passing (3ms)\n  1  failing\n".to_string(),
+                unread,
+            ),
+            (
+                "no blank inside the failing line",
+                "\n  1 passing (3ms)\n  1failing\n".to_string(),
+                unread,
+            ),
+            (
+                "the only summary is above the clear-screen",
+                format!("  1 passing (3ms)\n\n{MOCHA_CLEAR}"),
                 unread,
             ),
             (

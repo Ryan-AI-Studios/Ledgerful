@@ -341,6 +341,8 @@ fn seed_dead_code_fixture(symbol_count: usize) {
     )
     .unwrap();
     let conn = storage.get_connection();
+    // One transaction for the whole fixture, not one per row.
+    conn.execute_batch("BEGIN").unwrap();
 
     conn.execute(
         "INSERT INTO project_files (id, file_path, last_indexed_at) VALUES \
@@ -389,12 +391,19 @@ fn seed_dead_code_fixture(symbol_count: usize) {
     }
 
     conn.execute(
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '1')",
+        [],
+    )
+    .unwrap();
+
+    conn.execute(
         "INSERT INTO test_mapping (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id, mapping_kind, last_indexed_at) \
          VALUES (0, 0, 0, 0, 'IMPORT', '2026-01-01T00:00:00Z')",
         [],
     )
     .unwrap();
 
+    conn.execute_batch("COMMIT").unwrap();
     storage.shutdown().unwrap();
 }
 

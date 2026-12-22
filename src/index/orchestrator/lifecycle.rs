@@ -727,6 +727,7 @@ fn clear_pinned_inner(
                 .into_diagnostic()?;
         }
     }
+    row_helpers::forget_call_graph_build(&tx)?;
 
     // The retained records: exactly the live history-referenced ones.
     let retained: Vec<(i64, String)> = {
@@ -828,6 +829,8 @@ pub(crate) fn insert_batch_pinned(
     //    in the common case.
     let refs: Vec<&str> = existing_paths.iter().map(String::as_str).collect();
     row_helpers::delete_files_index_rows_on(&tx, &refs)?;
+    // Every batch changes symbols, also one with no earlier rows to delete.
+    row_helpers::forget_call_graph_build(&tx)?;
 
     // 3. Which id survives, then 4. symbols and bindings under it.
     for (i, pf) in files.iter().enumerate() {
@@ -1058,7 +1061,7 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 }
 
 /// Code sources that `discover_files` can see (not enrichment-only rows).
-fn is_supported_code_source_path(relative_path: &str) -> bool {
+pub(crate) fn is_supported_code_source_path(relative_path: &str) -> bool {
     let ext = std::path::Path::new(relative_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -2221,6 +2224,24 @@ mod tests {
         );
     }
 
+    /// After an aborted index the freshness keys stay as they were. The
+    /// committed batch changed symbols, so the call graph generation is new.
+    fn assert_only_call_graph_generation_changed(
+        before: &[(String, String)],
+        after: &[(String, String)],
+    ) {
+        let split = |rows: &[(String, String)]| -> (Vec<_>, Vec<_>) {
+            rows.iter()
+                .cloned()
+                .partition(|(key, _)| key == "call_graph_generation")
+        };
+        let (generation_before, rest_before) = split(before);
+        let (generation_after, rest_after) = split(after);
+        assert_eq!(rest_after, rest_before, "index_metadata untouched");
+        assert_eq!(generation_after.len(), 1);
+        assert_ne!(generation_after, generation_before);
+    }
+
     fn metadata_snapshot(indexer: &ProjectIndexer) -> Vec<(String, String)> {
         let conn = indexer.storage().get_connection();
         let mut stmt = conn
@@ -2310,11 +2331,7 @@ mod tests {
                 500,
                 "batch 1 committed, nothing after"
             );
-            assert_eq!(
-                metadata_snapshot(&indexer),
-                metadata,
-                "index_metadata untouched"
-            );
+            assert_only_call_graph_generation_changed(&metadata, &metadata_snapshot(&indexer));
             assert_eq!(
                 check_status(&indexer).unwrap().stale_files,
                 200,
@@ -2417,11 +2434,7 @@ mod tests {
                 v1_bindings,
                 "{reverted} keeps its bindings after the abort"
             );
-            assert_eq!(
-                metadata_snapshot(&indexer),
-                metadata,
-                "index_metadata untouched"
-            );
+            assert_only_call_graph_generation_changed(&metadata, &metadata_snapshot(&indexer));
             assert_eq!(
                 check_status(&indexer).unwrap().stale_files,
                 200,
