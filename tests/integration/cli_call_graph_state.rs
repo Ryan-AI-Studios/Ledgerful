@@ -251,15 +251,11 @@ fn planned_tests(root: &Path) -> String {
         .to_string()
 }
 
-/// The `mapping` row that `tests --json` reports.
+/// The freshness row that `tests --json` reports.
 fn mapping_freshness(root: &Path) -> serde_json::Value {
     let out = ledgerful(root, &["tests", "src/util.rs", "--json"]);
     let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-    let rows = report["freshness"].as_array().unwrap();
-    rows.iter()
-        .find(|row| row["id"] == "mapping")
-        .unwrap()
-        .clone()
+    report["freshness"].clone()
 }
 
 /// 0719: a commit deletes the links of the committed file to its tests. The
