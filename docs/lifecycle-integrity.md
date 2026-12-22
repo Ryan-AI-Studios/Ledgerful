@@ -29,7 +29,8 @@ draft. It sends the staged diff only to a plain `http://` loopback address
 (`127.0.0.0/8`, `::1` or `localhost`; an `https://` URL is not used for
 drafting); it never falls back to Ollama Cloud, OpenRouter or Gemini, follows
 no redirect, uses no proxy, retries nothing, and the whole request (connect
-through response body) must finish within **2 seconds**. Otherwise the hook
+through response body) must finish within **2 seconds**, of which at most 0.3
+seconds are spent on connecting. Otherwise the hook
 prints `[Ledgerful] Local intent draft unavailable (<reason>); using the commit
 message.` with a short fixed reason (never the server's reply or the configured
 URL) and records the commit message, exactly as when the model returns no
