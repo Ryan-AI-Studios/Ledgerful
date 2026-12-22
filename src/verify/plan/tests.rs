@@ -12904,3 +12904,202 @@ fn node_fast_planner_fails_closed_without_package_json_and_selection() {
         );
     }
 }
+
+// ---- 0701: Vitest fast planner ----
+// Push 1: pins. Each passes on the base and must pass unchanged after the change.
+
+const VITEST_PKG_RUN: &str = "{\"name\":\"fx\",\"scripts\":{\"test\":\"vitest run\"}}\n";
+
+fn vitest_fixture(
+    package_json: &str,
+    version: &str,
+    files: &[&str],
+) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(String, String)> = vec![
+        ("package.json".to_string(), package_json.to_string()),
+        (
+            "node_modules/vitest/package.json".to_string(),
+            format!("{{\"name\":\"vitest\",\"version\":\"{version}\"}}\n"),
+        ),
+        (
+            "node_modules/vitest/vitest.mjs".to_string(),
+            "// x\n".to_string(),
+        ),
+    ];
+    entries.extend(
+        files
+            .iter()
+            .map(|path| ((*path).to_string(), "// x\n".to_string())),
+    );
+    const SETTINGS_NAMES: [&str; 12] = [
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vitest.config.cts",
+        "vitest.config.js",
+        "vitest.config.mjs",
+        "vitest.config.cjs",
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.cts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vite.config.cjs",
+    ];
+    if version == "4.1.12" && !files.iter().any(|path| SETTINGS_NAMES.contains(path)) {
+        entries.push((
+            "vitest.config.ts".to_string(),
+            "export default {};\n".to_string(),
+        ));
+    }
+    let pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    foreign_fixture(&pairs)
+}
+
+#[test]
+fn vitest_pin_other_test_scripts_stay_refused() {
+    for script in [
+        "vitest run --coverage",
+        "vitest --watch",
+        "npx vitest",
+        "cross-env CI=1 vitest run",
+        "vitest run --reporter=dot",
+        "vitest run --config ci.config.ts",
+        "vitest --config=ci.config.ts",
+        "vitest related",
+        "vitest  run",
+        "jest",
+        "mocha",
+        "ava",
+    ] {
+        let package = format!("{{\"scripts\":{{\"test\":\"{script}\"}}}}");
+        let (_tmp, root) = vitest_fixture(&package, "5.1.2", &["src/a.js", "src/a.test.js"]);
+        let plan = deno_plan(
+            &root,
+            vec![node_change("src/a.js")],
+            &node_script_profile(),
+            false,
+        );
+        assert_node_refused(&plan, NODE_NO_RUNNER, script);
+    }
+}
+
+#[test]
+fn vitest_pin_node_builtin_classification_not_widened() {
+    let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js", "vite.config.js"]);
+    for path in [
+        "src/b.ts",
+        "src/b.mts",
+        "src/b.cts",
+        "src/b.tsx",
+        "src/b.jsx",
+        "src/b.d.ts",
+        "src/b.vue",
+    ] {
+        let plan = node_plan(&root, vec![node_change("src/a.js"), node_change(path)]);
+        assert_node_refused(&plan, &node_unowned(path), path);
+    }
+    let plan = node_plan(&root, vec![node_change("vite.config.js")]);
+    assert_node_refused(
+        &plan,
+        &node_no_test_trigger("vite.config.js"),
+        "vite.config.js",
+    );
+    for path in ["README.md", "docs/guide.md", "docs/logo.png"] {
+        assert!(super::node::is_cheap_document(Path::new(path)), "{path}");
+    }
+    for path in [
+        "src/a.js",
+        "src/a.ts",
+        "vite.config.ts",
+        "package.json",
+        "docs/notes.txt",
+        ".gitignore",
+    ] {
+        assert!(!super::node::is_cheap_document(Path::new(path)), "{path}");
+    }
+}
+
+#[test]
+fn vitest_full_pin_project_full_plan_unchanged() {
+    let package = "{\"scripts\":{\"test\":\"vitest run\",\"lint\":\"x\",\"test:ci\":\"x\",\"build\":\"x\"}}\n";
+    let (_tmp, root) = vitest_fixture(package, "5.1.2", &["src/a.js"]);
+    let profile = node_profile();
+
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &profile, true);
+    assert!(!plan.refused, "{plan:?}");
+    let want = [
+        "git diff --cached --check",
+        "git diff --check",
+        "npm run build",
+        "npm run lint",
+        "npm run test:ci",
+    ];
+    assert_eq!(node_sorted_commands(&plan), want, "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.starts_with("node "), "{command}");
+        assert!(!command.contains("vitest"), "{command}");
+        assert_ne!(command, "npm run test", "{plan:?}");
+    }
+
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &profile, false);
+    assert!(plan.refused, "{plan:?}");
+    assert!(plan.steps.is_empty(), "{plan:?}");
+}
+
+#[test]
+fn vitest_fast_pin_shared_infrastructure_runs_full_plan() {
+    let (_tmp, root) = vitest_fixture(
+        VITEST_PKG_RUN,
+        "5.1.2",
+        &["src/config/settings.js", "src/config/settings.test.js"],
+    );
+    let profile = node_script_profile();
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/config/settings.js"]),
+        &profile,
+        false,
+    );
+    assert!(!plan.refused, "{plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched")),
+        "{plan:?}"
+    );
+    let full = py_full_plan(
+        &root,
+        &profile,
+        &Rules::default(),
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), commands(&full), "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.contains("vitest"), "{command}");
+    }
+}
+
+#[test]
+fn vitest_fast_pin_documents_only_packet_plans_no_step() {
+    let (_tmp, root) = vitest_fixture(
+        VITEST_PKG_RUN,
+        "5.1.2",
+        &["README.md", "docs/guide.md", "src/a.js"],
+    );
+    let profile = node_script_profile();
+    for path in ["README.md", "docs/guide.md"] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(!plan.refused, "{path}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{path}: {plan:?}");
+        assert_eq!(plan.fallback_reason, None, "{path}: {plan:?}");
+    }
+    let (_tmp_plain, root_plain) =
+        foreign_fixture(&[("package.json", VITEST_PKG_RUN), ("README.md", "# fx\n")]);
+    let plan = deno_plan(&root_plain, deno_changes(&["README.md"]), &profile, false);
+    assert!(!plan.refused, "{plan:?}");
+    assert!(plan.steps.is_empty(), "{plan:?}");
+    assert_eq!(plan.fallback_reason, None, "{plan:?}");
+}

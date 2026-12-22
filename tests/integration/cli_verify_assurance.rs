@@ -4774,3 +4774,42 @@ fn cli_verify_node_probe_b11_checks_ran_json_names_the_check() {
         "{value}"
     );
 }
+
+// ---- 0701: Vitest fast verify ----
+
+#[test]
+fn cli_verify_node_pin_node_test_pass_line_has_no_test_count() {
+    let (repo, shim) = node_changed_repo(false);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim.path()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    let exact = "Verification passed: 1 check ran and succeeded (node --test src/a.test.js).";
+    assert_eq!(
+        lines.iter().filter(|line| **line == exact).count(),
+        1,
+        "{lines:?}"
+    );
+    let assurance: Vec<&&str> = lines
+        .iter()
+        .filter(|line| line.starts_with("Assurance:"))
+        .collect();
+    assert_eq!(assurance.len(), 1, "{lines:?}");
+    assert!(
+        assurance[0].contains("test-case count unavailable"),
+        "{lines:?}"
+    );
+    for phrase in ["tests ran", "test ran", "can miss", "test cases executed"] {
+        assert!(!stdout.contains(phrase), "{phrase}: {stdout:?}");
+    }
+}
