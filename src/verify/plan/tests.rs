@@ -11851,9 +11851,9 @@ fn node_fast_pin_shared_infrastructure_path_runs_full_plan() {
 
 const NODE_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
-const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change";
+const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change";
 
-const NODE_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip";
+const NODE_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip";
 
 const NODE_BAD_MANIFEST: &str = "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change";
 
@@ -12168,7 +12168,7 @@ fn node_fast_project_level_refusals_table() {
         r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
         r#"{"scripts":{"test":"jest"}}"#,
         r#"{"scripts":{"test":"vitest run --coverage"}}"#,
-        r#"{"scripts":{"test":"mocha"}}"#,
+        r#"{"scripts":{"test":"mocha --recursive"}}"#,
         r#"{"scripts":{"test":"node --test test/"}}"#,
         r#"{"scripts":{"test":"node --test --experimental-test-coverage"}}"#,
         r#"{"scripts":{"test":"node  --test"}}"#,
@@ -12998,7 +12998,7 @@ fn vitest_pin_other_test_scripts_stay_refused() {
         "vitest related",
         "vitest  run",
         "jest",
-        "mocha",
+        "mocha --recursive",
         "ava",
     ] {
         let package = format!("{{\"scripts\":{{\"test\":\"{script}\"}}}}");
@@ -13190,9 +13190,9 @@ fn vitest_fixture_under(
     (tmp, root)
 }
 
-const VT_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change";
+const VT_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change";
 
-const VT_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip";
+const VT_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip";
 
 fn vt1() -> String {
     format!(
@@ -13506,7 +13506,7 @@ fn vitest_fast_script_recognition_table() {
         "{\"scripts\":{\"test\":\"vitest watch\"}}\n",
         "{\"scripts\":{\"test\":\"vitest related\"}}\n",
         "{\"scripts\":{\"test\":\"jest\"}}\n",
-        "{\"scripts\":{\"test\":\"mocha\"}}\n",
+        "{\"scripts\":{\"test\":\"mocha --recursive\"}}\n",
         "{\"scripts\":{\"test\":\"ava\"}}\n",
         "{\"scripts\":{}}\n",
         "{\"scripts\":{\"test\":123}}\n",

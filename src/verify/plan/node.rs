@@ -3,7 +3,8 @@
 //! paths and the files on disk. It reads `package.json` once, to prove the
 //! project's `test` script is exactly `node --test`; it never reads any other
 //! file's content, never runs a package manager and never uses the test index.
-//! CI proves the planned commands and refusals, never node's execution.
+//! CI proves the planned commands and refusals, never node's execution. A
+//! project whose script is Vitest or Mocha has its own rules (0701, 0702).
 
 use super::VerificationStep;
 use super::deno::{
@@ -15,12 +16,14 @@ use super::python::{FOREIGN_MARKERS, MANIFEST_NAMES, MARKERS, is_root_project_do
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::{DetectionEvidence, RepositoryProfile};
 use crate::verify::runner_evidence::{
-    VITEST_ENTRY, VitestRelease, vitest_flag_list, vitest_project_gate,
+    VITEST_ENTRY, VitestRelease, is_safe_path, vitest_flag_list, vitest_project_gate,
 };
 use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
+
+mod mocha;
 
 const NODE_TEST_COMMAND: &str = "node --test";
 const TEST_TIMEOUT_SECS: u64 = DEFAULT_AUTO_TIMEOUT_SECS;
@@ -243,23 +246,6 @@ fn listed(names: &BTreeSet<String>) -> String {
     list_text(&items)
 }
 
-/// One path segment: starts with an ASCII letter, digit or `_`, holds only
-/// ASCII letters, digits, `.`, `_` and `-`, and no two dots in a row.
-fn is_safe_segment(segment: &str) -> bool {
-    segment
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_ascii_alphanumeric() || first == '_')
-        && segment
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-        && !segment.contains("..")
-}
-
-fn is_safe_path(path: &str) -> bool {
-    path.split('/').all(is_safe_segment)
-}
-
 /// True when any folder on the path below the root (the file's own folder and
 /// every ancestor, the root excluded) has a `package.json` entry of any kind,
 /// or an entry that cannot be inspected.
@@ -422,8 +408,6 @@ pub(super) fn plan_fast_steps_for_host(
     cwd: &Path,
     mocha_options: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<VerificationStep>, String> {
-    // Read by the Mocha branch.
-    let _ = mocha_options;
     let Some(project) = read_project_scripts(repo_root) else {
         return Err(format!(
             "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change; {REMEDY}"
@@ -451,18 +435,22 @@ pub(super) fn plan_fast_steps_for_host(
     }
     let script = project.test.as_deref().map(str::trim);
     let vitest = script.is_some_and(|text| VITEST_SCRIPTS.contains(&text));
-    if !vitest && script != Some(NODE_TEST_COMMAND) {
+    let mocha = script == Some(MOCHA_SCRIPT);
+    if !vitest && !mocha && script != Some(NODE_TEST_COMMAND) {
         return Err(format!(
-            "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change; {REMEDY}"
+            "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change; {REMEDY}"
         ));
     }
     if project.lifecycle {
         return Err(format!(
-            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip; {REMEDY}"
+            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip; {REMEDY}"
         ));
     }
     if vitest {
         return plan_vitest_steps(packet, repo_root, host == Host::Windows, cwd);
+    }
+    if mocha {
+        return mocha::plan_mocha_steps(packet, repo_root, host, cwd, mocha_options);
     }
     let collected = collect(packet);
     if !collected.unowned.is_empty() {
@@ -585,6 +573,7 @@ pub(super) fn plan_fast_steps_for_host(
     Ok(vec![step])
 }
 
+const MOCHA_SCRIPT: &str = "mocha";
 const VITEST_SCRIPTS: [&str; 2] = ["vitest run", "vitest"];
 const MAX_RUNNER_FILES: usize = 4;
 const VITEST_STEP_TIMEOUT_SECS: u64 = 100;

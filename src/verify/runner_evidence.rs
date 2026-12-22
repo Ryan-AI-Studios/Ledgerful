@@ -39,6 +39,34 @@ pub(crate) const VITEST_LOOKUP_NAMES: [&str; 12] = [
     "vite.config.mjs",
     "vite.config.cjs",
 ];
+pub(crate) const MOCHA_ENTRY: &str = "node_modules/mocha/bin/mocha.js";
+/// Every flag after the first two switches off something a default run must not
+/// do. `min` prints one summary and no report file (0702 trials).
+pub(crate) const MOCHA_FLAGS: [&str; 7] = [
+    "--forbid-only",
+    "--fail-zero",
+    "--no-watch",
+    "--no-dry-run",
+    "--no-delay",
+    "--no-invert",
+    "--reporter=min",
+];
+/// The releases tried in 0702 are 11.0.0, 11.8.0, 12.0.0 and 12.0.3; the ones
+/// between them are planned without a trial.
+const MOCHA_MIN: (u64, u64, u64) = (11, 0, 0);
+const MOCHA_MAX: (u64, u64, u64) = (12, 0, 3);
+const MOCHA_SETTINGS_NAMES: [&str; 7] = [
+    ".mocharc.js",
+    ".mocharc.cjs",
+    ".mocharc.mjs",
+    ".mocharc.json",
+    ".mocharc.jsonc",
+    ".mocharc.yaml",
+    ".mocharc.yml",
+];
+const MAX_SETTINGS_PARENTS: usize = 64;
+/// What `--reporter=min` prints before the test output.
+const MOCHA_CLEAR_SCREEN: &str = "\u{1b}[2J\u{1b}[1;3H";
 const MAX_ORDINAL: u32 = 9999;
 const INVOCATION_RETRIES: u32 = 16;
 
@@ -142,11 +170,7 @@ export default class LedgerfulReceiptReporter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EvidenceSource {
-    ReportFile {
-        stem: &'static str,
-        ordinal: u32,
-    },
-    #[cfg(test)]
+    ReportFile { stem: &'static str, ordinal: u32 },
     CapturedStdout,
 }
 
@@ -154,7 +178,6 @@ impl EvidenceSource {
     fn destination(&self) -> Option<(&'static str, u32)> {
         match self {
             Self::ReportFile { stem, ordinal } => Some((*stem, *ordinal)),
-            #[cfg(test)]
             Self::CapturedStdout => None,
         }
     }
@@ -189,7 +212,14 @@ static VITEST: RunnerKind = RunnerKind {
     reporter_source: Some(VITEST_RECEIPT_REPORTER),
 };
 
-static RUNNER_KINDS: [&RunnerKind; 1] = [&VITEST];
+static MOCHA: RunnerKind = RunnerKind {
+    display: "Mocha",
+    recognise: mocha_recognise,
+    parse: mocha_parse,
+    reporter_source: None,
+};
+
+static RUNNER_KINDS: [&RunnerKind; 2] = [&VITEST, &MOCHA];
 
 pub(crate) fn recognise(args: &[String]) -> RunnerRecognition {
     for kind in RUNNER_KINDS {
@@ -248,6 +278,53 @@ fn vitest_recognise(args: &[String]) -> RunnerRecognition {
     RunnerRecognition::Malformed("flags are not a planned Vitest flag list".to_string())
 }
 
+/// One path segment that no runner, shell or glob reads as anything else: starts with an ASCII letter, digit or `_`, holds only
+/// ASCII letters, digits, `.`, `_` and `-`, and no two dots in a row.
+fn is_safe_segment(segment: &str) -> bool {
+    segment
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric() || first == '_')
+        && segment
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        && !segment.contains("..")
+}
+
+pub(crate) fn is_safe_path(path: &str) -> bool {
+    path.split('/').all(is_safe_segment)
+}
+
+fn mocha_recognise(args: &[String]) -> RunnerRecognition {
+    let Some(first) = args.first() else {
+        return RunnerRecognition::Unrelated;
+    };
+    let normalized = first.replace('\\', "/").to_ascii_lowercase();
+    if !normalized.contains("node_modules/mocha/") {
+        return RunnerRecognition::Unrelated;
+    }
+    if first != MOCHA_ENTRY {
+        return RunnerRecognition::Malformed("entry path is not the planned form".to_string());
+    }
+    let rest = &args[1..];
+    if rest.len() < MOCHA_FLAGS.len() || rest[..MOCHA_FLAGS.len()] != MOCHA_FLAGS {
+        return RunnerRecognition::Malformed(
+            "flags are not the planned Mocha flag list".to_string(),
+        );
+    }
+    let files = &rest[MOCHA_FLAGS.len()..];
+    if files.is_empty() || !files.iter().all(|file| is_safe_path(file)) {
+        return RunnerRecognition::Malformed(
+            "test files are not planned relative paths".to_string(),
+        );
+    }
+    RunnerRecognition::Runner(RunnerStep {
+        kind: &MOCHA,
+        source: EvidenceSource::CapturedStdout,
+        expected_version: "",
+    })
+}
+
 fn vitest_report_ordinal(arg: &str) -> Option<u32> {
     let prefix = format!("{OUTPUT_FILE_FLAG}{REPORT_DIR}/vitest-");
     let rest = arg.strip_prefix(prefix.as_str())?.strip_suffix(".json")?;
@@ -303,7 +380,6 @@ pub(crate) enum RunnerEvidence<'a> {
         receipt: &'a FileRead,
         expect: &'a ReceiptExpectation,
     },
-    #[cfg(test)]
     Stdout(&'a str),
 }
 
@@ -314,7 +390,6 @@ pub(crate) enum OwnedEvidence {
         receipt: FileRead,
         expect: ReceiptExpectation,
     },
-    #[cfg(test)]
     Stdout(String),
 }
 
@@ -330,7 +405,6 @@ impl OwnedEvidence {
                 receipt,
                 expect,
             },
-            #[cfg(test)]
             Self::Stdout(text) => RunnerEvidence::Stdout(text.as_str()),
         }
     }
@@ -638,7 +712,6 @@ impl ReportInvocation {
             EvidenceSource::ReportFile { stem, ordinal } => {
                 self.acquire_report_file(step, stem, ordinal)
             }
-            #[cfg(test)]
             EvidenceSource::CapturedStdout => {
                 if result.truncated {
                     Err(format!(
@@ -1084,10 +1157,7 @@ pub(crate) enum ParseFault {
     NoReceipt,
     BadReceipt,
     WrongRelease(String),
-    SavedResults {
-        configured: bool,
-        state: bool,
-    },
+    SavedResults { configured: bool, state: bool },
     TypeChecking,
     FileModuleCache,
     ReportMissing,
@@ -1095,7 +1165,6 @@ pub(crate) enum ParseFault {
     FailedSuites(u64),
     NotSuccessful,
     Inconsistent,
-    #[cfg(test)]
     Ambiguous,
 }
 
@@ -1397,7 +1466,7 @@ fn vitest_receipt_check(bytes: &[u8], expect: &ReceiptExpectation) -> Result<(),
         return Err(ParseFault::BadReceipt);
     }
     if receipt.version != expect.version {
-        let actual = if parse_vitest_version(&receipt.version).is_some() {
+        let actual = if parse_version(&receipt.version).is_some() {
             receipt.version
         } else {
             "<unrecognised>".to_string()
@@ -1440,9 +1509,113 @@ fn vitest_parse(evidence: &RunnerEvidence<'_>) -> Result<TestCounts, ParseFault>
                 FileRead::Bytes(bytes) => vitest_counts(bytes),
             }
         }
-        #[cfg(test)]
         RunnerEvidence::Stdout(_) => Err(ParseFault::Unreadable),
     }
+}
+
+fn mocha_parse(evidence: &RunnerEvidence<'_>) -> Result<TestCounts, ParseFault> {
+    match evidence {
+        RunnerEvidence::Stdout(text) => mocha_counts(text),
+        RunnerEvidence::ReportJson { .. } => Err(ParseFault::Unreadable),
+    }
+}
+
+/// Removes `ESC [ digits and semicolons m`. Any other escape stays, so a line
+/// that holds one is no summary line.
+fn without_colours(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("\u{1b}[") {
+        let (before, sequence) = rest.split_at(start);
+        plain.push_str(before);
+        let body = &sequence[2..];
+        let end = body
+            .find(|ch: char| !(ch.is_ascii_digit() || ch == ';'))
+            .unwrap_or(body.len());
+        if body[end..].starts_with('m') {
+            rest = &body[end + 1..];
+        } else {
+            plain.push_str(&sequence[..2]);
+            rest = body;
+        }
+    }
+    plain.push_str(rest);
+    plain
+}
+
+/// The order in which Mocha prints its counts.
+const MOCHA_COUNT_WORDS: [&str; 3] = ["passing", "pending", "failing"];
+
+/// The place in `MOCHA_COUNT_WORDS` of a line that reads like a count: digits,
+/// one space and one of the words. It may still be malformed.
+fn mocha_count_word(line: &str) -> Option<usize> {
+    let after = line
+        .trim_start()
+        .trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if after.len() == line.trim_start().len() {
+        return None;
+    }
+    let after = after.strip_prefix(' ')?;
+    MOCHA_COUNT_WORDS.iter().position(|word| {
+        after
+            .strip_prefix(*word)
+            .is_some_and(|tail| !tail.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_'))
+    })
+}
+
+/// The number of one well-formed summary line.
+fn mocha_count(line: &str, word: usize) -> Option<u64> {
+    let (number, tail) = line.strip_prefix("  ")?.split_once(' ')?;
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if !is_number(number) || (number.len() > 1 && number.starts_with('0')) {
+        return None;
+    }
+    let tail = tail.strip_prefix(MOCHA_COUNT_WORDS[word])?;
+    let complete = if word == 0 {
+        let duration = tail.strip_prefix(" (")?.strip_suffix(')')?;
+        ["ms", "s", "m", "h", "d"]
+            .iter()
+            .any(|unit| duration.strip_suffix(*unit).is_some_and(is_number))
+    } else {
+        tail.is_empty()
+    };
+    if complete { number.parse().ok() } else { None }
+}
+
+/// Mocha's summary is one passing line, then at most one pending and one
+/// failing line, each directly below the one before. A test can print anything,
+/// so one more line that reads like a count makes the summary ambiguous.
+fn mocha_counts(stdout: &str) -> Result<TestCounts, ParseFault> {
+    let text = without_colours(
+        &stdout
+            .replace("\r\n", "\n")
+            .replace(MOCHA_CLEAR_SCREEN, "\n"),
+    );
+    let lines: Vec<(usize, usize, &str)> = text
+        .split('\n')
+        .enumerate()
+        .filter_map(|(index, line)| mocha_count_word(line).map(|word| (index, word, line)))
+        .collect();
+    let passing = lines.iter().filter(|(_, word, _)| *word == 0).count();
+    if passing == 0 {
+        return Err(ParseFault::Unreadable);
+    }
+    let in_order = lines
+        .windows(2)
+        .all(|pair| pair[1].0 == pair[0].0 + 1 && pair[1].1 > pair[0].1);
+    if passing > 1 || lines[0].1 != 0 || !in_order {
+        return Err(ParseFault::Ambiguous);
+    }
+    let mut counts = [0u64; 3];
+    for (_, word, line) in lines {
+        counts[word] = mocha_count(line, word).ok_or(ParseFault::Unreadable)?;
+    }
+    Ok(TestCounts {
+        passed: counts[0],
+        failed: counts[2],
+        pending: counts[1],
+        todo: 0,
+    })
 }
 
 // ---- layer 4: judgment and wording (common) ------------------------------
@@ -1531,11 +1704,9 @@ fn reason_for_fault(step: &RunnerStep, invocation: &ReportInvocation, fault: Par
                 ParseFault::Inconsistent => format!(
                     "{display}'s test report contradicts itself: its totals, counts and lists of files and tests differ"
                 ),
-                #[cfg(test)]
                 ParseFault::Ambiguous => format!("{display}'s test summary is ambiguous"),
             }
         }
-        #[cfg(test)]
         EvidenceSource::CapturedStdout => match fault {
             ParseFault::Ambiguous => format!("{display}'s test summary is ambiguous"),
             _ => format!("{display}'s test summary could not be read"),
@@ -1632,7 +1803,7 @@ pub(crate) fn reconcile_assurance_line(line: String, tests: Option<&TestsRan>) -
 
 // ---- the project gate: installed release, launch folder and settings files ----
 
-pub(crate) fn parse_vitest_version(text: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     let mut parts = text.split('.');
     let major = parse_version_component(parts.next()?)?;
     let minor = parse_version_component(parts.next()?)?;
@@ -1673,113 +1844,251 @@ fn vitest_outside_repository_text() -> String {
     "the installed Vitest (node_modules/vitest) resolves to a place outside the repository, which fast scope does not start".to_string()
 }
 
-pub(crate) fn read_vitest_install(root: &Path) -> Result<&'static VitestRelease, String> {
+/// How one runner is installed, and the refusals that name it.
+struct RunnerInstall {
+    package: &'static str,
+    entry: &'static [&'static str],
+    not_installed: fn() -> String,
+    outside: fn() -> String,
+}
+
+static VITEST_INSTALL: RunnerInstall = RunnerInstall {
+    package: "vitest",
+    entry: &["vitest.mjs"],
+    not_installed: vitest_not_installed_text,
+    outside: vitest_outside_repository_text,
+};
+
+static MOCHA_INSTALL: RunnerInstall = RunnerInstall {
+    package: "mocha",
+    entry: &["bin", "mocha.js"],
+    not_installed: mocha_not_installed_text,
+    outside: mocha_outside_repository_text,
+};
+
+/// The version text and its three numbers, of a runner installed inside the
+/// repository.
+fn read_install(root: &Path, install: &RunnerInstall) -> Result<(String, (u64, u64, u64)), String> {
     // One path form on both sides: `dunce` keeps the long form only for long
     // paths, so a deep package store would look like another place.
     let root_canonical = match std::fs::canonicalize(root) {
         Ok(path) => path,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
-    let install_folder = root.join("node_modules").join("vitest");
+    let install_folder = root.join("node_modules").join(install.package);
     let meta = match std::fs::metadata(&install_folder) {
         Ok(meta) => meta,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !meta.is_dir() {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
     let canonical_folder = match std::fs::canonicalize(&install_folder) {
         Ok(path) => path,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !canonical_folder.starts_with(&root_canonical) {
-        return Err(vitest_outside_repository_text());
+        return Err((install.outside)());
     }
     let package_path = canonical_folder.join("package.json");
     let package_canonical = match std::fs::canonicalize(&package_path) {
         Ok(path) => path,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !package_canonical.starts_with(&root_canonical) {
-        return Err(vitest_outside_repository_text());
+        return Err((install.outside)());
     }
     let package_meta = match std::fs::metadata(&package_path) {
         Ok(meta) => meta,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !package_meta.is_file() || package_meta.len() > MAX_PACKAGE_BYTES {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
     let mut package_bytes = Vec::new();
     let package_file = match std::fs::File::open(&package_path) {
         Ok(file) => file,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     let mut limited = package_file.take(MAX_PACKAGE_BYTES + 1);
     if limited.read_to_end(&mut package_bytes).is_err()
         || package_bytes.len() as u64 > MAX_PACKAGE_BYTES
     {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
     let package_text = match String::from_utf8(package_bytes) {
         Ok(text) => text,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     let package_value: serde_json::Value = match serde_json::from_str(&package_text) {
         Ok(value) => value,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     let Some(package_object) = package_value.as_object() else {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     };
     if package_object
         .get("name")
         .and_then(serde_json::Value::as_str)
-        != Some("vitest")
+        != Some(install.package)
     {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
     let Some(version) = package_object
         .get("version")
         .and_then(serde_json::Value::as_str)
     else {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     };
-    let entry_path = canonical_folder.join("vitest.mjs");
+    let mut entry_path = canonical_folder.clone();
+    entry_path.extend(install.entry);
     let entry_canonical = match std::fs::canonicalize(&entry_path) {
         Ok(path) => path,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !entry_canonical.starts_with(&root_canonical) {
-        return Err(vitest_outside_repository_text());
+        return Err((install.outside)());
     }
     let entry_meta = match std::fs::metadata(&entry_path) {
         Ok(meta) => meta,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !entry_meta.is_file() {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
-    if parse_vitest_version(version).is_none() {
-        return Err(vitest_not_installed_text());
+    match parse_version(version) {
+        Some(numbers) => Ok((version.to_string(), numbers)),
+        None => Err((install.not_installed)()),
     }
-    if let Some(release) = VITEST_RELEASES
-        .iter()
-        .find(|release| release.version == version)
-    {
-        return Ok(release);
-    }
-    Err(format!(
-        "the installed Vitest is {version}; fast scope plans only these Vitest releases: {}",
-        supported_versions_text()
-    ))
 }
 
-pub(crate) fn launch_folder_text(root: &Path, launch: &Path) -> Option<String> {
+pub(crate) fn read_vitest_install(root: &Path) -> Result<&'static VitestRelease, String> {
+    let (version, _) = read_install(root, &VITEST_INSTALL)?;
+    VITEST_RELEASES
+        .iter()
+        .find(|release| release.version == version)
+        .ok_or_else(|| {
+            format!(
+                "the installed Vitest is {version}; fast scope plans only these Vitest releases: {}",
+                supported_versions_text()
+            )
+        })
+}
+
+fn mocha_not_installed_text() -> String {
+    "Mocha is not installed in node_modules at the repository root (node_modules/mocha/package.json must name mocha and give a version written MAJOR.MINOR.PATCH, and node_modules/mocha/bin/mocha.js must exist), so fast scope cannot start it (install the project's dependencies)".to_string()
+}
+
+fn mocha_outside_repository_text() -> String {
+    "the installed Mocha (node_modules/mocha) resolves to a place outside the repository, which fast scope does not start".to_string()
+}
+
+fn read_mocha_install(root: &Path) -> Result<(), String> {
+    let (version, numbers) = read_install(root, &MOCHA_INSTALL)?;
+    if (MOCHA_MIN..=MOCHA_MAX).contains(&numbers) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the installed Mocha is version {version}; fast scope plans Mocha 11.0.0 to 12.0.3 only (four releases were tried, and other releases have not been checked)"
+        ))
+    }
+}
+
+/// True when the root `package.json` has a `mocha` key, with any value.
+fn has_mocha_key(root: &Path) -> Result<bool, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(root.join("package.json"))
+        .ok()
+        .and_then(|file| {
+            file.take(MAX_PACKAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()
+        })
+        .filter(|_| bytes.len() as u64 <= MAX_PACKAGE_BYTES)
+        .and_then(|_| serde_json::from_slice::<JsonObject>(&bytes).ok())
+        .map(|object| object.contains_key("mocha"))
+        .ok_or_else(|| {
+            "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change".to_string()
+        })
+}
+
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Mocha takes the nearest settings file from its folder upwards, without
+/// stopping at the repository, so every parent folder counts. `root` is
+/// canonical.
+fn scan_mocha_settings(
+    root: &Path,
+    has_key: bool,
+    exists: &dyn Fn(&Path) -> std::io::Result<bool>,
+) -> Result<(), String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut unknown: Option<String> = None;
+    'folders: for (depth, dir) in root.ancestors().enumerate() {
+        if depth > MAX_SETTINGS_PARENTS {
+            unknown = Some(format!(
+                "fast scope stopped looking for Mocha settings after {MAX_SETTINGS_PARENTS} parent folders, so it cannot tell which test files would run"
+            ));
+            break;
+        }
+        for name in MOCHA_SETTINGS_NAMES {
+            match exists(&dir.join(name)) {
+                Ok(true) => found.push(settings_file_text(root, dir, name)),
+                Ok(false) => {}
+                Err(_) => {
+                    unknown = Some(format!(
+                        "fast scope could not check {} for Mocha settings, so it cannot tell which test files would run",
+                        folder_text(dir)
+                    ));
+                    break 'folders;
+                }
+            }
+        }
+        if depth == 0 && has_key {
+            found.push("package.json (mocha key)".to_string());
+        }
+    }
+    if !found.is_empty() {
+        return Err(format!(
+            "the project has Mocha settings ({}), which can add test files to, drop test files from or change the result of a run, so fast scope cannot tell which test files would run",
+            found.join(", ")
+        ));
+    }
+    unknown.map_or(Ok(()), Err)
+}
+
+/// Every fact about the project that a Mocha run depends on, checked when the
+/// step is planned and again right before it starts. Returns the canonical root.
+pub(crate) fn mocha_project_gate(
+    root: &Path,
+    launch: &Path,
+    options: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    let root = dunce::canonicalize(root).map_err(|_| mocha_not_installed_text())?;
+    if let Some(text) = launch_folder_text(MOCHA.display, &root, launch) {
+        return Err(text);
+    }
+    read_mocha_install(&root)?;
+    scan_mocha_settings(&root, has_mocha_key(&root)?, &entry_exists)?;
+    let blank = |text: &std::ffi::OsStr| text.to_str().is_some_and(|text| text.trim().is_empty());
+    if options.is_some_and(|text| !blank(text)) {
+        return Err("MOCHA_OPTIONS is set in the environment, which Mocha reads as extra options on top of the command line, so fast scope cannot tell what the run would do".to_string());
+    }
+    Ok(root)
+}
+
+/// Names the two folders when `launch` is not the canonical `root`.
+fn launch_folder_text(display: &str, root: &Path, launch: &Path) -> Option<String> {
     let root_text = root.display().to_string();
     if launch.as_os_str().is_empty() {
         return Some(format!(
-            "ledgerful verify is running from <unknown folder>, not from the repository root {root_text}; fast scope starts Vitest in the folder it was launched from, so it plans Vitest only when launched from the repository root (run it from {root_text})"
+            "ledgerful verify is running from <unknown folder>, not from the repository root {root_text}; fast scope starts {display} in the folder it was launched from, so it plans {display} only when launched from the repository root (run it from {root_text})"
         ));
     }
     let canonical_launch = dunce::canonicalize(launch);
@@ -1791,7 +2100,7 @@ pub(crate) fn launch_folder_text(root: &Path, launch: &Path) -> Option<String> {
         Err(_) => launch.display().to_string(),
     };
     Some(format!(
-        "ledgerful verify is running from {cwd_text}, not from the repository root {root_text}; fast scope starts Vitest in the folder it was launched from, so it plans Vitest only when launched from the repository root (run it from {root_text})"
+        "ledgerful verify is running from {cwd_text}, not from the repository root {root_text}; fast scope starts {display} in the folder it was launched from, so it plans {display} only when launched from the repository root (run it from {root_text})"
     ))
 }
 
@@ -1827,17 +2136,22 @@ fn escape_control(text: &str) -> String {
     escaped
 }
 
+/// A folder as refusals print it, without a slash at the end.
+fn folder_text(dir: &Path) -> String {
+    let text = dunce::canonicalize(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    escape_control(text.trim_end_matches('/'))
+}
+
 fn settings_file_text(root: &Path, dir: &Path, name: &str) -> String {
     let is_root = dir == root || dunce::canonicalize(dir).is_ok_and(|path| path.as_path() == root);
     if is_root {
         name.to_string()
     } else {
-        let folder_text = dunce::canonicalize(dir)
-            .unwrap_or_else(|_| dir.to_path_buf())
-            .display()
-            .to_string()
-            .replace('\\', "/");
-        format!("{}/{}", escape_control(&folder_text), name)
+        format!("{}/{name}", folder_text(dir))
     }
 }
 
@@ -1901,7 +2215,7 @@ pub(crate) fn vitest_project_gate(
         Ok(path) => path,
         Err(_) => return Err(vitest_not_installed_text()),
     };
-    if let Some(text) = launch_folder_text(&canonical_root, launch) {
+    if let Some(text) = launch_folder_text(VITEST.display, &canonical_root, launch) {
         return Err(text);
     }
     let release = read_vitest_install(&canonical_root)?;
@@ -1914,18 +2228,21 @@ pub(crate) fn recheck_before_spawn(
     root: &Path,
     launch: &Path,
 ) -> Result<(), String> {
-    if !std::ptr::eq(step.kind, &VITEST) {
-        return Ok(());
-    }
     let display = step.kind.display;
     let refuse = |text: String| {
         format!("refusing to start {display}: the project changed after planning, {text}")
     };
+    if std::ptr::eq(step.kind, &MOCHA) {
+        let options = std::env::var_os("MOCHA_OPTIONS");
+        return mocha_project_gate(root, launch, options.as_deref())
+            .map(|_| ())
+            .map_err(refuse);
+    }
     let canonical_root = match dunce::canonicalize(root) {
         Ok(path) => path,
         Err(_) => return Err(refuse(vitest_not_installed_text())),
     };
-    if let Some(text) = launch_folder_text(&canonical_root, launch) {
+    if let Some(text) = launch_folder_text(VITEST.display, &canonical_root, launch) {
         return Err(refuse(text));
     }
     let installed = match read_vitest_install(&canonical_root) {
@@ -3146,182 +3463,6 @@ mod tests {
         assert!(!applies(false, VerifyScope::Fast, Some(&refused)));
     }
 
-    mod mocha_min_shaped {
-        use super::super::*;
-
-        const CLEAR: &str = "\u{1b}[2J\u{1b}[1;3H";
-
-        fn recognise_mocha(args: &[String]) -> RunnerRecognition {
-            if args.first().map(String::as_str) == Some("node_modules/mocha/bin/mocha.js") {
-                RunnerRecognition::Runner(RunnerStep {
-                    kind: &MOCHA_TEST_KIND,
-                    source: EvidenceSource::CapturedStdout,
-                    expected_version: "test",
-                })
-            } else {
-                RunnerRecognition::Unrelated
-            }
-        }
-
-        fn line_count(line: &str, word: &str) -> Option<u64> {
-            let trimmed = line.strip_prefix("  ")?;
-            let mut parts = trimmed.split_whitespace();
-            let count = parts.next()?.parse::<u64>().ok()?;
-            if parts.next()? != word {
-                return None;
-            }
-            Some(count)
-        }
-
-        fn parse_mocha(evidence: &RunnerEvidence<'_>) -> Result<TestCounts, ParseFault> {
-            match evidence {
-                RunnerEvidence::Stdout(text) => {
-                    let text: &str = text;
-                    let body = match text.rsplit_once(CLEAR) {
-                        Some((_, after)) => after,
-                        None => text,
-                    };
-                    let mut passing = Vec::new();
-                    let mut failing = None;
-                    let mut pending = None;
-                    for line in body.lines() {
-                        if let Some(count) = line_count(line, "passing") {
-                            passing.push(count);
-                        } else if let Some(count) = line_count(line, "failing") {
-                            if failing.is_some() {
-                                return Err(ParseFault::Unreadable);
-                            }
-                            failing = Some(count);
-                        } else if let Some(count) = line_count(line, "pending") {
-                            if pending.is_some() {
-                                return Err(ParseFault::Unreadable);
-                            }
-                            pending = Some(count);
-                        }
-                    }
-                    if passing.is_empty() {
-                        return Err(ParseFault::Unreadable);
-                    }
-                    if passing.len() > 1 {
-                        return Err(ParseFault::Ambiguous);
-                    }
-                    Ok(TestCounts {
-                        passed: passing[0],
-                        failed: failing.unwrap_or(0),
-                        pending: pending.unwrap_or(0),
-                        todo: 0,
-                    })
-                }
-                RunnerEvidence::ReportJson { .. } => Err(ParseFault::Unreadable),
-            }
-        }
-
-        pub(super) static MOCHA_TEST_KIND: RunnerKind = RunnerKind {
-            display: "Mocha",
-            recognise: recognise_mocha,
-            parse: parse_mocha,
-            reporter_source: None,
-        };
-    }
-
-    #[test]
-    fn runner_evidence_mocha_min_shaped_runner_plugs_into_the_layers() {
-        let tmp = tempfile::tempdir().unwrap();
-        let step = RunnerStep {
-            kind: &mocha_min_shaped::MOCHA_TEST_KIND,
-            source: EvidenceSource::CapturedStdout,
-            expected_version: "test",
-        };
-        let success = format!(
-            "load text {}  one\n\n  2 passing (5ms)\n  1 pending\n",
-            "\u{1b}[2J\u{1b}[1;3H"
-        );
-        let mut result = result_with(0, "old\n");
-        result.stdout = success;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        let observation = finish_step(&step, &invocation, &mut result).unwrap();
-        assert_eq!(
-            observation.counts,
-            TestCounts {
-                passed: 2,
-                failed: 0,
-                pending: 1,
-                todo: 0
-            }
-        );
-        assert_eq!(
-            observation.clause(),
-            "2 tests ran, as the runner reported; a quick check can miss affected tests."
-        );
-        assert_eq!(result.exit_code, 0);
-        drop(invocation);
-
-        let zero = format!("load text {}  0 passing (0ms)\n", "\u{1b}[2J\u{1b}[1;3H");
-        let mut result = result_with(0, "old\n");
-        result.stdout = zero;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        assert!(finish_step(&step, &invocation, &mut result).is_none());
-        assert_eq!(result.exit_code, VERIFY_STEP_NO_TESTS_EXIT_CODE);
-        assert!(
-            result.stderr.starts_with(
-                "Could not verify: Mocha ran no tests for this step (report: 0 passed, 0 failed, 0 skipped, 0 todo). The step cannot be counted as a pass."
-            ),
-            "{}",
-            result.stderr
-        );
-        drop(invocation);
-
-        let missing_line = format!("load text {}  one\n", "\u{1b}[2J\u{1b}[1;3H");
-        let mut result = result_with(0, "old\n");
-        result.stdout = missing_line;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        assert!(finish_step(&step, &invocation, &mut result).is_none());
-        assert_eq!(result.exit_code, VERIFY_STEP_NO_TESTS_EXIT_CODE);
-        assert!(
-            result.stderr.starts_with(
-                "Could not verify: Mocha's test summary could not be read. The step cannot be counted as a pass."
-            ),
-            "{}",
-            result.stderr
-        );
-        drop(invocation);
-
-        let ambiguous = format!(
-            "load text {}  1 passing\n{}  2 passing\n  3 passing\n",
-            "\u{1b}[2J\u{1b}[1;3H", "\u{1b}[2J\u{1b}[1;3H"
-        );
-        let mut result = result_with(0, "old\n");
-        result.stdout = ambiguous;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        assert!(finish_step(&step, &invocation, &mut result).is_none());
-        assert_eq!(result.exit_code, VERIFY_STEP_NO_TESTS_EXIT_CODE);
-        assert!(
-            result.stderr.starts_with(
-                "Could not verify: Mocha's test summary is ambiguous. The step cannot be counted as a pass."
-            ),
-            "{}",
-            result.stderr
-        );
-        drop(invocation);
-
-        let mut result = result_with(0, "old\n");
-        result.stdout = format!("load text {}  2 passing (5ms)\n", "\u{1b}[2J\u{1b}[1;3H");
-        result.truncated = true;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        assert!(finish_step(&step, &invocation, &mut result).is_none());
-        assert_eq!(result.exit_code, VERIFY_STEP_NO_TESTS_EXIT_CODE);
-        assert!(
-            result.stderr.starts_with(
-                "Could not verify: Mocha's output was cut before its test summary. The step cannot be counted as a pass."
-            ),
-            "{}",
-            result.stderr
-        );
-        drop(invocation);
-        assert_eq!(RUNNER_KINDS.len(), 1);
-        assert!(std::ptr::eq(RUNNER_KINDS[0], &VITEST));
-    }
-
     #[test]
     fn runner_evidence_invocation_dir_is_exclusive_and_contained() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4026,12 +4167,9 @@ mod tests {
             let kept = preflight_runner_steps(&[(command, program, args.as_slice())]).unwrap();
             assert!(kept[0].is_none(), "{program} {command}");
         }
-        assert_eq!(parse_vitest_version("5.1.2"), Some((5, 1, 2)));
-        assert_eq!(parse_vitest_version("4.1.12"), Some((4, 1, 12)));
-        assert_eq!(
-            parse_vitest_version("999999999.0.0"),
-            Some((999999999, 0, 0))
-        );
+        assert_eq!(parse_version("5.1.2"), Some((5, 1, 2)));
+        assert_eq!(parse_version("4.1.12"), Some((4, 1, 12)));
+        assert_eq!(parse_version("999999999.0.0"), Some((999999999, 0, 0)));
         for bad in [
             "1000000000.0.0",
             "5.1",
@@ -4043,7 +4181,7 @@ mod tests {
             " 5.1.2",
             "",
         ] {
-            assert_eq!(parse_vitest_version(bad), None, "{bad}");
+            assert_eq!(parse_version(bad), None, "{bad}");
         }
         {
             let tmp = tempfile::tempdir().unwrap();
@@ -4338,6 +4476,8 @@ mod tests {
             assert_eq!(step.source, EvidenceSource::CapturedStdout, "{files}");
             assert!(step.kind.reporter_source.is_none(), "{files}");
         }
+        let kinds: Vec<&str> = RUNNER_KINDS.iter().map(|kind| kind.display).collect();
+        assert_eq!(kinds, ["Vitest", "Mocha"]);
         let flags = "--forbid-only --fail-zero --no-watch --no-dry-run --no-delay --no-invert --reporter=min";
         let entry = "node_modules/mocha/bin/mocha.js";
         let malformed = [
@@ -4727,5 +4867,34 @@ mod tests {
                 root = root.display()
             ))
         );
+    }
+
+    #[test]
+    fn runner_evidence_mocha_settings_scan_stops_when_a_folder_cannot_be_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("up").join("repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = dunce::canonicalize(&folder).unwrap();
+        let parent = root.parent().unwrap().to_path_buf();
+        let shown = parent.display().to_string().replace('\\', "/");
+        let denied = |path: &Path| {
+            if path.parent() == Some(parent.as_path()) {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                entry_exists(path)
+            }
+        };
+        assert_eq!(
+            scan_mocha_settings(&root, false, &denied),
+            Err(format!(
+                "fast scope could not check {shown} for Mocha settings, so it cannot tell which test files would run"
+            ))
+        );
+        // Settings that were found are named, whatever else is unknown.
+        assert_eq!(
+            scan_mocha_settings(&root, true, &denied),
+            Err("the project has Mocha settings (package.json (mocha key)), which can add test files to, drop test files from or change the result of a run, so fast scope cannot tell which test files would run".to_string())
+        );
+        assert_eq!(scan_mocha_settings(&root, false, &entry_exists), Ok(()));
     }
 }

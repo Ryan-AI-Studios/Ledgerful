@@ -2830,7 +2830,7 @@ fn cli_verify_node_live_zero_step_cases() {
 
 const NODE_CLI_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
-const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change";
+const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change";
 
 #[test]
 fn cli_verify_node_fast_sibling_test_dry_run_plans_node_test() {
@@ -3907,7 +3907,7 @@ const NODE_FILES: &[(&str, &str)] = &[
     ("src/a.test.js", "// x\n"),
 ];
 
-const NODE_CLI_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip";
+const NODE_CLI_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip";
 
 /// A committed Node fixture whose `src/a.js` is modified (and `README.md` too
 /// when `with_readme`), plus a directory holding a succeeding `node` interceptor.
