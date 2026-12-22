@@ -194,7 +194,7 @@ mod platform {
             // unsupported checkout path, or with a link or submodule entry, is
             // kept as Git-only evidence without a comparison or index marker.
             let owner = store.observation();
-            // A project config that is a link in either tree was refused above.
+            // A tree whose project config is a link never gets here.
             let (_, _, config) = baseline_discovery::read_project_config(
                 &owner.root,
                 &mut owner.io,

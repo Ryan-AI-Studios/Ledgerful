@@ -211,10 +211,12 @@ impl Checkout {
         );
     }
 
+    #[cfg(windows)]
     fn set_core_symlinks(&self, value: &str) {
         self.git(&["config", "core.symlinks", value]);
     }
 
+    #[cfg(windows)]
     fn unset_core_symlinks(&self) {
         let _ = self.git_try(&["config", "--unset", "core.symlinks"]);
     }
@@ -2686,7 +2688,12 @@ fn restricted_reads_keep_history_through_the_daemon__slow() {
         checkout.git(&["read-tree", "--reset", &head]);
         checkout.write_base_sources();
         checkout.write_changed_sources();
-        let (attempt_id, _) = capture_attempt(&checkout);
+        let (attempt_id, report) = capture_attempt(&checkout);
+        assert_no_canary(
+            &["CANARY-0709-TEST14-BAD-LINK"],
+            &report.to_string(),
+            "capture output",
+        );
         pairs.push((label, head, base, attempt_id));
     }
     let before_daemon = checkout.evidence_snapshot();
@@ -2720,11 +2727,22 @@ fn restricted_reads_keep_history_through_the_daemon__slow() {
             foreign.body, ordinary_foreign_body,
             "{label} foreign refusal"
         );
-        assert!(!packet.to_string().contains("bad\\link"));
+        for text in [packet.to_string(), selected_packet.to_string()] {
+            assert_no_canary(
+                &["CANARY-0709-TEST14-BAD-LINK", "bad\\link"],
+                &text,
+                "packet",
+            );
+        }
     }
     drop(daemon);
     assert_eq!(checkout.evidence_snapshot(), before_daemon);
     assert_eq!(checkout.attestations(), seed_attestations);
     assert_eq!(checkout.prepared_rows(), seed_prepared);
+    assert_no_canary(
+        &["CANARY-0709-TEST14-BAD-LINK"],
+        &checkout.db_text(),
+        "database text",
+    );
     checkout.assert_object_absent(&missing_link_oid);
 }
