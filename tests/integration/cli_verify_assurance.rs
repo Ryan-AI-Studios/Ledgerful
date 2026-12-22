@@ -6969,3 +6969,73 @@ fn cli_verify_vitest_report_probe_failed_step_cleanup_is_scoped_and_revalidated(
         );
     }
 }
+
+// ---- 0702: pin today's behaviour before Mocha support ----
+
+#[test]
+fn cli_verify_mocha_pin_explicit_and_full_plans() {
+    let package = "{\"name\":\"fx\",\"scripts\":{\"test\":\"mocha\",\"lint\":\"x\",\"test:ci\":\"x\",\"build\":\"x\"}}\n";
+
+    let repo = wording_repo(&[
+        ("package.json", package),
+        ("src/a.js", "// x\n"),
+        ("test/a.test.js", "// x\n"),
+    ]);
+    let root = repo.path();
+    let _ = spawn_verify(root, &["init"], None);
+    fs::create_dir_all(root.join(".ledgerful")).unwrap();
+    fs::write(
+        root.join(".ledgerful/config.toml"),
+        "[verify]\nmode = \"explicit\"\n\n[[verify.steps]]\ndescription = \"configured\"\ncommand = \"git --version\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/a.js"), "// y\n").unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(steps[0]["command"], "git --version", "{value}");
+    for step in steps {
+        let command = step["command"].as_str().unwrap_or("");
+        assert!(!command.contains("mocha"), "{value}");
+    }
+
+    let repo = wording_repo(&[
+        ("package.json", package),
+        ("src/a.js", "// x\n"),
+        ("test/a.test.js", "// x\n"),
+    ]);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "full", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            "git diff --cached --check",
+            "git diff --check",
+            "npm run build",
+            "npm run lint",
+            "npm run test:ci",
+        ],
+        "{value}"
+    );
+    for command in &commands {
+        assert!(!command.contains("mocha"), "{value}");
+    }
+}

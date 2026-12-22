@@ -14848,3 +14848,225 @@ fn vitest_lookup_names_follow_the_config_name_rule_and_the_search_dirs() {
     let relative = Path::new("relative/folder");
     assert_eq!(settings_search_chains(root, relative, true).len(), 1);
 }
+
+// ---- 0702: pin today's behaviour before Mocha support ----
+
+fn mocha_fixture(
+    package: &str,
+    version: &str,
+    files: &[&str],
+) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(String, String)> = vec![
+        ("package.json".to_string(), package.to_string()),
+        (
+            "node_modules/mocha/package.json".to_string(),
+            format!("{{\"name\":\"mocha\",\"version\":\"{version}\"}}\n"),
+        ),
+        (
+            "node_modules/mocha/bin/mocha.js".to_string(),
+            "throw new Error(\"the real Mocha must not run\");\n".to_string(),
+        ),
+    ];
+    entries.extend(
+        files
+            .iter()
+            .map(|path| ((*path).to_string(), "// x\n".to_string())),
+    );
+    let pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    foreign_fixture(&pairs)
+}
+
+#[test]
+fn mocha_pin_other_test_scripts_stay_refused() {
+    for script in [
+        "mocha --recursive",
+        "mocha test",
+        "mocha 'test/**/*.js'",
+        "npx mocha",
+        "mocha && eslint .",
+        "NODE_ENV=test mocha",
+        "cross-env CI=1 mocha",
+        "mocha --config ci.json",
+        "nyc mocha",
+        "mocha  --exit",
+        "_mocha",
+    ] {
+        let package = format!("{{\"scripts\":{{\"test\":\"{script}\"}}}}");
+        let (_tmp, root) = mocha_fixture(&package, "12.0.3", &["src/a.js", "test/a.test.js"]);
+        let plan = deno_plan(
+            &root,
+            vec![node_change("src/a.js")],
+            &node_script_profile(),
+            false,
+        );
+        assert_node_refused(&plan, NODE_NO_RUNNER, script);
+    }
+}
+
+#[test]
+fn mocha_pin_node_test_classification_not_widened() {
+    let (_tmp_spec, root_spec) = foreign_fixture(&[
+        ("package.json", NODE_PKG_TEST),
+        ("src/a.js", "// x\n"),
+        ("src/a.spec.js", "// x\n"),
+    ]);
+    let plan = node_plan(&root_spec, vec![node_change("src/a.js")]);
+    assert_node_refused(
+        &plan,
+        &node_no_test_trigger("src/a.js"),
+        "only spec beside source",
+    );
+
+    let (_tmp_helper, root_helper) = foreign_fixture(&[
+        ("package.json", NODE_PKG_TEST),
+        ("test/helper.js", "// x\n"),
+    ]);
+    let plan = node_plan(&root_helper, vec![node_change("test/helper.js")]);
+    assert!(!plan.refused, "{plan:?}");
+    assert_eq!(plan.fallback_reason, None, "{plan:?}");
+    assert_eq!(
+        commands(&plan),
+        vec!["node --test test/helper.js"],
+        "{plan:?}"
+    );
+
+    let (_tmp_mirror, root_mirror) = foreign_fixture(&[
+        ("package.json", NODE_PKG_TEST),
+        ("src/a.js", "// x\n"),
+        ("test/a.test.js", "// x\n"),
+    ]);
+    let plan = node_plan(&root_mirror, vec![node_change("src/a.js")]);
+    assert_node_refused(
+        &plan,
+        &node_no_test_trigger("src/a.js"),
+        "only mirrored test",
+    );
+}
+
+#[test]
+fn mocha_pin_full_and_shared_plans() {
+    let package =
+        "{\"scripts\":{\"test\":\"mocha\",\"lint\":\"x\",\"test:ci\":\"x\",\"build\":\"x\"}}\n";
+    let profile = node_profile();
+    let want = [
+        "git diff --cached --check",
+        "git diff --check",
+        "npm run build",
+        "npm run lint",
+        "npm run test:ci",
+    ];
+
+    let (_tmp_a, root_a) = mocha_fixture(package, "12.0.3", &["src/a.js"]);
+    let plan = deno_plan(&root_a, vec![node_change("src/a.js")], &profile, true);
+    assert!(!plan.refused, "{plan:?}");
+    assert_eq!(node_sorted_commands(&plan), want, "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.contains("mocha"), "{command}");
+        assert_ne!(command, "npm run test", "{plan:?}");
+    }
+
+    let (_tmp_b, root_b) = mocha_fixture(
+        package,
+        "12.0.3",
+        &["src/a.js", "package-lock.json", "yarn.lock"],
+    );
+    let detected = crate::platform::repository::detect_repository(root_b.as_std_path());
+    assert_eq!(
+        detected.node.as_ref().map(|node| &node.package_manager),
+        Some(&crate::platform::repository::NodePackageManager::Ambiguous),
+        "(b): {detected:?}"
+    );
+    let full = py_full_plan(
+        &root_b,
+        &detected,
+        &Rules::default(),
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&full), PY_FULL_G2.to_vec(), "(b): {full:?}");
+
+    let (_tmp_c, root_c) = mocha_fixture(
+        package,
+        "12.0.3",
+        &["src/config/settings.js", "src/config/settings.test.js"],
+    );
+    let plan = deno_plan(
+        &root_c,
+        deno_changes(&["src/config/settings.js"]),
+        &profile,
+        false,
+    );
+    assert!(!plan.refused, "{plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched")),
+        "{plan:?}"
+    );
+    let full = py_full_plan(
+        &root_c,
+        &profile,
+        &Rules::default(),
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), commands(&full), "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.contains("mocha"), "{command}");
+    }
+}
+
+#[test]
+fn mocha_pin_documents_and_foreign_markers() {
+    let package = "{\"scripts\":{\"test\":\"mocha\"}}\n";
+    let docs = ["README.md", "CHANGELOG.md", "docs/guide.md"];
+    let (_tmp_plain, root_plain) = foreign_fixture(&[
+        ("package.json", package),
+        ("README.md", "// x\n"),
+        ("CHANGELOG.md", "// x\n"),
+        ("docs/guide.md", "// x\n"),
+    ]);
+    let (_tmp_installed, root_installed) = mocha_fixture(
+        package,
+        "12.0.3",
+        &["README.md", "CHANGELOG.md", "docs/guide.md"],
+    );
+    let profile = node_script_profile();
+    for (label, root) in [
+        ("without install", root_plain.as_path()),
+        ("with install", root_installed.as_path()),
+    ] {
+        for path in docs {
+            let plan = deno_plan(root, deno_changes(&[path]), &profile, false);
+            assert!(!plan.refused, "{label} {path}: {plan:?}");
+            assert!(plan.steps.is_empty(), "{label} {path}: {plan:?}");
+            assert_eq!(plan.fallback_reason, None, "{label} {path}: {plan:?}");
+        }
+    }
+
+    let (_tmp_marker, root_marker) =
+        mocha_fixture(package, "12.0.3", &["src/a.js", "test/a.test.js"]);
+    std::fs::write(
+        root_marker.join("pyproject.toml"),
+        "[project]\nname = \"fx\"\n",
+    )
+    .expect("pyproject.toml");
+    let detected = crate::platform::repository::detect_repository(root_marker.as_std_path());
+    let refused = deno_plan(&root_marker, deno_changes(&["src/a.js"]), &detected, false);
+    assert!(refused.refused, "{refused:?}");
+    assert!(refused.steps.is_empty(), "{refused:?}");
+    assert_eq!(
+        refused.fallback_reason.as_deref(),
+        Some(NO_PLANNER_REFUSED),
+        "{refused:?}"
+    );
+    let allowed = deno_plan(&root_marker, deno_changes(&["src/a.js"]), &detected, true);
+    assert!(!allowed.refused, "{allowed:?}");
+    assert_eq!(
+        allowed.fallback_reason.as_deref(),
+        Some(NO_PLANNER_FULL),
+        "{allowed:?}"
+    );
+}
