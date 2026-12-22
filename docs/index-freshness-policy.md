@@ -126,7 +126,7 @@ the Full `--check` byte walk. Mapping/route/embeddings lag cannot flip
 `unavailable` does not fail `--strict`. Embeddings `stale` refreshes with
 `ledgerful index --semantic`.
 `symbols.reason` agrees with copied files status (match vs drifted). Empty
-mapping/route rows stay `available` and claim “up to date with index head”
+mapping/route rows stay `available` (`mapping` unless links are missing, see above) and claim “up to date with index head”
 only when both heads are present and equal. Empty embeddings stay
 `available` with reason `0 snippet_embedding rows`.
 

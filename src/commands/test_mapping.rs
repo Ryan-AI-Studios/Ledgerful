@@ -264,7 +264,7 @@ fn mapped_test_json(mapped: &MappedTest, runner_nextest: bool) -> serde_json::Va
     })
 }
 
-fn no_tests_message(display: &str, links_missing: bool) -> String {
+pub(crate) fn no_tests_message(display: &str, links_missing: bool) -> String {
     if links_missing {
         return format!(
             "'{display}' is indexed, but its links to tests may be missing. Run `ledgerful index --incremental` to build them."

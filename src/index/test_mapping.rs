@@ -1,5 +1,5 @@
 use crate::index::call_graph::call_graph_generation;
-use crate::index::content_cache::load_source_content;
+use crate::index::content_cache::load_indexed_source;
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,8 @@ struct IndexedFunction {
     path: String,
     language: Option<String>,
     metadata: Option<String>,
+    /// Of the whole file.
+    content_hash: Option<String>,
 }
 
 impl IndexedFunction {
@@ -90,7 +92,8 @@ impl<'a> TestMapper<'a> {
         // 1. Query all function symbols (test-set SELECT includes metadata).
         let mut test_stmt = conn
             .prepare(
-                "SELECT ps.id, ps.symbol_name, ps.file_id, pf.file_path, pf.language, ps.metadata
+                "SELECT ps.id, ps.symbol_name, ps.file_id, pf.file_path, pf.language, ps.metadata,
+                        pf.content_hash
                  FROM project_symbols ps
                  JOIN project_files pf ON ps.file_id = pf.id
                  WHERE ps.symbol_kind = 'Function'
@@ -107,6 +110,7 @@ impl<'a> TestMapper<'a> {
                     path: row.get(3)?,
                     language: row.get(4)?,
                     metadata: row.get(5)?,
+                    content_hash: row.get(6)?,
                 })
             })
             .into_diagnostic()?
@@ -182,8 +186,15 @@ impl<'a> TestMapper<'a> {
             let content = match content_by_path.entry(key) {
                 std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let loaded =
-                        load_source_content(self.content_cache, &test.path, &self.repo_path).ok();
+                    // Another writer may have indexed a newer version than the
+                    // cached one, also between two attempts.
+                    let loaded = load_indexed_source(
+                        self.content_cache,
+                        &test.path,
+                        test.content_hash.as_deref(),
+                        &self.repo_path,
+                    )
+                    .ok();
                     e.insert(loaded).clone()
                 }
             };

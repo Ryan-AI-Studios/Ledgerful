@@ -332,7 +332,8 @@ fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
     }
 }
 
-/// 0719: `dead-code --auto-index` builds missing links itself.
+/// 0719: `dead-code --auto-index` builds missing links itself, and the quick
+/// check with `--auto-index` fills an empty table.
 #[test]
 #[allow(non_snake_case)]
 fn dead_code_auto_index_builds_missing_links_to_tests__slow() {
@@ -352,4 +353,19 @@ fn dead_code_auto_index_builds_missing_links_to_tests__slow() {
         .query_row("SELECT COUNT(*) FROM test_mapping", [], |row| row.get(0))
         .unwrap();
     assert!(links > 0);
+
+    // Release 0.2.25 could leave an empty table without the mark.
+    database(root)
+        .execute("DELETE FROM test_mapping", [])
+        .unwrap();
+    let args = [
+        "verify",
+        "--scope",
+        "fast",
+        "--dry-run",
+        "--json",
+        "--auto-index",
+    ];
+    let plan: serde_json::Value = serde_json::from_str(ledgerful(root, &args).trim()).unwrap();
+    assert_eq!(plan["refused"], false, "{plan}");
 }

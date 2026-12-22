@@ -411,3 +411,28 @@ fn a_build_of_links_that_is_overtaken_starts_over_once() {
         assert_eq!(links_missing(&indexer), !built);
     }
 }
+
+#[test]
+fn links_are_not_built_from_cached_source_that_the_index_no_longer_holds() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.repo.path().join("tests")).expect("tests");
+    let importing = |name: &str| format!("use demo::{name};\n\n#[test]\nfn checks_it() {{}}\n");
+    fixture.write("tests/api.rs", &importing("helper"));
+    // This indexer keeps the source it read.
+    let mut indexer = fixture.indexer();
+    indexer.full_index().expect("full index");
+    fixture.write("tests/api.rs", &importing("caller"));
+    fixture.indexer().incremental_index().expect("other writer");
+
+    indexer.extract_test_mappings().expect("links");
+    let evidence: Vec<String> = indexer
+        .storage()
+        .get_connection()
+        .prepare("SELECT evidence FROM test_mapping WHERE mapping_kind = 'IMPORT'")
+        .expect("query")
+        .query_map([], |row| row.get(0))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("evidence");
+    assert_eq!(evidence, ["import: caller"]);
+}
