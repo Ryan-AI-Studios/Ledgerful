@@ -1550,10 +1550,10 @@ pub(crate) fn should_attempt_mapping_repair(freshness: MappingFreshness, auto_in
 /// Uses `layout.state_dir` for the DB (shared across linked worktrees) and
 /// `layout.root` as the analysis root — never invents `Layout::new(repo_root)`.
 ///
-/// `packet` is retained for call-site symmetry / future delta-scoped repair;
-/// head_hash is **not** written from the packet (trust store_index_metadata).
+/// `packet` only tells whether the links must be built; head_hash is **not**
+/// written from it (trust store_index_metadata).
 fn run_incremental_index_for_changed_files(
-    _packet: &ImpactPacket,
+    packet: &ImpactPacket,
     layout: &crate::state::layout::Layout,
     config: &VerifyConfig,
 ) -> Result<(), String> {
@@ -1574,8 +1574,13 @@ fn run_incremental_index_for_changed_files(
     indexer
         .incremental_index()
         .map_err(|e| format!("incremental index failed: {e}"))?;
-    // Indexing a file again deletes its links to tests (0719).
-    if crate::index::test_links::are_missing(indexer.storage().get_connection()) {
+    // Indexing a file again deletes its links to tests (0719). An older release
+    // left no note of that, so an empty table is built too.
+    let conn = indexer.storage().get_connection();
+    if matches!(
+        classify_test_mapping_freshness(conn, packet),
+        MappingFreshness::LinksMissing | MappingFreshness::Empty
+    ) {
         indexer
             .extract_test_mappings()
             .map_err(|e| format!("links to tests could not be built: {e}"))?;

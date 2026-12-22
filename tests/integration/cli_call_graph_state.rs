@@ -251,6 +251,17 @@ fn planned_tests(root: &Path) -> String {
         .to_string()
 }
 
+/// The `mapping` row that `tests --json` reports.
+fn mapping_freshness(root: &Path) -> serde_json::Value {
+    let out = ledgerful(root, &["tests", "src/util.rs", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let rows = report["freshness"].as_array().unwrap();
+    rows.iter()
+        .find(|row| row["id"] == "mapping")
+        .unwrap()
+        .clone()
+}
+
 /// 0719: a commit deletes the links of the committed file to its tests. The
 /// quick check builds them again, also when other files kept theirs, and until
 /// then the reports say that links may be missing.
@@ -292,6 +303,13 @@ fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
             packet["nextActions"].to_string().contains(COMMAND),
             "{packet}"
         );
+        let row = mapping_freshness(root);
+        assert_eq!(row["status"], "stale", "{row}");
+        let dead_code = ledgerful(root, &["dead-code", "--json"]);
+        assert!(dead_code.contains("testLinksMissing"), "{dead_code}");
+        let (stdout, stderr, code) = run_cli_isolated(root, &["dead-code", "--prune"]);
+        assert_ne!(code, 0, "stdout={stdout} stderr={stderr}");
+        assert!(stderr.contains("refused"), "{stderr}");
 
         if other_file_keeps_links {
             write(root, "src/other.rs", "pub fn caller() {}\n");
@@ -304,6 +322,10 @@ fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
             "{tests}"
         );
         assert_eq!(metadata(root, "test_links_missing"), None);
+        let row = mapping_freshness(root);
+        assert_eq!(row["status"], "available", "{row}");
+        let dead_code = ledgerful(root, &["dead-code", "--json"]);
+        assert!(!dead_code.contains("testLinksMissing"), "{dead_code}");
         let packet = change_context(root);
         assert!(
             !packet["testCoverage"]["notes"].to_string().contains(LINKS),

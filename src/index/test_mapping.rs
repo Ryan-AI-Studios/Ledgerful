@@ -77,7 +77,7 @@ impl<'a> TestMapper<'a> {
                 return Ok(stats);
             }
         }
-        warn!("The index changed while the links to tests were built; the old links stay.");
+        warn!(target: "cli_summary", "The index changed while the links to tests were built; the old links stay.");
         Ok(TestMappingStats::default())
     }
 
