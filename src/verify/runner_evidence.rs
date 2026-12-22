@@ -1030,6 +1030,10 @@ pub(crate) enum ParseFault {
     Unreadable,
     FailedSuites(u64),
     NotSuccessful,
+    Unaccounted {
+        total: u64,
+        counted: u64,
+    },
     #[cfg(test)]
     Ambiguous,
 }
@@ -1045,6 +1049,12 @@ pub(crate) struct TestCounts {
 impl TestCounts {
     pub(crate) fn executed(&self) -> u64 {
         self.passed.saturating_add(self.failed)
+    }
+
+    fn total(&self) -> u64 {
+        self.executed()
+            .saturating_add(self.pending)
+            .saturating_add(self.todo)
     }
 }
 
@@ -1072,11 +1082,7 @@ pub(crate) fn counts_from_object(
         .get("testResults")
         .and_then(serde_json::Value::as_array)
         .ok_or(ParseFault::Unreadable)?;
-    let total = counts
-        .passed
-        .saturating_add(counts.failed)
-        .saturating_add(counts.pending)
-        .saturating_add(counts.todo);
+    let total = counts.total();
     if total > 0 && results.is_empty() {
         return Err(ParseFault::Unreadable);
     }
@@ -1095,7 +1101,8 @@ pub(crate) fn counts_from_object(
 }
 
 /// Vitest's own verdict must agree with its exit code. A file that fails to
-/// load, or a failing `beforeAll`, is a failed suite with no failed test.
+/// load, or a failing `beforeAll`, is a failed suite with no failed test. A
+/// test that never got a result is counted only in the total.
 fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| ParseFault::Unreadable)?;
@@ -1117,6 +1124,10 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
         .get("success")
         .and_then(serde_json::Value::as_bool)
         .ok_or(ParseFault::Unreadable)?;
+    let total = object
+        .get("numTotalTests")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(ParseFault::Unreadable)?;
     // `judge` words failed tests and a run without tests; Vitest also writes
     // `success: false` when it found no test file.
     if counts.failed == 0 {
@@ -1125,6 +1136,12 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
         }
         if !success && counts.executed() > 0 {
             return Err(ParseFault::NotSuccessful);
+        }
+        if total != counts.total() {
+            return Err(ParseFault::Unaccounted {
+                total,
+                counted: counts.total(),
+            });
         }
     }
     Ok(counts)
@@ -1282,6 +1299,9 @@ fn reason_for_fault(step: &RunnerStep, invocation: &ReportInvocation, fault: Par
                 ),
                 ParseFault::NotSuccessful => format!(
                     "{display}'s test report says the run did not succeed although {display} exited 0"
+                ),
+                ParseFault::Unaccounted { total, counted } => format!(
+                    "{display}'s test report lists {total} test(s) in total but {counted} by result"
                 ),
                 #[cfg(test)]
                 ParseFault::Ambiguous => format!("{display}'s test summary is ambiguous"),
@@ -1762,7 +1782,10 @@ mod tests {
         todo: u64,
         results: &str,
     ) -> String {
-        let total = passed.saturating_add(failed).saturating_add(pending);
+        let total = passed
+            .saturating_add(failed)
+            .saturating_add(pending)
+            .saturating_add(todo);
         format!(
             "{{\"numTotalTestSuites\":1,\"numPassedTestSuites\":1,\"numFailedTestSuites\":0,\"numPendingTestSuites\":0,\"numTotalTests\":{total},\"numPassedTests\":{passed},\"numFailedTests\":{failed},\"numPendingTests\":{pending},\"numTodoTests\":{todo},\"success\":true,\"testResults\":{results}}}"
         )
@@ -2247,6 +2270,16 @@ mod tests {
             parse(unsuccessful(report_json(3, 0, 0, 0))),
             Err(ParseFault::NotSuccessful)
         );
+        // Three passed, one skipped, one to do: five tests, no more, no fewer.
+        assert!(parse(report_json(3, 0, 1, 1)).is_ok());
+        for total in [0, 4, 6] {
+            let body = report_json(3, 0, 1, 1)
+                .replace("\"numTotalTests\":5", &format!("\"numTotalTests\":{total}"));
+            assert_eq!(
+                parse(body),
+                Err(ParseFault::Unaccounted { total, counted: 5 })
+            );
+        }
         // Vitest reports a run that found no test file this way.
         let empty = parse(unsuccessful(report_json(0, 0, 0, 0))).unwrap();
         assert_eq!(empty.executed(), 0);
@@ -2254,6 +2287,7 @@ mod tests {
         let failed = parse(unsuccessful(suites(report_json(2, 1, 0, 0), 1))).unwrap();
         assert_eq!(failed.failed, 1);
         for (from, to) in [
+            ("\"numTotalTests\":3,", ""),
             ("\"numFailedTestSuites\":0,", ""),
             ("\"numFailedTestSuites\":0", "\"numFailedTestSuites\":\"0\""),
             ("\"success\":true,", ""),

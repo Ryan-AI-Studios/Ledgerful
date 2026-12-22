@@ -5686,7 +5686,7 @@ fn report_json(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
     };
     format!(
         "{{\"numTotalTestSuites\":1,\"numPassedTestSuites\":1,\"numFailedTestSuites\":0,\"numPendingTestSuites\":0,\"numTotalTests\":{},\"numPassedTests\":{passed},\"numFailedTests\":{failed},\"numPendingTests\":{pending},\"numTodoTests\":{todo},\"startTime\":1000,\"success\":true,\"testResults\":{files}}}",
-        passed + failed + pending
+        passed + failed + pending + todo
     )
 }
 
@@ -6007,6 +6007,15 @@ fn cli_verify_vitest_report_probe_stops_when_no_test_ran_table() {
         &out,
         &[
             "Could not verify: Vitest's test report lists 1 failed test file(s) or suite(s) although Vitest exited 0. The step cannot be counted as a pass.",
+        ],
+    );
+    let unaccounted = report_json(3, 0, 0, 0).replace("\"numTotalTests\":3", "\"numTotalTests\":4");
+    let out = run_row(Some(&unaccounted), Some(&good), &[]);
+    stop(
+        "unaccounted",
+        &out,
+        &[
+            "Could not verify: Vitest's test report lists 4 test(s) in total but 3 by result. The step cannot be counted as a pass.",
         ],
     );
     let out = run_row(Some(&positive), Some(&good), &["--json"]);

@@ -1234,7 +1234,7 @@ exit 0
         } else {
             "[{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[],\"message\":\"\"}]"
         };
-        let total = passed.saturating_add(failed).saturating_add(pending);
+        let total = passed + failed + pending + todo;
         format!(
             "{{\"numTotalTestSuites\":1,\"numPassedTestSuites\":1,\"numFailedTestSuites\":0,\"numPendingTestSuites\":0,\"numTotalTests\":{total},\"numPassedTests\":{passed},\"numFailedTests\":{failed},\"numPendingTests\":{pending},\"numTodoTests\":{todo},\"success\":true,\"testResults\":{files}}}"
         )
