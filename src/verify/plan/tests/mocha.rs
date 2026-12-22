@@ -1388,18 +1388,52 @@ fn mocha_fast_refuses_a_mirror_folder_it_cannot_list() {
     let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &files);
     let mirror = root.join("test");
     let set = |mode| fs::set_permissions(&mirror, fs::Permissions::from_mode(mode)).unwrap();
-    set(0o111);
-    let locked = fs::read_dir(&mirror).is_err();
-    let result = mocha_at_root(&root, vec![node_change("src/a.js")]);
-    set(0o755);
-    // The superuser can list it anyway.
-    if locked {
-        assert_mocha_err(
-            result,
-            "matching test folder(s) that could not be listed: ./test",
-            "unreadable mirror",
+    for mode in [0o111, 0o000] {
+        set(mode);
+        let locked = fs::read_dir(&mirror).is_err();
+        let result = mocha_at_root(&root, vec![node_change("src/a.js")]);
+        set(0o755);
+        // The superuser can list it anyway.
+        if locked {
+            assert_mocha_err(
+                result,
+                "matching test folder(s) that could not be listed: ./test",
+                &format!("unreadable mirror, mode {mode:o}"),
+            );
+        }
+    }
+}
+
+/// After a rename that only changes letter case, Git reports the old spelling.
+#[cfg(windows)]
+#[test]
+fn mocha_fast_selects_a_file_with_an_old_spelling_once() {
+    for changed in ["test/A.test.js", "Test/a.test.js"] {
+        let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &["src/a.js", "test/a.test.js"]);
+        assert_mocha_step(
+            mocha_at_root(&root, vec![node_change("src/a.js"), node_change(changed)]),
+            &["test/a.test.js"],
+            &mocha_changed_description(1),
+            changed,
         );
     }
+}
+
+/// Where letter case counts, the old spelling is a deleted file.
+#[cfg(target_os = "linux")]
+#[test]
+fn mocha_fast_keeps_files_that_differ_in_case_apart() {
+    let files = ["src/a.js", "test/a.test.js", "test/A.test.js"];
+    let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &files);
+    assert_mocha_step(
+        mocha_at_root(
+            &root,
+            vec![node_change("src/a.js"), node_change("test/A.test.js")],
+        ),
+        &["test/A.test.js", "test/a.test.js"],
+        &mocha_found_description(2, 1),
+        "two files",
+    );
 }
 
 #[cfg(windows)]
