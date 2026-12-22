@@ -439,6 +439,33 @@ fn hook_draft_slow_local_never_cascades() {
     assert_commit_message_fallback(&repo, &out, &all);
 }
 
+/// 0717: a model that misses the budget twice is not asked a third time.
+#[test]
+fn hook_draft_pauses_after_two_timeouts__slow() {
+    let local = ConnProbe::hold();
+    let repo = hook_repo(&local.url());
+    for subject in ["Rework the first widget", "Rework the second widget"] {
+        let all = combined(&repo.run_hook(subject, &[]));
+        assert!(all.contains(ATTEMPT_LINE), "missing attempt line:\n{all}");
+        let reason = fallback_reason(&all).unwrap_or_default();
+        assert!(reason.contains("timed out"), "{reason:?}:\n{all}");
+    }
+    assert_eq!(local.accepts(), 2);
+
+    let third = "Rework the third widget";
+    let out = repo.run_hook(third, &[]);
+    let all = combined(&out);
+    assert!(out.status.success(), "hook must exit 0:\n{all}");
+    assert_no_attempt_line(&all);
+    assert!(
+        all.contains("[Ledgerful] Local intent draft paused until "),
+        "the pause must be reported:\n{all}"
+    );
+    assert_eq!(local.accepts(), 2, "the model was asked again:\n{all}");
+    assert_eq!(repo.pending_actions(), vec![third.to_string()], "{all}");
+    repo.cloud.assert_untouched(&all);
+}
+
 /// DoD-13 (CONTROL): a well-formed Conventional Commit skips drafting.
 #[test]
 fn hook_draft_skipped_conventional_zero_model_connections() {
