@@ -8,6 +8,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Let `ledgerful verify --scope fast` run an already-installed Mocha 11.0.0 through 12.0.3 on Windows and Linux for projects whose test script is exactly `mocha`, without `pretest` or `posttest` scripts or Mocha settings. It selects changed tests and tests found by name, refuses changes it cannot check, and reports how many tests ran. A quick check can miss affected tests. The automatic full plan still skips the `test` script.
 - Let `ledgerful verify --scope fast` check a Vitest project on Windows: for Vitest 5.1.2 and 4.1.12 it runs `vitest related` on each changed code file (at most 4), declines before running anything when a Vitest or Vite settings file that Vitest looks up by name mentions `mergeReports` or cannot be read as text, has a small Ledgerful reporter record whether Vitest replayed saved results, stops a run that exited 0 with `Could not verify:` when no test actually ran, when a setting hidden in another file made Vitest replay saved results, when type checking or the file-module cache is turned on, or when its JSON report or run receipt is missing, unreadable or contradicts the exit code or itself, and otherwise passes and says how many tests ran and that a quick check can miss some. Vitest was observed by hand on one Windows machine; CI never runs it.
 
 ### Fixed
