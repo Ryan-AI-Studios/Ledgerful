@@ -13,6 +13,9 @@ use crate::impact::temporal::{GixHistoryProvider, TemporalEngine};
 use miette::Result;
 use tracing::{debug, warn};
 
+/// The only honesty note of a blast radius built without any caller data.
+pub(crate) const NO_CALL_GRAPH_NOTE: &str = "structural_edges table empty or missing; blast edges unavailable (index with call-graph analysis)";
+
 pub struct CouplingProvider;
 
 impl EnrichmentProvider for CouplingProvider {
@@ -84,10 +87,7 @@ impl CouplingProvider {
                     depth_requested: context.config.impact.blast_depth.max(1),
                     depth_applied: context.config.impact.blast_depth.max(1),
                     test_hints,
-                    honesty_notes: vec![
-                        "structural_edges table empty or missing; blast edges unavailable (index with call-graph analysis)"
-                            .to_string(),
-                    ],
+                    honesty_notes: vec![NO_CALL_GRAPH_NOTE.to_string()],
                     ..Default::default()
                 };
                 if !blast.is_empty_for_serde() {

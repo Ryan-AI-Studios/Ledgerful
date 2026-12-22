@@ -6,6 +6,7 @@ use crate::config::model::Config;
 use crate::git::RepoSnapshot;
 use crate::git::repo::{get_head_info, open_repo};
 use crate::impact::budget::is_overall_stop;
+use crate::impact::enrichment::coupling::NO_CALL_GRAPH_NOTE;
 use crate::impact::packet::{ImpactPacket, RiskLevel};
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
@@ -120,6 +121,7 @@ pub fn build_change_context(
         &ledger,
         read_set_capped,
         has_file_changes,
+        call_graph_missing(&impact),
         change_hints.as_ref(),
     );
 
@@ -622,6 +624,17 @@ pub(crate) fn summarize_affected_flows(
     report
 }
 
+/// True when impact analysis had changed symbols and no caller data at all, so
+/// an empty blast radius means "unknown", not "nothing is affected".
+pub(crate) fn call_graph_missing(impact: &ImpactPacket) -> bool {
+    impact.blast_radius.as_ref().is_some_and(|blast| {
+        blast
+            .honesty_notes
+            .iter()
+            .any(|note| note == NO_CALL_GRAPH_NOTE)
+    })
+}
+
 pub(crate) fn compose_summary(
     status: &str,
     has_file_changes: bool,
@@ -666,6 +679,9 @@ pub(crate) fn compose_summary(
                 };
                 s.push_str(&clause);
             }
+            if call_graph_missing(impact) {
+                s.push_str(" Callers are unknown: the index has no call graph.");
+            }
             s
         }
         other => other.to_string(),
@@ -678,6 +694,7 @@ pub(crate) fn compose_next_actions(
     ledger: &LedgerSection,
     read_set_capped: bool,
     has_file_changes: bool,
+    call_graph_missing: bool,
     change_hints: Option<&crate::impact::enrichment::change_hints::ChangeHintsReport>,
 ) -> Vec<String> {
     let mut actions = Vec::new();
@@ -694,6 +711,9 @@ pub(crate) fn compose_next_actions(
     }
     if read_set_capped {
         actions.push("ledgerful scan --impact --json".to_string());
+    }
+    if call_graph_missing {
+        actions.push("ledgerful index --analyze-graph".to_string());
     }
     if has_file_changes {
         actions.push("ledgerful verify --scope fast".to_string());
