@@ -177,28 +177,11 @@ fn write_signed_sidecar_for_tx(args: WriteSidecarArgs<'_>) -> Result<()> {
     let related_tickets = related_tickets_value(&args.related, args.entity, args.issue_ref);
 
     // Match commit_change basis: author from git, origin LOCAL, entry_type from category.
-    let author = {
-        let policy = args.config.verify.effective_process_policy();
-        let read = |key: &str| -> Option<String> {
-            crate::git::git_command_with_policy(&policy)
-                .ok()?
-                .args(["config", key])
-                .current_dir(args.layout.root.as_std_path())
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                        if s.is_empty() { None } else { Some(s) }
-                    } else {
-                        None
-                    }
-                })
-        };
-        read("user.name")
-            .or_else(|| read("user.email"))
-            .unwrap_or_else(|| "unknown".to_string())
-    };
+    let author = crate::git::local_read::config_author(
+        args.layout.root.as_std_path(),
+        &args.config.verify.effective_process_policy(),
+    )
+    .unwrap_or_else(|| "unknown".to_string());
     let entry_type = if args.category == Category::Architecture {
         EntryType::Architecture
     } else {
