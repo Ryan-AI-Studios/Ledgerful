@@ -301,6 +301,8 @@ fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
         );
         let row = mapping_freshness(root);
         assert_eq!(row["status"], "stale", "{row}");
+        let report = ledgerful(root, &["tests", "src/util.rs", "--json"]);
+        assert!(!report.contains("no tests currently map"), "{report}");
         let dead_code = ledgerful(root, &["dead-code", "--json"]);
         assert!(dead_code.contains("testLinksMissing"), "{dead_code}");
         let (stdout, stderr, code) = run_cli_isolated(root, &["dead-code", "--prune"]);
@@ -328,4 +330,26 @@ fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
             "{packet}"
         );
     }
+}
+
+/// 0719: `dead-code --auto-index` builds missing links itself.
+#[test]
+#[allow(non_snake_case)]
+fn dead_code_auto_index_builds_missing_links_to_tests__slow() {
+    let tmp = repo_with_commit_hook();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/util")).unwrap();
+    write(root, "src/util/tests.rs", "#[test]\nfn checks_util() {}\n");
+    commit_with_hook(root, "add tests");
+    ledgerful(root, &["index", "--incremental"]);
+    commit_an_edit_and_edit_again(root);
+    assert!(metadata(root, "test_links_missing").is_some());
+
+    let out = ledgerful(root, &["dead-code", "--auto-index", "--json"]);
+    assert!(!out.contains("testLinksMissing"), "{out}");
+    assert_eq!(metadata(root, "test_links_missing"), None);
+    let links: i64 = database(root)
+        .query_row("SELECT COUNT(*) FROM test_mapping", [], |row| row.get(0))
+        .unwrap();
+    assert!(links > 0);
 }
