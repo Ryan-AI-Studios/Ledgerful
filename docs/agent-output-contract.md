@@ -2113,13 +2113,16 @@ from `HEAD`, or with `--base-ref` from the merge base of that ref and `HEAD`.
 Signature deltas and runtime usage deltas compare with the same version.
 
 - `riskReasons` call a symbol `added` or `modified` only when that is shown. A
-  symbol is compared with its leading text: the rest of its first line and the
-  lines directly above it up to a blank line or a line ending in `;`, `{` or `}`
-  (in Python also `:`). Comments and blank lines do not count. A symbol that is
-  the same, also after a move, gets no reason and adds no risk weight.
+  symbol is compared with the text the syntax tree puts in front of it:
+  attributes, decorators, and wrappers such as `export default`,
+  `export const X: T =`, `template <..>` or `const`. A group, a class body or a
+  statement list is never part of it, and of several declarations in one
+  statement only the first takes the front. Comments do not count, and blank
+  lines and trailing blanks count only inside a string. A symbol that is the
+  same, also after a move, gets no reason and adds no risk weight.
 - Each file also gets at most one of these, with the weight of one public symbol:
   `Code outside known symbols changed: {path}` when the lines outside all symbols
-  and their leading text differ (imports, constants, macros, module code); they
+  and what stands in front of them differ (imports, constants, macros, code); they
   are compared as a sorted list, so moving them is no change. Else, when no other
   reason names the file, `Private code changed: {path}` when a symbol that gets
   no reason of its own was edited, added or removed and the file has public
@@ -2143,7 +2146,9 @@ Signature deltas and runtime usage deltas compare with the same version.
 - Not seen: comments that act (`//go:build`, `# type:`), the order of lines
   outside symbols, and indentation outside symbols except in Python. A deleted
   file and a file in a language without symbols get no reason from this
-  comparison. A staged edit that the work tree undoes reads as unchanged.
+  comparison. A staged edit that the work tree undoes reads as unchanged. An
+  inline comment that is added or removed where there was no space can read as a
+  change.
 - `New environment variable dependency: {name}` means the previous version of a
   changed file did not refer to it. Otherwise the reason is
   `Undeclared environment variable in a changed file: {name}`, and on

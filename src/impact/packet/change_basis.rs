@@ -33,7 +33,7 @@ pub struct SymbolComparison {
     pub missing: Vec<Symbol>,
     /// Both versions were read without syntax errors, so `missing` are removals.
     pub removal_proven: bool,
-    /// Code outside all symbols and their leading text differs.
+    /// Code outside all symbols and what stands in front of them differs.
     pub outside_changed: bool,
     /// A symbol that gets no reason of its own was edited, added or removed.
     pub private_changed: bool,

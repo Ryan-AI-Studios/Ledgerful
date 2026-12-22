@@ -123,8 +123,8 @@ fn compare_with_worktree(
     };
 
     let python = change.path.extension().is_some_and(|e| e == "py");
-    let old = Version::new(previous_text, previous, &before.comments, python);
-    let new = Version::new(&current_text, current, &after.comments, python);
+    let old = Version::new(previous_text, previous, &before, python);
+    let new = Version::new(&current_text, current, &after, python);
     let renamed = old_path != change.path.as_path();
     let mut result = compare_symbols(&old, &new, renamed);
     result.outside_changed = old.outside() != new.outside();
@@ -148,23 +148,40 @@ fn compare_with_worktree(
 
 /// One side of the comparison.
 struct Version<'a> {
-    /// The source with comments blanked out, so that offsets still fit.
+    /// The source with every comment byte set to NUL, so that offsets still fit.
     code: String,
     symbols: &'a [Symbol],
     /// The bytes each symbol is compared by. What no span holds is compared by
     /// [`Version::outside`], so no code is left out of both.
     spans: Vec<Option<Range<usize>>>,
+    strings: &'a [Range<usize>],
     python: bool,
 }
 
 impl<'a> Version<'a> {
-    fn new(original: &str, symbols: &'a [Symbol], comments: &[Range<usize>], python: bool) -> Self {
-        let code = blank_out(original, comments);
-        let spans = consumed_spans(original, &code, symbols, python);
+    fn new(
+        original: &str,
+        symbols: &'a [Symbol],
+        facts: &'a languages::SyntaxFacts,
+        python: bool,
+    ) -> Self {
+        let code = blank_out(original, &facts.comments);
+        // The symbol itself and what the syntax tree puts in front of it.
+        let spans = symbols
+            .iter()
+            .map(|sym| {
+                let start = usize::try_from(sym.byte_start?).ok()?;
+                let end = usize::try_from(sym.byte_end?).ok()?;
+                code.get(start..end)?;
+                let front = facts.fronts.get(&(start, end)).copied().unwrap_or(start);
+                Some(front..end)
+            })
+            .collect();
         Self {
             code,
             symbols,
             spans,
+            strings: &facts.strings,
             python,
         }
     }
@@ -173,13 +190,10 @@ impl<'a> Version<'a> {
         let span = self.spans.get(index)?.clone()?;
         let sym = self.symbols.get(index)?;
         Some(Fingerprint {
-            // Also drops the CR of a CRLF work tree.
             text: self
-                .code
-                .get(span)?
-                .lines()
-                .map(str::trim_end)
-                .filter(|line| !line.is_empty())
+                .code_lines(span)
+                .into_iter()
+                .map(|(_, line)| line)
                 .collect::<Vec<_>>()
                 .join("\n")
                 .trim_start()
@@ -195,49 +209,87 @@ impl<'a> Version<'a> {
 
     /// The sorted lines that no symbol span holds, so that moved code compares
     /// as equal.
-    fn outside(&self) -> Vec<&str> {
+    fn outside(&self) -> Vec<String> {
         let mut spans: Vec<&Range<usize>> = self.spans.iter().flatten().collect();
         spans.sort_by_key(|span| span.start);
 
-        let mut gaps: Vec<&str> = Vec::new();
+        let mut gaps = Vec::new();
         let mut at = 0;
         for span in spans {
             if span.start > at {
-                gaps.extend(self.code.get(at..span.start));
+                gaps.push(at..span.start);
             }
             at = at.max(span.end);
         }
-        gaps.extend(self.code.get(at..));
+        gaps.push(at..self.code.len());
 
-        let mut lines: Vec<&str> = gaps
+        let mut lines: Vec<String> = gaps
             .into_iter()
-            .flat_map(str::lines)
-            // Indentation is code in Python.
-            .map(|line| {
-                if self.python {
-                    line.trim_end()
-                } else {
-                    line.trim()
+            .flat_map(|gap| self.code_lines(gap))
+            .filter_map(|(in_string, line)| {
+                if in_string {
+                    return Some(line);
                 }
-            })
-            // A lone terminator stays behind when the value before it is a symbol.
-            .filter(|line| {
-                !line
+                // Indentation is code in Python.
+                let line = if self.python {
+                    line
+                } else {
+                    line.trim_start().to_string()
+                };
+                // A lone terminator stays behind when the value before it is a
+                // symbol.
+                let code = !line
                     .chars()
-                    .all(|c| c.is_whitespace() || c == ';' || c == ',')
+                    .all(|c| c.is_whitespace() || c == ';' || c == ',');
+                code.then_some(line)
             })
             .collect();
         lines.sort_unstable();
         lines
     }
+
+    /// The lines of `range` that count, each with whether it starts inside a
+    /// string. Comments are gone, and blank lines and trailing blanks count only
+    /// inside a string.
+    fn code_lines(&self, range: Range<usize>) -> Vec<(bool, String)> {
+        let mut at = range.start;
+        let mut lines = Vec::new();
+        for piece in self.code.get(range).unwrap_or("").split_inclusive('\n') {
+            let start = at;
+            at += piece.len();
+            let starts_inside = self.in_string(start);
+            let ends_inside = piece.ends_with('\n') && self.in_string(at - 1);
+            // Also drops the CR of a CRLF work tree.
+            let mut line = without_comments(piece.trim_end_matches(['\r', '\n']));
+            if !ends_inside {
+                line.truncate(line.trim_end().len());
+            }
+            if starts_inside || !line.is_empty() {
+                lines.push((starts_inside, line));
+            }
+        }
+        lines
+    }
+
+    fn in_string(&self, at: usize) -> bool {
+        let after = self.strings.partition_point(|s| s.start < at);
+        after
+            .checked_sub(1)
+            .and_then(|i| self.strings.get(i))
+            .is_some_and(|s| at < s.end)
+    }
 }
 
-fn blank_out(content: &str, ranges: &[Range<usize>]) -> String {
+fn blank_out(content: &str, comments: &[Range<usize>]) -> String {
     let mut bytes = content.as_bytes().to_vec();
-    for range in ranges {
+    for range in comments {
         if let Some(part) = bytes.get_mut(range.clone()) {
-            for byte in part.iter_mut().filter(|b| **b != b'\n') {
-                *byte = b' ';
+            let last = part.len().saturating_sub(1);
+            for (index, byte) in part.iter_mut().enumerate() {
+                // Some comment nodes end with the line break.
+                if index != last || *byte != b'\n' {
+                    *byte = 0;
+                }
             }
         }
     }
@@ -245,93 +297,28 @@ fn blank_out(content: &str, ranges: &[Range<usize>]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The range of each symbol, widened by its leading text.
-fn consumed_spans(
-    original: &str,
-    code: &str,
-    symbols: &[Symbol],
-    python: bool,
-) -> Vec<Option<Range<usize>>> {
-    let ranges: Vec<Option<Range<usize>>> = symbols
-        .iter()
-        .map(|sym| {
-            let start = usize::try_from(sym.byte_start?).ok()?;
-            let end = usize::try_from(sym.byte_end?).ok()?;
-            code.get(start..end)?;
-            Some(start..end)
-        })
-        .collect();
-    ranges
-        .iter()
-        .map(|range| {
-            let range = range.as_ref()?;
-            Some(leading_start(original, code, range, &ranges, python)..range.end)
-        })
-        .collect()
-}
-
-/// Where the leading text of a symbol begins: the rest of its first line
-/// (`export default `, `export const X = `) and the lines directly above
-/// (decorators, attributes, `template <..>`), up to a blank line or a line that
-/// ends a statement or opens or closes a block.
-fn leading_start(
-    original: &str,
-    code: &str,
-    own: &Range<usize>,
-    all: &[Option<Range<usize>>],
-    python: bool,
-) -> usize {
-    let line_start = code
-        .get(..own.start)
-        .and_then(|head| head.rfind('\n'))
-        .map_or(0, |at| at + 1);
-    // The text before a nested symbol on its line belongs to the outer one.
-    if all
-        .iter()
-        .flatten()
-        .any(|o| o.start < own.start && o.end >= own.end && o.start >= line_start)
-    {
-        return own.start;
+/// Remove the NULs that stand for comments, with the blanks around them: one
+/// space stays between code, nothing at the end of a line.
+fn without_comments(line: &str) -> String {
+    if !line.contains('\0') {
+        return line.to_string();
     }
-    // Never reach into a symbol that ends before this one.
-    let floor = all
-        .iter()
-        .flatten()
-        .filter(|o| o.end <= own.start)
-        .map(|o| o.end)
-        .max()
-        .unwrap_or(0);
-    if floor > line_start {
-        return floor;
+    let blank = |c: char| matches!(c, ' ' | '\t' | '\0');
+    let mut out = String::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let (text, tail) = rest.split_at(rest.find(blank).unwrap_or(rest.len()));
+        out.push_str(text);
+        let (run, next) = tail.split_at(tail.find(|c| !blank(c)).unwrap_or(tail.len()));
+        match run.split_once('\0') {
+            None => out.push_str(run),
+            Some(_) if next.is_empty() => {}
+            Some((indent, _)) if out.is_empty() => out.push_str(indent),
+            Some(_) => out.push(' '),
+        }
+        rest = next;
     }
-
-    let mut start = line_start;
-    let mut at = line_start;
-    while at > floor {
-        let begin = code
-            .get(..at.saturating_sub(1))
-            .and_then(|head| head.rfind('\n'))
-            .map_or(0, |found| found + 1);
-        if begin < floor {
-            break;
-        }
-        let (Some(raw), Some(line)) = (original.get(begin..at), code.get(begin..at)) else {
-            break;
-        };
-        let line = line.trim();
-        if raw.trim().is_empty()
-            || line.ends_with([';', '{', '}'])
-            || (python && line.ends_with(':'))
-        {
-            break;
-        }
-        at = begin;
-        // A comment line is blank here and does not widen the span by itself.
-        if !line.is_empty() {
-            start = begin;
-        }
-    }
-    start
+    out
 }
 
 #[derive(PartialEq, Eq)]
@@ -749,6 +736,73 @@ mod tests {
         git(dir.path(), &["mv", "a.ts", "b.ts"]);
         let impact = score(&loaded(dir.path(), "b.ts", "Renamed", Some("a.ts")));
         assert!(impact.reasons.is_empty(), "{:?}", impact.reasons);
+    }
+
+    #[test]
+    fn inserted_go_constant_leaves_its_group_alone() {
+        let before = "package p\n\nconst (\n\tStatusOK  = 200\n\tStatusBad = 400\n)\n";
+        assert_eq!(
+            edit(
+                "lib.go",
+                before,
+                &before.replace("const (\n", "const (\n\tStatusNew = 100\n")
+            ),
+            vec!["Public symbol added: StatusNew"]
+        );
+    }
+
+    #[test]
+    fn inserted_cpp_method_leaves_the_one_below_alone() {
+        let before = "class W {\npublic:\n  int a();\n  int b();\n};\n";
+        let reasons = edit(
+            "lib.cpp",
+            before,
+            &before.replace("public:\n", "public:\n  int n();\n"),
+        );
+        assert!(
+            reasons.contains(&"Public symbol added: n".to_string()),
+            "{reasons:?}"
+        );
+        assert!(
+            !reasons
+                .iter()
+                .any(|r| r.ends_with(": a") || r.ends_with(": b")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn interface_field_is_not_part_of_the_method_below() {
+        let before = "export interface S {\n  count: number\n  inc(): void\n}\n";
+        assert_eq!(
+            edit("lib.ts", before, &before.replace("number", "string")),
+            vec!["Public symbol modified: S"]
+        );
+    }
+
+    #[test]
+    fn constant_without_semicolon_is_not_part_of_the_next_function() {
+        let before = "const cache = new Map()\nexport function get() {}\n";
+        assert_eq!(
+            edit("lib.ts", before, &before.replace("new Map()", "new Set()")),
+            vec!["Code outside known symbols changed: lib.ts"]
+        );
+        let private = "export const LIMIT = 5\nfunction helper() {}\n";
+        assert_eq!(
+            edit("lib.ts", private, &private.replace("= 5", "= 6")),
+            vec!["Code outside known symbols changed: lib.ts"]
+        );
+    }
+
+    #[test]
+    fn inline_comment_is_no_change_but_a_string_blank_line_is() {
+        let commented = "pub fn a() -> u32 {\n    f(/* x */ 1)\n}\n";
+        assert!(edit("lib.rs", commented, &commented.replace("x", "force")).is_empty());
+        let text = "pub fn a() -> &'static str {\n    \"x\n\ny\"\n}\n";
+        assert_eq!(
+            edit("lib.rs", text, &text.replace("x\n\ny", "x\ny")),
+            vec!["Public symbol modified: a"]
+        );
     }
 
     #[test]
