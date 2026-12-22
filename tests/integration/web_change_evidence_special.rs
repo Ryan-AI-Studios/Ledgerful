@@ -211,7 +211,6 @@ impl Checkout {
         );
     }
 
-    #[cfg(windows)]
     fn set_core_symlinks(&self, value: &str) {
         self.git(&["config", "core.symlinks", value]);
     }
