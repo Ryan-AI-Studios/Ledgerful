@@ -577,13 +577,6 @@ impl ContainedRoot {
 
     // 0709-opaque-policy-begin
     /// Observe one tree-verified opaque entry without following or reading its contents.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by the baseline proof in 0709 phase 4 part B"
-        )
-    )]
     pub(crate) fn observe_opaque_entry(
         &self,
         relative: &str,
@@ -3183,8 +3176,10 @@ mod platform {
                     request.flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
                     request.access_mask = 4;
                 }
+                // Reading a link's text needs a readable open instead of O_PATH.
                 OpaqueMutation::LinkPayloadRead => {
-                    request.purpose = LeafPurpose::LinkPayload;
+                    request.flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+                    request.access_mask = 4;
                 }
                 OpaqueMutation::EnumerateGitlink => {
                     request.flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
@@ -4563,13 +4558,7 @@ mod tests {
                     }
                 }
                 OpaqueMutation::ReadSurrogate => "opaque-leaf-read-access",
-                OpaqueMutation::LinkPayloadRead => {
-                    if cfg!(windows) {
-                        "opaque-leaf-read-access"
-                    } else {
-                        "opaque-purpose"
-                    }
-                }
+                OpaqueMutation::LinkPayloadRead => "opaque-leaf-read-access",
                 OpaqueMutation::EnumerateGitlink => "opaque-leaf-read-access",
                 OpaqueMutation::DescendantOpen => {
                     if cfg!(windows) {

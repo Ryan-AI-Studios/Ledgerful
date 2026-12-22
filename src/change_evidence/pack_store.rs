@@ -579,9 +579,16 @@ impl<'a> Observation<'a> {
         limits: InventoryLimits,
         mut transcript: Option<&mut InventoryTranscript>,
     ) -> Result<InventoryPass, InventoryError> {
-        let ignore_case = self.prepare_root_ignore().map_err(inventory_error)?;
         let walk = self.match_staged_tree(tree).map_err(inventory_error)?;
         self.confirm_staged_index().map_err(inventory_error)?;
+        if super::inventory::policy_input_opaque(&walk) {
+            return Err(inventory_error("opaque-policy-input"));
+        }
+        let ignore_case = self.prepare_root_ignore().map_err(inventory_error)?;
+        let symlinks = self
+            .observe_local_git_config()
+            .map_err(inventory_error)?
+            .symlinks;
         if let Some(transcript) = transcript.as_deref_mut() {
             let config = self
                 .git_config
@@ -610,6 +617,7 @@ impl<'a> Observation<'a> {
             work: &mut self.work,
             root_matcher,
             ignore_case,
+            symlinks,
         }
         .capture(&walk, limits, transcript)?;
         drop(walk);
@@ -942,7 +950,7 @@ impl<'a> Observation<'a> {
         Ok((blob, actual.mtime_ns))
     }
 
-    fn match_staged_tree(&mut self, tree: ObjectId) -> PackResult<TreeIndexWalk<'a>> {
+    pub(super) fn match_staged_tree(&mut self, tree: ObjectId) -> PackResult<TreeIndexWalk<'a>> {
         self.observe_staged_index()?;
         let walk = self.walk_verified_tree(
             tree,
@@ -1416,6 +1424,40 @@ pub(crate) fn is_evidence_budget_failure(reason: &str) -> bool {
             | "allocation"
             | "allocation-cap"
     )
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+impl<'a> Observation<'a> {
+    pub(super) fn test_observe_discovery(
+        &mut self,
+        snapshot: &crate::commands::baseline::extract::capture_snapshot::CaptureSnapshot,
+        layout: &Layout,
+        opaque: Option<&super::baseline_discovery::OpaqueDiscovery<'_>>,
+    ) -> PackResult<super::baseline_discovery::RetainedDiscovery> {
+        #[cfg(windows)]
+        let _ = layout;
+        super::baseline_discovery::observe(
+            &mut self.root,
+            &mut self.io,
+            &mut self.work,
+            #[cfg(target_os = "linux")]
+            layout.root.as_std_path(),
+            snapshot,
+            opaque,
+        )
+    }
+
+    pub(super) fn test_opaque_entries_for_tree(
+        &mut self,
+        tree: ObjectId,
+    ) -> PackResult<OpaqueEntries> {
+        let walk = self.walk_verified_tree(
+            tree,
+            TreePaths::Strict,
+            TreeDecodePolicy::OrdinaryAndSpecial,
+        )?;
+        OpaqueEntries::from_walk(&walk, &mut self.work)
+    }
 }
 
 #[cfg(all(test, any(windows, target_os = "linux")))]

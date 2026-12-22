@@ -1,11 +1,13 @@
 //! One bounded inventory of the visible worktree namespace.
 use super::buffer::{Reservation, ReservedBytes};
 use super::contained::{
-    DirectoryVisitError, EntryKind, Identity, MAX_RELATIVE_BYTES, ReadBudget, ReadError,
+    DirectoryVisitError, EntryKind, Identity, MAX_RELATIVE_BYTES, OpaqueObservation, ReadBudget,
+    ReadError,
 };
 use super::directory_rows::{DirectoryRows, OwnedDirectoryRow};
 use super::git::{optional, read_error};
 use super::inventory_transcript::{InventoryTranscript, RowRole};
+use super::opaque::OpaqueKind;
 use super::pack::Work;
 use super::root_ignore::MAX_IGNORE_FILE_BYTES;
 use super::root_ignore_matcher::RootIgnoreMatcher;
@@ -66,6 +68,7 @@ pub(super) struct InventoryRead<'observation, 'a> {
     pub(super) work: &'observation mut Work<'a>,
     pub(super) root_matcher: &'observation RootIgnoreMatcher<'a>,
     pub(super) ignore_case: Option<bool>,
+    pub(super) symlinks: Option<bool>,
 }
 
 impl<'a> InventoryRead<'_, 'a> {
@@ -105,7 +108,10 @@ impl<'a> InventoryRead<'_, 'a> {
         let mut cursor = 0;
         while cursor < directories.len() {
             self.work.charge(1).map_err(reason)?;
-            if directories[cursor].pruned {
+            let pruned = directories[cursor].pruned;
+            let pruned_has_opaque =
+                pruned && tracked.has_opaque_descendant(directories[cursor].path.as_ref());
+            if pruned && !pruned_has_opaque {
                 pass.directories_pruned += 1;
             } else {
                 let path = joined(
@@ -121,6 +127,7 @@ impl<'a> InventoryRead<'_, 'a> {
                         limits,
                         tracked,
                         metadata: &metadata,
+                        pruned,
                     },
                     &mut directories,
                     &mut pass,
@@ -130,7 +137,7 @@ impl<'a> InventoryRead<'_, 'a> {
             }
             cursor += 1;
         }
-        self.confirm_directories(&directories, &mut child_path)?;
+        self.confirm_directories(&directories, &mut child_path, tracked)?;
         for (name, identity) in METADATA_DIRECTORIES.into_iter().zip(metadata) {
             if self.observe_entry(name, true)? != identity {
                 return Err(InventoryError::Changed);
@@ -155,7 +162,11 @@ impl<'a> InventoryRead<'_, 'a> {
             if self.observe_entry(visit.path, true)? != identity {
                 return Err(InventoryError::Changed);
             }
-            let raw = self.read_rules(visit.path, child_path)?;
+            let raw = if visit.pruned {
+                None
+            } else {
+                self.read_rules(visit.path, child_path, visit.tracked)?
+            };
             if self.observe_entry(visit.path, true)? != identity {
                 return Err(InventoryError::Changed);
             }
@@ -203,6 +214,75 @@ impl<'a> InventoryRead<'_, 'a> {
                 row.name.as_ref(),
                 child_path,
             )?;
+            if let Some(kind) = visit.tracked.opaque_kind(child.as_bytes()) {
+                if METADATA_DIRECTORIES
+                    .iter()
+                    .any(|name| name.as_bytes().eq_ignore_ascii_case(row.name.as_ref()))
+                {
+                    return Err(InventoryError::Unsupported("inventory-metadata-origin"));
+                }
+                let (observed, identity) = self.observe_opaque(child, kind)?;
+                let matched = matches!(
+                    (kind, observed),
+                    (
+                        OpaqueKind::Link,
+                        OpaqueObservation::Link | OpaqueObservation::SurrogateFile
+                    ) | (OpaqueKind::Gitlink, OpaqueObservation::GitlinkDirectory)
+                );
+                if !matched {
+                    return Err(InventoryError::Unsupported("opaque-entry-kind"));
+                }
+                expected_seen += 1;
+                let role = if kind == OpaqueKind::Link {
+                    RowRole::TrackedLink
+                } else {
+                    RowRole::TrackedGitlink
+                };
+                if let Some(transcript) = transcript.as_deref_mut() {
+                    transcript.row(row.name.as_ref(), role, identity, self.work)?;
+                }
+                continue;
+            }
+            if visit.pruned {
+                let expected_entry = visit
+                    .tracked
+                    .expected_entry(child.as_bytes(), self.work)
+                    .map_err(reason)?;
+                if let Some(expected) = expected_entry {
+                    let is_dir = row.kind == EntryKind::Directory;
+                    if (expected == ExpectedEntry::Directory) != is_dir {
+                        return Err(InventoryError::TrackedNamespace);
+                    }
+                    expected_seen += 1;
+                }
+                let has_opaque_descendant = visit.tracked.has_opaque_descendant(child.as_bytes());
+                if has_opaque_descendant && row.kind != EntryKind::Directory {
+                    return Err(InventoryError::TrackedNamespace);
+                }
+                if row.kind == EntryKind::Directory && has_opaque_descendant {
+                    let identity = self.observe_entry(child, true)?;
+                    let role = if expected_entry.is_some() {
+                        RowRole::PrunedTrackedDirectory
+                    } else {
+                        RowRole::PrunedUntrackedDirectory
+                    };
+                    if let Some(transcript) = transcript.as_deref_mut() {
+                        transcript.row(row.name.as_ref(), role, identity, self.work)?;
+                    }
+                    if directories.len() >= visit.limits.directories || depth == MAX_DEPTH {
+                        return Err(InventoryError::Budget("inventory-directory-cap"));
+                    }
+                    directories.push(Directory {
+                        path: own(self.work, child.as_bytes())?,
+                        parent: Some(visit.cursor),
+                        depth: depth + 1,
+                        identity,
+                        pruned: true,
+                        rules: None,
+                    });
+                }
+                continue;
+            }
             let is_dir = match row.kind {
                 EntryKind::Directory => true,
                 EntryKind::File => false,
@@ -327,12 +407,34 @@ impl<'a> InventoryRead<'_, 'a> {
             .map_err(|error| reason(read_error(error)))
     }
 
+    fn observe_opaque(
+        &mut self,
+        path: &str,
+        expected: OpaqueKind,
+    ) -> InventoryResult<(OpaqueObservation, Identity)> {
+        let _lookup = self.work.reserve_lookup(path.len()).map_err(reason)?;
+        match self
+            .root
+            .observe_opaque_entry(path, expected, self.symlinks, self.io)
+        {
+            Ok(observed) => Ok(observed),
+            Err(ReadError::Kind | ReadError::Redirect) => {
+                Err(InventoryError::Unsupported("opaque-entry-kind"))
+            }
+            Err(error) => Err(reason(read_error(error))),
+        }
+    }
+
     fn read_rules(
         &mut self,
         directory: &str,
         path_store: &mut [u8; MAX_RELATIVE_BYTES],
+        tracked: &TreeIndexWalk<'_>,
     ) -> InventoryResult<Option<(ReservedBytes<'a>, Identity)>> {
         let path = joined(self.work, directory.as_bytes(), IGNORE_NAME, path_store)?;
+        if tracked.opaque_kind(path.as_bytes()).is_some() {
+            return Err(InventoryError::Unsupported("opaque-policy-input"));
+        }
         let raw = {
             let _lookup = self.work.reserve_lookup(path.len()).map_err(reason)?;
             optional(self.root, path, MAX_IGNORE_FILE_BYTES, self.io, self.work).map_err(reason)?
@@ -348,6 +450,7 @@ impl<'a> InventoryRead<'_, 'a> {
         &mut self,
         directories: &[Directory<'a>],
         path_store: &mut [u8; MAX_RELATIVE_BYTES],
+        tracked: &TreeIndexWalk<'_>,
     ) -> InventoryResult<()> {
         for frame in &directories[1..] {
             let path =
@@ -357,7 +460,7 @@ impl<'a> InventoryRead<'_, 'a> {
                 return Err(InventoryError::Changed);
             }
             if !frame.pruned {
-                let current = self.read_rules(path, path_store)?;
+                let current = self.read_rules(path, path_store, tracked)?;
                 let original = frame
                     .rules
                     .as_ref()
@@ -385,6 +488,7 @@ struct Visit<'a, 'work> {
     limits: InventoryLimits,
     tracked: &'a TreeIndexWalk<'work>,
     metadata: &'a [Identity; 2],
+    pruned: bool,
 }
 
 fn joined<'buffer>(
@@ -488,4 +592,12 @@ pub(super) fn reason(reason: &'static str) -> InventoryError {
         "staged-tree-mismatch" => InventoryError::TrackedNamespace,
         _ => InventoryError::Unsupported(reason),
     }
+}
+
+pub(super) fn policy_input_opaque(walk: &TreeIndexWalk<'_>) -> bool {
+    walk.opaque_entries().any(|(path, _, _)| {
+        path.rsplit(|byte| *byte == b'/')
+            .next()
+            .is_some_and(|name| name == b".ignore" || name == b".gitignore")
+    })
 }

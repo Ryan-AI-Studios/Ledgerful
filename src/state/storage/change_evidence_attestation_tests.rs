@@ -1555,6 +1555,28 @@ mod derivation_fixtures {
         })
     }
 
+    /// The Linux reader needs SQLite memory set up before the process starts
+    /// any thread. The test harness always has one, so an in-process read must
+    /// refuse there. The daemon integration test covers the Linux read.
+    #[cfg(feature = "web")]
+    pub(super) fn refused_outside_daemon(
+        result: &std::result::Result<
+            crate::change_evidence::http_worker::DetachedResponse,
+            crate::change_evidence::http_worker::WorkerError,
+        >,
+    ) -> bool {
+        use crate::change_evidence::http_worker::WorkerError;
+        use crate::change_evidence::pack_store::passive_db::{PassiveReadError, ScopeCause};
+        let refused = matches!(
+            result,
+            Err(WorkerError::PassiveRead(
+                PassiveReadError::ScopeUnavailable(ScopeCause::HeapUnavailable)
+            ))
+        );
+        assert_eq!(refused, cfg!(target_os = "linux"));
+        refused
+    }
+
     #[cfg(feature = "web")]
     pub(super) fn response_json(
         result: std::result::Result<
@@ -1974,7 +1996,11 @@ fn prepare_and_server_refuse_before_lookup_when_attestation_context_cannot_be_de
             1
         );
         reset_evidence_probes();
-        let body = response_json(run_read_response(layout, query));
+        let result = run_read_response(layout, query);
+        if refused_outside_daemon(&result) {
+            return;
+        }
+        let body = response_json(result);
         assert_restricted_response(&body, seeded.attempt_id, None);
         assert_eq!(
             crate::change_evidence::pack_store::passive_db::snapshot_probe_count(),
@@ -2062,7 +2088,7 @@ fn restricted_history_reads_keep_attempts_and_run_no_forbidden_queries() {
         &AttestationEvidence::Ordinary,
     );
     reset_evidence_probes();
-    let control_body = response_json(run_read_response(
+    let first_read = run_read_response(
         layout.clone(),
         crate::change_evidence::http_query::ChangeEvidenceQuery {
             repo_scope: control.scope,
@@ -2071,7 +2097,11 @@ fn restricted_history_reads_keep_attempts_and_run_no_forbidden_queries() {
             baseline_name: Some("control".to_owned()),
             baseline_digest: Some(control.digest.clone()),
         },
-    ));
+    );
+    if refused_outside_daemon(&first_read) {
+        return;
+    }
+    let control_body = response_json(first_read);
     assert_eq!(control_body["verification"]["status"], "recorded");
     assert_eq!(control_body["baselineCandidates"]["status"], "ready");
     let counts = crate::change_evidence::pack_store::passive_db::forbidden_query_probe_counts();
@@ -2197,7 +2227,7 @@ fn full_reads_drive_query_probe_and_ordinary_and_v2_reads_still_pass() {
     // Positive control: a full read with a selected baseline runs the
     // attestation-backed candidates, selection, prepared and recheck queries.
     reset_evidence_probes();
-    let selected_ordinary = response_json(run_read_response(
+    let first_read = run_read_response(
         layout.clone(),
         crate::change_evidence::http_query::ChangeEvidenceQuery {
             repo_scope: ordinary.scope,
@@ -2206,7 +2236,11 @@ fn full_reads_drive_query_probe_and_ordinary_and_v2_reads_still_pass() {
             baseline_name: Some("ordinary".to_owned()),
             baseline_digest: Some(ordinary.digest.clone()),
         },
-    ));
+    );
+    if refused_outside_daemon(&first_read) {
+        return;
+    }
+    let selected_ordinary = response_json(first_read);
     assert_eq!(selected_ordinary["verification"]["status"], "recorded");
     assert_eq!(
         selected_ordinary["verification"]["attempts"][0]["attemptId"],
@@ -2406,6 +2440,9 @@ fn budget_refusal_and_foreign_scope_keep_passive_request_boundaries() {
                 baseline_digest: None,
             },
         );
+        if refused_outside_daemon(&result) {
+            continue;
+        }
         assert!(
             matches!(
                 result,

@@ -418,10 +418,7 @@ mod platform {
         }
         drop((identity, payload));
 
-        let evidence = store
-            .observation()
-            .attestation_evidence_for_tree(head, proof.tree())
-            .map_err(evidence_reason)?;
+        let evidence = proof.attestation_evidence();
         let key =
             ExactPreparedKey::new(base, base, name, baseline.digest()).map_err(storage_reason)?;
         let checkout = BaselineCheckout {

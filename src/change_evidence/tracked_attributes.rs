@@ -161,6 +161,20 @@ impl<'a, 'tree> TrackedAttributes<'a, 'tree> {
             .map_err(resource_error)?;
         let mut filename = [0; MAX_PATH_BYTES];
         for directory in std::iter::once(b"".as_slice()).chain(directories) {
+            let len = directory.len() + usize::from(!directory.is_empty()) + RULE_NAME.len();
+            if len <= MAX_PATH_BYTES {
+                let prefix = if directory.is_empty() {
+                    0
+                } else {
+                    filename[..directory.len()].copy_from_slice(directory);
+                    filename[directory.len()] = b'/';
+                    directory.len() + 1
+                };
+                filename[prefix..len].copy_from_slice(RULE_NAME.as_bytes());
+                if walk.opaque_kind(&filename[..len]).is_some() {
+                    return Err(TrackedAttributeError::PolicyInput("opaque-policy-input"));
+                }
+            }
             let sample = read.directory_policy(directory, &mut filename)?;
             if let Some(rules) = &sample.rules {
                 validate_admitted_attribute_rules(rules.raw.as_ref(), read.work)

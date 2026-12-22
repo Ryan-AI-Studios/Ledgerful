@@ -1,8 +1,12 @@
 //! Compare two independent native checkout observations on one request budget.
 #[cfg(any(windows, target_os = "linux"))]
-use super::super::baseline_discovery::{self, RetainedDiscovery};
+use super::super::baseline_discovery::{self, OpaqueDiscovery, RetainedDiscovery};
 use super::super::git::{ObservedRefs, TreeDecodePolicy, resolve_paired_head};
+#[cfg(any(windows, target_os = "linux"))]
+use super::super::opaque::AttestationEvidence;
 use super::super::tracked_attributes::ObservedTrackedAttributes;
+#[cfg(any(windows, target_os = "linux"))]
+use super::super::tree_index::TreePaths;
 use super::capture_budget::CapturePhase;
 use super::index_inputs::MatchedIndexInputs;
 use super::{
@@ -188,6 +192,16 @@ impl RevisionRequirement for DefaultIndexedHead<'_> {
 
     fn verify(self, head: ObjectId, observation: &mut Observation<'_>) -> PairResult<Self::Facts> {
         let indexed = IndexedHead(self.snapshot).verify(head, observation)?;
+        let symlinks = checked(
+            CheckoutInput::GitConfig,
+            observation
+                .observe_local_git_config()
+                .map(|policy| policy.symlinks),
+        )?;
+        let opaque = OpaqueDiscovery {
+            entries: &indexed.inputs.opaque,
+            symlinks,
+        };
         let discovery = checked(
             CheckoutInput::DefaultDiscovery,
             baseline_discovery::observe(
@@ -197,6 +211,7 @@ impl RevisionRequirement for DefaultIndexedHead<'_> {
                 #[cfg(target_os = "linux")]
                 self.layout_root,
                 self.snapshot,
+                Some(&opaque),
             ),
         )?;
         checked(
@@ -279,6 +294,36 @@ impl RevisionRequirement for PreparePair<'_> {
 
     fn verify(self, head: ObjectId, observation: &mut Observation<'_>) -> PairResult<PrepareFacts> {
         let commits = ExactPair(self.parent).verify(head, observation)?;
+        let parent_walk = checked(
+            CheckoutInput::ParentTree,
+            observation.walk_verified_tree(
+                commits.parent_tree,
+                TreePaths::Strict,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            ),
+        )?;
+        if parent_walk.has_opaque() {
+            return Err(CheckoutPairError::Input(
+                CheckoutInput::ParentTree,
+                "unsupported-tree-path",
+            ));
+        }
+        drop(parent_walk);
+        let head_walk = checked(
+            CheckoutInput::IndexedInputs,
+            observation.walk_verified_tree(
+                commits.head_tree,
+                TreePaths::Strict,
+                TreeDecodePolicy::OrdinaryAndSpecial,
+            ),
+        )?;
+        if head_walk.has_opaque() {
+            return Err(CheckoutPairError::Input(
+                CheckoutInput::IndexedInputs,
+                "unsupported-tree-path",
+            ));
+        }
+        drop(head_walk);
         let discovery = checked(
             CheckoutInput::DefaultDiscovery,
             baseline_discovery::observe(
@@ -288,6 +333,7 @@ impl RevisionRequirement for PreparePair<'_> {
                 #[cfg(target_os = "linux")]
                 self.layout_root,
                 self.snapshot,
+                None,
             ),
         )?;
         let indexed = if discovery.membership.require_exact().is_err() {
@@ -579,6 +625,14 @@ impl PairedDefaultIndexedHead {
 
     pub(crate) fn tree(&self) -> ObjectId {
         self.facts.indexed.head.tree
+    }
+
+    pub(crate) fn attestation_evidence(&self) -> AttestationEvidence {
+        self.facts
+            .indexed
+            .inputs
+            .opaque
+            .evidence(self.facts.indexed.head.id, self.facts.indexed.head.tree)
     }
 
     pub(super) fn config_digest(&self) -> blake3::Hash {

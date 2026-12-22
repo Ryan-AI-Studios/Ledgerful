@@ -6,11 +6,12 @@ use super::buffer::{Reservation, ReservedBytes};
 use super::config::decode_index_stale_threshold_days;
 use super::contained::{
     DefaultAncestorAbsence, DirectoryVisitError, EntryKind, Identity, MAX_RELATIVE_BYTES,
-    ReadBudget, ReadError,
+    OpaqueObservation, ReadBudget, ReadError,
 };
 use super::directory_rows::DirectoryRows;
 use super::git::read_error;
 use super::inventory::{InventoryError, verify_unaliased_rows};
+use super::opaque::{OpaqueEntries, OpaqueKind};
 use super::pack::Work;
 use super::root_ignore::MAX_IGNORE_FILE_BYTES;
 use super::scope_owner::ScopeRoot;
@@ -35,6 +36,12 @@ const PROPOSAL_SELECTED_FILES: usize = 2_000;
 #[derive(Clone, Copy)]
 pub(super) struct ProposalDiscoveryBudget<'a> {
     pub(super) entries: &'a Cell<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OpaqueDiscovery<'a> {
+    pub(super) entries: &'a OpaqueEntries,
+    pub(super) symlinks: Option<bool>,
 }
 
 /// A finished physical discovery pass and exact SQL path-set match.
@@ -105,7 +112,7 @@ struct DiscoverySample<'a> {
     ancestor: DefaultAncestorAbsence,
 }
 
-struct DiscoveryWalk<'a, 'observation> {
+struct DiscoveryWalk<'a, 'observation, 'opaque> {
     root: &'observation mut ScopeRoot<'a>,
     io: &'observation mut ReadBudget<'a>,
     work: &'observation mut Work<'a>,
@@ -114,15 +121,35 @@ struct DiscoveryWalk<'a, 'observation> {
     selected: Option<SelectedPaths<'a>>,
     transcript: WitnessStream,
     root_exclude: RuleFrame<'a, 'static>,
+    opaque: Option<OpaqueDiscovery<'opaque>>,
+    opaque_observed: usize,
 }
 
-impl<'a, 'observation> DiscoveryWalk<'a, 'observation> {
+impl<'a, 'observation, 'opaque> DiscoveryWalk<'a, 'observation, 'opaque> {
+    fn observe_opaque(
+        &mut self,
+        path: &str,
+        expected: OpaqueKind,
+        symlinks: Option<bool>,
+    ) -> Result<(OpaqueObservation, Identity)> {
+        let _lookup = self.work.reserve_lookup(path.len())?;
+        match self
+            .root
+            .observe_opaque_entry(path, expected, symlinks, self.io)
+        {
+            Ok(observed) => Ok(observed),
+            Err(ReadError::Kind | ReadError::Redirect) => Err("discovery-unsupported-entry-kind"),
+            Err(error) => Err(native(error)),
+        }
+    }
+
     fn walk(
         &mut self,
         dir: &str,
         expected_directory: Identity,
         parent: Option<&ScopePolicy<'a, '_>>,
         depth: usize,
+        opaque_only: bool,
     ) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err("discovery-directory-depth-cap");
@@ -141,45 +168,121 @@ impl<'a, 'observation> DiscoveryWalk<'a, 'observation> {
             return Err("discovery-directory-changed");
         }
         self.remaining -= rows.rows().len();
-        let ignore = self.local_rules(dir, &rows, ".ignore")?;
-        let gitignore = self.local_rules(dir, &rows, ".gitignore")?;
+        let ignore = if opaque_only {
+            None
+        } else {
+            self.local_rules(dir, &rows, ".ignore")?
+        };
+        let gitignore = if opaque_only {
+            None
+        } else {
+            self.local_rules(dir, &rows, ".gitignore")?
+        };
         self.transcript.record(
             1,
             &[dir.as_bytes(), &expected_directory.inventory_bytes()],
             self.work,
         )?;
-        self.record_rules(2, ignore.as_ref())?;
-        self.record_rules(3, gitignore.as_ref())?;
-        let scope = ScopePolicy {
-            dot_ignore: RuleFrame::compile(dir.as_bytes(), raw(&ignore), self.work)
-                .map_err(membership)?,
-            gitignore: RuleFrame::compile(dir.as_bytes(), raw(&gitignore), self.work)
-                .map_err(membership)?,
-            parent,
+        if !opaque_only {
+            self.record_rules(2, ignore.as_ref())?;
+            self.record_rules(3, gitignore.as_ref())?;
+        }
+        let scope = if opaque_only {
+            None
+        } else {
+            Some(ScopePolicy {
+                dot_ignore: RuleFrame::compile(dir.as_bytes(), raw(&ignore), self.work)
+                    .map_err(membership)?,
+                gitignore: RuleFrame::compile(dir.as_bytes(), raw(&gitignore), self.work)
+                    .map_err(membership)?,
+                parent,
+            })
         };
+        let opaque = self.opaque;
         let mut reserved_seen = 0;
         for row in rows.rows() {
+            let filename = std::str::from_utf8(row.name.as_ref()).map_err(|_| "discovery-path")?;
+            let mut storage = [0_u8; MAX_RELATIVE_BYTES];
+            let path = join(dir, filename, &mut storage, self.work)?;
+            let special_name = [".git", ".ledgerful", ".jj"]
+                .into_iter()
+                .find(|name| filename.eq_ignore_ascii_case(name));
+            if let Some(opaque) = opaque
+                && let Some(entry) = opaque.entries.exact_entry(path.as_bytes())
+            {
+                if special_name.is_some() {
+                    return Err("discovery-metadata-or-nested-repo");
+                }
+                let (observed, identity) =
+                    self.observe_opaque(path, entry.kind(), opaque.symlinks)?;
+                let matched = matches!(
+                    (entry.kind(), observed),
+                    (
+                        OpaqueKind::Link,
+                        OpaqueObservation::Link | OpaqueObservation::SurrogateFile
+                    ) | (OpaqueKind::Gitlink, OpaqueObservation::GitlinkDirectory)
+                );
+                if !matched {
+                    return Err("discovery-unsupported-entry-kind");
+                }
+                let mode = entry.kind().raw_mode().to_be_bytes();
+                let observed_tag = [opaque_observation_tag(observed)];
+                self.transcript.record(
+                    13,
+                    &[
+                        path.as_bytes(),
+                        &mode,
+                        entry.id().as_bytes(),
+                        &observed_tag,
+                        &identity.inventory_bytes(),
+                    ],
+                    self.work,
+                )?;
+                self.opaque_observed += 1;
+                continue;
+            }
+            if opaque_only {
+                if row.kind == EntryKind::Directory
+                    && special_name.is_none()
+                    && opaque.is_some_and(|opaque| opaque.entries.has_descendant(path.as_bytes()))
+                {
+                    let _lookup = self.work.reserve_lookup(path.len())?;
+                    let observed = self
+                        .root
+                        .observe_entry(path, true, self.io)
+                        .map_err(native)?;
+                    let observation = [
+                        1u8,
+                        u8::from(row.windows_hidden),
+                        role_tag(DiscoveryEntry::Prune),
+                    ];
+                    self.transcript.record(
+                        4,
+                        &[path.as_bytes(), &observed.inventory_bytes(), &observation],
+                        self.work,
+                    )?;
+                    self.walk(path, observed, None, depth + 1, true)?;
+                }
+                continue;
+            }
             let kind = match row.kind {
                 EntryKind::Directory => true,
                 EntryKind::File => false,
                 _ => return Err("discovery-unsupported-entry-kind"),
             };
-            let filename = std::str::from_utf8(row.name.as_ref()).map_err(|_| "discovery-path")?;
-            let mut storage = [0_u8; MAX_RELATIVE_BYTES];
-            let path = join(dir, filename, &mut storage, self.work)?;
-            let selected = match scope.decide(path, kind, self.work)? {
-                Some(value) => Some(value),
-                None => self
-                    .root_exclude
-                    .decide(path.as_bytes(), kind, self.work)
-                    .map_err(membership)?,
+            let selected = match &scope {
+                Some(scope) => match scope.decide(path, kind, self.work)? {
+                    Some(value) => Some(value),
+                    None => self
+                        .root_exclude
+                        .decide(path.as_bytes(), kind, self.work)
+                        .map_err(membership)?,
+                },
+                None => None,
             };
             let role = classify_selected(path, kind, row.windows_hidden, selected, self.work)
                 .map_err(membership)?;
-            let special = [".git", ".ledgerful", ".jj"]
-                .into_iter()
-                .find(|name| filename.eq_ignore_ascii_case(name));
-            if let Some(special) = special
+            if let Some(special) = special_name
                 && (special == ".jj"
                     || !dir.is_empty()
                     || filename != special
@@ -188,7 +291,10 @@ impl<'a, 'observation> DiscoveryWalk<'a, 'observation> {
             {
                 return Err("discovery-metadata-or-nested-repo");
             }
-            if special.is_some() {
+            if special_name.is_some() {
+                if opaque.is_some_and(|opaque| opaque.entries.has_descendant(path.as_bytes())) {
+                    return Err("discovery-metadata-or-nested-repo");
+                }
                 reserved_seen += 1;
             }
             let _lookup = self.work.reserve_lookup(path.len())?;
@@ -203,9 +309,19 @@ impl<'a, 'observation> DiscoveryWalk<'a, 'observation> {
                 self.work,
             )?;
             match role {
-                DiscoveryEntry::Directory => self.walk(path, observed, Some(&scope), depth + 1)?,
+                DiscoveryEntry::Directory => {
+                    self.walk(path, observed, scope.as_ref(), depth + 1, false)?
+                }
                 DiscoveryEntry::CodeFile => self.add_path(path)?,
-                DiscoveryEntry::Prune | DiscoveryEntry::OtherFile => {}
+                DiscoveryEntry::Prune | DiscoveryEntry::OtherFile => {
+                    if kind
+                        && special_name.is_none()
+                        && opaque
+                            .is_some_and(|opaque| opaque.entries.has_descendant(path.as_bytes()))
+                    {
+                        self.walk(path, observed, None, depth + 1, true)?;
+                    }
+                }
             }
         }
         if dir.is_empty() && reserved_seen != 2 {
@@ -213,16 +329,16 @@ impl<'a, 'observation> DiscoveryWalk<'a, 'observation> {
         }
         let close = self.rows(dir, rows.rows().len())?;
         if !same_rows(&rows, &close, self.work)?
-            || !same_optional(
-                &ignore,
-                &self.local_rules(dir, &close, ".ignore")?,
-                self.work,
-            )?
-            || !same_optional(
-                &gitignore,
-                &self.local_rules(dir, &close, ".gitignore")?,
-                self.work,
-            )?
+            || (!opaque_only
+                && (!same_optional(
+                    &ignore,
+                    &self.local_rules(dir, &close, ".ignore")?,
+                    self.work,
+                )? || !same_optional(
+                    &gitignore,
+                    &self.local_rules(dir, &close, ".gitignore")?,
+                    self.work,
+                )?))
         {
             return Err("discovery-directory-changed");
         }
@@ -259,11 +375,17 @@ impl<'a, 'observation> DiscoveryWalk<'a, 'observation> {
         for row in rows.rows() {
             self.work.charge(row.name.as_ref().len() + 1)?;
             if row.name.as_ref().eq_ignore_ascii_case(filename.as_bytes()) {
+                let mut storage = [0_u8; MAX_RELATIVE_BYTES];
+                let path = join(dir, filename, &mut storage, self.work)?;
+                if self
+                    .opaque
+                    .is_some_and(|opaque| opaque.entries.contains(path.as_bytes()))
+                {
+                    return Err("opaque-policy-input");
+                }
                 if row.name.as_ref() != filename.as_bytes() || row.kind != EntryKind::File {
                     return Err("discovery-policy-path-unqualified");
                 }
-                let mut storage = [0_u8; MAX_RELATIVE_BYTES];
-                let path = join(dir, filename, &mut storage, self.work)?;
                 return read(self.root, self.io, self.work, path, MAX_IGNORE_FILE_BYTES).map(Some);
             }
         }
@@ -326,8 +448,9 @@ pub(super) fn observe<'a>(
     work: &mut Work<'a>,
     #[cfg(target_os = "linux")] layout_root: &std::path::Path,
     snapshot: &CaptureSnapshot,
+    opaque: Option<&OpaqueDiscovery<'_>>,
 ) -> Result<RetainedDiscovery> {
-    observe_with(
+    observe_inner(
         root,
         io,
         work,
@@ -335,6 +458,7 @@ pub(super) fn observe<'a>(
         layout_root,
         snapshot,
         None,
+        opaque,
     )
 }
 
@@ -346,6 +470,27 @@ pub(super) fn observe_with<'a>(
     snapshot: &CaptureSnapshot,
     proposal: Option<ProposalDiscoveryBudget<'a>>,
 ) -> Result<RetainedDiscovery> {
+    observe_inner(
+        root,
+        io,
+        work,
+        #[cfg(target_os = "linux")]
+        layout_root,
+        snapshot,
+        proposal,
+        None,
+    )
+}
+
+fn observe_inner<'a>(
+    root: &mut ScopeRoot<'a>,
+    io: &mut ReadBudget<'a>,
+    work: &mut Work<'a>,
+    #[cfg(target_os = "linux")] layout_root: &std::path::Path,
+    snapshot: &CaptureSnapshot,
+    proposal: Option<ProposalDiscoveryBudget<'a>>,
+    opaque: Option<&OpaqueDiscovery<'_>>,
+) -> Result<RetainedDiscovery> {
     let sampled = sample(
         root,
         io,
@@ -354,6 +499,7 @@ pub(super) fn observe_with<'a>(
         layout_root,
         true,
         proposal,
+        opaque.copied(),
     )?;
     let wanted = sorted_sql_paths(snapshot, work)?;
     let selected = sampled
@@ -399,6 +545,7 @@ pub(super) fn replay_fingerprint<'a>(
         layout_root,
         false,
         None,
+        None,
     )?;
     Ok(sampled.witness)
 }
@@ -410,6 +557,7 @@ fn sample<'a>(
     #[cfg(target_os = "linux")] layout_root: &std::path::Path,
     collect_selected: bool,
     proposal: Option<ProposalDiscoveryBudget<'a>>,
+    opaque: Option<OpaqueDiscovery<'_>>,
 ) -> Result<DiscoverySample<'a>> {
     let env = root.observe_default_policy_environment(
         #[cfg(target_os = "linux")]
@@ -429,6 +577,9 @@ fn sample<'a>(
     } else {
         CONFIG_BYTES
     };
+    if opaque.is_some_and(|opaque| opaque.entries.contains(CONFIG_PATH.as_bytes())) {
+        return Err("opaque-policy-input");
+    }
     let config_identity = if proposal.is_some() {
         Some(root.observe_entry(CONFIG_PATH, false, io).map_err(native)?)
     } else {
@@ -476,10 +627,17 @@ fn sample<'a>(
         selected,
         transcript,
         root_exclude: RuleFrame::compile(b"", raw(&exclude), work).map_err(membership)?,
+        opaque,
+        opaque_observed: 0,
         work,
     };
     walk.record_rules(11, exclude.as_ref())?;
-    walk.walk("", root_identity, None, 0)?;
+    walk.walk("", root_identity, None, 0, false)?;
+    if let Some(opaque) = opaque
+        && walk.opaque_observed != opaque.entries.len()
+    {
+        return Err("discovery-unsupported-entry-kind");
+    }
     if walk
         .root
         .default_exclude_presence(walk.io, walk.work)
@@ -788,5 +946,13 @@ fn role_tag(role: DiscoveryEntry) -> u8 {
         DiscoveryEntry::Directory => 1,
         DiscoveryEntry::CodeFile => 2,
         DiscoveryEntry::OtherFile => 3,
+    }
+}
+
+fn opaque_observation_tag(observed: OpaqueObservation) -> u8 {
+    match observed {
+        OpaqueObservation::Link => 1,
+        OpaqueObservation::SurrogateFile => 2,
+        OpaqueObservation::GitlinkDirectory => 3,
     }
 }

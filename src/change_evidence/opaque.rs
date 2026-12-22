@@ -186,11 +186,15 @@ impl OpaqueEntries {
         &self.entries
     }
 
-    pub(crate) fn exact_kind(&self, path: &[u8]) -> Option<OpaqueKind> {
+    pub(crate) fn exact_entry(&self, path: &[u8]) -> Option<&OpaqueEntry> {
         self.entries
             .binary_search_by(|entry| entry.path.as_slice().cmp(path))
             .ok()
-            .map(|index| self.entries[index].kind)
+            .map(|index| &self.entries[index])
+    }
+
+    pub(crate) fn exact_kind(&self, path: &[u8]) -> Option<OpaqueKind> {
+        self.exact_entry(path).map(OpaqueEntry::kind)
     }
 
     pub(crate) fn contains(&self, path: &[u8]) -> bool {
@@ -235,6 +239,22 @@ impl OpaqueEntries {
                 commitment: self.commitment(base, tree).into_bytes(),
             }
         }
+    }
+
+    /// Build a synthetic opaque set for defensive refusal tests only; production
+    /// sets always come from `from_walk` over a verified strict tree walk.
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(crate) fn test_entries(items: &[(&[u8], OpaqueKind, ObjectId)]) -> Self {
+        let mut entries: Vec<_> = items
+            .iter()
+            .map(|(path, kind, id)| OpaqueEntry {
+                path: path.to_vec(),
+                kind: *kind,
+                id: *id,
+            })
+            .collect();
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        Self { entries }
     }
 }
 
