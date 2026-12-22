@@ -23,6 +23,27 @@ pub(crate) fn load_source_content(
     std::fs::read_to_string(repo_path.join(&key)).map(Arc::from)
 }
 
+/// [`load_source_content`] with the indexer's decoder on a miss, so that a file
+/// the indexer read (UTF-16, a byte order mark) is read here too. Cached text is
+/// used only when it is what the index holds: another process may have indexed a
+/// newer version since.
+pub(crate) fn load_indexed_source(
+    cache: Option<&HashMap<String, Arc<str>>>,
+    file_path: &str,
+    indexed_hash: Option<&str>,
+    repo_path: &Path,
+) -> std::io::Result<Arc<str>> {
+    let key = file_path.replace('\\', "/");
+    if let Some(cache) = cache
+        && let Some(content) = cache.get(&key)
+        && indexed_hash
+            .is_none_or(|hash| hash == blake3::hash(content.as_bytes()).to_hex().as_str())
+    {
+        return Ok(Arc::clone(content));
+    }
+    crate::util::fs::read_to_string_with_encoding(&repo_path.join(&key)).map(Arc::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,12 +98,17 @@ fn app() -> Router {
 fn test_helper() {}
 "#;
 
+    /// The hash that indexing stores; cached source counts only when it matches.
+    fn indexed_hash(content: &str) -> String {
+        blake3::hash(content.as_bytes()).to_hex().to_string()
+    }
+
     fn seed_files_and_symbols(storage: &StorageManager) {
         let conn = storage.get_connection();
         conn.execute(
             "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            ("src/lib.rs", "Rust", "h1", 200, "OK", "2026-05-01T00:00:00Z"),
+            ("src/lib.rs", "Rust", indexed_hash(LIB_RS), 200, "OK", "2026-05-01T00:00:00Z"),
         )
         .unwrap();
         let lib_id = conn.last_insert_rowid();
@@ -107,7 +133,7 @@ fn test_helper() {}
             (
                 "tests/helper_test.rs",
                 "Rust",
-                "h2",
+                indexed_hash(TEST_RS),
                 80,
                 "OK",
                 "2026-05-01T00:00:00Z",

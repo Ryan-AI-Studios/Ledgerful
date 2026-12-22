@@ -1,6 +1,6 @@
 use miette::IntoDiagnostic;
 
-/// Internal struct for accumulating edge rows before batch insert.
+/// Internal struct for accumulating edge rows before the insert.
 pub(crate) struct EdgeRow {
     pub(crate) caller_symbol_id: i64,
     pub(crate) caller_file_id: i64,
@@ -14,17 +14,21 @@ pub(crate) struct EdgeRow {
     pub(crate) public_priority: bool,
 }
 
-pub(crate) fn insert_edge_batch(
+pub(crate) fn insert_edges(
     tx: &rusqlite::Transaction<'_>,
     edges: &[EdgeRow],
 ) -> miette::Result<()> {
-    for edge in edges {
-        tx.execute(
+    let mut insert = tx
+        .prepare(
             "INSERT INTO structural_edges \
              (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, \
               unresolved_callee, call_kind, resolution_status, confidence, evidence) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            rusqlite::params![
+        )
+        .into_diagnostic()?;
+    for edge in edges {
+        insert
+            .execute(rusqlite::params![
                 edge.caller_symbol_id,
                 edge.caller_file_id,
                 edge.callee_symbol_id,
@@ -34,9 +38,8 @@ pub(crate) fn insert_edge_batch(
                 edge.resolution_status,
                 edge.confidence,
                 edge.evidence,
-            ],
-        )
-        .into_diagnostic()?;
+            ])
+            .into_diagnostic()?;
     }
     Ok(())
 }

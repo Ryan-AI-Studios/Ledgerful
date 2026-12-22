@@ -425,21 +425,45 @@ pub(super) fn handle_dead_code(params: Value) -> Value {
         Ok(s) => s,
         Err(e) => return error_response(format!("Failed to open storage: {}", e)),
     };
-    let cozo = storage.cozo();
+    match dead_code_response(&storage, &config, layout.root.as_std_path(), limit) {
+        Ok(response) => response,
+        Err(e) => error_response(format!("Dead code scan failed: {}", e)),
+    }
+}
+
+/// The findings array, and a second text block unless the call graph they rest
+/// on is complete.
+pub(super) fn dead_code_response(
+    storage: &crate::state::storage::StorageManager,
+    config: &crate::config::model::Config,
+    root: &Path,
+    limit: usize,
+) -> miette::Result<Value> {
+    use crate::index::call_graph::{CallGraphState, call_graph_state};
     let scorer = crate::impact::analysis::dead_code::ConfidenceScorer::new(
-        cozo,
-        &storage,
+        storage.cozo(),
+        storage,
         &config.dead_code,
-        layout.root.as_std_path(),
+        root,
         false,
     )
     .with_path_include(true, true);
 
-    let findings = match scorer.scan_repo(limit) {
-        Ok(f) => f,
-        Err(e) => return error_response(format!("Dead code scan failed: {}", e)),
+    let state = match call_graph_state(storage.get_connection())? {
+        CallGraphState::Complete => None,
+        CallGraphState::Incomplete => Some("incomplete"),
+        CallGraphState::NeverBuilt => Some("neverBuilt"),
     };
-    json_response(&findings)
+    let mut response = json_response(&scorer.scan_repo(limit)?);
+    if let (Some(state), Some(content)) = (state, response["content"].as_array_mut()) {
+        content.push(serde_json::json!({
+            "type": "text",
+            "text": format!(
+                "callGraphState: {state}. Callers may be missing, so live code can be listed as dead. `ledgerful index --incremental` rebuilds the call graph."
+            ),
+        }));
+    }
+    Ok(response)
 }
 
 pub(super) fn handle_verify_plan(_params: Value) -> Value {
