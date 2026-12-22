@@ -2394,9 +2394,16 @@ fn bad_special_paths_head_only(category: &str) {
         preparation["status"], "unavailable",
         "{category}: {preparation}"
     );
+    // The first check reads only the root of the head tree. A path that gets too
+    // long further down is refused by the full checkout proof instead.
+    let expected = if category == "overlong-total" {
+        "index-input-unavailable"
+    } else {
+        "pair-unavailable"
+    };
     assert_eq!(
         preparation["reasonCodes"],
-        json!(["pair-unavailable"]),
+        json!([expected]),
         "{category}: {preparation}"
     );
     assert_eq!(checkout.evidence_snapshot(), before);
