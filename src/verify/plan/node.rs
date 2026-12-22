@@ -380,21 +380,50 @@ fn read_project_scripts(repo_root: &Path) -> Option<ProjectScripts> {
     Some(ProjectScripts { test, lifecycle })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Host {
+    Windows,
+    Linux,
+    Other,
+}
+
+impl Host {
+    fn current() -> Host {
+        if cfg!(windows) {
+            Host::Windows
+        } else if cfg!(target_os = "linux") {
+            Host::Linux
+        } else {
+            Host::Other
+        }
+    }
+}
+
 pub(super) fn plan_fast_steps(
     packet: &ImpactPacket,
     repo_root: &Path,
 ) -> Result<Vec<VerificationStep>, String> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    plan_fast_steps_for_host(packet, repo_root, cfg!(windows), &cwd)
+    let mocha_options = std::env::var_os("MOCHA_OPTIONS");
+    plan_fast_steps_for_host(
+        packet,
+        repo_root,
+        Host::current(),
+        &cwd,
+        mocha_options.as_deref(),
+    )
 }
 
 /// 0701: the planner with the host and the launch folder as parameters, so a test can plan for both hosts and from a nested folder.
 pub(super) fn plan_fast_steps_for_host(
     packet: &ImpactPacket,
     repo_root: &Path,
-    host_windows: bool,
+    host: Host,
     cwd: &Path,
+    mocha_options: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<VerificationStep>, String> {
+    // Read by the Mocha branch.
+    let _ = mocha_options;
     let Some(project) = read_project_scripts(repo_root) else {
         return Err(format!(
             "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change; {REMEDY}"
@@ -433,7 +462,7 @@ pub(super) fn plan_fast_steps_for_host(
         ));
     }
     if vitest {
-        return plan_vitest_steps(packet, repo_root, host_windows, cwd);
+        return plan_vitest_steps(packet, repo_root, host == Host::Windows, cwd);
     }
     let collected = collect(packet);
     if !collected.unowned.is_empty() {
