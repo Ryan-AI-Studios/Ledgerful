@@ -1193,8 +1193,8 @@ fn sign_entry_or_warn(
 /// 2. `git config user.email` in `repo_root`
 /// 3. The literal string `"unknown"`
 ///
-/// Per M8 opencode-review M4: the `git config` invocations are run
-/// with `current_dir(repo_root)` so the result is determined by the
+/// Per M8 opencode-review M4: the values are read for `repo_root`, so the
+/// result is determined by the
 /// ledger's own repo config, not by the process CWD. This is the
 /// correct behavior for any non-CLI caller (e.g. the web server
 /// invoking `commit_change`) and removes the need for the
@@ -1215,24 +1215,7 @@ fn sign_entry_or_warn(
 /// rows, not about entries we are creating *right now* and for which
 /// we know who ran the command.
 fn capture_git_author(repo_root: &Path, policy: &ProcessPolicy) -> String {
-    let read = |key: &str| -> Option<String> {
-        crate::git::git_command_with_policy(policy)
-            .ok()?
-            .args(["config", key])
-            .current_dir(repo_root)
-            .output()
-            .ok()
-            .and_then(|o| {
-                if o.status.success() {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    if s.is_empty() { None } else { Some(s) }
-                } else {
-                    None
-                }
-            })
-    };
-    read("user.name")
-        .or_else(|| read("user.email"))
+    crate::git::local_read::config_author(repo_root, policy)
         .unwrap_or_else(|| "unknown".to_string())
 }
 

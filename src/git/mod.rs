@@ -3,6 +3,7 @@ pub mod classify;
 pub mod commit;
 pub mod diff;
 pub mod ignore;
+pub mod local_read;
 pub mod metadata;
 pub mod numstat;
 pub mod repo;

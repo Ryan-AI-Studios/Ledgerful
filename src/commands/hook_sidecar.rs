@@ -123,16 +123,10 @@ pub fn is_gc_eligible(sidecar: &PendingHookTx, ctx: &GcContext<'_>) -> bool {
 /// Uses Default process policy (no `Config` on this helper). Policy deny
 /// returns `None` without spawning.
 pub fn head_message_hash(repo_root: &Path) -> Option<String> {
-    let output = crate::git::git_command()
-        .ok()?
-        .args(["log", "-1", "--format=%B"])
-        .current_dir(repo_root)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let head_msg = String::from_utf8_lossy(&output.stdout).to_string();
+    let head_msg = crate::git::local_read::head_message(
+        repo_root,
+        &crate::platform::process_policy::ProcessPolicy::default(),
+    )?;
     let cleaned = crate::util::text::clean_commit_msg(&head_msg);
     Some(hash_message(&cleaned))
 }

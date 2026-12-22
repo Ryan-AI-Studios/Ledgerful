@@ -77,12 +77,10 @@ pub fn execute_hook_post_commit_for_layout(layout: &crate::state::layout::Layout
             let _ = outcome_tx.send(outcome);
 
             if deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(1) {
-                if let Ok(storage) = StorageManager::init_with_layout(&layout_for_worker)
-                    && let Err(e) = catch_up_project_trends(&storage, 90)
-                {
-                    tracing::debug!("Post-commit hook: catch-up failed: {}", e);
-                }
                 if let Ok(storage) = StorageManager::init_with_layout(&layout_for_worker) {
+                    if let Err(e) = catch_up_project_trends(&storage, 90) {
+                        tracing::debug!("Post-commit hook: catch-up failed: {}", e);
+                    }
                     let config = load_ledger_config(&layout_for_worker).unwrap_or_default();
                     let mut indexer =
                         crate::index::ProjectIndexer::new(storage, repo_root.clone(), config);
@@ -156,13 +154,11 @@ fn promote_pending_ledger_tx(layout: &crate::state::layout::Layout) -> Result<()
 
     // Verify commit hash (message-hash heuristic; not git oid).
     let repo_root = layout.root.clone();
-    let output = crate::git::git_command_with_policy(&config.verify.effective_process_policy())?
-        .args(["log", "-1", "--format=%B"])
-        .current_dir(repo_root.as_std_path())
-        .output()
-        .into_diagnostic()?;
-
-    let current_commit_msg = String::from_utf8_lossy(&output.stdout).to_string();
+    let current_commit_msg = crate::git::local_read::head_message(
+        repo_root.as_std_path(),
+        &config.verify.effective_process_policy(),
+    )
+    .ok_or_else(|| miette!("the message of HEAD could not be read"))?;
     let cleaned_msg = crate::util::text::clean_commit_msg(&current_commit_msg);
     let current_hash = hash_message(&cleaned_msg);
 
