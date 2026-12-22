@@ -672,6 +672,44 @@ fn cli_verify_assurance_docs_contract() {
         contract.contains("whose fast planner is Deno, Python, Go or Node"),
         "agent contract must name Node as a fastCheck planner"
     );
+    assert!(
+        performance.contains("### Vitest projects on a Node repository (0701)"),
+        "verify-performance must have the Vitest section"
+    );
+    assert!(
+        performance.contains("Could not verify:"),
+        "verify-performance must document the no-test-ran stop"
+    );
+    assert!(
+        !performance
+            .contains("a project whose `test` script is `jest`, `vitest` or `mocha` is refused"),
+        "verify-performance still says Vitest is refused"
+    );
+    assert!(
+        !performance.contains("(`jest`, `vitest`, `mocha`, a build step, `node --test test/`)"),
+        "verify-performance still lists vitest as an unsupported script"
+    );
+    assert!(
+        performance.contains("from the runner's report"),
+        "verify-performance must document the reconciled assurance wording"
+    );
+    assert!(
+        performance.contains("the run receipt"),
+        "verify-performance must document the run receipt"
+    );
+    assert!(
+        performance.contains("before each Vitest run starts"),
+        "verify-performance must document the pre-spawn re-check and its remaining gap"
+    );
+    assert!(
+        performance.contains("mentions `mergeReports`"),
+        "verify-performance must document the settings-file refusal"
+    );
+    assert!(
+        !performance.contains("opens no Vitest or Vite settings file")
+            && !performance.contains("reads no settings file"),
+        "verify-performance must not deny the bounded settings read"
+    );
 }
 
 fn dirty_unindexed_rust(root: &std::path::Path) {
@@ -2792,7 +2830,7 @@ fn cli_verify_node_live_zero_step_cases() {
 
 const NODE_CLI_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
-const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, so fast scope cannot tell which test files cover a change";
+const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change";
 
 #[test]
 fn cli_verify_node_fast_sibling_test_dry_run_plans_node_test() {
@@ -3869,7 +3907,7 @@ const NODE_FILES: &[(&str, &str)] = &[
     ("src/a.test.js", "// x\n"),
 ];
 
-const NODE_CLI_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test` run would skip";
+const NODE_CLI_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip";
 
 /// A committed Node fixture whose `src/a.js` is modified (and `README.md` too
 /// when `with_readme`), plus a directory holding a succeeding `node` interceptor.
@@ -4773,4 +4811,2161 @@ fn cli_verify_node_probe_b11_checks_ran_json_names_the_check() {
         fast["checksRan"][0]["command"], "node --test src/a.test.js",
         "{value}"
     );
+}
+
+// ---- 0701: Vitest fast verify ----
+
+#[test]
+fn cli_verify_node_pin_node_test_pass_line_has_no_test_count() {
+    let (repo, shim) = node_changed_repo(false);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim.path()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    let exact = "Verification passed: 1 check ran and succeeded (node --test src/a.test.js).";
+    assert_eq!(
+        lines.iter().filter(|line| **line == exact).count(),
+        1,
+        "{lines:?}"
+    );
+    let assurance: Vec<&&str> = lines
+        .iter()
+        .filter(|line| line.starts_with("Assurance:"))
+        .collect();
+    assert_eq!(assurance.len(), 1, "{lines:?}");
+    assert!(
+        assurance[0].contains("test-case count unavailable"),
+        "{lines:?}"
+    );
+    for phrase in ["tests ran", "test ran", "can miss", "test cases executed"] {
+        assert!(!stdout.contains(phrase), "{phrase}: {stdout:?}");
+    }
+}
+
+// ---- 0701: Vitest fast verify probes (push 2; red on purpose) ----
+
+const VITEST_CLI_PACKAGE: &str = "{\"name\":\"fx\",\"scripts\":{\"test\":\"vitest run\"}}\n";
+
+fn vt_cli_vt1() -> String {
+    format!(
+        "Vitest is not installed in node_modules at the repository root (node_modules/vitest/package.json must name vitest and give a version written MAJOR.MINOR.PATCH such as 5.1.2, and node_modules/vitest/vitest.mjs must exist), so fast scope cannot start it (install the project's dependencies); {NODE_CLI_REMEDY}"
+    )
+}
+
+fn vt_cli_vt7() -> String {
+    format!(
+        "fast scope plans Vitest only on a Windows host, the only host where it was observed; {NODE_CLI_REMEDY}"
+    )
+}
+
+fn vitest_repo(version: &str, extra: &[(&str, &str)]) -> tempfile::TempDir {
+    let mut files: Vec<(&str, String)> = vec![
+        ("package.json", VITEST_CLI_PACKAGE.to_string()),
+        (
+            "node_modules/vitest/package.json",
+            format!("{{\"name\":\"vitest\",\"version\":\"{version}\"}}\n"),
+        ),
+        ("node_modules/vitest/vitest.mjs", "// x\n".to_string()),
+        ("src/a.js", "// x\n".to_string()),
+        ("src/a.test.js", "// x\n".to_string()),
+        ("src/b.js", "// x\n".to_string()),
+        ("src/b.test.js", "// x\n".to_string()),
+    ];
+    for (path, body) in extra {
+        files.push((*path, (*body).to_string()));
+    }
+    let pairs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, body)| (*path, body.as_str()))
+        .collect();
+    wording_repo(&pairs)
+}
+
+#[test]
+fn cli_verify_vitest_fast_dry_run_plans_one_run_per_file() {
+    let repo = vitest_repo("5.1.2", &[]);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    fs::write(repo.path().join("src/b.js"), "// y\n").unwrap();
+    if cfg!(windows) {
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast", "--dry-run", "--json"],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+        let value = parse_json(&out);
+        assert_eq!(value["refused"], false, "{value}");
+        let steps = value["steps"].as_array().expect("steps array");
+        assert_eq!(steps.len(), 2, "{value}");
+        let literal = |file: &str, ordinal: usize| {
+            format!(
+                "node node_modules/vitest/vitest.mjs related {file} --run --passWithNoTests=false --update=none --testNamePattern=. --clearCache=false --no-listTags --standalone=false --dangerouslyIgnoreUnhandledErrors=false --allowOnly=false --fsModuleCache=false --reporter=default --reporter=json --outputFile=.ledgerful/tmp/runner-reports/vitest-{ordinal}.json --reporter=./.ledgerful/tmp/runner-reports/reporter-{ordinal}.mjs"
+            )
+        };
+        for (index, (file, ordinal)) in [("src/a.js", 1), ("src/b.js", 2)].into_iter().enumerate() {
+            assert_eq!(steps[index]["command"], literal(file, ordinal), "{value}");
+            assert_eq!(steps[index]["timeoutSecs"], 100, "{value}");
+        }
+    } else {
+        assert_live_refusal_exact(
+            repo.path(),
+            "vitest_dry_run_other_host",
+            &format!(
+                "fast scope unavailable \u{2014} {}; refusing full suite (~5-8 min)",
+                vt_cli_vt7()
+            ),
+        );
+    }
+}
+
+#[test]
+fn cli_verify_vitest_fast_not_installed_refuses_and_fallback_runs_package_scripts() {
+    let repo = wording_repo(&[
+        (
+            "package.json",
+            "{\"name\":\"fx\",\"scripts\":{\"test\":\"vitest run\",\"lint\":\"x\",\"build\":\"x\"}}\n",
+        ),
+        ("src/a.js", "// x\n"),
+        ("src/a.test.js", "// x\n"),
+    ]);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    let vt1 = vt_cli_vt1();
+    assert_live_refusal_exact(
+        repo.path(),
+        "vitest_not_installed",
+        &format!("fast scope unavailable \u{2014} {vt1}; refusing full suite (~5-8 min)"),
+    );
+    let out = spawn_verify(
+        repo.path(),
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--allow-full-fallback",
+            "--dry-run",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(reason.contains(&vt1), "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert!(!steps.is_empty(), "{value}");
+    for step in steps {
+        let command = step["command"].as_str().unwrap_or("");
+        assert!(!command.contains("vitest"), "{value}");
+        assert!(!command.starts_with("node "), "{value}");
+    }
+}
+
+#[test]
+fn cli_verify_vitest_fast_nested_invocation_is_refused_alike_in_dry_run_live_and_fallback() {
+    let repo = vitest_repo("5.1.2", &[]);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    fs::write(repo.path().join("src/b.js"), "// y\n").unwrap();
+    let nested = repo.path().join("src");
+    assert_live_refusal(&nested, "nested dry-run", "not from the repository root");
+    #[cfg(windows)]
+    {
+        let shim = tempdir().unwrap();
+        write_report_shim(shim.path());
+        let out = spawn_verify(
+            &nested,
+            &["verify", "--scope", "fast", "--json"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "nested live: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stdout.contains("not from the repository root"),
+            "nested live: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("not from the repository root"),
+            "nested live: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            !shim.path().join("cargo-invocations.log").exists(),
+            "nested live must not start a step"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let out = spawn_verify(&nested, &["verify", "--scope", "fast", "--json"], None);
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "nested live: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stdout.contains("not from the repository root"),
+            "nested live: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("not from the repository root"),
+            "nested live: stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+    let out = spawn_verify(
+        &nested,
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--allow-full-fallback",
+            "--dry-run",
+            "--json",
+        ],
+        None,
+    );
+    let value = parse_json(&out);
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("not from the repository root"),
+        "nested fallback: {value}"
+    );
+    for step in value["steps"].as_array().expect("steps array") {
+        let command = step["command"].as_str().unwrap_or("");
+        assert!(!command.contains("vitest"), "{value}");
+        assert!(!command.starts_with("node "), "{value}");
+    }
+    if cfg!(windows) {
+        let literal = |file: &str, ordinal: usize| {
+            format!(
+                "node node_modules/vitest/vitest.mjs related {file} --run --passWithNoTests=false --update=none --testNamePattern=. --clearCache=false --no-listTags --standalone=false --dangerouslyIgnoreUnhandledErrors=false --allowOnly=false --fsModuleCache=false --reporter=default --reporter=json --outputFile=.ledgerful/tmp/runner-reports/vitest-{ordinal}.json --reporter=./.ledgerful/tmp/runner-reports/reporter-{ordinal}.mjs"
+            )
+        };
+        for args in [
+            vec!["verify", "--scope", "fast", "--dry-run", "--json"],
+            vec![
+                "verify",
+                "--scope",
+                "fast",
+                "--allow-full-fallback",
+                "--dry-run",
+                "--json",
+            ],
+        ] {
+            let out = spawn_verify(repo.path(), &args, None);
+            assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+            let value = parse_json(&out);
+            assert_eq!(value["refused"], false, "{value}");
+            let steps = value["steps"].as_array().expect("steps array");
+            assert_eq!(steps.len(), 2, "{value}");
+            for (index, (file, ordinal)) in
+                [("src/a.js", 1), ("src/b.js", 2)].into_iter().enumerate()
+            {
+                assert_eq!(steps[index]["command"], literal(file, ordinal), "{value}");
+                assert_eq!(steps[index]["timeoutSecs"], 100, "{value}");
+            }
+        }
+    } else {
+        assert_live_refusal_exact(
+            repo.path(),
+            "vitest_root_other_host",
+            &format!(
+                "fast scope unavailable \u{2014} {}; refusing full suite (~5-8 min)",
+                vt_cli_vt7()
+            ),
+        );
+        let out = spawn_verify(
+            repo.path(),
+            &[
+                "verify",
+                "--scope",
+                "fast",
+                "--allow-full-fallback",
+                "--dry-run",
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+        let value = parse_json(&out);
+        let reason = value["fallbackReason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("fast scope plans Vitest only on a Windows host"),
+            "{value}"
+        );
+        for step in value["steps"].as_array().expect("steps array") {
+            let command = step["command"].as_str().unwrap_or("");
+            assert!(!command.contains("vitest"), "{value}");
+            assert!(!command.starts_with("node "), "{value}");
+        }
+    }
+    #[cfg(windows)]
+    {
+        let live_repo = vitest_repo("5.1.2", &[]);
+        fs::write(live_repo.path().join("src/a.js"), "// y\n").unwrap();
+        let shim = tempdir().unwrap();
+        write_report_shim(shim.path());
+        let report = report_json(1, 0, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        let receipt = good_receipt("5.1.2");
+        set_shim_receipt(shim.path(), None, Some(receipt.as_str()));
+        let out = spawn_verify(
+            live_repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "root live control: stdout={stdout:?} stderr={stderr:?}"
+        );
+        let log = log_text(&shim.path().join("cargo-invocations.log"));
+        assert!(
+            log.contains("related src/a.js"),
+            "root live control log: {log:?}"
+        );
+        let exact = "Verification passed: 1 check ran and succeeded (vitest related src/a.js); 1 test ran, as the runner reported; a quick check can miss affected tests.";
+        let lines = nonempty_lines(&stdout);
+        assert_eq!(
+            lines.iter().filter(|line| **line == exact).count(),
+            1,
+            "{lines:?}"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+        let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+        assert_eq!(out.status.code(), Some(1), "root live: {combined}");
+        assert!(
+            combined.contains("fast scope plans Vitest only on a Windows host"),
+            "root live: {combined}"
+        );
+    }
+}
+
+#[test]
+fn cli_verify_vitest_fast_replay_setting_is_declined_in_dry_run_live_and_fallback() {
+    let mention = "export default { test: { mergeReports: \"blobs\" } };\n";
+    let vt9 = format!(
+        "the Vitest settings file vitest.config.ts mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with your own [[verify.steps]] instead; {NODE_CLI_REMEDY}"
+    );
+    let repo = vitest_repo("5.1.2", &[("vitest.config.ts", mention)]);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    assert_live_refusal_exact(
+        repo.path(),
+        "vitest_replay_mention",
+        &format!("fast scope unavailable \u{2014} {vt9}; refusing full suite (~5-8 min)"),
+    );
+    let oversize = format!("// {}\n", "a".repeat(1_048_573));
+    assert_eq!(oversize.len(), 1_048_577);
+    let vt10 = format!(
+        "the Vitest settings file vitest.config.ts could not be read as UTF-8 text of at most 1 MiB, so fast scope cannot tell whether it makes Vitest replay saved results instead of running tests; use the full check with your own [[verify.steps]] instead; {NODE_CLI_REMEDY}"
+    );
+    let repo10 = vitest_repo("5.1.2", &[("vitest.config.ts", oversize.as_str())]);
+    fs::write(repo10.path().join("src/a.js"), "// y\n").unwrap();
+    assert_live_refusal_exact(
+        repo10.path(),
+        "vitest_replay_unreadable",
+        &format!("fast scope unavailable \u{2014} {vt10}; refusing full suite (~5-8 min)"),
+    );
+    #[cfg(windows)]
+    {
+        let shim = tempdir().unwrap();
+        write_report_shim(shim.path());
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast", "--json"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "live vt9: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stdout.contains("mentions") && stdout.contains("mergeReports"),
+            "live vt9: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("mentions") && stderr.contains("mergeReports"),
+            "live vt9: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            !shim.path().join("cargo-invocations.log").exists(),
+            "live vt9 must not start a step"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "live vt9: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stdout.contains("mentions") && stdout.contains("mergeReports"),
+            "live vt9: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("mentions") && stderr.contains("mergeReports"),
+            "live vt9: stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let shim = tempdir().unwrap();
+        write_report_shim(shim.path());
+        let out = spawn_verify(
+            repo10.path(),
+            &["verify", "--scope", "fast", "--json"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "live vt10: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stdout.contains("could not be read"),
+            "live vt10: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("could not be read"),
+            "live vt10: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            !shim.path().join("cargo-invocations.log").exists(),
+            "live vt10 must not start a step"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let out = spawn_verify(
+            repo10.path(),
+            &["verify", "--scope", "fast", "--json"],
+            None,
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "live vt10: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stdout.contains("could not be read"),
+            "live vt10: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("could not be read"),
+            "live vt10: stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+    let out = spawn_verify(
+        repo.path(),
+        &[
+            "verify",
+            "--scope",
+            "fast",
+            "--allow-full-fallback",
+            "--dry-run",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    let reason = value["fallbackReason"].as_str().unwrap_or("");
+    assert!(reason.contains(&vt9), "{value}");
+    for step in value["steps"].as_array().expect("steps array") {
+        let command = step["command"].as_str().unwrap_or("");
+        assert!(!command.contains("vitest"), "{value}");
+        assert!(!command.starts_with("node "), "{value}");
+    }
+    let control = vitest_repo("5.1.2", &[("vitest.config.ts", "export default {};\n")]);
+    fs::write(control.path().join("src/a.js"), "// y\n").unwrap();
+    if cfg!(windows) {
+        let out = spawn_verify(
+            control.path(),
+            &["verify", "--scope", "fast", "--dry-run", "--json"],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+        let value = parse_json(&out);
+        assert_eq!(value["refused"], false, "{value}");
+        let steps = value["steps"].as_array().expect("steps array");
+        assert_eq!(steps.len(), 1, "{value}");
+        let literal = "node node_modules/vitest/vitest.mjs related src/a.js --run --passWithNoTests=false --update=none --testNamePattern=. --clearCache=false --no-listTags --standalone=false --dangerouslyIgnoreUnhandledErrors=false --allowOnly=false --fsModuleCache=false --reporter=default --reporter=json --outputFile=.ledgerful/tmp/runner-reports/vitest-1.json --reporter=./.ledgerful/tmp/runner-reports/reporter-1.mjs";
+        assert_eq!(steps[0]["command"], literal, "{value}");
+        assert_eq!(steps[0]["timeoutSecs"], 100, "{value}");
+    } else {
+        assert_live_refusal_exact(
+            control.path(),
+            "vitest_clean_other_host",
+            &format!(
+                "fast scope unavailable \u{2014} {}; refusing full suite (~5-8 min)",
+                vt_cli_vt7()
+            ),
+        );
+    }
+}
+
+// ---- 0701: Windows report probes and their helpers (Vitest is planned on Windows only) ----
+
+#[cfg(windows)]
+const REPORT_FLAG_PREFIX: &str = "--outputFile=";
+
+#[cfg(windows)]
+const REPORTER_FLAG_PREFIX: &str = "--reporter=./";
+
+#[cfg(windows)]
+fn write_report_shim(bin_dir: &Path) {
+    fs::create_dir_all(bin_dir).expect("shim dir");
+    let shim_rs = bin_dir.join("node_shim.rs");
+    fs::write(
+        &shim_rs,
+        r#"use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn arg_value<'a>(args: &'a [String], prefix: &str) -> Option<&'a str> {
+    let mut found = None;
+    for arg in args {
+        if arg.starts_with(prefix) {
+            found = Some(&arg[prefix.len()..]);
+        }
+    }
+    found
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let log_before = match env::var("ASSURANCE_SHIM_LOG") {
+        Ok(path) => fs::read_to_string(&path).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let first = log_before.trim().is_empty();
+    if let Ok(path) = env::var("ASSURANCE_SHIM_LOG") {
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(file, "{}", args.join(" "));
+        }
+    }
+    let exe = env::current_exe().expect("current exe");
+    let exe_dir = exe.parent().expect("exe parent").to_path_buf();
+    let cwd = env::current_dir().expect("current dir");
+    let output_arg = arg_value(&args, "--outputFile=");
+    let ordinal = match output_arg {
+        Some(value) => {
+            let file_name = Path::new(value)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            file_name
+                .strip_prefix("vitest-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .unwrap_or("1")
+                .to_string()
+        }
+        None => "1".to_string(),
+    };
+    let reporter_arg = arg_value(&args, "--reporter=./");
+    if let Some(rel) = reporter_arg {
+        let reporter_path = Path::new(rel);
+        let file_name = reporter_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let token = file_name
+            .strip_prefix("reporter-")
+            .and_then(|rest| rest.strip_suffix(".mjs"))
+            .unwrap_or("");
+        let by_ordinal = exe_dir.join(format!("receipt-{}.json", ordinal));
+        let default_receipt = exe_dir.join("receipt.json");
+        let source = if by_ordinal.exists() {
+            Some(by_ordinal)
+        } else if default_receipt.exists() {
+            Some(default_receipt)
+        } else {
+            None
+        };
+        if !token.is_empty() {
+            if first {
+                let _ = fs::write(exe_dir.join("first-token.txt"), token);
+            }
+            if let Some(source) = source {
+                if let Ok(text) = fs::read_to_string(&source) {
+                    let first_token = if first {
+                        token.to_string()
+                    } else {
+                        fs::read_to_string(exe_dir.join("first-token.txt"))
+                            .map(|value| value.trim().to_string())
+                            .unwrap_or_else(|_| token.to_string())
+                    };
+                    let body = text
+                        .replace("TOKEN1", &first_token)
+                        .replace("TOKEN", token);
+                    if let Some(parent) = reporter_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                        let _ = fs::write(parent.join(format!("receipt-{}.json", token)), body);
+                    }
+                }
+            }
+        }
+    }
+    if first {
+        let install_swap = exe_dir.join("install-swap.txt");
+        if install_swap.exists() {
+            if let Ok(version) = fs::read_to_string(&install_swap) {
+                let body = format!(
+                    "{{\"name\":\"vitest\",\"version\":\"{}\"}}",
+                    version.trim()
+                );
+                let target = cwd
+                    .join("node_modules")
+                    .join("vitest")
+                    .join("package.json");
+                let _ = fs::write(target, body);
+            }
+        }
+    }
+    let report_source = {
+        let by_ordinal = exe_dir.join(format!("report-{}.json", ordinal));
+        let default_report = exe_dir.join("report.json");
+        if by_ordinal.exists() {
+            Some(by_ordinal)
+        } else if default_report.exists() {
+            Some(default_report)
+        } else {
+            None
+        }
+    };
+    let mut target_path: Option<PathBuf> = None;
+    if let Some(value) = output_arg {
+        let target = PathBuf::from(value);
+        if let Some(source) = &report_source {
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+                let _ = fs::copy(source, &target);
+            }
+        }
+        target_path = Some(target);
+    }
+    let swap_path = exe_dir.join("swap-target.txt");
+    if swap_path.exists() {
+        if let Some(target) = &target_path {
+            if let Ok(text) = fs::read_to_string(&swap_path) {
+                let mut lines = text.lines();
+                let mode = lines.next().unwrap_or("").trim();
+                let outside = PathBuf::from(lines.next().unwrap_or("").trim());
+                if let Some(parent) = target.parent() {
+                    if mode == "folder" || mode == "ancestor" {
+                        let ancestor = parent.parent().unwrap_or(parent);
+                        let replacement = if mode == "folder" { parent } else { ancestor };
+                        let absolute = if replacement.is_absolute() {
+                            replacement.to_path_buf()
+                        } else {
+                            cwd.join(replacement)
+                        };
+                        let _ = fs::remove_dir_all(replacement);
+                        let status = Command::new("cmd")
+                            .args(["/C", "mklink", "/J"])
+                            .arg(absolute.to_string_lossy().replace('/', "\\"))
+                            .arg(outside.to_string_lossy().replace('/', "\\"))
+                            .output();
+                        match status {
+                            Ok(output) if output.status.success() => {}
+                            _ => std::process::exit(99),
+                        }
+                        if let Some(source) = &report_source {
+                            if mode == "folder" {
+                                let _ = fs::create_dir_all(&outside);
+                                let _ = fs::copy(
+                                    source,
+                                    outside.join(format!("vitest-{}.json", ordinal)),
+                                );
+                            } else if let Some(id) = parent.file_name() {
+                                let _ = fs::create_dir_all(outside.join(id));
+                                let _ = fs::copy(
+                                    source,
+                                    outside
+                                        .join(id)
+                                        .join(format!("vitest-{}.json", ordinal)),
+                                );
+                            }
+                        }
+                    } else if mode == "rename" {
+                        if let Some(id) = parent.file_name() {
+                            let moved_name =
+                                format!("{}.moved", id.to_string_lossy());
+                            let moved = parent.with_file_name(moved_name.as_str());
+                            let _ = fs::rename(parent, &moved);
+                            let _ = fs::create_dir_all(parent);
+                            if let Some(source) = &report_source {
+                                let _ = fs::copy(
+                                    source,
+                                    parent.join(format!("vitest-{}.json", ordinal)),
+                                );
+                            }
+                        }
+                    } else if mode == "ancestor-rename" {
+                        let ancestor = parent.parent().unwrap_or(parent);
+                        if let Some(name) = ancestor.file_name() {
+                            let moved_name =
+                                format!("{}.moved", name.to_string_lossy());
+                            let moved = ancestor.with_file_name(moved_name.as_str());
+                            let _ = fs::rename(ancestor, &moved);
+                        }
+                        if let Some(id) = parent.file_name() {
+                            let recreated = ancestor.join(id);
+                            let _ = fs::create_dir_all(&recreated);
+                            if let Some(source) = &report_source {
+                                let _ = fs::copy(
+                                    source,
+                                    recreated.join(format!("vitest-{}.json", ordinal)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if first {
+        let settings_path = exe_dir.join("settings-write.txt");
+        if settings_path.exists() {
+            if let Ok(text) = fs::read_to_string(&settings_path) {
+                let _ = fs::write(cwd.join("vitest.config.ts"), text);
+            }
+        }
+    }
+    if exe_dir.join("sleep.txt").exists() {
+        let written = target_path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(|folder| fs::read_dir(folder).ok())
+            .map_or(0, |entries| entries.count());
+        let _ = fs::write(exe_dir.join("slept.txt"), written.to_string());
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+    let by_ordinal = exe_dir.join(format!("exit-code-{}.txt", ordinal));
+    let default_exit = exe_dir.join("exit-code.txt");
+    let code_text = if by_ordinal.exists() {
+        fs::read_to_string(&by_ordinal).ok()
+    } else if default_exit.exists() {
+        fs::read_to_string(&default_exit).ok()
+    } else {
+        None
+    };
+    let code = code_text
+        .and_then(|text| text.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    std::process::exit(code);
+}
+"#,
+    )
+    .expect("shim source");
+    let exe = bin_dir.join("node.exe");
+    let status = Command::new("rustc")
+        .arg(&shim_rs)
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc node shim");
+    fs::copy(&exe, bin_dir.join("node")).expect("extensionless pe");
+}
+
+#[cfg(windows)]
+fn set_shim_report(bin_dir: &Path, ordinal: Option<u32>, body: Option<&str>) {
+    let path = match ordinal {
+        Some(n) => bin_dir.join(format!("report-{n}.json")),
+        None => bin_dir.join("report.json"),
+    };
+    match body {
+        Some(text) => fs::write(&path, text).expect("write report template"),
+        None => {
+            if path.exists() {
+                fs::remove_file(&path).expect("remove report template");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_shim_receipt(bin_dir: &Path, ordinal: Option<u32>, body: Option<&str>) {
+    let path = match ordinal {
+        Some(n) => bin_dir.join(format!("receipt-{n}.json")),
+        None => bin_dir.join("receipt.json"),
+    };
+    match body {
+        Some(text) => fs::write(&path, text).expect("write receipt template"),
+        None => {
+            if path.exists() {
+                fs::remove_file(&path).expect("remove receipt template");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_shim_install(bin_dir: &Path, version: Option<&str>) {
+    let path = bin_dir.join("install-swap.txt");
+    match version {
+        Some(text) => fs::write(&path, text).expect("write install swap"),
+        None => {
+            if path.exists() {
+                fs::remove_file(&path).expect("remove install swap");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_shim_exit(bin_dir: &Path, code: i32) {
+    fs::write(bin_dir.join("exit-code.txt"), code.to_string()).expect("write exit code");
+}
+
+#[cfg(windows)]
+fn set_shim_swap(bin_dir: &Path, swap: Option<(&str, &Path)>) {
+    let path = bin_dir.join("swap-target.txt");
+    match swap {
+        Some((mode, outside)) => {
+            fs::write(&path, format!("{mode}\n{}\n", outside.display())).expect("write swap")
+        }
+        None => {
+            if path.exists() {
+                fs::remove_file(&path).expect("remove swap");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_shim_settings(bin_dir: &Path, body: Option<&str>) {
+    let path = bin_dir.join("settings-write.txt");
+    match body {
+        Some(text) => fs::write(&path, text).expect("write settings trigger"),
+        None => {
+            if path.exists() {
+                fs::remove_file(&path).expect("remove settings trigger");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn good_receipt(version: &str) -> String {
+    format!(
+        "{{\"schema\":1,\"token\":\"TOKEN\",\"version\":\"{version}\",\"configuredReplay\":false,\"stateReplay\":false,\"typecheck\":false,\"fsModuleCache\":false}}\n"
+    )
+}
+
+#[cfg(windows)]
+fn assertion_list(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
+    [
+        ("passed", passed),
+        ("failed", failed),
+        ("skipped", pending),
+        ("todo", todo),
+    ]
+    .into_iter()
+    .flat_map(|(status, count)| {
+        let entry = format!("{{\"title\":\"t\",\"status\":\"{status}\"}}");
+        std::iter::repeat_n(entry, count.min(9) as usize)
+    })
+    .collect::<Vec<_>>()
+    .join(",")
+}
+
+#[cfg(windows)]
+fn report_json(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
+    let list = assertion_list(passed, failed, pending, todo);
+    let files = if list.is_empty() {
+        "[]".to_string()
+    } else {
+        format!(
+            "[{{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[{list}],\"message\":\"\"}}]"
+        )
+    };
+    format!(
+        "{{\"numTotalTestSuites\":1,\"numPassedTestSuites\":1,\"numFailedTestSuites\":0,\"numPendingTestSuites\":0,\"numTotalTests\":{},\"numPassedTests\":{passed},\"numFailedTests\":{failed},\"numPendingTests\":{pending},\"numTodoTests\":{todo},\"startTime\":1000,\"success\":true,\"testResults\":{files}}}",
+        passed + failed + pending + todo
+    )
+}
+
+#[cfg(windows)]
+fn vitest_changed_repo(edits: &[&str]) -> (tempfile::TempDir, tempfile::TempDir) {
+    let repo = vitest_repo("5.1.2", &[]);
+    for path in edits {
+        fs::write(repo.path().join(path), "// y\n").unwrap();
+    }
+    let shim = tempdir().unwrap();
+    write_report_shim(shim.path());
+    let receipt = good_receipt("5.1.2");
+    set_shim_receipt(shim.path(), None, Some(receipt.as_str()));
+    (repo, shim)
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_pass_names_tests_ran_and_the_limit() {
+    let report = report_json(3, 0, 2, 1);
+    let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+    set_shim_report(shim.path(), None, Some(report.as_str()));
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim.path()),
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    let assurance_positions: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("Assurance:"))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(assurance_positions.len(), 1, "{lines:?}");
+    let assurance = lines[assurance_positions[0]];
+    assert!(
+        assurance.contains("test cases executed: 3, from the runner's report"),
+        "{lines:?}"
+    );
+    assert!(
+        !assurance.contains("test-case count unavailable"),
+        "{lines:?}"
+    );
+    let exact = "Verification passed: 1 check ran and succeeded (vitest related src/a.js); 3 tests ran, as the runner reported; a quick check can miss affected tests.";
+    assert_eq!(
+        lines.get(assurance_positions[0] + 1).copied(),
+        Some(exact),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("tests ran"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| *line != "Verification passed"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.starts_with("Tests:")),
+        "{lines:?}"
+    );
+    let logged_arg = |log: &str, prefix: &str| -> String {
+        log.split_whitespace()
+            .find(|arg| arg.starts_with(prefix))
+            .map(|arg| arg[prefix.len()..].to_string())
+            .unwrap_or_else(|| panic!("no logged argument with prefix {prefix:?} in {log:?}"))
+    };
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    assert!(
+        log.contains("related src/a.js"),
+        "shim did not run: {log:?}"
+    );
+    let destination = logged_arg(&log, REPORT_FLAG_PREFIX);
+    assert!(
+        destination.starts_with(".ledgerful/tmp/runner-reports/"),
+        "{destination}"
+    );
+    assert_ne!(destination, ".ledgerful/tmp/runner-reports/vitest-1.json");
+    assert!(destination.ends_with("/vitest-1.json"), "{destination}");
+    let reporter = logged_arg(&log, REPORTER_FLAG_PREFIX);
+    assert!(
+        reporter.starts_with(".ledgerful/tmp/runner-reports/"),
+        "{reporter}"
+    );
+    assert_ne!(
+        reporter, ".ledgerful/tmp/runner-reports/reporter-1.mjs",
+        "reporter argument must carry the invocation folder and token"
+    );
+    let destination_folder = destination
+        .rsplit_once('/')
+        .map(|(folder, _)| folder)
+        .expect("destination folder");
+    let reporter_folder = reporter
+        .rsplit_once('/')
+        .map(|(folder, _)| folder)
+        .expect("reporter folder");
+    assert_eq!(
+        reporter_folder, destination_folder,
+        "{destination} {reporter}"
+    );
+    let reporter_file = reporter
+        .rsplit_once('/')
+        .map(|(_, name)| name)
+        .expect("reporter file");
+    let token = reporter_file
+        .strip_prefix("reporter-")
+        .and_then(|rest| rest.strip_suffix(".mjs"))
+        .expect("reporter file name");
+    assert_eq!(token.len(), 32, "{reporter_file}");
+    assert!(
+        token
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()),
+        "{reporter_file}"
+    );
+    let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+    assert!(
+        !reports_dir.exists() || fs::read_dir(&reports_dir).unwrap().next().is_none(),
+        "reports directory must hold no entry afterwards"
+    );
+
+    let one = report_json(1, 0, 0, 0);
+    let (repo_v, shim_v) = vitest_changed_repo(&["src/a.js"]);
+    set_shim_report(shim_v.path(), None, Some(one.as_str()));
+    let out = spawn_verify(
+        repo_v.path(),
+        &["verify", "--scope", "fast", "--verbose"],
+        Some(shim_v.path()),
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    let verbose_pass: Vec<&&str> = lines
+        .iter()
+        .filter(|line| {
+            line.contains(
+                "Verification passed for: node node_modules/vitest/vitest.mjs related src/a.js ",
+            ) && line.ends_with(
+                "; 1 test ran, as the runner reported; a quick check can miss affected tests.",
+            )
+        })
+        .collect();
+    assert_eq!(verbose_pass.len(), 1, "{lines:?}");
+    let assurance_lines: Vec<&&str> = lines
+        .iter()
+        .filter(|line| line.starts_with("Assurance:"))
+        .collect();
+    assert_eq!(assurance_lines.len(), 1, "{lines:?}");
+    assert!(
+        assurance_lines[0].contains("test cases executed: 1, from the runner's report"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.starts_with("Verification passed:")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.starts_with("Tests:")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("test ran"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_stops_when_no_test_ran_table() {
+    let good = good_receipt("5.1.2");
+    let stop = |label: &str, out: &Output, needles: &[&str]| {
+        let stdout = stdout_text(out);
+        let stderr = stderr_text(out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            combined.contains("Could not verify: "),
+            "{label}: {combined}"
+        );
+        for needle in needles {
+            assert!(
+                combined.contains(needle),
+                "{label}: expected {needle:?} in {combined}"
+            );
+        }
+        for line in combined.lines() {
+            assert!(
+                !line.trim_start().starts_with("Verification passed"),
+                "{label}: {line:?}"
+            );
+        }
+    };
+    let run_row = |report: Option<&String>, receipt: Option<&String>, extra: &[&str]| -> Output {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        set_shim_report(shim.path(), None, report.map(String::as_str));
+        set_shim_receipt(shim.path(), None, receipt.map(String::as_str));
+        let mut args = vec!["verify", "--scope", "fast"];
+        args.extend_from_slice(extra);
+        spawn_verify(repo.path(), &args, Some(shim.path()))
+    };
+    let positive = report_json(3, 0, 0, 0);
+    for (label, body, detail) in [
+        (
+            "all_skipped",
+            report_json(0, 0, 2, 1),
+            "0 passed, 0 failed, 2 skipped, 1 todo",
+        ),
+        (
+            "zero_total",
+            report_json(0, 0, 0, 0),
+            "0 passed, 0 failed, 0 skipped, 0 todo",
+        ),
+    ] {
+        let out = run_row(Some(&body), Some(&good), &[]);
+        let expected = format!(
+            "Could not verify: Vitest ran no tests for this step (report: {detail}). The step cannot be counted as a pass."
+        );
+        stop(label, &out, &[expected.as_str()]);
+    }
+    let missing_needles = [
+        "Could not verify: Vitest wrote no test report at .ledgerful/tmp/runner-reports/",
+        "/vitest-1.json. The step cannot be counted as a pass.",
+    ];
+    let out = run_row(None, Some(&good), &[]);
+    stop("missing_report", &out, &missing_needles);
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        let planted = report_json(9, 0, 0, 0);
+        let path = repo
+            .path()
+            .join(".ledgerful/tmp/runner-reports/vitest-1.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &planted).unwrap();
+        set_shim_report(shim.path(), None, None);
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        stop("stale_report", &out, &missing_needles);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            planted,
+            "planted report must survive"
+        );
+    }
+    let unreadable_rows = [
+        ("empty_file", String::new()),
+        ("malformed", "{ not json".to_string()),
+        ("missing_field", positive.replace(",\"numTodoTests\":0", "")),
+        (
+            "negative",
+            positive.replace("\"numPassedTests\":3", "\"numPassedTests\":-1"),
+        ),
+        (
+            "fractional",
+            positive.replace("\"numPassedTests\":3", "\"numPassedTests\":1.5"),
+        ),
+        (
+            "empty_results",
+            report_json(0, 0, 0, 0).replace("\"numPassedTests\":0", "\"numPassedTests\":3"),
+        ),
+        (
+            "entry_without_results",
+            positive.replace("\"assertionResults\"", "\"other\""),
+        ),
+    ];
+    let unreadable_needles = [
+        "Could not verify: Vitest's test report at .ledgerful/tmp/runner-reports/",
+        "/vitest-1.json could not be read. The step cannot be counted as a pass.",
+    ];
+    for (label, body) in unreadable_rows {
+        let out = run_row(Some(&body), Some(&good), &[]);
+        stop(label, &out, &unreadable_needles);
+    }
+    let contradiction = report_json(2, 1, 0, 0);
+    let out = run_row(Some(&contradiction), Some(&good), &[]);
+    stop(
+        "contradiction",
+        &out,
+        &[
+            "Could not verify: Vitest's test report lists 1 failed test(s) although Vitest exited 0. The step cannot be counted as a pass.",
+        ],
+    );
+    let failed_suite = report_json(3, 0, 0, 0)
+        .replace("\"numFailedTestSuites\":0", "\"numFailedTestSuites\":1")
+        .replace("\"success\":true", "\"success\":false");
+    let out = run_row(Some(&failed_suite), Some(&good), &[]);
+    stop(
+        "failed_suite",
+        &out,
+        &[
+            "Could not verify: Vitest's test report lists 1 failed test file(s) or suite(s) although Vitest exited 0. The step cannot be counted as a pass.",
+        ],
+    );
+    let unaccounted = report_json(3, 0, 0, 0).replace("\"numTotalTests\":3", "\"numTotalTests\":4");
+    let out = run_row(Some(&unaccounted), Some(&good), &[]);
+    stop(
+        "unaccounted",
+        &out,
+        &[
+            "Could not verify: Vitest's test report contradicts itself: its totals and its list of tests differ. The step cannot be counted as a pass.",
+        ],
+    );
+    let out = run_row(Some(&positive), Some(&good), &["--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["steps"][0]["exitCode"], 0, "{value}");
+    let assurance = &value["executionAssurance"];
+    assert_eq!(assurance["testCaseCountStatus"], "unavailable", "{value}");
+    assert!(assurance["testCasesRun"].is_null(), "{value}");
+    let json_body = report_json(0, 0, 2, 0);
+    let out = run_row(Some(&json_body), Some(&good), &["--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["steps"][0]["exitCode"], 125, "{value}");
+
+    let no_receipt_needles = [
+        "Could not verify: Vitest left no Ledgerful run receipt at .ledgerful/tmp/runner-reports/",
+        ".json, so this run cannot be tied to this step. The step cannot be counted as a pass.",
+    ];
+    let out = run_row(Some(&positive), None, &[]);
+    stop("no_receipt", &out, &no_receipt_needles);
+    let out = run_row(None, None, &[]);
+    stop("no_receipt_missing_report", &out, &no_receipt_needles);
+    let bad_base = good.trim_end().to_string();
+    let padding = " ".repeat(4097 - bad_base.len());
+    let oversize = format!("{bad_base}{padding}");
+    assert_eq!(oversize.len(), 4097);
+    let bad_rows = [
+        ("receipt_empty", String::new()),
+        ("receipt_not_json", "{ not json".to_string()),
+        (
+            "receipt_unknown_field",
+            good.replace("}\n", ",\"extra\":1}\n"),
+        ),
+        (
+            "receipt_duplicate_field",
+            good.replace(
+                "\"typecheck\":false",
+                "\"typecheck\":false,\"typecheck\":false",
+            ),
+        ),
+        (
+            "receipt_schema_2",
+            good.replace("\"schema\":1", "\"schema\":2"),
+        ),
+        ("receipt_oversize", oversize),
+        (
+            "receipt_wrong_type",
+            good.replace("\"typecheck\":false", "\"typecheck\":\"no\""),
+        ),
+        (
+            "foreign_token",
+            good.replace(
+                "\"token\":\"TOKEN\"",
+                "\"token\":\"00000000000000000000000000000000\"",
+            ),
+        ),
+    ];
+    let bad_needles = [
+        "Could not verify: the Ledgerful run receipt at .ledgerful/tmp/runner-reports/",
+        ".json could not be read or does not belong to this step. The step cannot be counted as a pass.",
+    ];
+    for (label, body) in bad_rows {
+        let out = run_row(Some(&positive), Some(&body), &[]);
+        stop(label, &out, &bad_needles);
+    }
+    let expected_stop =
+        |reason: &str| format!("Could not verify: {reason}. The step cannot be counted as a pass.");
+    let body = good_receipt("4.1.12");
+    let out = run_row(Some(&positive), Some(&body), &[]);
+    let needle =
+        expected_stop("the run receipt names Vitest release 4.1.12, not the planned 5.1.2");
+    stop("wrong_release", &out, &[needle.as_str()]);
+    let body = good_receipt("5.1.2-rc.1");
+    let out = run_row(Some(&positive), Some(&body), &[]);
+    let needle =
+        expected_stop("the run receipt names Vitest release <unrecognised>, not the planned 5.1.2");
+    stop("unparsable_release", &out, &[needle.as_str()]);
+    for (label, body, words) in [
+        (
+            "saved_configured",
+            good.replace("\"configuredReplay\":false", "\"configuredReplay\":true"),
+            "requested by the configuration: yes; saved results loaded: no",
+        ),
+        (
+            "saved_state",
+            good.replace("\"stateReplay\":false", "\"stateReplay\":true"),
+            "requested by the configuration: no; saved results loaded: yes",
+        ),
+        (
+            "saved_both",
+            good.replace("\"configuredReplay\":false", "\"configuredReplay\":true")
+                .replace("\"stateReplay\":false", "\"stateReplay\":true"),
+            "requested by the configuration: yes; saved results loaded: yes",
+        ),
+        (
+            "saved_beats_typecheck",
+            good.replace("\"configuredReplay\":false", "\"configuredReplay\":true")
+                .replace("\"typecheck\":false", "\"typecheck\":true"),
+            "requested by the configuration: yes; saved results loaded: no",
+        ),
+    ] {
+        let out = run_row(Some(&positive), Some(&body), &[]);
+        let needle = expected_stop(&format!(
+            "Vitest replayed saved results instead of running tests ({words}), so no test is counted as run"
+        ));
+        stop(label, &out, &[needle.as_str()]);
+    }
+    let body = good.replace("\"typecheck\":false", "\"typecheck\":true");
+    let out = run_row(Some(&positive), Some(&body), &[]);
+    let needle = expected_stop(
+        "the project turns on Vitest type checking, which fast scope does not support, so the test count cannot be trusted",
+    );
+    stop("typecheck", &out, &[needle.as_str()]);
+    let body = good.replace("\"fsModuleCache\":false", "\"fsModuleCache\":true");
+    let out = run_row(Some(&positive), Some(&body), &[]);
+    let needle = expected_stop(
+        "the project turns on the Vitest file-module cache, which fast scope does not support, so a result may come from saved modules",
+    );
+    stop("cache", &out, &[needle.as_str()]);
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_failing_run_is_a_failure_not_unverified() {
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        let report = report_json(2, 1, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        set_shim_exit(shim.path(), 1);
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout={stdout:?} stderr={stderr:?}"
+        );
+        let log = log_text(&shim.path().join("cargo-invocations.log"));
+        assert!(
+            log.contains("related src/a.js"),
+            "shim did not run: {log:?}"
+        );
+        assert!(
+            !combined.contains("Could not verify"),
+            "a genuine failure must not read as unverified: {combined}"
+        );
+    }
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        let report = report_json(3, 0, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        set_shim_exit(shim.path(), 125);
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast", "--json"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout={stdout:?} stderr={stderr:?}"
+        );
+        let value = parse_json(&out);
+        assert_eq!(value["steps"][0]["exitCode"], 125, "{value}");
+        assert!(
+            !combined.contains("Could not verify"),
+            "a genuine runner 125 must be preserved: {combined}"
+        );
+    }
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        let report = report_json(0, 0, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        set_shim_exit(shim.path(), 1);
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            !combined.contains("Could not verify"),
+            "a genuine failure with a zero report must not read as unverified: {combined}"
+        );
+        let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+        assert!(
+            !reports_dir.exists() || fs::read_dir(&reports_dir).unwrap().next().is_none(),
+            "failed step cleanup must leave no entry"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_two_files_sum_the_counts_and_each_step_has_its_own_receipt() {
+    let parse_arg = |line: &str, prefix: &str| -> String {
+        line.split_whitespace()
+            .find(|arg| arg.starts_with(prefix))
+            .map(|arg| arg[prefix.len()..].to_string())
+            .unwrap_or_else(|| panic!("missing {prefix:?} in {line:?}"))
+    };
+    let report = report_json(3, 0, 0, 0);
+    let (repo, shim) = vitest_changed_repo(&["src/a.js", "src/b.js"]);
+    set_shim_report(shim.path(), None, Some(report.as_str()));
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim.path()),
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let lines = nonempty_lines(&stdout);
+    let assurance = lines
+        .iter()
+        .find(|line| line.starts_with("Assurance:"))
+        .expect("assurance line");
+    assert!(
+        assurance.contains("test cases executed: 6, from the runner's report"),
+        "{lines:?}"
+    );
+    let exact = "Verification passed: 2 checks ran and succeeded (vitest related src/a.js; vitest related src/b.js); 6 tests ran, as the runner reported; a quick check can miss affected tests.";
+    assert_eq!(
+        lines.iter().filter(|line| **line == exact).count(),
+        1,
+        "{lines:?}"
+    );
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    let log_lines: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).collect();
+    assert_eq!(log_lines.len(), 2, "{log:?}");
+    let d1 = parse_arg(log_lines[0], REPORT_FLAG_PREFIX);
+    let d2 = parse_arg(log_lines[1], REPORT_FLAG_PREFIX);
+    assert!(d1.starts_with(".ledgerful/tmp/runner-reports/"), "{d1}");
+    assert!(d1.ends_with("/vitest-1.json"), "{d1}");
+    assert!(d2.ends_with("/vitest-2.json"), "{d2}");
+    assert_ne!(d1, d2);
+    assert_eq!(
+        d1.rsplit_once('/').map(|(folder, _)| folder),
+        d2.rsplit_once('/').map(|(folder, _)| folder),
+        "{d1} {d2}"
+    );
+    let r1 = parse_arg(log_lines[0], REPORTER_FLAG_PREFIX);
+    let r2 = parse_arg(log_lines[1], REPORTER_FLAG_PREFIX);
+    assert_ne!(
+        r1.rsplit_once('/').map(|(_, name)| name),
+        r2.rsplit_once('/').map(|(_, name)| name),
+        "{r1} {r2}"
+    );
+    assert_eq!(
+        r1.rsplit_once('/').map(|(folder, _)| folder),
+        d1.rsplit_once('/').map(|(folder, _)| folder),
+        "{r1} {d1}"
+    );
+    assert_eq!(
+        r2.rsplit_once('/').map(|(folder, _)| folder),
+        d2.rsplit_once('/').map(|(folder, _)| folder),
+        "{r2} {d2}"
+    );
+    let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+    assert!(
+        !reports_dir.exists() || fs::read_dir(&reports_dir).unwrap().next().is_none(),
+        "reports directory must hold no entry afterwards"
+    );
+
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js", "src/b.js"]);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        let wrong = good_receipt("4.1.12");
+        set_shim_receipt(shim.path(), Some(2), Some(wrong.as_str()));
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast", "--json"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "wrong release: stdout={stdout:?} stderr={stderr:?}"
+        );
+        let value = parse_json(&out);
+        let steps = value["steps"].as_array().expect("steps array");
+        assert_eq!(steps.len(), 2, "{value}");
+        assert_eq!(steps[0]["exitCode"], 0, "{value}");
+        assert_eq!(steps[1]["exitCode"], 125, "{value}");
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("the run receipt names Vitest release 4.1.12, not the planned 5.1.2"),
+            "{combined}"
+        );
+    }
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js", "src/b.js"]);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        let reused = good_receipt("5.1.2").replace("TOKEN", "TOKEN1");
+        set_shim_receipt(shim.path(), Some(2), Some(reused.as_str()));
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast", "--json"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "reused token: stdout={stdout:?} stderr={stderr:?}"
+        );
+        let value = parse_json(&out);
+        let steps = value["steps"].as_array().expect("steps array");
+        assert_eq!(steps.len(), 2, "{value}");
+        assert_eq!(steps[0]["exitCode"], 0, "{value}");
+        assert_eq!(steps[1]["exitCode"], 125, "{value}");
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("the Ledgerful run receipt at ")
+                && combined.contains("could not be read or does not belong to this step"),
+            "{combined}"
+        );
+    }
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js", "src/b.js"]);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        set_shim_install(shim.path(), Some("4.1.12"));
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "install swap: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            combined.contains("the project changed after planning"),
+            "{combined}"
+        );
+        assert!(combined.contains("4.1.12"), "{combined}");
+        let log = log_text(&shim.path().join("cargo-invocations.log"));
+        let log_lines: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).collect();
+        assert_eq!(log_lines.len(), 1, "{log:?}");
+        assert!(log_lines[0].contains("related src/a.js"), "{log:?}");
+        assert!(!log.contains("related src/b.js"), "{log:?}");
+        let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+        assert!(
+            !reports_dir.exists() || fs::read_dir(&reports_dir).unwrap().next().is_none(),
+            "install swap must leave no entry"
+        );
+    }
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js", "src/b.js"]);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        set_shim_settings(
+            shim.path(),
+            Some("export default { test: { mergeReports: \"blobs\" } };\n"),
+        );
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "settings write: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            combined.contains("the project changed after planning"),
+            "{combined}"
+        );
+        assert!(combined.contains("mentions `mergeReports`"), "{combined}");
+        let log = log_text(&shim.path().join("cargo-invocations.log"));
+        let log_lines: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).collect();
+        assert_eq!(log_lines.len(), 1, "{log:?}");
+        assert!(log_lines[0].contains("related src/a.js"), "{log:?}");
+        for line in nonempty_lines(&stdout) {
+            assert!(
+                !line.starts_with("Verification passed"),
+                "settings write: {line:?}"
+            );
+        }
+        let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+        assert!(reports_dir.exists(), "reports parent should remain");
+        assert_eq!(
+            fs::read_dir(&reports_dir).unwrap().count(),
+            0,
+            "reports parent must be empty"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_a_report_planted_for_another_invocation_is_ignored() {
+    let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+    let positive = report_json(3, 0, 0, 0);
+    let receipt = good_receipt("5.1.2");
+    let template_report = repo
+        .path()
+        .join(".ledgerful/tmp/runner-reports/vitest-1.json");
+    let other_report = repo
+        .path()
+        .join(".ledgerful/tmp/runner-reports/other-run/vitest-1.json");
+    let template_receipt = repo
+        .path()
+        .join(".ledgerful/tmp/runner-reports/receipt-00000000000000000000000000000000.json");
+    for path in [&template_report, &other_report, &template_receipt] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(&template_report, &positive).unwrap();
+    fs::write(&other_report, &positive).unwrap();
+    fs::write(&template_receipt, &receipt).unwrap();
+    set_shim_report(shim.path(), None, None);
+    set_shim_receipt(shim.path(), None, None);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim.path()),
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    let combined = format!("{stdout}\n{stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        combined.contains(
+            "Could not verify: Vitest left no Ledgerful run receipt at .ledgerful/tmp/runner-reports/"
+        ),
+        "{combined}"
+    );
+    assert!(
+        combined.contains(
+            ".json, so this run cannot be tied to this step. The step cannot be counted as a pass."
+        ),
+        "{combined}"
+    );
+    for line in combined.lines() {
+        assert!(
+            !line.trim_start().starts_with("Verification passed"),
+            "{line:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&template_report).unwrap(), positive);
+    assert_eq!(fs::read_to_string(&other_report).unwrap(), positive);
+    assert_eq!(fs::read_to_string(&template_receipt).unwrap(), receipt);
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_pass_then_zero_stops_with_exit_125_in_json() {
+    let report_one = report_json(3, 0, 0, 0);
+    let report_two = report_json(0, 0, 2, 0);
+    let (repo, shim) = vitest_changed_repo(&["src/a.js", "src/b.js"]);
+    set_shim_report(shim.path(), Some(1), Some(report_one.as_str()));
+    set_shim_report(shim.path(), Some(2), Some(report_two.as_str()));
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--json"],
+        Some(shim.path()),
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], false, "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 2, "{value}");
+    assert_eq!(steps[0]["exitCode"], 0, "{value}");
+    assert_eq!(steps[1]["exitCode"], 125, "{value}");
+    let log = log_text(&shim.path().join("cargo-invocations.log"));
+    assert!(
+        log.contains("related src/a.js") && log.contains("related src/b.js"),
+        "both steps must run: {log:?}"
+    );
+    let (repo_h, shim_h) = vitest_changed_repo(&["src/a.js", "src/b.js"]);
+    set_shim_report(shim_h.path(), Some(1), Some(report_one.as_str()));
+    set_shim_report(shim_h.path(), Some(2), Some(report_two.as_str()));
+    let out = spawn_verify(
+        repo_h.path(),
+        &["verify", "--scope", "fast"],
+        Some(shim_h.path()),
+    );
+    let stdout = stdout_text(&out);
+    let stderr = stderr_text(&out);
+    let combined = format!("{stdout}\n{stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "human: stdout={stdout:?} stderr={stderr:?}"
+    );
+    for line in combined.lines() {
+        assert!(
+            !line.trim_start().starts_with("Verification passed"),
+            "{line:?}"
+        );
+    }
+    assert!(
+        combined.contains("Could not verify: Vitest ran no tests for this step"),
+        "{combined}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_a_later_step_writes_nothing_through_a_replaced_folder() {
+    for mode in ["folder", "ancestor"] {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js", "src/b.js"]);
+        let report = report_json(3, 0, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        let outside = tempdir().unwrap();
+        set_shim_swap(shim.path(), Some((mode, outside.path())));
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+        assert_eq!(out.status.code(), Some(1), "{mode}: {combined}");
+        assert!(
+            combined.contains("Vitest's test report folder changed before the step was prepared"),
+            "{mode}: {combined}"
+        );
+        let mut names = Vec::new();
+        let mut folders = vec![outside.path().to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    folders.push(entry.path());
+                } else {
+                    names.push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert_eq!(names, ["vitest-1.json"], "{mode}");
+        let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+        let junction = if mode == "folder" {
+            fs::read_dir(&reports_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+        } else {
+            reports_dir
+        };
+        fs::remove_dir(&junction).expect("remove junction");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_a_timed_out_step_leaves_no_files() {
+    let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+    let report = report_json(3, 0, 0, 0);
+    set_shim_report(shim.path(), None, Some(report.as_str()));
+    fs::write(shim.path().join("sleep.txt"), "").unwrap();
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--timeout", "8"],
+        Some(shim.path()),
+    );
+    let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+    assert_eq!(out.status.code(), Some(1), "{combined}");
+    assert!(combined.contains("Step timed out after"), "{combined}");
+    // The reporter, the report and the receipt were there when the time ran out.
+    let written = fs::read_to_string(shim.path().join("slept.txt")).expect("the stand-in slept");
+    assert_eq!(written, "3", "{combined}");
+    let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+    let left: Vec<std::path::PathBuf> = match fs::read_dir(&reports_dir) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read {}: {error}", reports_dir.display()),
+    };
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_a_replaced_ancestor_is_never_followed() {
+    for mode in ["folder", "ancestor", "rename", "ancestor-rename"] {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        let report = report_json(3, 0, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        let outside = tempdir().unwrap();
+        let keep = "keep\n";
+        fs::write(outside.path().join("keep.txt"), keep).unwrap();
+        set_shim_swap(shim.path(), Some((mode, outside.path())));
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{mode}: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            combined.contains("Could not verify: the test report folder "),
+            "{mode}: {combined}"
+        );
+        assert!(
+            combined.contains("changed while Vitest ran"),
+            "{mode}: {combined}"
+        );
+        for line in combined.lines() {
+            assert!(
+                !line.trim_start().starts_with("Verification passed"),
+                "{mode}: {line:?}"
+            );
+        }
+        let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+        match mode {
+            "folder" => {
+                let entries: Vec<std::path::PathBuf> = fs::read_dir(&reports_dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                assert_eq!(entries.len(), 1, "{mode}: {entries:?}");
+                fs::remove_dir(&entries[0]).expect("remove junction");
+                assert_eq!(
+                    fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+                    keep
+                );
+                assert_eq!(
+                    fs::read_to_string(outside.path().join("vitest-1.json")).unwrap(),
+                    report
+                );
+            }
+            "ancestor" => {
+                fs::remove_dir(&reports_dir).expect("remove ancestor junction");
+                assert_eq!(
+                    fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+                    keep
+                );
+                let dirs: Vec<std::path::PathBuf> = fs::read_dir(outside.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .filter(|entry| entry.file_type().unwrap().is_dir())
+                    .map(|entry| entry.path())
+                    .collect();
+                assert_eq!(dirs.len(), 1, "{mode}: {dirs:?}");
+                assert_eq!(
+                    fs::read_to_string(dirs[0].join("vitest-1.json")).unwrap(),
+                    report
+                );
+            }
+            "rename" => {
+                let entries: Vec<std::path::PathBuf> = fs::read_dir(&reports_dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                assert_eq!(entries.len(), 2, "{mode}: {entries:?}");
+                let moved = entries
+                    .iter()
+                    .find(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.ends_with(".moved"))
+                    })
+                    .expect("moved folder");
+                let recreated = entries
+                    .iter()
+                    .find(|path| *path != moved)
+                    .expect("recreated folder");
+                assert!(moved.is_dir(), "{mode}: {moved:?}");
+                assert_eq!(
+                    fs::read_to_string(recreated.join("vitest-1.json")).unwrap(),
+                    report
+                );
+            }
+            _ => {
+                let moved = reports_dir.with_file_name("runner-reports.moved");
+                assert!(moved.is_dir(), "{mode}: {moved:?}");
+                let ids: Vec<std::path::PathBuf> = fs::read_dir(&reports_dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                assert_eq!(ids.len(), 1, "{mode}: {ids:?}");
+                assert_eq!(
+                    fs::read_to_string(ids[0].join("vitest-1.json")).unwrap(),
+                    report
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_failed_step_cleanup_is_scoped_and_revalidated() {
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        let report = report_json(2, 1, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        set_shim_exit(shim.path(), 1);
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            combined.contains(
+                "Verification failed for: node node_modules/vitest/vitest.mjs related src/a.js"
+            ),
+            "{combined}"
+        );
+        assert!(
+            !combined.contains("Could not verify"),
+            "failed step must stay a failure: {combined}"
+        );
+        let log = log_text(&shim.path().join("cargo-invocations.log"));
+        assert!(
+            log.contains("related src/a.js"),
+            "shim did not run: {log:?}"
+        );
+    }
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+        let other = reports_dir.join("other-run/vitest-1.json");
+        let other_body = report_json(7, 0, 0, 0);
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, &other_body).unwrap();
+        let report = report_json(0, 0, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        set_shim_exit(shim.path(), 1);
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            combined.contains(
+                "Verification failed for: node node_modules/vitest/vitest.mjs related src/a.js"
+            ),
+            "{combined}"
+        );
+        assert!(
+            !combined.contains("Could not verify"),
+            "failed step must stay a failure: {combined}"
+        );
+        let log = log_text(&shim.path().join("cargo-invocations.log"));
+        assert!(
+            log.contains("related src/a.js"),
+            "shim did not run: {log:?}"
+        );
+        let names: Vec<String> = fs::read_dir(&reports_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["other-run".to_string()], "{names:?}");
+        assert_eq!(fs::read_to_string(&other).unwrap(), other_body);
+    }
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        let report = report_json(2, 1, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        set_shim_exit(shim.path(), 1);
+        let outside = tempdir().unwrap();
+        let keep = "keep\n";
+        fs::write(outside.path().join("keep.txt"), keep).unwrap();
+        set_shim_swap(shim.path(), Some(("folder", outside.path())));
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "folder swap: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            combined.contains(
+                "Verification failed for: node node_modules/vitest/vitest.mjs related src/a.js"
+            ),
+            "{combined}"
+        );
+        assert!(
+            !combined.contains("Could not verify"),
+            "failed step must stay a failure: {combined}"
+        );
+        let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+        let entries: Vec<std::path::PathBuf> = fs::read_dir(&reports_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        fs::remove_dir(&entries[0]).expect("remove junction");
+        assert_eq!(
+            fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+            keep
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("vitest-1.json")).unwrap(),
+            report
+        );
+    }
+    {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js"]);
+        let report = report_json(2, 1, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        set_shim_exit(shim.path(), 1);
+        let outside = tempdir().unwrap();
+        set_shim_swap(shim.path(), Some(("rename", outside.path())));
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let stdout = stdout_text(&out);
+        let stderr = stderr_text(&out);
+        let combined = format!("{stdout}\n{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "rename swap: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            combined.contains(
+                "Verification failed for: node node_modules/vitest/vitest.mjs related src/a.js"
+            ),
+            "{combined}"
+        );
+        assert!(
+            !combined.contains("Could not verify"),
+            "failed step must stay a failure: {combined}"
+        );
+        let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+        let entries: Vec<std::path::PathBuf> = fs::read_dir(&reports_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let moved = entries
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".moved"))
+            })
+            .expect("moved folder");
+        let recreated = entries
+            .iter()
+            .find(|path| *path != moved)
+            .expect("recreated folder");
+        assert!(moved.is_dir(), "{moved:?}");
+        assert_eq!(
+            fs::read_to_string(recreated.join("vitest-1.json")).unwrap(),
+            report
+        );
+    }
 }

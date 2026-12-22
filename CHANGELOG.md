@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Let `ledgerful verify --scope fast` check a Vitest project on Windows: for Vitest 5.1.2 and 4.1.12 it runs `vitest related` on each changed code file (at most 4), declines before running anything when a Vitest or Vite settings file that Vitest looks up by name mentions `mergeReports` or cannot be read as text, has a small Ledgerful reporter record whether Vitest replayed saved results, stops a run that exited 0 with `Could not verify:` when no test actually ran, when a setting hidden in another file made Vitest replay saved results, when type checking or the file-module cache is turned on, or when its JSON report or run receipt is missing, unreadable or contradicts the exit code or itself, and otherwise passes and says how many tests ran and that a quick check can miss some. Vitest was observed by hand on one Windows machine; CI never runs it.
+
 ### Fixed
 
 - Keep change evidence working in repositories with symbolic links or submodules: changed links and submodules are counted as omitted file rows without being shown or read, comparisons stay unavailable for those pairs, and recorded verification attempts remain visible when a parent tree cannot be checked strictly.

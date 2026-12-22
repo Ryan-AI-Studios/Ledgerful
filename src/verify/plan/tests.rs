@@ -11851,9 +11851,9 @@ fn node_fast_pin_shared_infrastructure_path_runs_full_plan() {
 
 const NODE_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
-const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, so fast scope cannot tell which test files cover a change";
+const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change";
 
-const NODE_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test` run would skip";
+const NODE_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip";
 
 const NODE_BAD_MANIFEST: &str = "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change";
 
@@ -12022,6 +12022,33 @@ fn node_fast_sibling_test_plans_one_node_test_step() {
 }
 
 #[test]
+fn node_fast_test_file_named_like_vitest_stays_a_node_test_step() {
+    let file = "test/fixture_node_modules/vitest/vitest.mjs";
+    let (_tmp, root) = node_fixture(&[file]);
+    let plan = deno_plan(
+        &root,
+        vec![node_change(file)],
+        &node_script_profile(),
+        false,
+    );
+    assert_eq!(plan.steps.len(), 1, "{plan:?}");
+    assert_eq!(plan.steps[0].command, format!("node --test {file}"));
+    let prepared = crate::verify::runner::prepare_rule_step(
+        &plan.steps[0],
+        false,
+        &crate::platform::process_policy::ProcessPolicy::default(),
+    )
+    .expect("node --test must prepare Direct");
+    let steps = [(
+        plan.steps[0].command.as_str(),
+        prepared.executable.as_str(),
+        prepared.args.as_slice(),
+    )];
+    let kept = crate::verify::runner_evidence::preflight_runner_steps(&steps).unwrap();
+    assert!(kept[0].is_none());
+}
+
+#[test]
 fn node_fast_naming_forms_and_negative_names_table() {
     for sibling in [
         "a.test.js",
@@ -12140,7 +12167,7 @@ fn node_fast_project_level_refusals_table() {
         "{\"scripts\":{\"lint\":\"x\"}}\n",
         r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
         r#"{"scripts":{"test":"jest"}}"#,
-        r#"{"scripts":{"test":"vitest run"}}"#,
+        r#"{"scripts":{"test":"vitest run --coverage"}}"#,
         r#"{"scripts":{"test":"mocha"}}"#,
         r#"{"scripts":{"test":"node --test test/"}}"#,
         r#"{"scripts":{"test":"node --test --experimental-test-coverage"}}"#,
@@ -12903,4 +12930,1921 @@ fn node_fast_planner_fails_closed_without_package_json_and_selection() {
             "{label}"
         );
     }
+}
+
+// ---- 0701: Vitest fast planner ----
+// Push 1: pins. Each passes on the base and must pass unchanged after the change.
+
+const VITEST_PKG_RUN: &str = "{\"name\":\"fx\",\"scripts\":{\"test\":\"vitest run\"}}\n";
+
+fn vitest_fixture(
+    package_json: &str,
+    version: &str,
+    files: &[&str],
+) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(String, String)> = vec![
+        ("package.json".to_string(), package_json.to_string()),
+        (
+            "node_modules/vitest/package.json".to_string(),
+            format!("{{\"name\":\"vitest\",\"version\":\"{version}\"}}\n"),
+        ),
+        (
+            "node_modules/vitest/vitest.mjs".to_string(),
+            "// x\n".to_string(),
+        ),
+    ];
+    entries.extend(
+        files
+            .iter()
+            .map(|path| ((*path).to_string(), "// x\n".to_string())),
+    );
+    const SETTINGS_NAMES: [&str; 12] = [
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vitest.config.cts",
+        "vitest.config.js",
+        "vitest.config.mjs",
+        "vitest.config.cjs",
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.cts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vite.config.cjs",
+    ];
+    if version == "4.1.12" && !files.iter().any(|path| SETTINGS_NAMES.contains(path)) {
+        entries.push((
+            "vitest.config.ts".to_string(),
+            "export default {};\n".to_string(),
+        ));
+    }
+    let pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    foreign_fixture(&pairs)
+}
+
+#[test]
+fn vitest_pin_other_test_scripts_stay_refused() {
+    for script in [
+        "vitest run --coverage",
+        "vitest --watch",
+        "npx vitest",
+        "cross-env CI=1 vitest run",
+        "vitest run --reporter=dot",
+        "vitest run --config ci.config.ts",
+        "vitest --config=ci.config.ts",
+        "vitest related",
+        "vitest  run",
+        "jest",
+        "mocha",
+        "ava",
+    ] {
+        let package = format!("{{\"scripts\":{{\"test\":\"{script}\"}}}}");
+        let (_tmp, root) = vitest_fixture(&package, "5.1.2", &["src/a.js", "src/a.test.js"]);
+        let plan = deno_plan(
+            &root,
+            vec![node_change("src/a.js")],
+            &node_script_profile(),
+            false,
+        );
+        assert_node_refused(&plan, NODE_NO_RUNNER, script);
+    }
+}
+
+#[test]
+fn vitest_pin_node_builtin_classification_not_widened() {
+    let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js", "vite.config.js"]);
+    for path in [
+        "src/b.ts",
+        "src/b.mts",
+        "src/b.cts",
+        "src/b.tsx",
+        "src/b.jsx",
+        "src/b.d.ts",
+        "src/b.vue",
+    ] {
+        let plan = node_plan(&root, vec![node_change("src/a.js"), node_change(path)]);
+        assert_node_refused(&plan, &node_unowned(path), path);
+    }
+    let plan = node_plan(&root, vec![node_change("vite.config.js")]);
+    assert_node_refused(
+        &plan,
+        &node_no_test_trigger("vite.config.js"),
+        "vite.config.js",
+    );
+    for path in ["README.md", "docs/guide.md", "docs/logo.png"] {
+        assert!(super::node::is_cheap_document(Path::new(path)), "{path}");
+    }
+    for path in [
+        "src/a.js",
+        "src/a.ts",
+        "vite.config.ts",
+        "package.json",
+        "docs/notes.txt",
+        ".gitignore",
+    ] {
+        assert!(!super::node::is_cheap_document(Path::new(path)), "{path}");
+    }
+}
+
+#[test]
+fn vitest_full_pin_project_full_plan_unchanged() {
+    let package = "{\"scripts\":{\"test\":\"vitest run\",\"lint\":\"x\",\"test:ci\":\"x\",\"build\":\"x\"}}\n";
+    let (_tmp, root) = vitest_fixture(package, "5.1.2", &["src/a.js"]);
+    let profile = node_profile();
+
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &profile, true);
+    assert!(!plan.refused, "{plan:?}");
+    let want = [
+        "git diff --cached --check",
+        "git diff --check",
+        "npm run build",
+        "npm run lint",
+        "npm run test:ci",
+    ];
+    assert_eq!(node_sorted_commands(&plan), want, "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.starts_with("node "), "{command}");
+        assert!(!command.contains("vitest"), "{command}");
+        assert_ne!(command, "npm run test", "{plan:?}");
+    }
+
+    let plan = deno_plan(&root, vec![node_change("src/a.js")], &profile, false);
+    assert!(plan.refused, "{plan:?}");
+    assert!(plan.steps.is_empty(), "{plan:?}");
+}
+
+#[test]
+fn vitest_fast_pin_shared_infrastructure_runs_full_plan() {
+    let (_tmp, root) = vitest_fixture(
+        VITEST_PKG_RUN,
+        "5.1.2",
+        &["src/config/settings.js", "src/config/settings.test.js"],
+    );
+    let profile = node_script_profile();
+    let plan = deno_plan(
+        &root,
+        deno_changes(&["src/config/settings.js"]),
+        &profile,
+        false,
+    );
+    assert!(!plan.refused, "{plan:?}");
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full("shared infrastructure touched")),
+        "{plan:?}"
+    );
+    let full = py_full_plan(
+        &root,
+        &profile,
+        &Rules::default(),
+        &crate::config::model::VerifyConfig::default(),
+        &[],
+    );
+    assert_eq!(commands(&plan), commands(&full), "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.contains("vitest"), "{command}");
+    }
+}
+
+#[test]
+fn vitest_fast_pin_documents_only_packet_plans_no_step() {
+    let (_tmp, root) = vitest_fixture(
+        VITEST_PKG_RUN,
+        "5.1.2",
+        &["README.md", "docs/guide.md", "src/a.js"],
+    );
+    let profile = node_script_profile();
+    for path in ["README.md", "docs/guide.md"] {
+        let plan = deno_plan(&root, deno_changes(&[path]), &profile, false);
+        assert!(!plan.refused, "{path}: {plan:?}");
+        assert!(plan.steps.is_empty(), "{path}: {plan:?}");
+        assert_eq!(plan.fallback_reason, None, "{path}: {plan:?}");
+    }
+    let (_tmp_plain, root_plain) =
+        foreign_fixture(&[("package.json", VITEST_PKG_RUN), ("README.md", "# fx\n")]);
+    let plan = deno_plan(&root_plain, deno_changes(&["README.md"]), &profile, false);
+    assert!(!plan.refused, "{plan:?}");
+    assert!(plan.steps.is_empty(), "{plan:?}");
+    assert_eq!(plan.fallback_reason, None, "{plan:?}");
+}
+
+// ---- 0701: Vitest fast planner probes (push 2; red on purpose) ----
+
+fn vitest_steps(
+    root: &camino::Utf8Path,
+    changes: Vec<ChangedFile>,
+    host_windows: bool,
+) -> Result<Vec<VerificationStep>, String> {
+    vitest_steps_from(root, root.as_std_path(), changes, host_windows)
+}
+
+fn vitest_steps_from(
+    root: &camino::Utf8Path,
+    cwd: &Path,
+    changes: Vec<ChangedFile>,
+    host_windows: bool,
+) -> Result<Vec<VerificationStep>, String> {
+    let packet = ImpactPacket {
+        changes,
+        ..ImpactPacket::default()
+    };
+    super::node::plan_fast_steps_for_host(&packet, root.as_std_path(), host_windows, cwd)
+}
+
+fn vitest_fixture_under(
+    sub: &str,
+    package_json: &str,
+    version: &str,
+    files: &[&str],
+) -> (tempfile::TempDir, camino::Utf8PathBuf) {
+    let mut entries: Vec<(String, String)> = vec![
+        (format!("{sub}/package.json"), package_json.to_string()),
+        (
+            format!("{sub}/node_modules/vitest/package.json"),
+            format!("{{\"name\":\"vitest\",\"version\":\"{version}\"}}\n"),
+        ),
+        (
+            format!("{sub}/node_modules/vitest/vitest.mjs"),
+            "// x\n".to_string(),
+        ),
+    ];
+    entries.extend(
+        files
+            .iter()
+            .map(|path| (format!("{sub}/{path}"), "// x\n".to_string())),
+    );
+    let pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    let (tmp, _root) = foreign_fixture(&pairs);
+    let root = camino::Utf8PathBuf::from_path_buf(tmp.path().join(sub)).expect("utf8 temp");
+    (tmp, root)
+}
+
+const VT_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change";
+
+const VT_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip";
+
+fn vt1() -> String {
+    format!(
+        "Vitest is not installed in node_modules at the repository root (node_modules/vitest/package.json must name vitest and give a version written MAJOR.MINOR.PATCH such as 5.1.2, and node_modules/vitest/vitest.mjs must exist), so fast scope cannot start it (install the project's dependencies); {NODE_REMEDY}"
+    )
+}
+
+fn vt2(version: &str) -> String {
+    format!(
+        "the installed Vitest is {version}; fast scope plans only these Vitest releases: 4.1.12, 5.1.2; {NODE_REMEDY}"
+    )
+}
+
+fn vt3() -> String {
+    format!(
+        "the installed Vitest (node_modules/vitest) resolves to a place outside the repository, which fast scope does not start; {NODE_REMEDY}"
+    )
+}
+
+fn vt4(list: &str) -> String {
+    format!(
+        "changed Vitest or Vite configuration file(s) that change how every test runs, which fast scope cannot judge: {list}; {NODE_REMEDY}"
+    )
+}
+
+fn vt5(list: &str) -> String {
+    format!(
+        "changed Node file(s) that are deleted, renamed away or not regular files, so Vitest cannot find the tests that import them: {list}; {NODE_REMEDY}"
+    )
+}
+
+fn vt6(count: usize) -> String {
+    format!(
+        "too many changed files for one Vitest run each ({count} files, limit 4); {NODE_REMEDY}"
+    )
+}
+
+fn vt7() -> String {
+    format!(
+        "fast scope plans Vitest only on a Windows host, the only host where it was observed; {NODE_REMEDY}"
+    )
+}
+
+fn vt8(root: &Path, cwd: &Path) -> String {
+    let root_text = dunce::canonicalize(root)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| root.display().to_string());
+    let cwd_text = if cwd.as_os_str().is_empty() {
+        "<unknown folder>".to_string()
+    } else {
+        dunce::canonicalize(cwd)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| cwd.display().to_string())
+    };
+    format!(
+        "ledgerful verify is running from {cwd_text}, not from the repository root {root_text}; fast scope starts Vitest in the folder it was launched from, so it plans Vitest only when launched from the repository root (run it from {root_text}); {NODE_REMEDY}"
+    )
+}
+
+fn vt9(file: &str) -> String {
+    format!(
+        "the Vitest settings file {file} mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with your own [[verify.steps]] instead; {NODE_REMEDY}"
+    )
+}
+
+fn vt10(file: &str) -> String {
+    format!(
+        "the Vitest settings file {file} could not be read as UTF-8 text of at most 1 MiB, so fast scope cannot tell whether it makes Vitest replay saved results instead of running tests; use the full check with your own [[verify.steps]] instead; {NODE_REMEDY}"
+    )
+}
+
+struct FixtureCwdGuard {
+    previous: PathBuf,
+}
+
+impl FixtureCwdGuard {
+    fn set(path: &Path) -> FixtureCwdGuard {
+        let previous = std::env::current_dir().expect("current dir");
+        std::env::set_current_dir(path).expect("set current dir");
+        FixtureCwdGuard { previous }
+    }
+}
+
+impl Drop for FixtureCwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
+}
+
+#[test]
+fn vitest_fast_one_step_per_changed_file_exact_command() {
+    for version in ["5.1.2", "4.1.12"] {
+        let (_tmp, root) = vitest_fixture(
+            VITEST_PKG_RUN,
+            version,
+            &["src/a.js", "src/b.ts", "src/a.test.js"],
+        );
+        let steps = vitest_steps(
+            &root,
+            vec![
+                node_change("src/b.ts"),
+                node_change("src/a.js"),
+                node_change("src/a.js"),
+            ],
+            true,
+        )
+        .unwrap_or_else(|error| panic!("{version}: {error}"));
+        assert_eq!(steps.len(), 2, "{version}: {steps:?}");
+        let cache_flag = if version == "5.1.2" {
+            " --fsModuleCache=false"
+        } else {
+            ""
+        };
+        let literal = |file: &str, ordinal: usize| {
+            format!(
+                "node node_modules/vitest/vitest.mjs related {file} --run --passWithNoTests=false --update=none --testNamePattern=. --clearCache=false --no-listTags --standalone=false --dangerouslyIgnoreUnhandledErrors=false --allowOnly=false{cache_flag} --reporter=default --reporter=json --outputFile=.ledgerful/tmp/runner-reports/vitest-{ordinal}.json --reporter=./.ledgerful/tmp/runner-reports/reporter-{ordinal}.mjs"
+            )
+        };
+        for (index, (file, ordinal)) in [("src/a.js", 1), ("src/b.ts", 2)].into_iter().enumerate() {
+            let step = &steps[index];
+            assert_eq!(step.command, literal(file, ordinal), "{version} {file}");
+            assert_eq!(step.timeout_secs, 100, "{version} {file}");
+            assert_eq!(
+                step.description,
+                format!("vitest related {file}"),
+                "{version} {file}"
+            );
+            assert!(!step.shell, "{version} {file}");
+            assert_eq!(
+                step.budget_source.as_deref(),
+                Some("auto"),
+                "{version} {file}"
+            );
+            let policy = crate::platform::process_policy::ProcessPolicy::default();
+            let prepared = crate::verify::runner::prepare_rule_step(step, false, &policy)
+                .expect("prepare_rule_step accepts the planned command");
+            assert_eq!(
+                prepared.execution_mode,
+                crate::verify::runner::ExecutionMode::Direct,
+                "{version} {file}"
+            );
+            assert_eq!(prepared.executable, "node", "{version} {file}");
+            assert_eq!(
+                prepared.args[0], "node_modules/vitest/vitest.mjs",
+                "{version} {file}"
+            );
+            assert_eq!(prepared.args[1], "related", "{version} {file}");
+            assert_eq!(prepared.args[2], file, "{version} {file}");
+            assert!(
+                prepared.args.iter().all(|arg| !arg.is_empty()),
+                "{version} {file}: {:?}",
+                prepared.args
+            );
+            let last = format!("--reporter=./.ledgerful/tmp/runner-reports/reporter-{ordinal}.mjs");
+            assert_eq!(
+                prepared.args.last().map(String::as_str),
+                Some(last.as_str()),
+                "{version} {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vitest_fast_install_check_and_version_table() {
+    for version in ["5.1.2", "4.1.12"] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, version, &["src/a.js"]);
+        let steps = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .unwrap_or_else(|error| panic!("{version}: {error}"));
+        assert_eq!(steps.len(), 1, "{version}: {steps:?}");
+        assert!(
+            steps[0]
+                .command
+                .starts_with("node node_modules/vitest/vitest.mjs related src/a.js "),
+            "{version}: {}",
+            steps[0].command
+        );
+    }
+    for version in [
+        "5.1.1", "5.1.3", "5.2.0", "5.0.0", "4.1.11", "4.1.13", "4.0.0", "3.2.7", "6.0.0", "1.0.0",
+    ] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, version, &["src/a.js"]);
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("unsupported release must be refused");
+        assert_eq!(error, vt2(version), "{version}");
+    }
+    let expect_vt1 = |label: &str, root: &camino::Utf8Path| {
+        let error = vitest_steps(root, vec![node_change("src/a.js")], true)
+            .expect_err("expected VT1 refusal");
+        assert_eq!(error, vt1(), "{label}");
+    };
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::remove_dir_all(root.join("node_modules/vitest")).unwrap();
+        expect_vt1("no node_modules/vitest", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::remove_file(root.join("node_modules/vitest/package.json")).unwrap();
+        expect_vt1("no package.json inside vitest", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("node_modules/vitest/package.json"), "{ not json").unwrap();
+        expect_vt1("non-JSON body", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("node_modules/vitest/package.json"), "[]\n").unwrap();
+        expect_vt1("JSON array", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let prefix = "{\"name\":\"vitest\",\"version\":\"5.1.2\",\"pad\":\"";
+        let suffix = "\"}";
+        let padded = format!(
+            "{prefix}{}{suffix}",
+            "a".repeat(1_048_577 - prefix.len() - suffix.len())
+        );
+        assert_eq!(padded.len(), 1_048_577);
+        fs::write(root.join("node_modules/vitest/package.json"), &padded).unwrap();
+        expect_vt1("over 1 MiB", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(
+            root.join("node_modules/vitest/package.json"),
+            "{\"name\":\"vite\",\"version\":\"5.1.2\"}\n",
+        )
+        .unwrap();
+        expect_vt1("name vite", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(
+            root.join("node_modules/vitest/package.json"),
+            "{\"name\":\"vitest\"}\n",
+        )
+        .unwrap();
+        expect_vt1("no version", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(
+            root.join("node_modules/vitest/package.json"),
+            "{\"name\":\"vitest\",\"version\":5}\n",
+        )
+        .unwrap();
+        expect_vt1("version not a string", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::remove_file(root.join("node_modules/vitest/vitest.mjs")).unwrap();
+        expect_vt1("vitest.mjs absent", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::remove_file(root.join("node_modules/vitest/vitest.mjs")).unwrap();
+        fs::create_dir(root.join("node_modules/vitest/vitest.mjs")).unwrap();
+        expect_vt1("vitest.mjs a folder", &root);
+    }
+    for version in [
+        "5.1",
+        "5.1.2.1",
+        "05.1.2",
+        "5.01.2",
+        "5.1.02",
+        " 5.1.2",
+        "5.1.2 ",
+        "v5.1.2",
+        "5.1.2-rc.1",
+        "5.1.2+build",
+        "99999999999999999999.0.0",
+        "1000000000.0.0",
+        "",
+    ] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, version, &["src/a.js"]);
+        expect_vt1(version, &root);
+    }
+}
+
+#[test]
+fn vitest_fast_script_recognition_table() {
+    let files = ["src/a.js", "src/a.test.js"];
+    for package_json in [
+        "{\"scripts\":{\"test\":\"vitest run\"}}\n",
+        "{\"scripts\":{\"test\":\"  vitest run  \"}}\n",
+        "{\"scripts\":{\"test\":\"vitest\"}}\n",
+        "{\"scripts\":{\"test\":\"\\tvitest\\n\"}}\n",
+    ] {
+        let (_tmp, root) = vitest_fixture(package_json, "5.1.2", &files);
+        let steps = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .unwrap_or_else(|error| panic!("{package_json:?}: {error}"));
+        assert_eq!(steps.len(), 1, "{package_json:?}: {steps:?}");
+        assert!(
+            steps[0]
+                .command
+                .starts_with("node node_modules/vitest/vitest.mjs related src/a.js "),
+            "{package_json:?}: {}",
+            steps[0].command
+        );
+    }
+    let no_runner = format!("{VT_NO_RUNNER}; {NODE_REMEDY}");
+    for package_json in [
+        "{\"scripts\":{\"test\":\"vitest run --coverage\"}}\n",
+        "{\"scripts\":{\"test\":\"vitest run --config ci.config.ts\"}}\n",
+        "{\"scripts\":{\"test\":\"vitest --config=ci.config.ts\"}}\n",
+        "{\"scripts\":{\"test\":\"vitest  run\"}}\n",
+        "{\"scripts\":{\"test\":\"vitest run;\"}}\n",
+        "{\"scripts\":{\"test\":\"npx vitest run\"}}\n",
+        "{\"scripts\":{\"test\":\"vitest watch\"}}\n",
+        "{\"scripts\":{\"test\":\"vitest related\"}}\n",
+        "{\"scripts\":{\"test\":\"jest\"}}\n",
+        "{\"scripts\":{\"test\":\"mocha\"}}\n",
+        "{\"scripts\":{\"test\":\"ava\"}}\n",
+        "{\"scripts\":{}}\n",
+        "{\"scripts\":{\"test\":123}}\n",
+    ] {
+        let (_tmp, root) = vitest_fixture(package_json, "5.1.2", &files);
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("script must be refused");
+        assert_eq!(error, no_runner, "{package_json}");
+    }
+    let lifecycle = format!("{VT_LIFECYCLE}; {NODE_REMEDY}");
+    for package_json in [
+        "{\"scripts\":{\"test\":\"vitest run\",\"pretest\":\"x\"}}\n",
+        "{\"scripts\":{\"test\":\"vitest run\",\"posttest\":\"x\"}}\n",
+        "{\"scripts\":{\"test\":\"vitest\",\"pretest\":\"x\"}}\n",
+        "{\"scripts\":{\"test\":\"vitest\",\"posttest\":\"x\"}}\n",
+    ] {
+        let (_tmp, root) = vitest_fixture(package_json, "5.1.2", &files);
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("lifecycle script must be refused");
+        assert_eq!(error, lifecycle, "{package_json}");
+    }
+    let (_tmp, root) = vitest_fixture(NODE_PKG_TEST, "5.1.2", &files);
+    let steps = vitest_steps(&root, vec![node_change("src/a.js")], true)
+        .expect("node --test still plans with Vitest installed");
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].command, "node --test src/a.test.js");
+}
+
+#[test]
+fn vitest_fast_path_classification_table() {
+    let literal = |file: &str| {
+        format!(
+            "node node_modules/vitest/vitest.mjs related {file} --run --passWithNoTests=false --update=none --testNamePattern=. --clearCache=false --no-listTags --standalone=false --dangerouslyIgnoreUnhandledErrors=false --allowOnly=false --fsModuleCache=false --reporter=default --reporter=json --outputFile=.ledgerful/tmp/runner-reports/vitest-1.json --reporter=./.ledgerful/tmp/runner-reports/reporter-1.mjs"
+        )
+    };
+    for path in [
+        "src/a.js",
+        "src/a.mjs",
+        "src/a.cjs",
+        "src/a.jsx",
+        "src/a.ts",
+        "src/a.mts",
+        "src/a.cts",
+        "src/a.tsx",
+        "src/a.test.ts",
+        "tests/c.test.js",
+    ] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &[path]);
+        let steps = vitest_steps(&root, vec![node_change(path)], true)
+            .unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert_eq!(steps.len(), 1, "{path}: {steps:?}");
+        assert_eq!(steps[0].command, literal(path), "{path}");
+    }
+    for path in [
+        "src/a.d.ts",
+        "src/a.d.mts",
+        "src/a.d.cts",
+        "src/a.D.ts",
+        "Node_Modules/x/y.js",
+        "Node_Modules/x/y.ts",
+        "src/a.vue",
+        "src/a.svelte",
+        "src/a.json",
+        "src/a.snap",
+        "src/a.css",
+        ".env",
+        ".hidden/x.ts",
+        "node_modules/x/y.js",
+        "src/A.JS",
+    ] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let error = vitest_steps(&root, vec![node_change(path)], true)
+            .expect_err("unowned path must be refused");
+        assert_eq!(
+            error,
+            format!("{}; {NODE_REMEDY}", node_unowned(path)),
+            "{path}"
+        );
+    }
+    for path in [
+        "vite.config.ts",
+        "vite.config.js",
+        "vitest.config.mts",
+        "vitest.workspace.ts",
+        "vitest.projects.ts",
+        "vitest.setup.ts",
+        "vite.custom.config.ts",
+        "vitest.unit.config.js",
+        "sub/vitest.config.js",
+        "Vitest.config.ts",
+        "Vite.Config.js",
+        "VITEST.setup.ts",
+        "Vitest.Workspace.ts",
+        "vitest.Projects.ts",
+        "vitest.unit.e2e.config.ts",
+    ] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &[path]);
+        let error = vitest_steps(&root, vec![node_change(path)], true)
+            .expect_err("config path must be refused");
+        assert_eq!(error, vt4(path), "{path}");
+    }
+    let (_tmp, root) = vitest_fixture(
+        VITEST_PKG_RUN,
+        "5.1.2",
+        &["src/a.js", "README.md", "docs/guide.md"],
+    );
+    let steps = vitest_steps(
+        &root,
+        vec![
+            node_change("src/a.js"),
+            node_change("README.md"),
+            node_change("docs/guide.md"),
+        ],
+        true,
+    )
+    .unwrap_or_else(|error| panic!("documents beside a source: {error}"));
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].command, literal("src/a.js"));
+    for path in ["README.md", "docs/guide.md", "docs/logo.png"] {
+        assert!(super::node::is_cheap_document(Path::new(path)), "{path}");
+    }
+    for path in [
+        "src/a.ts",
+        "vite.config.ts",
+        "package.json",
+        "docs/notes.txt",
+        ".gitignore",
+    ] {
+        assert!(!super::node::is_cheap_document(Path::new(path)), "{path}");
+    }
+}
+
+#[test]
+fn vitest_fast_deleted_renamed_and_non_regular_files_table() {
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let error = vitest_steps(&root, vec![node_change("src/gone.js")], true)
+            .expect_err("missing source must be refused");
+        assert_eq!(error, vt5("src/gone.js"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let steps = vitest_steps(
+            &root,
+            vec![
+                node_change("src/gone.test.js"),
+                node_change("src/x.spec.ts"),
+                node_change("src/a.js"),
+            ],
+            true,
+        )
+        .unwrap_or_else(|error| panic!("deleted tests beside source: {error}"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(steps[0].command.contains(" related src/a.js "), "{steps:?}");
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &[]);
+        let error = vitest_steps(&root, vec![node_change("src/gone.test.js")], true)
+            .expect_err("lone deleted test must be refused");
+        assert_eq!(error, format!("{NODE_NO_SOURCE}; {NODE_REMEDY}"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/new.js"]);
+        let error = vitest_steps(
+            &root,
+            vec![py_change("src/new.js", "Renamed", Some("src/old.js"))],
+            true,
+        )
+        .expect_err("rename from a source must be refused");
+        assert_eq!(error, vt5("src/old.js"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/new.js"]);
+        let steps = vitest_steps(
+            &root,
+            vec![py_change("src/new.js", "Renamed", Some("src/old.test.js"))],
+            true,
+        )
+        .unwrap_or_else(|error| panic!("rename from a test: {error}"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(
+            steps[0].command.contains(" related src/new.js "),
+            "{steps:?}"
+        );
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &[]);
+        fs::create_dir_all(root.join("src/dir.js")).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/dir.js")], true)
+            .expect_err("a folder at a code path must be refused");
+        assert_eq!(error, vt5("src/dir.js"));
+    }
+}
+
+#[test]
+fn vitest_fast_file_count_cap_boundary() {
+    let four = ["src/a.js", "src/b.js", "src/c.js", "src/d.js"];
+    let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &four);
+    let changes: Vec<ChangedFile> = four.iter().map(|path| node_change(path)).collect();
+    let steps = vitest_steps(&root, changes, true).unwrap_or_else(|error| panic!("four: {error}"));
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    let five = ["src/a.js", "src/b.js", "src/c.js", "src/d.js", "src/e.js"];
+    let (_tmp_five, root_five) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &five);
+    let changes: Vec<ChangedFile> = five.iter().map(|path| node_change(path)).collect();
+    let error = vitest_steps(&root_five, changes, true).expect_err("five files must be refused");
+    assert_eq!(error, vt6(5));
+    let steps = vitest_steps(
+        &root,
+        vec![
+            node_change("src/a.js"),
+            node_change("src/a.js"),
+            node_change("src/b.js"),
+            node_change("src/c.js"),
+            node_change("src/d.js"),
+        ],
+        true,
+    )
+    .unwrap_or_else(|error| panic!("duplicate path counts once: {error}"));
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    let steps = vitest_steps(
+        &root,
+        vec![
+            node_change("src/a.js"),
+            py_change("src/a.js", "Renamed", Some("src/old.test.js")),
+            node_change("src/b.js"),
+            node_change("src/c.js"),
+            node_change("src/d.js"),
+        ],
+        true,
+    )
+    .unwrap_or_else(|error| panic!("rename to a changed path counts once: {error}"));
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    let steps = vitest_steps(
+        &root,
+        vec![
+            node_change("src/a.js"),
+            node_change("src/b.js"),
+            node_change("src/c.js"),
+            node_change("src/d.js"),
+            node_change("src/gone.test.js"),
+            node_change("src/x.spec.ts"),
+            node_change("README.md"),
+            node_change("docs/guide.md"),
+            py_change("docs/new.md", "Renamed", Some("docs/old.md")),
+        ],
+        true,
+    )
+    .unwrap_or_else(|error| {
+        panic!("deleted tests, documents and document renames do not count: {error}")
+    });
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    let steps = vitest_steps(
+        &root_five,
+        vec![
+            node_change("src/a.js"),
+            node_change("src/b.js"),
+            node_change("src/c.js"),
+            node_change("src/d.js"),
+            node_change("src/e.js"),
+            node_change("src/gone.js"),
+        ],
+        true,
+    )
+    .expect_err("VT5 beats VT6");
+    assert_eq!(steps, vt5("src/gone.js"));
+    let (_tmp_empty, root_empty) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &[]);
+    let error = vitest_steps(
+        &root_empty,
+        vec![
+            node_change("src/a.test.js"),
+            node_change("src/b.test.js"),
+            node_change("src/c.test.js"),
+            node_change("src/d.test.js"),
+            node_change("src/e.test.js"),
+        ],
+        true,
+    )
+    .expect_err("five deleted test files leave nothing to run");
+    assert_eq!(error, format!("{NODE_NO_SOURCE}; {NODE_REMEDY}"));
+}
+
+#[test]
+fn vitest_fast_shared_refusals_apply_table() {
+    let refusal = |trigger: &str| format!("{trigger}; {NODE_REMEDY}");
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("package.json"), "{\n").unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("unreadable manifest must be refused");
+        assert_eq!(error, refusal(NODE_BAD_MANIFEST));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let error = vitest_steps(&root, vec![node_change("a/\u{1}x.js")], true)
+            .expect_err("control character must be refused");
+        let expected = format!(
+            "changed path(s) contain control characters: {}; {NODE_REMEDY}",
+            "a/\\u{1}x.js"
+        );
+        assert_eq!(error, expected);
+    }
+    for lock in ["package-lock.json", "yarn.lock", "bun.lock"] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", lock]);
+        let error = vitest_steps(
+            &root,
+            vec![node_change("src/a.js"), node_change(lock)],
+            true,
+        )
+        .expect_err("manifest/lockfile must be refused");
+        assert_eq!(error, refusal(&node_manifest(lock)), "{lock}");
+    }
+    for path in [".gitignore", ".nvmrc"] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", path]);
+        let error = vitest_steps(
+            &root,
+            vec![node_change("src/a.js"), node_change(path)],
+            true,
+        )
+        .expect_err("unowned path must be refused");
+        assert_eq!(error, refusal(&node_unowned(path)), "{path}");
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "src/a b.js"]);
+        let error = vitest_steps(&root, vec![node_change("src/a b.js")], true)
+            .expect_err("special character path must be refused");
+        assert_eq!(error, refusal(&node_special("src/a b.js")));
+    }
+    {
+        let (_tmp, root) =
+            vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["pkg/a.js", "pkg/package.json"]);
+        let error = vitest_steps(&root, vec![node_change("pkg/a.js")], true)
+            .expect_err("nested package must be refused");
+        assert_eq!(error, format!("{NODE_NESTED}: pkg/a.js; {NODE_REMEDY}"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["vite.config.ts"]);
+        fs::remove_dir_all(root.join("node_modules/vitest")).unwrap();
+        let error = vitest_steps(&root, vec![node_change("vite.config.ts")], true)
+            .expect_err("install check comes before path facts");
+        assert_eq!(error, vt1());
+    }
+    {
+        let (_tmp, root) =
+            vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["vite.config.ts", "src/a.vue"]);
+        let error = vitest_steps(
+            &root,
+            vec![node_change("src/a.vue"), node_change("vite.config.ts")],
+            true,
+        )
+        .expect_err("unowned path beats config");
+        assert_eq!(error, refusal(&node_unowned("src/a.vue")));
+    }
+    {
+        let (_tmp, root) =
+            vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["vite.config.ts", "src/a b.js"]);
+        let error = vitest_steps(
+            &root,
+            vec![node_change("vite.config.ts"), node_change("src/a b.js")],
+            true,
+        )
+        .expect_err("config beats special characters");
+        assert_eq!(error, vt4("vite.config.ts"));
+    }
+    {
+        let five = ["src/a.js", "src/b.js", "src/c.js", "src/d.js", "src/e.js"];
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &five);
+        let mut changes: Vec<ChangedFile> = five.iter().map(|path| node_change(path)).collect();
+        changes.push(node_change("src/gone.js"));
+        let error = vitest_steps(&root, changes, true).expect_err("VT5 beats VT6");
+        assert_eq!(error, vt5("src/gone.js"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "src/a.vue"]);
+        fs::write(
+            root.join("vitest.config.ts"),
+            "export default { test: { mergeReports: \"blobs\" } };\n",
+        )
+        .unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.vue")], true)
+            .expect_err("settings mention beats unowned path");
+        assert_eq!(error, vt9("vitest.config.ts"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "vite.config.ts"]);
+        fs::write(
+            root.join("vitest.config.ts"),
+            "export default { test: { mergeReports: \"blobs\" } };\n",
+        )
+        .unwrap();
+        let error = vitest_steps(&root, vec![node_change("vite.config.ts")], true)
+            .expect_err("settings mention beats changed config");
+        assert_eq!(error, vt9("vitest.config.ts"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "src/a b.js"]);
+        fs::write(
+            root.join("vitest.config.ts"),
+            "export default { test: { mergeReports: \"blobs\" } };\n",
+        )
+        .unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a b.js")], true)
+            .expect_err("settings mention beats special path");
+        assert_eq!(error, vt9("vitest.config.ts"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::remove_dir_all(root.join("node_modules/vitest")).unwrap();
+        fs::write(
+            root.join("vitest.config.ts"),
+            "export default { test: { mergeReports: \"blobs\" } };\n",
+        )
+        .unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("install check beats settings mention");
+        assert_eq!(error, vt1());
+    }
+}
+
+#[test]
+fn vitest_fast_fallback_runs_automatic_full_plan_never_vitest() {
+    let package = "{\"scripts\":{\"test\":\"vitest run\",\"lint\":\"x\",\"test:ci\":\"x\",\"build\":\"x\"}}\n";
+    let (_tmp, root) = vitest_fixture(package, "5.1.2", &["src/a.js", "vite.config.ts"]);
+    let _cwd = FixtureCwdGuard::set(root.as_std_path());
+    let plan = deno_plan(
+        &root,
+        vec![node_change("src/a.js"), node_change("vite.config.ts")],
+        &node_profile(),
+        true,
+    );
+    assert_eq!(
+        plan.fallback_reason,
+        Some(pinned_running_full(&vt4("vite.config.ts"))),
+        "{plan:?}"
+    );
+    assert!(!plan.refused, "{plan:?}");
+    let want = [
+        "git diff --cached --check",
+        "git diff --check",
+        "npm run build",
+        "npm run lint",
+        "npm run test:ci",
+    ];
+    assert_eq!(node_sorted_commands(&plan), want, "{plan:?}");
+    for command in commands(&plan) {
+        assert!(!command.starts_with("node "), "{command}");
+        assert!(!command.contains("vitest"), "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn vitest_fast_symlinked_install_and_changed_file() {
+    let literal = |file: &str| {
+        format!(
+            "node node_modules/vitest/vitest.mjs related {file} --run --passWithNoTests=false --update=none --testNamePattern=. --clearCache=false --no-listTags --standalone=false --dangerouslyIgnoreUnhandledErrors=false --allowOnly=false --fsModuleCache=false --reporter=default --reporter=json --outputFile=.ledgerful/tmp/runner-reports/vitest-1.json --reporter=./.ledgerful/tmp/runner-reports/reporter-1.mjs"
+        )
+    };
+    {
+        let (_tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let store = root.join("node_modules/.pnpm/vitest@5.1.2/node_modules/vitest");
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::rename(root.join("node_modules/vitest"), &store).unwrap();
+        std::os::unix::fs::symlink(
+            ".pnpm/vitest@5.1.2/node_modules/vitest",
+            root.join("node_modules/vitest"),
+        )
+        .unwrap();
+        let steps = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .unwrap_or_else(|error| panic!("internal link: {error}"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0].command, literal("src/a.js"));
+    }
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_install = outside.path().join("vitest");
+        fs::create_dir_all(&outside_install).unwrap();
+        fs::write(
+            outside_install.join("package.json"),
+            "{\"name\":\"vitest\",\"version\":\"5.1.2\"}\n",
+        )
+        .unwrap();
+        fs::write(outside_install.join("vitest.mjs"), "// x\n").unwrap();
+        let (_tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::remove_dir_all(root.join("node_modules/vitest")).unwrap();
+        std::os::unix::fs::symlink(&outside_install, root.join("node_modules/vitest")).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("outside link must be refused");
+        assert_eq!(error, vt3());
+    }
+    {
+        let (_tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let sibling = root.as_std_path().parent().unwrap().join("repo-evil");
+        let sibling_install = sibling.join("vitest");
+        fs::create_dir_all(&sibling_install).unwrap();
+        fs::write(
+            sibling_install.join("package.json"),
+            "{\"name\":\"vitest\",\"version\":\"5.1.2\"}\n",
+        )
+        .unwrap();
+        fs::write(sibling_install.join("vitest.mjs"), "// x\n").unwrap();
+        fs::remove_dir_all(root.join("node_modules/vitest")).unwrap();
+        std::os::unix::fs::symlink(&sibling_install, root.join("node_modules/vitest")).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("string-prefix sibling link must be refused");
+        assert_eq!(error, vt3());
+    }
+    {
+        let (_tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        std::os::unix::fs::symlink(root.join("src/a.js"), root.join("src/link.js")).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/link.js")], true)
+            .expect_err("symlinked code file must be refused");
+        assert_eq!(error, vt5("src/link.js"));
+    }
+    for (entry, to_outside, label) in [
+        ("package.json", true, "package.json link outside"),
+        ("vitest.mjs", true, "vitest.mjs link outside"),
+        ("package.json", false, "package.json link inside"),
+        ("vitest.mjs", false, "vitest.mjs link inside"),
+    ] {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("entry.txt");
+        let body = if entry == "package.json" {
+            "{\"name\":\"vitest\",\"version\":\"5.1.2\"}\n"
+        } else {
+            "// x\n"
+        };
+        fs::write(&outside_file, body).unwrap();
+        let (_tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let target = if to_outside {
+            outside_file
+        } else {
+            let inside = root.join("inside-entry.txt");
+            fs::write(&inside, body).unwrap();
+            inside.into_std_path_buf()
+        };
+        let slot = root.join("node_modules/vitest").join(entry);
+        fs::remove_file(&slot).unwrap();
+        std::os::unix::fs::symlink(&target, slot.as_std_path()).unwrap();
+        let result = vitest_steps(&root, vec![node_change("src/a.js")], true);
+        if to_outside {
+            assert_eq!(
+                result.expect_err("outside entry link must be refused"),
+                vt3(),
+                "{label}"
+            );
+        } else {
+            let steps = result.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(steps.len(), 1, "{label}: {steps:?}");
+            assert_eq!(steps[0].command, literal("src/a.js"), "{label}");
+        }
+    }
+}
+
+/// `mklink` reads a forward slash as the start of a switch.
+#[cfg(windows)]
+fn mklink_path(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\")
+}
+
+#[cfg(windows)]
+#[test]
+fn vitest_fast_windows_link_containment() {
+    let make_junction = |link: &Path, target: &Path| {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(mklink_path(link))
+            .arg(mklink_path(target))
+            .output()
+            .expect("run mklink");
+        assert!(
+            output.status.success(),
+            "mklink /J {} {} failed: {}",
+            link.display(),
+            target.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    {
+        let (_tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let store = root.join(".store/vitest");
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::rename(root.join("node_modules/vitest"), &store).unwrap();
+        let link = root.join("node_modules/vitest");
+        make_junction(link.as_std_path(), store.as_std_path());
+        let steps = vitest_steps(&root, vec![node_change("src/a.js")], true);
+        fs::remove_dir(&link).unwrap();
+        let steps = steps.unwrap_or_else(|error| panic!("internal junction: {error}"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+    }
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_install = outside.path().join("vitest");
+        fs::create_dir_all(&outside_install).unwrap();
+        fs::write(
+            outside_install.join("package.json"),
+            "{\"name\":\"vitest\",\"version\":\"5.1.2\"}\n",
+        )
+        .unwrap();
+        fs::write(outside_install.join("vitest.mjs"), "// x\n").unwrap();
+        let (_tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let link = root.join("node_modules/vitest");
+        fs::remove_dir_all(&link).unwrap();
+        make_junction(link.as_std_path(), &outside_install);
+        let result = vitest_steps(&root, vec![node_change("src/a.js")], true);
+        fs::remove_dir(&link).unwrap();
+        assert_eq!(result.expect_err("outside junction must be refused"), vt3());
+    }
+    {
+        let (_tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let flipped: String = root
+            .as_str()
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_uppercase() {
+                    ch.to_ascii_lowercase()
+                } else if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        let flipped_root = camino::Utf8PathBuf::from(flipped);
+        let result = vitest_steps_from(
+            &flipped_root,
+            root.as_std_path(),
+            vec![node_change("src/a.js")],
+            true,
+        );
+        let steps = result.unwrap_or_else(|error| panic!("case-variant root: {error}"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+    }
+    {
+        let (_tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let verbatim = camino::Utf8PathBuf::from(format!("\\\\?\\{}", root.as_str()));
+        let result = vitest_steps_from(
+            &verbatim,
+            root.as_std_path(),
+            vec![node_change("src/a.js")],
+            true,
+        );
+        let steps = result.unwrap_or_else(|error| panic!("verbatim root: {error}"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+    }
+}
+
+#[test]
+fn vitest_fast_host_windows_plans_and_other_hosts_refuse_last() {
+    {
+        let (_tmp, root) = vitest_fixture(
+            VITEST_PKG_RUN,
+            "5.1.2",
+            &["src/a.js", "src/b.ts", "src/a.test.js"],
+        );
+        let changes = || {
+            vec![
+                node_change("src/b.ts"),
+                node_change("src/a.js"),
+                node_change("src/a.js"),
+            ]
+        };
+        let steps = vitest_steps(&root, changes(), true)
+            .unwrap_or_else(|error| panic!("windows host plan: {error}"));
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        let error = vitest_steps(&root, changes(), false).expect_err("other host must refuse");
+        assert_eq!(error, vt7());
+    }
+    let check_both =
+        |label: &str, root: &camino::Utf8Path, changes: Vec<ChangedFile>, expected: &str| {
+            let on = vitest_steps(root, changes.clone(), true).expect_err(label);
+            let off = vitest_steps(root, changes, false).expect_err(label);
+            assert_eq!(on, expected, "{label} (windows)");
+            assert_eq!(off, expected, "{label} (other)");
+            assert_eq!(on, off, "{label}");
+        };
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::remove_dir_all(root.join("node_modules/vitest")).unwrap();
+        check_both("vt1", &root, vec![node_change("src/a.js")], &vt1());
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.3", &["src/a.js"]);
+        check_both("vt2", &root, vec![node_change("src/a.js")], &vt2("5.1.3"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        check_both(
+            "unowned",
+            &root,
+            vec![node_change("src/a.vue")],
+            &format!("{}; {NODE_REMEDY}", node_unowned("src/a.vue")),
+        );
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "vite.config.ts"]);
+        check_both(
+            "vt4",
+            &root,
+            vec![node_change("vite.config.ts")],
+            &vt4("vite.config.ts"),
+        );
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        check_both(
+            "vt5",
+            &root,
+            vec![node_change("src/gone.js")],
+            &vt5("src/gone.js"),
+        );
+    }
+    {
+        let five = ["src/a.js", "src/b.js", "src/c.js", "src/d.js", "src/e.js"];
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &five);
+        let changes: Vec<ChangedFile> = five.iter().map(|path| node_change(path)).collect();
+        check_both("vt6", &root, changes, &vt6(5));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(
+            root.join("vitest.config.ts"),
+            "export default { test: { mergeReports: \"blobs\" } };\n",
+        )
+        .unwrap();
+        check_both(
+            "vt9",
+            &root,
+            vec![node_change("src/a.js")],
+            &vt9("vitest.config.ts"),
+        );
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.js"), [0xffu8, 0xfe, 0x00]).unwrap();
+        check_both(
+            "vt10",
+            &root,
+            vec![node_change("src/a.js")],
+            &vt10("vitest.config.js"),
+        );
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &[]);
+        check_both(
+            "no source",
+            &root,
+            vec![node_change("src/gone.test.js")],
+            &format!("{NODE_NO_SOURCE}; {NODE_REMEDY}"),
+        );
+    }
+    {
+        let (_tmp, root) = vitest_fixture(
+            "{\"scripts\":{\"test\":\"vitest run\",\"pretest\":\"x\"}}\n",
+            "5.1.2",
+            &["src/a.js"],
+        );
+        check_both(
+            "lifecycle",
+            &root,
+            vec![node_change("src/a.js")],
+            &format!("{VT_LIFECYCLE}; {NODE_REMEDY}"),
+        );
+    }
+}
+
+#[test]
+fn vitest_fast_nested_invocation_refuses_before_any_other_vitest_fact() {
+    let literal = "node node_modules/vitest/vitest.mjs related src/a.js --run --passWithNoTests=false --update=none --testNamePattern=. --clearCache=false --no-listTags --standalone=false --dangerouslyIgnoreUnhandledErrors=false --allowOnly=false --fsModuleCache=false --reporter=default --reporter=json --outputFile=.ledgerful/tmp/runner-reports/vitest-1.json --reporter=./.ledgerful/tmp/runner-reports/reporter-1.mjs";
+    let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "src/a.test.js"]);
+    let nested = root.join("src");
+    let expected = vt8(root.as_std_path(), nested.as_std_path());
+    for host_windows in [true, false] {
+        let error = vitest_steps_from(
+            &root,
+            nested.as_std_path(),
+            vec![node_change("src/a.js")],
+            host_windows,
+        )
+        .expect_err("nested invocation must be refused");
+        assert_eq!(error, expected, "host_windows={host_windows}");
+    }
+    let steps = vitest_steps_from(
+        &root,
+        root.as_std_path(),
+        vec![node_change("src/a.js")],
+        true,
+    )
+    .unwrap_or_else(|error| panic!("root cwd: {error}"));
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].command, literal);
+    let missing = root.join("no-such-folder");
+    let error = vitest_steps_from(
+        &root,
+        missing.as_std_path(),
+        vec![node_change("src/a.js")],
+        true,
+    )
+    .expect_err("missing cwd must fail closed");
+    assert_eq!(error, vt8(root.as_std_path(), missing.as_std_path()));
+    let empty = Path::new("");
+    let error = vitest_steps_from(&root, empty, vec![node_change("src/a.js")], true)
+        .expect_err("empty cwd must fail closed");
+    assert_eq!(error, vt8(root.as_std_path(), empty));
+    assert!(
+        error.contains("ledgerful verify is running from <unknown folder>"),
+        "{error}"
+    );
+    {
+        let (_tmp_no, root_no) =
+            vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "src/a.test.js"]);
+        fs::remove_dir_all(root_no.join("node_modules/vitest")).unwrap();
+        let nested_no = root_no.join("src");
+        let error = vitest_steps_from(
+            &root_no,
+            nested_no.as_std_path(),
+            vec![node_change("src/a.js")],
+            true,
+        )
+        .expect_err("nested invocation with no install must be VT8");
+        assert_eq!(error, vt8(root_no.as_std_path(), nested_no.as_std_path()));
+    }
+    #[cfg(windows)]
+    {
+        let flipped: String = root
+            .as_str()
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_uppercase() {
+                    ch.to_ascii_lowercase()
+                } else if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        let flipped_cwd = PathBuf::from(flipped);
+        let steps = vitest_steps_from(&root, &flipped_cwd, vec![node_change("src/a.js")], true)
+            .unwrap_or_else(|error| panic!("case-variant cwd: {error}"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0].command, literal);
+        let (_tmp_node, root_node) =
+            vitest_fixture(NODE_PKG_TEST, "5.1.2", &["src/a.js", "src/a.test.js"]);
+        let nested_node = root_node.join("src");
+        let nested_steps = vitest_steps_from(
+            &root_node,
+            nested_node.as_std_path(),
+            vec![node_change("src/a.js")],
+            true,
+        )
+        .unwrap_or_else(|error| panic!("node --test from nested folder: {error}"));
+        let root_steps = vitest_steps_from(
+            &root_node,
+            root_node.as_std_path(),
+            vec![node_change("src/a.js")],
+            true,
+        )
+        .unwrap_or_else(|error| panic!("node --test from root: {error}"));
+        assert_eq!(nested_steps, root_steps);
+        assert_eq!(nested_steps.len(), 1, "{nested_steps:?}");
+        assert_eq!(nested_steps[0].command, "node --test src/a.test.js");
+    }
+}
+
+#[test]
+fn vitest_fast_settings_file_decline_table() {
+    const NAMES: [&str; 12] = [
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vitest.config.cts",
+        "vitest.config.js",
+        "vitest.config.mjs",
+        "vitest.config.cjs",
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.cts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vite.config.cjs",
+    ];
+    const MENTION: &str = "export default { test: { mergeReports: \"blobs\" } };\n";
+    const CLEAN: &str = "export default {};\n";
+    let literal = |file: &str| {
+        format!(
+            "node node_modules/vitest/vitest.mjs related {file} --run --passWithNoTests=false --update=none --testNamePattern=. --clearCache=false --no-listTags --standalone=false --dangerouslyIgnoreUnhandledErrors=false --allowOnly=false --fsModuleCache=false --reporter=default --reporter=json --outputFile=.ledgerful/tmp/runner-reports/vitest-1.json --reporter=./.ledgerful/tmp/runner-reports/reporter-1.mjs"
+        )
+    };
+    let expect_planned = |label: &str, root: &camino::Utf8Path| {
+        let steps = vitest_steps(root, vec![node_change("src/a.js")], true)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(steps.len(), 1, "{label}: {steps:?}");
+        assert_eq!(steps[0].command, literal("src/a.js"), "{label}");
+    };
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.ts"), MENTION).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("settings mention must be refused");
+        assert_eq!(error, vt9("vitest.config.ts"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        expect_planned("no settings file control", &root);
+    }
+    for name in NAMES {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join(name), MENTION).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("lookup name mention must be refused");
+        assert_eq!(error, vt9(name), "{name}");
+    }
+    for name in NAMES {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join(name), CLEAN).unwrap();
+        expect_planned(name, &root);
+    }
+    for (body, refused) in [
+        ("// mergeReports\n", true),
+        ("const k = \"mergeReports\";\n", true),
+        ("// mergereports\n", false),
+        ("// merge-reports\n", false),
+        ("// MergeReports\n", false),
+    ] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.ts"), body).unwrap();
+        if refused {
+            let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+                .expect_err("mention must be refused");
+            assert_eq!(error, vt9("vitest.config.ts"), "{body:?}");
+        } else {
+            expect_planned(body, &root);
+        }
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::create_dir(root.join("vite.config.ts")).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("a folder named like a settings file must be VT10");
+        assert_eq!(error, vt10("vite.config.ts"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.js"), [0xffu8, 0xfe, 0x00]).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("non-UTF-8 settings file must be VT10");
+        assert_eq!(error, vt10("vitest.config.js"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.ts"), "a".repeat(1_048_576)).unwrap();
+        expect_planned("1 MiB settings file", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.ts"), "a".repeat(1_048_577)).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("over 1 MiB settings file must be VT10");
+        assert_eq!(error, vt10("vitest.config.ts"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.ts"), "").unwrap();
+        expect_planned("empty settings file", &root);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.ts"), CLEAN).unwrap();
+        fs::write(root.join("vitest.config.js"), [0xffu8, 0xfe, 0x00]).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("clean first file beside unreadable second must be VT10");
+        assert_eq!(error, vt10("vitest.config.js"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("clean.txt"), CLEAN).unwrap();
+        std::os::unix::fs::symlink(root.join("clean.txt"), root.join("vitest.config.ts")).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("a symlink settings file must be VT10");
+        assert_eq!(error, vt10("vitest.config.ts"));
+        let (_tmp_dangling, root_dangling) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        std::os::unix::fs::symlink(
+            root_dangling.join("does-not-exist.ts"),
+            root_dangling.join("vitest.config.ts"),
+        )
+        .unwrap();
+        let error = vitest_steps(&root_dangling, vec![node_change("src/a.js")], true)
+            .expect_err("a dangling symlink settings file must be VT10");
+        assert_eq!(error, vt10("vitest.config.ts"));
+        let (_tmp_mode, root_mode) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        let mode_path = root_mode.join("vitest.config.ts");
+        fs::write(&mode_path, CLEAN).unwrap();
+        fs::set_permissions(&mode_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&mode_path).is_err() {
+            let error = vitest_steps(&root_mode, vec![node_change("src/a.js")], true)
+                .expect_err("an unreadable settings file must be VT10");
+            assert_eq!(error, vt10("vitest.config.ts"));
+        } else {
+            eprintln!("skipping mode 000 row: the runner can still open the file");
+        }
+        let _ = fs::set_permissions(&mode_path, fs::Permissions::from_mode(0o644));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.ts"), CLEAN).unwrap();
+        fs::write(root.join("vite.config.ts"), MENTION).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("every present file of a folder is read");
+        assert_eq!(error, vt9("vite.config.ts"));
+    }
+    for path in [
+        "vitest.workspace.ts",
+        "vitest.projects.ts",
+        "vitest.setup.ts",
+        "vitest.unit.config.ts",
+        "vite.custom.config.ts",
+        "vite.config.json",
+        "sub/vite.config.ts",
+    ] {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        if let Some(parent) = root.join(path).parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(root.join(path), MENTION).unwrap();
+        expect_planned(path, &root);
+    }
+    let as_printed = |folder: &camino::Utf8Path, name: &str| {
+        let canonical = dunce::canonicalize(folder.as_std_path()).expect("canonical folder");
+        format!(
+            "{}/{}",
+            canonical.display().to_string().replace('\\', "/"),
+            name
+        )
+    };
+    {
+        let (tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "4.1.12", &["src/a.js"]);
+        fs::write(tmp.path().join("vitest.config.ts"), MENTION).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("parent mention on 4.1.12 must be VT9");
+        let printed = as_printed(
+            &camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap(),
+            "vitest.config.ts",
+        );
+        assert_eq!(error, vt9(&printed));
+    }
+    {
+        let (tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(tmp.path().join("vitest.config.ts"), MENTION).unwrap();
+        expect_planned("5.1.2 ignores parent settings", &root);
+    }
+    {
+        let (tmp, root) = vitest_fixture_under("a/b/repo", VITEST_PKG_RUN, "4.1.12", &["src/a.js"]);
+        fs::write(tmp.path().join("a/vitest.config.ts"), MENTION).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("grandparent mention must be VT9");
+        let a = camino::Utf8PathBuf::from_path_buf(tmp.path().join("a")).unwrap();
+        assert_eq!(error, vt9(&as_printed(&a, "vitest.config.ts")));
+    }
+    {
+        let (tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "4.1.12", &["src/a.js"]);
+        fs::write(root.join("vite.config.ts"), CLEAN).unwrap();
+        fs::write(tmp.path().join("vitest.config.ts"), MENTION).unwrap();
+        let steps = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .unwrap_or_else(|error| panic!("clean root file stops the walk: {error}"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        // 4.1.12 has no command line option for the file-module cache.
+        assert_eq!(
+            steps[0].command,
+            literal("src/a.js").replace(" --fsModuleCache=false", "")
+        );
+    }
+    {
+        let (tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "4.1.12", &["src/a.js"]);
+        fs::write(tmp.path().join("vitest.config.js"), [0xffu8, 0xfe, 0x00]).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("unreadable parent settings must be VT10");
+        let printed = as_printed(
+            &camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap(),
+            "vitest.config.js",
+        );
+        assert_eq!(error, vt10(&printed));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        {
+            let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+            fs::write(root.join("Vitest.Config.TS"), MENTION).unwrap();
+            let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+                .expect_err("mixed-case settings name must be VT9");
+            assert_eq!(error, vt9("vitest.config.ts"));
+        }
+        {
+            let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+            fs::write(root.join("vitest.config.ts"), CLEAN).unwrap();
+            let _hold = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(root.join("vitest.config.ts"))
+                .expect("hold settings file exclusively");
+            let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+                .expect_err("exclusively held settings file must be VT10");
+            assert_eq!(error, vt10("vitest.config.ts"));
+        }
+        let make_junction = |link: &Path, target: &Path| {
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(mklink_path(link))
+                .arg(mklink_path(target))
+                .output()
+                .expect("run mklink");
+            assert!(
+                output.status.success(),
+                "mklink /J {} {} failed: {}",
+                link.display(),
+                target.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        {
+            let (tmp, root) =
+                vitest_fixture_under("real/repo", VITEST_PKG_RUN, "4.1.12", &["src/a.js"]);
+            fs::write(tmp.path().join("real/vitest.config.ts"), CLEAN).unwrap();
+            let outer = tmp.path().join("outer");
+            fs::create_dir_all(&outer).unwrap();
+            let alias = outer.join("alias");
+            make_junction(&alias, root.as_std_path());
+            fs::write(outer.join("vitest.config.ts"), MENTION).unwrap();
+            let error = vitest_steps_from(&root, &alias, vec![node_change("src/a.js")], true)
+                .expect_err("lexical alias chain must find the mention");
+            let printed = as_printed(
+                &camino::Utf8PathBuf::from_path_buf(outer.clone()).unwrap(),
+                "vitest.config.ts",
+            );
+            fs::remove_dir(&alias).unwrap();
+            assert_eq!(error, vt9(&printed));
+            let steps = vitest_steps_from(
+                &root,
+                root.as_std_path(),
+                vec![node_change("src/a.js")],
+                true,
+            )
+            .unwrap_or_else(|error| panic!("canonical root must plan: {error}"));
+            assert_eq!(steps.len(), 1, "{steps:?}");
+        }
+        {
+            let (tmp, root) =
+                vitest_fixture_under("real/repo", VITEST_PKG_RUN, "4.1.12", &["src/a.js"]);
+            fs::write(tmp.path().join("real/vitest.config.ts"), CLEAN).unwrap();
+            let alias = tmp.path().join("real/alias");
+            make_junction(&alias, root.as_std_path());
+            fs::write(tmp.path().join("vitest.config.ts"), MENTION).unwrap();
+            let result = vitest_steps_from(&root, &alias, vec![node_change("src/a.js")], true);
+            fs::remove_dir(&alias).unwrap();
+            let steps = result.unwrap_or_else(|error| {
+                panic!("converging chains with a clean common ancestor must plan: {error}")
+            });
+            assert_eq!(steps.len(), 1, "{steps:?}");
+        }
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.ts"), MENTION).unwrap();
+        let on = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("host windows true VT9");
+        let off = vitest_steps(&root, vec![node_change("src/a.js")], false)
+            .expect_err("host windows false VT9");
+        assert_eq!(on, vt9("vitest.config.ts"));
+        assert_eq!(off, on);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::write(root.join("vitest.config.js"), [0xffu8, 0xfe, 0x00]).unwrap();
+        let on = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("host windows true VT10");
+        let off = vitest_steps(&root, vec![node_change("src/a.js")], false)
+            .expect_err("host windows false VT10");
+        assert_eq!(on, vt10("vitest.config.js"));
+        assert_eq!(off, on);
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js"]);
+        fs::remove_dir_all(root.join("node_modules/vitest")).unwrap();
+        fs::write(root.join("vitest.config.ts"), MENTION).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .expect_err("no install beats settings mention");
+        assert_eq!(error, vt1());
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "src/a.vue"]);
+        fs::write(root.join("vitest.config.ts"), MENTION).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a.vue")], true)
+            .expect_err("mention beats unowned path");
+        assert_eq!(error, vt9("vitest.config.ts"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "vite.config.ts"]);
+        fs::write(root.join("vitest.config.ts"), MENTION).unwrap();
+        let error = vitest_steps(&root, vec![node_change("vite.config.ts")], true)
+            .expect_err("mention beats changed config");
+        assert_eq!(error, vt9("vitest.config.ts"));
+    }
+    {
+        let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", "src/a b.js"]);
+        fs::write(root.join("vitest.config.ts"), MENTION).unwrap();
+        let error = vitest_steps(&root, vec![node_change("src/a b.js")], true)
+            .expect_err("mention beats special path");
+        assert_eq!(error, vt9("vitest.config.ts"));
+    }
+}
+
+#[test]
+fn vitest_planned_commands_are_always_recognised_by_the_report_step() {
+    use crate::verify::runner_evidence::{EvidenceSource, RunnerRecognition, recognise};
+    let drift_spellings = [
+        "./node_modules/vitest/vitest.mjs",
+        "node_modules\\vitest\\vitest.mjs",
+        "NODE_MODULES/vitest/vitest.mjs",
+        "node_modules/vitest/./vitest.mjs",
+        "/abs/node_modules/vitest/vitest.mjs",
+        "node_modules/vitest/vitest.mjs ",
+        "node_modules/vitest/dist/vitest.mjs",
+        "vitest.mjs",
+    ];
+    for version in ["5.1.2", "4.1.12"] {
+        let (_tmp, root) = vitest_fixture(
+            VITEST_PKG_RUN,
+            version,
+            &["src/a.js", "src/b.ts", "src/c.js", "src/d.js"],
+        );
+        let changes = vec![
+            node_change("src/a.js"),
+            node_change("src/b.ts"),
+            node_change("src/c.js"),
+            node_change("src/d.js"),
+        ];
+        let steps =
+            vitest_steps(&root, changes, true).unwrap_or_else(|error| panic!("{version}: {error}"));
+        assert_eq!(steps.len(), 4, "{version}: {steps:?}");
+        for (index, step) in steps.iter().enumerate() {
+            let prepared = crate::verify::runner::prepare_rule_step(
+                step,
+                false,
+                &crate::platform::process_policy::ProcessPolicy::default(),
+            )
+            .expect("prepare_rule_step accepts the planned command");
+            match recognise(&prepared.args) {
+                RunnerRecognition::Runner(found) => {
+                    assert_eq!(found.expected_version, version, "{version}");
+                    assert!(
+                        matches!(
+                            found.source,
+                            EvidenceSource::ReportFile {
+                                stem: "vitest",
+                                ordinal,
+                            } if ordinal == (index + 1) as u32
+                        ),
+                        "{version}: {:?}",
+                        found.source
+                    );
+                }
+                other => panic!("{version}: expected Runner, got {other:?}"),
+            }
+            for spelling in drift_spellings {
+                let mut drifted = prepared.args.clone();
+                drifted[0] = spelling.to_string();
+                match recognise(&drifted) {
+                    RunnerRecognition::Malformed(_) => {}
+                    other => panic!("{version} {spelling}: expected Malformed, got {other:?}"),
+                }
+            }
+            let mut unrelated = prepared.args.clone();
+            unrelated[0] = "node_modules/jest/bin/jest.js".to_string();
+            assert!(
+                matches!(recognise(&unrelated), RunnerRecognition::Unrelated),
+                "{version}: jest entry must be Unrelated"
+            );
+        }
+    }
+}
+
+#[test]
+fn vitest_lookup_names_follow_the_config_name_rule_and_the_search_dirs() {
+    use crate::verify::runner_evidence::{
+        MAX_SETTINGS_BYTES, VITEST_LOOKUP_NAMES, VITEST_RELEASES, settings_search_chains,
+    };
+    let expected_names = [
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vitest.config.cts",
+        "vitest.config.js",
+        "vitest.config.mjs",
+        "vitest.config.cjs",
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.cts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vite.config.cjs",
+    ];
+    assert_eq!(VITEST_LOOKUP_NAMES, expected_names);
+    for name in expected_names {
+        assert!(
+            super::node::is_vitest_config_name(name),
+            "{name} must satisfy the config name rule"
+        );
+    }
+    assert_eq!(VITEST_RELEASES.len(), 2);
+    let four = &VITEST_RELEASES[0];
+    assert_eq!(four.version, "4.1.12");
+    assert!(four.settings_walk_up);
+    assert!(four.extra_flags.is_empty());
+    let five = &VITEST_RELEASES[1];
+    assert_eq!(five.version, "5.1.2");
+    assert!(!five.settings_walk_up);
+    assert_eq!(five.extra_flags, &["--fsModuleCache=false"][..]);
+    assert_eq!(MAX_SETTINGS_BYTES, 1_048_576);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let other_launch = root.join("sub");
+    assert_eq!(
+        settings_search_chains(root, &other_launch, false),
+        vec![vec![root.to_path_buf()]]
+    );
+    let root_chain: Vec<PathBuf> = root.ancestors().map(Path::to_path_buf).collect();
+    let chains = settings_search_chains(root, root, true);
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].first().map(PathBuf::as_path), Some(root));
+    assert_eq!(chains[0], root_chain);
+    assert!(
+        chains[0].last().is_some_and(|last| last.parent().is_none()),
+        "{chains:?}"
+    );
+    let separate = tempfile::tempdir().expect("separate tempdir");
+    let launch = separate.path();
+    assert_ne!(launch, root);
+    let chains = settings_search_chains(root, launch, true);
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0], root_chain);
+    let launch_chain: Vec<PathBuf> = launch.ancestors().map(Path::to_path_buf).collect();
+    assert_eq!(chains[1], launch_chain);
+    let relative = Path::new("relative/folder");
+    assert_eq!(settings_search_chains(root, relative, true).len(), 1);
 }
