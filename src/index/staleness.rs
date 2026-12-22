@@ -847,6 +847,7 @@ fn auto_index_incremental_message(
 /// - **NeverIndexed / missing floor** → `full_index()` (bootstrap carve-out).
 /// - **Populated time/drift stale** → `incremental_index()` only.
 /// - Never SCIP, never `--analyze-graph`.
+/// - Builds no call graph (0715); `dead-code --auto-index` does that itself.
 ///
 /// Returns the (possibly re-opened) [`StorageManager`] and the [`AutoIndexAction`]
 /// that ran (or `None` on no-op early exits). Callers that open Tantivy (search)

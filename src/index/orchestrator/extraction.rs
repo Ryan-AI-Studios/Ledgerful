@@ -11,15 +11,23 @@ use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use std::path::PathBuf;
 
-pub fn build_call_graph(
+pub fn classify_and_build_call_graph(
     indexer: &ProjectIndexer,
-) -> Result<crate::index::call_graph::CallGraphStats> {
-    CallGraphBuilder::new(
+) -> Result<(
+    crate::index::entrypoint::EntrypointStats,
+    crate::index::call_graph::CallGraphStats,
+)> {
+    let mut entrypoints = crate::index::entrypoint::EntrypointStats::default();
+    let graph = CallGraphBuilder::new(
         &indexer.storage,
         indexer.repo_path.as_std_path().to_path_buf(),
     )
     .with_content_cache(indexer.content_cache())
-    .build()
+    .build_after(|| {
+        entrypoints = super::topology::classify_entrypoints(indexer)?;
+        Ok(())
+    })?;
+    Ok((entrypoints, graph))
 }
 
 pub fn extract_routes(indexer: &ProjectIndexer) -> Result<crate::index::routes::RouteStats> {

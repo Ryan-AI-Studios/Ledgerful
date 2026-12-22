@@ -373,7 +373,7 @@ pub fn delete_file_index_dependents(conn: &Connection, file_path: &str) -> Resul
     ] {
         conn.execute(&statement, [file_path]).into_diagnostic()?;
     }
-    Ok(())
+    forget_call_graph_build(conn)
 }
 
 /// Dependent-row deletes for [`delete_files_index_rows_on`]: one statement
@@ -451,7 +451,12 @@ pub fn delete_files_index_rows_on(conn: &Connection, file_paths: &[&str]) -> Res
     .into_diagnostic()?;
     conn.execute_batch("DROP TABLE temp.batch_files; DROP TABLE temp.batch_symbols;")
         .into_diagnostic()?;
-    Ok(())
+    forget_call_graph_build(conn)
+}
+
+/// The call graph no longer covers the indexed files.
+pub(crate) fn forget_call_graph_build(conn: &Connection) -> Result<()> {
+    crate::index::call_graph::invalidate_call_graph(conn)
 }
 
 /// Replace all bindings for a file (delete then insert, deterministic order).

@@ -23,6 +23,7 @@ mod cli_ask;
 mod cli_audit;
 mod cli_baseline;
 mod cli_binary;
+mod cli_call_graph_state;
 mod cli_change_context;
 mod cli_change_evidence;
 mod cli_ci;
