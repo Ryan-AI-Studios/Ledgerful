@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 /// embeddings `data`, and rerank `results` (which reverses a 2-chunk order).
 pub(crate) const UNIVERSAL_MODEL_BODY: &str = r#"{"choices":[{"message":{"content":"probe-ok"},"finish_reason":"stop"}],"message":{"role":"assistant","content":"probe-ok"},"done_reason":"stop","candidates":[{"content":{"parts":[{"text":"probe-ok"}]}}],"data":[{"embedding":[0.25,0.5,0.75]}],"results":[{"index":1,"relevance_score":0.99},{"index":0,"relevance_score":0.01}]}"#;
 
-/// A loopback port on which nothing listens and which no other process can
-/// take while this value lives: the client end of an open connection.
+/// A port of `127.0.0.1` on which nothing listens and which no other process
+/// can take there while this value lives: the client end of an open connection.
 pub(crate) struct ClosedPort {
     held: TcpStream,
     _listener: TcpListener,

@@ -513,9 +513,10 @@ pub enum DraftSkip {
     RequestTooLarge,
     /// No local model URL is configured.
     NotConfigured,
-    /// The draft budget elapsed (connect, send, headers or body).
+    /// The draft budget elapsed (send, headers or body).
     TimedOut,
-    /// The local model answered with an error, a redirect or an unusable reply.
+    /// The local model could not be reached, or answered with an error, a
+    /// redirect or an unusable reply.
     ModelError(String),
 }
 
@@ -677,7 +678,8 @@ pub fn complete_loopback_only(
 
 /// One POST with the deadline agent; reads the whole reply under the same
 /// deadline. Fixed-reason errors; timeouts (io `TimedOut`/`WouldBlock`, or the
-/// budget spent) are [`DraftSkip::TimedOut`].
+/// budget spent) are [`DraftSkip::TimedOut`], except that a failed connection
+/// is "not reachable".
 fn send_loopback_request(
     agent: &ureq::Agent,
     url: &str,
@@ -706,7 +708,7 @@ fn send_loopback_request(
             )));
         }
         Err(ureq::Error::Transport(transport)) => {
-            // No connection within its own limit means that nothing listens.
+            // No connection within its own limit: treat the model as absent.
             let connect_failed = transport.kind() == ureq::ErrorKind::ConnectionFailed;
             if !connect_failed
                 && (transport_io_kind(&transport).is_some_and(is_timeout_kind) || spent())
