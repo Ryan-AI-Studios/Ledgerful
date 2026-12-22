@@ -1,5 +1,6 @@
 use crate::change_evidence::pack_store::capture_budget::CaptureBudget;
 use crate::change_evidence::pack_store::capture_db::QualifiedCaptureStorage;
+use crate::commands::CommandError;
 use crate::config::model::Config;
 use crate::exec::ExecutionResult;
 use crate::impact::packet::ImpactPacket;
@@ -15,9 +16,10 @@ use crate::state::storage::verification::{
 use crate::verify::plan::{VerificationPlan, VerificationStep};
 use crate::verify::results::{VerificationReport, VerificationResult, write_verify_report};
 use crate::verify::runner::{
-    StepExecution, VERIFY_STEP_TIMEOUT_EXIT_CODE, execute_step_outcome,
+    ExecutionMode, StepExecution, VERIFY_STEP_TIMEOUT_EXIT_CODE, execute_step_outcome,
     execute_step_outcome_metered, prepare_manual_step, prepare_rule_step,
 };
+use crate::verify::runner_evidence::{self, RunnerStep, StepObservation};
 use chrono::Utc;
 use miette::Result;
 use std::path::PathBuf;
@@ -106,11 +108,15 @@ pub(crate) struct CompletedExecution<'a> {
     steps: &'a [VerificationStep],
     scope: crate::verify::plan::VerifyScope,
     manual_requested: bool,
+    observations: Vec<Option<StepObservation>>,
 }
 
 impl<'a> CompletedExecution<'a> {
     pub(crate) fn report(&self) -> &VerificationReport {
         &self.report
+    }
+    pub(crate) fn observations(&self) -> &[Option<StepObservation>] {
+        &self.observations
     }
     pub(crate) fn steps(&self) -> &'a [VerificationStep] {
         self.steps
@@ -152,6 +158,7 @@ impl CompletedExecution<'static> {
             steps: &[],
             scope: crate::verify::plan::VerifyScope::Full,
             manual_requested: true,
+            observations: Vec::new(),
         }
     }
 }
@@ -217,6 +224,35 @@ impl VerifyEngine {
         let policy = ctx.config.verify.effective_process_policy();
         // Empty steps: loop body never runs — no [1/0] product lines.
         let n = steps.len();
+        let report_gate = runner_evidence::applies(manual_requested, scope, plan.as_ref());
+        let mut observations: Vec<Option<StepObservation>> = Vec::new();
+        let mut invocation: Option<runner_evidence::ReportInvocation> = None;
+        let runner_steps: Vec<Option<RunnerStep>> = if report_gate {
+            let mut all = Vec::with_capacity(n);
+            for step in steps {
+                all.push(prepare_rule_step(
+                    step,
+                    ctx.config.verify.allow_shell_steps,
+                    &policy,
+                )?);
+            }
+            let items: Vec<(&str, &[String])> = all
+                .iter()
+                .map(|p| {
+                    (
+                        p.display_command.as_str(),
+                        if p.execution_mode == ExecutionMode::Direct {
+                            p.args.as_slice()
+                        } else {
+                            &[][..]
+                        },
+                    )
+                })
+                .collect();
+            runner_evidence::preflight_runner_steps(&items).map_err(CommandError::Verify)?
+        } else {
+            Vec::new()
+        };
 
         for (idx, step) in steps.iter().enumerate() {
             let i = idx + 1;
@@ -225,6 +261,31 @@ impl VerifyEngine {
             } else {
                 prepare_rule_step(step, ctx.config.verify.allow_shell_steps, &policy)?
             };
+            let runner_step: Option<&RunnerStep> = runner_steps.get(idx).and_then(|s| s.as_ref());
+            let mut run_args = prepared.args.clone();
+            if let Some(step) = runner_step {
+                let launch = std::env::current_dir().map_err(|error| {
+                    CommandError::Verify(format!(
+                        "could not read the working folder before starting {}: {error}",
+                        step.kind.display
+                    ))
+                })?;
+                runner_evidence::recheck_before_spawn(step, ctx.layout.root.as_std_path(), &launch)
+                    .map_err(CommandError::Verify)?;
+                if invocation.is_none() {
+                    invocation = Some(
+                        runner_evidence::ReportInvocation::create(
+                            &launch,
+                            ctx.layout.root.as_std_path(),
+                        )
+                        .map_err(CommandError::Verify)?,
+                    );
+                }
+                if let Some(inv) = invocation.as_mut() {
+                    inv.prepare_step(&mut run_args, step)
+                        .map_err(CommandError::Verify)?;
+                }
+            }
 
             // Product step-start progress (0148): greppable `[i/n] Running:` on
             // human path only — never under --json. Not tracing::info! so 0154
@@ -261,7 +322,7 @@ impl VerifyEngine {
             // no RUSTC_WRAPPER is present.
             let has_rustc_wrapper = std::env::var("RUSTC_WRAPPER").is_ok();
             let mut command = std::process::Command::new(&prepared.executable);
-            command.args(&prepared.args);
+            command.args(&run_args);
             if should_enable_incremental(
                 scope,
                 &prepared.display_command,
@@ -278,7 +339,19 @@ impl VerifyEngine {
                 None => execute_step_outcome(&prepared, &policy, Some(command)),
             };
             match outcome? {
-                StepExecution::Finished(result) => {
+                StepExecution::Finished(mut result) => {
+                    let observation = match (runner_step, &invocation) {
+                        (Some(step), Some(inv)) => {
+                            runner_evidence::finish_step(step, inv, &mut result)
+                        }
+                        _ => None,
+                    };
+                    let shown = match &observation {
+                        Some(seen) if result.exit_code == 0 => {
+                            format!("{}; {}", prepared.display_command, seen.clause())
+                        }
+                        _ => prepared.display_command.clone(),
+                    };
                     // Product step-done (0148 matrix):
                     // - default pass: compact ok + elapsed (no SUCCESS banner)
                     // - verbose pass: SUCCESS via print_verify_result (no compact ok)
@@ -297,12 +370,7 @@ impl VerifyEngine {
                             );
                         }
                         if result.exit_code != 0 || ctx.verbose {
-                            print_verify_result(
-                                &prepared.display_command,
-                                step.timeout_secs,
-                                &result,
-                                ctx.verbose,
-                            );
+                            print_verify_result(&shown, step.timeout_secs, &result, ctx.verbose);
                         }
                     }
 
@@ -314,6 +382,7 @@ impl VerifyEngine {
                         capture.record_finished(idx, &report_result);
                     }
                     persisted_results.push(report_result);
+                    observations.push(observation);
                 }
                 StepExecution::TimedOut { timeout, message } => {
                     overall_success = false;
@@ -332,6 +401,7 @@ impl VerifyEngine {
                         capture.record_timeout(idx, &report_result);
                     }
                     persisted_results.push(report_result);
+                    observations.push(None);
                     eprintln!("{message}");
                     break;
                 }
@@ -356,6 +426,7 @@ impl VerifyEngine {
             steps,
             scope,
             manual_requested,
+            observations,
         };
 
         if let Some(prove) = postflight {
@@ -753,5 +824,816 @@ mod tests {
             })
             .unwrap();
         assert_eq!(result_rows, 0);
+    }
+
+    fn command_step(command: String) -> VerificationStep {
+        VerificationStep {
+            command,
+            timeout_secs: 100,
+            description: "runner step".to_string(),
+            shell: false,
+            budget_source: None,
+        }
+    }
+
+    fn auto_policy_plan(
+        steps: &[VerificationStep],
+        fallback_reason: Option<&str>,
+    ) -> VerificationPlan {
+        VerificationPlan {
+            source: Some(crate::verify::plan::PlanSource::AutoPolicy),
+            steps: steps.to_vec(),
+            fallback_reason: fallback_reason.map(str::to_string),
+            refused: false,
+        }
+    }
+
+    fn vitest_node_command(
+        file: &str,
+        release_index: usize,
+        ordinal: u32,
+        drop_last: bool,
+    ) -> String {
+        let mut flags = runner_evidence::vitest_flag_list(
+            &runner_evidence::VITEST_RELEASES[release_index],
+            ordinal,
+        );
+        if drop_last {
+            flags.pop();
+        }
+        format!(
+            "node {} related {file} {}",
+            runner_evidence::VITEST_ENTRY,
+            flags.join(" ")
+        )
+    }
+
+    fn run_fast_engine<'a>(
+        ctx: &mut VerificationContext,
+        steps: &'a [VerificationStep],
+        plan: VerificationPlan,
+    ) -> miette::Result<super::CompletedExecution<'a>> {
+        VerifyEngine::execute_collecting(
+            ctx,
+            Some(plan),
+            steps,
+            false,
+            None,
+            crate::verify::plan::VerifyScope::Fast,
+            false,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn engine_source_calls_the_runner_evidence_seam_once_per_finished_step() {
+        let src = include_str!("engine.rs");
+        let prod = src.split("\nmod tests {").next().expect("production body");
+        let count = |needle: &str| prod.matches(needle).count();
+        for needle in [
+            "runner_evidence::applies(",
+            "runner_evidence::preflight_runner_steps(",
+            "ReportInvocation::create(",
+            "prepare_step(",
+            "runner_evidence::recheck_before_spawn(",
+            "runner_evidence::finish_step(",
+        ] {
+            assert_eq!(count(needle), 1, "{needle}");
+        }
+        let position = |needle: &str| {
+            prod.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let recheck = position("runner_evidence::recheck_before_spawn(");
+        let create = position("ReportInvocation::create(");
+        let prepare = position("prepare_step(");
+        let args = position("command.args(&run_args)");
+        assert!(recheck < create);
+        assert!(create < prepare);
+        assert!(prepare < args);
+        assert!(!prod.contains("runner_evidence::recognise("));
+        let preflight = position("runner_evidence::preflight_runner_steps(");
+        let loop_start = position("for (idx, step) in steps.iter().enumerate()");
+        assert!(preflight < loop_start);
+        assert!(prod.contains("command.args(&run_args)"));
+        assert!(!prod.contains("command.args(&prepared.args)"));
+        let finish = position("runner_evidence::finish_step(");
+        let report_result = position("to_report_result(&prepared.display_command");
+        assert!(finish < report_result);
+        assert_eq!(prod.matches("observations.push(").count(), 2);
+        assert!(prod.contains("StepExecution::Finished(mut result)"));
+    }
+
+    #[test]
+    fn engine_refuses_a_malformed_runner_command_before_spawning() {
+        let release_index = 1usize;
+        let malformed = vitest_node_command("src/a.js", release_index, 1, true);
+        let valid = vitest_node_command("src/a.js", release_index, 1, false);
+        {
+            let (_tmp, mut ctx) = temp_verify_ctx();
+            let steps = vec![command_step(malformed.clone())];
+            let plan = auto_policy_plan(&steps, None);
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected malformed refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(
+                text.contains("refusing to start a malformed test-runner step"),
+                "{text}"
+            );
+            assert!(text.contains("not a planned Vitest flag list"), "{text}");
+            assert!(
+                !ctx.layout
+                    .root
+                    .as_std_path()
+                    .join(".ledgerful/tmp/runner-reports")
+                    .exists()
+            );
+        }
+        {
+            let (_tmp, mut ctx) = temp_verify_ctx();
+            let second_command = vitest_node_command("src/b.js", release_index, 2, true);
+            let steps = vec![
+                command_step(valid.clone()),
+                command_step(second_command.clone()),
+            ];
+            let plan = auto_policy_plan(&steps, None);
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected malformed refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(
+                text.contains("refusing to start a malformed test-runner step"),
+                "{text}"
+            );
+            assert!(text.contains("not a planned Vitest flag list"), "{text}");
+            assert!(text.contains(second_command.as_str()), "{text}");
+            assert!(
+                !ctx.layout
+                    .root
+                    .as_std_path()
+                    .join(".ledgerful/tmp/runner-reports")
+                    .exists()
+            );
+        }
+        {
+            let (_tmp, mut ctx) = temp_verify_ctx();
+            let second_command = vitest_node_command("src/b.js", release_index, 1, false);
+            let steps = vec![command_step(valid), command_step(second_command)];
+            let plan = auto_policy_plan(&steps, None);
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected duplicate destination refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(
+                text.contains("two steps would write the same test report"),
+                "{text}"
+            );
+            assert!(
+                !ctx.layout
+                    .root
+                    .as_std_path()
+                    .join(".ledgerful/tmp/runner-reports")
+                    .exists()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    struct CwdGuard {
+        previous: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl CwdGuard {
+        fn set(path: &std::path::Path) -> CwdGuard {
+            let previous = std::env::current_dir().expect("current dir");
+            std::env::set_current_dir(path).expect("set current dir");
+            CwdGuard { previous }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.previous);
+        }
+    }
+
+    #[cfg(unix)]
+    const STAND_IN_SCRIPT: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+log="$dir/args.log"
+first=1
+if [ -s "$log" ]; then
+  first=0
+fi
+printf '%s\n' "$*" >> "$log"
+reporter=""
+output=""
+for arg in "$@"; do
+  case "$arg" in
+    --reporter=./*) reporter="$arg" ;;
+    --outputFile=*) output="$arg" ;;
+  esac
+done
+if [ -n "$reporter" ]; then
+  base=$(basename "$reporter")
+  token=${base#reporter-}
+  token=${token%.mjs}
+  rel=${reporter#--reporter=./}
+  reporter_dir=$(dirname "$rel")
+  ordinal=$(basename "$output")
+  ordinal=${ordinal#vitest-}
+  ordinal=${ordinal%.json}
+  src_file=""
+  if [ -f "$dir/receipt-$ordinal.json" ]; then
+    src_file="$dir/receipt-$ordinal.json"
+  elif [ -f "$dir/receipt.json" ]; then
+    src_file="$dir/receipt.json"
+  fi
+  if [ -n "$src_file" ]; then
+    sed "s/TOKEN/$token/g" "$src_file" > "$reporter_dir/receipt-$token.json"
+  fi
+fi
+if [ "$first" = "1" ] && [ -f "$dir/install-swap.txt" ]; then
+  version=$(cat "$dir/install-swap.txt")
+  printf '{"name":"vitest","version":"%s"}\n' "$version" > "node_modules/vitest/package.json"
+fi
+if [ -n "$output" ]; then
+  ordinal=$(basename "$output")
+  ordinal=${ordinal#vitest-}
+  ordinal=${ordinal%.json}
+  src_file=""
+  if [ -f "$dir/report-$ordinal.json" ]; then
+    src_file="$dir/report-$ordinal.json"
+  elif [ -f "$dir/report.json" ]; then
+    src_file="$dir/report.json"
+  fi
+  if [ -n "$src_file" ]; then
+    target=${output#--outputFile=}
+    mkdir -p "$(dirname "$target")"
+    cp "$src_file" "$target"
+  fi
+fi
+if [ "$first" = "1" ] && [ -f "$dir/settings-write.txt" ]; then
+  cp "$dir/settings-write.txt" "vitest.config.ts"
+fi
+if [ -f "$dir/exit-code.txt" ]; then
+  exit "$(cat "$dir/exit-code.txt")"
+fi
+exit 0
+"#;
+
+    #[cfg(unix)]
+    struct UnixFixture {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        stand_in: PathBuf,
+        bin_dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl UnixFixture {
+        fn new(version: &str) -> UnixFixture {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().to_path_buf();
+            let install = root.join("node_modules").join("vitest");
+            std::fs::create_dir_all(&install).unwrap();
+            std::fs::write(
+                install.join("package.json"),
+                format!("{{\"name\":\"vitest\",\"version\":\"{version}\"}}\n"),
+            )
+            .unwrap();
+            std::fs::write(install.join("vitest.mjs"), "// x\n").unwrap();
+            if version == "4.1.12" {
+                std::fs::write(root.join("vitest.config.ts"), "export default {};\n").unwrap();
+            }
+            let bin_dir = root.join("standin-bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let stand_in = bin_dir.join("node-standin");
+            std::fs::write(&stand_in, STAND_IN_SCRIPT).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&stand_in).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&stand_in, permissions).unwrap();
+            UnixFixture {
+                _tmp: tmp,
+                root,
+                stand_in,
+                bin_dir,
+            }
+        }
+
+        fn ctx(&self) -> VerificationContext {
+            let root_utf8 = camino::Utf8Path::from_path(&self.root).expect("utf8 root");
+            let layout = Layout::new(root_utf8);
+            let mut ctx = VerificationContext::new(
+                layout,
+                self.root.clone(),
+                Config::default(),
+                false,
+                false,
+                false,
+            );
+            ctx.config
+                .verify
+                .allowed_commands
+                .push("node-standin".to_string());
+            ctx
+        }
+
+        fn step(&self, file: &str, release_index: usize, ordinal: u32) -> VerificationStep {
+            let flags = runner_evidence::vitest_flag_list(
+                &runner_evidence::VITEST_RELEASES[release_index],
+                ordinal,
+            );
+            let command = format!(
+                "{} {} related {} {}",
+                self.stand_in.display(),
+                runner_evidence::VITEST_ENTRY,
+                file,
+                flags.join(" ")
+            );
+            command_step(command)
+        }
+
+        fn step_without_reporter(
+            &self,
+            file: &str,
+            release_index: usize,
+            ordinal: u32,
+        ) -> VerificationStep {
+            let mut flags = runner_evidence::vitest_flag_list(
+                &runner_evidence::VITEST_RELEASES[release_index],
+                ordinal,
+            );
+            flags.pop();
+            let command = format!(
+                "{} {} related {} {}",
+                self.stand_in.display(),
+                runner_evidence::VITEST_ENTRY,
+                file,
+                flags.join(" ")
+            );
+            command_step(command)
+        }
+
+        fn set_beside(&self, name: &str, body: Option<String>) {
+            let path = self.bin_dir.join(name);
+            match body {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => {
+                    if path.exists() {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                }
+            }
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.bin_dir.join("args.log")).unwrap_or_default()
+        }
+
+        fn log_lines(&self) -> Vec<String> {
+            self.log()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn reports_parent(&self) -> PathBuf {
+            self.root.join(".ledgerful/tmp/runner-reports")
+        }
+
+        fn assert_reports_parent_empty(&self) {
+            let parent = self.reports_parent();
+            assert!(
+                !parent.exists() || std::fs::read_dir(&parent).unwrap().next().is_none(),
+                "{parent:?} must hold no entry"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn good_receipt_template(version: &str) -> String {
+        format!(
+            "{{\"schema\":1,\"token\":\"TOKEN\",\"version\":\"{version}\",\"configuredReplay\":false,\"stateReplay\":false,\"typecheck\":false,\"fsModuleCache\":false}}\n"
+        )
+    }
+
+    #[cfg(unix)]
+    fn report_template(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
+        let files = if passed == 0 && failed == 0 && pending == 0 && todo == 0 {
+            "[]"
+        } else {
+            "[{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[],\"message\":\"\"}]"
+        };
+        let total = passed.saturating_add(failed).saturating_add(pending);
+        format!(
+            "{{\"numTotalTestSuites\":1,\"numPassedTestSuites\":1,\"numFailedTestSuites\":0,\"numPendingTestSuites\":0,\"numTotalTests\":{total},\"numPassedTests\":{passed},\"numFailedTests\":{failed},\"numPendingTests\":{pending},\"numTodoTests\":{todo},\"success\":true,\"testResults\":{files}}}"
+        )
+    }
+
+    #[cfg(unix)]
+    fn logged_arg_value(log: &str, prefix: &str) -> String {
+        log.split_whitespace()
+            .find(|arg| arg.starts_with(prefix))
+            .map(|arg| arg[prefix.len()..].to_string())
+            .unwrap_or_else(|| panic!("no logged argument with prefix {prefix:?} in {log:?}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_runner_steps_end_to_end_with_a_stand_in_program() {
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report-1.json", Some(report_template(3, 0, 0, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            let steps = vec![fixture.step("src/a.js", 1, 1)];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let execution = run_fast_engine(&mut ctx, &steps, plan).unwrap();
+            assert!(execution.report().overall_pass);
+            assert_eq!(execution.observations().len(), 1);
+            assert_eq!(
+                execution.observations()[0],
+                Some(StepObservation {
+                    counts: runner_evidence::TestCounts {
+                        passed: 3,
+                        failed: 0,
+                        pending: 0,
+                        todo: 0,
+                    }
+                })
+            );
+            let log = fixture.log();
+            let destination = logged_arg_value(&log, runner_evidence::OUTPUT_FILE_FLAG);
+            assert!(
+                destination.starts_with(".ledgerful/tmp/runner-reports/"),
+                "{destination}"
+            );
+            assert!(destination.ends_with("/vitest-1.json"), "{destination}");
+            assert_ne!(destination, ".ledgerful/tmp/runner-reports/vitest-1.json");
+            let reporter_arg = logged_arg_value(&log, runner_evidence::REPORTER_FLAG);
+            assert!(
+                reporter_arg.starts_with(".ledgerful/tmp/runner-reports/"),
+                "{reporter_arg}"
+            );
+            let (destination_folder, _) = destination.rsplit_once('/').unwrap();
+            let (reporter_folder, reporter_file) = reporter_arg.rsplit_once('/').unwrap();
+            assert_eq!(reporter_folder, destination_folder);
+            let token = reporter_file
+                .strip_prefix("reporter-")
+                .and_then(|rest| rest.strip_suffix(".mjs"))
+                .expect("reporter token");
+            assert_eq!(token.len(), 32);
+            assert!(
+                token
+                    .chars()
+                    .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+            );
+            fixture.assert_reports_parent_empty();
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report.json", Some(report_template(0, 0, 2, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            let steps = vec![fixture.step("src/a.js", 1, 1)];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let execution = run_fast_engine(&mut ctx, &steps, plan).unwrap();
+            assert!(!execution.report().overall_pass);
+            assert_eq!(execution.report().results[0].exit_code, 125);
+            assert!(
+                execution.report().results[0]
+                    .stderr_summary
+                    .starts_with("Could not verify: Vitest ran no tests for this step"),
+                "{}",
+                execution.report().results[0].stderr_summary
+            );
+            assert!(execution.observations()[0].is_none());
+            fixture.assert_reports_parent_empty();
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report-1.json", Some(report_template(3, 0, 0, 0)));
+            fixture.set_beside("report-2.json", Some(report_template(0, 0, 2, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            let steps = vec![
+                fixture.step("src/a.js", 1, 1),
+                fixture.step("src/b.js", 1, 2),
+            ];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let execution = run_fast_engine(&mut ctx, &steps, plan).unwrap();
+            assert_eq!(execution.report().results.len(), 2);
+            assert_eq!(execution.report().results[0].exit_code, 0);
+            assert_eq!(execution.report().results[1].exit_code, 125);
+            assert!(!execution.report().overall_pass);
+            let lines = fixture.log_lines();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].contains("related src/a.js"), "{lines:?}");
+            assert!(lines[1].contains("related src/b.js"), "{lines:?}");
+            assert_eq!(execution.observations().len(), 2);
+            assert_eq!(
+                execution.observations()[0],
+                Some(StepObservation {
+                    counts: runner_evidence::TestCounts {
+                        passed: 3,
+                        failed: 0,
+                        pending: 0,
+                        todo: 0,
+                    }
+                })
+            );
+            assert!(execution.observations()[1].is_none());
+            fixture.assert_reports_parent_empty();
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report.json", Some(report_template(3, 0, 0, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            fixture.set_beside("exit-code.txt", Some("125".to_string()));
+            let steps = vec![fixture.step("src/a.js", 1, 1)];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let execution = run_fast_engine(&mut ctx, &steps, plan).unwrap();
+            assert_eq!(execution.report().results[0].exit_code, 125);
+            assert!(
+                !execution.report().results[0]
+                    .stderr_summary
+                    .contains("Could not verify"),
+                "{}",
+                execution.report().results[0].stderr_summary
+            );
+            assert!(execution.observations()[0].is_none());
+            fixture.assert_reports_parent_empty();
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            std::fs::create_dir_all(fixture.root.join("src")).unwrap();
+            let _cwd = CwdGuard::set(&fixture.root.join("src"));
+            let steps = vec![fixture.step("src/a.js", 1, 1)];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected cwd refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(text.contains("not from the repository root"), "{text}");
+            assert!(!fixture.bin_dir.join("args.log").exists());
+            assert!(!fixture.reports_parent().exists());
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            let planted = report_template(9, 0, 0, 0);
+            let planted_path = fixture.reports_parent().join("vitest-1.json");
+            std::fs::create_dir_all(fixture.reports_parent()).unwrap();
+            std::fs::write(&planted_path, &planted).unwrap();
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            let steps = vec![fixture.step("src/a.js", 1, 1)];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let execution = run_fast_engine(&mut ctx, &steps, plan).unwrap();
+            assert_eq!(execution.report().results[0].exit_code, 125);
+            let summary = &execution.report().results[0].stderr_summary;
+            assert!(
+                summary.starts_with(
+                    "Could not verify: Vitest wrote no test report at .ledgerful/tmp/runner-reports/"
+                ),
+                "{summary}"
+            );
+            assert!(summary.contains("/vitest-1.json"), "{summary}");
+            assert_eq!(std::fs::read_to_string(&planted_path).unwrap(), planted);
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            let steps = vec![
+                fixture.step("src/a.js", 1, 1),
+                fixture.step_without_reporter("src/b.js", 1, 2),
+            ];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected malformed refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(
+                text.contains("refusing to start a malformed test-runner step"),
+                "{text}"
+            );
+            assert!(!fixture.bin_dir.join("args.log").exists());
+            assert!(!fixture.reports_parent().exists());
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report.json", Some(report_template(3, 0, 0, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            fixture.set_beside(
+                "settings-write.txt",
+                Some("export default { test: { mergeReports: \"blobs\" } };\n".to_string()),
+            );
+            let steps = vec![
+                fixture.step("src/a.js", 1, 1),
+                fixture.step("src/b.js", 1, 2),
+            ];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected settings refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(
+                text.contains("the project changed after planning"),
+                "{text}"
+            );
+            assert!(text.contains("mentions `mergeReports`"), "{text}");
+            assert_eq!(fixture.log_lines().len(), 1);
+            fixture.assert_reports_parent_empty();
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report.json", Some(report_template(3, 0, 0, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            fixture.set_beside(
+                "settings-write.txt",
+                Some("export default {};\n".to_string()),
+            );
+            let steps = vec![
+                fixture.step("src/a.js", 1, 1),
+                fixture.step("src/b.js", 1, 2),
+            ];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let execution = run_fast_engine(&mut ctx, &steps, plan).unwrap();
+            assert!(execution.report().overall_pass);
+            assert_eq!(fixture.log_lines().len(), 2);
+            fixture.assert_reports_parent_empty();
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report.json", Some(report_template(3, 0, 0, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            fixture.set_beside("install-swap.txt", Some("4.1.12\n".to_string()));
+            let steps = vec![
+                fixture.step("src/a.js", 1, 1),
+                fixture.step("src/b.js", 1, 2),
+            ];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected release change refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(
+                text.contains("the project changed after planning"),
+                "{text}"
+            );
+            assert!(
+                text.contains("the installed Vitest is 4.1.12; this step was planned for 5.1.2"),
+                "{text}"
+            );
+            assert_eq!(fixture.log_lines().len(), 1);
+            fixture.assert_reports_parent_empty();
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report.json", Some(report_template(3, 0, 0, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            fixture.set_beside("install-swap.txt", Some("5.1.3\n".to_string()));
+            let steps = vec![
+                fixture.step("src/a.js", 1, 1),
+                fixture.step("src/b.js", 1, 2),
+            ];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected unsupported release refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(
+                text.contains("the project changed after planning"),
+                "{text}"
+            );
+            assert!(text.contains("5.1.3"), "{text}");
+            assert_eq!(fixture.log_lines().len(), 1);
+        }
+        {
+            let fixture = UnixFixture::new("4.1.12");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report.json", Some(report_template(3, 0, 0, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("4.1.12")));
+            fixture.set_beside("install-swap.txt", Some("5.1.2\n".to_string()));
+            let steps = vec![
+                fixture.step("src/a.js", 0, 1),
+                fixture.step("src/b.js", 0, 2),
+            ];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected release change refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(
+                text.contains("the project changed after planning"),
+                "{text}"
+            );
+            assert!(
+                text.contains("the installed Vitest is 5.1.2; this step was planned for 4.1.12"),
+                "{text}"
+            );
+            assert_eq!(fixture.log_lines().len(), 1);
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            let steps = vec![
+                fixture.step("src/a.js", 1, 1),
+                fixture.step_without_reporter("src/b.js", 1, 2),
+            ];
+            let plan = auto_policy_plan(&steps, Some("shared infrastructure touched"));
+            let mut ctx = fixture.ctx();
+            let execution = run_fast_engine(&mut ctx, &steps, plan).unwrap();
+            assert!(execution.report().overall_pass);
+            let one = format!(
+                "{} related src/a.js {}",
+                runner_evidence::VITEST_ENTRY,
+                runner_evidence::vitest_flag_list(&runner_evidence::VITEST_RELEASES[1], 1)
+                    .join(" ")
+            );
+            let mut flags_two =
+                runner_evidence::vitest_flag_list(&runner_evidence::VITEST_RELEASES[1], 2);
+            flags_two.pop();
+            let two = format!(
+                "{} related src/b.js {}",
+                runner_evidence::VITEST_ENTRY,
+                flags_two.join(" ")
+            );
+            assert_eq!(fixture.log_lines(), vec![one, two]);
+            assert!(!fixture.reports_parent().exists());
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report.json", Some(report_template(3, 0, 0, 0)));
+            fixture.set_beside("receipt.json", Some(good_receipt_template("5.1.2")));
+            let steps = vec![
+                fixture.step("src/a.js", 1, 1),
+                fixture.step("src/b.js", 0, 2),
+            ];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let error = match run_fast_engine(&mut ctx, &steps, plan) {
+                Ok(_) => panic!("expected planned release refusal"),
+                Err(error) => error,
+            };
+            let text = format!("{error}");
+            assert!(text.contains("this step was planned for 4.1.12"), "{text}");
+            assert_eq!(fixture.log_lines().len(), 1);
+            fixture.assert_reports_parent_empty();
+        }
+        {
+            let fixture = UnixFixture::new("5.1.2");
+            let _cwd = CwdGuard::set(&fixture.root);
+            fixture.set_beside("report.json", Some(report_template(3, 0, 0, 0)));
+            let replay = good_receipt_template("5.1.2")
+                .replace("\"configuredReplay\":false", "\"configuredReplay\":true");
+            fixture.set_beside("receipt.json", Some(replay));
+            let steps = vec![fixture.step("src/a.js", 1, 1)];
+            let plan = auto_policy_plan(&steps, None);
+            let mut ctx = fixture.ctx();
+            let execution = run_fast_engine(&mut ctx, &steps, plan).unwrap();
+            assert_eq!(execution.report().results[0].exit_code, 125);
+            assert!(
+                execution.report().results[0]
+                    .stderr_summary
+                    .starts_with("Could not verify: Vitest replayed saved results"),
+                "{}",
+                execution.report().results[0].stderr_summary
+            );
+            fixture.assert_reports_parent_empty();
+        }
     }
 }
