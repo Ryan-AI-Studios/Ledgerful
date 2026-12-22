@@ -16,6 +16,18 @@ use tracing::{debug, warn};
 /// The only honesty note of a blast radius built without any caller data.
 pub(crate) const NO_CALL_GRAPH_NOTE: &str = "structural_edges table empty or missing; blast edges unavailable (index with call-graph analysis)";
 
+/// The graph was built and is empty: building it again changes nothing.
+pub(crate) const EMPTY_CALL_GRAPH_NOTE: &str = "the call graph was built and holds no calls";
+
+fn call_graph_was_built(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM index_metadata WHERE key = ?1",
+        [crate::index::orchestrator::extraction::CALL_GRAPH_BUILT_KEY],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 pub struct CouplingProvider;
 
 impl EnrichmentProvider for CouplingProvider {
@@ -88,11 +100,16 @@ impl CouplingProvider {
                 .iter()
                 .any(|change| change.symbols.as_ref().is_some_and(|s| !s.is_empty()));
             if has_changed_symbols || !seeds.is_empty() || !test_hints.is_empty() {
+                let note = if call_graph_was_built(conn) {
+                    EMPTY_CALL_GRAPH_NOTE
+                } else {
+                    NO_CALL_GRAPH_NOTE
+                };
                 let blast = crate::impact::packet::BlastRadius {
                     depth_requested: context.config.impact.blast_depth.max(1),
                     depth_applied: context.config.impact.blast_depth.max(1),
                     test_hints,
-                    honesty_notes: vec![NO_CALL_GRAPH_NOTE.to_string()],
+                    honesty_notes: vec![note.to_string()],
                     ..Default::default()
                 };
                 if !blast.is_empty_for_serde() {

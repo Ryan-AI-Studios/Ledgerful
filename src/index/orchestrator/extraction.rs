@@ -11,15 +11,28 @@ use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use std::path::PathBuf;
 
+/// Set in `index_metadata` once a call graph was built, so that a project without
+/// a single call is not told to build it again.
+pub(crate) const CALL_GRAPH_BUILT_KEY: &str = "call_graph_built";
+
 pub fn build_call_graph(
     indexer: &ProjectIndexer,
 ) -> Result<crate::index::call_graph::CallGraphStats> {
-    CallGraphBuilder::new(
+    let stats = CallGraphBuilder::new(
         &indexer.storage,
         indexer.repo_path.as_std_path().to_path_buf(),
     )
     .with_content_cache(indexer.content_cache())
-    .build()
+    .build()?;
+    indexer
+        .storage
+        .get_connection()
+        .execute(
+            "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, '1')",
+            [CALL_GRAPH_BUILT_KEY],
+        )
+        .into_diagnostic()?;
+    Ok(stats)
 }
 
 pub fn extract_routes(indexer: &ProjectIndexer) -> Result<crate::index::routes::RouteStats> {

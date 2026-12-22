@@ -2094,4 +2094,34 @@ fn build_says_when_callers_of_a_new_function_are_unknown() {
         "{:?}",
         packet.next_actions
     );
+
+    // A finished build that found no call: building again would change nothing.
+    let mut indexer = crate::index::orchestrator::ProjectIndexer::new(
+        storage,
+        root.to_path_buf(),
+        Config::default(),
+    );
+    indexer.full_index().unwrap();
+    indexer.build_call_graph().unwrap();
+    let packet = build_change_context(
+        &ChangeContextOpts::default(),
+        &layout,
+        indexer.storage(),
+        &Config::default(),
+    )
+    .unwrap();
+    assert_eq!(packet.status, "ready");
+    assert!(
+        !packet.summary.contains("Callers are unknown"),
+        "{}",
+        packet.summary
+    );
+    assert!(
+        !packet
+            .next_actions
+            .iter()
+            .any(|action| action.contains("--analyze-graph")),
+        "{:?}",
+        packet.next_actions
+    );
 }
