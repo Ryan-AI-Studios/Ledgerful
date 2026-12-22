@@ -5115,6 +5115,11 @@ mod tests {
                 unread,
             ),
             (
+                "a sentence with two blanks below the summary",
+                "\n  1 passing (3ms)\n  3 pending invoices\n".to_string(),
+                unread,
+            ),
+            (
                 "two blanks inside the failing line",
                 "\n  1 passing (3ms)\n  1  failing\n".to_string(),
                 unread,

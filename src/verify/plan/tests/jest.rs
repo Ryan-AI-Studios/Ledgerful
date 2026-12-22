@@ -272,7 +272,7 @@ fn jest_fast_refusal_table_and_order() {
         );
     }
 
-    // A test that is gone needs no run; nothing can import it by Jest's rule.
+    // A test that is gone needs no run.
     for gone in [
         "src/a.test.js",
         "src/a.spec.tsx",
@@ -291,14 +291,13 @@ fn jest_fast_refusal_table_and_order() {
             gone,
         );
     }
-    assert_jest_err(
-        jest_on_linux(
-            &root,
-            vec![py_change("src/a.js", "Renamed", Some("src/o.js"))],
-        ),
-        &missing("src/o.js"),
-        "renamed source",
-    );
+    for old in ["src/o.js", "test.js", "src/spec.ts"] {
+        assert_jest_err(
+            jest_on_linux(&root, vec![py_change("src/a.js", "Renamed", Some(old))]),
+            &missing(old),
+            old,
+        );
+    }
     // `spec.js` can be a module that a test imports.
     for near in [
         "src/latest.js",
@@ -354,9 +353,6 @@ fn jest_fast_plans_renamed_tests_and_a_new_file_under_an_old_name() {
         jest_files(jest_on_linux(&root, renamed("sum.test.js"))),
         ["calculator.test.js"]
     );
-    for old in ["test.js", "src/spec.ts"] {
-        assert!(jest_on_linux(&root, renamed(old)).is_err(), "{old}");
-    }
     for test in [
         "src/__tests__/jest.setup.test.js",
         "src/jest.config.spec.js",

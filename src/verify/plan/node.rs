@@ -602,7 +602,7 @@ struct RelatedRunner {
     is_config: fn(&str) -> bool,
     /// A settings file that is not a code file, such as `.babelrc`.
     is_data_config: fn(&str) -> bool,
-    /// A path the runner reads as a test by default, so nothing imports it.
+    /// A path that is taken for a test, so its deletion needs no run.
     is_test: fn(&str) -> bool,
     /// The runner is planned only where file names ignore letter case.
     names_ignore_case: bool,
