@@ -626,9 +626,10 @@ const LOOPBACK_MAX_REPLY_BYTES: u64 = 1024 * 1024;
 /// never enters the cloud cascade: only the configured local URL, and only
 /// when it is a verified plain-http loopback destination. One agent is built
 /// right before the single send with a static loopback resolver (no DNS), no
-/// redirects, no proxy, and `budget` (minus time already spent) as both
-/// connect and overall timeout, so connect, request write, headers and body
-/// share one absolute deadline. No 503 retry; any 3xx is refused.
+/// redirects, no proxy, and `budget` (minus time already spent) as the overall
+/// timeout, so connect, request write, headers and body share one absolute
+/// deadline. Connecting takes at most `egress::LOOPBACK_CONNECT_LIMIT` of it.
+/// No 503 retry; any 3xx is refused.
 ///
 /// Errors are typed end to end and carry fixed reasons only: no URL, response
 /// body or model reply ever reaches the reason, and the transport runs with

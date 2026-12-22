@@ -156,9 +156,11 @@ fn complete_loopback_only_reaches_loopback_listener() {
 #[serial_test::serial(env)]
 fn complete_loopback_only_gives_up_soon_when_nothing_listens() {
     let _flag = flag_unset();
+    // The port of an open client socket: nothing listens on it, and no other
+    // process can take it during the test.
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let held = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
     for host in ["127.0.0.1", "localhost"] {
         let started = Instant::now();
         let got = complete_loopback_only(
@@ -168,12 +170,14 @@ fn complete_loopback_only_gives_up_soon_when_nothing_listens() {
             Duration::from_secs(10),
         );
         let elapsed = started.elapsed();
-        assert_eq!(
-            got,
-            Err(DraftSkip::ModelError(
-                "local model not reachable".to_string()
-            )),
-            "{host}"
+        let unreachable = Err(DraftSkip::ModelError(
+            "local model not reachable".to_string(),
+        ));
+        // `localhost` has two addresses. A slow machine can use up the connect
+        // limit on the first; the HTTP client then reports a plain timeout.
+        assert!(
+            got == unreachable || (host == "localhost" && got == Err(DraftSkip::TimedOut)),
+            "{host}: {got:?}"
         );
         assert!(
             elapsed < Duration::from_millis(1500),

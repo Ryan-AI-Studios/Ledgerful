@@ -972,10 +972,10 @@ impl AuthorizedLoopback {
     /// resolver, no redirects, no proxy, `remaining` as the overall timeout,
     /// and at most [`LOOPBACK_CONNECT_LIMIT`] of it to connect (ureq's 30 s
     /// default connect timeout would otherwise override the overall deadline
-    /// for connect). For plain http, ureq sets the socket write timeout from that deadline at connect
-    /// and re-derives read timeouts from it for headers and body; callers keep
-    /// the request small enough to fit the socket send buffer, so a peer that
-    /// never reads cannot block the write.
+    /// for connect). For plain http, ureq sets the socket write timeout from
+    /// that deadline at connect and re-derives read timeouts from it for
+    /// headers and body; callers keep the request small enough to fit the
+    /// socket send buffer, so a peer that never reads cannot block the write.
     pub(crate) fn loopback_deadline_agent(&self, remaining: Duration) -> ureq::Agent {
         ureq::AgentBuilder::new()
             .resolver(loopback_resolver())
