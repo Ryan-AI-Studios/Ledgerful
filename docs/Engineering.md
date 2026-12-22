@@ -427,7 +427,10 @@ without special flags and tier selection lives entirely in `nextest.toml`.
 existing `__slow` suffix. If a slow test is renamed and the suffix is dropped,
 it silently re-enters profile `ci`, which is the PR gate. The moved heavy
 integration tests stay on the slow tier and run in `test-slow` on every pull
-request. The merge wait is the `test (windows-latest)` job. On 2026-10-24,
+request. The merge wait is the check `test (windows-latest)`. Three Windows
+machines each run a third of the fast tier (`--partition slice:N/3`) and two each
+run half of the slow tier. `test (windows-latest)` is a small job that runs after
+them and fails unless every part of `test` succeeded. Before that split, on 2026-10-24,
 after that move, two Windows runs with the same `Swatinem/rust-cache` full hit
 took 18m14s and 19m24s for `test`, and 14m1s and 17m45s for `test-slow`
 (runs 40046859628 and 40044982073). `test-slow` did not exceed `test`. The
