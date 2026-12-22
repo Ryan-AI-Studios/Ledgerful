@@ -3,15 +3,26 @@ use crate::impact::enrichment::affected_flows::{
     AffectedFlowsOpts, AffectedFlowsReport, compute_affected_flows,
 };
 use crate::impact::enrichment::blast::{
-    BlastAugment, BlastCaps, compute_blast, derive_structural_couplings, resolve_seeds,
-    unwired_honesty_notes,
+    BlastAugment, BlastCaps, NO_CALLER_NOTE, compute_blast, derive_structural_couplings,
+    resolve_seeds, unwired_honesty_notes,
 };
 use crate::impact::enrichment::test_gaps::{TestGapsOpts, populate_test_coverage_and_gaps};
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
 use crate::impact::packet::ImpactPacket;
 use crate::impact::temporal::{GixHistoryProvider, TemporalEngine};
+use crate::index::call_graph::{CallGraphState, call_graph_state};
 use miette::Result;
 use tracing::{debug, warn};
+
+/// The only honesty note of a blast radius built without any caller data.
+pub(crate) const NO_CALL_GRAPH_NOTE: &str = "structural_edges table empty or missing; blast edges unavailable (index with call-graph analysis)";
+
+/// The graph was built and is empty: building it again changes nothing.
+pub(crate) const EMPTY_CALL_GRAPH_NOTE: &str = "the call graph was built and holds no calls";
+
+/// The graph does not cover every indexed file: callers may be missing, whether or
+/// not some are listed.
+pub(crate) const INCOMPLETE_CALL_GRAPH_NOTE: &str = "Callers may be missing: the call graph does not cover every indexed file. `ledgerful index --incremental` rebuilds it; this can take a minute or more in a large repository.";
 
 pub struct CouplingProvider;
 
@@ -71,6 +82,19 @@ impl CouplingProvider {
             }
         }
 
+        let graph_state = call_graph_state(conn).unwrap_or_else(|e| {
+            warn!("call graph state unreadable: {e}");
+            CallGraphState::NeverBuilt
+        });
+        // A symbol that is not indexed yet binds no seed; its callers are unknown too.
+        let has_changed_symbols = packet
+            .changes
+            .iter()
+            .any(|change| change.symbols.as_ref().is_some_and(|s| !s.is_empty()));
+        // A change without symbols, such as a document, has no callers to miss.
+        let incomplete =
+            graph_state == CallGraphState::Incomplete && (has_changed_symbols || !seeds.is_empty());
+
         let has_edges = context
             .storage
             .table_exists_and_has_data("structural_edges")?;
@@ -79,15 +103,17 @@ impl CouplingProvider {
                 "structural_edges empty/missing; test_coverage may still be set; no blast edges"
             );
             // Honesty-only blast when seeds were expected but graph is absent.
-            if !seeds.is_empty() || !test_hints.is_empty() {
+            if has_changed_symbols || !seeds.is_empty() || !test_hints.is_empty() {
+                let note = match graph_state {
+                    CallGraphState::Complete => EMPTY_CALL_GRAPH_NOTE,
+                    CallGraphState::Incomplete => INCOMPLETE_CALL_GRAPH_NOTE,
+                    CallGraphState::NeverBuilt => NO_CALL_GRAPH_NOTE,
+                };
                 let blast = crate::impact::packet::BlastRadius {
                     depth_requested: context.config.impact.blast_depth.max(1),
                     depth_applied: context.config.impact.blast_depth.max(1),
                     test_hints,
-                    honesty_notes: vec![
-                        "structural_edges table empty or missing; blast edges unavailable (index with call-graph analysis)"
-                            .to_string(),
-                    ],
+                    honesty_notes: vec![note.to_string()],
                     ..Default::default()
                 };
                 if !blast.is_empty_for_serde() {
@@ -120,6 +146,15 @@ impl CouplingProvider {
                     blast.honesty_notes.dedup();
                 }
                 blast.test_hints = test_hints;
+                if incomplete {
+                    // "No reverse callers found" would state what is not known.
+                    blast.honesty_notes.retain(|note| note != NO_CALLER_NOTE);
+                    blast
+                        .honesty_notes
+                        .push(INCOMPLETE_CALL_GRAPH_NOTE.to_string());
+                    blast.honesty_notes.sort_unstable();
+                    blast.honesty_notes.dedup();
+                }
 
                 // Derive structural_couplings from hop-1 (single writer — DoD-10)
                 packet.set_structural_couplings(derive_structural_couplings(&blast));
@@ -523,6 +558,15 @@ mod tests {
         assert!(packet.structural_couplings.is_empty());
     }
 
+    /// Hand-seeded edges stand for a finished build.
+    fn mark_graph_complete(conn: &Connection) {
+        conn.execute(
+            "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '1')",
+            [],
+        )
+        .unwrap();
+    }
+
     fn storage_with_edge(with_edge: bool) -> StorageManager {
         let mut conn = Connection::open_in_memory().unwrap();
         get_migrations().to_latest(&mut conn).unwrap();
@@ -547,6 +591,7 @@ mod tests {
                 [sid, fid],
             )
             .unwrap();
+            mark_graph_complete(&conn);
         }
         StorageManager::init_from_conn(conn)
     }
@@ -593,6 +638,35 @@ mod tests {
                 metadata: std::collections::BTreeMap::new(),
             }]),
             ..ChangedFile::default()
+        }
+    }
+
+    #[test]
+    fn blast_honesty_without_a_call_graph_covers_symbols_not_indexed_yet() {
+        let storage = storage_with_edge(false);
+        let config = crate::config::model::Config::default();
+        let context = context_for(&storage, &config);
+        let without_symbols = ChangedFile {
+            path: PathBuf::from("docs/guide.md"),
+            status: "Modified".to_string(),
+            symbols: Some(Vec::new()),
+            ..ChangedFile::default()
+        };
+        for (change, notes) in [
+            (
+                changed_symbol("src/new.rs", "ghost", Some("crate::ghost"), None),
+                Some(vec![NO_CALL_GRAPH_NOTE.to_string()]),
+            ),
+            (without_symbols, None),
+        ] {
+            let mut packet = ImpactPacket {
+                changes: vec![change],
+                ..Default::default()
+            };
+            CouplingProvider
+                .enrich_structural_with(&context, &mut packet, &BlastAugment::silent())
+                .unwrap();
+            assert_eq!(packet.blast_radius.map(|blast| blast.honesty_notes), notes);
         }
     }
 
@@ -664,6 +738,7 @@ mod tests {
             [seed_file],
         )
         .unwrap();
+        mark_graph_complete(&conn);
         let storage = StorageManager::init_from_conn(conn);
         let config = crate::config::model::Config::default();
         let context = context_for(&storage, &config);

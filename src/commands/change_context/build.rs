@@ -6,6 +6,7 @@ use crate::config::model::Config;
 use crate::git::RepoSnapshot;
 use crate::git::repo::{get_head_info, open_repo};
 use crate::impact::budget::is_overall_stop;
+use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
 use crate::impact::packet::{ImpactPacket, RiskLevel};
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
@@ -114,14 +115,20 @@ pub fn build_change_context(
     warnings.sort();
     warnings.dedup();
 
-    let next_actions = compose_next_actions(
+    let mut next_actions = compose_next_actions(
         status,
         &doctor,
         &ledger,
         read_set_capped,
         has_file_changes,
+        call_graph_missing(&impact),
         change_hints.as_ref(),
     );
+    if call_graph_incomplete(&impact) {
+        next_actions.push("ledgerful index --incremental".to_string());
+        next_actions.sort();
+        next_actions.dedup();
+    }
 
     let blast = impact.blast_radius.as_ref().map(|b| BlastSummary {
         depth: b.depth_applied,
@@ -622,6 +629,24 @@ pub(crate) fn summarize_affected_flows(
     report
 }
 
+/// True when impact analysis had changed symbols and no caller data at all, so
+/// an empty blast radius means "unknown", not "nothing is affected".
+pub(crate) fn call_graph_missing(impact: &ImpactPacket) -> bool {
+    has_blast_note(impact, NO_CALL_GRAPH_NOTE)
+}
+
+/// True when the call graph was built and files were indexed again since.
+pub(crate) fn call_graph_incomplete(impact: &ImpactPacket) -> bool {
+    has_blast_note(impact, INCOMPLETE_CALL_GRAPH_NOTE)
+}
+
+fn has_blast_note(impact: &ImpactPacket, wanted: &str) -> bool {
+    impact
+        .blast_radius
+        .as_ref()
+        .is_some_and(|blast| blast.honesty_notes.iter().any(|note| note == wanted))
+}
+
 pub(crate) fn compose_summary(
     status: &str,
     has_file_changes: bool,
@@ -666,6 +691,11 @@ pub(crate) fn compose_summary(
                 };
                 s.push_str(&clause);
             }
+            if call_graph_missing(impact) {
+                s.push_str(" Callers are unknown: the index has no call graph.");
+            } else if call_graph_incomplete(impact) {
+                s.push_str(" Callers may be missing: the call graph is incomplete.");
+            }
             s
         }
         other => other.to_string(),
@@ -678,6 +708,7 @@ pub(crate) fn compose_next_actions(
     ledger: &LedgerSection,
     read_set_capped: bool,
     has_file_changes: bool,
+    call_graph_missing: bool,
     change_hints: Option<&crate::impact::enrichment::change_hints::ChangeHintsReport>,
 ) -> Vec<String> {
     let mut actions = Vec::new();
@@ -694,6 +725,9 @@ pub(crate) fn compose_next_actions(
     }
     if read_set_capped {
         actions.push("ledgerful scan --impact --json".to_string());
+    }
+    if call_graph_missing {
+        actions.push("ledgerful index --analyze-graph".to_string());
     }
     if has_file_changes {
         actions.push("ledgerful verify --scope fast".to_string());

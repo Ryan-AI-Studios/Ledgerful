@@ -1,11 +1,16 @@
 mod builder;
 mod persist;
+mod state;
 mod types;
 
 pub use builder::CallGraphBuilder;
 #[cfg(test)]
 pub(crate) use builder::parse_symbol_kind;
 pub(crate) use builder::{CallerLookupRow, lookup_caller_id};
+pub use state::{CallGraphState, call_graph_state};
+pub(crate) use state::{
+    build_ms, claim_post_commit_rebuild, invalidate as invalidate_call_graph, set_build_ms,
+};
 pub use types::{CallEdge, CallGraph, CallGraphStats, CallKind, ResolutionStatus};
 
 #[cfg(test)]

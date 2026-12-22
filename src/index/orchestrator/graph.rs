@@ -97,8 +97,7 @@ pub fn run_graph_analysis(
         indexer.incremental_index()?;
         indexer.index_docs()?;
         indexer.index_topology()?;
-        indexer.classify_entrypoints()?;
-        indexer.build_call_graph()?;
+        indexer.classify_and_build_call_graph()?;
         indexer.extract_routes()?;
         indexer.extract_data_models()?;
         indexer.extract_observability()?;

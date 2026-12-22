@@ -86,8 +86,11 @@ pub fn execute_hook_post_commit_for_layout(layout: &crate::state::layout::Layout
                     let config = load_ledger_config(&layout_for_worker).unwrap_or_default();
                     let mut indexer =
                         crate::index::ProjectIndexer::new(storage, repo_root.clone(), config);
-                    if let Err(e) = indexer.incremental_index() {
-                        tracing::debug!("Post-commit hook: incremental index failed: {}", e);
+                    match indexer.incremental_index() {
+                        Ok(_) => rebuild_call_graph_after_commit(&indexer, deadline),
+                        Err(e) => {
+                            tracing::debug!("Post-commit hook: incremental index failed: {}", e);
+                        }
                     }
                     if let Err(e) = indexer.shutdown_storage() {
                         tracing::debug!("Post-commit hook: storage shutdown failed: {}", e);
@@ -118,6 +121,22 @@ pub fn execute_hook_post_commit_for_layout(layout: &crate::state::layout::Layout
     }
 
     Ok(())
+}
+
+/// The incremental index dropped edges. Rebuild the call graph when it fits in
+/// what is left of the hook's budget.
+fn rebuild_call_graph_after_commit(indexer: &crate::index::ProjectIndexer, deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let conn = indexer.storage().get_connection();
+    match crate::index::call_graph::claim_post_commit_rebuild(conn, remaining) {
+        Ok(true) => {
+            if let Err(e) = indexer.build_call_graph() {
+                tracing::debug!("Post-commit hook: call graph rebuild failed: {}", e);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => tracing::debug!("Post-commit hook: call graph state unreadable: {}", e),
+    }
 }
 
 /// Promote a pending ledger sidecar transaction if one exists and matches the

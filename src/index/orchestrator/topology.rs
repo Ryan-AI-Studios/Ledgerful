@@ -266,7 +266,9 @@ fn resolve_service_for_path(file_path: &str, service_map: &[(String, String)]) -
     best.map(|(_, n)| n.to_string())
 }
 
-pub fn classify_entrypoints(indexer: &mut ProjectIndexer) -> Result<EntrypointStats> {
+/// Indexing a file again resets the entry points of its symbols. Every call graph
+/// build runs this first (0715): reachability starts from the entry points.
+pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats> {
     let conn = indexer.storage.get_connection();
     let mut stmt = conn.prepare("SELECT id, file_id, symbol_name, symbol_kind, is_public, metadata FROM project_symbols ORDER BY file_id").into_diagnostic()?;
     let rows: Vec<(i64, i64, String, String, bool, Option<String>)> = stmt
@@ -315,6 +317,7 @@ pub fn classify_entrypoints(indexer: &mut ProjectIndexer) -> Result<EntrypointSt
 
     let mut stats = EntrypointStats::default();
     let now = chrono::Utc::now().to_rfc3339();
+    let mut updates = Vec::new();
 
     for (file_id, symbols) in &file_symbols {
         let file_path = match file_paths.get(file_id) {
@@ -364,15 +367,12 @@ pub fn classify_entrypoints(indexer: &mut ProjectIndexer) -> Result<EntrypointSt
             _ => continue,
         };
 
-        let conn_mut = indexer.storage.get_connection_mut();
-        for class in &classifications {
+        for class in classifications {
             let db_id = symbols
                 .iter()
                 .find(|(_, name, _, _, _)| name == &class.symbol_name)
                 .map(|(id, _, _, _, _)| *id);
             if let Some(id) = db_id {
-                conn_mut.execute("UPDATE project_symbols SET entrypoint_kind = ?1, confidence = ?2, evidence = ?3, last_indexed_at = ?4 WHERE id = ?5",
-                    rusqlite::params![class.kind.as_str(), class.confidence, class.evidence, now, id]).into_diagnostic()?;
                 match class.kind {
                     EntrypointKind::Entrypoint => stats.entrypoints += 1,
                     EntrypointKind::Handler => stats.handlers += 1,
@@ -382,9 +382,30 @@ pub fn classify_entrypoints(indexer: &mut ProjectIndexer) -> Result<EntrypointSt
                     EntrypointKind::Macro => stats.macros += 1,
                     EntrypointKind::Internal => stats.internal += 1,
                 }
+                updates.push((id, class));
             }
         }
     }
+
+    // One short write after all files were read.
+    let tx = conn.unchecked_transaction().into_diagnostic()?;
+    {
+        let mut update = tx
+            .prepare("UPDATE project_symbols SET entrypoint_kind = ?1, confidence = ?2, evidence = ?3, last_indexed_at = ?4 WHERE id = ?5")
+            .into_diagnostic()?;
+        for (id, class) in &updates {
+            update
+                .execute(rusqlite::params![
+                    class.kind.as_str(),
+                    class.confidence,
+                    class.evidence,
+                    now,
+                    id
+                ])
+                .into_diagnostic()?;
+        }
+    }
+    tx.commit().into_diagnostic()?;
     Ok(stats)
 }
 

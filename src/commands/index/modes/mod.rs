@@ -146,11 +146,8 @@ fn execute_main_mode(
     // Index directory topology
     let topo_stats = indexer.index_topology()?;
 
-    // Classify entry points
-    let ep_stats = indexer.classify_entrypoints()?;
-
-    // Build call graph
-    let cg_stats = indexer.build_call_graph()?;
+    // Classify entry points and build the call graph
+    let (ep_stats, cg_stats) = indexer.classify_and_build_call_graph()?;
 
     // ── SCIP augment (0095 §2.2b): mutually exclusive call sites ────────
     // - without --analyze-graph → only here, after build_call_graph
