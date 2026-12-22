@@ -230,9 +230,9 @@ fn mocha_pin_documents_and_foreign_markers() {
 
 const MOCHA_PKG: &str = "{\"scripts\":{\"test\":\"mocha\"}}\n";
 
-const MOCHA_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change";
+const MOCHA_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change";
 
-const MOCHA_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip";
+const MOCHA_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest`, `mocha` or `jest` run would skip";
 
 const MOCHA_RM1: &str = "Mocha is not installed in node_modules at the repository root (node_modules/mocha/package.json must name mocha and give a version written MAJOR.MINOR.PATCH, and node_modules/mocha/bin/mocha.js must exist), so fast scope cannot start it (install the project's dependencies)";
 

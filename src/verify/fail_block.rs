@@ -4,7 +4,9 @@
 //! path and `VerifyCliStepJson` enrichment. Bridge `error_snippet` truncation
 //! is intentionally separate and untouched.
 
+use crate::verify::plan::PlanSource;
 use crate::verify::results::{VerificationReport, VerificationResult};
+use crate::verify::runner_evidence::is_jest_without_tests;
 
 /// Max paths emitted in fail block / JSON (DoD-4).
 pub const FORMATTER_PATH_CAP: usize = 50;
@@ -73,13 +75,24 @@ pub fn format_fail_block_from_report(report: &VerificationReport) -> Option<Stri
     let detail = failure_detail_from_result(first);
     let paths =
         extract_formatter_paths(&first.command, &first.stdout_summary, &first.stderr_summary);
-    Some(format_fail_block(
+    let mut block = format_fail_block(
         &step_name_from_command(&first.command),
         &first.command,
         first.exit_code,
         &detail,
         &paths,
-    ))
+    );
+    let automatic = report.plan.as_ref().is_some_and(|plan| {
+        plan.source == Some(PlanSource::AutoPolicy)
+            && plan.fallback_reason.is_none()
+            && !plan.refused
+    });
+    if automatic && is_jest_without_tests(&first.command, first.exit_code, &first.stderr_summary) {
+        block.push_str(
+            "\nhint: Jest found no test for this file; add one that imports it, or set [[verify.steps]] in config",
+        );
+    }
+    Some(block)
 }
 
 /// Best-effort path extraction from formatter tool output.
@@ -340,5 +353,80 @@ mod tests {
         assert!(block.contains("step: cargo clippy --all-targets"));
         assert!(block.contains("exitCode: 1"));
         assert!(block.contains("failureDetail: error: bad"));
+    }
+
+    #[test]
+    fn fail_block_names_the_missing_test_of_an_automatic_jest_step_only() {
+        const HINT: &str = "hint: Jest found no test for this file; add one that imports it, or set [[verify.steps]] in config";
+        const JEST: &str = "node node_modules/jest/bin/jest.js --ci --no-watchman --passWithNoTests=false --coverage=false --lastCommit=false --listTests=false --onlyFailures=false --watchAll=false --testNamePattern= --testFailureExitCode=1 --json --outputFile=.ledgerful/tmp/runner-reports/jest-1.json --findRelatedTests src/a.js";
+        const NONE: &str = "No tests found, exiting with code 1\nRun with `--passWithNoTests` to exit with code 0\n";
+        let block = |source: Option<PlanSource>, command: &str, exit_code: i32, stderr: &str| {
+            let plan = source.map(|source| crate::verify::plan::VerificationPlan {
+                source: Some(source),
+                steps: Vec::new(),
+                fallback_reason: None,
+                refused: false,
+            });
+            let result = VerificationResult {
+                command: command.into(),
+                exit_code,
+                duration_ms: 1,
+                stdout_summary: String::new(),
+                stderr_summary: stderr.into(),
+                truncated: false,
+                timestamp: "t".into(),
+            };
+            format_fail_block_from_report(&VerificationReport::new(plan, vec![result]))
+                .expect("fail block")
+        };
+        let automatic = || Some(PlanSource::AutoPolicy);
+        let after_a_warning = format!("Validation Warning:\n\n{NONE}");
+        for stderr in [NONE, after_a_warning.as_str()] {
+            let shown = block(automatic(), JEST, 1, stderr);
+            assert!(shown.ends_with(&format!("\n{HINT}")), "{shown}");
+        }
+        for (label, source, command, exit_code, stderr) in [
+            (
+                "configured",
+                Some(PlanSource::ExplicitConfig),
+                JEST,
+                1,
+                NONE,
+            ),
+            ("manual", Some(PlanSource::Manual), JEST, 1, NONE),
+            ("no plan", None, JEST, 1, NONE),
+            (
+                "another runner",
+                automatic(),
+                "node node_modules/mocha/bin/mocha.js",
+                1,
+                NONE,
+            ),
+            (
+                "not the planned flags",
+                automatic(),
+                "node node_modules/jest/bin/jest.js --ci --findRelatedTests src/a.js",
+                1,
+                NONE,
+            ),
+            ("another exit", automatic(), JEST, 125, NONE),
+            (
+                "a failed test",
+                automatic(),
+                JEST,
+                1,
+                "FAIL src/a.test.js\n",
+            ),
+            (
+                "a quoted line",
+                automatic(),
+                JEST,
+                1,
+                "log: No tests found, exiting with code 1\n",
+            ),
+        ] {
+            let shown = block(source, command, exit_code, stderr);
+            assert!(!shown.contains("hint:"), "{label}: {shown}");
+        }
     }
 }
