@@ -1713,9 +1713,16 @@ fn without_colours(text: &str) -> String {
 /// The order in which Mocha prints its counts.
 const MOCHA_COUNT_WORDS: [&str; 3] = ["passing", "pending", "failing"];
 
-/// The place in `MOCHA_COUNT_WORDS` of a line that reads like a count: digits,
-/// one space and one of the words. It may still be malformed.
-fn mocha_count_word(line: &str) -> Option<usize> {
+/// A line that starts like a count: digits, one space and one of the words. It
+/// may still be malformed.
+struct MochaCountLine {
+    /// The place in `MOCHA_COUNT_WORDS`.
+    word: usize,
+    /// More words follow, as in `3 pending invoices`. Mocha never writes that.
+    prose: bool,
+}
+
+fn mocha_count_line(line: &str) -> Option<MochaCountLine> {
     let after = line
         .trim_start()
         .trim_start_matches(|ch: char| ch.is_ascii_digit());
@@ -1723,11 +1730,19 @@ fn mocha_count_word(line: &str) -> Option<usize> {
         return None;
     }
     let after = after.strip_prefix(' ')?;
-    MOCHA_COUNT_WORDS.iter().position(|word| {
-        after
-            .strip_prefix(*word)
-            .is_some_and(|tail| !tail.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_'))
-    })
+    MOCHA_COUNT_WORDS
+        .iter()
+        .enumerate()
+        .find_map(|(word, text)| {
+            let tail = after.strip_prefix(*text)?;
+            if tail.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_') {
+                return None;
+            }
+            let prose = tail
+                .strip_prefix(' ')
+                .is_some_and(|rest| rest.starts_with(char::is_alphabetic));
+            Some(MochaCountLine { word, prose })
+        })
 }
 
 /// `line` without its escape sequences.
@@ -1738,8 +1753,9 @@ fn without_escapes(line: &str) -> String {
         if ch != '\u{1b}' {
             plain.push(ch);
         } else if chars.next_if_eq(&'[').is_some() {
-            while chars.next_if(|ch| !ch.is_ascii_alphabetic()).is_some() {}
-            chars.next();
+            // Parameters, then one final character from `@` to `~`.
+            while chars.next_if(|ch| (' '..='?').contains(ch)).is_some() {}
+            let _ = chars.next_if(|ch| ('@'..='~').contains(ch));
         }
     }
     plain
@@ -1766,23 +1782,33 @@ fn mocha_count(line: &str, word: usize) -> Option<u64> {
 
 /// Mocha's summary is one passing line, then at most one pending and one
 /// failing line, each directly below the one before. A test can print anything,
-/// so one more line that reads like a count makes the summary ambiguous.
+/// so one more line that reads like a count makes the summary ambiguous. A
+/// sentence such as `3 pending invoices` does not, unless it stands where the
+/// summary would go on.
 fn mocha_counts(stdout: &str) -> Result<TestCounts, ParseFault> {
     let text = without_colours(
         &stdout
             .replace("\r\n", "\n")
             .replace(MOCHA_CLEAR_SCREEN, "\n"),
     );
-    let lines: Vec<(usize, usize, &str)> = text
-        .split('\n')
-        .enumerate()
-        .filter_map(|(index, line)| mocha_count_word(line).map(|word| (index, word, line)))
-        .collect();
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let Some(count) = mocha_count_line(line) else {
+            continue;
+        };
+        let goes_on = line.starts_with("  ")
+            && lines
+                .last()
+                .is_some_and(|(previous, _, _)| previous + 1 == index);
+        if !count.prose || goes_on {
+            lines.push((index, count.word, line));
+        }
+    }
     // A count that an unknown escape sequence hides must not vanish.
     let hidden = text.split('\n').any(|line| {
         line.contains('\u{1b}')
-            && mocha_count_word(line).is_none()
-            && mocha_count_word(&without_escapes(line)).is_some()
+            && mocha_count_line(line).is_none()
+            && mocha_count_line(&without_escapes(line)).is_some_and(|count| !count.prose)
     });
     if hidden {
         return Err(ParseFault::Unreadable);
@@ -4897,6 +4923,25 @@ mod tests {
                 1,
                 0,
             ),
+            (
+                "a sentence right after the clear-screen",
+                format!("{MOCHA_CLEAR}3 pending invoices\n\n  1 passing (3ms)\n\n"),
+                1,
+                0,
+            ),
+            (
+                "sentences before and after the summary",
+                "2 failing sensors\n  4 passing grades\n\n  1 passing (3ms)\n  2 pending\n\n  3 pending invoices\n"
+                    .to_string(),
+                1,
+                2,
+            ),
+            (
+                "a sentence directly below the summary",
+                "\n  1 passing (3ms)\n3 pending invoices\n".to_string(),
+                1,
+                0,
+            ),
         ] {
             let (observation, result) = run(&stdout, 0, false);
             assert_eq!(result.exit_code, 0, "{label}: {}", result.stderr);
@@ -4972,6 +5017,11 @@ mod tests {
             (
                 "escape inside the failing line",
                 "\n  1 passing (3ms)\n  1 \u{1b}[Kfailing\n".to_string(),
+                unread,
+            ),
+            (
+                "another escape inside the failing line",
+                "\n  1 passing (3ms)\n  1 \u{1b}[1~failing\n".to_string(),
                 unread,
             ),
             (

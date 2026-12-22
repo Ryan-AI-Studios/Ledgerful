@@ -133,6 +133,32 @@ fn mirror_files(root: &Path, dir: &str) -> Option<BTreeSet<String>> {
     folder_files(root, dir)
 }
 
+/// `path`, an existing file, spelled as on disk. After a rename that only
+/// changes letter case, Git on Windows still reports the old spelling, and the
+/// same file must not be selected twice. The path itself when no entry matches.
+fn spelled_as_on_disk(root: &Path, path: &str) -> String {
+    let mut current = root.to_path_buf();
+    let mut spelled: Vec<String> = Vec::new();
+    for segment in path.split('/') {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            return path.to_string();
+        };
+        let names: Vec<String> = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        let found = names
+            .iter()
+            .find(|name| *name == segment)
+            .or_else(|| names.iter().find(|name| name.eq_ignore_ascii_case(segment)));
+        let Some(name) = found else {
+            return path.to_string();
+        };
+        current.push(name);
+        spelled.push(name.clone());
+    }
+    spelled.join("/")
+}
+
 fn refuse(text: String) -> String {
     format!("{text}; {REMEDY}")
 }
@@ -200,10 +226,12 @@ pub(super) fn plan_mocha_steps(
             }
         }
         let mirror = mirror_directory(dir);
-        if !listings.contains_key(&mirror) && !in_nested_package(&root, &mirror) {
+        if !listings.contains_key(&mirror) {
             match mirror_files(&root, &mirror) {
                 Some(names) => {
-                    listings.insert(mirror, names);
+                    if !in_nested_package(&root, &mirror) {
+                        listings.insert(mirror, names);
+                    }
                 }
                 None => {
                     unreadable_mirrors.insert(folder_arg(&mirror));
@@ -224,7 +252,7 @@ pub(super) fn plan_mocha_steps(
         .tests
         .iter()
         .filter(|path| is_regular_file_within(&root, path.as_str()))
-        .cloned()
+        .map(|path| spelled_as_on_disk(&root, path))
         .collect();
     let changed_count = selected.len();
     let mut without_tests: BTreeSet<String> = BTreeSet::new();
