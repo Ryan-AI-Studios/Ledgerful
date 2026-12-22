@@ -5677,12 +5677,31 @@ fn good_receipt(version: &str) -> String {
 }
 
 #[cfg(windows)]
+fn assertion_list(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
+    [
+        ("passed", passed),
+        ("failed", failed),
+        ("skipped", pending),
+        ("todo", todo),
+    ]
+    .into_iter()
+    .flat_map(|(status, count)| {
+        let entry = format!("{{\"title\":\"t\",\"status\":\"{status}\"}}");
+        std::iter::repeat_n(entry, count.min(9) as usize)
+    })
+    .collect::<Vec<_>>()
+    .join(",")
+}
+
+#[cfg(windows)]
 fn report_json(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
-    let files = if passed == 0 && failed == 0 && pending == 0 && todo == 0 {
+    let list = assertion_list(passed, failed, pending, todo);
+    let files = if list.is_empty() {
         "[]".to_string()
     } else {
-        "[{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[],\"message\":\"\"}]"
-            .to_string()
+        format!(
+            "[{{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[{list}],\"message\":\"\"}}]"
+        )
     };
     format!(
         "{{\"numTotalTestSuites\":1,\"numPassedTestSuites\":1,\"numFailedTestSuites\":0,\"numPendingTestSuites\":0,\"numTotalTests\":{},\"numPassedTests\":{passed},\"numFailedTests\":{failed},\"numPendingTests\":{pending},\"numTodoTests\":{todo},\"startTime\":1000,\"success\":true,\"testResults\":{files}}}",
@@ -5978,7 +5997,7 @@ fn cli_verify_vitest_report_probe_stops_when_no_test_ran_table() {
         ),
         (
             "entry_without_results",
-            positive.replace(",\"assertionResults\":[]", ""),
+            positive.replace("\"assertionResults\"", "\"other\""),
         ),
     ];
     let unreadable_needles = [
@@ -6015,7 +6034,7 @@ fn cli_verify_vitest_report_probe_stops_when_no_test_ran_table() {
         "unaccounted",
         &out,
         &[
-            "Could not verify: Vitest's test report lists 4 test(s) in total but 3 by result. The step cannot be counted as a pass.",
+            "Could not verify: Vitest's test report contradicts itself: its totals and its list of tests differ. The step cannot be counted as a pass.",
         ],
     );
     let out = run_row(Some(&positive), Some(&good), &["--json"]);
@@ -6564,6 +6583,54 @@ fn cli_verify_vitest_report_probe_pass_then_zero_stops_with_exit_125_in_json() {
         combined.contains("Could not verify: Vitest ran no tests for this step"),
         "{combined}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_verify_vitest_report_probe_a_later_step_writes_nothing_through_a_replaced_folder() {
+    for mode in ["folder", "ancestor"] {
+        let (repo, shim) = vitest_changed_repo(&["src/a.js", "src/b.js"]);
+        let report = report_json(3, 0, 0, 0);
+        set_shim_report(shim.path(), None, Some(report.as_str()));
+        let outside = tempdir().unwrap();
+        set_shim_swap(shim.path(), Some((mode, outside.path())));
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "fast"],
+            Some(shim.path()),
+        );
+        let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+        assert_eq!(out.status.code(), Some(1), "{mode}: {combined}");
+        assert!(
+            combined.contains("Vitest's test report folder changed before the step was prepared"),
+            "{mode}: {combined}"
+        );
+        let mut names = Vec::new();
+        let mut folders = vec![outside.path().to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    folders.push(entry.path());
+                } else {
+                    names.push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert_eq!(names, ["vitest-1.json"], "{mode}");
+        let reports_dir = repo.path().join(".ledgerful/tmp/runner-reports");
+        let junction = if mode == "folder" {
+            fs::read_dir(&reports_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+        } else {
+            reports_dir
+        };
+        fs::remove_dir(&junction).expect("remove junction");
+    }
 }
 
 #[cfg(windows)]

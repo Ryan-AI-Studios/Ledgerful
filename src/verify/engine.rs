@@ -1228,11 +1228,31 @@ exit 0
     }
 
     #[cfg(unix)]
+    fn assertion_list(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
+        [
+            ("passed", passed),
+            ("failed", failed),
+            ("skipped", pending),
+            ("todo", todo),
+        ]
+        .into_iter()
+        .flat_map(|(status, count)| {
+            let entry = format!("{{\"title\":\"t\",\"status\":\"{status}\"}}");
+            std::iter::repeat_n(entry, count.min(9) as usize)
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+    }
+
+    #[cfg(unix)]
     fn report_template(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
-        let files = if passed == 0 && failed == 0 && pending == 0 && todo == 0 {
-            "[]"
+        let list = assertion_list(passed, failed, pending, todo);
+        let files = if list.is_empty() {
+            "[]".to_string()
         } else {
-            "[{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[],\"message\":\"\"}]"
+            format!(
+                "[{{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[{list}],\"message\":\"\"}}]"
+            )
         };
         let total = passed + failed + pending + todo;
         format!(

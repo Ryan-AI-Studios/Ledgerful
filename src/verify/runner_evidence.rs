@@ -205,7 +205,17 @@ fn vitest_recognise(args: &[String]) -> RunnerRecognition {
     };
     let normalized = first.replace('\\', "/").to_ascii_lowercase();
     if !(normalized.contains("vitest.mjs") || normalized.contains("node_modules/vitest")) {
-        return RunnerRecognition::Unrelated;
+        // `node -- <entry>` and `node <option> <entry>` start Vitest too.
+        let entry_later = args.iter().any(|arg| {
+            arg.replace('\\', "/")
+                .to_ascii_lowercase()
+                .ends_with(VITEST_ENTRY)
+        });
+        return if entry_later {
+            RunnerRecognition::Malformed("the Vitest entry is not the first argument".to_string())
+        } else {
+            RunnerRecognition::Unrelated
+        };
     }
     if first != VITEST_ENTRY {
         return RunnerRecognition::Malformed("entry path is not the planned form".to_string());
@@ -483,6 +493,14 @@ impl ReportInvocation {
         let Some((stem, ordinal)) = step.source.destination() else {
             return Ok(());
         };
+        // An earlier step can have replaced the folder: write nothing there.
+        if self.abandoned.get() || !self.revalidate_chain() {
+            self.abandoned.set(true);
+            return Err(format!(
+                "{}'s test report folder changed before the step was prepared",
+                step.kind.display
+            ));
+        }
         let report_name = format!("{stem}-{ordinal}.json");
         let output_index =
             single_argument_index(args, OUTPUT_FILE_FLAG, step.kind.display, "report")?;
@@ -1030,10 +1048,7 @@ pub(crate) enum ParseFault {
     Unreadable,
     FailedSuites(u64),
     NotSuccessful,
-    Unaccounted {
-        total: u64,
-        counted: u64,
-    },
+    Inconsistent,
     #[cfg(test)]
     Ambiguous,
 }
@@ -1101,8 +1116,9 @@ pub(crate) fn counts_from_object(
 }
 
 /// Vitest's own verdict must agree with its exit code. A file that fails to
-/// load, or a failing `beforeAll`, is a failed suite with no failed test. A
-/// test that never got a result is counted only in the total.
+/// load, or a failing `beforeAll`, is a failed suite with no failed test. The
+/// report must also agree with itself: its total, its counts and its list of
+/// tests. A test that never got a result is counted only in the total.
 fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| ParseFault::Unreadable)?;
@@ -1137,14 +1153,43 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
         if !success && counts.executed() > 0 {
             return Err(ParseFault::NotSuccessful);
         }
-        if total != counts.total() {
-            return Err(ParseFault::Unaccounted {
-                total,
-                counted: counts.total(),
-            });
+        if total != counts.total() || listed_counts(object)? != Some(counts) {
+            return Err(ParseFault::Inconsistent);
         }
     }
     Ok(counts)
+}
+
+fn array_of(value: Option<&serde_json::Value>) -> &[serde_json::Value] {
+    value
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// Counts the tests in `testResults`, or `None` when it holds a failed file.
+fn listed_counts(object: &JsonObject) -> Result<Option<TestCounts>, ParseFault> {
+    let mut counts = TestCounts {
+        passed: 0,
+        failed: 0,
+        pending: 0,
+        todo: 0,
+    };
+    for file in array_of(object.get("testResults")) {
+        if file.get("status").and_then(serde_json::Value::as_str) == Some("failed") {
+            return Ok(None);
+        }
+        for test in array_of(file.get("assertionResults")) {
+            match test.get("status").and_then(serde_json::Value::as_str) {
+                Some("passed") => counts.passed += 1,
+                Some("failed") => counts.failed += 1,
+                Some("todo") => counts.todo += 1,
+                Some("skipped" | "pending") => counts.pending += 1,
+                _ => return Err(ParseFault::Unreadable),
+            }
+        }
+    }
+    Ok(Some(counts))
 }
 
 #[derive(Deserialize)]
@@ -1300,8 +1345,8 @@ fn reason_for_fault(step: &RunnerStep, invocation: &ReportInvocation, fault: Par
                 ParseFault::NotSuccessful => format!(
                     "{display}'s test report says the run did not succeed although {display} exited 0"
                 ),
-                ParseFault::Unaccounted { total, counted } => format!(
-                    "{display}'s test report lists {total} test(s) in total but {counted} by result"
+                ParseFault::Inconsistent => format!(
+                    "{display}'s test report contradicts itself: its totals and its list of tests differ"
                 ),
                 #[cfg(test)]
                 ParseFault::Ambiguous => format!("{display}'s test summary is ambiguous"),
@@ -1791,13 +1836,32 @@ mod tests {
         )
     }
 
+    fn assertion_list(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
+        [
+            ("passed", passed),
+            ("failed", failed),
+            ("skipped", pending),
+            ("todo", todo),
+        ]
+        .into_iter()
+        .flat_map(|(status, count)| {
+            let entry = format!("{{\"title\":\"t\",\"status\":\"{status}\"}}");
+            std::iter::repeat_n(entry, count.min(9) as usize)
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+    }
+
     fn report_json(passed: u64, failed: u64, pending: u64, todo: u64) -> String {
-        let results = if passed == 0 && failed == 0 && pending == 0 && todo == 0 {
-            "[]"
+        let list = assertion_list(passed, failed, pending, todo);
+        let results = if list.is_empty() {
+            "[]".to_string()
         } else {
-            "[{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[],\"message\":\"\"}]"
+            format!(
+                "[{{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[{list}],\"message\":\"\"}}]"
+            )
         };
-        report_json_with_results(passed, failed, pending, todo, results)
+        report_json_with_results(passed, failed, pending, todo, &results)
     }
 
     fn expectation(token: &str, version: &'static str) -> ReceiptExpectation {
@@ -1965,6 +2029,14 @@ mod tests {
             );
         }
         assert!(matches!(recognise(&[]), RunnerRecognition::Unrelated));
+        for option in ["--", "--no-warnings"] {
+            for entry in [VITEST_ENTRY, "Node_Modules\\vitest\\vitest.mjs"] {
+                let mut args = args_for("src/a.js", release_5, 1);
+                args[0] = entry.to_string();
+                args.insert(0, option.to_string());
+                assert_malformed(&args, "the Vitest entry is not the first argument");
+            }
+        }
         for first in [
             "./node_modules/vitest/vitest.mjs",
             "node_modules\\vitest\\vitest.mjs",
@@ -2129,8 +2201,7 @@ mod tests {
                 todo: 1
             })
         );
-        let missing_results = report_json(3, 0, 2, 1)
-            .replace(",\"testResults\":[{\"name\":\"x\",\"status\":\"passed\",\"assertionResults\":[],\"message\":\"\"}]", "");
+        let missing_results = report_json(3, 0, 2, 1).replace("\"testResults\"", "\"other\"");
         assert_eq!(
             parse_parts(
                 &FileRead::Bytes(missing_results.into_bytes()),
@@ -2275,11 +2346,38 @@ mod tests {
         for total in [0, 4, 6] {
             let body = report_json(3, 0, 1, 1)
                 .replace("\"numTotalTests\":5", &format!("\"numTotalTests\":{total}"));
+            assert_eq!(parse(body), Err(ParseFault::Inconsistent), "{total}");
+        }
+        // The totals agree, but the list holds one skipped and one to do.
+        let unlisted = report_json(0, 0, 1, 1)
+            .replace("\"numPassedTests\":0", "\"numPassedTests\":1")
+            .replace("\"numTotalTests\":2", "\"numTotalTests\":3");
+        assert_eq!(parse(unlisted), Err(ParseFault::Inconsistent));
+        for (from, to) in [
+            (
+                "\"title\":\"t\",\"status\":\"passed\"",
+                "\"title\":\"t\",\"status\":\"failed\"",
+            ),
+            (
+                "\"name\":\"x\",\"status\":\"passed\"",
+                "\"name\":\"x\",\"status\":\"failed\"",
+            ),
+        ] {
+            let body = report_json(3, 0, 0, 0);
+            assert!(body.contains(from), "{from}");
             assert_eq!(
-                parse(body),
-                Err(ParseFault::Unaccounted { total, counted: 5 })
+                parse(body.replacen(from, to, 1)),
+                Err(ParseFault::Inconsistent),
+                "{to}"
             );
         }
+        assert_eq!(
+            parse(
+                report_json(3, 0, 0, 0)
+                    .replace("\"title\":\"t\",\"status\":\"passed\"", "\"title\":\"t\"")
+            ),
+            Err(ParseFault::Unreadable)
+        );
         // Vitest reports a run that found no test file this way.
         let empty = parse(unsuccessful(report_json(0, 0, 0, 0))).unwrap();
         assert_eq!(empty.executed(), 0);
