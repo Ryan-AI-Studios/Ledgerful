@@ -76,37 +76,114 @@ fn production_keys_fingerprint() -> Vec<(String, u64)> {
     entries
 }
 
+/// Snapshot of the global git config listing.
+fn global_git_config() -> String {
+    Command::new("git")
+        .args(["config", "--global", "--list"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+/// One `demo --keep` run, checked for everything that only reads its result.
+/// Nextest runs each test in its own process, so one test is the only way to
+/// share the run.
 #[test]
 #[serial(cwd, env)]
 #[allow(non_snake_case)]
-fn demo__hook_fires_and_produces_signed_entries__slow() {
+fn demo__keep_run_contract__slow() {
     let _ni = non_interactive();
     let tmp = tempdir().unwrap();
 
-    // Snapshot production keys before.
+    // Snapshot production keys and global git config before.
     let keys_before = production_keys_fingerprint();
+    let global_before = global_git_config();
 
-    let (_stdout, _stderr, success) =
+    let (stdout, stderr, success) =
         run_demo(&["demo", "--keep", "--output", "demo-repo"], tmp.path());
-    assert!(success, "demo --keep should succeed");
+
+    // Snapshot after. Both are compared before the success check, so a failed
+    // run that modified either one is still reported as such.
+    let keys_after = production_keys_fingerprint();
+    let global_after = global_git_config();
+
+    // Global git config untouched.
+    assert_eq!(
+        global_before, global_after,
+        "global git config must not be modified by the demo"
+    );
 
     // Production keys untouched.
-    let keys_after = production_keys_fingerprint();
     assert_eq!(
         keys_before, keys_after,
         "production keys dir must not be modified by the demo"
     );
 
-    // The export must exist and contain non-zero entries.
-    let export_path = tmp
-        .path()
-        .join("demo-repo")
-        .join("ledgerful-DEMO-evidence.zip");
     assert!(
-        export_path.exists(),
-        "DEMO evidence zip must exist at {export_path:?}"
+        success,
+        "demo --keep must succeed with crypto beat:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
+    // --keep retains the demo repo.
+    let demo_dir = tmp.path().join("demo-repo");
+    assert!(demo_dir.exists(), "demo dir must exist with --keep");
+    assert!(
+        demo_dir.join(".ledgerful").exists(),
+        "demo dir must have .ledgerful state"
+    );
+    assert!(
+        demo_dir.join(".ledgerful").join("DEMO_MARKER").exists(),
+        "demo dir must have a DEMO_MARKER file for dashboard self-identification"
+    );
+
+    // stdout markers.
+    assert!(
+        stdout.contains("[DEMO]"),
+        "stdout must contain [DEMO] marker; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("ledgerful-DEMO-evidence.zip"),
+        "stdout must mention the export filename; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("observe"),
+        "stdout must mention observe mode; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("verify"),
+        "stdout must contain a verify instruction; got:\n{stdout}"
+    );
+
+    // Track 0070 DoD-3: cryptographic VALID beat on the automated path; suite
+    // noise demoted; evidence kept with --keep.
+    assert!(
+        stdout.contains("CRYPTO VALID") && stdout.contains("signatures + chain"),
+        "stdout must show signatures+chain CRYPTO VALID; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("CRYPTO VALID") && stdout.contains("retained DEMO export"),
+        "stdout must show against-export CRYPTO VALID; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Optional project checks"),
+        "suite-scope verify must be relabeled as optional project checks; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("disposable keys") || stdout.contains("not your production keyring"),
+        "stdout must carry disposable-key honesty; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("ledgerful demo --keep"),
+        "stdout must print golden-path canonical steps; got:\n{stdout}"
+    );
+
+    let export_path = demo_dir.join("ledgerful-DEMO-evidence.zip");
+    assert!(
+        export_path.exists(),
+        "openable DEMO evidence zip must be kept at {export_path:?}"
+    );
+
+    // The export must exist and contain non-zero entries.
     let zip_bytes = std::fs::read(&export_path).unwrap();
     let members = extract_zip_members(&zip_bytes);
     assert!(
@@ -117,6 +194,18 @@ fn demo__hook_fires_and_produces_signed_entries__slow() {
         members.contains_key("ledger.csv"),
         "ledger.csv must be in the export"
     );
+    assert!(
+        members.contains_key("index.md"),
+        "index.md must be present in the demo export"
+    );
+
+    let manifest: serde_json::Value = serde_json::from_slice(members.get("manifest.json").unwrap())
+        .expect("manifest.json should parse");
+    let demo = manifest
+        .get("demo")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    assert!(demo, "manifest.json must contain \"demo\": true");
 
     let ledger_csv = String::from_utf8(members.get("ledger.csv").unwrap().clone()).unwrap();
     let data_lines: Vec<&str> = ledger_csv
@@ -144,40 +233,6 @@ fn demo__hook_fires_and_produces_signed_entries__slow() {
 #[test]
 #[serial(cwd, env)]
 #[allow(non_snake_case)]
-fn demo__manifest_contains_demo_marker__slow() {
-    let _ni = non_interactive();
-    let tmp = tempdir().unwrap();
-
-    let (_stdout, _stderr, success) = run_demo(
-        &["demo", "--keep", "--output", "demo-marker-test"],
-        tmp.path(),
-    );
-    assert!(success, "demo should succeed");
-
-    let export_path = tmp
-        .path()
-        .join("demo-marker-test")
-        .join("ledgerful-DEMO-evidence.zip");
-    let zip_bytes = std::fs::read(&export_path).unwrap();
-    let members = extract_zip_members(&zip_bytes);
-
-    let manifest: serde_json::Value = serde_json::from_slice(members.get("manifest.json").unwrap())
-        .expect("manifest.json should parse");
-    let demo = manifest
-        .get("demo")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    assert!(demo, "manifest.json must contain \"demo\": true");
-
-    assert!(
-        members.contains_key("index.md"),
-        "index.md must be present in the demo export"
-    );
-}
-
-#[test]
-#[serial(cwd, env)]
-#[allow(non_snake_case)]
 fn demo__cleanup_by_default_removes_dir__slow() {
     let _ni = non_interactive();
     let tmp = tempdir().unwrap();
@@ -190,35 +245,6 @@ fn demo__cleanup_by_default_removes_dir__slow() {
     assert!(
         !demo_dir.exists(),
         "demo dir must be removed by default; --keep is required to retain it"
-    );
-}
-
-#[test]
-#[serial(cwd, env)]
-#[allow(non_snake_case)]
-fn demo__keep_retains_dir__slow() {
-    let _ni = non_interactive();
-    let tmp = tempdir().unwrap();
-
-    let (_stdout, _stderr, success) = run_demo(
-        &["demo", "--keep", "--output", "demo-keep-test"],
-        tmp.path(),
-    );
-    assert!(success, "demo --keep should succeed");
-
-    let demo_dir = tmp.path().join("demo-keep-test");
-    assert!(demo_dir.exists(), "demo dir must exist with --keep");
-    assert!(
-        demo_dir.join(".ledgerful").exists(),
-        "demo dir must have .ledgerful state"
-    );
-    assert!(
-        demo_dir.join("ledgerful-DEMO-evidence.zip").exists(),
-        "demo dir must have the evidence export"
-    );
-    assert!(
-        demo_dir.join(".ledgerful").join("DEMO_MARKER").exists(),
-        "demo dir must have a DEMO_MARKER file for dashboard self-identification"
     );
 }
 
@@ -258,119 +284,6 @@ fn demo__force_overwrites_non_empty__slow() {
     assert!(
         !target.join("file.txt").exists(),
         "old file must be removed by --force"
-    );
-}
-
-#[test]
-#[serial(cwd, env)]
-#[allow(non_snake_case)]
-fn demo__global_git_config_unchanged__slow() {
-    let _ni = non_interactive();
-    let tmp = tempdir().unwrap();
-
-    // Snapshot global git config before.
-    let global_before = Command::new("git")
-        .args(["config", "--global", "--list"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-
-    let (_stdout, _stderr, _success) =
-        run_demo(&["demo", "--keep", "--output", "demo-git-test"], tmp.path());
-
-    // Snapshot global git config after.
-    let global_after = Command::new("git")
-        .args(["config", "--global", "--list"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-
-    assert_eq!(
-        global_before, global_after,
-        "global git config must not be modified by the demo"
-    );
-}
-
-#[test]
-#[serial(cwd, env)]
-#[allow(non_snake_case)]
-fn demo__stdout_contains_demo_marker_and_export_path__slow() {
-    let _ni = non_interactive();
-    let tmp = tempdir().unwrap();
-
-    let (stdout, _stderr, success) = run_demo(
-        &["demo", "--keep", "--output", "demo-output-test"],
-        tmp.path(),
-    );
-    assert!(
-        success,
-        "demo should succeed:\nstdout:\n{stdout}\nstderr:\n{_stderr}"
-    );
-
-    assert!(
-        stdout.contains("[DEMO]"),
-        "stdout must contain [DEMO] marker; got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("ledgerful-DEMO-evidence.zip"),
-        "stdout must mention the export filename; got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("observe"),
-        "stdout must mention observe mode; got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("verify"),
-        "stdout must contain a verify instruction; got:\n{stdout}"
-    );
-}
-
-/// Track 0070 DoD-3: cryptographic VALID beat on the automated path; suite
-/// noise demoted; evidence kept with --keep.
-#[test]
-#[serial(cwd, env)]
-#[allow(non_snake_case)]
-fn demo__crypto_valid_beat_on_automated_path__slow() {
-    let _ni = non_interactive();
-    let tmp = tempdir().unwrap();
-
-    let (stdout, stderr, success) = run_demo(
-        &["demo", "--keep", "--output", "demo-crypto-valid"],
-        tmp.path(),
-    );
-    assert!(
-        success,
-        "demo --keep must succeed with crypto beat:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-
-    assert!(
-        stdout.contains("CRYPTO VALID") && stdout.contains("signatures + chain"),
-        "stdout must show signatures+chain CRYPTO VALID; got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("CRYPTO VALID") && stdout.contains("retained DEMO export"),
-        "stdout must show against-export CRYPTO VALID; got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("Optional project checks"),
-        "suite-scope verify must be relabeled as optional project checks; got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("disposable keys") || stdout.contains("not your production keyring"),
-        "stdout must carry disposable-key honesty; got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("ledgerful demo --keep"),
-        "stdout must print golden-path canonical steps; got:\n{stdout}"
-    );
-
-    let export_path = tmp
-        .path()
-        .join("demo-crypto-valid")
-        .join("ledgerful-DEMO-evidence.zip");
-    assert!(
-        export_path.exists(),
-        "openable DEMO evidence zip must be kept at {export_path:?}"
     );
 }
 

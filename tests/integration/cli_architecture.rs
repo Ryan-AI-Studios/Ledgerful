@@ -1257,10 +1257,30 @@ fn architecture_check_strict_baseline_refusal_matrix__slow() {
         ("SCHEMA_MISMATCH", increase_row_schema),
         ("BASELINE_CORRUPT", corrupt_payload_with_correct_digest),
     ];
+    // The cases share one fixture: each first restores the only row they change.
+    let fixture = Fixture::cyclic();
+    fixture.baseline();
+    let (schema, payload, digest): (i64, String, String) = fixture
+        .db(OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .query_row(
+            "SELECT baseline_schema, payload_json, payload_digest
+             FROM analysis_baselines WHERE name = 'arch0'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    // BASELINE_CORRUPT also edits a source file, so it stays last.
     for (reason, mutation) in cases {
-        let fixture = Fixture::cyclic();
-        fixture.baseline();
-        alter_fixture_baseline(&fixture, mutation);
+        alter_fixture_baseline(&fixture, |db| {
+            db.execute(
+                "UPDATE analysis_baselines
+                 SET baseline_schema = ?1, payload_json = ?2, payload_digest = ?3
+                 WHERE name = 'arch0'",
+                rusqlite::params![schema, payload, digest],
+            )
+            .unwrap();
+            mutation(db);
+        });
 
         let before = fixture.files();
         let value = fixture.check(&["--baseline", "arch0"], 0);

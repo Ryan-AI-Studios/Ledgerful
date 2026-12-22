@@ -341,6 +341,8 @@ fn seed_dead_code_fixture(symbol_count: usize) {
     )
     .unwrap();
     let conn = storage.get_connection();
+    // One transaction for the whole fixture, not one per row.
+    conn.execute_batch("BEGIN").unwrap();
 
     conn.execute(
         "INSERT INTO project_files (id, file_path, last_indexed_at) VALUES \
@@ -395,6 +397,7 @@ fn seed_dead_code_fixture(symbol_count: usize) {
     )
     .unwrap();
 
+    conn.execute_batch("COMMIT").unwrap();
     storage.shutdown().unwrap();
 }
 

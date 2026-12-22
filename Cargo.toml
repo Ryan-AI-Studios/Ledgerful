@@ -229,6 +229,12 @@ path = "tests/ci/ledgerful_ledger_boundary.rs"
 name = "ledgerful"
 path = "src/main.rs"
 
+# Argon2id (64 MiB) is very slow unoptimised; `test` inherits this from `dev`.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.test]
 debug = "line-tables-only"
 
