@@ -64,6 +64,29 @@ const MOCHA_SETTINGS_NAMES: [&str; 7] = [
     ".mocharc.yaml",
     ".mocharc.yml",
 ];
+pub(crate) const JEST_ENTRY: &str = "node_modules/jest/bin/jest.js";
+/// Every flag after the first two takes back a project setting that would skip,
+/// widen or excuse a run (0700 trials).
+pub(crate) const JEST_FLAGS: [&str; 11] = [
+    "--ci",
+    "--no-watchman",
+    "--passWithNoTests=false",
+    "--coverage=false",
+    "--lastCommit=false",
+    "--listTests=false",
+    "--onlyFailures=false",
+    "--watchAll=false",
+    "--testNamePattern=",
+    "--testFailureExitCode=1",
+    "--json",
+];
+const JEST_RELATED_FLAG: &str = "--findRelatedTests";
+/// The releases tried in 0700 are 28.0.0, 28.1.3, 29.7.0, 30.0.0 and 30.5.2; the
+/// ones between them are planned without a trial.
+const JEST_MIN: (u64, u64, u64) = (28, 0, 0);
+const JEST_MAX: (u64, u64, u64) = (30, 5, 2);
+/// How Jest starts its answer when no test imports the file.
+const JEST_NO_TESTS: &str = "No tests found, exiting with code 1";
 const MAX_SETTINGS_PARENTS: usize = 64;
 /// What `--reporter=min` prints before the test output.
 const MOCHA_CLEAR_SCREEN: &str = "\u{1b}[2J\u{1b}[1;3H";
@@ -196,6 +219,14 @@ pub(crate) struct RunnerStep {
     pub(crate) kind: &'static RunnerKind,
     pub(crate) source: EvidenceSource,
     pub(crate) expected_version: &'static str,
+    /// The Mocha or Jest this run started with; see `pin_installs`.
+    pub(crate) installed: Option<InstalledCopy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstalledCopy {
+    version: String,
+    folder: PathBuf,
 }
 
 #[derive(Debug)]
@@ -219,7 +250,14 @@ static MOCHA: RunnerKind = RunnerKind {
     reporter_source: None,
 };
 
-static RUNNER_KINDS: [&RunnerKind; 2] = [&VITEST, &MOCHA];
+static JEST: RunnerKind = RunnerKind {
+    display: "Jest",
+    recognise: jest_recognise,
+    parse: jest_parse,
+    reporter_source: None,
+};
+
+static RUNNER_KINDS: [&RunnerKind; 3] = [&VITEST, &MOCHA, &JEST];
 
 pub(crate) fn recognise(args: &[String]) -> RunnerRecognition {
     for kind in RUNNER_KINDS {
@@ -259,7 +297,7 @@ fn vitest_recognise(args: &[String]) -> RunnerRecognition {
     if report_args.len() != 1 {
         return RunnerRecognition::Malformed("missing or malformed report argument".to_string());
     }
-    let Some(ordinal) = vitest_report_ordinal(report_args[0]) else {
+    let Some(ordinal) = report_ordinal(report_args[0], "vitest") else {
         return RunnerRecognition::Malformed("missing or malformed report argument".to_string());
     };
     for release in VITEST_RELEASES.iter() {
@@ -272,6 +310,7 @@ fn vitest_recognise(args: &[String]) -> RunnerRecognition {
                     ordinal,
                 },
                 expected_version: release.version,
+                installed: None,
             });
         }
     }
@@ -322,11 +361,74 @@ fn mocha_recognise(args: &[String]) -> RunnerRecognition {
         kind: &MOCHA,
         source: EvidenceSource::CapturedStdout,
         expected_version: "",
+        installed: None,
     })
 }
 
-fn vitest_report_ordinal(arg: &str) -> Option<u32> {
-    let prefix = format!("{OUTPUT_FILE_FLAG}{REPORT_DIR}/vitest-");
+/// The planned arguments after `node`, for one changed file.
+pub(crate) fn jest_arguments(file: &str, ordinal: u32) -> Vec<String> {
+    let mut args = vec![JEST_ENTRY.to_string()];
+    args.extend(JEST_FLAGS.iter().map(|flag| (*flag).to_string()));
+    args.push(format!(
+        "{OUTPUT_FILE_FLAG}{REPORT_DIR}/jest-{ordinal}.json"
+    ));
+    args.push(JEST_RELATED_FLAG.to_string());
+    args.push(file.to_string());
+    args
+}
+
+fn jest_recognise(args: &[String]) -> RunnerRecognition {
+    let Some(first) = args.first() else {
+        return RunnerRecognition::Unrelated;
+    };
+    let normalized = first.replace('\\', "/").to_ascii_lowercase();
+    if !normalized.contains("node_modules/jest/") {
+        return RunnerRecognition::Unrelated;
+    }
+    if first != JEST_ENTRY {
+        return RunnerRecognition::Malformed("entry path is not the planned form".to_string());
+    }
+    let ordinal = args
+        .get(1 + JEST_FLAGS.len())
+        .and_then(|arg| report_ordinal(arg, "jest"));
+    let Some(ordinal) = ordinal else {
+        return RunnerRecognition::Malformed("missing or malformed report argument".to_string());
+    };
+    let Some(file) = args.last().filter(|file| is_safe_path(file)) else {
+        return RunnerRecognition::Malformed(
+            "the changed file is not a planned relative path".to_string(),
+        );
+    };
+    if args != jest_arguments(file, ordinal) {
+        return RunnerRecognition::Malformed(
+            "flags are not the planned Jest flag list".to_string(),
+        );
+    }
+    RunnerRecognition::Runner(RunnerStep {
+        kind: &JEST,
+        source: EvidenceSource::ReportFile {
+            stem: "jest",
+            ordinal,
+        },
+        expected_version: "",
+        installed: None,
+    })
+}
+
+/// True when a planned Jest step failed because Jest found no test for the file.
+pub(crate) fn is_jest_without_tests(command: &str, exit_code: i32, stderr: &str) -> bool {
+    let mut words = command.split_whitespace().map(str::to_string);
+    exit_code == 1
+        && words.next().as_deref() == Some("node")
+        && matches!(
+            jest_recognise(&words.collect::<Vec<_>>()),
+            RunnerRecognition::Runner(_)
+        )
+        && stderr.lines().any(|line| line == JEST_NO_TESTS)
+}
+
+fn report_ordinal(arg: &str, stem: &str) -> Option<u32> {
+    let prefix = format!("{OUTPUT_FILE_FLAG}{REPORT_DIR}/{stem}-");
     let rest = arg.strip_prefix(prefix.as_str())?.strip_suffix(".json")?;
     if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -1397,7 +1499,7 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
             || listed_suites != Some(suites)
             || suites < files
             || (counts.passed > 0 && passed_suites == 0)
-            || listed_counts(object)? != Some(counts)
+            || listed_counts(object, false)? != Some(counts)
         {
             return Err(ParseFault::Inconsistent);
         }
@@ -1412,8 +1514,87 @@ fn array_of(value: Option<&serde_json::Value>) -> &[serde_json::Value] {
         .unwrap_or_default()
 }
 
-/// Counts the tests in `testResults`, or `None` when a file did not pass.
-fn listed_counts(object: &JsonObject) -> Result<Option<TestCounts>, ParseFault> {
+/// Jest's report at exit code 0. A suite is one test file. The totals can be
+/// rewritten by a project's `testResultsProcessor`, so the list of files and
+/// tests must agree with them.
+fn jest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
+    let UniqueKeys(value) =
+        serde_json::from_slice::<UniqueKeys>(bytes).map_err(|_| ParseFault::Unreadable)?;
+    let object = value.as_object().ok_or(ParseFault::Unreadable)?;
+    let counts = counts_from_object(
+        object,
+        [
+            "numPassedTests",
+            "numFailedTests",
+            "numPendingTests",
+            "numTodoTests",
+        ],
+    )?;
+    let number = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(ParseFault::Unreadable)
+    };
+    let flag = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .ok_or(ParseFault::Unreadable)
+    };
+    let passed_suites = number("numPassedTestSuites")?;
+    let failed_suites = number("numFailedTestSuites")?;
+    let pending_suites = number("numPendingTestSuites")?;
+    let listed_suites = passed_suites
+        .checked_add(failed_suites)
+        .and_then(|sum| sum.checked_add(pending_suites));
+    let suites = number("numTotalTestSuites")?;
+    let broken_suites = number("numRuntimeErrorTestSuites")?;
+    let total = number("numTotalTests")?;
+    let success = flag("success")?;
+    let interrupted = flag("wasInterrupted")?;
+    // `judge` words failed tests.
+    if counts.failed > 0 {
+        return Ok(counts);
+    }
+    let files = array_of(object.get("testResults"));
+    let failed_files = files
+        .iter()
+        .filter(|file| file.get("status").and_then(serde_json::Value::as_str) == Some("failed"))
+        .count() as u64;
+    let failed = failed_files.max(failed_suites).max(broken_suites);
+    if failed > 0 {
+        return Err(ParseFault::FailedSuites(failed));
+    }
+    if !success || interrupted {
+        return Err(ParseFault::NotSuccessful);
+    }
+    if total != counts.total()
+        || listed_suites != Some(suites)
+        || suites != files.len() as u64
+        || (counts.passed > 0 && passed_suites == 0)
+        || listed_counts(object, true)? != Some(counts)
+    {
+        return Err(ParseFault::Inconsistent);
+    }
+    Ok(counts)
+}
+
+fn jest_parse(evidence: &RunnerEvidence<'_>) -> Result<TestCounts, ParseFault> {
+    match evidence {
+        RunnerEvidence::ReportJson { report, .. } => match report {
+            FileRead::Missing => Err(ParseFault::ReportMissing),
+            FileRead::Unreadable => Err(ParseFault::Unreadable),
+            FileRead::Bytes(bytes) => jest_counts(bytes),
+        },
+        RunnerEvidence::Stdout(_) => Err(ParseFault::Unreadable),
+    }
+}
+
+/// Counts the tests in `testResults`. Without `any_status`, `None` when a file
+/// did not pass; Jest 29 and later also write `focused` for a file with skipped
+/// tests.
+fn listed_counts(object: &JsonObject, any_status: bool) -> Result<Option<TestCounts>, ParseFault> {
     let mut counts = TestCounts {
         passed: 0,
         failed: 0,
@@ -1421,7 +1602,7 @@ fn listed_counts(object: &JsonObject) -> Result<Option<TestCounts>, ParseFault> 
         todo: 0,
     };
     for file in array_of(object.get("testResults")) {
-        if file.get("status").and_then(serde_json::Value::as_str) != Some("passed") {
+        if !any_status && file.get("status").and_then(serde_json::Value::as_str) != Some("passed") {
             return Ok(None);
         }
         for test in array_of(file.get("assertionResults")) {
@@ -1430,6 +1611,7 @@ fn listed_counts(object: &JsonObject) -> Result<Option<TestCounts>, ParseFault> 
                 Some("failed") => counts.failed += 1,
                 Some("todo") => counts.todo += 1,
                 Some("skipped" | "pending") => counts.pending += 1,
+                Some("disabled") if any_status => counts.pending += 1,
                 _ => return Err(ParseFault::Unreadable),
             }
         }
@@ -1939,6 +2121,13 @@ static MOCHA_INSTALL: RunnerInstall = RunnerInstall {
     outside: mocha_outside_repository_text,
 };
 
+static JEST_INSTALL: RunnerInstall = RunnerInstall {
+    package: "jest",
+    entry: &["bin", "jest.js"],
+    not_installed: jest_not_installed_text,
+    outside: jest_outside_repository_text,
+};
+
 /// The version text and its three numbers, of a runner installed inside the
 /// repository.
 fn read_install(root: &Path, install: &RunnerInstall) -> Result<(String, (u64, u64, u64)), String> {
@@ -2065,6 +2254,30 @@ fn read_mocha_install(root: &Path) -> Result<(), String> {
             "the installed Mocha is version {version}; fast scope plans Mocha 11.0.0 to 12.0.3 only (four releases were tried, and other releases have not been checked)"
         ))
     }
+}
+
+fn jest_not_installed_text() -> String {
+    "Jest is not installed in node_modules at the repository root (node_modules/jest/package.json must name jest and give a version written MAJOR.MINOR.PATCH, and node_modules/jest/bin/jest.js must exist), so fast scope cannot start it (install the project's dependencies)".to_string()
+}
+
+fn jest_outside_repository_text() -> String {
+    "the installed Jest (node_modules/jest) resolves to a place outside the repository, which fast scope does not start".to_string()
+}
+
+/// The canonical root of a project whose Jest may be started from `launch`.
+pub(crate) fn jest_project_gate(root: &Path, launch: &Path) -> Result<PathBuf, String> {
+    let root = dunce::canonicalize(root).map_err(|_| jest_not_installed_text())?;
+    if let Some(text) = launch_folder_text(JEST.display, &root, launch) {
+        return Err(text);
+    }
+    let (version, numbers) = read_install(&root, &JEST_INSTALL)?;
+    if !(JEST_MIN..=JEST_MAX).contains(&numbers) {
+        return Err(format!(
+            "the installed Jest is version {version}; fast scope plans Jest 28.0.0 to 30.5.2 only (five releases were tried, and other releases have not been checked)"
+        ));
+    }
+    read_root_manifest(&root, "jest")?;
+    Ok(root)
 }
 
 /// The root `package.json`, when its `test` script is still `script` and npm
@@ -2324,6 +2537,49 @@ pub(crate) fn vitest_project_gate(
     Ok(release)
 }
 
+/// Records which Mocha or Jest is installed when the run starts, so that no later
+/// step starts another copy. Vitest steps carry their planned release instead.
+pub(crate) fn pin_installs(steps: &mut [Option<RunnerStep>], root: &Path) {
+    for step in steps.iter_mut().flatten() {
+        if std::ptr::eq(step.kind, &MOCHA) || std::ptr::eq(step.kind, &JEST) {
+            // One that cannot be read now equals no copy that appears later.
+            let unread = || InstalledCopy {
+                version: "none".to_string(),
+                folder: PathBuf::new(),
+            };
+            step.installed = Some(installed_copy(step.kind, root).unwrap_or_else(unread));
+        }
+    }
+}
+
+fn installed_copy(kind: &RunnerKind, root: &Path) -> Option<InstalledCopy> {
+    let install = if std::ptr::eq(kind, &MOCHA) {
+        &MOCHA_INSTALL
+    } else if std::ptr::eq(kind, &JEST) {
+        &JEST_INSTALL
+    } else {
+        return None;
+    };
+    let (version, _) = read_install(root, install).ok()?;
+    let folder = std::fs::canonicalize(root.join("node_modules").join(install.package)).ok()?;
+    Some(InstalledCopy { version, folder })
+}
+
+fn same_install(step: &RunnerStep, root: &Path) -> Result<(), String> {
+    let Some(then) = &step.installed else {
+        return Ok(());
+    };
+    let now = installed_copy(step.kind, root);
+    if now.as_ref() == Some(then) {
+        return Ok(());
+    }
+    let now = now.map_or_else(|| "none".to_string(), |copy| copy.version);
+    Err(format!(
+        "the installed {} is not the copy this run started with (version {} then, {now} now)",
+        step.kind.display, then.version
+    ))
+}
+
 pub(crate) fn recheck_before_spawn(
     step: &RunnerStep,
     root: &Path,
@@ -2336,7 +2592,12 @@ pub(crate) fn recheck_before_spawn(
     if std::ptr::eq(step.kind, &MOCHA) {
         let options = std::env::var_os("MOCHA_OPTIONS");
         return mocha_project_gate(root, launch, options.as_deref())
-            .map(|_| ())
+            .and_then(|_| same_install(step, root))
+            .map_err(refuse);
+    }
+    if std::ptr::eq(step.kind, &JEST) {
+        return jest_project_gate(root, launch)
+            .and_then(|_| same_install(step, root))
             .map_err(refuse);
     }
     let canonical_root = match dunce::canonicalize(root) {
@@ -2618,7 +2879,7 @@ mod tests {
                 assert_eq!(step.expected_version, release.version);
             }
         }
-        for first in ["node", "other.mjs", "node_modules/jest/bin/jest.js"] {
+        for first in ["node", "other.mjs", "node_modules/ava/entrypoints/cli.mjs"] {
             let args = vec![
                 first.to_string(),
                 "related".to_string(),
@@ -4235,7 +4496,7 @@ mod tests {
             ("unrelated after", "node", unrelated_args.as_slice()),
         ];
         assert!(preflight_runner_steps(&mixed).is_err());
-        // Any node command but the two planned kinds is refused.
+        // Any node command but the planned kinds is refused.
         for command in [
             "-- node_modules/vitest/vitest.mjs related src/a.js",
             "--no-warnings node_modules/vitest/vitest.mjs related src/a.js",
@@ -4243,7 +4504,7 @@ mod tests {
             "-- node_modules/vitest./vitest.mjs related src/a.js",
             "-- C:node_modules/vitest/vitest.mjs related src/a.js",
             "-- ./vitest.mjs related src/a.js",
-            "node_modules/jest/bin/jest.js",
+            "node_modules/ava/entrypoints/cli.mjs",
             "",
         ] {
             let args: Vec<String> = command.split_whitespace().map(String::from).collect();
@@ -4578,7 +4839,7 @@ mod tests {
             assert!(step.kind.reporter_source.is_none(), "{files}");
         }
         let kinds: Vec<&str> = RUNNER_KINDS.iter().map(|kind| kind.display).collect();
-        assert_eq!(kinds, ["Vitest", "Mocha"]);
+        assert_eq!(kinds, ["Vitest", "Mocha", "Jest"]);
         let flags = "--forbid-only --fail-zero --no-watch --no-dry-run --no-delay --no-invert --reporter=min";
         let entry = "node_modules/mocha/bin/mocha.js";
         let malformed = [
@@ -4854,6 +5115,11 @@ mod tests {
                 unread,
             ),
             (
+                "a sentence with two blanks below the summary",
+                "\n  1 passing (3ms)\n  3 pending invoices\n".to_string(),
+                unread,
+            ),
+            (
                 "two blanks inside the failing line",
                 "\n  1 passing (3ms)\n  1  failing\n".to_string(),
                 unread,
@@ -5106,5 +5372,472 @@ mod tests {
             scan_mocha_settings(&root, &root, false, &entry_exists),
             Ok(())
         );
+    }
+
+    // ---- 0700: Jest. The totals and status words are those of the reports of
+    // trial 0c (28.0.0, 29.7.0 and 30.5.2); names and times are left out. ----
+
+    const JEST_WORDS: &str = "node_modules/jest/bin/jest.js --ci --no-watchman --passWithNoTests=false --coverage=false --lastCommit=false --listTests=false --onlyFailures=false --watchAll=false --testNamePattern= --testFailureExitCode=1 --json --outputFile=.ledgerful/tmp/runner-reports/jest-1.json --findRelatedTests src/a.js";
+
+    /// One report; each file is its status and the statuses of its tests. The
+    /// totals are `[passed, failed, pending, todo]` and `[passed, failed, all]`.
+    fn jest_report(tests: [u64; 4], suites: [u64; 3], files: &[(&str, &[&str])]) -> String {
+        let listed: Vec<String> = files
+            .iter()
+            .map(|(status, results)| {
+                let results: Vec<String> = results
+                    .iter()
+                    .map(|status| format!("{{\"status\":\"{status}\",\"title\":\"t\"}}"))
+                    .collect();
+                format!(
+                    "{{\"assertionResults\":[{}],\"message\":\"\",\"name\":\"/x\",\"status\":\"{status}\"}}",
+                    results.join(",")
+                )
+            })
+            .collect();
+        format!(
+            "{{\"numFailedTestSuites\":{},\"numFailedTests\":{},\"numPassedTestSuites\":{},\"numPassedTests\":{},\"numPendingTestSuites\":0,\"numPendingTests\":{},\"numRuntimeErrorTestSuites\":0,\"numTodoTests\":{},\"numTotalTestSuites\":{},\"numTotalTests\":{},\"openHandles\":[],\"success\":true,\"testResults\":[{}],\"wasInterrupted\":false}}\n",
+            suites[1],
+            tests[1],
+            suites[0],
+            tests[0],
+            tests[2],
+            tests[3],
+            suites[2],
+            tests.iter().sum::<u64>(),
+            listed.join(",")
+        )
+    }
+
+    fn jest_counts_of(report: &str) -> Result<[u64; 4], ParseFault> {
+        jest_counts(report.as_bytes())
+            .map(|counts| [counts.passed, counts.failed, counts.pending, counts.todo])
+    }
+
+    #[test]
+    fn runner_evidence_jest_recognition_table() {
+        let words = mocha_words(JEST_WORDS);
+        let RunnerRecognition::Runner(step) = recognise(&words) else {
+            panic!("planned: {:?}", recognise(&words));
+        };
+        assert_eq!(step.kind.display, "Jest");
+        assert_eq!(
+            step.source,
+            EvidenceSource::ReportFile {
+                stem: "jest",
+                ordinal: 1
+            }
+        );
+        assert!(step.kind.reporter_source.is_none());
+        assert_eq!(words, jest_arguments("src/a.js", 1));
+
+        // Every argument matters: one missing, doubled or moved is refused.
+        let mut wrong: Vec<Vec<String>> = Vec::new();
+        for index in 1..words.len() {
+            let mut missing = words.clone();
+            missing.remove(index);
+            wrong.push(missing);
+            let mut doubled = words.clone();
+            doubled.insert(index, words[index].clone());
+            wrong.push(doubled);
+            if index + 1 < words.len() {
+                let mut moved = words.clone();
+                moved.swap(index, index + 1);
+                wrong.push(moved);
+            }
+        }
+        for (from, to) in [
+            ("--ci ", "--ci --bail "),
+            (
+                "node_modules/jest/bin/jest.js",
+                "./node_modules/jest/bin/jest.js",
+            ),
+            (
+                "node_modules/jest/bin/jest.js",
+                "node_modules\\jest\\bin\\jest.js",
+            ),
+            (
+                "node_modules/jest/bin/jest.js",
+                "Node_Modules/Jest/bin/jest.js",
+            ),
+            ("jest-1.json", "jest-0.json"),
+            ("jest-1.json", "jest-01.json"),
+            ("jest-1.json", "vitest-1.json"),
+            ("runner-reports/jest", "other/jest"),
+            ("src/a.js", "../a.js"),
+            ("src/a.js", "/tmp/a.js"),
+            ("src/a.js", "src/$a.js"),
+            ("src/a.js", "-a.js"),
+            ("src/a.js", "src/a.js --watch"),
+        ] {
+            wrong.push(mocha_words(&JEST_WORDS.replacen(from, to, 1)));
+        }
+        for args in &wrong {
+            assert!(
+                matches!(recognise(args), RunnerRecognition::Malformed(_)),
+                "{args:?}: {:?}",
+                recognise(args)
+            );
+            let error = preflight_runner_steps(&[("jest", "node", args.as_slice())]).unwrap_err();
+            assert!(
+                error.starts_with("refusing to start a malformed test-runner step ("),
+                "{error}"
+            );
+        }
+        let other = JEST_WORDS.replace("node_modules/jest/", "node_modules/jest-cli/");
+        assert!(matches!(
+            recognise(&mocha_words(&other)),
+            RunnerRecognition::Unrelated
+        ));
+    }
+
+    /// Reports that five real Jest releases wrote in the 0700 trials, unchanged.
+    #[test]
+    fn runner_evidence_jest_observed_reports() {
+        let mut releases = std::collections::BTreeMap::<String, usize>::new();
+        for line in include_str!("../../tests/fixtures/jest_reports/observed.jsonl").lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let text = |key: &str| row[key].as_str().unwrap().to_string();
+            let (release, case, report) = (text("release"), text("case"), text("report"));
+            let expected = match case.as_str() {
+                "a" => Ok([1, 0, 0, 0]),
+                "mix" => Ok([2, 0, 1, 1]),
+                "only" => Ok([1, 0, 1, 0]),
+                "d-skipped" => Ok([0, 0, 1, 1]),
+                // The project rewrote the totals of a failing run; exit code 0.
+                "trp-pass-f" => Err(ParseFault::FailedSuites(1)),
+                "f-fail" => Ok([1, 1, 0, 0]),
+                other => panic!("unknown case {other}"),
+            };
+            assert_eq!(jest_counts_of(&report), expected, "{release} {case}");
+            *releases.entry(release).or_default() += 1;
+        }
+        assert_eq!(
+            releases.into_iter().collect::<Vec<_>>(),
+            ["28.0.0", "28.1.3", "29.7.0", "30.0.0", "30.5.2"].map(|v| (v.to_string(), 6))
+        );
+    }
+
+    #[test]
+    fn runner_evidence_jest_report_table() {
+        for (label, report, expected) in [
+            (
+                "pass",
+                jest_report([1, 0, 0, 0], [1, 0, 1], &[("passed", &["passed"])]),
+                Ok([1, 0, 0, 0]),
+            ),
+            (
+                "mixed, 28",
+                jest_report(
+                    [2, 0, 1, 1],
+                    [1, 0, 1],
+                    &[("passed", &["passed", "pending", "todo", "passed"])],
+                ),
+                Ok([2, 0, 1, 1]),
+            ),
+            (
+                "mixed, 29 and 30",
+                jest_report(
+                    [2, 0, 1, 1],
+                    [1, 0, 1],
+                    &[("focused", &["passed", "pending", "todo", "passed"])],
+                ),
+                Ok([2, 0, 1, 1]),
+            ),
+            (
+                "nothing ran",
+                jest_report(
+                    [0, 0, 1, 1],
+                    [1, 0, 1],
+                    &[("focused", &["pending", "todo"])],
+                ),
+                Ok([0, 0, 1, 1]),
+            ),
+            (
+                "totals rewritten by a project's testResultsProcessor",
+                jest_report(
+                    [1, 0, 0, 0],
+                    [1, 0, 2],
+                    &[("failed", &["failed"]), ("passed", &["passed"])],
+                )
+                .replace("\"numTotalTests\":1", "\"numTotalTests\":2"),
+                Err(ParseFault::FailedSuites(1)),
+            ),
+        ] {
+            assert_eq!(jest_counts_of(&report), expected, "{label}");
+        }
+        let none = jest_counts(
+            jest_report(
+                [0, 0, 1, 1],
+                [1, 0, 1],
+                &[("focused", &["pending", "todo"])],
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            judge("Jest", none).unwrap_err(),
+            "Jest ran no tests for this step (report: 0 passed, 0 failed, 1 skipped, 1 todo)"
+        );
+    }
+
+    #[test]
+    fn runner_evidence_jest_contradiction_table() {
+        let good = jest_report(
+            [1, 0, 1, 0],
+            [2, 0, 2],
+            &[("passed", &["passed"]), ("passed", &["disabled"])],
+        );
+        assert_eq!(jest_counts_of(&good), Ok([1, 0, 1, 0]));
+        for key in [
+            "numPassedTestSuites",
+            "numFailedTestSuites",
+            "numPendingTestSuites",
+            "numTotalTestSuites",
+            "numRuntimeErrorTestSuites",
+            "numPassedTests",
+            "numFailedTests",
+            "numPendingTests",
+            "numTodoTests",
+            "numTotalTests",
+            "success",
+            "wasInterrupted",
+            "testResults",
+        ] {
+            let name = format!("\"{key}\":");
+            for (label, report) in [
+                ("missing", good.replace(&name, "\"other\":")),
+                (
+                    "wrong type",
+                    good.replace(&name, &format!("{name}\"x\",\"other\":")),
+                ),
+                ("doubled", good.replacen('{', &format!("{{{name}1,"), 1)),
+            ] {
+                assert_eq!(
+                    jest_counts_of(&report),
+                    Err(ParseFault::Unreadable),
+                    "{key} {label}"
+                );
+            }
+        }
+        for (from, to, fault) in [
+            (
+                "\"numFailedTestSuites\":0",
+                "\"numFailedTestSuites\":1",
+                ParseFault::FailedSuites(1),
+            ),
+            (
+                "\"numRuntimeErrorTestSuites\":0",
+                "\"numRuntimeErrorTestSuites\":2",
+                ParseFault::FailedSuites(2),
+            ),
+            (
+                "\"success\":true",
+                "\"success\":false",
+                ParseFault::NotSuccessful,
+            ),
+            (
+                "\"wasInterrupted\":false",
+                "\"wasInterrupted\":true",
+                ParseFault::NotSuccessful,
+            ),
+            (
+                "\"numTotalTests\":2",
+                "\"numTotalTests\":3",
+                ParseFault::Inconsistent,
+            ),
+            (
+                "\"numTotalTestSuites\":2",
+                "\"numTotalTestSuites\":3",
+                ParseFault::Inconsistent,
+            ),
+            (
+                "\"numPassedTestSuites\":2",
+                "\"numPassedTestSuites\":1",
+                ParseFault::Inconsistent,
+            ),
+            (
+                "\"status\":\"disabled\"",
+                "\"status\":\"passed\"",
+                ParseFault::Inconsistent,
+            ),
+            (
+                "\"status\":\"disabled\"",
+                "\"status\":\"other\"",
+                ParseFault::Unreadable,
+            ),
+        ] {
+            let report = good.replacen(from, to, 1);
+            assert_ne!(report, good, "{from}");
+            assert_eq!(jest_counts_of(&report), Err(fault), "{from} -> {to}");
+        }
+        // The sum of the suites still agrees, but no suite passed.
+        let none_passed = good
+            .replacen("\"numPassedTestSuites\":2", "\"numPassedTestSuites\":0", 1)
+            .replacen(
+                "\"numPendingTestSuites\":0",
+                "\"numPendingTestSuites\":2",
+                1,
+            );
+        assert_eq!(jest_counts_of(&none_passed), Err(ParseFault::Inconsistent));
+        for text in ["", "[]", "{}", "not json"] {
+            assert_eq!(jest_counts_of(text), Err(ParseFault::Unreadable), "{text}");
+        }
+        let failed = jest_report(
+            [1, 1, 0, 0],
+            [0, 1, 1],
+            &[("failed", &["passed", "failed"])],
+        );
+        assert_eq!(jest_counts_of(&failed), Ok([1, 1, 0, 0]));
+        let counts = jest_counts(failed.as_bytes()).unwrap();
+        assert_eq!(
+            judge("Jest", counts).unwrap_err(),
+            "Jest's test report lists 1 failed test(s) although Jest exited 0"
+        );
+    }
+
+    #[test]
+    fn runner_evidence_jest_recheck_table() {
+        let RunnerRecognition::Runner(step) = recognise(&mocha_words(JEST_WORDS)) else {
+            panic!("the planned command must be recognised");
+        };
+        let project = || {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(tmp.path()).unwrap();
+            std::fs::create_dir_all(root.join("node_modules/jest/bin")).unwrap();
+            for (name, body) in [
+                ("package.json", "{\"scripts\":{\"test\":\"jest\"}}\n"),
+                (
+                    "node_modules/jest/package.json",
+                    "{\"name\":\"jest\",\"version\":\"30.5.2\"}\n",
+                ),
+                ("node_modules/jest/bin/jest.js", "// x\n"),
+            ] {
+                std::fs::write(root.join(name), body).unwrap();
+            }
+            (tmp, root)
+        };
+        for (scripts, reason) in [
+            (
+                "{\"test\":\"jest --bail\"}",
+                "the `test` script of package.json is not exactly `jest`",
+            ),
+            (
+                "{\"pretest\":\"node x.js\",\"test\":\"jest\"}",
+                "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `jest` run would skip",
+            ),
+        ] {
+            let (_tmp, root) = project();
+            std::fs::write(
+                root.join("package.json"),
+                format!("{{\"scripts\":{scripts}}}\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                recheck_before_spawn(&step, &root, &root),
+                Err(format!(
+                    "refusing to start Jest: the project changed after planning, {reason}"
+                )),
+                "{scripts}"
+            );
+        }
+        let (_tmp, root) = project();
+        assert_eq!(recheck_before_spawn(&step, &root, &root), Ok(()));
+        std::fs::write(
+            root.join("node_modules/jest/package.json"),
+            "{\"name\":\"jest\",\"version\":\"30.5.3\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            recheck_before_spawn(&step, &root, &root),
+            Err("refusing to start Jest: the project changed after planning, the installed Jest is version 30.5.3; fast scope plans Jest 28.0.0 to 30.5.2 only (five releases were tried, and other releases have not been checked)".to_string())
+        );
+        let (_tmp, root) = project();
+        std::fs::remove_file(root.join("node_modules/jest/bin/jest.js")).unwrap();
+        assert_eq!(
+            recheck_before_spawn(&step, &root, &root),
+            Err(format!(
+                "refusing to start Jest: the project changed after planning, {}",
+                jest_not_installed_text()
+            ))
+        );
+    }
+
+    /// Another accepted release, or another copy of the same one, must not take
+    /// the place of the installation the run started with.
+    #[test]
+    fn runner_evidence_a_run_keeps_the_mocha_or_jest_it_started_with() {
+        let mocha = format!("{MOCHA_PLANNED} test/a.test.js");
+        for (package, words, first, second) in [
+            ("jest", JEST_WORDS, "30.5.2", "29.7.0"),
+            ("mocha", mocha.as_str(), "12.0.3", "11.8.0"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(tmp.path()).unwrap();
+            let folder = root.join("node_modules").join(package);
+            std::fs::create_dir_all(folder.join("bin")).unwrap();
+            let manifest = |version: &str| {
+                std::fs::write(
+                    folder.join("package.json"),
+                    format!("{{\"name\":\"{package}\",\"version\":\"{version}\"}}\n"),
+                )
+                .unwrap();
+            };
+            manifest(first);
+            std::fs::write(folder.join(format!("bin/{package}.js")), "// x\n").unwrap();
+            std::fs::write(
+                root.join("package.json"),
+                format!("{{\"scripts\":{{\"test\":\"{package}\"}}}}\n"),
+            )
+            .unwrap();
+            let RunnerRecognition::Runner(step) = recognise(&mocha_words(words)) else {
+                panic!("the planned command must be recognised: {package}");
+            };
+            let mut steps = [None, Some(step)];
+            pin_installs(&mut steps, &root);
+            let step = steps[1].as_ref().unwrap();
+            assert_eq!(step.installed.as_ref().unwrap().version, first);
+            assert_eq!(same_install(step, &root), Ok(()));
+            manifest(second);
+            assert_eq!(
+                same_install(step, &root),
+                Err(format!(
+                    "the installed {} is not the copy this run started with (version {first} then, {second} now)",
+                    step.kind.display
+                ))
+            );
+            if package == "jest" {
+                assert!(
+                    recheck_before_spawn(step, &root, &root)
+                        .unwrap_err()
+                        .contains("is not the copy this run started with")
+                );
+            }
+            manifest(first);
+            assert_eq!(same_install(step, &root), Ok(()));
+            // Not there when the run starts, and back before the step starts.
+            let away = root.join("away");
+            std::fs::rename(&folder, &away).unwrap();
+            let RunnerRecognition::Runner(again) = recognise(&mocha_words(words)) else {
+                panic!("the planned command must be recognised: {package}");
+            };
+            let mut late = [Some(again)];
+            pin_installs(&mut late, &root);
+            std::fs::rename(&away, &folder).unwrap();
+            assert_eq!(
+                same_install(late[0].as_ref().unwrap(), &root),
+                Err(format!(
+                    "the installed {} is not the copy this run started with (version none then, {first} now)",
+                    step.kind.display
+                ))
+            );
+            #[cfg(unix)]
+            {
+                let copy = root.join("store");
+                std::fs::rename(&folder, &copy).unwrap();
+                std::os::unix::fs::symlink(&copy, &folder).unwrap();
+                assert!(same_install(step, &root).is_err(), "{package}");
+            }
+        }
     }
 }

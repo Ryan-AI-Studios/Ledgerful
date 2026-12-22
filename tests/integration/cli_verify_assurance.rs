@@ -2830,7 +2830,7 @@ fn cli_verify_node_live_zero_step_cases() {
 
 const NODE_CLI_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
-const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change";
+const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change";
 
 #[test]
 fn cli_verify_node_fast_sibling_test_dry_run_plans_node_test() {
@@ -2875,7 +2875,7 @@ fn cli_verify_node_fast_jest_project_refuses_and_fallback_runs_package_scripts()
         &[
             (
                 "package.json",
-                "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest\",\"lint\":\"echo lint\",\"test:ci\":\"echo ci\",\"build\":\"echo build\"}}\n",
+                "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest --ci\",\"lint\":\"echo lint\",\"test:ci\":\"echo ci\",\"build\":\"echo build\"}}\n",
             ),
             ("src/a.js", "// x\n"),
         ],
@@ -3907,7 +3907,7 @@ const NODE_FILES: &[(&str, &str)] = &[
     ("src/a.test.js", "// x\n"),
 ];
 
-const NODE_CLI_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip";
+const NODE_CLI_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest`, `mocha` or `jest` run would skip";
 
 /// A committed Node fixture whose `src/a.js` is modified (and `README.md` too
 /// when `with_readme`), plus a directory holding a succeeding `node` interceptor.
@@ -4140,7 +4140,7 @@ fn cli_verify_node_pin_already_stopping_config_and_manifest_rows_refuse_with_exi
     let jest_package = [
         (
             "package.json",
-            "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest\"}}\n",
+            "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest --ci\"}}\n",
         ),
         ("src/a.js", "// x\n"),
         ("src/a.test.js", "// x\n"),
@@ -4495,7 +4495,7 @@ fn cli_verify_node_probe_b8_lone_mts_with_jest_script_names_the_missing_runner()
     let repo = wording_repo(&[
         (
             "package.json",
-            "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest\"}}\n",
+            "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest --ci\"}}\n",
         ),
         ("src/a.mts", "export {};\n"),
     ]);
@@ -7091,7 +7091,8 @@ fn mocha_spawn(root: &Path, args: &[&str], shim: Option<&Path>, options: Option<
 
 /// A stand-in named `node`: it logs its arguments, prints the bytes of
 /// `stdout.txt` and `stderr.txt` beside itself, then exits with `exit-code.txt`,
-/// or hangs with a child that keeps writing `beats.txt`.
+/// or hangs with a child that keeps writing `beats.txt`. A `jest-<n>.json` beside
+/// it is copied to the `--outputFile` of that name.
 fn write_mocha_shim(bin_dir: &Path) {
     let shim_rs = bin_dir.join("node_shim.rs");
     fs::write(
@@ -7120,6 +7121,12 @@ fn main() {
     }
     if let Some(log) = env::var_os("ASSURANCE_SHIM_LOG") {
         append(std::path::Path::new(&log), &format!("{}\n", args.join(" ")));
+    }
+    for target in args.iter().filter_map(|arg| arg.strip_prefix("--outputFile=")) {
+        let target = std::path::Path::new(target);
+        if let Some(name) = target.file_name() {
+            let _ = fs::copy(dir.join(name), target);
+        }
     }
     let out = fs::read(dir.join("stdout.txt")).unwrap_or_default();
     let err = fs::read(dir.join("stderr.txt")).unwrap_or_default();
@@ -7543,4 +7550,220 @@ fn cli_verify_mocha_timeout_and_exit_table() {
         }
     }
     assert!(stopped, "the child outlived the timed-out step");
+}
+
+// ---- 0700: Jest, with a stand-in `node`. No test here starts the real Jest. ----
+
+fn jest_cli_repo(edits: &[&str]) -> tempfile::TempDir {
+    let repo = wording_repo(&[
+        (
+            "package.json",
+            "{\"name\":\"fx\",\"scripts\":{\"test\":\"jest\"}}\n",
+        ),
+        (
+            "node_modules/jest/package.json",
+            "{\"name\":\"jest\",\"version\":\"30.5.2\"}\n",
+        ),
+        (
+            "node_modules/jest/bin/jest.js",
+            "throw new Error(\"the real Jest must not run\");\n",
+        ),
+        ("src/a.js", "// x\n"),
+        ("src/b.js", "// x\n"),
+        ("README.md", "# fx\n"),
+    ]);
+    for path in edits {
+        fs::write(repo.path().join(path), "// y\n").unwrap();
+    }
+    repo
+}
+
+#[test]
+fn cli_verify_jest_dry_run_plans_on_linux_and_refuses_elsewhere() {
+    let repo = jest_cli_repo(&["src/a.js"]);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    let value = parse_json(&out);
+    let steps = value["steps"].as_array().expect("steps array");
+    if cfg!(target_os = "linux") {
+        assert_eq!(out.status.code(), Some(0), "{value}");
+        assert_eq!(steps.len(), 1, "{value}");
+        assert_eq!(
+            steps[0]["command"],
+            "node node_modules/jest/bin/jest.js --ci --no-watchman --passWithNoTests=false --coverage=false --lastCommit=false --listTests=false --onlyFailures=false --watchAll=false --testNamePattern= --testFailureExitCode=1 --json --outputFile=.ledgerful/tmp/runner-reports/jest-1.json --findRelatedTests src/a.js",
+            "{value}"
+        );
+        return;
+    }
+    let reason = if cfg!(windows) {
+        "fast scope does not plan Jest on a Windows host: Jest on Windows can match a changed file as a test-name pattern instead of finding its related tests, and a passing run would not show it"
+    } else {
+        "fast scope plans Jest only on Linux, the only host where its run and its report were both observed"
+    };
+    assert_eq!(out.status.code(), Some(1), "{value}");
+    assert!(steps.is_empty(), "{value}");
+    assert_eq!(
+        value["fallbackReason"],
+        format!(
+            "fast scope unavailable \u{2014} {reason}; {NODE_CLI_REMEDY}; refusing full suite (~5-8 min)"
+        ),
+        "{value}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn jest_cli_report(passed: u64, skipped: u64) -> String {
+    let list: Vec<&str> = std::iter::repeat_n("{\"status\":\"passed\"}", passed as usize)
+        .chain(std::iter::repeat_n(
+            "{\"status\":\"pending\"}",
+            skipped as usize,
+        ))
+        .collect();
+    format!(
+        "{{\"numFailedTestSuites\":0,\"numFailedTests\":0,\"numPassedTestSuites\":1,\"numPassedTests\":{passed},\"numPendingTestSuites\":0,\"numPendingTests\":{skipped},\"numRuntimeErrorTestSuites\":0,\"numTodoTests\":0,\"numTotalTestSuites\":1,\"numTotalTests\":{},\"success\":true,\"testResults\":[{{\"assertionResults\":[{}],\"status\":\"focused\"}}],\"wasInterrupted\":false}}\n",
+        passed + skipped,
+        list.join(",")
+    )
+}
+
+/// One live run with the reports of its steps, the text on standard error and
+/// the exit code of every step. Returns the output and the logged commands.
+#[cfg(target_os = "linux")]
+fn jest_live(
+    shim: &Path,
+    edits: &[&str],
+    reports: &[&str],
+    stderr: &str,
+    code: i32,
+    extra: &[&str],
+) -> (Output, Vec<String>) {
+    let repo = jest_cli_repo(edits);
+    let log = shim.join("cargo-invocations.log");
+    let _ = fs::remove_file(&log);
+    for ordinal in 1..=2 {
+        let _ = fs::remove_file(shim.join(format!("jest-{ordinal}.json")));
+    }
+    for (report, ordinal) in reports.iter().zip(1..) {
+        fs::write(shim.join(format!("jest-{ordinal}.json")), report).unwrap();
+    }
+    fs::write(shim.join("stderr.txt"), stderr).unwrap();
+    fs::write(shim.join("exit-code.txt"), code.to_string()).unwrap();
+    let mut args = vec!["verify", "--scope", "fast"];
+    args.extend_from_slice(extra);
+    let out = spawn_verify(repo.path(), &args, Some(shim));
+    let reports = repo.path().join(".ledgerful/tmp/runner-reports");
+    assert!(
+        !reports.exists() || fs::read_dir(&reports).unwrap().next().is_none(),
+        "the step folder must be gone"
+    );
+    let ran = fs::read_to_string(&log).unwrap_or_default();
+    (out, ran.lines().map(String::from).collect())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_verify_jest_pass_counts_the_tests_of_each_step() {
+    let shim = tempdir().unwrap();
+    write_mocha_shim(shim.path());
+    let (three, one) = (jest_cli_report(3, 1), jest_cli_report(1, 0));
+    let (out, ran) = jest_live(shim.path(), &["src/a.js"], &[&three], "", 0, &[]);
+    let text = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{text} {}", stderr_text(&out));
+    assert!(
+        text.contains("Verification passed: 1 check ran and succeeded (Scoped: jest --findRelatedTests src/a.js); 3 tests ran, as the runner reported; a quick check can miss affected tests."),
+        "{text}"
+    );
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(
+        ran[0].starts_with("node_modules/jest/bin/jest.js --ci --no-watchman ")
+            && ran[0].ends_with("/jest-1.json --findRelatedTests src/a.js"),
+        "{ran:?}"
+    );
+
+    let (out, ran) = jest_live(
+        shim.path(),
+        &["src/b.js", "src/a.js"],
+        &[&three, &one],
+        "",
+        0,
+        &[],
+    );
+    let text = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{text} {}", stderr_text(&out));
+    assert!(
+        text.contains("; 4 tests ran, as the runner reported;"),
+        "{text}"
+    );
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    assert!(
+        ran[1].ends_with("/jest-2.json --findRelatedTests src/b.js"),
+        "{ran:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_verify_jest_exit_zero_without_proof_is_not_a_pass() {
+    let shim = tempdir().unwrap();
+    write_mocha_shim(shim.path());
+    let skipped = jest_cli_report(0, 2);
+    let failed_file = jest_cli_report(1, 0).replace("\"focused\"", "\"failed\"");
+    let reports: [&[&str]; 4] = [&[], &[&skipped], &[&failed_file], &["x"]];
+    for (reports, (label, reason)) in reports.into_iter().zip([
+        ("no report", "Jest wrote no test report at "),
+        (
+            "all skipped",
+            "Jest ran no tests for this step (report: 0 passed, 0 failed, 2 skipped, 0 todo)",
+        ),
+        (
+            "failed file",
+            "Jest's test report lists 1 failed test file(s) or suite(s) although Jest exited 0",
+        ),
+        ("not JSON", "Jest's test report at "),
+    ]) {
+        let (out, ran) = jest_live(shim.path(), &["src/a.js"], reports, "", 0, &[]);
+        let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+        assert_eq!(ran.len(), 1, "{label}: {combined}");
+        assert_eq!(out.status.code(), Some(1), "{label}: {combined}");
+        assert!(
+            combined.contains(&format!("Could not verify: {reason}")),
+            "{label}: {combined}"
+        );
+        assert_no_pass_claim(label, &combined);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_verify_jest_failure_keeps_the_exit_code_and_hints_at_a_missing_test() {
+    let shim = tempdir().unwrap();
+    write_mocha_shim(shim.path());
+    let hint = "hint: Jest found no test for this file; add one that imports it, or set [[verify.steps]] in config";
+    let none =
+        "No tests found, exiting with code 1\nRun with `--passWithNoTests` to exit with code 0\n";
+    for (label, stderr, code, hinted) in [
+        ("no related test", none, 1, true),
+        ("failed test", "FAIL src/a.test.js\n", 1, false),
+        ("another exit code", none, 7, false),
+    ] {
+        let (out, _) = jest_live(shim.path(), &["src/a.js"], &[], stderr, code, &[]);
+        let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+        assert_eq!(out.status.code(), Some(1), "{label}: {combined}");
+        assert!(
+            combined.contains(&format!("exitCode: {code}")),
+            "{label}: {combined}"
+        );
+        assert_eq!(combined.contains(hint), hinted, "{label}: {combined}");
+        assert_no_pass_claim(label, &combined);
+    }
+    let (out, _) = jest_live(shim.path(), &["src/a.js"], &[], none, 1, &["--json"]);
+    let value = parse_json(&out);
+    assert_eq!(value["steps"][0]["exitCode"], 1, "{value}");
+    assert!(
+        !value.to_string().contains("hint: Jest found no test"),
+        "{value}"
+    );
 }

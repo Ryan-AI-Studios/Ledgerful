@@ -227,7 +227,7 @@ impl VerifyEngine {
         let report_gate = runner_evidence::applies(manual_requested, scope, plan.as_ref());
         let mut observations: Vec<Option<StepObservation>> = Vec::new();
         let mut invocation: Option<runner_evidence::ReportInvocation> = None;
-        let runner_steps: Vec<Option<RunnerStep>> = if report_gate {
+        let mut runner_steps: Vec<Option<RunnerStep>> = if report_gate {
             let mut all = Vec::with_capacity(n);
             for step in steps {
                 all.push(prepare_rule_step(
@@ -254,6 +254,7 @@ impl VerifyEngine {
         } else {
             Vec::new()
         };
+        runner_evidence::pin_installs(&mut runner_steps, ctx.layout.root.as_std_path());
 
         for (idx, step) in steps.iter().enumerate() {
             let i = idx + 1;

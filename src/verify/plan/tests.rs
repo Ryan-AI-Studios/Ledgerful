@@ -6,6 +6,7 @@ use crate::policy::rules::{GlobalRules, PathRule, Rules};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod jest;
 mod mocha;
 
 fn empty_packet() -> ImpactPacket {
@@ -11853,9 +11854,9 @@ fn node_fast_pin_shared_infrastructure_path_runs_full_plan() {
 
 const NODE_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
-const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change";
+const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change";
 
-const NODE_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip";
+const NODE_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest`, `mocha` or `jest` run would skip";
 
 const NODE_BAD_MANIFEST: &str = "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change";
 
@@ -12168,7 +12169,7 @@ fn node_fast_project_level_refusals_table() {
         "{\"name\":\"fx\"}\n",
         "{\"scripts\":{\"lint\":\"x\"}}\n",
         r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
-        r#"{"scripts":{"test":"jest"}}"#,
+        r#"{"scripts":{"test":"jest --ci"}}"#,
         r#"{"scripts":{"test":"vitest run --coverage"}}"#,
         r#"{"scripts":{"test":"mocha --recursive"}}"#,
         r#"{"scripts":{"test":"node --test test/"}}"#,
@@ -12585,7 +12586,7 @@ fn node_fast_symlinked_test_file_and_folder_not_trusted() {
 #[test]
 fn node_fast_fallback_runs_automatic_full_plan_never_node() {
     let jest =
-        "{\"scripts\":{\"test\":\"jest\",\"lint\":\"x\",\"test:ci\":\"x\",\"build\":\"x\"}}\n";
+        "{\"scripts\":{\"test\":\"jest --ci\",\"lint\":\"x\",\"test:ci\":\"x\",\"build\":\"x\"}}\n";
     let (_tmp, root) = node_fixture_with(jest, &["src/a.js"]);
     let profile = node_profile();
 
@@ -12999,7 +13000,7 @@ fn vitest_pin_other_test_scripts_stay_refused() {
         "vitest --config=ci.config.ts",
         "vitest related",
         "vitest  run",
-        "jest",
+        "jest --ci",
         "mocha --recursive",
         "ava",
     ] {
@@ -13192,9 +13193,9 @@ fn vitest_fixture_under(
     (tmp, root)
 }
 
-const VT_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change";
+const VT_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change";
 
-const VT_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip";
+const VT_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest`, `mocha` or `jest` run would skip";
 
 fn vt1() -> String {
     format!(
@@ -13507,7 +13508,7 @@ fn vitest_fast_script_recognition_table() {
         "{\"scripts\":{\"test\":\"npx vitest run\"}}\n",
         "{\"scripts\":{\"test\":\"vitest watch\"}}\n",
         "{\"scripts\":{\"test\":\"vitest related\"}}\n",
-        "{\"scripts\":{\"test\":\"jest\"}}\n",
+        "{\"scripts\":{\"test\":\"jest --ci\"}}\n",
         "{\"scripts\":{\"test\":\"mocha --recursive\"}}\n",
         "{\"scripts\":{\"test\":\"ava\"}}\n",
         "{\"scripts\":{}}\n",
@@ -13679,6 +13680,12 @@ fn vitest_fast_deleted_renamed_and_non_regular_files_table() {
         )
         .expect_err("rename from a source must be refused");
         assert_eq!(error, vt5("src/old.js"));
+        // The same when a new file already stands under the old name.
+        for old in ["src/old.js", "src/old.test.js"] {
+            let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/new.js", old]);
+            let renamed = py_change("src/new.js", "Renamed", Some(old));
+            assert_eq!(vitest_steps(&root, vec![renamed], true), Err(vt5(old)));
+        }
     }
     {
         let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/new.js"]);
@@ -14783,10 +14790,10 @@ fn vitest_planned_commands_are_always_recognised_by_the_report_step() {
                 }
             }
             let mut unrelated = prepared.args.clone();
-            unrelated[0] = "node_modules/jest/bin/jest.js".to_string();
+            unrelated[0] = "node_modules/ava/entrypoints/cli.mjs".to_string();
             assert!(
                 matches!(recognise(&unrelated), RunnerRecognition::Unrelated),
-                "{version}: jest entry must be Unrelated"
+                "{version}: another runner must be Unrelated"
             );
         }
     }

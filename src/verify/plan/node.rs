@@ -4,7 +4,8 @@
 //! project's `test` script is exactly `node --test`; it never reads any other
 //! file's content, never runs a package manager and never uses the test index.
 //! CI proves the planned commands and refusals, never node's execution. A
-//! project whose script is Vitest or Mocha has its own rules (0701, 0702).
+//! project whose script is Vitest, Mocha or Jest has its own rules (0700, 0701,
+//! 0702).
 
 use super::VerificationStep;
 use super::deno::{
@@ -23,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
+mod jest;
 mod mocha;
 
 const NODE_TEST_COMMAND: &str = "node --test";
@@ -436,14 +438,15 @@ pub(super) fn plan_fast_steps_for_host(
     let script = project.test.as_deref().map(str::trim);
     let vitest = script.is_some_and(|text| VITEST_SCRIPTS.contains(&text));
     let mocha = script == Some(MOCHA_SCRIPT);
-    if !vitest && !mocha && script != Some(NODE_TEST_COMMAND) {
+    let jest = script == Some(JEST_SCRIPT);
+    if !vitest && !mocha && !jest && script != Some(NODE_TEST_COMMAND) {
         return Err(format!(
-            "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change; {REMEDY}"
+            "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change; {REMEDY}"
         ));
     }
     if project.lifecycle {
         return Err(format!(
-            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip; {REMEDY}"
+            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest`, `mocha` or `jest` run would skip; {REMEDY}"
         ));
     }
     if vitest {
@@ -451,6 +454,9 @@ pub(super) fn plan_fast_steps_for_host(
     }
     if mocha {
         return mocha::plan_mocha_steps(packet, repo_root, host, cwd, mocha_options);
+    }
+    if jest {
+        return jest::plan_jest_steps(packet, repo_root, host, cwd);
     }
     let collected = collect(packet);
     if !collected.unowned.is_empty() {
@@ -574,18 +580,46 @@ pub(super) fn plan_fast_steps_for_host(
 }
 
 const MOCHA_SCRIPT: &str = "mocha";
+const JEST_SCRIPT: &str = "jest";
 const VITEST_SCRIPTS: [&str; 2] = ["vitest run", "vitest"];
 const MAX_RUNNER_FILES: usize = 4;
-const VITEST_STEP_TIMEOUT_SECS: u64 = 100;
-const VITEST_CODE_EXTS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+const RELATED_STEP_TIMEOUT_SECS: u64 = 100;
+const RELATED_CODE_EXTS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
 
-enum VitestPath {
+enum RelatedPath {
     Code(String),
     Config(String),
     Manifest(String),
     CheapDocs,
     Unowned(String),
 }
+
+/// A runner that finds the tests of one changed file itself.
+struct RelatedRunner {
+    display: &'static str,
+    /// How a refusal names the settings files that `is_config` takes.
+    settings: &'static str,
+    is_config: fn(&str) -> bool,
+    /// A settings file that is not a code file, such as `.babelrc`.
+    is_data_config: fn(&str) -> bool,
+    /// A path that is taken for a test, so its deletion needs no run.
+    is_test: fn(&str) -> bool,
+    /// The runner is planned only where file names ignore letter case.
+    names_ignore_case: bool,
+    /// A file that stands under the old name of a renamed one gets its own run.
+    /// Otherwise it stops the check, like any renamed source.
+    runs_file_under_old_name: bool,
+}
+
+static VITEST_RELATED: RelatedRunner = RelatedRunner {
+    display: "Vitest",
+    settings: "Vitest or Vite",
+    is_config: is_vitest_config_name,
+    is_data_config: |_| false,
+    is_test: is_default_test_name,
+    names_ignore_case: true,
+    runs_file_under_old_name: false,
+};
 
 /// Vitest is planned only on Windows, whose file names ignore case, so
 /// `Vitest.Config.ts` is the same settings file as `vitest.config.ts`.
@@ -602,51 +636,68 @@ pub(super) fn is_vitest_config_name(name: &str) -> bool {
         )
 }
 
-fn is_vitest_candidate(norm: &str) -> bool {
+fn is_related_candidate(norm: &str) -> bool {
     has_only_normal_components(norm)
         && !norm.chars().any(char::is_control)
         && !is_packaging_or_bump_script(Path::new(norm))
         && !norm.split('/').any(|segment| segment.starts_with('.'))
-        && split_name(file_name(norm)).is_some_and(|(_, ext)| VITEST_CODE_EXTS.contains(&ext))
+        && split_name(file_name(norm)).is_some_and(|(_, ext)| RELATED_CODE_EXTS.contains(&ext))
 }
 
-/// Installed packages and declaration files, in any letter case (see
-/// `is_vitest_config_name`).
-fn is_vitest_excluded(norm: &str) -> bool {
-    let lower = norm.to_ascii_lowercase();
-    lower.split('/').any(|segment| segment == "node_modules")
+/// Installed packages and declaration files.
+fn is_related_excluded(norm: &str, runner: &RelatedRunner) -> bool {
+    let name = if runner.names_ignore_case {
+        norm.to_ascii_lowercase()
+    } else {
+        norm.to_string()
+    };
+    name.split('/').any(|segment| segment == "node_modules")
         || [".d.ts", ".d.mts", ".d.cts"]
             .iter()
-            .any(|suffix| lower.ends_with(suffix))
+            .any(|suffix| name.ends_with(suffix))
 }
 
-fn code_or_config(norm: String) -> VitestPath {
-    if is_vitest_excluded(&norm) {
-        VitestPath::Unowned(norm)
-    } else if is_vitest_config_name(file_name(&norm)) {
-        VitestPath::Config(norm)
+fn is_data_config(norm: &str, runner: &RelatedRunner) -> bool {
+    let name = file_name(norm);
+    let folder = norm.strip_suffix(name).unwrap_or(norm);
+    (runner.is_data_config)(name)
+        && has_only_normal_components(norm)
+        && !norm.chars().any(char::is_control)
+        && !folder
+            .split('/')
+            .any(|segment| segment == "node_modules" || segment.starts_with('.'))
+}
+
+fn code_or_config(norm: String, runner: &RelatedRunner) -> RelatedPath {
+    if is_related_excluded(&norm, runner) {
+        RelatedPath::Unowned(norm)
+    } else if (runner.is_config)(file_name(&norm)) {
+        RelatedPath::Config(norm)
     } else {
-        VitestPath::Code(norm)
+        RelatedPath::Code(norm)
     }
 }
 
-fn classify_vitest_path(path: &Path) -> VitestPath {
+fn classify_related_path(path: &Path, runner: &RelatedRunner) -> RelatedPath {
     match classify_path(path) {
-        NodePath::CheapDocs => VitestPath::CheapDocs,
-        NodePath::Manifest(norm) => VitestPath::Manifest(norm),
-        NodePath::Test(norm) | NodePath::Source(norm) => code_or_config(norm),
+        NodePath::CheapDocs => RelatedPath::CheapDocs,
+        NodePath::Manifest(norm) => RelatedPath::Manifest(norm),
+        NodePath::Test(norm) | NodePath::Source(norm) => code_or_config(norm, runner),
         NodePath::Unowned(norm) => {
-            if is_vitest_candidate(&norm) {
-                code_or_config(norm)
+            if is_related_candidate(&norm) {
+                code_or_config(norm, runner)
+            } else if is_data_config(&norm, runner) {
+                RelatedPath::Config(norm)
             } else {
-                VitestPath::Unowned(norm)
+                RelatedPath::Unowned(norm)
             }
         }
     }
 }
 
-fn is_default_test_name(name: &str) -> bool {
-    split_name(name).is_some_and(|(stem, _ext)| stem.ends_with(".test") || stem.ends_with(".spec"))
+fn is_default_test_name(path: &str) -> bool {
+    split_name(file_name(path))
+        .is_some_and(|(stem, _ext)| stem.ends_with(".test") || stem.ends_with(".spec"))
 }
 
 fn vitest_command(file: &str, release: &VitestRelease, ordinal: usize) -> String {
@@ -656,7 +707,7 @@ fn vitest_command(file: &str, release: &VitestRelease, ordinal: usize) -> String
     )
 }
 
-struct CollectedVitest {
+struct CollectedRelated {
     code: BTreeSet<String>,
     renamed_away: BTreeSet<String>,
     configs: BTreeSet<String>,
@@ -664,8 +715,18 @@ struct CollectedVitest {
     unowned: BTreeSet<String>,
 }
 
-fn collect_vitest(packet: &ImpactPacket) -> CollectedVitest {
-    let mut collected = CollectedVitest {
+/// A backslash is part of a file name outside Windows, and the shared
+/// normalisation would read it as a folder.
+fn backslash_name(path: &Path) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    let text = path.to_string_lossy();
+    text.contains('\\').then(|| text.into_owned())
+}
+
+fn collect_related(packet: &ImpactPacket, runner: &RelatedRunner) -> CollectedRelated {
+    let mut collected = CollectedRelated {
         code: BTreeSet::new(),
         renamed_away: BTreeSet::new(),
         configs: BTreeSet::new(),
@@ -673,36 +734,36 @@ fn collect_vitest(packet: &ImpactPacket) -> CollectedVitest {
         unowned: BTreeSet::new(),
     };
     for change in &packet.changes {
-        match classify_vitest_path(&change.path) {
-            VitestPath::Code(norm) => {
+        match classify_related_path(&change.path, runner) {
+            RelatedPath::Code(norm) => {
                 collected.code.insert(norm);
             }
-            VitestPath::Config(norm) => {
+            RelatedPath::Config(norm) => {
                 collected.configs.insert(norm);
             }
-            VitestPath::Manifest(norm) => {
+            RelatedPath::Manifest(norm) => {
                 collected.manifests.insert(norm);
             }
-            VitestPath::Unowned(norm) => {
+            RelatedPath::Unowned(norm) => {
                 collected.unowned.insert(norm);
             }
-            VitestPath::CheapDocs => {}
+            RelatedPath::CheapDocs => {}
         }
         if let Some(old) = &change.old_path {
-            match classify_vitest_path(old) {
-                VitestPath::Code(norm) => {
+            match classify_related_path(old, runner) {
+                RelatedPath::Code(norm) => {
                     collected.renamed_away.insert(norm);
                 }
-                VitestPath::Config(norm) => {
+                RelatedPath::Config(norm) => {
                     collected.configs.insert(norm);
                 }
-                VitestPath::Manifest(norm) => {
+                RelatedPath::Manifest(norm) => {
                     collected.manifests.insert(norm);
                 }
-                VitestPath::Unowned(norm) => {
+                RelatedPath::Unowned(norm) => {
                     collected.unowned.insert(norm);
                 }
-                VitestPath::CheapDocs => {}
+                RelatedPath::CheapDocs => {}
             }
         }
     }
@@ -716,24 +777,13 @@ fn absent_on_disk(root: &Path, path: &str) -> bool {
     )
 }
 
-fn plan_vitest_steps(
+/// The changed files to run the related tests of, in path order.
+fn select_related(
     packet: &ImpactPacket,
-    repo_root: &Path,
-    host_windows: bool,
-    cwd: &Path,
-) -> Result<Vec<VerificationStep>, String> {
-    let root = match dunce::canonicalize(repo_root) {
-        Ok(root) => root,
-        Err(_) => {
-            let text = match vitest_project_gate(repo_root, cwd) {
-                Err(text) => text,
-                Ok(_) => "the repository root could not be resolved".to_string(),
-            };
-            return Err(format!("{text}; {REMEDY}"));
-        }
-    };
-    let release = vitest_project_gate(&root, cwd).map_err(|text| format!("{text}; {REMEDY}"))?;
-    let collected = collect_vitest(packet);
+    root: &Path,
+    runner: &RelatedRunner,
+) -> Result<BTreeSet<String>, String> {
+    let collected = collect_related(packet, runner);
     if !collected.unowned.is_empty() {
         let list = listed(&collected.unowned);
         return Err(format!(
@@ -749,7 +799,8 @@ fn plan_vitest_steps(
     if !collected.configs.is_empty() {
         let list = listed(&collected.configs);
         return Err(format!(
-            "changed Vitest or Vite configuration file(s) that change how every test runs, which fast scope cannot judge: {list}; {REMEDY}"
+            "changed {} configuration file(s) that change how every test runs, which fast scope cannot judge: {list}; {REMEDY}",
+            runner.settings
         ));
     }
     let special: BTreeSet<String> = collected
@@ -769,7 +820,7 @@ fn plan_vitest_steps(
         .code
         .iter()
         .chain(collected.renamed_away.iter())
-        .filter(|path| in_nested_package(&root, directory_of(path.as_str())))
+        .filter(|path| in_nested_package(root, directory_of(path.as_str())))
         .cloned()
         .collect();
     if !nested.is_empty() {
@@ -781,29 +832,30 @@ fn plan_vitest_steps(
     let mut selected: BTreeSet<String> = BTreeSet::new();
     let mut missing: BTreeSet<String> = BTreeSet::new();
     for path in &collected.code {
-        if is_regular_file_within(&root, path.as_str()) {
+        if is_regular_file_within(root, path.as_str()) {
             selected.insert(path.clone());
-        } else if !(absent_on_disk(&root, path.as_str())
-            && is_default_test_name(file_name(path.as_str())))
-        {
+        } else if !(absent_on_disk(root, path.as_str()) && (runner.is_test)(path.as_str())) {
             missing.insert(path.clone());
         }
     }
     for path in &collected.renamed_away {
-        if !(absent_on_disk(&root, path.as_str()) && is_default_test_name(file_name(path.as_str())))
-        {
+        if runner.runs_file_under_old_name && is_regular_file_within(root, path.as_str()) {
+            selected.insert(path.clone());
+        } else if !(absent_on_disk(root, path.as_str()) && (runner.is_test)(path.as_str())) {
             missing.insert(path.clone());
         }
     }
     if !missing.is_empty() {
         let list = listed(&missing);
         return Err(format!(
-            "changed Node file(s) that are deleted, renamed away or not regular files, so Vitest cannot find the tests that import them: {list}; {REMEDY}"
+            "changed Node file(s) that are deleted, renamed away or not regular files, so {} cannot find the tests that import them: {list}; {REMEDY}",
+            runner.display
         ));
     }
     if selected.len() > MAX_RUNNER_FILES {
         return Err(format!(
-            "too many changed files for one Vitest run each ({} files, limit {MAX_RUNNER_FILES}); {REMEDY}",
+            "too many changed files for one {} run each ({} files, limit {MAX_RUNNER_FILES}); {REMEDY}",
+            runner.display,
             selected.len()
         ));
     }
@@ -812,6 +864,27 @@ fn plan_vitest_steps(
             "no Node source or test file to run among the changed paths; {REMEDY}"
         ));
     }
+    Ok(selected)
+}
+
+fn plan_vitest_steps(
+    packet: &ImpactPacket,
+    repo_root: &Path,
+    host_windows: bool,
+    cwd: &Path,
+) -> Result<Vec<VerificationStep>, String> {
+    let root = match dunce::canonicalize(repo_root) {
+        Ok(root) => root,
+        Err(_) => {
+            let text = match vitest_project_gate(repo_root, cwd) {
+                Err(text) => text,
+                Ok(_) => "the repository root could not be resolved".to_string(),
+            };
+            return Err(format!("{text}; {REMEDY}"));
+        }
+    };
+    let release = vitest_project_gate(&root, cwd).map_err(|text| format!("{text}; {REMEDY}"))?;
+    let selected = select_related(packet, &root, &VITEST_RELATED)?;
     if !host_windows {
         return Err(format!(
             "fast scope plans Vitest only on a Windows host, the only host where it was observed; {REMEDY}"
@@ -822,7 +895,7 @@ fn plan_vitest_steps(
         let ordinal = index + 1;
         let mut step = VerificationStep {
             command: vitest_command(file, release, ordinal),
-            timeout_secs: VITEST_STEP_TIMEOUT_SECS,
+            timeout_secs: RELATED_STEP_TIMEOUT_SECS,
             description: format!("vitest related {file}"),
             shell: false,
             budget_source: None,
