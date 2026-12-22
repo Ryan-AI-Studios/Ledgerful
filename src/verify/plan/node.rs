@@ -381,6 +381,17 @@ pub(super) fn plan_fast_steps(
     packet: &ImpactPacket,
     repo_root: &Path,
 ) -> Result<Vec<VerificationStep>, String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    plan_fast_steps_for_host(packet, repo_root, cfg!(windows), &cwd)
+}
+
+/// 0701: the planner with the host and the launch folder as parameters, so a test can plan for both hosts and from a nested folder.
+pub(super) fn plan_fast_steps_for_host(
+    packet: &ImpactPacket,
+    repo_root: &Path,
+    _host_windows: bool,
+    _cwd: &Path,
+) -> Result<Vec<VerificationStep>, String> {
     let Some(project) = read_project_scripts(repo_root) else {
         return Err(format!(
             "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change; {REMEDY}"
