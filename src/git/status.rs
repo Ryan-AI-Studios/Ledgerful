@@ -62,13 +62,16 @@ pub fn normalize_filter_path(path: &Path) -> String {
 pub fn collect_changed_files_for_filter(layout: &Layout) -> miette::Result<Vec<FileChange>> {
     let repo = open_repo(layout.root.as_std_path())?;
     let all_changes = get_repo_status(&repo)?;
+    filter_ignored_for_layout(layout, all_changes)
+}
+
+/// Apply the repository's configured ignore patterns to a change list.
+pub(crate) fn filter_ignored_for_layout(
+    layout: &Layout,
+    changes: Vec<FileChange>,
+) -> miette::Result<Vec<FileChange>> {
     let config = load_config(layout).unwrap_or_else(|_| crate::config::model::Config::default());
-    let changes = crate::git::ignore::filter_ignored_changes(
-        all_changes,
-        &config.watch.ignore_patterns,
-        true,
-    )?;
-    Ok(changes)
+    crate::git::ignore::filter_ignored_changes(changes, &config.watch.ignore_patterns, true)
 }
 
 #[cfg(test)]

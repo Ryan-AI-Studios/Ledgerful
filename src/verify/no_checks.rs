@@ -41,6 +41,7 @@ pub(crate) fn marker_for_run(
 pub(crate) fn reason_label(reason: &str) -> &'static str {
     match reason {
         "no-examined-changes" => "no-examined-changes",
+        "no-changes-since-base" => "no-changes-since-base",
         "documents-only" => "documents-only",
         "ignored-paths-only" => "ignored-paths-only",
         "git-unavailable" => "git-unavailable",
@@ -53,6 +54,7 @@ pub(crate) fn reason_label(reason: &str) -> &'static str {
 pub(crate) fn health_message(reason: &str) -> String {
     match reason {
         "no-examined-changes" => "The latest verification run ran no checks: the fast check found no uncommitted changes that it examines. Committed changes are not checked.".to_string(),
+        "no-changes-since-base" => "The latest verification run ran no checks: the fast check found no changes since the base that it examines.".to_string(),
         "documents-only" => "The latest verification run ran no checks: the changes the fast check examines are documents or images. It has no check for them.".to_string(),
         "ignored-paths-only" => "The latest verification run ran no checks: the changed files the fast check found are all in locations it does not examine (the watch ignore list or an exempt directory).".to_string(),
         "git-unavailable" => "The latest verification run ran no checks: this directory is not a git repository, or git could not open it, so no changed files were examined.".to_string(),

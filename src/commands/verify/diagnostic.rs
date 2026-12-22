@@ -6,7 +6,7 @@
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 
-use super::dto::{FastCheckJson, VERIFY_JSON_SCHEMA_VERSION};
+use super::dto::{FastCheckJson, VERIFY_JSON_SCHEMA_VERSION, VerifyBaseJson};
 use crate::verify::assurance::ExecutionAssuranceJson;
 use crate::verify::selection_evidence::SelectionEvidenceJson;
 
@@ -61,6 +61,9 @@ pub struct VerifyDryRunJson {
     /// other run and on legacy payloads. schemaVersion stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "fastCheck")]
     pub fast_check: Option<FastCheckJson>,
+    /// `baseRef`, `baseCommit` and `baseUsed`. schemaVersion stays 1.
+    #[serde(flatten)]
+    pub base: Option<VerifyBaseJson>,
 }
 
 impl VerifyDryRunJson {
@@ -483,6 +486,7 @@ mod diagnostic_dto_tests {
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
+            base: None,
         };
         let json = payload.to_json_string().unwrap();
         assert!(json.contains("\"kind\": \"verifyDryRun\""));
@@ -524,6 +528,7 @@ mod diagnostic_dto_tests {
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
+            base: None,
         };
         let json = payload.to_json_string().unwrap();
         assert!(json.contains("\"gitAvailable\": false"));
@@ -578,6 +583,7 @@ mod diagnostic_dto_tests {
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
+            base: None,
         };
         let absent = payload.to_json_string().unwrap();
         assert!(!absent.contains("selectionEvidence"), "{absent}");
@@ -615,6 +621,7 @@ mod diagnostic_dto_tests {
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
+            base: None,
         };
         let absent = payload.to_json_string().unwrap();
         assert!(!absent.contains("fastCheck"), "{absent}");

@@ -28,6 +28,8 @@ const JSON_PATHS_LIMIT: usize = 20;
 const NO_PACKET_NOTICE: &str =
     "Changed files could not be listed, so this run does not say which of them were checked.";
 const NO_EXAMINED_CHANGES_LINE: &str = "No checks ran: the fast check found no uncommitted changes that it examines. Committed changes are not checked.";
+const NO_CHANGES_SINCE_BASE_LINE: &str =
+    "No checks ran: the fast check found no changes since the base that it examines.";
 const IGNORED_PATHS_LINE: &str = "No checks ran: the changed files the fast check found are all in locations it does not examine (the watch ignore list or an exempt directory).";
 const GIT_UNAVAILABLE_LINE: &str = "No checks ran: this directory is not a git repository, or git could not open it, so no changed files were examined.";
 const NO_STEPS_LINE: &str = "No checks ran: the fast check planned no steps for these changes.";
@@ -52,6 +54,8 @@ pub(super) enum FastKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoChecksReason {
     NoExaminedChanges,
+    /// `NoExaminedChanges` on a run that compared with `--base-ref`.
+    NoChangesSinceBase,
     GitUnavailable,
     DocumentsOnly,
     IgnoredPathsOnly,
@@ -82,6 +86,16 @@ pub(super) struct FastCheckOutcome {
     /// from a saved snapshot or without a packet). A run with no steps omits
     /// the key.
     pub(super) changes_listed: bool,
+}
+
+impl FastCheckOutcome {
+    /// Reword "no uncommitted changes" for a run that also compared commits.
+    pub(super) fn since_base(mut self) -> Self {
+        if self.reason == Some(NoChecksReason::NoExaminedChanges) {
+            self.reason = Some(NoChecksReason::NoChangesSinceBase);
+        }
+        self
+    }
 }
 
 /// Facts the plan-building code already holds when the plan is final.
@@ -161,11 +175,10 @@ pub(super) fn classify(
         return outcome;
     }
     outcome.changes_listed = packet.is_some();
-    if plan
-        .steps
-        .iter()
-        .all(|step| WHITESPACE_COMMANDS.contains(&step.command.as_str()))
-    {
+    if plan.steps.iter().all(|step| {
+        WHITESPACE_COMMANDS.contains(&step.command.as_str())
+            || crate::verify::assurance::is_whitespace_check_since_commit(&step.command)
+    }) {
         outcome.kind = FastKind::WhitespaceOnly;
         return outcome;
     }
@@ -319,6 +332,7 @@ fn check_count_phrase(count: usize) -> String {
 fn no_checks_line(outcome: &FastCheckOutcome) -> String {
     match outcome.reason {
         Some(NoChecksReason::NoExaminedChanges) => NO_EXAMINED_CHANGES_LINE.to_string(),
+        Some(NoChecksReason::NoChangesSinceBase) => NO_CHANGES_SINCE_BASE_LINE.to_string(),
         Some(NoChecksReason::GitUnavailable) => GIT_UNAVAILABLE_LINE.to_string(),
         Some(NoChecksReason::DocumentsOnly) => format!(
             "No checks ran: the changes the fast check examines are documents or images ({}). It has no check for them.",
@@ -488,6 +502,7 @@ fn coverage_label(kind: FastKind) -> &'static str {
 fn reason_label(reason: NoChecksReason) -> &'static str {
     match reason {
         NoChecksReason::NoExaminedChanges => "no-examined-changes",
+        NoChecksReason::NoChangesSinceBase => "no-changes-since-base",
         NoChecksReason::GitUnavailable => "git-unavailable",
         NoChecksReason::DocumentsOnly => "documents-only",
         NoChecksReason::IgnoredPathsOnly => "ignored-paths-only",

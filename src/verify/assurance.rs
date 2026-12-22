@@ -337,8 +337,23 @@ fn is_closed_non_test(argv: &[String]) -> bool {
         _ => {
             argv_exact(argv, &["git", "diff", "--check"])
                 || argv_exact(argv, &["git", "diff", "--cached", "--check"])
+                || is_whitespace_argv_since_commit(argv)
         }
     }
+}
+
+/// `git diff --check <full commit id>`: the whitespace check of `--base-ref`.
+pub(crate) fn is_whitespace_check_since_commit(command: &str) -> bool {
+    split_command_string(command).is_some_and(|argv| is_whitespace_argv_since_commit(&argv))
+}
+
+fn is_whitespace_argv_since_commit(argv: &[String]) -> bool {
+    matches!(argv, [git, diff, check, commit]
+        if git == "git"
+            && diff == "diff"
+            && check == "--check"
+            && matches!(commit.len(), 40 | 64)
+            && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn argv_head(argv: &[String]) -> (&str, Option<&str>, Option<&str>) {
