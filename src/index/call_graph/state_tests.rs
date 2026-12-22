@@ -348,3 +348,66 @@ fn the_hook_does_not_start_without_a_short_recorded_duration() {
     set_build_ms(conn, 3_000).expect("duration");
     assert!(claim_post_commit_rebuild(conn, budget).expect("a third"));
 }
+
+/// The fixture with one test linked to `util.rs`, and the link built.
+fn with_test_link() -> (Fixture, ProjectIndexer) {
+    let fixture = Fixture::new();
+    fixture.write("src/util_tests.rs", "#[test]\nfn checks_it() {}\n");
+    let mut indexer = fixture.indexer();
+    indexer.full_index().expect("full index");
+    assert!(links_missing(&indexer));
+    indexer.extract_test_mappings().expect("links");
+    assert!(!links_missing(&indexer));
+    assert_eq!(links(&indexer), 1);
+    (fixture, indexer)
+}
+
+fn links_missing(indexer: &ProjectIndexer) -> bool {
+    crate::index::test_links::are_missing(indexer.storage().get_connection())
+}
+
+fn links(indexer: &ProjectIndexer) -> i64 {
+    indexer
+        .storage()
+        .get_connection()
+        .query_row("SELECT COUNT(*) FROM test_mapping", [], |row| row.get(0))
+        .expect("links")
+}
+
+#[test]
+fn a_deleted_or_renamed_file_leaves_links_to_tests_missing() {
+    for new_name in [None, Some("src/helpers.rs")] {
+        let (fixture, mut indexer) = with_test_link();
+        let old = fixture.repo.path().join("src/util.rs");
+        match new_name {
+            None => fs::remove_file(old).expect("remove"),
+            Some(name) => fs::rename(old, fixture.repo.path().join(name)).expect("rename"),
+        }
+        indexer.incremental_index().expect("incremental");
+        assert!(links_missing(&indexer), "{new_name:?}");
+        indexer.extract_test_mappings().expect("links");
+        assert!(!links_missing(&indexer), "{new_name:?}");
+    }
+}
+
+#[test]
+fn watch_leaves_links_to_tests_missing() {
+    let (fixture, indexer) = with_test_link();
+    fixture.write("src/util.rs", UTIL_EDITED);
+    let engine = watch(&fixture, indexer, "src/util.rs");
+    assert!(links_missing(&engine.indexer));
+}
+
+#[test]
+fn a_build_of_links_that_is_overtaken_starts_over_once() {
+    for (times, built) in [(1, true), (2, false)] {
+        let (fixture, indexer) = with_test_link();
+        interrupt_builds(fixture.db(), times);
+        let stats = indexer.extract_test_mappings();
+        stop_interrupting();
+        assert_eq!(stats.expect("build").total_mappings, usize::from(built));
+        // The old link stays when the build gives up.
+        assert_eq!(links(&indexer), 1);
+        assert_eq!(links_missing(&indexer), !built);
+    }
+}

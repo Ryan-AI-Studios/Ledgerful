@@ -270,6 +270,8 @@ impl<'a> TestMapper<'a> {
 
         total_mappings += batch.len();
 
+        #[cfg(test)]
+        crate::index::call_graph::before_write_lock();
         // IMMEDIATE: no writer can commit between the comparison and the commit.
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)

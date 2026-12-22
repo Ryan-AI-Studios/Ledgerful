@@ -69,6 +69,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Also fired by the build of the links to tests.
+#[cfg(test)]
+pub(crate) fn before_write_lock() {
+    BEFORE_WRITE_LOCK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 impl<'a> CallGraphBuilder<'a> {
     pub fn new(storage: &'a StorageManager, repo_path: PathBuf) -> Self {
         Self {
@@ -401,11 +411,7 @@ impl<'a> CallGraphBuilder<'a> {
         let total_edges = edges.len();
 
         #[cfg(test)]
-        BEFORE_WRITE_LOCK.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().as_mut() {
-                hook();
-            }
-        });
+        before_write_lock();
         let read_time = started.elapsed();
 
         // Native DELETE, all INSERTs and the state share this transaction.

@@ -113,7 +113,7 @@ serialize:
 Additive `surfaces[]` (0313) reports derived-table provenance. `mapping` /
 `routes` compare against `index_metadata.head_hash`. `mapping` is also `stale`,
 whatever the head and the row count, while links to tests may be missing (0719):
-after a commit that indexed code, until the next quick check or
+after a commit, `--auto-index` or `watch` indexed code again, until the next quick check or
 `ledgerful index --incremental`. `index --check --strict` then exits 1.
 **embeddings** does
 **not** use that HEAD: it classifies stored `semantic_file_hash` and
