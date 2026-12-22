@@ -121,19 +121,79 @@ fn scoped_test_file_rows(
     Some(rows.flatten().collect())
 }
 
-/// Convert a test file path (e.g. `tests/integration/cli_scan.rs`) to a
-/// nextest filterset test-name stem (e.g. `cli_scan`). nextest's `test()`
-/// predicate uses a contains matcher by default, so `test(cli_scan)` matches
-/// any test whose name contains `cli_scan`.
+/// The nextest `test()` name that selects the tests of a test file. nextest
+/// matches it anywhere in the full test path.
+///
+/// - `tests/integration/cli_scan.rs` gives `cli_scan`.
+/// - `src/plan/tests.rs` gives `plan::tests::`. The bare `tests` would match
+///   every test below any module called `tests`.
+/// - `src/plan/state_tests.rs` gives `plan::state`, which matches the module
+///   `state_tests` as well as a module `tests` inside `state`.
+/// - `tests/common/mod.rs` gives `common::`.
 pub(crate) fn test_file_to_nextest_stem(path: &str) -> Option<String> {
     let normalized = path.replace('\\', "/");
-    let file_name = normalized.rsplit('/').next()?;
+    let mut folders: Vec<&str> = normalized.split('/').collect();
+    let file_name = folders.pop()?;
     let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
     if stem.is_empty() {
-        None
-    } else {
-        Some(stem.to_string())
+        return None;
     }
+    let in_src = folders.contains(&"src");
+    let module = match stem {
+        "mod" => folders.pop().unwrap_or(stem),
+        _ => stem,
+    };
+    // `tests/` is the root of an integration test program, not a module.
+    let parent = folders
+        .last()
+        .copied()
+        .filter(|folder| *folder != "src" && (in_src || *folder != "tests"));
+    let base = module
+        .strip_suffix("_tests")
+        .or_else(|| module.strip_suffix("_test"))
+        .filter(|base| !base.is_empty());
+    Some(match (parent, base) {
+        (Some(parent), _) if matches!(module, "tests" | "test") => format!("{parent}::{module}::"),
+        (Some(parent), Some(base)) if in_src => format!("{parent}::{base}"),
+        _ if stem == "mod" && module != "tests" => format!("{module}::"),
+        _ => module.to_string(),
+    })
+}
+
+/// The nextest names of the changed Rust test files that hold tests. A change
+/// to a test runs that test, whatever `test_mapping` knows about it.
+fn changed_test_stems(packet: &ImpactPacket, repo_root: &Path) -> Vec<String> {
+    packet
+        .changes
+        .iter()
+        .filter_map(|change| changed_test_stem(&change.path, repo_root))
+        .collect()
+}
+
+fn changed_test_stem(path: &Path, repo_root: &Path) -> Option<String> {
+    let name = path.to_str()?;
+    if !name.ends_with(".rs") || !crate::index::test_mapping::is_test_path(name) {
+        return None;
+    }
+    let content = std::fs::read_to_string(repo_root.join(path)).ok()?;
+    content
+        .lines()
+        .any(is_test_attribute)
+        .then(|| test_file_to_nextest_stem(name))
+        .flatten()
+}
+
+/// `#[test]`, `#[tokio::test(...)]`, `#[rstest]`. Tests that another macro
+/// writes are not seen; such a file is then handled as before.
+fn is_test_attribute(line: &str) -> bool {
+    let Some(attribute) = line.trim_start().strip_prefix("#[") else {
+        return false;
+    };
+    let path = attribute
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .next()
+        .unwrap_or_default();
+    matches!(path.rsplit("::").next(), Some("test" | "rstest"))
 }
 
 /// Build a scoped nextest command using filterset predicates for the given
@@ -747,6 +807,11 @@ pub(crate) struct FastMappingDecision(MappingOutcome);
 
 enum MappingOutcome {
     CannotScope(String),
+    /// No link for the changed files. Enough when they are tests themselves.
+    NoMapping {
+        trigger: &'static str,
+        emb: EmbeddedDecision,
+    },
     Scoped {
         stems: Vec<String>,
         emb: EmbeddedDecision,
@@ -787,7 +852,10 @@ fn decide_fast_mapping<E>(
             .changes
             .retain(|change| embedded::is_source_path(&change.path));
         if lookup(&source_packet)?.is_none() {
-            return Ok(Some(FastMappingDecision(MappingOutcome::CannotScope("test_mapping has no mappings for changed source independently of embedded includers".to_string()))));
+            return Ok(Some(FastMappingDecision(MappingOutcome::NoMapping {
+                trigger: "test_mapping has no mappings for changed source independently of embedded includers",
+                emb,
+            })));
         }
     }
     let mut includer_stems = Vec::new();
@@ -829,9 +897,10 @@ fn decide_fast_mapping<E>(
     }
     let outcome = match scoped_stems {
         Some(stems) => MappingOutcome::Scoped { stems, emb },
-        None => MappingOutcome::CannotScope(
-            "test_mapping has no mappings for the changed files".to_string(),
-        ),
+        None => MappingOutcome::NoMapping {
+            trigger: "test_mapping has no mappings for the changed files",
+            emb,
+        },
     };
     Ok(Some(FastMappingDecision(outcome)))
 }
@@ -847,8 +916,31 @@ pub(crate) fn build_fast_mapping_plan(
     repo_root: &Path,
     allow_full_fallback: bool,
 ) -> VerificationPlan {
-    match decision.0 {
+    let own_stems = changed_test_stems(packet, repo_root);
+    let only_tests_changed = !own_stems.is_empty()
+        && packet
+            .changes
+            .iter()
+            .filter(|change| embedded::is_source_path(&change.path))
+            .all(|change| changed_test_stem(&change.path, repo_root).is_some());
+    let outcome = match decision.0 {
+        MappingOutcome::NoMapping { emb, .. }
+            if only_tests_changed && emb.needs_mapping.is_empty() =>
+        {
+            let stems = emb.stems.clone();
+            MappingOutcome::Scoped { stems, emb }
+        }
+        MappingOutcome::NoMapping { trigger, .. } => {
+            MappingOutcome::CannotScope(trigger.to_string())
+        }
+        other => other,
+    };
+    match outcome {
+        MappingOutcome::NoMapping { .. } => unreachable!("resolved above"),
         MappingOutcome::Scoped { mut stems, emb } => {
+            stems.extend(own_stems);
+            stems.sort();
+            stems.dedup();
             let inject = union_cheap_inject_stems(packet, profile, repo_root, &mut stems);
             build_fast_scoped_plan(packet, &stems, inject, config.suite_timeout_secs, &emb)
         }

@@ -630,6 +630,123 @@ fn test_test_file_to_nextest_stem() {
 }
 
 #[test]
+fn a_test_file_with_a_general_name_selects_its_module_only() {
+    for (path, expected) in [
+        ("src/verify/plan/tests.rs", "plan::tests::"),
+        ("src/verify/plan/tests/mod.rs", "plan::tests::"),
+        ("src/verify/plan/tests/mocha.rs", "mocha"),
+        ("src/index/call_graph/state_tests.rs", "call_graph::state"),
+        ("crates/ledger/src/export/tests.rs", "export::tests::"),
+        ("tests/common/mod.rs", "common::"),
+        ("tests/integration/state_tests.rs", "state_tests"),
+        ("tests/tests.rs", "tests"),
+        ("src/tests.rs", "tests"),
+    ] {
+        assert_eq!(
+            test_file_to_nextest_stem(path).as_deref(),
+            Some(expected),
+            "{path}"
+        );
+    }
+}
+
+/// `src/a.rs` is tested by `it_works` inside it; `src/b.rs` has no test.
+fn fast_plan_for(files: &[(&str, &str)], deleted: &[&str]) -> VerificationPlan {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, content) in files {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE test_mapping (test_symbol_id INTEGER, test_file_id INTEGER,
+             tested_symbol_id INTEGER, tested_file_id INTEGER);
+         CREATE TABLE project_files (id INTEGER PRIMARY KEY, file_path TEXT);
+         CREATE TABLE project_symbols (id INTEGER PRIMARY KEY, symbol_name TEXT, file_id INTEGER);
+         CREATE TABLE index_metadata (key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO index_metadata VALUES ('head_hash', 'abc123');
+         INSERT INTO project_files VALUES (1, 'src/a.rs'), (2, 'src/b.rs');
+         INSERT INTO project_symbols VALUES (10, 'it_works', 1);
+         INSERT INTO test_mapping VALUES (10, 1, 20, 1);",
+    )
+    .unwrap();
+    let packet = ImpactPacket {
+        head_hash: Some("abc123".to_string()),
+        changes: files
+            .iter()
+            .map(|(path, _)| *path)
+            .chain(deleted.iter().copied())
+            .map(|path| ChangedFile {
+                path: PathBuf::from(path),
+                status: "Modified".to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        ..ImpactPacket::default()
+    };
+    build_plan_scoped(
+        &packet,
+        &Rules::default(),
+        &[],
+        &crate::config::model::VerifyConfig::default(),
+        &rust_profile(),
+        VerifyScope::Fast,
+        Some(&conn),
+        &crate::state::layout::Layout::new(dir.path().to_str().unwrap()),
+    )
+}
+
+const A_TEST: &str = "#[tokio::test(flavor = \"current_thread\")]\nasync fn checks() {}\n";
+
+#[test]
+fn a_changed_test_file_is_added_to_the_fast_plan() {
+    let filter = |plan: &VerificationPlan| plan.steps.last().unwrap().command.clone();
+
+    let plan = fast_plan_for(
+        &[("src/a.rs", ""), ("tests/integration/cli_scan.rs", A_TEST)],
+        &[],
+    );
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(filter(&plan).contains("test(cli_scan) + test(it_works)"));
+
+    // Only tests changed: they are the plan.
+    let plan = fast_plan_for(&[("src/x/tests.rs", "#[rstest]\nfn checks() {}\n")], &[]);
+    assert!(!plan.refused, "{:?}", plan.fallback_reason);
+    assert!(
+        filter(&plan).ends_with("-E 'test(x::tests::)'"),
+        "{}",
+        filter(&plan)
+    );
+}
+
+#[test]
+fn a_changed_test_never_stands_in_for_unmapped_product_code() {
+    let plan = fast_plan_for(
+        &[("src/b.rs", ""), ("tests/integration/cli_scan.rs", A_TEST)],
+        &[],
+    );
+    assert!(plan.refused);
+    // A helper file without tests, and a deleted test file, select nothing.
+    for (files, deleted) in [
+        (
+            &[("tests/common/mod.rs", "pub fn testing() {}\n")][..],
+            &[][..],
+        ),
+        (&[][..], &["tests/integration/cli_scan.rs"][..]),
+        (
+            &[("tests/integration/cli_scan.rs", A_TEST)][..],
+            &["tests/integration/cli_old.rs"][..],
+        ),
+    ] {
+        assert!(
+            fast_plan_for(files, deleted).refused,
+            "{files:?} {deleted:?}"
+        );
+    }
+}
+
+#[test]
 fn test_query_scoped_test_files_product_path_uses_symbol_name() {
     let packet = ImpactPacket {
         changes: vec![ChangedFile {

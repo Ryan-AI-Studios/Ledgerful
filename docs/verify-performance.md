@@ -20,6 +20,8 @@ When scoped selection succeeds, the plan includes three steps
 3. Scoped `cargo nextest` (or equivalent) selected via `test_mapping` for
    changed files — **this** is the only part that is scoped
 
+A changed Rust test file that holds tests selects itself. A unit-test file also belongs to its module: a change of `plan/mod.rs` or `plan.rs` selects `plan/tests.rs` and the files in `plan/tests/`, and a change of `state.rs` selects `state_tests.rs`. A changed test does not stand in for changed product code: when nothing is known to test that code, the check refuses. The links are found from names and imports, so a quick check can miss affected tests.
+
 So a successful scoped fast run still shows fmt → clippy → tests. That is
 intentional: fmt and clippy are cheap and catch issues the test suite does not.
 
