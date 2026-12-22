@@ -6,9 +6,11 @@ use crate::config::model::credentials;
 use crate::exec::ExecutionResult;
 use crate::verify::plan::{PlanSource, VerificationPlan, VerifyScope};
 use serde::Deserialize;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use std::cell::Cell;
+use std::fmt;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // ---- layer 1: recognition -------------------------------------------------
@@ -336,6 +338,7 @@ impl OwnedEvidence {
 
 #[derive(Debug)]
 pub(crate) struct ReportInvocation {
+    root: PathBuf,
     folder: PathBuf,
     rel: String,
     written: Vec<String>,
@@ -422,7 +425,6 @@ impl ReportInvocation {
                 cwd.display()
             ));
         }
-        let reports_parent = ensure_report_parent(cwd)?;
         let canonical_root = match std::fs::canonicalize(root) {
             Ok(path) => path,
             Err(error) => {
@@ -432,6 +434,7 @@ impl ReportInvocation {
                 ));
             }
         };
+        let reports_parent = ensure_report_parent(cwd)?;
         let mut created: Option<(String, PathBuf)> = None;
         for _ in 0..INVOCATION_RETRIES {
             let id = new_invocation_id();
@@ -466,6 +469,7 @@ impl ReportInvocation {
         let identity = report_folder_identity(&canonical_folder)?;
         verify_created_folder(&folder, &canonical_root, &rel)?;
         Ok(ReportInvocation {
+            root: canonical_root,
             folder: canonical_folder,
             rel,
             written: Vec::new(),
@@ -744,10 +748,10 @@ impl ReportInvocation {
     }
 
     fn revalidate_chain(&self) -> bool {
-        let Some(root) = self.folder.ancestors().nth(4) else {
+        if !located_at_expected_path(&self.folder, &self.root, &self.rel) {
             return false;
-        };
-        let mut current = root.to_path_buf();
+        }
+        let mut current = self.root.to_path_buf();
         for segment in self.rel.split('/') {
             current.push(segment);
             let Ok(meta) = std::fs::symlink_metadata(&current) else {
@@ -864,6 +868,51 @@ fn read_bounded(path: &Path, limit: u64, expected_final: &Path) -> FileRead {
     FileRead::Bytes(bytes)
 }
 
+fn located_at_expected_path(actual: &Path, root: &Path, rel: &str) -> bool {
+    let mut expected = root.to_path_buf();
+    for segment in rel.split('/').filter(|segment| !segment.is_empty()) {
+        expected.push(segment);
+    }
+    let mut expected_components = expected.components();
+    for actual_component in actual.components() {
+        let Some(expected_component) = expected_components.next() else {
+            return false;
+        };
+        if !same_path_component(actual_component, expected_component) {
+            return false;
+        }
+    }
+    expected_components.next().is_none()
+}
+
+#[cfg(windows)]
+fn same_os_str_ignore_ascii_case(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+    left.as_encoded_bytes()
+        .eq_ignore_ascii_case(right.as_encoded_bytes())
+}
+
+fn same_path_component(left: Component<'_>, right: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        match (left, right) {
+            (Component::Prefix(left), Component::Prefix(right)) => {
+                same_os_str_ignore_ascii_case(left.as_os_str(), right.as_os_str())
+            }
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::CurDir, Component::CurDir) => true,
+            (Component::ParentDir, Component::ParentDir) => true,
+            (Component::Normal(left), Component::Normal(right)) => {
+                same_os_str_ignore_ascii_case(left, right)
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 fn verify_created_folder(folder: &Path, canonical_root: &Path, rel: &str) -> Result<(), String> {
     let actual = match std::fs::canonicalize(folder) {
         Ok(path) => path,
@@ -874,20 +923,7 @@ fn verify_created_folder(folder: &Path, canonical_root: &Path, rel: &str) -> Res
             ));
         }
     };
-    let mut expected_path = canonical_root.to_path_buf();
-    for segment in rel.split('/').filter(|segment| !segment.is_empty()) {
-        expected_path.push(segment);
-    }
-    let expected = match std::fs::canonicalize(&expected_path) {
-        Ok(path) => path,
-        Err(error) => {
-            return Err(format!(
-                "the test report folder {} could not be resolved: {error}",
-                expected_path.display()
-            ));
-        }
-    };
-    if !actual.components().eq(expected.components()) {
+    if !located_at_expected_path(&actual, canonical_root, rel) {
         return Err(format!(
             "the test report folder {} is not where this run created it",
             folder.display()
@@ -1085,6 +1121,122 @@ impl TestCounts {
 
 type JsonObject = serde_json::Map<String, serde_json::Value>;
 
+struct UniqueKeys(serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_any(UniqueKeysVisitor)
+            .map(UniqueKeys)
+    }
+}
+
+struct UniqueKeysVisitor;
+
+impl<'de> Visitor<'de> for UniqueKeysVisitor {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value without repeated object keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        serde_json::Number::from_f64(value)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        UniqueKeys::deserialize(deserializer).map(|wrapper| wrapper.0)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::new();
+        while let Some(UniqueKeys(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(serde_json::Value::Array(values))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(de::Error::custom(format!(
+                    "repeated key {key:?} in JSON object"
+                )));
+            }
+            let UniqueKeys(value) = map.next_value()?;
+            object.insert(key, value);
+        }
+        Ok(serde_json::Value::Object(object))
+    }
+}
+
 pub(crate) fn counts_from_object(
     object: &JsonObject,
     keys: [&str; 4],
@@ -1131,8 +1283,8 @@ pub(crate) fn counts_from_object(
 /// files and tests. A test that never got a result is counted only in the
 /// total, so a report with one is refused.
 fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| ParseFault::Unreadable)?;
+    let UniqueKeys(value) =
+        serde_json::from_slice::<UniqueKeys>(bytes).map_err(|_| ParseFault::Unreadable)?;
     let object = value.as_object().ok_or(ParseFault::Unreadable)?;
     let counts = counts_from_object(
         object,
@@ -1149,9 +1301,10 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
             .and_then(serde_json::Value::as_u64)
             .ok_or(ParseFault::Unreadable)
     };
+    let passed_suites = number("numPassedTestSuites")?;
     let failed_suites = number("numFailedTestSuites")?;
     let pending_suites = number("numPendingTestSuites")?;
-    let listed_suites = number("numPassedTestSuites")?
+    let listed_suites = passed_suites
         .checked_add(failed_suites)
         .and_then(|sum| sum.checked_add(pending_suites));
     let suites = number("numTotalTestSuites")?;
@@ -1174,6 +1327,7 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
         if total != counts.total()
             || listed_suites != Some(suites)
             || suites < files
+            || (counts.passed > 0 && passed_suites == 0)
             || listed_counts(object)? != Some(counts)
         {
             return Err(ParseFault::Inconsistent);
@@ -1228,6 +1382,13 @@ struct VitestReceipt {
 
 fn vitest_receipt_check(bytes: &[u8], expect: &ReceiptExpectation) -> Result<(), ParseFault> {
     if bytes.len() as u64 > MAX_RECEIPT_BYTES {
+        return Err(ParseFault::BadReceipt);
+    }
+    let first = bytes
+        .iter()
+        .copied()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+    if first != Some(b'{') {
         return Err(ParseFault::BadReceipt);
     }
     let receipt: VitestReceipt =
@@ -1368,7 +1529,7 @@ fn reason_for_fault(step: &RunnerStep, invocation: &ReportInvocation, fault: Par
                     "{display}'s test report says the run did not succeed although {display} exited 0"
                 ),
                 ParseFault::Inconsistent => format!(
-                    "{display}'s test report contradicts itself: its totals and its list of tests differ"
+                    "{display}'s test report contradicts itself: its totals, counts and lists of files and tests differ"
                 ),
                 #[cfg(test)]
                 ParseFault::Ambiguous => format!("{display}'s test summary is ambiguous"),
@@ -2379,7 +2540,7 @@ mod tests {
                 )
         };
         assert!(parse(suites_of(4, 3, 1)).is_ok());
-        for (total, passed, pending) in [(0, 0, 0), (u64::MAX, u64::MAX, 1)] {
+        for (total, passed, pending) in [(0, 0, 0), (1, 0, 1), (u64::MAX, u64::MAX, 1)] {
             assert_eq!(
                 parse(suites_of(total, passed, pending)),
                 Err(ParseFault::Inconsistent),
@@ -2443,6 +2604,35 @@ mod tests {
                 "{from}"
             );
         }
+        assert_eq!(
+            parse(
+                report_json(3, 0, 0, 0)
+                    .replace("\"success\":true", "\"success\":false,\"success\":true")
+            ),
+            Err(ParseFault::Unreadable)
+        );
+        assert_eq!(
+            parse(report_json(3, 0, 0, 0).replace(
+                "\"numFailedTests\":0",
+                "\"numFailedTests\":1,\"numFailedTests\":0"
+            )),
+            Err(ParseFault::Unreadable)
+        );
+        assert_eq!(
+            parse(report_json(3, 0, 0, 0).replace(
+                "\"name\":\"x\",\"status\":\"passed\"",
+                "\"name\":\"x\",\"status\":\"failed\",\"status\":\"passed\""
+            )),
+            Err(ParseFault::Unreadable)
+        );
+        assert_eq!(
+            parse(report_json(3, 0, 0, 0).replace(
+                "\"title\":\"t\",\"status\":\"passed\"",
+                "\"title\":\"t\",\"status\":\"failed\",\"status\":\"passed\""
+            )),
+            Err(ParseFault::Unreadable)
+        );
+        assert!(parse(report_json(3, 0, 0, 0)).is_ok());
     }
 
     #[test]
@@ -3471,6 +3661,27 @@ mod tests {
             assert!(real.exists());
         }
         {
+            let parent = tempfile::tempdir().unwrap();
+            let a = parent.path().join("a");
+            let b = parent.path().join("b");
+            let id = "fixed-id";
+            let rel = format!(".ledgerful/tmp/runner-reports/{id}");
+            let a_folder = a.join(&rel);
+            let b_folder = b.join(&rel);
+            std::fs::create_dir_all(&a_folder).unwrap();
+            std::fs::create_dir_all(&b_folder).unwrap();
+            let canonical_a = std::fs::canonicalize(&a).unwrap();
+            assert!(verify_created_folder(&a_folder, &canonical_a, &rel).is_ok());
+            let a_tmp = a.join(".ledgerful").join("tmp");
+            let b_tmp = b.join(".ledgerful").join("tmp");
+            std::fs::remove_dir_all(&a_tmp).unwrap();
+            make_dir_link(&a_tmp, &b_tmp);
+            assert!(verify_created_folder(&a_folder, &canonical_a, &rel).is_err());
+            assert!(b_folder.is_dir());
+            remove_dir_link(&a_tmp);
+            assert!(b_folder.is_dir());
+        }
+        {
             let tmp = tempfile::tempdir().unwrap();
             let (_args, step) = planned_step("src/a.js", release, 1);
             let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
@@ -3660,6 +3871,34 @@ mod tests {
             assert_eq!(report_folder_identity(&invocation.folder).unwrap(), before);
             drop(invocation);
         }
+    }
+
+    #[test]
+    fn runner_evidence_invocation_rejects_moved_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        let a = parent.path().join("a");
+        let b = parent.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(b.join(".ledgerful")).unwrap();
+        let release = &VITEST_RELEASES[1];
+        let (mut args, step) = planned_step("src/a.js", release, 1);
+        let mut invocation = ReportInvocation::create(&a, &a).unwrap();
+        invocation.prepare_step(&mut args, &step).unwrap();
+        let token = invocation.tokens[0].1.clone();
+        let rel = invocation.rel.clone();
+        let module_name = format!("{REPORTER_FILE_PREFIX}{token}.mjs");
+        let a_tmp = a.join(".ledgerful").join("tmp");
+        let b_tmp = b.join(".ledgerful").join("tmp");
+        std::fs::rename(&a_tmp, &b_tmp).unwrap();
+        make_dir_link(&a_tmp, &b_tmp);
+        assert!(!invocation.revalidate_chain());
+        let b_folder = b.join(&rel);
+        let b_module = b_folder.join(&module_name);
+        assert!(b_module.is_file());
+        drop(invocation);
+        assert!(b_folder.is_dir());
+        assert!(b_module.is_file());
+        remove_dir_link(&a_tmp);
     }
 
     fn module_path_in(folder: &Path, token: &str) -> PathBuf {

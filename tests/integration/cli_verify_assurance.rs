@@ -6043,7 +6043,7 @@ fn cli_verify_vitest_report_probe_stops_when_no_test_ran_table() {
         "unaccounted",
         &out,
         &[
-            "Could not verify: Vitest's test report contradicts itself: its totals and its list of tests differ. The step cannot be counted as a pass.",
+            "Could not verify: Vitest's test report contradicts itself: its totals, counts and lists of files and tests differ. The step cannot be counted as a pass.",
         ],
     );
     let out = run_row(Some(&positive), Some(&good), &["--json"]);
@@ -6086,6 +6086,10 @@ fn cli_verify_vitest_report_probe_stops_when_no_test_ran_table() {
     assert_eq!(oversize.len(), 4097);
     let bad_rows = [
         ("receipt_empty", String::new()),
+        (
+            "positional",
+            "[1,\"TOKEN\",\"5.1.2\",false,false,false,false]".to_string(),
+        ),
         ("receipt_not_json", "{ not json".to_string()),
         (
             "receipt_unknown_field",
