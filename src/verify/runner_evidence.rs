@@ -1787,12 +1787,18 @@ mod tests {
         let _ = std::fs::remove_file(link);
     }
 
+    /// `mklink` reads a forward slash as the start of a switch.
+    #[cfg(windows)]
+    fn mklink_path(path: &Path) -> String {
+        path.to_string_lossy().replace('/', "\\")
+    }
+
     #[cfg(windows)]
     fn make_dir_link(link: &Path, target: &Path) {
         let status = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            .arg(mklink_path(link))
+            .arg(mklink_path(target))
             .status()
             .expect("run mklink");
         assert!(status.success(), "junction must be created");
@@ -2505,14 +2511,15 @@ mod tests {
     fn runner_evidence_tests_clause_and_assurance_reconcile_table() {
         assert!(tests_ran(&[], 0).is_none());
         assert!(tests_ran(&[], 1).is_none());
-        let three = Some(StepObservation {
+        let obs_three = StepObservation {
             counts: TestCounts {
                 passed: 3,
                 failed: 0,
                 pending: 0,
                 todo: 0,
             },
-        });
+        };
+        let three = Some(obs_three);
         let two = Some(StepObservation {
             counts: TestCounts {
                 passed: 2,
@@ -2573,7 +2580,6 @@ mod tests {
                 u64::MAX
             )
         );
-        let obs_three = three.unwrap();
         assert_eq!(
             obs_three.clause(),
             "3 tests ran, as the runner reported; a quick check can miss affected tests."

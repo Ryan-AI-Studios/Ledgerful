@@ -1042,12 +1042,12 @@ for arg in "$@"; do
   esac
 done
 if [ -n "$reporter" ]; then
-  base=$(basename "$reporter")
+  base=${reporter##*/}
   token=${base#reporter-}
   token=${token%.mjs}
   rel=${reporter#--reporter=./}
   reporter_dir=$(dirname "$rel")
-  ordinal=$(basename "$output")
+  ordinal=${output##*/}
   ordinal=${ordinal#vitest-}
   ordinal=${ordinal%.json}
   src_file=""
@@ -1065,7 +1065,7 @@ if [ "$first" = "1" ] && [ -f "$dir/install-swap.txt" ]; then
   printf '{"name":"vitest","version":"%s"}\n' "$version" > "node_modules/vitest/package.json"
 fi
 if [ -n "$output" ]; then
-  ordinal=$(basename "$output")
+  ordinal=${output##*/}
   ordinal=${ordinal#vitest-}
   ordinal=${ordinal%.json}
   src_file=""

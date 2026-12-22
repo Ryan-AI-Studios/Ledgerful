@@ -5494,8 +5494,8 @@ fn main() {
                         let _ = fs::remove_dir_all(replacement);
                         let status = Command::new("cmd")
                             .args(["/C", "mklink", "/J"])
-                            .arg(&absolute)
-                            .arg(&outside)
+                            .arg(absolute.to_string_lossy().replace('/', "\\"))
+                            .arg(outside.to_string_lossy().replace('/', "\\"))
                             .output();
                         match status {
                             Ok(output) if output.status.success() => {}

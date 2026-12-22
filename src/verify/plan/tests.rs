@@ -14019,14 +14019,20 @@ fn vitest_fast_symlinked_install_and_changed_file() {
     }
 }
 
+/// `mklink` reads a forward slash as the start of a switch.
+#[cfg(windows)]
+fn mklink_path(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\")
+}
+
 #[cfg(windows)]
 #[test]
 fn vitest_fast_windows_link_containment() {
     let make_junction = |link: &Path, target: &Path| {
         let output = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            .arg(mklink_path(link))
+            .arg(mklink_path(target))
             .output()
             .expect("run mklink");
         assert!(
@@ -14523,7 +14529,14 @@ fn vitest_fast_settings_file_decline_table() {
         let (tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "4.1.12", &["src/a.js"]);
         fs::write(root.join("vite.config.ts"), CLEAN).unwrap();
         fs::write(tmp.path().join("vitest.config.ts"), MENTION).unwrap();
-        expect_planned("clean root file stops the walk", &root);
+        let steps = vitest_steps(&root, vec![node_change("src/a.js")], true)
+            .unwrap_or_else(|error| panic!("clean root file stops the walk: {error}"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        // 4.1.12 has no command line option for the file-module cache.
+        assert_eq!(
+            steps[0].command,
+            literal("src/a.js").replace(" --fsModuleCache=false", "")
+        );
     }
     {
         let (tmp, root) = vitest_fixture_under("repo", VITEST_PKG_RUN, "4.1.12", &["src/a.js"]);
@@ -14562,8 +14575,8 @@ fn vitest_fast_settings_file_decline_table() {
         let make_junction = |link: &Path, target: &Path| {
             let output = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
+                .arg(mklink_path(link))
+                .arg(mklink_path(target))
                 .output()
                 .expect("run mklink");
             assert!(
