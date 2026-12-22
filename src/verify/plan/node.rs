@@ -14,6 +14,9 @@ use super::non_code::{is_non_code_cheap_path, is_packaging_or_bump_script, norma
 use super::python::{FOREIGN_MARKERS, MANIFEST_NAMES, MARKERS, is_root_project_document};
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::{DetectionEvidence, RepositoryProfile};
+use crate::verify::runner_evidence::{
+    VITEST_ENTRY, VitestRelease, vitest_flag_list, vitest_project_gate,
+};
 use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -389,8 +392,8 @@ pub(super) fn plan_fast_steps(
 pub(super) fn plan_fast_steps_for_host(
     packet: &ImpactPacket,
     repo_root: &Path,
-    _host_windows: bool,
-    _cwd: &Path,
+    host_windows: bool,
+    cwd: &Path,
 ) -> Result<Vec<VerificationStep>, String> {
     let Some(project) = read_project_scripts(repo_root) else {
         return Err(format!(
@@ -417,15 +420,20 @@ pub(super) fn plan_fast_steps_for_host(
             "changed path(s) contain control characters: {list}; {REMEDY}"
         ));
     }
-    if project.test.as_deref().map(str::trim) != Some(NODE_TEST_COMMAND) {
+    let script = project.test.as_deref().map(str::trim);
+    let vitest = script.is_some_and(|text| VITEST_SCRIPTS.contains(&text));
+    if !vitest && script != Some(NODE_TEST_COMMAND) {
         return Err(format!(
-            "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, so fast scope cannot tell which test files cover a change; {REMEDY}"
+            "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change; {REMEDY}"
         ));
     }
     if project.lifecycle {
         return Err(format!(
-            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test` run would skip; {REMEDY}"
+            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip; {REMEDY}"
         ));
+    }
+    if vitest {
+        return plan_vitest_steps(packet, repo_root, host_windows, cwd);
     }
     let collected = collect(packet);
     if !collected.unowned.is_empty() {
@@ -546,4 +554,254 @@ pub(super) fn plan_fast_steps_for_host(
     };
     crate::verify::runner::stamp_auto_budget(&mut step, None);
     Ok(vec![step])
+}
+
+const VITEST_SCRIPTS: [&str; 2] = ["vitest run", "vitest"];
+const MAX_RUNNER_FILES: usize = 4;
+const VITEST_STEP_TIMEOUT_SECS: u64 = 100;
+const VITEST_CODE_EXTS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+
+enum VitestPath {
+    Code(String),
+    Config(String),
+    Manifest(String),
+    CheapDocs,
+    Unowned(String),
+}
+
+pub(super) fn is_vitest_config_name(name: &str) -> bool {
+    let Some((stem, _ext)) = split_name(name) else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('.').collect();
+    matches!(parts.as_slice(), ["vitest" | "vite", "config"])
+        || matches!(parts.as_slice(), ["vitest" | "vite", middle, "config"] if !middle.is_empty())
+        || matches!(
+            parts.as_slice(),
+            ["vitest", "workspace" | "projects" | "setup"]
+        )
+}
+
+fn is_vitest_candidate(norm: &str) -> bool {
+    has_only_normal_components(norm)
+        && !norm.chars().any(char::is_control)
+        && !is_packaging_or_bump_script(Path::new(norm))
+        && !norm
+            .split('/')
+            .any(|segment| segment == "node_modules" || segment.starts_with('.'))
+        && split_name(file_name(norm)).is_some_and(|(_, ext)| VITEST_CODE_EXTS.contains(&ext))
+        && !norm.ends_with(".d.ts")
+        && !norm.ends_with(".d.mts")
+        && !norm.ends_with(".d.cts")
+}
+
+fn code_or_config(norm: String) -> VitestPath {
+    if is_vitest_config_name(file_name(&norm)) {
+        VitestPath::Config(norm)
+    } else {
+        VitestPath::Code(norm)
+    }
+}
+
+fn classify_vitest_path(path: &Path) -> VitestPath {
+    match classify_path(path) {
+        NodePath::CheapDocs => VitestPath::CheapDocs,
+        NodePath::Manifest(norm) => VitestPath::Manifest(norm),
+        NodePath::Test(norm) | NodePath::Source(norm) => code_or_config(norm),
+        NodePath::Unowned(norm) => {
+            if is_vitest_candidate(&norm) {
+                code_or_config(norm)
+            } else {
+                VitestPath::Unowned(norm)
+            }
+        }
+    }
+}
+
+fn is_default_test_name(name: &str) -> bool {
+    split_name(name).is_some_and(|(stem, _ext)| stem.ends_with(".test") || stem.ends_with(".spec"))
+}
+
+fn vitest_command(file: &str, release: &VitestRelease, ordinal: usize) -> String {
+    format!(
+        "node {VITEST_ENTRY} related {file} {}",
+        vitest_flag_list(release, ordinal as u32).join(" ")
+    )
+}
+
+struct CollectedVitest {
+    code: BTreeSet<String>,
+    renamed_away: BTreeSet<String>,
+    configs: BTreeSet<String>,
+    manifests: BTreeSet<String>,
+    unowned: BTreeSet<String>,
+}
+
+fn collect_vitest(packet: &ImpactPacket) -> CollectedVitest {
+    let mut collected = CollectedVitest {
+        code: BTreeSet::new(),
+        renamed_away: BTreeSet::new(),
+        configs: BTreeSet::new(),
+        manifests: BTreeSet::new(),
+        unowned: BTreeSet::new(),
+    };
+    for change in &packet.changes {
+        match classify_vitest_path(&change.path) {
+            VitestPath::Code(norm) => {
+                collected.code.insert(norm);
+            }
+            VitestPath::Config(norm) => {
+                collected.configs.insert(norm);
+            }
+            VitestPath::Manifest(norm) => {
+                collected.manifests.insert(norm);
+            }
+            VitestPath::Unowned(norm) => {
+                collected.unowned.insert(norm);
+            }
+            VitestPath::CheapDocs => {}
+        }
+        if let Some(old) = &change.old_path {
+            match classify_vitest_path(old) {
+                VitestPath::Code(norm) => {
+                    collected.renamed_away.insert(norm);
+                }
+                VitestPath::Config(norm) => {
+                    collected.configs.insert(norm);
+                }
+                VitestPath::Manifest(norm) => {
+                    collected.manifests.insert(norm);
+                }
+                VitestPath::Unowned(norm) => {
+                    collected.unowned.insert(norm);
+                }
+                VitestPath::CheapDocs => {}
+            }
+        }
+    }
+    collected
+}
+
+fn absent_on_disk(root: &Path, path: &str) -> bool {
+    matches!(
+        std::fs::symlink_metadata(root.join(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn plan_vitest_steps(
+    packet: &ImpactPacket,
+    repo_root: &Path,
+    host_windows: bool,
+    cwd: &Path,
+) -> Result<Vec<VerificationStep>, String> {
+    let root = match dunce::canonicalize(repo_root) {
+        Ok(root) => root,
+        Err(_) => {
+            let text = match vitest_project_gate(repo_root, cwd) {
+                Err(text) => text,
+                Ok(_) => String::new(),
+            };
+            return Err(format!("{text}; {REMEDY}"));
+        }
+    };
+    let release = vitest_project_gate(&root, cwd).map_err(|text| format!("{text}; {REMEDY}"))?;
+    let collected = collect_vitest(packet);
+    if !collected.unowned.is_empty() {
+        let list = listed(&collected.unowned);
+        return Err(format!(
+            "changed path(s) outside what fast scope covers on a Node project: {list}; {REMEDY}"
+        ));
+    }
+    if !collected.manifests.is_empty() {
+        let list = listed(&collected.manifests);
+        return Err(format!(
+            "changed package manifest or lockfile(s) that can change which tests run or what they load, which fast scope cannot judge: {list}; {REMEDY}"
+        ));
+    }
+    if !collected.configs.is_empty() {
+        let list = listed(&collected.configs);
+        return Err(format!(
+            "changed Vitest or Vite configuration file(s) that change how every test runs, which fast scope cannot judge: {list}; {REMEDY}"
+        ));
+    }
+    let special: BTreeSet<String> = collected
+        .code
+        .iter()
+        .chain(collected.renamed_away.iter())
+        .filter(|path| !is_safe_path(path.as_str()))
+        .cloned()
+        .collect();
+    if !special.is_empty() {
+        let list = listed(&special);
+        return Err(format!(
+            "changed Node path(s) contain characters that node or the command line may treat specially: {list}; {REMEDY}"
+        ));
+    }
+    let nested: BTreeSet<String> = collected
+        .code
+        .iter()
+        .chain(collected.renamed_away.iter())
+        .filter(|path| in_nested_package(&root, directory_of(path.as_str())))
+        .cloned()
+        .collect();
+    if !nested.is_empty() {
+        let list = listed(&nested);
+        return Err(format!(
+            "changed Node file(s) in or below a folder that has its own package.json entry (a nested package; a symbolic link or an entry that cannot be inspected counts too), which fast scope does not plan: {list}; {REMEDY}"
+        ));
+    }
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    for path in &collected.code {
+        if is_regular_file_within(&root, path.as_str()) {
+            selected.insert(path.clone());
+        } else if !(absent_on_disk(&root, path.as_str())
+            && is_default_test_name(file_name(path.as_str())))
+        {
+            missing.insert(path.clone());
+        }
+    }
+    for path in &collected.renamed_away {
+        if !(absent_on_disk(&root, path.as_str()) && is_default_test_name(file_name(path.as_str())))
+        {
+            missing.insert(path.clone());
+        }
+    }
+    if !missing.is_empty() {
+        let list = listed(&missing);
+        return Err(format!(
+            "changed Node file(s) that are deleted, renamed away or not regular files, so Vitest cannot find the tests that import them: {list}; {REMEDY}"
+        ));
+    }
+    if selected.len() > MAX_RUNNER_FILES {
+        return Err(format!(
+            "too many changed files for one Vitest run each ({} files, limit {MAX_RUNNER_FILES}); {REMEDY}",
+            selected.len()
+        ));
+    }
+    if selected.is_empty() {
+        return Err(format!(
+            "no Node source or test file to run among the changed paths; {REMEDY}"
+        ));
+    }
+    if !host_windows {
+        return Err(format!(
+            "fast scope plans Vitest only on a Windows host, the only host where it was observed; {REMEDY}"
+        ));
+    }
+    let mut steps = Vec::with_capacity(selected.len());
+    for (index, file) in selected.iter().enumerate() {
+        let ordinal = index + 1;
+        let mut step = VerificationStep {
+            command: vitest_command(file, release, ordinal),
+            timeout_secs: VITEST_STEP_TIMEOUT_SECS,
+            description: format!("vitest related {file}"),
+            shell: false,
+            budget_source: None,
+        };
+        crate::verify::runner::stamp_auto_budget(&mut step, None);
+        steps.push(step);
+    }
+    Ok(steps)
 }

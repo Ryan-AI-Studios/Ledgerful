@@ -11851,9 +11851,9 @@ fn node_fast_pin_shared_infrastructure_path_runs_full_plan() {
 
 const NODE_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
-const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, so fast scope cannot tell which test files cover a change";
+const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change";
 
-const NODE_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test` run would skip";
+const NODE_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip";
 
 const NODE_BAD_MANIFEST: &str = "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change";
 
@@ -12140,7 +12140,7 @@ fn node_fast_project_level_refusals_table() {
         "{\"scripts\":{\"lint\":\"x\"}}\n",
         r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
         r#"{"scripts":{"test":"jest"}}"#,
-        r#"{"scripts":{"test":"vitest run"}}"#,
+        r#"{"scripts":{"test":"vitest run --coverage"}}"#,
         r#"{"scripts":{"test":"mocha"}}"#,
         r#"{"scripts":{"test":"node --test test/"}}"#,
         r#"{"scripts":{"test":"node --test --experimental-test-coverage"}}"#,
@@ -14664,4 +14664,138 @@ fn vitest_fast_settings_file_decline_table() {
             .expect_err("mention beats special path");
         assert_eq!(error, vt9("vitest.config.ts"));
     }
+}
+
+#[test]
+fn vitest_planned_commands_are_always_recognised_by_the_report_step() {
+    use crate::verify::runner_evidence::{EvidenceSource, RunnerRecognition, recognise};
+    let drift_spellings = [
+        "./node_modules/vitest/vitest.mjs",
+        "node_modules\\vitest\\vitest.mjs",
+        "NODE_MODULES/vitest/vitest.mjs",
+        "node_modules/vitest/./vitest.mjs",
+        "/abs/node_modules/vitest/vitest.mjs",
+        "node_modules/vitest/vitest.mjs ",
+        "node_modules/vitest/dist/vitest.mjs",
+        "vitest.mjs",
+    ];
+    for version in ["5.1.2", "4.1.12"] {
+        let (_tmp, root) = vitest_fixture(
+            VITEST_PKG_RUN,
+            version,
+            &["src/a.js", "src/b.ts", "src/c.js", "src/d.js"],
+        );
+        let changes = vec![
+            node_change("src/a.js"),
+            node_change("src/b.ts"),
+            node_change("src/c.js"),
+            node_change("src/d.js"),
+        ];
+        let steps =
+            vitest_steps(&root, changes, true).unwrap_or_else(|error| panic!("{version}: {error}"));
+        assert_eq!(steps.len(), 4, "{version}: {steps:?}");
+        for (index, step) in steps.iter().enumerate() {
+            let prepared = crate::verify::runner::prepare_rule_step(
+                step,
+                false,
+                &crate::platform::process_policy::ProcessPolicy::default(),
+            )
+            .expect("prepare_rule_step accepts the planned command");
+            match recognise(&prepared.args) {
+                RunnerRecognition::Runner(found) => {
+                    assert_eq!(found.expected_version, version, "{version}");
+                    assert!(
+                        matches!(
+                            found.source,
+                            EvidenceSource::ReportFile {
+                                stem: "vitest",
+                                ordinal,
+                            } if ordinal == (index + 1) as u32
+                        ),
+                        "{version}: {:?}",
+                        found.source
+                    );
+                }
+                other => panic!("{version}: expected Runner, got {other:?}"),
+            }
+            for spelling in drift_spellings {
+                let mut drifted = prepared.args.clone();
+                drifted[0] = spelling.to_string();
+                match recognise(&drifted) {
+                    RunnerRecognition::Malformed(_) => {}
+                    other => panic!("{version} {spelling}: expected Malformed, got {other:?}"),
+                }
+            }
+            let mut unrelated = prepared.args.clone();
+            unrelated[0] = "node_modules/jest/bin/jest.js".to_string();
+            assert!(
+                matches!(recognise(&unrelated), RunnerRecognition::Unrelated),
+                "{version}: jest entry must be Unrelated"
+            );
+        }
+    }
+}
+
+#[test]
+fn vitest_lookup_names_follow_the_config_name_rule_and_the_search_dirs() {
+    use crate::verify::runner_evidence::{
+        MAX_SETTINGS_BYTES, VITEST_LOOKUP_NAMES, VITEST_RELEASES, settings_search_chains,
+    };
+    let expected_names = [
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vitest.config.cts",
+        "vitest.config.js",
+        "vitest.config.mjs",
+        "vitest.config.cjs",
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.cts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vite.config.cjs",
+    ];
+    assert_eq!(VITEST_LOOKUP_NAMES, expected_names);
+    for name in expected_names {
+        assert!(
+            super::node::is_vitest_config_name(name),
+            "{name} must satisfy the config name rule"
+        );
+    }
+    assert_eq!(VITEST_RELEASES.len(), 2);
+    let four = &VITEST_RELEASES[0];
+    assert_eq!(four.version, "4.1.12");
+    assert!(four.settings_walk_up);
+    assert!(four.extra_flags.is_empty());
+    let five = &VITEST_RELEASES[1];
+    assert_eq!(five.version, "5.1.2");
+    assert!(!five.settings_walk_up);
+    assert_eq!(five.extra_flags, &["--fsModuleCache=false"][..]);
+    assert_eq!(MAX_SETTINGS_BYTES, 1_048_576);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let other_launch = root.join("sub");
+    assert_eq!(
+        settings_search_chains(root, &other_launch, false),
+        vec![vec![root.to_path_buf()]]
+    );
+    let root_chain: Vec<PathBuf> = root.ancestors().map(Path::to_path_buf).collect();
+    let chains = settings_search_chains(root, root, true);
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].first().map(PathBuf::as_path), Some(root));
+    assert_eq!(chains[0], root_chain);
+    assert!(
+        chains[0].last().is_some_and(|last| last.parent().is_none()),
+        "{chains:?}"
+    );
+    let separate = tempfile::tempdir().expect("separate tempdir");
+    let launch = separate.path();
+    assert_ne!(launch, root);
+    let chains = settings_search_chains(root, launch, true);
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0], root_chain);
+    let launch_chain: Vec<PathBuf> = launch.ancestors().map(Path::to_path_buf).collect();
+    assert_eq!(chains[1], launch_chain);
+    let relative = Path::new("relative/folder");
+    assert_eq!(settings_search_chains(root, relative, true).len(), 1);
 }
