@@ -63,9 +63,7 @@ pub(crate) fn query_scoped_test_files(
         };
         let rows = scoped_test_file_rows(conn, fid)?;
         for (file_path, symbol_name) in rows {
-            if let Some(stem) = mapping_row_stem(&file_path, symbol_name) {
-                test_files.insert(stem);
-            }
+            test_files.extend(mapping_row_names(&file_path, symbol_name));
         }
     }
 
@@ -76,12 +74,13 @@ pub(crate) fn query_scoped_test_files(
     }
 }
 
-fn mapping_row_stem(path: &str, symbol_name: Option<String>) -> Option<String> {
-    if crate::index::test_mapping::is_test_path(path) {
-        test_file_to_nextest_stem(path)
-    } else {
-        symbol_name.filter(|name| !name.is_empty())
-    }
+pub(super) fn mapping_row_names(path: &str, symbol_name: Option<String>) -> Vec<String> {
+    let is_test_file = crate::index::test_mapping::is_test_path(path);
+    let stem = is_test_file.then(|| test_file_to_nextest_stem(path));
+    let symbol = symbol_name
+        .filter(|name| !name.is_empty())
+        .filter(|_| !is_test_file || !module_follows_file(path, None));
+    stem.flatten().into_iter().chain(symbol).collect()
 }
 
 /// `(file_path, test symbol_name)`. Falls back to path-only when hermetic
@@ -143,11 +142,16 @@ pub(crate) fn test_file_to_nextest_stem(path: &str) -> Option<String> {
         "mod" => folders.pop().unwrap_or(stem),
         _ => stem,
     };
-    // `tests/` is the root of an integration test program, not a module.
+    // `src/`, and outside it `tests/` and the folder of a test program below
+    // it, are roots and not modules.
+    let roots = match folders.iter().rposition(|folder| *folder == "tests") {
+        Some(tests) if !in_src => tests + 2,
+        _ => 0,
+    };
     let parent = folders
         .last()
         .copied()
-        .filter(|folder| *folder != "src" && (in_src || *folder != "tests"));
+        .filter(|folder| *folder != "src" && folders.len() > roots);
     let base = module
         .strip_suffix("_tests")
         .or_else(|| module.strip_suffix("_test"))
@@ -166,34 +170,163 @@ fn changed_test_stems(packet: &ImpactPacket, repo_root: &Path) -> Vec<String> {
     packet
         .changes
         .iter()
-        .filter_map(|change| changed_test_stem(&change.path, repo_root))
+        .flat_map(|change| changed_test_names(&change.path, repo_root))
         .collect()
 }
 
-fn changed_test_stem(path: &Path, repo_root: &Path) -> Option<String> {
-    let name = path.to_str()?;
-    if !name.ends_with(".rs") || !crate::index::test_mapping::is_test_path(name) {
-        return None;
-    }
-    let content = std::fs::read_to_string(repo_root.join(path)).ok()?;
-    content
-        .lines()
-        .any(is_test_attribute)
-        .then(|| test_file_to_nextest_stem(name))
-        .flatten()
+/// A changed file, or a renamed file under its old name, that is no test file.
+fn is_product_change(change: &crate::impact::packet::ChangedFile) -> bool {
+    std::iter::once(&change.path)
+        .chain(&change.old_path)
+        .any(|path| !crate::index::test_mapping::is_test_path(&path.to_string_lossy()))
 }
 
-/// `#[test]`, `#[tokio::test(...)]`, `#[rstest]`. Tests that another macro
-/// writes are not seen; such a file is then handled as before.
-fn is_test_attribute(line: &str) -> bool {
-    let Some(attribute) = line.trim_start().strip_prefix("#[") else {
+/// Empty when the file holds no tests, none that can be read, or none that the
+/// scoped command would run.
+fn changed_test_names(path: &Path, repo_root: &Path) -> Vec<String> {
+    let Some(name) = path.to_str() else {
+        return Vec::new();
+    };
+    if !name.ends_with(".rs") || !crate::index::test_mapping::is_test_path(name) {
+        return Vec::new();
+    }
+    let Ok(content) = std::fs::read_to_string(repo_root.join(path)) else {
+        return Vec::new();
+    };
+    let functions = embedded::test_function_names(&content, name);
+    let runnable: Vec<String> = match default_filter(repo_root) {
+        DefaultFilter::None => functions,
+        DefaultFilter::ExcludesSuffix(suffix) => functions
+            .into_iter()
+            .filter(|function| !function.ends_with(&suffix))
+            .collect(),
+        DefaultFilter::Unknown => Vec::new(),
+    };
+    if runnable.is_empty() || !module_follows_file(name, Some(repo_root)) {
+        return runnable;
+    }
+    test_file_to_nextest_stem(name).into_iter().collect()
+}
+
+/// What the `default-filter` of nextest leaves out. nextest applies it on top
+/// of the filter of the scoped command.
+#[derive(Debug, PartialEq, Eq)]
+enum DefaultFilter {
+    None,
+    /// `not (test(/__slow$/))`
+    ExcludesSuffix(String),
+    /// Any other filter. Nothing can be said about a single test.
+    Unknown,
+}
+
+fn default_filter(repo_root: &Path) -> DefaultFilter {
+    match std::fs::read_to_string(repo_root.join(".config/nextest.toml")) {
+        Ok(config) => parse_default_filter(&config),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DefaultFilter::None,
+        Err(_) => DefaultFilter::Unknown,
+    }
+}
+
+fn parse_default_filter(config: &str) -> DefaultFilter {
+    let Ok(config) = toml::from_str::<toml::Value>(config) else {
+        return DefaultFilter::Unknown;
+    };
+    let Some(profile) = config.get("profile").and_then(|p| p.get("default")) else {
+        return DefaultFilter::None;
+    };
+    let overridden = profile
+        .get("overrides")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|overrides| overrides.iter().any(|o| o.get("default-filter").is_some()));
+    if overridden {
+        return DefaultFilter::Unknown;
+    }
+    let Some(filter) = profile.get("default-filter") else {
+        return DefaultFilter::None;
+    };
+    let compact: String = filter
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let suffix = compact
+        .strip_prefix("not(test(/")
+        .and_then(|rest| rest.strip_suffix("$/))"))
+        .or_else(|| {
+            compact
+                .strip_prefix("nottest(/")
+                .and_then(|rest| rest.strip_suffix("$/)"))
+        })
+        .filter(|suffix| !suffix.is_empty())
+        .filter(|suffix| {
+            suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    match suffix {
+        Some(suffix) => DefaultFilter::ExcludesSuffix(suffix.to_string()),
+        None => DefaultFilter::Unknown,
+    }
+}
+
+/// Changed Rust test files whose tests the scoped command is not known to run,
+/// because they are ignored or outside the nextest `default-filter`.
+fn changed_tests_not_run(packet: &ImpactPacket, repo_root: &Path) -> Vec<String> {
+    packet
+        .changes
+        .iter()
+        .filter(|change| changed_test_names(&change.path, repo_root).is_empty())
+        .filter_map(|change| change.path.to_str())
+        .filter(|path| path.ends_with(".rs") && crate::index::test_mapping::is_test_path(path))
+        .filter(|path| {
+            std::fs::read_to_string(repo_root.join(path))
+                .is_ok_and(|content| embedded::has_test_functions(&content, path))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// False when the module of a Rust test file cannot be told from its path: the
+/// file can be a test program of its own (`tests/api.rs`), whose name is not
+/// part of the test path, or be loaded under another name (`#[path]`, usual for
+/// `state_tests.rs`). Then only the names of its functions select its tests.
+fn module_follows_file(path: &str, repo_root: Option<&Path>) -> bool {
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let Some((file, folders)) = parts.split_last() else {
         return false;
     };
-    let path = attribute
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
-        .next()
-        .unwrap_or_default();
-    matches!(path.rsplit("::").next(), Some("test" | "rstest"))
+    if folders.contains(&"src") {
+        // A crate can stand below a folder called `src`.
+        let below_crate = repo_root.is_some_and(|root| {
+            folders
+                .iter()
+                .enumerate()
+                .filter(|(_, folder)| **folder == "tests")
+                .any(|(at, _)| {
+                    root.join(folders[..at].join("/"))
+                        .join("Cargo.toml")
+                        .is_file()
+                })
+        });
+        return !below_crate && !file.ends_with("_tests.rs") && !file.ends_with("_test.rs");
+    }
+    // `tests/api.rs` and `tests/api/main.rs` are programs for Cargo.
+    let Some(tests) = folders.iter().rposition(|folder| *folder == "tests") else {
+        return false;
+    };
+    if tests + 1 == folders.len() || matches!(*file, "main.rs" | "tests.rs" | "test.rs") {
+        return false;
+    }
+    // Another file below `tests/` is a module when a `main.rs` stands above it.
+    repo_root.is_none_or(|root| {
+        (tests + 2..=folders.len()).any(|end| {
+            root.join(folders[..end].join("/"))
+                .join("main.rs")
+                .is_file()
+        })
+    })
 }
 
 /// Build a scoped nextest command using filterset predicates for the given
@@ -851,6 +984,10 @@ fn decide_fast_mapping<E>(
         source_packet
             .changes
             .retain(|change| embedded::is_source_path(&change.path));
+        // A link of a changed test file says nothing about changed product code.
+        if source_packet.changes.iter().any(is_product_change) {
+            source_packet.changes.retain(is_product_change);
+        }
         if lookup(&source_packet)?.is_none() {
             return Ok(Some(FastMappingDecision(MappingOutcome::NoMapping {
                 trigger: "test_mapping has no mappings for changed source independently of embedded includers",
@@ -922,7 +1059,11 @@ pub(crate) fn build_fast_mapping_plan(
             .changes
             .iter()
             .filter(|change| embedded::is_source_path(&change.path))
-            .all(|change| changed_test_stem(&change.path, repo_root).is_some());
+            .all(|change| {
+                !is_product_change(change)
+                    && !changed_test_names(&change.path, repo_root).is_empty()
+            });
+    let not_run = changed_tests_not_run(packet, repo_root);
     let outcome = match decision.0 {
         MappingOutcome::NoMapping { emb, .. }
             if only_tests_changed && emb.needs_mapping.is_empty() =>
@@ -931,7 +1072,14 @@ pub(crate) fn build_fast_mapping_plan(
             MappingOutcome::Scoped { stems, emb }
         }
         MappingOutcome::NoMapping { trigger, .. } => {
-            MappingOutcome::CannotScope(trigger.to_string())
+            MappingOutcome::CannotScope(if not_run.is_empty() {
+                trigger.to_string()
+            } else {
+                format!(
+                    "{trigger}; the quick check cannot run the changed tests in {}",
+                    not_run.join(", ")
+                )
+            })
         }
         other => other,
     };
@@ -942,7 +1090,17 @@ pub(crate) fn build_fast_mapping_plan(
             stems.sort();
             stems.dedup();
             let inject = union_cheap_inject_stems(packet, profile, repo_root, &mut stems);
-            build_fast_scoped_plan(packet, &stems, inject, config.suite_timeout_secs, &emb)
+            let mut plan =
+                build_fast_scoped_plan(packet, &stems, inject, config.suite_timeout_secs, &emb);
+            if !not_run.is_empty()
+                && let Some(step) = plan.steps.last_mut()
+            {
+                step.description.push_str(&format!(
+                    "; changed tests NOT run (ignored or outside the nextest default filter): {}",
+                    not_run.join(", ")
+                ));
+            }
+            plan
         }
         MappingOutcome::CannotScope(trigger) => mapping_cannot_scope_outcome(
             &trigger,

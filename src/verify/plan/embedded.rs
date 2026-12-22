@@ -157,6 +157,8 @@ fn is_test_file_path(rel: &str) -> bool {
 struct TestLayout {
     /// `(name, body_start, body_end)` for every `#[test]`-like fn.
     fns: Vec<(String, usize, usize)>,
+    /// Names of the test functions with an `#[ignore]` attribute.
+    ignored: BTreeSet<String>,
     /// `(start, end, is_mod)` for every `#[cfg(test)]` item.
     cfg_items: Vec<(usize, usize, bool)>,
 }
@@ -246,6 +248,7 @@ fn analyze_tests(src: &str, rel: &str) -> Result<TestLayout, String> {
         }
         let mut is_test = false;
         let mut is_cfg_test = false;
+        let mut is_ignored = false;
         let mut group_end = i;
         while let Some(close) = end_of_bracket(src, j, rel)? {
             let compact: String = src[j + 1..close]
@@ -254,6 +257,9 @@ fn analyze_tests(src: &str, rel: &str) -> Result<TestLayout, String> {
                 .collect();
             if attr_is_test(&compact) {
                 is_test = true;
+            }
+            if compact == "ignore" || compact.starts_with("ignore=") {
+                is_ignored = true;
             }
             if compact == "cfg(test)" {
                 is_cfg_test = true;
@@ -288,6 +294,9 @@ fn analyze_tests(src: &str, rel: &str) -> Result<TestLayout, String> {
                 && let Some(name) = words.get(pos + 1)
             {
                 layout.fns.push(((*name).to_string(), item_start, end));
+                if is_ignored {
+                    layout.ignored.insert((*name).to_string());
+                }
             }
             if is_cfg_test {
                 layout.cfg_items.push((item_start, end, is_mod));
@@ -310,6 +319,23 @@ fn names_in(layout: &TestLayout, lo: usize, hi: usize) -> Vec<String> {
 
 fn all_names(layout: &TestLayout) -> Vec<String> {
     names_in(layout, 0, usize::MAX)
+}
+
+/// The test functions of a Rust source that are not ignored, in name order.
+/// Empty when the source cannot be read reliably.
+pub(crate) fn test_function_names(src: &str, rel: &str) -> Vec<String> {
+    analyze_tests(src, rel)
+        .map(|layout| {
+            let mut names = all_names(&layout);
+            names.retain(|name| !layout.ignored.contains(name));
+            names
+        })
+        .unwrap_or_default()
+}
+
+/// True as well when the source cannot be read reliably.
+pub(crate) fn has_test_functions(src: &str, rel: &str) -> bool {
+    !analyze_tests(src, rel).is_ok_and(|layout| layout.fns.is_empty())
 }
 
 fn tests_or_none(names: Vec<String>) -> Resolution {

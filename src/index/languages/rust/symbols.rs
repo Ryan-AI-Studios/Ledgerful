@@ -182,14 +182,14 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                                             // is not double-counted.
                                             derived.extend(parse_derive_traits(attr_text));
                                         }
-                                        // Persist #[test] / #[tokio::test] / #[rstest]
+                                        // Persist #[test] / #[tokio::test] / #[rstest] / #[test_case]
                                         // on Function metadata (path before `(`).
                                         // Copied locally — do not import entrypoint.
                                         if node.kind() == "function_item" {
                                             let attr_path = extract_rust_attr_path(attr_text);
                                             if matches!(
-                                                attr_path.as_str(),
-                                                "test" | "tokio::test" | "rstest"
+                                                attr_path.rsplit("::").next(),
+                                                Some("test" | "rstest" | "test_case")
                                             ) {
                                                 metadata
                                                     .insert("test".to_string(), "true".to_string());

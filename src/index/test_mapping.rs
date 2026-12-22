@@ -39,8 +39,12 @@ struct IndexedFunction {
 
 impl IndexedFunction {
     fn is_test(&self) -> bool {
-        is_test_function(&self.name, &self.path, self.language.as_deref())
-            || metadata_marks_test(self.metadata.as_deref())
+        is_test_function(&self.name, &self.path, self.language.as_deref()) || self.is_marked_test()
+    }
+
+    /// The parser saw a test attribute on it.
+    fn is_marked_test(&self) -> bool {
+        metadata_marks_test(self.metadata.as_deref())
     }
 }
 
@@ -97,8 +101,17 @@ impl<'a> TestMapper<'a> {
 
         drop(test_stmt);
 
-        let test_functions: Vec<&IndexedFunction> =
-            all_function_rows.iter().filter(|f| f.is_test()).collect();
+        // In a file with marked tests, the other functions are helpers.
+        let files_with_marked_tests: std::collections::HashSet<i64> = all_function_rows
+            .iter()
+            .filter(|f| f.is_marked_test())
+            .map(|f| f.file_id)
+            .collect();
+        let test_functions: Vec<&IndexedFunction> = all_function_rows
+            .iter()
+            .filter(|f| f.is_test())
+            .filter(|f| f.is_marked_test() || !files_with_marked_tests.contains(&f.file_id))
+            .collect();
 
         let mut functions_by_file: HashMap<i64, Vec<&IndexedFunction>> = HashMap::new();
         for f in &all_function_rows {
@@ -280,7 +293,10 @@ impl<'a> TestMapper<'a> {
 
     /// Link a unit-test file to the module it belongs to, such as
     /// `plan/tests.rs` to `plan/mod.rs`. Such a file usually names nothing it
-    /// tests (`use super::*`). One row for each pair of files.
+    /// tests (`use super::*`). A file without marked tests proves nothing and
+    /// is not linked. One row for each pair of files is enough where the file
+    /// name gives the module; `state_tests.rs` can be loaded under any name, so
+    /// each of its tests gets a row.
     fn link_test_modules(
         &self,
         test_functions: &[&IndexedFunction],
@@ -299,18 +315,25 @@ impl<'a> TestMapper<'a> {
                 .into_diagnostic()?;
             for row in rows {
                 let (id, path) = row.into_diagnostic()?;
-                files.insert(path.replace('\\', "/"), id);
+                let path = path.replace('\\', "/");
+                if module_path(&path).is_some() && !is_test_path(&path) {
+                    files.insert(path, id);
+                }
             }
         }
         let mut linked = std::collections::HashSet::new();
-        for test in test_functions {
-            if !linked.insert(test.file_id) {
+        for test in test_functions.iter().filter(|test| test.is_marked_test()) {
+            let path = test.path.replace('\\', "/");
+            if module_path(&path).is_none() {
                 continue;
             }
-            let path = test.path.replace('\\', "/");
+            let one_row = !path.ends_with("_tests.rs") && !path.ends_with("_test.rs");
+            if one_row && !linked.insert(test.file_id) {
+                continue;
+            }
             for (tested, tested_file_id) in files
                 .iter()
-                .filter(|(file, _)| !is_test_path(file) && is_module_of_test_file(file, &path))
+                .filter(|(file, _)| is_module_of_test_file(file, &path))
             {
                 batch.push(TestMappingRow {
                     test_symbol_id: Some(test.id),
@@ -517,6 +540,7 @@ fn is_module_of_test_file(file: &str, test_file: &str) -> bool {
             || (!name.is_empty()
                 && module
                     .strip_prefix(parent)
+                    .filter(|rest| rest.starts_with('/'))
                     .is_some_and(|rest| rest.ends_with(&format!("/{name}"))));
     }
     test.strip_suffix("_tests")
@@ -869,6 +893,7 @@ end_of_record
             ("src/plan/scoped.rs", "src/plan/tests.rs", false),
             ("src/planner.rs", "src/plan/tests.rs", false),
             ("src/other/mocha.rs", "src/plan/tests/mocha.rs", false),
+            ("src/planner/mocha.rs", "src/plan/tests/mocha.rs", false),
             ("src/plan/node/xmocha.rs", "src/plan/tests/mocha.rs", false),
             ("src/lib.rs", "crates/x/src/tests.rs", false),
             ("src/scan.rs", "tests/integration/scan.rs", false),
@@ -890,8 +915,13 @@ end_of_record
         let other = insert_file(conn, "src/other.rs");
         insert_fn(conn, module, "decide", None);
         insert_fn(conn, other, "run", None);
-        let first = insert_fn(conn, tests, "checks_one", None);
-        insert_fn(conn, tests, "checks_two", None);
+        let marked = Some(r#"{"test":"true"}"#);
+        insert_fn(conn, tests, "a_helper", None);
+        let first = insert_fn(conn, tests, "checks_one", marked);
+        insert_fn(conn, tests, "checks_two", marked);
+        // A file of helpers proves nothing about its module.
+        let helpers = insert_file(conn, "src/other/tests/helper.rs");
+        insert_fn(conn, helpers, "fixture", None);
 
         let stats = extract_mapper(&storage);
         assert_eq!(stats.total_mappings, 1);
@@ -905,6 +935,27 @@ end_of_record
             )
             .unwrap();
         assert_eq!(row, (first, tests, None, module));
+    }
+
+    #[test]
+    fn a_test_file_loaded_under_any_name_links_each_of_its_tests() {
+        let storage = mapper_storage();
+        let conn = storage.get_connection();
+        let module = insert_file(conn, "src/state.rs");
+        insert_fn(conn, module, "read", None);
+        let tests = insert_file(conn, "src/state_tests.rs");
+        insert_fn(conn, tests, "a_helper", None);
+        for name in ["checks_one", "checks_two"] {
+            insert_fn(conn, tests, name, Some(r#"{"test":"true"}"#));
+        }
+        assert_eq!(extract_mapper(&storage).total_mappings, 2);
+        // Once more: the rows are replaced, not added.
+        assert_eq!(extract_mapper(&storage).total_mappings, 2);
+        let rows: i64 = storage
+            .get_connection()
+            .query_row("SELECT COUNT(*) FROM test_mapping", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
     }
 
     fn mapper_storage() -> crate::state::storage::StorageManager {
