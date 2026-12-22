@@ -2830,7 +2830,7 @@ fn cli_verify_node_live_zero_step_cases() {
 
 const NODE_CLI_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
-const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run` or `vitest`, so fast scope cannot tell which test files cover a change";
+const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest` or `mocha`, so fast scope cannot tell which test files cover a change";
 
 #[test]
 fn cli_verify_node_fast_sibling_test_dry_run_plans_node_test() {
@@ -3907,7 +3907,7 @@ const NODE_FILES: &[(&str, &str)] = &[
     ("src/a.test.js", "// x\n"),
 ];
 
-const NODE_CLI_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run` or `vitest` run would skip";
+const NODE_CLI_LIFECYCLE: &str = "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `node --test`, `vitest run`, `vitest` or `mocha` run would skip";
 
 /// A committed Node fixture whose `src/a.js` is modified (and `README.md` too
 /// when `with_readme`), plus a directory holding a succeeding `node` interceptor.
@@ -6043,7 +6043,7 @@ fn cli_verify_vitest_report_probe_stops_when_no_test_ran_table() {
         "unaccounted",
         &out,
         &[
-            "Could not verify: Vitest's test report contradicts itself: its totals and its list of tests differ. The step cannot be counted as a pass.",
+            "Could not verify: Vitest's test report contradicts itself: its totals, counts and lists of files and tests differ. The step cannot be counted as a pass.",
         ],
     );
     let out = run_row(Some(&positive), Some(&good), &["--json"]);
@@ -6086,6 +6086,10 @@ fn cli_verify_vitest_report_probe_stops_when_no_test_ran_table() {
     assert_eq!(oversize.len(), 4097);
     let bad_rows = [
         ("receipt_empty", String::new()),
+        (
+            "positional",
+            "[1,\"TOKEN\",\"5.1.2\",false,false,false,false]".to_string(),
+        ),
         ("receipt_not_json", "{ not json".to_string()),
         (
             "receipt_unknown_field",
@@ -6968,4 +6972,575 @@ fn cli_verify_vitest_report_probe_failed_step_cleanup_is_scoped_and_revalidated(
             report
         );
     }
+}
+
+// ---- 0702: pin today's behaviour before Mocha support ----
+
+#[test]
+fn cli_verify_mocha_pin_explicit_and_full_plans() {
+    let package = "{\"name\":\"fx\",\"scripts\":{\"test\":\"mocha\",\"lint\":\"x\",\"test:ci\":\"x\",\"build\":\"x\"}}\n";
+
+    let repo = wording_repo(&[
+        ("package.json", package),
+        ("src/a.js", "// x\n"),
+        ("test/a.test.js", "// x\n"),
+    ]);
+    let root = repo.path();
+    let _ = spawn_verify(root, &["init"], None);
+    fs::create_dir_all(root.join(".ledgerful")).unwrap();
+    fs::write(
+        root.join(".ledgerful/config.toml"),
+        "[verify]\nmode = \"explicit\"\n\n[[verify.steps]]\ndescription = \"configured\"\ncommand = \"git --version\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/a.js"), "// y\n").unwrap();
+
+    let out = spawn_verify(
+        root,
+        &["verify", "--scope", "fast", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(steps[0]["command"], "git --version", "{value}");
+    for step in steps {
+        let command = step["command"].as_str().unwrap_or("");
+        assert!(!command.contains("mocha"), "{value}");
+    }
+
+    let repo = wording_repo(&[
+        ("package.json", package),
+        ("src/a.js", "// x\n"),
+        ("test/a.test.js", "// x\n"),
+    ]);
+    let out = spawn_verify(
+        repo.path(),
+        &["verify", "--scope", "full", "--dry-run", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    let commands: Vec<&str> = value["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .map(|step| step["command"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            "git diff --cached --check",
+            "git diff --check",
+            "npm run build",
+            "npm run lint",
+            "npm run test:ci",
+        ],
+        "{value}"
+    );
+    for command in &commands {
+        assert!(!command.contains("mocha"), "{value}");
+    }
+}
+
+// ---- 0702: Mocha command-line tests ----
+
+const MOCHA_CLI_PACKAGE: &str = "{\"name\":\"fx\",\"scripts\":{\"test\":\"mocha\"}}\n";
+const MOCHA_CLI_ARGS: &str = "node_modules/mocha/bin/mocha.js --forbid-only --fail-zero --no-watch --no-dry-run --no-delay --no-invert --reporter=min test/a.test.js";
+const MOCHA_CLI_CLEAR: &str = "\u{1b}[2J\u{1b}[1;3H";
+
+fn mocha_cli_repo(extra: &[(&str, &str)]) -> tempfile::TempDir {
+    let mut files = vec![
+        ("package.json", MOCHA_CLI_PACKAGE),
+        (
+            "node_modules/mocha/package.json",
+            "{\"name\":\"mocha\",\"version\":\"12.0.3\"}\n",
+        ),
+        (
+            "node_modules/mocha/bin/mocha.js",
+            "throw new Error(\"the real Mocha must not run\");\n",
+        ),
+        ("src/a.js", "// x\n"),
+        ("test/a.test.js", "// x\n"),
+        ("README.md", "# fx\n"),
+    ];
+    files.extend_from_slice(extra);
+    wording_repo(&files)
+}
+
+/// `spawn_verify` with `MOCHA_OPTIONS` set to `options`, or absent.
+fn mocha_spawn(root: &Path, args: &[&str], shim: Option<&Path>, options: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ledgerful"));
+    cmd.args(args)
+        .current_dir(root)
+        .env("LEDGERFUL_NON_INTERACTIVE", "1")
+        .env_remove("LEDGERFUL_STATE_DIR")
+        .env_remove("MOCHA_OPTIONS");
+    if let Some(options) = options {
+        cmd.env("MOCHA_OPTIONS", options);
+    }
+    if let Some(shim) = shim {
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        cmd.env("PATH", format!("{}{sep}{inherited}", shim.display()));
+        cmd.env("ASSURANCE_SHIM_LOG", shim.join("cargo-invocations.log"));
+    }
+    cmd.output().expect("spawn ledgerful")
+}
+
+/// A stand-in named `node`: it logs its arguments, prints the bytes of
+/// `stdout.txt` and `stderr.txt` beside itself, then exits with `exit-code.txt`,
+/// or hangs with a child that keeps writing `beats.txt`.
+fn write_mocha_shim(bin_dir: &Path) {
+    let shim_rs = bin_dir.join("node_shim.rs");
+    fs::write(
+        &shim_rs,
+        r#"use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::Duration;
+fn append(path: &std::path::Path, text: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(text.as_bytes());
+    }
+}
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let exe = env::current_exe().expect("own path");
+    let dir = exe.parent().expect("own folder").to_path_buf();
+    if args == ["heartbeat-child"] {
+        for _ in 0..600 {
+            append(&dir.join("beats.txt"), ".");
+            sleep(Duration::from_millis(100));
+        }
+        return;
+    }
+    if let Some(log) = env::var_os("ASSURANCE_SHIM_LOG") {
+        append(std::path::Path::new(&log), &format!("{}\n", args.join(" ")));
+    }
+    let out = fs::read(dir.join("stdout.txt")).unwrap_or_default();
+    let err = fs::read(dir.join("stderr.txt")).unwrap_or_default();
+    let _ = std::io::stdout().write_all(&out);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().write_all(&err);
+    if dir.join("heartbeat.txt").exists() {
+        let _child = Command::new(&exe)
+            .arg("heartbeat-child")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("heartbeat child");
+        sleep(Duration::from_secs(60));
+    }
+    let code = fs::read_to_string(dir.join("exit-code.txt"))
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    std::process::exit(code);
+}
+"#,
+    )
+    .expect("shim source");
+    let exe = bin_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let status = Command::new("rustc")
+        .arg(&shim_rs)
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc node shim");
+    if cfg!(windows) {
+        fs::copy(&exe, bin_dir.join("node")).expect("extensionless pe");
+    }
+}
+
+/// One live run in a fresh repository with the files of `edits` changed. The
+/// stand-in must have been started once, with exactly the planned arguments.
+fn mocha_live(
+    shim: &Path,
+    label: &str,
+    edits: &[&str],
+    stdout: &str,
+    code: i32,
+    extra: &[&str],
+) -> (tempfile::TempDir, Output) {
+    let repo = mocha_cli_repo(&[]);
+    for path in edits {
+        fs::write(repo.path().join(path), "// y\n").unwrap();
+    }
+    let log = shim.join("cargo-invocations.log");
+    if log.exists() {
+        fs::remove_file(&log).unwrap();
+    }
+    fs::write(shim.join("stdout.txt"), stdout).unwrap();
+    fs::write(shim.join("exit-code.txt"), code.to_string()).unwrap();
+    let mut args = vec!["verify", "--scope", "fast"];
+    args.extend_from_slice(extra);
+    let out = mocha_spawn(repo.path(), &args, Some(shim), None);
+    let ran = fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        ran,
+        format!("{MOCHA_CLI_ARGS}\n"),
+        "{label}: the interceptor did not run as planned: stdout={:?} stderr={:?}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let reports = repo.path().join(".ledgerful/tmp/runner-reports");
+    assert!(
+        !reports.exists() || fs::read_dir(&reports).unwrap().next().is_none(),
+        "{label}: the step folder must be gone"
+    );
+    (repo, out)
+}
+
+fn assert_no_pass_claim(label: &str, combined: &str) {
+    for line in combined.lines() {
+        assert!(!line.contains("Verification passed"), "{label}: {line:?}");
+    }
+}
+
+#[test]
+fn cli_verify_mocha_plan_refusal_and_fallback_table() {
+    let dry = ["verify", "--scope", "fast", "--dry-run", "--json"];
+    let fallback = [
+        "verify",
+        "--scope",
+        "fast",
+        "--allow-full-fallback",
+        "--dry-run",
+        "--json",
+    ];
+    let repo = mocha_cli_repo(&[]);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    let out = mocha_spawn(repo.path(), &dry, None, None);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["scopeExecuted"], "fast", "{value}");
+    let steps = value["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "{value}");
+    assert_eq!(
+        steps[0]["command"],
+        format!("node {MOCHA_CLI_ARGS}"),
+        "{value}"
+    );
+
+    let refusal = |text: &str| {
+        format!(
+            "fast scope unavailable \u{2014} {text}; {NODE_CLI_REMEDY}; refusing full suite (~5-8 min)"
+        )
+    };
+    let refused = |label: &str, root: &Path, options: Option<&str>, text: &str| {
+        let out = mocha_spawn(root, &dry, None, options);
+        let value = parse_json(&out);
+        assert_eq!(value["fallbackReason"], refusal(text), "{label}: {value}");
+        assert_eq!(out.status.code(), Some(1), "{label}: {value}");
+        assert_eq!(value["refused"], true, "{label}: {value}");
+        assert!(
+            value["steps"].as_array().expect("steps array").is_empty(),
+            "{label}: {value}"
+        );
+        let out = mocha_spawn(root, &["verify", "--scope", "fast"], None, options);
+        let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+        assert_eq!(out.status.code(), Some(1), "{label}: {combined}");
+        assert_no_pass_claim(label, &combined);
+
+        let out = mocha_spawn(root, &fallback, None, options);
+        assert_eq!(out.status.code(), Some(0), "{label}: {}", stdout_text(&out));
+        let value = parse_json(&out);
+        let reason = value["fallbackReason"].as_str().unwrap_or("");
+        assert!(reason.contains(text), "{label}: {value}");
+        assert!(
+            reason.ends_with("; running full (~5-8 min)"),
+            "{label}: {value}"
+        );
+        for step in value["steps"].as_array().expect("steps array") {
+            let command = step["command"].as_str().unwrap_or("");
+            assert!(!command.contains("mocha"), "{label}: {value}");
+        }
+    };
+
+    let repo = mocha_cli_repo(&[("src/b.js", "// x\n")]);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    fs::write(repo.path().join("src/b.js"), "// y\n").unwrap();
+    refused(
+        "source without a test",
+        repo.path(),
+        None,
+        "no Mocha test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>.spec.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder or in the matching folder under test/): src/b.js",
+    );
+
+    let repo = wording_repo(&[
+        ("package.json", MOCHA_CLI_PACKAGE),
+        ("src/a.js", "// x\n"),
+        ("test/a.test.js", "// x\n"),
+    ]);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    refused(
+        "not installed",
+        repo.path(),
+        None,
+        "Mocha is not installed in node_modules at the repository root (node_modules/mocha/package.json must name mocha and give a version written MAJOR.MINOR.PATCH, and node_modules/mocha/bin/mocha.js must exist), so fast scope cannot start it (install the project's dependencies)",
+    );
+
+    let repo = mocha_cli_repo(&[(".mocharc.json", "{}\n")]);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    refused(
+        "settings",
+        repo.path(),
+        None,
+        "the project has Mocha settings (.mocharc.json), which can add test files to, drop test files from or change the result of a run, so fast scope cannot tell which test files would run",
+    );
+
+    let repo = mocha_cli_repo(&[]);
+    fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
+    refused(
+        "environment options",
+        repo.path(),
+        Some("--bail"),
+        "MOCHA_OPTIONS is set in the environment, which Mocha reads as extra options on top of the command line, so fast scope cannot tell what the run would do",
+    );
+
+    let root = dunce::canonicalize(repo.path()).unwrap();
+    let nested = root.join("src");
+    refused(
+        "nested launch",
+        &nested,
+        None,
+        &format!(
+            "ledgerful verify is running from {}, not from the repository root {root}; fast scope starts Mocha in the folder it was launched from, so it plans Mocha only when launched from the repository root (run it from {root})",
+            nested.display(),
+            root = root.display()
+        ),
+    );
+}
+
+#[test]
+fn cli_verify_mocha_outcome_table() {
+    let shim = tempdir().unwrap();
+    write_mocha_shim(shim.path());
+    let changed = "Scoped: mocha on 1 changed test file(s)";
+    for (label, edits, summary, description, ran, readme) in [
+        (
+            "three passing",
+            vec!["test/a.test.js"],
+            "  3 passing (3ms)\n",
+            changed,
+            "3 tests ran",
+            false,
+        ),
+        (
+            "one passing",
+            vec!["test/a.test.js"],
+            "  1 passing (3ms)\n",
+            changed,
+            "1 test ran",
+            false,
+        ),
+        (
+            "one passing, two pending",
+            vec!["test/a.test.js"],
+            "  1 passing (3ms)\n  2 pending\n",
+            changed,
+            "1 test ran",
+            false,
+        ),
+        (
+            "with a changed readme",
+            vec!["test/a.test.js", "README.md"],
+            "  3 passing (3ms)\n",
+            changed,
+            "3 tests ran",
+            true,
+        ),
+        (
+            "changed source",
+            vec!["src/a.js"],
+            "  3 passing (3ms)\n",
+            "Scoped: mocha on 1 file(s), 1 found by name for ...",
+            "3 tests ran",
+            false,
+        ),
+    ] {
+        let stdout = format!("LOADED test/a.test.js\n{MOCHA_CLI_CLEAR}RAN a\n\n{summary}\n");
+        let (_repo, out) = mocha_live(shim.path(), label, &edits, &stdout, 0, &[]);
+        let text = stdout_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label}: {text} {}",
+            stderr_text(&out)
+        );
+        let lines = nonempty_lines(&text);
+        let pass = format!(
+            "Verification passed: 1 check ran and succeeded ({description}); {ran}, as the runner reported; a quick check can miss affected tests."
+        );
+        let at = line_index(&lines, &pass);
+        assert!(at.is_some(), "{label}: {lines:?}");
+        assert_eq!(
+            line_index(&lines, WORDING_README_LINE),
+            if readme {
+                at.map(|index| index + 1)
+            } else {
+                None
+            },
+            "{label}: {lines:?}"
+        );
+        let count = ran.split(' ').next().unwrap_or("");
+        let phrase = format!("test cases executed: {count}, from the runner's report");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("Assurance:") && line.contains(&phrase))
+                .count(),
+            1,
+            "{label}: {lines:?}"
+        );
+    }
+
+    let pass = "\n  3 passing (3ms)\n";
+    let (_repo, out) = mocha_live(
+        shim.path(),
+        "verbose",
+        &["test/a.test.js"],
+        pass,
+        0,
+        &["--verbose"],
+    );
+    let text = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0), "verbose: {text}");
+    let expected = format!(
+        "Verification passed for: node {MOCHA_CLI_ARGS}; 3 tests ran, as the runner reported; a quick check can miss affected tests."
+    );
+    assert_eq!(
+        text.lines().filter(|line| line.contains(&expected)).count(),
+        1,
+        "verbose: {text}"
+    );
+
+    let (_repo, out) = mocha_live(
+        shim.path(),
+        "json",
+        &["test/a.test.js"],
+        pass,
+        0,
+        &["--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "json: {}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["steps"][0]["exitCode"], 0, "{value}");
+    let assurance = &value["executionAssurance"];
+    assert_eq!(assurance["testCaseCountStatus"], "unavailable", "{value}");
+    let count = assurance.get("testCasesRun").expect("the key is present");
+    assert!(count.is_null(), "{value}");
+
+    let long = format!("{}\n  3 passing (3ms)\n", "chatty line\n".repeat(120_000));
+    for (label, stdout, reason) in [
+        (
+            "pending only",
+            "\n  0 passing (1ms)\n  2 pending\n",
+            "Mocha ran no tests for this step (report: 0 passed, 0 failed, 2 skipped, 0 todo)",
+        ),
+        ("empty", "", "Mocha's test summary could not be read"),
+        (
+            "two summaries",
+            "\n  1 passing (3ms)\n\n  2 passing (3ms)\n",
+            "Mocha's test summary is ambiguous",
+        ),
+        (
+            "failing on exit 0",
+            "\n  1 passing (3ms)\n  1 failing\n",
+            "Mocha's test report lists 1 failed test(s) although Mocha exited 0",
+        ),
+        (
+            "too much output",
+            long.as_str(),
+            "Mocha's output was cut before its test summary",
+        ),
+    ] {
+        let (_repo, out) = mocha_live(shim.path(), label, &["test/a.test.js"], stdout, 0, &[]);
+        let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+        assert_eq!(out.status.code(), Some(1), "{label}: {combined}");
+        assert!(
+            combined.contains(&format!(
+                "Could not verify: {reason}. The step cannot be counted as a pass."
+            )),
+            "{label}: {combined}"
+        );
+        assert_no_pass_claim(label, &combined);
+    }
+
+    let (_repo, out) = mocha_live(
+        shim.path(),
+        "failing run",
+        &["test/a.test.js"],
+        "\n  1 passing (3ms)\n  1 failing\n\n  1) a\n",
+        1,
+        &[],
+    );
+    let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+    assert_eq!(out.status.code(), Some(1), "{combined}");
+    assert_no_pass_claim("failing run", &combined);
+    assert!(!combined.contains("Could not verify"), "{combined}");
+}
+
+#[test]
+fn cli_verify_mocha_timeout_and_exit_table() {
+    let shim = tempdir().unwrap();
+    write_mocha_shim(shim.path());
+    let pass = "\n  3 passing (3ms)\n";
+    for code in [1, 7, 124, 125, 255] {
+        let label = format!("exit {code}");
+        let (_repo, out) = mocha_live(
+            shim.path(),
+            &label,
+            &["test/a.test.js"],
+            pass,
+            code,
+            &["--json"],
+        );
+        let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+        assert_eq!(out.status.code(), Some(1), "{label}: {combined}");
+        let value = parse_json(&out);
+        assert_eq!(value["ok"], false, "{label}: {value}");
+        assert_eq!(value["steps"][0]["exitCode"], code, "{label}: {value}");
+        assert!(!combined.contains("Step timed out"), "{label}: {combined}");
+        assert!(
+            !combined.contains("Could not verify"),
+            "{label}: {combined}"
+        );
+    }
+
+    fs::write(shim.path().join("heartbeat.txt"), "").unwrap();
+    let (_repo, out) = mocha_live(
+        shim.path(),
+        "hang",
+        &["test/a.test.js"],
+        pass,
+        0,
+        &["--timeout", "8"],
+    );
+    let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+    assert_eq!(out.status.code(), Some(1), "{combined}");
+    assert!(combined.contains("Step timed out after"), "{combined}");
+    assert_no_pass_claim("hang", &combined);
+    let beats = shim.path().join("beats.txt");
+    let length = || fs::metadata(&beats).map(|meta| meta.len()).unwrap_or(0);
+    assert!(length() > 0, "the child never wrote a beat");
+    let pause = |millis| std::thread::sleep(std::time::Duration::from_millis(millis));
+    let mut stopped = false;
+    for _ in 0..5 {
+        let before = length();
+        pause(1500);
+        if length() == before {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "the child outlived the timed-out step");
 }

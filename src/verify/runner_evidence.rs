@@ -6,9 +6,11 @@ use crate::config::model::credentials;
 use crate::exec::ExecutionResult;
 use crate::verify::plan::{PlanSource, VerificationPlan, VerifyScope};
 use serde::Deserialize;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use std::cell::Cell;
+use std::fmt;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // ---- layer 1: recognition -------------------------------------------------
@@ -37,6 +39,34 @@ pub(crate) const VITEST_LOOKUP_NAMES: [&str; 12] = [
     "vite.config.mjs",
     "vite.config.cjs",
 ];
+pub(crate) const MOCHA_ENTRY: &str = "node_modules/mocha/bin/mocha.js";
+/// Every flag after the first two switches off something a default run must not
+/// do. `min` prints one summary and no report file (0702 trials).
+pub(crate) const MOCHA_FLAGS: [&str; 7] = [
+    "--forbid-only",
+    "--fail-zero",
+    "--no-watch",
+    "--no-dry-run",
+    "--no-delay",
+    "--no-invert",
+    "--reporter=min",
+];
+/// The releases tried in 0702 are 11.0.0, 11.8.0, 12.0.0 and 12.0.3; the ones
+/// between them are planned without a trial.
+const MOCHA_MIN: (u64, u64, u64) = (11, 0, 0);
+const MOCHA_MAX: (u64, u64, u64) = (12, 0, 3);
+const MOCHA_SETTINGS_NAMES: [&str; 7] = [
+    ".mocharc.js",
+    ".mocharc.cjs",
+    ".mocharc.mjs",
+    ".mocharc.json",
+    ".mocharc.jsonc",
+    ".mocharc.yaml",
+    ".mocharc.yml",
+];
+const MAX_SETTINGS_PARENTS: usize = 64;
+/// What `--reporter=min` prints before the test output.
+const MOCHA_CLEAR_SCREEN: &str = "\u{1b}[2J\u{1b}[1;3H";
 const MAX_ORDINAL: u32 = 9999;
 const INVOCATION_RETRIES: u32 = 16;
 
@@ -140,11 +170,7 @@ export default class LedgerfulReceiptReporter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EvidenceSource {
-    ReportFile {
-        stem: &'static str,
-        ordinal: u32,
-    },
-    #[cfg(test)]
+    ReportFile { stem: &'static str, ordinal: u32 },
     CapturedStdout,
 }
 
@@ -152,7 +178,6 @@ impl EvidenceSource {
     fn destination(&self) -> Option<(&'static str, u32)> {
         match self {
             Self::ReportFile { stem, ordinal } => Some((*stem, *ordinal)),
-            #[cfg(test)]
             Self::CapturedStdout => None,
         }
     }
@@ -187,7 +212,14 @@ static VITEST: RunnerKind = RunnerKind {
     reporter_source: Some(VITEST_RECEIPT_REPORTER),
 };
 
-static RUNNER_KINDS: [&RunnerKind; 1] = [&VITEST];
+static MOCHA: RunnerKind = RunnerKind {
+    display: "Mocha",
+    recognise: mocha_recognise,
+    parse: mocha_parse,
+    reporter_source: None,
+};
+
+static RUNNER_KINDS: [&RunnerKind; 2] = [&VITEST, &MOCHA];
 
 pub(crate) fn recognise(args: &[String]) -> RunnerRecognition {
     for kind in RUNNER_KINDS {
@@ -246,6 +278,53 @@ fn vitest_recognise(args: &[String]) -> RunnerRecognition {
     RunnerRecognition::Malformed("flags are not a planned Vitest flag list".to_string())
 }
 
+/// One path segment that no runner, shell or glob reads as anything else: starts with an ASCII letter, digit or `_`, holds only
+/// ASCII letters, digits, `.`, `_` and `-`, and no two dots in a row.
+fn is_safe_segment(segment: &str) -> bool {
+    segment
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric() || first == '_')
+        && segment
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        && !segment.contains("..")
+}
+
+pub(crate) fn is_safe_path(path: &str) -> bool {
+    path.split('/').all(is_safe_segment)
+}
+
+fn mocha_recognise(args: &[String]) -> RunnerRecognition {
+    let Some(first) = args.first() else {
+        return RunnerRecognition::Unrelated;
+    };
+    let normalized = first.replace('\\', "/").to_ascii_lowercase();
+    if !normalized.contains("node_modules/mocha/") {
+        return RunnerRecognition::Unrelated;
+    }
+    if first != MOCHA_ENTRY {
+        return RunnerRecognition::Malformed("entry path is not the planned form".to_string());
+    }
+    let rest = &args[1..];
+    if rest.len() < MOCHA_FLAGS.len() || rest[..MOCHA_FLAGS.len()] != MOCHA_FLAGS {
+        return RunnerRecognition::Malformed(
+            "flags are not the planned Mocha flag list".to_string(),
+        );
+    }
+    let files = &rest[MOCHA_FLAGS.len()..];
+    if files.is_empty() || !files.iter().all(|file| is_safe_path(file)) {
+        return RunnerRecognition::Malformed(
+            "test files are not planned relative paths".to_string(),
+        );
+    }
+    RunnerRecognition::Runner(RunnerStep {
+        kind: &MOCHA,
+        source: EvidenceSource::CapturedStdout,
+        expected_version: "",
+    })
+}
+
 fn vitest_report_ordinal(arg: &str) -> Option<u32> {
     let prefix = format!("{OUTPUT_FILE_FLAG}{REPORT_DIR}/vitest-");
     let rest = arg.strip_prefix(prefix.as_str())?.strip_suffix(".json")?;
@@ -301,7 +380,6 @@ pub(crate) enum RunnerEvidence<'a> {
         receipt: &'a FileRead,
         expect: &'a ReceiptExpectation,
     },
-    #[cfg(test)]
     Stdout(&'a str),
 }
 
@@ -312,7 +390,6 @@ pub(crate) enum OwnedEvidence {
         receipt: FileRead,
         expect: ReceiptExpectation,
     },
-    #[cfg(test)]
     Stdout(String),
 }
 
@@ -328,7 +405,6 @@ impl OwnedEvidence {
                 receipt,
                 expect,
             },
-            #[cfg(test)]
             Self::Stdout(text) => RunnerEvidence::Stdout(text.as_str()),
         }
     }
@@ -336,6 +412,7 @@ impl OwnedEvidence {
 
 #[derive(Debug)]
 pub(crate) struct ReportInvocation {
+    root: PathBuf,
     folder: PathBuf,
     rel: String,
     written: Vec<String>,
@@ -422,7 +499,6 @@ impl ReportInvocation {
                 cwd.display()
             ));
         }
-        let reports_parent = ensure_report_parent(cwd)?;
         let canonical_root = match std::fs::canonicalize(root) {
             Ok(path) => path,
             Err(error) => {
@@ -432,6 +508,7 @@ impl ReportInvocation {
                 ));
             }
         };
+        let reports_parent = ensure_report_parent(cwd)?;
         let mut created: Option<(String, PathBuf)> = None;
         for _ in 0..INVOCATION_RETRIES {
             let id = new_invocation_id();
@@ -466,6 +543,7 @@ impl ReportInvocation {
         let identity = report_folder_identity(&canonical_folder)?;
         verify_created_folder(&folder, &canonical_root, &rel)?;
         Ok(ReportInvocation {
+            root: canonical_root,
             folder: canonical_folder,
             rel,
             written: Vec::new(),
@@ -634,7 +712,6 @@ impl ReportInvocation {
             EvidenceSource::ReportFile { stem, ordinal } => {
                 self.acquire_report_file(step, stem, ordinal)
             }
-            #[cfg(test)]
             EvidenceSource::CapturedStdout => {
                 if result.truncated {
                     Err(format!(
@@ -744,10 +821,10 @@ impl ReportInvocation {
     }
 
     fn revalidate_chain(&self) -> bool {
-        let Some(root) = self.folder.ancestors().nth(4) else {
+        if !located_at_expected_path(&self.folder, &self.root, &self.rel) {
             return false;
-        };
-        let mut current = root.to_path_buf();
+        }
+        let mut current = self.root.to_path_buf();
         for segment in self.rel.split('/') {
             current.push(segment);
             let Ok(meta) = std::fs::symlink_metadata(&current) else {
@@ -864,6 +941,51 @@ fn read_bounded(path: &Path, limit: u64, expected_final: &Path) -> FileRead {
     FileRead::Bytes(bytes)
 }
 
+fn located_at_expected_path(actual: &Path, root: &Path, rel: &str) -> bool {
+    let mut expected = root.to_path_buf();
+    for segment in rel.split('/').filter(|segment| !segment.is_empty()) {
+        expected.push(segment);
+    }
+    let mut expected_components = expected.components();
+    for actual_component in actual.components() {
+        let Some(expected_component) = expected_components.next() else {
+            return false;
+        };
+        if !same_path_component(actual_component, expected_component) {
+            return false;
+        }
+    }
+    expected_components.next().is_none()
+}
+
+#[cfg(windows)]
+fn same_os_str_ignore_ascii_case(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+    left.as_encoded_bytes()
+        .eq_ignore_ascii_case(right.as_encoded_bytes())
+}
+
+fn same_path_component(left: Component<'_>, right: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        match (left, right) {
+            (Component::Prefix(left), Component::Prefix(right)) => {
+                same_os_str_ignore_ascii_case(left.as_os_str(), right.as_os_str())
+            }
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::CurDir, Component::CurDir) => true,
+            (Component::ParentDir, Component::ParentDir) => true,
+            (Component::Normal(left), Component::Normal(right)) => {
+                same_os_str_ignore_ascii_case(left, right)
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 fn verify_created_folder(folder: &Path, canonical_root: &Path, rel: &str) -> Result<(), String> {
     let actual = match std::fs::canonicalize(folder) {
         Ok(path) => path,
@@ -874,20 +996,7 @@ fn verify_created_folder(folder: &Path, canonical_root: &Path, rel: &str) -> Res
             ));
         }
     };
-    let mut expected_path = canonical_root.to_path_buf();
-    for segment in rel.split('/').filter(|segment| !segment.is_empty()) {
-        expected_path.push(segment);
-    }
-    let expected = match std::fs::canonicalize(&expected_path) {
-        Ok(path) => path,
-        Err(error) => {
-            return Err(format!(
-                "the test report folder {} could not be resolved: {error}",
-                expected_path.display()
-            ));
-        }
-    };
-    if !actual.components().eq(expected.components()) {
+    if !located_at_expected_path(&actual, canonical_root, rel) {
         return Err(format!(
             "the test report folder {} is not where this run created it",
             folder.display()
@@ -1048,10 +1157,7 @@ pub(crate) enum ParseFault {
     NoReceipt,
     BadReceipt,
     WrongRelease(String),
-    SavedResults {
-        configured: bool,
-        state: bool,
-    },
+    SavedResults { configured: bool, state: bool },
     TypeChecking,
     FileModuleCache,
     ReportMissing,
@@ -1059,7 +1165,6 @@ pub(crate) enum ParseFault {
     FailedSuites(u64),
     NotSuccessful,
     Inconsistent,
-    #[cfg(test)]
     Ambiguous,
 }
 
@@ -1084,6 +1189,122 @@ impl TestCounts {
 }
 
 type JsonObject = serde_json::Map<String, serde_json::Value>;
+
+struct UniqueKeys(serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_any(UniqueKeysVisitor)
+            .map(UniqueKeys)
+    }
+}
+
+struct UniqueKeysVisitor;
+
+impl<'de> Visitor<'de> for UniqueKeysVisitor {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value without repeated object keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        serde_json::Number::from_f64(value)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        UniqueKeys::deserialize(deserializer).map(|wrapper| wrapper.0)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::new();
+        while let Some(UniqueKeys(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(serde_json::Value::Array(values))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(de::Error::custom(format!(
+                    "repeated key {key:?} in JSON object"
+                )));
+            }
+            let UniqueKeys(value) = map.next_value()?;
+            object.insert(key, value);
+        }
+        Ok(serde_json::Value::Object(object))
+    }
+}
 
 pub(crate) fn counts_from_object(
     object: &JsonObject,
@@ -1131,8 +1352,8 @@ pub(crate) fn counts_from_object(
 /// files and tests. A test that never got a result is counted only in the
 /// total, so a report with one is refused.
 fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| ParseFault::Unreadable)?;
+    let UniqueKeys(value) =
+        serde_json::from_slice::<UniqueKeys>(bytes).map_err(|_| ParseFault::Unreadable)?;
     let object = value.as_object().ok_or(ParseFault::Unreadable)?;
     let counts = counts_from_object(
         object,
@@ -1149,9 +1370,10 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
             .and_then(serde_json::Value::as_u64)
             .ok_or(ParseFault::Unreadable)
     };
+    let passed_suites = number("numPassedTestSuites")?;
     let failed_suites = number("numFailedTestSuites")?;
     let pending_suites = number("numPendingTestSuites")?;
-    let listed_suites = number("numPassedTestSuites")?
+    let listed_suites = passed_suites
         .checked_add(failed_suites)
         .and_then(|sum| sum.checked_add(pending_suites));
     let suites = number("numTotalTestSuites")?;
@@ -1174,6 +1396,7 @@ fn vitest_counts(bytes: &[u8]) -> Result<TestCounts, ParseFault> {
         if total != counts.total()
             || listed_suites != Some(suites)
             || suites < files
+            || (counts.passed > 0 && passed_suites == 0)
             || listed_counts(object)? != Some(counts)
         {
             return Err(ParseFault::Inconsistent);
@@ -1230,13 +1453,20 @@ fn vitest_receipt_check(bytes: &[u8], expect: &ReceiptExpectation) -> Result<(),
     if bytes.len() as u64 > MAX_RECEIPT_BYTES {
         return Err(ParseFault::BadReceipt);
     }
+    let first = bytes
+        .iter()
+        .copied()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+    if first != Some(b'{') {
+        return Err(ParseFault::BadReceipt);
+    }
     let receipt: VitestReceipt =
         serde_json::from_slice(bytes).map_err(|_| ParseFault::BadReceipt)?;
     if receipt.schema != 1 || receipt.token != expect.token {
         return Err(ParseFault::BadReceipt);
     }
     if receipt.version != expect.version {
-        let actual = if parse_vitest_version(&receipt.version).is_some() {
+        let actual = if parse_version(&receipt.version).is_some() {
             receipt.version
         } else {
             "<unrecognised>".to_string()
@@ -1279,9 +1509,186 @@ fn vitest_parse(evidence: &RunnerEvidence<'_>) -> Result<TestCounts, ParseFault>
                 FileRead::Bytes(bytes) => vitest_counts(bytes),
             }
         }
-        #[cfg(test)]
         RunnerEvidence::Stdout(_) => Err(ParseFault::Unreadable),
     }
+}
+
+fn mocha_parse(evidence: &RunnerEvidence<'_>) -> Result<TestCounts, ParseFault> {
+    match evidence {
+        RunnerEvidence::Stdout(text) => mocha_counts(text),
+        RunnerEvidence::ReportJson { .. } => Err(ParseFault::Unreadable),
+    }
+}
+
+/// Removes `ESC [ digits and semicolons m`. Any other escape stays, so a line
+/// that holds one is no summary line.
+fn without_colours(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("\u{1b}[") {
+        let (before, sequence) = rest.split_at(start);
+        plain.push_str(before);
+        let body = &sequence[2..];
+        let end = body
+            .find(|ch: char| !(ch.is_ascii_digit() || ch == ';'))
+            .unwrap_or(body.len());
+        if body[end..].starts_with('m') {
+            rest = &body[end + 1..];
+        } else {
+            plain.push_str(&sequence[..2]);
+            rest = body;
+        }
+    }
+    plain.push_str(rest);
+    plain
+}
+
+/// The order in which Mocha prints its counts.
+const MOCHA_COUNT_WORDS: [&str; 3] = ["passing", "pending", "failing"];
+
+/// `3ms`, `2s`, `1m`, `1h` or `1d`.
+fn is_mocha_duration(text: &str) -> bool {
+    ["ms", "s", "m", "h", "d"].iter().any(|unit| {
+        text.strip_suffix(*unit).is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    })
+}
+
+/// The place in `MOCHA_COUNT_WORDS` when the whole line reads like a count, such
+/// as `3 pending` or `1 passing (3ms)`. It may still be malformed. A line with
+/// anything more, as in `3 pending, 7 paid`, is something a test printed; only
+/// the passing line has a duration.
+fn mocha_count_line(line: &str) -> Option<usize> {
+    let line = line.trim();
+    let after = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if after.len() == line.len() {
+        return None;
+    }
+    let after = after.strip_prefix(' ')?;
+    let has_duration = |tail: &str| {
+        tail.strip_prefix(" (")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(is_mocha_duration)
+    };
+    MOCHA_COUNT_WORDS
+        .iter()
+        .enumerate()
+        .position(|(place, word)| {
+            after
+                .strip_prefix(*word)
+                .is_some_and(|tail| tail.is_empty() || (place == 0 && has_duration(tail)))
+        })
+}
+
+/// A line that stands where the summary goes on and starts like a count: two
+/// blanks, a number, and one of the words, whole or cut off. Mocha leaves the
+/// line below its summary empty, so this is a damaged count and not other output.
+fn is_damaged_mocha_count(line: &str) -> bool {
+    let Some(line) = line.strip_prefix("  ") else {
+        return false;
+    };
+    let after = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if after.len() == line.len() {
+        return false;
+    }
+    let after = after.trim_start();
+    if after.is_empty() {
+        return true;
+    }
+    let end = after
+        .find(|ch: char| !ch.is_alphabetic())
+        .unwrap_or(after.len());
+    let text = &after[..end];
+    !text.is_empty()
+        && MOCHA_COUNT_WORDS
+            .iter()
+            .any(|word| word.starts_with(text) || text.starts_with(*word))
+}
+
+/// `line` without its escape sequences.
+fn without_escapes(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            plain.push(ch);
+        } else if chars.next_if_eq(&'[').is_some() {
+            // Parameters, then one final character from `@` to `~`.
+            while chars.next_if(|ch| (' '..='?').contains(ch)).is_some() {}
+            let _ = chars.next_if(|ch| ('@'..='~').contains(ch));
+        }
+    }
+    plain
+}
+
+/// The number of one well-formed summary line.
+fn mocha_count(line: &str, word: usize) -> Option<u64> {
+    let (number, tail) = line.strip_prefix("  ")?.split_once(' ')?;
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if !is_number(number) || (number.len() > 1 && number.starts_with('0')) {
+        return None;
+    }
+    let tail = tail.strip_prefix(MOCHA_COUNT_WORDS[word])?;
+    let complete = if word == 0 {
+        is_mocha_duration(tail.strip_prefix(" (")?.strip_suffix(')')?)
+    } else {
+        tail.is_empty()
+    };
+    if complete { number.parse().ok() } else { None }
+}
+
+/// Mocha's summary is one passing line, then at most one pending and one
+/// failing line, each directly below the one before. A test can print anything,
+/// so one more line that is a whole count makes the summary ambiguous. A
+/// sentence such as `3 pending invoices` does not, unless it stands where the
+/// summary would go on.
+fn mocha_counts(stdout: &str) -> Result<TestCounts, ParseFault> {
+    let plain = without_colours(&stdout.replace("\r\n", "\n"));
+    // Mocha clears the screen before the tests; a count above that is not its own.
+    if let Some((_, own)) = plain.split_once(MOCHA_CLEAR_SCREEN)
+        && !own.lines().any(|line| mocha_count_line(line) == Some(0))
+    {
+        return Err(ParseFault::Unreadable);
+    }
+    let text = plain.replace(MOCHA_CLEAR_SCREEN, "\n");
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if let Some(word) = mocha_count_line(line) {
+            lines.push((index, word, line));
+            continue;
+        }
+        // A count that an unknown escape sequence hides must not vanish.
+        if line.contains('\u{1b}') && mocha_count_line(&without_escapes(line)).is_some() {
+            return Err(ParseFault::Unreadable);
+        }
+        let below_a_count = lines
+            .last()
+            .is_some_and(|(previous, _, _)| previous + 1 == index);
+        if below_a_count && is_damaged_mocha_count(line) {
+            return Err(ParseFault::Unreadable);
+        }
+    }
+    let passing = lines.iter().filter(|(_, word, _)| *word == 0).count();
+    if passing == 0 {
+        return Err(ParseFault::Unreadable);
+    }
+    let in_order = lines
+        .windows(2)
+        .all(|pair| pair[1].0 == pair[0].0 + 1 && pair[1].1 > pair[0].1);
+    if passing > 1 || lines[0].1 != 0 || !in_order {
+        return Err(ParseFault::Ambiguous);
+    }
+    let mut counts = [0u64; 3];
+    for (_, word, line) in lines {
+        counts[word] = mocha_count(line, word).ok_or(ParseFault::Unreadable)?;
+    }
+    Ok(TestCounts {
+        passed: counts[0],
+        failed: counts[2],
+        pending: counts[1],
+        todo: 0,
+    })
 }
 
 // ---- layer 4: judgment and wording (common) ------------------------------
@@ -1368,13 +1775,11 @@ fn reason_for_fault(step: &RunnerStep, invocation: &ReportInvocation, fault: Par
                     "{display}'s test report says the run did not succeed although {display} exited 0"
                 ),
                 ParseFault::Inconsistent => format!(
-                    "{display}'s test report contradicts itself: its totals and its list of tests differ"
+                    "{display}'s test report contradicts itself: its totals, counts and lists of files and tests differ"
                 ),
-                #[cfg(test)]
                 ParseFault::Ambiguous => format!("{display}'s test summary is ambiguous"),
             }
         }
-        #[cfg(test)]
         EvidenceSource::CapturedStdout => match fault {
             ParseFault::Ambiguous => format!("{display}'s test summary is ambiguous"),
             _ => format!("{display}'s test summary could not be read"),
@@ -1471,7 +1876,7 @@ pub(crate) fn reconcile_assurance_line(line: String, tests: Option<&TestsRan>) -
 
 // ---- the project gate: installed release, launch folder and settings files ----
 
-pub(crate) fn parse_vitest_version(text: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     let mut parts = text.split('.');
     let major = parse_version_component(parts.next()?)?;
     let minor = parse_version_component(parts.next()?)?;
@@ -1512,113 +1917,279 @@ fn vitest_outside_repository_text() -> String {
     "the installed Vitest (node_modules/vitest) resolves to a place outside the repository, which fast scope does not start".to_string()
 }
 
-pub(crate) fn read_vitest_install(root: &Path) -> Result<&'static VitestRelease, String> {
+/// How one runner is installed, and the refusals that name it.
+struct RunnerInstall {
+    package: &'static str,
+    entry: &'static [&'static str],
+    not_installed: fn() -> String,
+    outside: fn() -> String,
+}
+
+static VITEST_INSTALL: RunnerInstall = RunnerInstall {
+    package: "vitest",
+    entry: &["vitest.mjs"],
+    not_installed: vitest_not_installed_text,
+    outside: vitest_outside_repository_text,
+};
+
+static MOCHA_INSTALL: RunnerInstall = RunnerInstall {
+    package: "mocha",
+    entry: &["bin", "mocha.js"],
+    not_installed: mocha_not_installed_text,
+    outside: mocha_outside_repository_text,
+};
+
+/// The version text and its three numbers, of a runner installed inside the
+/// repository.
+fn read_install(root: &Path, install: &RunnerInstall) -> Result<(String, (u64, u64, u64)), String> {
     // One path form on both sides: `dunce` keeps the long form only for long
     // paths, so a deep package store would look like another place.
     let root_canonical = match std::fs::canonicalize(root) {
         Ok(path) => path,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
-    let install_folder = root.join("node_modules").join("vitest");
+    let install_folder = root.join("node_modules").join(install.package);
     let meta = match std::fs::metadata(&install_folder) {
         Ok(meta) => meta,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !meta.is_dir() {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
     let canonical_folder = match std::fs::canonicalize(&install_folder) {
         Ok(path) => path,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !canonical_folder.starts_with(&root_canonical) {
-        return Err(vitest_outside_repository_text());
+        return Err((install.outside)());
     }
     let package_path = canonical_folder.join("package.json");
     let package_canonical = match std::fs::canonicalize(&package_path) {
         Ok(path) => path,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !package_canonical.starts_with(&root_canonical) {
-        return Err(vitest_outside_repository_text());
+        return Err((install.outside)());
     }
     let package_meta = match std::fs::metadata(&package_path) {
         Ok(meta) => meta,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !package_meta.is_file() || package_meta.len() > MAX_PACKAGE_BYTES {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
     let mut package_bytes = Vec::new();
     let package_file = match std::fs::File::open(&package_path) {
         Ok(file) => file,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     let mut limited = package_file.take(MAX_PACKAGE_BYTES + 1);
     if limited.read_to_end(&mut package_bytes).is_err()
         || package_bytes.len() as u64 > MAX_PACKAGE_BYTES
     {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
     let package_text = match String::from_utf8(package_bytes) {
         Ok(text) => text,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     let package_value: serde_json::Value = match serde_json::from_str(&package_text) {
         Ok(value) => value,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     let Some(package_object) = package_value.as_object() else {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     };
     if package_object
         .get("name")
         .and_then(serde_json::Value::as_str)
-        != Some("vitest")
+        != Some(install.package)
     {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
     let Some(version) = package_object
         .get("version")
         .and_then(serde_json::Value::as_str)
     else {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     };
-    let entry_path = canonical_folder.join("vitest.mjs");
+    let mut entry_path = canonical_folder.clone();
+    entry_path.extend(install.entry);
     let entry_canonical = match std::fs::canonicalize(&entry_path) {
         Ok(path) => path,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !entry_canonical.starts_with(&root_canonical) {
-        return Err(vitest_outside_repository_text());
+        return Err((install.outside)());
     }
     let entry_meta = match std::fs::metadata(&entry_path) {
         Ok(meta) => meta,
-        Err(_) => return Err(vitest_not_installed_text()),
+        Err(_) => return Err((install.not_installed)()),
     };
     if !entry_meta.is_file() {
-        return Err(vitest_not_installed_text());
+        return Err((install.not_installed)());
     }
-    if parse_vitest_version(version).is_none() {
-        return Err(vitest_not_installed_text());
+    match parse_version(version) {
+        Some(numbers) => Ok((version.to_string(), numbers)),
+        None => Err((install.not_installed)()),
     }
-    if let Some(release) = VITEST_RELEASES
-        .iter()
-        .find(|release| release.version == version)
-    {
-        return Ok(release);
-    }
-    Err(format!(
-        "the installed Vitest is {version}; fast scope plans only these Vitest releases: {}",
-        supported_versions_text()
-    ))
 }
 
-pub(crate) fn launch_folder_text(root: &Path, launch: &Path) -> Option<String> {
+pub(crate) fn read_vitest_install(root: &Path) -> Result<&'static VitestRelease, String> {
+    let (version, _) = read_install(root, &VITEST_INSTALL)?;
+    VITEST_RELEASES
+        .iter()
+        .find(|release| release.version == version)
+        .ok_or_else(|| {
+            format!(
+                "the installed Vitest is {version}; fast scope plans only these Vitest releases: {}",
+                supported_versions_text()
+            )
+        })
+}
+
+fn mocha_not_installed_text() -> String {
+    "Mocha is not installed in node_modules at the repository root (node_modules/mocha/package.json must name mocha and give a version written MAJOR.MINOR.PATCH, and node_modules/mocha/bin/mocha.js must exist), so fast scope cannot start it (install the project's dependencies)".to_string()
+}
+
+fn mocha_outside_repository_text() -> String {
+    "the installed Mocha (node_modules/mocha) resolves to a place outside the repository, which fast scope does not start".to_string()
+}
+
+fn read_mocha_install(root: &Path) -> Result<(), String> {
+    let (version, numbers) = read_install(root, &MOCHA_INSTALL)?;
+    if (MOCHA_MIN..=MOCHA_MAX).contains(&numbers) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the installed Mocha is version {version}; fast scope plans Mocha 11.0.0 to 12.0.3 only (four releases were tried, and other releases have not been checked)"
+        ))
+    }
+}
+
+/// The root `package.json`, when its `test` script is still `script` and npm
+/// would still run nothing around it.
+fn read_root_manifest(root: &Path, script: &str) -> Result<JsonObject, String> {
+    let path = root.join("package.json");
+    let mut bytes = Vec::new();
+    let object = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|_| std::fs::File::open(&path).ok())
+        .and_then(|file| {
+            file.take(MAX_PACKAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()
+        })
+        .filter(|_| bytes.len() as u64 <= MAX_PACKAGE_BYTES)
+        .and_then(|_| serde_json::from_slice::<JsonObject>(&bytes).ok())
+        .ok_or_else(|| {
+            "package.json could not be read as a JSON object of at most 1 MiB, so fast scope cannot tell which test files cover a change".to_string()
+        })?;
+    let scripts = object.get("scripts").and_then(serde_json::Value::as_object);
+    let test = scripts
+        .and_then(|map| map.get("test"))
+        .and_then(serde_json::Value::as_str);
+    if test.map(str::trim) != Some(script) {
+        return Err(format!(
+            "the `test` script of package.json is not exactly `{script}`"
+        ));
+    }
+    if scripts.is_some_and(|map| map.contains_key("pretest") || map.contains_key("posttest")) {
+        return Err(format!(
+            "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `{script}` run would skip"
+        ));
+    }
+    Ok(object)
+}
+
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Mocha takes the nearest settings file from its folder upwards, without
+/// stopping at the repository, so every parent folder counts. `root` is
+/// canonical. A folder reached through a Windows junction has other parents
+/// than the real one, and Mocha may see either, so both are checked.
+fn scan_mocha_settings(
+    root: &Path,
+    launch: &Path,
+    has_key: bool,
+    exists: &dyn Fn(&Path) -> std::io::Result<bool>,
+) -> Result<(), String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut unknown: Option<String> = None;
+    let chains = settings_search_chains(root, launch, true);
+    let folders = chains.iter().flat_map(|chain| chain.iter().enumerate());
+    'folders: for (depth, dir) in folders {
+        if depth > MAX_SETTINGS_PARENTS {
+            unknown = Some(format!(
+                "fast scope stopped looking for Mocha settings after {MAX_SETTINGS_PARENTS} parent folders, so it cannot tell which test files would run"
+            ));
+            break;
+        }
+        for name in MOCHA_SETTINGS_NAMES {
+            match exists(&dir.join(name)) {
+                Ok(true) => {
+                    let text = settings_file_text(root, dir, name);
+                    if !found.contains(&text) {
+                        found.push(text);
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    unknown = Some(format!(
+                        "fast scope could not check {} for Mocha settings, so it cannot tell which test files would run",
+                        folder_text(dir)
+                    ));
+                    break 'folders;
+                }
+            }
+        }
+        if dir == root && has_key {
+            found.push("package.json (mocha key)".to_string());
+        }
+    }
+    if !found.is_empty() {
+        return Err(format!(
+            "the project has Mocha settings ({}), which can add test files to, drop test files from or change the result of a run, so fast scope cannot tell which test files would run",
+            found.join(", ")
+        ));
+    }
+    unknown.map_or(Ok(()), Err)
+}
+
+/// Every fact about the project that a Mocha run depends on, checked when the
+/// step is planned and again right before it starts. Returns the canonical root.
+pub(crate) fn mocha_project_gate(
+    root: &Path,
+    launch: &Path,
+    options: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    let root = dunce::canonicalize(root).map_err(|_| mocha_not_installed_text())?;
+    if let Some(text) = launch_folder_text(MOCHA.display, &root, launch) {
+        return Err(text);
+    }
+    read_mocha_install(&root)?;
+    let has_key = read_root_manifest(&root, "mocha")?.contains_key("mocha");
+    scan_mocha_settings(&root, launch, has_key, &entry_exists)?;
+    let blank = |text: &std::ffi::OsStr| text.to_str().is_some_and(|text| text.trim().is_empty());
+    if options.is_some_and(|text| !blank(text)) {
+        return Err("MOCHA_OPTIONS is set in the environment, which Mocha reads as extra options on top of the command line, so fast scope cannot tell what the run would do".to_string());
+    }
+    Ok(root)
+}
+
+/// Names the two folders when `launch` is not the canonical `root`.
+fn launch_folder_text(display: &str, root: &Path, launch: &Path) -> Option<String> {
     let root_text = root.display().to_string();
     if launch.as_os_str().is_empty() {
         return Some(format!(
-            "ledgerful verify is running from <unknown folder>, not from the repository root {root_text}; fast scope starts Vitest in the folder it was launched from, so it plans Vitest only when launched from the repository root (run it from {root_text})"
+            "ledgerful verify is running from <unknown folder>, not from the repository root {root_text}; fast scope starts {display} in the folder it was launched from, so it plans {display} only when launched from the repository root (run it from {root_text})"
         ));
     }
     let canonical_launch = dunce::canonicalize(launch);
@@ -1630,7 +2201,7 @@ pub(crate) fn launch_folder_text(root: &Path, launch: &Path) -> Option<String> {
         Err(_) => launch.display().to_string(),
     };
     Some(format!(
-        "ledgerful verify is running from {cwd_text}, not from the repository root {root_text}; fast scope starts Vitest in the folder it was launched from, so it plans Vitest only when launched from the repository root (run it from {root_text})"
+        "ledgerful verify is running from {cwd_text}, not from the repository root {root_text}; fast scope starts {display} in the folder it was launched from, so it plans {display} only when launched from the repository root (run it from {root_text})"
     ))
 }
 
@@ -1666,17 +2237,22 @@ fn escape_control(text: &str) -> String {
     escaped
 }
 
+/// A folder as refusals print it, without a slash at the end.
+fn folder_text(dir: &Path) -> String {
+    let text = dunce::canonicalize(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    escape_control(text.trim_end_matches('/'))
+}
+
 fn settings_file_text(root: &Path, dir: &Path, name: &str) -> String {
     let is_root = dir == root || dunce::canonicalize(dir).is_ok_and(|path| path.as_path() == root);
     if is_root {
         name.to_string()
     } else {
-        let folder_text = dunce::canonicalize(dir)
-            .unwrap_or_else(|_| dir.to_path_buf())
-            .display()
-            .to_string()
-            .replace('\\', "/");
-        format!("{}/{}", escape_control(&folder_text), name)
+        format!("{}/{name}", folder_text(dir))
     }
 }
 
@@ -1740,7 +2316,7 @@ pub(crate) fn vitest_project_gate(
         Ok(path) => path,
         Err(_) => return Err(vitest_not_installed_text()),
     };
-    if let Some(text) = launch_folder_text(&canonical_root, launch) {
+    if let Some(text) = launch_folder_text(VITEST.display, &canonical_root, launch) {
         return Err(text);
     }
     let release = read_vitest_install(&canonical_root)?;
@@ -1753,18 +2329,21 @@ pub(crate) fn recheck_before_spawn(
     root: &Path,
     launch: &Path,
 ) -> Result<(), String> {
-    if !std::ptr::eq(step.kind, &VITEST) {
-        return Ok(());
-    }
     let display = step.kind.display;
     let refuse = |text: String| {
         format!("refusing to start {display}: the project changed after planning, {text}")
     };
+    if std::ptr::eq(step.kind, &MOCHA) {
+        let options = std::env::var_os("MOCHA_OPTIONS");
+        return mocha_project_gate(root, launch, options.as_deref())
+            .map(|_| ())
+            .map_err(refuse);
+    }
     let canonical_root = match dunce::canonicalize(root) {
         Ok(path) => path,
         Err(_) => return Err(refuse(vitest_not_installed_text())),
     };
-    if let Some(text) = launch_folder_text(&canonical_root, launch) {
+    if let Some(text) = launch_folder_text(VITEST.display, &canonical_root, launch) {
         return Err(refuse(text));
     }
     let installed = match read_vitest_install(&canonical_root) {
@@ -2379,7 +2958,7 @@ mod tests {
                 )
         };
         assert!(parse(suites_of(4, 3, 1)).is_ok());
-        for (total, passed, pending) in [(0, 0, 0), (u64::MAX, u64::MAX, 1)] {
+        for (total, passed, pending) in [(0, 0, 0), (1, 0, 1), (u64::MAX, u64::MAX, 1)] {
             assert_eq!(
                 parse(suites_of(total, passed, pending)),
                 Err(ParseFault::Inconsistent),
@@ -2443,6 +3022,35 @@ mod tests {
                 "{from}"
             );
         }
+        assert_eq!(
+            parse(
+                report_json(3, 0, 0, 0)
+                    .replace("\"success\":true", "\"success\":false,\"success\":true")
+            ),
+            Err(ParseFault::Unreadable)
+        );
+        assert_eq!(
+            parse(report_json(3, 0, 0, 0).replace(
+                "\"numFailedTests\":0",
+                "\"numFailedTests\":1,\"numFailedTests\":0"
+            )),
+            Err(ParseFault::Unreadable)
+        );
+        assert_eq!(
+            parse(report_json(3, 0, 0, 0).replace(
+                "\"name\":\"x\",\"status\":\"passed\"",
+                "\"name\":\"x\",\"status\":\"failed\",\"status\":\"passed\""
+            )),
+            Err(ParseFault::Unreadable)
+        );
+        assert_eq!(
+            parse(report_json(3, 0, 0, 0).replace(
+                "\"title\":\"t\",\"status\":\"passed\"",
+                "\"title\":\"t\",\"status\":\"failed\",\"status\":\"passed\""
+            )),
+            Err(ParseFault::Unreadable)
+        );
+        assert!(parse(report_json(3, 0, 0, 0)).is_ok());
     }
 
     #[test]
@@ -2956,182 +3564,6 @@ mod tests {
         assert!(!applies(false, VerifyScope::Fast, Some(&refused)));
     }
 
-    mod mocha_min_shaped {
-        use super::super::*;
-
-        const CLEAR: &str = "\u{1b}[2J\u{1b}[1;3H";
-
-        fn recognise_mocha(args: &[String]) -> RunnerRecognition {
-            if args.first().map(String::as_str) == Some("node_modules/mocha/bin/mocha.js") {
-                RunnerRecognition::Runner(RunnerStep {
-                    kind: &MOCHA_TEST_KIND,
-                    source: EvidenceSource::CapturedStdout,
-                    expected_version: "test",
-                })
-            } else {
-                RunnerRecognition::Unrelated
-            }
-        }
-
-        fn line_count(line: &str, word: &str) -> Option<u64> {
-            let trimmed = line.strip_prefix("  ")?;
-            let mut parts = trimmed.split_whitespace();
-            let count = parts.next()?.parse::<u64>().ok()?;
-            if parts.next()? != word {
-                return None;
-            }
-            Some(count)
-        }
-
-        fn parse_mocha(evidence: &RunnerEvidence<'_>) -> Result<TestCounts, ParseFault> {
-            match evidence {
-                RunnerEvidence::Stdout(text) => {
-                    let text: &str = text;
-                    let body = match text.rsplit_once(CLEAR) {
-                        Some((_, after)) => after,
-                        None => text,
-                    };
-                    let mut passing = Vec::new();
-                    let mut failing = None;
-                    let mut pending = None;
-                    for line in body.lines() {
-                        if let Some(count) = line_count(line, "passing") {
-                            passing.push(count);
-                        } else if let Some(count) = line_count(line, "failing") {
-                            if failing.is_some() {
-                                return Err(ParseFault::Unreadable);
-                            }
-                            failing = Some(count);
-                        } else if let Some(count) = line_count(line, "pending") {
-                            if pending.is_some() {
-                                return Err(ParseFault::Unreadable);
-                            }
-                            pending = Some(count);
-                        }
-                    }
-                    if passing.is_empty() {
-                        return Err(ParseFault::Unreadable);
-                    }
-                    if passing.len() > 1 {
-                        return Err(ParseFault::Ambiguous);
-                    }
-                    Ok(TestCounts {
-                        passed: passing[0],
-                        failed: failing.unwrap_or(0),
-                        pending: pending.unwrap_or(0),
-                        todo: 0,
-                    })
-                }
-                RunnerEvidence::ReportJson { .. } => Err(ParseFault::Unreadable),
-            }
-        }
-
-        pub(super) static MOCHA_TEST_KIND: RunnerKind = RunnerKind {
-            display: "Mocha",
-            recognise: recognise_mocha,
-            parse: parse_mocha,
-            reporter_source: None,
-        };
-    }
-
-    #[test]
-    fn runner_evidence_mocha_min_shaped_runner_plugs_into_the_layers() {
-        let tmp = tempfile::tempdir().unwrap();
-        let step = RunnerStep {
-            kind: &mocha_min_shaped::MOCHA_TEST_KIND,
-            source: EvidenceSource::CapturedStdout,
-            expected_version: "test",
-        };
-        let success = format!(
-            "load text {}  one\n\n  2 passing (5ms)\n  1 pending\n",
-            "\u{1b}[2J\u{1b}[1;3H"
-        );
-        let mut result = result_with(0, "old\n");
-        result.stdout = success;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        let observation = finish_step(&step, &invocation, &mut result).unwrap();
-        assert_eq!(
-            observation.counts,
-            TestCounts {
-                passed: 2,
-                failed: 0,
-                pending: 1,
-                todo: 0
-            }
-        );
-        assert_eq!(
-            observation.clause(),
-            "2 tests ran, as the runner reported; a quick check can miss affected tests."
-        );
-        assert_eq!(result.exit_code, 0);
-        drop(invocation);
-
-        let zero = format!("load text {}  0 passing (0ms)\n", "\u{1b}[2J\u{1b}[1;3H");
-        let mut result = result_with(0, "old\n");
-        result.stdout = zero;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        assert!(finish_step(&step, &invocation, &mut result).is_none());
-        assert_eq!(result.exit_code, VERIFY_STEP_NO_TESTS_EXIT_CODE);
-        assert!(
-            result.stderr.starts_with(
-                "Could not verify: Mocha ran no tests for this step (report: 0 passed, 0 failed, 0 skipped, 0 todo). The step cannot be counted as a pass."
-            ),
-            "{}",
-            result.stderr
-        );
-        drop(invocation);
-
-        let missing_line = format!("load text {}  one\n", "\u{1b}[2J\u{1b}[1;3H");
-        let mut result = result_with(0, "old\n");
-        result.stdout = missing_line;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        assert!(finish_step(&step, &invocation, &mut result).is_none());
-        assert_eq!(result.exit_code, VERIFY_STEP_NO_TESTS_EXIT_CODE);
-        assert!(
-            result.stderr.starts_with(
-                "Could not verify: Mocha's test summary could not be read. The step cannot be counted as a pass."
-            ),
-            "{}",
-            result.stderr
-        );
-        drop(invocation);
-
-        let ambiguous = format!(
-            "load text {}  1 passing\n{}  2 passing\n  3 passing\n",
-            "\u{1b}[2J\u{1b}[1;3H", "\u{1b}[2J\u{1b}[1;3H"
-        );
-        let mut result = result_with(0, "old\n");
-        result.stdout = ambiguous;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        assert!(finish_step(&step, &invocation, &mut result).is_none());
-        assert_eq!(result.exit_code, VERIFY_STEP_NO_TESTS_EXIT_CODE);
-        assert!(
-            result.stderr.starts_with(
-                "Could not verify: Mocha's test summary is ambiguous. The step cannot be counted as a pass."
-            ),
-            "{}",
-            result.stderr
-        );
-        drop(invocation);
-
-        let mut result = result_with(0, "old\n");
-        result.stdout = format!("load text {}  2 passing (5ms)\n", "\u{1b}[2J\u{1b}[1;3H");
-        result.truncated = true;
-        let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
-        assert!(finish_step(&step, &invocation, &mut result).is_none());
-        assert_eq!(result.exit_code, VERIFY_STEP_NO_TESTS_EXIT_CODE);
-        assert!(
-            result.stderr.starts_with(
-                "Could not verify: Mocha's output was cut before its test summary. The step cannot be counted as a pass."
-            ),
-            "{}",
-            result.stderr
-        );
-        drop(invocation);
-        assert_eq!(RUNNER_KINDS.len(), 1);
-        assert!(std::ptr::eq(RUNNER_KINDS[0], &VITEST));
-    }
-
     #[test]
     fn runner_evidence_invocation_dir_is_exclusive_and_contained() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3471,6 +3903,27 @@ mod tests {
             assert!(real.exists());
         }
         {
+            let parent = tempfile::tempdir().unwrap();
+            let a = parent.path().join("a");
+            let b = parent.path().join("b");
+            let id = "fixed-id";
+            let rel = format!(".ledgerful/tmp/runner-reports/{id}");
+            let a_folder = a.join(&rel);
+            let b_folder = b.join(&rel);
+            std::fs::create_dir_all(&a_folder).unwrap();
+            std::fs::create_dir_all(&b_folder).unwrap();
+            let canonical_a = std::fs::canonicalize(&a).unwrap();
+            assert!(verify_created_folder(&a_folder, &canonical_a, &rel).is_ok());
+            let a_tmp = a.join(".ledgerful").join("tmp");
+            let b_tmp = b.join(".ledgerful").join("tmp");
+            std::fs::remove_dir_all(&a_tmp).unwrap();
+            make_dir_link(&a_tmp, &b_tmp);
+            assert!(verify_created_folder(&a_folder, &canonical_a, &rel).is_err());
+            assert!(b_folder.is_dir());
+            remove_dir_link(&a_tmp);
+            assert!(b_folder.is_dir());
+        }
+        {
             let tmp = tempfile::tempdir().unwrap();
             let (_args, step) = planned_step("src/a.js", release, 1);
             let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
@@ -3662,6 +4115,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn runner_evidence_invocation_rejects_moved_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        let a = parent.path().join("a");
+        let b = parent.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(b.join(".ledgerful")).unwrap();
+        let release = &VITEST_RELEASES[1];
+        let (mut args, step) = planned_step("src/a.js", release, 1);
+        let mut invocation = ReportInvocation::create(&a, &a).unwrap();
+        invocation.prepare_step(&mut args, &step).unwrap();
+        let token = invocation.tokens[0].1.clone();
+        let rel = invocation.rel.clone();
+        let module_name = format!("{REPORTER_FILE_PREFIX}{token}.mjs");
+        let a_tmp = a.join(".ledgerful").join("tmp");
+        let b_tmp = b.join(".ledgerful").join("tmp");
+        std::fs::rename(&a_tmp, &b_tmp).unwrap();
+        make_dir_link(&a_tmp, &b_tmp);
+        assert!(!invocation.revalidate_chain());
+        let b_folder = b.join(&rel);
+        let b_module = b_folder.join(&module_name);
+        assert!(b_module.is_file());
+        drop(invocation);
+        assert!(b_folder.is_dir());
+        assert!(b_module.is_file());
+        remove_dir_link(&a_tmp);
+    }
+
     fn module_path_in(folder: &Path, token: &str) -> PathBuf {
         folder.join(format!("{REPORTER_FILE_PREFIX}{token}.mjs"))
     }
@@ -3787,12 +4268,9 @@ mod tests {
             let kept = preflight_runner_steps(&[(command, program, args.as_slice())]).unwrap();
             assert!(kept[0].is_none(), "{program} {command}");
         }
-        assert_eq!(parse_vitest_version("5.1.2"), Some((5, 1, 2)));
-        assert_eq!(parse_vitest_version("4.1.12"), Some((4, 1, 12)));
-        assert_eq!(
-            parse_vitest_version("999999999.0.0"),
-            Some((999999999, 0, 0))
-        );
+        assert_eq!(parse_version("5.1.2"), Some((5, 1, 2)));
+        assert_eq!(parse_version("4.1.12"), Some((4, 1, 12)));
+        assert_eq!(parse_version("999999999.0.0"), Some((999999999, 0, 0)));
         for bad in [
             "1000000000.0.0",
             "5.1",
@@ -3804,7 +4282,7 @@ mod tests {
             " 5.1.2",
             "",
         ] {
-            assert_eq!(parse_vitest_version(bad), None, "{bad}");
+            assert_eq!(parse_version(bad), None, "{bad}");
         }
         {
             let tmp = tempfile::tempdir().unwrap();
@@ -4070,6 +4548,563 @@ mod tests {
         assert_eq!(
             parse_parts(&missing_report, &missing_receipt, &expect),
             Err(ParseFault::NoReceipt)
+        );
+    }
+
+    // ---- 0702: Mocha evidence tests ----
+
+    const MOCHA_PLANNED: &str = "node_modules/mocha/bin/mocha.js --forbid-only --fail-zero --no-watch --no-dry-run --no-delay --no-invert --reporter=min";
+    const MOCHA_CLEAR: &str = "\u{1b}[2J\u{1b}[1;3H";
+
+    fn mocha_words(command: &str) -> Vec<String> {
+        command.split_whitespace().map(String::from).collect()
+    }
+
+    fn mocha_planned_step(files: &str) -> RunnerStep {
+        match recognise(&mocha_words(&format!("{MOCHA_PLANNED} {files}"))) {
+            RunnerRecognition::Runner(step) => step,
+            other => {
+                panic!("the planned Mocha command must be recognised as a runner, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn runner_evidence_mocha_recognition_table() {
+        for files in ["test/a.test.js", "src/b.test.js test/a.test.js"] {
+            let step = mocha_planned_step(files);
+            assert_eq!(step.kind.display, "Mocha", "{files}");
+            assert_eq!(step.source, EvidenceSource::CapturedStdout, "{files}");
+            assert!(step.kind.reporter_source.is_none(), "{files}");
+        }
+        let kinds: Vec<&str> = RUNNER_KINDS.iter().map(|kind| kind.display).collect();
+        assert_eq!(kinds, ["Vitest", "Mocha"]);
+        let flags = "--forbid-only --fail-zero --no-watch --no-dry-run --no-delay --no-invert --reporter=min";
+        let entry = "node_modules/mocha/bin/mocha.js";
+        let malformed = [
+            format!("node_modules\\mocha\\bin\\mocha.js {flags} test/a.test.js"),
+            format!("./{entry} {flags} test/a.test.js"),
+            format!("node_modules/mocha/bin/_mocha {flags} test/a.test.js"),
+            format!("Node_Modules/Mocha/bin/mocha.js {flags} test/a.test.js"),
+            format!(
+                "{entry} --forbid-only --fail-zero --no-watch --no-dry-run --no-delay --reporter=min test/a.test.js"
+            ),
+            format!(
+                "{entry} --fail-zero --forbid-only --no-watch --no-dry-run --no-delay --no-invert --reporter=min test/a.test.js"
+            ),
+            format!("{entry} --forbid-only {flags} test/a.test.js"),
+            format!("{entry} {flags} --bail test/a.test.js"),
+            format!("{entry} {flags} test/a.test.js --bail"),
+            format!("{entry} {flags}"),
+            entry.to_string(),
+            format!("{entry} {flags} /tmp/a.test.js"),
+            format!("{entry} {flags} C:/tmp/a.test.js"),
+            format!("{entry} {flags} ../a.test.js"),
+            format!("{entry} {flags} test/../a.test.js"),
+            format!("{entry} {flags} ./test/a.test.js"),
+            format!("{entry} {flags} test//a.test.js"),
+            format!("{entry} {flags} test\\a.test.js"),
+            format!("{entry} {flags} -a.test.js"),
+            format!("{entry} {flags} test/-a.test.js"),
+            format!("{entry} {flags} test/*.test.js"),
+            format!("{entry} {flags} test/a.test.js test/[b].test.js"),
+        ];
+        for command in &malformed {
+            let args = mocha_words(command);
+            assert!(
+                matches!(recognise(&args), RunnerRecognition::Malformed(_)),
+                "{command}: {:?}",
+                recognise(&args)
+            );
+            let err =
+                preflight_runner_steps(&[(command.as_str(), "node", args.as_slice())]).unwrap_err();
+            assert!(
+                err.starts_with("refusing to start a malformed test-runner step ("),
+                "{command}: {err}"
+            );
+        }
+        let mut empty_path = mocha_words(&format!("{entry} {flags}"));
+        empty_path.push(String::new());
+        assert!(matches!(
+            recognise(&empty_path),
+            RunnerRecognition::Malformed(_)
+        ));
+        let late = mocha_words(&format!("--no-warnings {entry} {flags} test/a.test.js"));
+        let err = preflight_runner_steps(&[("late entry", "node", late.as_slice())]).unwrap_err();
+        assert!(err.contains("(not a planned node command)"), "{err}");
+
+        let node_test = mocha_words("--test src/a.test.js");
+        let planned = mocha_words(&format!("{MOCHA_PLANNED} test/a.test.js"));
+        let kept = preflight_runner_steps(&[
+            ("node test", "node", node_test.as_slice()),
+            ("another program", "git", planned.as_slice()),
+        ])
+        .unwrap();
+        assert!(kept.iter().all(Option::is_none), "{kept:?}");
+
+        let vitest = args_for("src/a.js", &VITEST_RELEASES[1], 1);
+        let kept = preflight_runner_steps(&[
+            ("mocha", "node", planned.as_slice()),
+            ("vitest", "node", vitest.as_slice()),
+            ("mocha again", "node", planned.as_slice()),
+        ])
+        .unwrap();
+        let shown: Vec<&str> = kept
+            .iter()
+            .map(|step| step.as_ref().map_or("none", |step| step.kind.display))
+            .collect();
+        assert_eq!(shown, ["Mocha", "Vitest", "Mocha"]);
+
+        // Nothing is added to the command and no file is written for the step.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
+        let step = mocha_planned_step("test/a.test.js");
+        let mut args = planned.clone();
+        invocation.prepare_step(&mut args, &step).unwrap();
+        assert_eq!(args, planned);
+        assert!(
+            std::fs::read_dir(&invocation.folder)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn runner_evidence_mocha_summary_table() {
+        let step = mocha_planned_step("test/a.test.js");
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |stdout: &str, exit_code: i32, truncated: bool| {
+            let mut result = result_with(exit_code, "old\n");
+            result.stdout = stdout.to_string();
+            result.truncated = truncated;
+            let invocation = ReportInvocation::create(tmp.path(), tmp.path()).unwrap();
+            let observation = finish_step(&step, &invocation, &mut result);
+            assert_eq!(result.stdout, stdout, "the captured output stays as it was");
+            (observation, result)
+        };
+        let max = u64::MAX;
+        for (label, stdout, passed, pending) in [
+            (
+                "one passing",
+                format!("LOADED test/a.test.js\n{MOCHA_CLEAR}RAN a one\n\n  1 passing (3ms)\n\n"),
+                1,
+                0,
+            ),
+            (
+                "passing and pending",
+                format!("{MOCHA_CLEAR}\n  2 passing (5ms)\n  1 pending\n\n"),
+                2,
+                1,
+            ),
+            (
+                "zero failing is no failure",
+                "\n  2 passing (5ms)\n  0 failing\n".to_string(),
+                2,
+                0,
+            ),
+            (
+                "windows line ends",
+                format!("{MOCHA_CLEAR}\r\n  2 passing (5ms)\r\n  1 pending\r\n\r\n"),
+                2,
+                1,
+            ),
+            (
+                "colours",
+                format!(
+                    "{MOCHA_CLEAR}\n\u{1b}[92m \u{1b}[0m\u{1b}[32m 2 passing\u{1b}[0m\u{1b}[90m (5ms)\u{1b}[0m\n\u{1b}[36m \u{1b}[0m\u{1b}[36m 1 pending\u{1b}[0m\n"
+                ),
+                2,
+                1,
+            ),
+            ("seconds", "\n  1 passing (2s)\n".to_string(), 1, 0),
+            ("minutes", "\n  1 passing (1m)\n".to_string(), 1, 0),
+            ("hours", "\n  1 passing (1h)\n".to_string(), 1, 0),
+            ("days", "\n  1 passing (1d)\n".to_string(), 1, 0),
+            (
+                "largest number",
+                format!("\n  {max} passing (3ms)\n"),
+                max,
+                0,
+            ),
+            (
+                "output right before the summary",
+                format!("{MOCHA_CLEAR}RAN a one\n  1 passing (3ms)\n"),
+                1,
+                0,
+            ),
+            (
+                "summary without a last line end",
+                "\n  1 passing (3ms)".to_string(),
+                1,
+                0,
+            ),
+            (
+                "output that only resembles a count",
+                "passing 3\n3passing\n3 passings\n\n  1 passing (3ms)\n".to_string(),
+                1,
+                0,
+            ),
+            (
+                "a sentence right after the clear-screen",
+                format!("{MOCHA_CLEAR}3 pending invoices\n\n  1 passing (3ms)\n\n"),
+                1,
+                0,
+            ),
+            (
+                "sentences before and after the summary",
+                "2 failing sensors\n  4 passing grades\n\n  1 passing (3ms)\n  2 pending\n\n  3 pending invoices\n"
+                    .to_string(),
+                1,
+                2,
+            ),
+            (
+                "punctuation after the word",
+                format!(
+                    "{MOCHA_CLEAR}3 pending, 7 paid\n  3 pending: invoices\n\n  1 passing (3ms)\n\n3 pending (of 10 invoices)\n2 failing.\n2 failing (15ms)\n"
+                ),
+                1,
+                0,
+            ),
+            (
+                "a queue status with a time",
+                format!("{MOCHA_CLEAR}3 pending (2s)\n\n  1 passing (3ms)\n"),
+                1,
+                0,
+            ),
+            (
+                "blanks after the word",
+                "3 pending  invoices\n4 passing\tgrades\n\n  1 passing (3ms)\n\n  3 failing  sensors\n"
+                    .to_string(),
+                1,
+                0,
+            ),
+            (
+                "a number directly below the summary",
+                "\n  1 passing (3ms)\n  3 people\n  4) d\n".to_string(),
+                1,
+                0,
+            ),
+            (
+                "a sentence directly below the summary",
+                "\n  1 passing (3ms)\n3 pending invoices\n".to_string(),
+                1,
+                0,
+            ),
+        ] {
+            let (observation, result) = run(&stdout, 0, false);
+            assert_eq!(result.exit_code, 0, "{label}: {}", result.stderr);
+            assert_eq!(result.stderr, "old\n", "{label}");
+            assert_eq!(
+                observation.map(|seen| seen.counts),
+                Some(TestCounts {
+                    passed,
+                    failed: 0,
+                    pending,
+                    todo: 0
+                }),
+                "{label}"
+            );
+        }
+
+        let unread = "Mocha's test summary could not be read";
+        let ambiguous = "Mocha's test summary is ambiguous";
+        for (label, stdout, reason) in [
+            (
+                "zero passing",
+                format!("{MOCHA_CLEAR}\n  0 passing (1ms)\n\n"),
+                "Mocha ran no tests for this step (report: 0 passed, 0 failed, 0 skipped, 0 todo)",
+            ),
+            (
+                "pending only",
+                format!("{MOCHA_CLEAR}\n  0 passing (1ms)\n  2 pending\n\n"),
+                "Mocha ran no tests for this step (report: 0 passed, 0 failed, 2 skipped, 0 todo)",
+            ),
+            (
+                "failing on exit 0",
+                format!(
+                    "{MOCHA_CLEAR}\n  1 passing (4ms)\n  1 failing\n\n  1) e\n       e one:\n     Error: E-FAIL\n"
+                ),
+                "Mocha's test report lists 1 failed test(s) although Mocha exited 0",
+            ),
+            ("nothing at all", String::new(), unread),
+            ("no summary", format!("{MOCHA_CLEAR}RAN a one\n"), unread),
+            ("no passing line", "\n  1 pending\n".to_string(), unread),
+            ("leading zero", "\n  01 passing (3ms)\n".to_string(), unread),
+            (
+                "too large",
+                "\n  18446744073709551616 passing (3ms)\n".to_string(),
+                unread,
+            ),
+            ("no duration", "\n  1 passing\n".to_string(), unread),
+            (
+                "unknown duration",
+                "\n  1 passing (soon)\n".to_string(),
+                unread,
+            ),
+            (
+                "duration without digits",
+                "\n  1 passing (ms)\n".to_string(),
+                unread,
+            ),
+            ("one space", " 1 passing (3ms)\n".to_string(), unread),
+            (
+                "text after the pending count",
+                "\n  1 passing (3ms)\n  1 pending now\n".to_string(),
+                unread,
+            ),
+            (
+                "two blanks inside the failing line",
+                "\n  1 passing (3ms)\n  1  failing\n".to_string(),
+                unread,
+            ),
+            (
+                "no blank inside the failing line",
+                "\n  1 passing (3ms)\n  1failing\n".to_string(),
+                unread,
+            ),
+            (
+                "the only summary is above the clear-screen",
+                format!("  1 passing (3ms)\n\n{MOCHA_CLEAR}"),
+                unread,
+            ),
+            (
+                "cut-off failing line",
+                "\n  1 passing (3ms)\n  1 fail".to_string(),
+                unread,
+            ),
+            (
+                "cut-off line below the pending count",
+                "\n  1 passing (3ms)\n  1 pending\n  1 ".to_string(),
+                unread,
+            ),
+            (
+                "escape inside the line",
+                "\n  1 \u{1b}[Kpassing (3ms)\n".to_string(),
+                unread,
+            ),
+            (
+                "escape after the line",
+                "\n  1 passing (3ms)\u{1b}[K\n".to_string(),
+                unread,
+            ),
+            (
+                "escape inside the failing line",
+                "\n  1 passing (3ms)\n  1 \u{1b}[Kfailing\n".to_string(),
+                unread,
+            ),
+            (
+                "another escape inside the failing line",
+                "\n  1 passing (3ms)\n  1 \u{1b}[1~failing\n".to_string(),
+                unread,
+            ),
+            (
+                "two summaries",
+                "\n  1 passing (3ms)\n\n  2 passing (3ms)\n".to_string(),
+                ambiguous,
+            ),
+            (
+                "second clear-screen",
+                format!("{MOCHA_CLEAR}\n  1 passing (3ms)\n{MOCHA_CLEAR}\n  2 passing (3ms)\n"),
+                ambiguous,
+            ),
+            (
+                "a test prints a summary first",
+                format!("{MOCHA_CLEAR}  5 passing (1ms)\nmore\n\n  1 passing (3ms)\n"),
+                ambiguous,
+            ),
+            (
+                "a test prints a failing count",
+                "3 failing\n\n  1 passing (3ms)\n".to_string(),
+                ambiguous,
+            ),
+            (
+                "pending after failing",
+                "\n  1 passing (3ms)\n  1 failing\n  1 pending\n".to_string(),
+                ambiguous,
+            ),
+            (
+                "a count apart from the summary",
+                "\n  1 passing (3ms)\n\n  1 pending\n".to_string(),
+                ambiguous,
+            ),
+        ] {
+            let (observation, result) = run(&stdout, 0, false);
+            assert!(observation.is_none(), "{label}: {observation:?}");
+            assert_eq!(result.exit_code, 125, "{label}");
+            assert_eq!(
+                result.stderr,
+                format!("Could not verify: {reason}. The step cannot be counted as a pass.\nold\n"),
+                "{label}"
+            );
+        }
+
+        let (observation, result) = run("\n  1 passing (3ms)\n", 0, true);
+        assert!(observation.is_none());
+        assert_eq!(result.exit_code, 125);
+        assert_eq!(
+            result.stderr,
+            "Could not verify: Mocha's output was cut before its test summary. The step cannot be counted as a pass.\nold\n"
+        );
+
+        for code in [1, 7, 124, 125, 255] {
+            for stdout in ["\n  1 passing (3ms)\n", ""] {
+                let (observation, result) = run(stdout, code, false);
+                assert!(observation.is_none(), "{code}");
+                assert_eq!(result.exit_code, code);
+                assert_eq!(result.stderr, "old\n", "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn runner_evidence_mocha_recheck_table() {
+        let step = mocha_planned_step("test/a.test.js");
+        let project = || {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(repo.join("node_modules/mocha/bin")).unwrap();
+            std::fs::create_dir_all(repo.join("test")).unwrap();
+            for (name, body) in [
+                ("package.json", "{\"scripts\":{\"test\":\"mocha\"}}\n"),
+                (
+                    "node_modules/mocha/package.json",
+                    "{\"name\":\"mocha\",\"version\":\"12.0.3\"}\n",
+                ),
+                ("node_modules/mocha/bin/mocha.js", "// x\n"),
+                ("test/a.test.js", "// x\n"),
+            ] {
+                std::fs::write(repo.join(name), body).unwrap();
+            }
+            let root = dunce::canonicalize(&repo).unwrap();
+            (tmp, root)
+        };
+        let settings = |list: &str| {
+            format!(
+                "the project has Mocha settings ({list}), which can add test files to, drop test files from or change the result of a run, so fast scope cannot tell which test files would run"
+            )
+        };
+        let not_installed = "Mocha is not installed in node_modules at the repository root (node_modules/mocha/package.json must name mocha and give a version written MAJOR.MINOR.PATCH, and node_modules/mocha/bin/mocha.js must exist), so fast scope cannot start it (install the project's dependencies)";
+        {
+            let (_tmp, root) = project();
+            assert_eq!(recheck_before_spawn(&step, &root, &root), Ok(()));
+        }
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 8] = [
+            ("version", |root| {
+                std::fs::write(
+                    root.join("node_modules/mocha/package.json"),
+                    "{\"name\":\"mocha\",\"version\":\"12.0.4\"}\n",
+                )
+                .unwrap();
+            }),
+            ("removed", |root| {
+                std::fs::remove_dir_all(root.join("node_modules/mocha")).unwrap();
+            }),
+            ("root settings", |root| {
+                std::fs::write(root.join(".mocharc.json"), "{}\n").unwrap();
+            }),
+            ("parent settings", |root| {
+                std::fs::write(root.parent().unwrap().join(".mocharc.yml"), "x: 1\n").unwrap();
+            }),
+            ("other script", |root| {
+                std::fs::write(
+                    root.join("package.json"),
+                    "{\"scripts\":{\"test\":\"mocha --recursive\"}}\n",
+                )
+                .unwrap();
+            }),
+            ("pretest", |root| {
+                std::fs::write(
+                    root.join("package.json"),
+                    "{\"scripts\":{\"pretest\":\"node x.js\",\"test\":\"mocha\"}}\n",
+                )
+                .unwrap();
+            }),
+            ("posttest", |root| {
+                std::fs::write(
+                    root.join("package.json"),
+                    "{\"scripts\":{\"posttest\":\"node x.js\",\"test\":\"mocha\"}}\n",
+                )
+                .unwrap();
+            }),
+            ("package key", |root| {
+                std::fs::write(
+                    root.join("package.json"),
+                    "{\"scripts\":{\"test\":\"mocha\"},\"mocha\":{}}\n",
+                )
+                .unwrap();
+            }),
+        ];
+        for (label, change) in changes {
+            let (_tmp, root) = project();
+            change(&root);
+            let parent = root
+                .parent()
+                .unwrap()
+                .display()
+                .to_string()
+                .replace('\\', "/");
+            let reason = match label {
+                "version" => "the installed Mocha is version 12.0.4; fast scope plans Mocha 11.0.0 to 12.0.3 only (four releases were tried, and other releases have not been checked)".to_string(),
+                "removed" => not_installed.to_string(),
+                "root settings" => settings(".mocharc.json"),
+                "parent settings" => settings(&format!("{parent}/.mocharc.yml")),
+                "other script" => {
+                    "the `test` script of package.json is not exactly `mocha`".to_string()
+                }
+                "pretest" | "posttest" => "package.json has a `pretest` or `posttest` script, which npm runs around `test` and a direct `mocha` run would skip".to_string(),
+                _ => settings("package.json (mocha key)"),
+            };
+            assert_eq!(
+                recheck_before_spawn(&step, &root, &root),
+                Err(format!(
+                    "refusing to start Mocha: the project changed after planning, {reason}"
+                )),
+                "{label}"
+            );
+        }
+        let (_tmp, root) = project();
+        let launch = root.join("test");
+        assert_eq!(
+            recheck_before_spawn(&step, &root, &launch),
+            Err(format!(
+                "refusing to start Mocha: the project changed after planning, ledgerful verify is running from {}, not from the repository root {root}; fast scope starts Mocha in the folder it was launched from, so it plans Mocha only when launched from the repository root (run it from {root})",
+                launch.display(),
+                root = root.display()
+            ))
+        );
+    }
+
+    #[test]
+    fn runner_evidence_mocha_settings_scan_stops_when_a_folder_cannot_be_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("up").join("repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = dunce::canonicalize(&folder).unwrap();
+        let parent = root.parent().unwrap().to_path_buf();
+        let shown = parent.display().to_string().replace('\\', "/");
+        let denied = |path: &Path| {
+            if path.parent() == Some(parent.as_path()) {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                entry_exists(path)
+            }
+        };
+        assert_eq!(
+            scan_mocha_settings(&root, &root, false, &denied),
+            Err(format!(
+                "fast scope could not check {shown} for Mocha settings, so it cannot tell which test files would run"
+            ))
+        );
+        // Settings that were found are named, whatever else is unknown.
+        assert_eq!(
+            scan_mocha_settings(&root, &root, true, &denied),
+            Err("the project has Mocha settings (package.json (mocha key)), which can add test files to, drop test files from or change the result of a run, so fast scope cannot tell which test files would run".to_string())
+        );
+        assert_eq!(
+            scan_mocha_settings(&root, &root, false, &entry_exists),
+            Ok(())
         );
     }
 }
