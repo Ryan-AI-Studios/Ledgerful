@@ -4,15 +4,18 @@
 
 use super::{
     Host, NodePath, REMEDY, SCRIPT_EXTS, TEST_TIMEOUT_SECS, classify_path, directory_of, file_name,
-    folder_arg, folder_files, in_nested_package, join_dir, listed, real_directory, script_stem,
+    folder_arg, folder_files, in_nested_package, join_dir, listed, normalize_utf8_path,
+    real_directory, script_stem,
 };
 use crate::impact::packet::ImpactPacket;
 use crate::verify::plan::VerificationStep;
-use crate::verify::plan::deno::{MAX_ARG_BYTES, is_regular_file_within};
+use crate::verify::plan::deno::{
+    MAX_ARG_BYTES, has_only_normal_components, is_regular_file_within,
+};
 use crate::verify::runner_evidence::{MOCHA_ENTRY, MOCHA_FLAGS, is_safe_path, mocha_project_gate};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The names this planner takes as Mocha tests. Mocha's own default would run
 /// every file in `test`, helpers included, so another name there is refused.
@@ -58,17 +61,6 @@ impl CollectedMocha {
             self.sources.insert(norm);
         }
     }
-
-    /// Every rule compares names exactly, so each code path is first spelled as
-    /// on disk.
-    fn respell(&mut self, root: &Path) {
-        let mut paths = std::mem::take(&mut self.tests);
-        paths.append(&mut self.sources);
-        paths.append(&mut self.unclear);
-        for path in paths {
-            self.add_code(spelled_as_on_disk(root, &path));
-        }
-    }
 }
 
 /// A backslash is part of a file name outside Windows, and the shared
@@ -82,8 +74,9 @@ fn backslash_name(path: &Path) -> Option<String> {
 }
 
 /// New paths select tests; an old path (rename source) is only checked for
-/// `Unowned`, `Manifest` and a backslash.
-fn collect_mocha(packet: &ImpactPacket) -> CollectedMocha {
+/// `Unowned`, `Manifest` and a backslash. Every rule compares names and extensions
+/// exactly, so each path is first spelled as on disk.
+fn collect_mocha(packet: &ImpactPacket, root: &Path) -> CollectedMocha {
     let mut collected = CollectedMocha::default();
     for change in &packet.changes {
         let old = change.old_path.as_ref().map(|path| (path, false));
@@ -92,7 +85,10 @@ fn collect_mocha(packet: &ImpactPacket) -> CollectedMocha {
                 collected.special.insert(name);
                 continue;
             }
-            match classify_path(path) {
+            let spelled = normalize_utf8_path(path)
+                .filter(|norm| has_only_normal_components(norm))
+                .map(|norm| PathBuf::from(spelled_as_on_disk(root, &norm)));
+            match classify_path(spelled.as_deref().unwrap_or(path)) {
                 NodePath::Unowned(norm) => {
                     collected.unowned.insert(norm);
                 }
@@ -216,7 +212,7 @@ pub(super) fn plan_mocha_steps(
     mocha_options: Option<&OsStr>,
 ) -> Result<Vec<VerificationStep>, String> {
     let root = mocha_project_gate(repo_root, cwd, mocha_options).map_err(refuse)?;
-    let mut collected = collect_mocha(packet);
+    let mut collected = collect_mocha(packet, &root);
     refuse_listed(
         &collected.unowned,
         "changed path(s) outside what fast scope covers on a Node project",
@@ -235,7 +231,6 @@ pub(super) fn plan_mocha_steps(
         &collected.special,
         "changed Node path(s) contain characters that node or the command line may treat specially",
     )?;
-    collected.respell(&root);
     let nested: BTreeSet<String> = collected
         .code()
         .filter(|path| in_nested_package(&root, directory_of(path.as_str())))
