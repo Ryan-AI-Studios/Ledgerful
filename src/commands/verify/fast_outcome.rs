@@ -12,6 +12,7 @@ use crate::impact::packet::ImpactPacket;
 use crate::verify::plan::{FastLanguage, VerificationPlan, documents_only, is_document};
 use crate::verify::results::VerificationReport;
 use crate::verify::runner::VERIFY_STEP_TIMEOUT_EXIT_CODE;
+use crate::verify::runner_evidence::TestsRan;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -332,10 +333,11 @@ fn no_checks_line(outcome: &FastCheckOutcome) -> String {
 /// prints the aggregate pass line; verbose mode keeps the per-step lines and
 /// prints only the informational ones. Empty when the wording must not change:
 /// a failed run, or a run whose recorded results differ in number from the plan.
-pub(super) fn pass_lines(
+pub(super) fn pass_lines_with(
     outcome: &FastCheckOutcome,
     report: &VerificationReport,
     verbose: bool,
+    tests: Option<&TestsRan>,
 ) -> Vec<String> {
     if !report.overall_pass || report.results.len() != outcome.planned.len() {
         return Vec::new();
@@ -350,11 +352,24 @@ pub(super) fn pass_lines(
         )),
         FastKind::Checks | FastKind::PartlyChecked => {
             if !verbose {
-                lines.push(format!(
-                    "Verification passed: {} ran and succeeded ({}).",
-                    check_count_phrase(report.results.len()),
-                    names(report.results.iter().map(|result| result.command.as_str()))
-                ));
+                match tests {
+                    Some(tests) => lines.push(format!(
+                        "Verification passed: {} ran and succeeded ({}); {}",
+                        check_count_phrase(report.results.len()),
+                        names(
+                            outcome
+                                .planned
+                                .iter()
+                                .map(|check| check.description.as_str())
+                        ),
+                        tests.clause()
+                    )),
+                    None => lines.push(format!(
+                        "Verification passed: {} ran and succeeded ({}).",
+                        check_count_phrase(report.results.len()),
+                        names(report.results.iter().map(|result| result.command.as_str()))
+                    )),
+                }
             }
             if !outcome.unchecked_paths.is_empty() {
                 lines.push(format!(
@@ -373,17 +388,27 @@ pub(super) fn pass_lines(
     lines
 }
 
+#[cfg(test)]
+pub(super) fn pass_lines(
+    outcome: &FastCheckOutcome,
+    report: &VerificationReport,
+    verbose: bool,
+) -> Vec<String> {
+    pass_lines_with(outcome, report, verbose, None)
+}
+
 /// Quiet branch: print the aggregate lines and return true when they replace the
 /// old trailing `Verification passed` line.
 pub(super) fn print_pass_lines(
     outcome: Option<&FastCheckOutcome>,
     report: &VerificationReport,
     verbose: bool,
+    tests: Option<&TestsRan>,
 ) -> bool {
     let Some(outcome) = outcome else {
         return false;
     };
-    let lines = pass_lines(outcome, report, verbose);
+    let lines = pass_lines_with(outcome, report, verbose, tests);
     for line in &lines {
         println!("{line}");
     }
@@ -445,7 +470,7 @@ pub(super) fn print_after_assurance(
         return;
     };
     if report.overall_pass {
-        print_pass_lines(Some(outcome), report, true);
+        print_pass_lines(Some(outcome), report, true, None);
     } else if let Some(line) = not_run_line(outcome, report) {
         println!("{line}");
     }
@@ -656,6 +681,50 @@ mod tests {
             plan: Some(plan),
             packet,
         }
+    }
+
+    #[test]
+    fn fast_outcome_extends_the_pass_line_only_when_every_step_has_counts() {
+        use crate::verify::runner_evidence::{StepObservation, TestCounts, tests_ran};
+        let one = plan(&["vitest a"]);
+        let source = packet(&["src/a.js"]);
+        let outcome = dirty(FastLanguage::Node, &one, Some(&source));
+        let report = passing(&one);
+        let tests = tests_ran(
+            &[Some(StepObservation {
+                counts: TestCounts {
+                    passed: 3,
+                    failed: 0,
+                    pending: 2,
+                    todo: 1,
+                },
+            })],
+            1,
+        )
+        .expect("counted");
+        assert_eq!(
+            pass_lines_with(&outcome, &report, false, Some(&tests)),
+            vec![
+                "Verification passed: 1 check ran and succeeded (planned vitest a); 3 tests ran, as the runner reported; a quick check can miss affected tests."
+                    .to_string()
+            ]
+        );
+        assert!(pass_lines_with(&outcome, &report, true, Some(&tests)).is_empty());
+        assert_eq!(
+            pass_lines_with(&outcome, &report, true, Some(&tests)),
+            pass_lines_with(&outcome, &report, true, None)
+        );
+        assert_eq!(
+            pass_lines_with(&outcome, &report, false, None),
+            vec!["Verification passed: 1 check ran and succeeded (vitest a).".to_string()]
+        );
+        assert_eq!(
+            pass_lines_with(&outcome, &report, false, None),
+            pass_lines(&outcome, &report, false)
+        );
+        let failed = report_for(&one, &[1]);
+        assert!(pass_lines_with(&outcome, &failed, false, Some(&tests)).is_empty());
+        assert!(pass_lines_with(&outcome, &failed, false, None).is_empty());
     }
 
     #[test]

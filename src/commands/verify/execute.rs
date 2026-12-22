@@ -1074,6 +1074,8 @@ fn execute_verify_inner(
         )
     });
     let report = execution.report();
+    let tests_ran =
+        crate::verify::runner_evidence::tests_ran(execution.observations(), report.results.len());
 
     // 6. Final Reporting & IPC
     // Ordering on fail (non-json): step FAILURE lines (during run) → structured
@@ -1096,7 +1098,13 @@ fn execute_verify_inner(
 
         if should_print_suggested_actions(verbose, report.overall_pass) {
             VerificationReporter::report(&ctx, report);
-            println!("{}", format_assurance_line(&assurance));
+            println!(
+                "{}",
+                crate::verify::runner_evidence::reconcile_assurance_line(
+                    format_assurance_line(&assurance),
+                    tests_ran.as_ref()
+                )
+            );
             print_cheap_command_line(&report.results, report.overall_pass);
             fast_outcome::print_after_assurance(fast_check.as_ref(), report);
         } else {
@@ -1108,9 +1116,20 @@ fn execute_verify_inner(
             if !report.prediction_warnings.is_empty() {
                 VerificationReporter::print_prediction_warnings(&report.prediction_warnings);
             }
-            println!("{}", format_assurance_line(&assurance));
+            println!(
+                "{}",
+                crate::verify::runner_evidence::reconcile_assurance_line(
+                    format_assurance_line(&assurance),
+                    tests_ran.as_ref()
+                )
+            );
             if !print_cheap_command_line(&report.results, report.overall_pass)
-                && !fast_outcome::print_pass_lines(fast_check.as_ref(), report, false)
+                && !fast_outcome::print_pass_lines(
+                    fast_check.as_ref(),
+                    report,
+                    false,
+                    tests_ran.as_ref(),
+                )
             {
                 println!("Verification passed");
             }
