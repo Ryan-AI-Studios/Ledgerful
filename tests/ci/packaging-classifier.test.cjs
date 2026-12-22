@@ -166,17 +166,31 @@ test("the required OS matrix runs the packaging-only integration suite", () => {
   assert.match(job, /name: Install cargo-nextest\n\s+if: needs\.changes\.outputs\.rust == 'true' \|\| needs\.changes\.outputs\.packaging == 'true'/);
   assert.match(job, /name: Run packaging manifest integration tests\n\s+if: matrix\.first && needs\.changes\.outputs\.rust != 'true' && needs\.changes\.outputs\.packaging == 'true'/);
   assert.match(job, /cargo nextest run --package ledgerful --test integration --all-features --profile ci --no-tests fail -E 'test\(bump_manifests::\)'/);
-  assert.doesNotMatch(job, /continue-on-error:\s*true/);
+  // No part may skip its tests or hide that they failed.
+  assert.match(job, /name: Run fast tier \(default \+ integration\)\n        if: needs\.changes\.outputs\.rust == 'true'\n        shell: bash\n/);
+  assert.doesNotMatch(job, /continue-on-error/);
 });
 
 test("the required Windows check always runs and fails unless every part succeeded", () => {
   const begin = workflow.indexOf("\n  test-windows-gate:\n");
   const gate = workflow.slice(begin, workflow.indexOf("\n  test-slow:", begin));
   assert.ok(begin >= 0, "gate missing");
-  assert.match(gate, /\n    name: test \(windows-latest\)\n    needs: test\n    if: always\(\)\n/);
-  assert.match(gate, /RESULT: \$\{\{ needs\.test\.result \}\}/);
-  assert.match(gate, /\n          test "\$RESULT" = success\n/);
-  assert.doesNotMatch(gate, /continue-on-error/);
+  // The whole job, so that a condition, an early exit or another step is noticed.
+  assert.equal(gate, `
+  test-windows-gate:
+    name: test (windows-latest)
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every part of the test job
+        env:
+          RESULT: \${{ needs.test.result }}
+        run: |
+          echo "Result of all parts of the test job (Ubuntu included): $RESULT"
+          test "$RESULT" = success
+`);
   // Only the gate may report under the required name.
   assert.equal(workflow.split("name: test (windows-latest)").length, 2);
 });
@@ -187,6 +201,8 @@ test("the slow Windows tests run in two halves", () => {
   const slices = [...job.matchAll(/os: ([^,]+), slice: "slice:([^"]+)"/g)].map((part) => part.slice(1).join(" "));
   assert.deepEqual(slices, ["ubuntu-latest 1/1", "windows-latest 1/2", "windows-latest 2/2"]);
   assert.match(job, /--profile slow --partition \$\{\{ matrix\.slice \}\}\n/);
+  assert.match(job, /name: Run slow tier\n        if: needs\.changes\.outputs\.rust == 'true'\n        shell: bash\n/);
+  assert.doesNotMatch(job, /continue-on-error/);
 });
 
 test("multiple pages and uncertain API responses fail closed", () => {
