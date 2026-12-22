@@ -1143,7 +1143,8 @@ exit 0
             }
             let bin_dir = root.join("standin-bin");
             std::fs::create_dir_all(&bin_dir).unwrap();
-            let stand_in = bin_dir.join("node-standin");
+            // The step check judges `node` commands, so the stand-in has that name.
+            let stand_in = bin_dir.join("node");
             std::fs::write(&stand_in, STAND_IN_SCRIPT).unwrap();
             use std::os::unix::fs::PermissionsExt;
             let mut permissions = std::fs::metadata(&stand_in).unwrap().permissions();
@@ -1168,10 +1169,7 @@ exit 0
                 false,
                 false,
             );
-            ctx.config
-                .verify
-                .allowed_commands
-                .push("node-standin".to_string());
+            ctx.config.verify.allowed_commands.push("node".to_string());
             ctx
         }
 
