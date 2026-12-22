@@ -13999,7 +13999,7 @@ fn vitest_fast_symlinked_install_and_changed_file() {
         } else {
             let inside = root.join("inside-entry.txt");
             fs::write(&inside, body).unwrap();
-            inside
+            inside.into_std_path_buf()
         };
         let slot = root.join("node_modules/vitest").join(entry);
         fs::remove_file(&slot).unwrap();
