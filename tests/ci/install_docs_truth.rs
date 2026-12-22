@@ -3321,16 +3321,25 @@ fn advisory_topology(ci: &serde_yaml::Value, mutation: &serde_yaml::Value) -> Re
     {
         return fail("CI triggers");
     }
-    for name in ["test", "test-slow"] {
+    // The Windows machines must cover every part of the suite between them.
+    for (name, parts) in [
+        ("test", &["slice:1/3", "slice:2/3", "slice:3/3"][..]),
+        ("test-slow", &["slice:1/2", "slice:2/2"][..]),
+    ] {
         let test = workflow_job(ci, name)?;
+        let windows: Vec<_> = test
+            .get("strategy")
+            .and_then(|s| s.get("matrix"))
+            .and_then(|m| m.get("include"))
+            .and_then(serde_yaml::Value::as_sequence)
+            .ok_or("test matrix")?
+            .iter()
+            .filter(|row| yaml_str(row, "os") == Some("windows-latest"))
+            .filter_map(|row| yaml_str(row, "slice"))
+            .collect();
         if test.get("if").is_some()
             || yaml_str(test, "runs-on") != Some("${{ matrix.os }}")
-            || !test
-                .get("strategy")
-                .and_then(|s| s.get("matrix"))
-                .and_then(|m| m.get("os"))
-                .and_then(serde_yaml::Value::as_sequence)
-                .is_some_and(|os| os.iter().any(|v| v.as_str() == Some("windows-latest")))
+            || windows != parts
         {
             return fail("scheduled Windows test matrix");
         }
@@ -3364,6 +3373,8 @@ fn advisory_mutation_has_an_independent_scheduled_queue() {
             "  test-slow:\n",
             "  test-slow:\n    if: github.event_name != 'schedule'\n",
         ),
+        ("slice: \"slice:2/3\"", "slice: \"slice:1/3\""),
+        ("slice: \"slice:2/2\"", "slice: \"slice:1/2\""),
     ] {
         let changed = ci_src.replacen(from, to, 1);
         assert_ne!(changed, ci_src, "fixture anchor {from}");
