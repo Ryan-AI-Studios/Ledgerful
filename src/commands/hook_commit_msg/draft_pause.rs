@@ -49,8 +49,8 @@ impl DraftPause {
         (now < until && until <= now + Duration::hours(PAUSE_HOURS)).then_some(until)
     }
 
-    /// Take in the result of an attempt. After a pause one more timeout is
-    /// enough for the next one; only a draft starts the count again.
+    /// Take in the result of an attempt. A pause starts the count again, so
+    /// that a model which is only slow to load gets a second try after it.
     pub(super) fn record<T>(&mut self, result: &Result<T, DraftSkip>, now: DateTime<Utc>) {
         match result {
             Ok(_) => {
@@ -60,6 +60,7 @@ impl DraftPause {
             Err(DraftSkip::TimedOut) => {
                 self.timeouts = self.timeouts.saturating_add(1);
                 if self.timeouts >= TIMEOUTS_BEFORE_PAUSE {
+                    self.timeouts = 0;
                     self.paused_until = (now + Duration::hours(PAUSE_HOURS)).timestamp();
                 }
             }
@@ -98,13 +99,15 @@ mod tests {
         assert_eq!(state.paused_until(at(1)), Some(at(25)));
         assert_eq!(state.paused_until(at(24)), Some(at(25)));
         assert_eq!(state.paused_until(at(25)), None);
-        // Asked again after the pause; one more timeout pauses again.
+        // Asked twice again after the pause.
         state.record(&timed_out(), at(26));
-        assert_eq!(state.paused_until(at(26)), Some(at(50)));
+        assert_eq!(state.paused_until(at(26)), None);
+        state.record(&timed_out(), at(27));
+        assert_eq!(state.paused_until(at(27)), Some(at(51)));
     }
 
     #[test]
-    fn only_a_draft_starts_the_count_again() {
+    fn a_draft_clears_the_count_and_other_failures_do_not() {
         let mut state = DraftPause::default();
         state.record(&timed_out(), at(0));
         state.record::<()>(&Err(DraftSkip::ModelError("refused".to_string())), at(0));

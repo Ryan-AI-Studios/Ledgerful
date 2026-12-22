@@ -38,7 +38,7 @@ draft. `[Ledgerful] Drafting intent with the local model...` appears only when
 a draft is attempted. After two timeouts without a draft in between, the hook
 leaves that model alone for 24 hours, because every timeout costs the commit the
 full 2 seconds; it then prints `[Ledgerful] Local intent draft paused until <time>`.
-After the pause it asks again, and one more timeout starts the next pause. A
+After the pause it asks again, with the same rule. A
 draft that arrives in time clears the count, and a change of the model's URL or
 name in the configuration ends the pause. The state is kept per repository.
 Under `LEDGERFUL_NO_NETWORK` no draft is attempted.

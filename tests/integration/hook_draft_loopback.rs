@@ -441,6 +441,7 @@ fn hook_draft_slow_local_never_cascades() {
 
 /// 0717: a model that misses the budget twice is not asked a third time.
 #[test]
+#[allow(non_snake_case)]
 fn hook_draft_pauses_after_two_timeouts__slow() {
     let local = ConnProbe::hold();
     let repo = hook_repo(&local.url());
