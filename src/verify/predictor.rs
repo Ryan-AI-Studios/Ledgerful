@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use std::path::{Path, PathBuf};
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Optional verify-prediction embed budget (0285). Must not be 6s — TCP-open
 /// HTTP-dead would hang `embed_long_text` on a down backend.
@@ -305,13 +305,9 @@ impl OutcomePredictor {
         };
 
         let mut call_data = StructuralCallData::default();
-        let mut shared_names = Vec::new();
         if has_edges {
             match Self::fetch_structural_call_data(conn, &names, &seeds) {
-                Ok((data, shared)) => {
-                    call_data = data;
-                    shared_names = shared;
-                }
+                Ok(data) => call_data = data,
                 Err(err) => degraded("Call graph", err.to_string()),
             }
         }
@@ -324,35 +320,25 @@ impl OutcomePredictor {
             }
         }
 
-        if seeds.is_empty() {
+        // Nothing in the index can call a symbol of a new file yet.
+        let known_before = packet.changes.iter().any(|file| {
+            file.status != "Added" && file.symbols.as_ref().is_some_and(|s| !s.is_empty())
+        });
+        if seeds.is_empty() && known_before {
             let warning =
                 "Index-based prediction is incomplete: no changed symbol is bound to the index"
                     .to_string();
             warn!("{warning}");
             warnings.push(warning);
         }
-        if !shared_names.is_empty() {
-            let shown = shared_names[..shared_names.len().min(5)].join(", ");
-            let more = match shared_names.len().saturating_sub(5) {
-                0 => String::new(),
-                n => format!(" and {n} more"),
-            };
-            let warning = format!(
-                "Calls known only by name were not used for {shown}{more}: the name can also mean an unchanged symbol"
-            );
-            warn!("{warning}");
-            warnings.push(warning);
-        }
-
         (call_data, test_mapping_data)
     }
 
-    /// Also returns the names whose name-only calls were left out.
     fn fetch_structural_call_data(
         conn: &Connection,
         names: &BTreeSet<&str>,
         seeds: &[Seed],
-    ) -> rusqlite::Result<(StructuralCallData, Vec<String>)> {
+    ) -> rusqlite::Result<StructuralCallData> {
         fn caller(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
             Ok((row.get(0)?, row.get(1)?))
         }
@@ -383,7 +369,8 @@ impl OutcomePredictor {
         }
 
         // A call without a target has only a name. Use it only when every symbol
-        // with that name is a changed one, or the index has none.
+        // with that name is a changed one, or the index has none. The rest is
+        // only logged: it is there in almost every change.
         let changed_ids: HashSet<i64> = seeds.iter().map(|seed| seed.symbol_id).collect();
         let mut shared = Vec::new();
         for &name in names {
@@ -412,7 +399,13 @@ impl OutcomePredictor {
             }
         }
 
-        Ok((StructuralCallData { callers }, shared))
+        if !shared.is_empty() {
+            debug!(
+                "calls known only by name not used, the name can also mean an unchanged symbol: {}",
+                shared.join(", ")
+            );
+        }
+        Ok(StructuralCallData { callers })
     }
 
     fn fetch_test_mapping_data(
@@ -599,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_free_function_name_drops_name_only_calls_and_says_so() {
+    fn shared_free_function_name_drops_name_only_calls() {
         let storage = same_name_twice("text", "text");
         let conn = storage.get_connection();
         let third = add_symbol(conn, "src/third.rs", "run", "run");
@@ -608,10 +601,7 @@ mod tests {
         let (callers, tests, warnings) = index_data(&storage, &packet_with_symbol("text", None));
         assert_eq!(callers, ["src/use_a.rs"]);
         assert_eq!(tests, ["tests/a.rs"]);
-        assert!(
-            warnings.iter().any(|w| w.contains("not used for text:")),
-            "{warnings:?}"
-        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
@@ -629,6 +619,11 @@ mod tests {
             warnings.iter().any(|w| w.contains("no changed symbol")),
             "{warnings:?}"
         );
+
+        // A new file is not in the index yet; that is no gap.
+        let mut added = packet.clone();
+        added.changes[0].status = "Added".into();
+        assert!(index_data(&storage, &added).2.is_empty());
 
         // The only `text` is the changed one.
         add_symbol(conn, "src/a.rs", "text", "text");
