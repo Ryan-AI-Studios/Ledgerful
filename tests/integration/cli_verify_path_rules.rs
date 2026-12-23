@@ -179,11 +179,14 @@ fn cli_verify_path_rules_run_beside_global_commands__slow() {
 #[test]
 #[allow(non_snake_case)]
 fn cli_verify_path_rules_say_when_the_change_cannot_be_read__slow() {
-    let tmp = tempdir().expect("tempdir");
-    let root = tmp.path();
-    write_rules(root, &[GLOBAL]);
+    let (_tmp, root) = repo();
+    write_rules(&root, &[GLOBAL]);
+    write(&root, "api/a.py", "A = 2\n");
+    save_report(&root);
+    // Git still finds the repository, but not what changed.
+    fs::write(root.join(".git/index"), "garbage").expect("damage the index");
 
-    let value = verify_json(root, &FULL_DRY_JSON);
+    let value = verify_json(&root, &FULL_DRY_JSON);
     assert_eq!(commands(&value), [GLOBAL], "{value}");
     assert!(
         value["fallbackReason"]
@@ -192,7 +195,7 @@ fn cli_verify_path_rules_say_when_the_change_cannot_be_read__slow() {
         "{value}"
     );
 
-    let human = ledgerful(root, &["verify", "--scope", "full", "--dry-run"]);
+    let human = ledgerful(&root, &["verify", "--scope", "full", "--dry-run"]);
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(stdout.contains(NOT_APPLIED), "{stdout}");
 }
