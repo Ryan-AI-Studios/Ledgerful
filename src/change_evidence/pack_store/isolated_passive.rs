@@ -208,6 +208,11 @@ fn snapshot_error(error: SnapshotError) -> GuardError {
 pub(super) fn guard_error(error: GuardError) -> PassiveReadError {
     match error {
         GuardError::Unavailable => PassiveReadError::ScopeUnavailable(ScopeCause::GuardUnavailable),
+        GuardError::CompanionMissing => {
+            PassiveReadError::ScopeUnavailable(ScopeCause::CompanionMissing)
+        }
+        GuardError::NoLiveOwner => PassiveReadError::ScopeUnavailable(ScopeCause::NoLiveOwner),
+        GuardError::Changed => PassiveReadError::ScopeUnavailable(ScopeCause::ChangedDuringRead),
         GuardError::Uninitialized => PassiveReadError::Uninitialized,
         GuardError::Busy => PassiveReadError::StorageBusy,
         GuardError::Deadline | GuardError::Budget => PassiveReadError::RequestBudget,
@@ -241,6 +246,16 @@ mod tests {
             PassiveReadError::ScopeUnavailable(ScopeCause::GuardUnavailable)
         );
         assert_eq!(guard_error(GuardError::Busy), PassiveReadError::StorageBusy);
+        for (error, cause) in [
+            (GuardError::CompanionMissing, ScopeCause::CompanionMissing),
+            (GuardError::NoLiveOwner, ScopeCause::NoLiveOwner),
+            (GuardError::Changed, ScopeCause::ChangedDuringRead),
+        ] {
+            assert_eq!(
+                guard_error(error),
+                PassiveReadError::ScopeUnavailable(cause)
+            );
+        }
         assert_eq!(
             pager_error(PagerError::Input(InputError::Unavailable)),
             PassiveReadError::ScopeUnavailable(ScopeCause::PagerUnavailable)

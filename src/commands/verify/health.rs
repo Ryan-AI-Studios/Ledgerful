@@ -1,3 +1,4 @@
+use crate::impact::packet::ImpactPacket;
 use crate::state::layout::Layout;
 use crate::verify::suggestions::query_ledger_status;
 use miette::Result;
@@ -14,6 +15,7 @@ use super::diagnostic::{
 pub(crate) fn execute_verify_health(
     layout: &Layout,
     config: &crate::config::model::Config,
+    packet: &ImpactPacket,
 ) -> Result<()> {
     println!(
         "{}",
@@ -25,10 +27,9 @@ pub(crate) fn execute_verify_health(
     let mut all_ok = true;
 
     let profile = crate::platform::repository::detect_repository(layout.root.as_std_path());
-    let empty_packet = crate::impact::packet::ImpactPacket::default();
     let rules = crate::policy::load::load_rules(layout).unwrap_or_default();
     let effective_plan = crate::verify::plan::build_plan(
-        &empty_packet,
+        packet,
         &rules,
         &[],
         &config.verify,
@@ -145,8 +146,9 @@ pub(crate) fn execute_verify_health(
 pub(crate) fn emit_verify_health_json(
     layout: &Layout,
     config: &crate::config::model::Config,
+    packet: &ImpactPacket,
 ) -> Result<()> {
-    let payload = collect_verify_health_json(layout, config);
+    let payload = collect_verify_health_json(layout, config, packet);
     println!("{}", payload.to_json_string()?);
     if payload.ok {
         Ok(())
@@ -160,12 +162,12 @@ pub(crate) fn emit_verify_health_json(
 fn collect_verify_health_json(
     layout: &Layout,
     config: &crate::config::model::Config,
+    packet: &ImpactPacket,
 ) -> VerifyHealthJson {
     let profile = crate::platform::repository::detect_repository(layout.root.as_std_path());
-    let empty_packet = crate::impact::packet::ImpactPacket::default();
     let rules = crate::policy::load::load_rules(layout).unwrap_or_default();
     let effective_plan = crate::verify::plan::build_plan(
-        &empty_packet,
+        packet,
         &rules,
         &[],
         &config.verify,
