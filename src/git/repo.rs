@@ -54,6 +54,17 @@ fn normalize_sha_hex(s: &str) -> String {
     s.trim().to_ascii_lowercase()
 }
 
+/// Merge base of `base` and HEAD, the commit that `base...HEAD` compares with.
+pub fn merge_base_with_head(repo: &Repository, base: &str) -> Option<String> {
+    let spec = format!("{}^{{commit}}", base.trim());
+    let base = repo.rev_parse_single(spec.as_str()).ok()?.detach();
+    let head = repo.head_id().ok()?.detach();
+    match repo.merge_base(base, head) {
+        Ok(Some(id)) => Some(id.detach().to_string()),
+        _ => None,
+    }
+}
+
 /// Where the running commit sits relative to worktree HEAD.
 ///
 /// `NotConsulted` means the caller did not ask. After both ids resolve,

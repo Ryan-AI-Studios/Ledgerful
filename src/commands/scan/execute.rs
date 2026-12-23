@@ -10,7 +10,7 @@ use crate::git::FileChange;
 use crate::git::RepoSnapshot;
 use crate::git::diff::get_diff_summary;
 use crate::git::metadata::{DEFAULT_MAX_COMMITS, collect_path_history};
-use crate::git::repo::{get_head_info, open_repo};
+use crate::git::repo::{get_head_info, merge_base_with_head, open_repo};
 use crate::git::status::get_repo_status;
 use crate::output::human::print_scan_summary;
 use crate::output::table::{apply_table_style, resolve_table_style};
@@ -554,13 +554,16 @@ pub fn execute_scan_with_opts(
             } else {
                 "working_tree"
             };
-            let history_opts = crate::impact::orchestrator::ImpactHistoryOpts::for_run(
+            let mut history_opts = crate::impact::orchestrator::ImpactHistoryOpts::for_run(
                 false,
                 crate::impact::budget::install_cancel_flag(),
                 analysis_mode,
                 timeout,
                 &config,
             );
+            history_opts.base_commit = base_ref
+                .as_deref()
+                .and_then(|base| merge_base_with_head(&repo, base));
             let mut impact_packet = if prospective {
                 let parsed = prospective_parsed
                     .clone()
@@ -629,13 +632,16 @@ pub fn execute_scan_with_opts(
             "working_tree"
         };
         let cancel = scan_cancel_flag();
-        let history_opts = crate::impact::orchestrator::ImpactHistoryOpts::for_run(
+        let mut history_opts = crate::impact::orchestrator::ImpactHistoryOpts::for_run(
             false,
             std::sync::Arc::clone(&cancel),
             analysis_mode,
             timeout,
             &config,
         );
+        history_opts.base_commit = base_ref
+            .as_deref()
+            .and_then(|base| merge_base_with_head(&repo, base));
         let mut impact_packet =
             crate::commands::impact::compute_impact_from_snapshot_in_memory_with_history(
                 &storage,

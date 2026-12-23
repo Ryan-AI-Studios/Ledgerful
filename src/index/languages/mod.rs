@@ -36,6 +36,136 @@ pub fn parse_symbols(path: &Path, content: &str) -> Result<Option<Vec<Symbol>>> 
     }
 }
 
+/// What the grammar says about a source text.
+pub(crate) struct SyntaxFacts {
+    pub has_errors: bool,
+    /// Byte ranges of all comments.
+    pub comments: Vec<std::ops::Range<usize>>,
+    /// Byte ranges of the outermost string literals, in source order.
+    pub strings: Vec<std::ops::Range<usize>>,
+    /// Where the text in front of a node begins (attributes, decorators and
+    /// wrapping nodes such as `export`), keyed by the node's byte range.
+    pub fronts: std::collections::HashMap<(usize, usize), usize>,
+}
+
+/// `None` for a language that is not supported or cannot be parsed at all.
+pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let language: tree_sitter::Language = match extension {
+        "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "ts" | "tsx" | "js" | "jsx" => typescript::select_ts_language(Some(path)),
+        "py" => tree_sitter_python::LANGUAGE.into(),
+        "go" => tree_sitter_go::LANGUAGE.into(),
+        "java" => tree_sitter_java::LANGUAGE.into(),
+        ext if is_cpp_ext(ext) => tree_sitter_cpp::LANGUAGE.into(),
+        _ => return None,
+    };
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).ok()?;
+    let tree = parser.parse(content, None)?;
+
+    let mut facts = SyntaxFacts {
+        has_errors: tree.root_node().has_error(),
+        comments: Vec::new(),
+        strings: Vec::new(),
+        fronts: std::collections::HashMap::new(),
+    };
+    let mut stack = vec![(tree.root_node(), tree.root_node().start_byte())];
+    while let Some((node, front)) = stack.pop() {
+        let mut cursor = node.walk();
+        // Start of the run of attributes or decorators before the next node.
+        let mut attributes = None;
+        // Only leading parts of `node` came before the current child.
+        let mut leading = true;
+        for child in node.children(&mut cursor) {
+            let kind = child.kind();
+            let (start, end) = (child.start_byte(), child.end_byte());
+            if kind.ends_with("comment") {
+                facts.comments.push(start..end);
+                continue;
+            }
+            if !child.is_named() {
+                // A group, a body or a second item of a list.
+                leading &= !matches!(kind, "(" | "{" | "[" | ",");
+                continue;
+            }
+            if matches!(
+                kind,
+                "attribute_item" | "attribute_declaration" | "decorator"
+            ) {
+                attributes.get_or_insert(start);
+                stack.push((child, start));
+                continue;
+            }
+            let mut child_front = attributes.take().unwrap_or(start);
+            if leading && wraps_declaration(node.kind()) {
+                child_front = child_front.min(front);
+            }
+            if child_front < start {
+                facts
+                    .fronts
+                    .entry((start, end))
+                    .and_modify(|known| *known = (*known).min(child_front))
+                    .or_insert(child_front);
+            }
+            leading &= is_leading_part(node.kind(), kind);
+            if kind.ends_with("string") || kind.ends_with("string_literal") {
+                facts.strings.push(start..end);
+            }
+            stack.push((child, child_front));
+        }
+    }
+
+    facts.strings.sort_by_key(|range| range.start);
+    let mut covered = 0;
+    facts.strings.retain(|range| {
+        let outermost = range.start >= covered;
+        covered = covered.max(range.end);
+        outermost
+    });
+    Some(facts)
+}
+
+/// Node kinds that only put something in front of the declaration they hold.
+fn wraps_declaration(kind: &str) -> bool {
+    matches!(
+        kind,
+        // TypeScript and JavaScript
+        "export_statement"
+            | "lexical_declaration"
+            | "variable_declaration"
+            | "variable_declarator"
+            | "public_field_definition"
+            | "ambient_declaration"
+            // Python
+            | "decorated_definition"
+            // Go
+            | "const_declaration"
+            | "var_declaration"
+            | "type_declaration"
+            // Java
+            | "field_declaration"
+            | "constant_declaration"
+            // C++
+            | "template_declaration"
+            | "friend_declaration"
+            | "linkage_specification"
+    )
+}
+
+/// Whether a named child of a wrapper may stand before the declaration.
+fn is_leading_part(parent: &str, child: &str) -> bool {
+    match parent {
+        // The name and type of `const X: T = () => ..`.
+        "variable_declarator" | "public_field_definition" => true,
+        // Modifiers and type of a Java field; a second declarator ends it.
+        "field_declaration" | "constant_declaration" => child != "variable_declarator",
+        "template_declaration" => matches!(child, "template_parameter_list" | "requires_clause"),
+        "linkage_specification" => child == "string_literal",
+        _ => false,
+    }
+}
+
 pub fn extract_calls(path: &Path, content: &str, symbols: &[Symbol]) -> Result<Vec<CallEdge>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_calls(path, content, symbols),

@@ -1,0 +1,123 @@
+//! What is known about the previous version of each changed file (0720).
+//! Lives for one run only: never serialized.
+
+use super::{ChangedFile, ImpactPacket};
+use crate::index::env_schema::EnvVarDep;
+use crate::index::symbols::Symbol;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeBasis {
+    /// Commit the run compares with. `None` means `HEAD`.
+    pub base_commit: Option<String>,
+    /// Keyed by `ChangedFile::path`. `None` until loaded.
+    pub files: Option<BTreeMap<PathBuf, FileBasis>>,
+    /// The entries of `env_var_deps` whose file is proven not to have referred to
+    /// the variable before. Another changed file may have.
+    pub new_env_vars: BTreeSet<EnvVarDep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileBasis {
+    pub previous: PreviousContent,
+    pub previous_symbols: Option<Vec<Symbol>>,
+    pub comparison: SymbolComparison,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolComparison {
+    /// A current symbol with no entry here is unknown.
+    pub symbol_changes: BTreeMap<SymbolId, SymbolChange>,
+    /// Current symbols that are private now and were public before.
+    pub narrowed: BTreeSet<SymbolId>,
+    /// Public symbols, entry points and handlers that are no longer found.
+    pub missing: Vec<Symbol>,
+    /// Both versions were read without syntax errors, so `missing` are removals.
+    pub removal_proven: bool,
+    /// Code outside all symbols and what stands in front of them differs.
+    pub outside_changed: bool,
+    /// A symbol that gets no reason of its own was edited, added or removed.
+    pub private_changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousContent {
+    /// The file is new: there was no previous version.
+    Absent,
+    Text(String),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolChange {
+    Unchanged,
+    Modified,
+    Added,
+}
+
+/// Survives `finalize`, which re-sorts symbols.
+pub type SymbolId = (String, Option<i32>);
+
+/// One entry per path. A path is listed twice when it is renamed or added in
+/// the index and edited again in the work tree; the rename (or addition) says
+/// where the file came from, whatever the order of the entries.
+pub(crate) fn primary_changes(changes: &[ChangedFile]) -> Vec<&ChangedFile> {
+    fn rank(change: &ChangedFile) -> (u8, Option<&PathBuf>) {
+        let status = match change.status.as_str() {
+            "Renamed" => 0,
+            "Added" => 1,
+            "Modified" => 2,
+            _ => 3,
+        };
+        (status, change.old_path.as_ref())
+    }
+
+    let mut by_path: BTreeMap<&PathBuf, &ChangedFile> = BTreeMap::new();
+    for change in changes {
+        by_path
+            .entry(&change.path)
+            .and_modify(|kept| {
+                if rank(change) < rank(kept) {
+                    *kept = change;
+                }
+            })
+            .or_insert(change);
+    }
+    by_path.into_values().collect()
+}
+
+/// Stable match key: always `Kind:qualified_or_name` so kind is never dropped
+/// when `qualified_name` is set (R1-05).
+pub(crate) fn symbol_match_key(sym: &Symbol) -> String {
+    let name = sym.qualified_name.as_deref().unwrap_or(sym.name.as_str());
+    format!("{:?}:{}", sym.kind, name)
+}
+
+pub(crate) fn symbol_id(sym: &Symbol) -> SymbolId {
+    (symbol_match_key(sym), sym.byte_start)
+}
+
+impl ImpactPacket {
+    /// How `sym` of `file` changed, or `None` when that is not known.
+    pub(crate) fn symbol_change(&self, file: &ChangedFile, sym: &Symbol) -> Option<SymbolChange> {
+        if self.analysis_mode == "prospective" {
+            return None;
+        }
+        if file.status == "Added" {
+            return Some(SymbolChange::Added);
+        }
+        self.symbol_comparison(file)?
+            .symbol_changes
+            .get(&symbol_id(sym))
+            .copied()
+    }
+
+    pub(crate) fn symbol_comparison(&self, file: &ChangedFile) -> Option<&SymbolComparison> {
+        if self.analysis_mode == "prospective" {
+            return None;
+        }
+        let basis = self.change_basis.files.as_ref()?.get(&file.path)?;
+        Some(&basis.comparison)
+    }
+}

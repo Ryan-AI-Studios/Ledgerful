@@ -56,7 +56,7 @@ fn test_risk_analysis_integration() {
         packet
             .risk_reasons
             .iter()
-            .any(|r| r.contains("Public symbol modified"))
+            .any(|r| r.contains("Public symbol in a changed file"))
     );
 }
 

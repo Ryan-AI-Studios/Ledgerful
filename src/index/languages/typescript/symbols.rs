@@ -192,7 +192,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
     Ok(Some(symbols))
 }
 
-fn select_ts_language(path: Option<&Path>) -> tree_sitter::Language {
+pub(crate) fn select_ts_language(path: Option<&Path>) -> tree_sitter::Language {
     match path.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
         Some("tsx") | Some("jsx") => tree_sitter_typescript::LANGUAGE_TSX.into(),
         _ => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
