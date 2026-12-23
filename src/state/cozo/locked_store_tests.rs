@@ -64,8 +64,7 @@ fn a_writable_open_does_not_wait_for_a_writer() {
     let relations = storage.get_relations().expect("read beside a writer");
     assert!(relations.iter().any(|name| name == "node"), "{relations:?}");
 
-    let put =
-        "?[id, label, category, risk_score, metadata] <- [['a', 'a', 'File', 0.0, null]] :put node";
+    let put = "?[key, value] <- [['locked_store_test', '1']] :put cozo_meta";
     let start = Instant::now();
     let error = match storage.run_script(put) {
         Ok(_) => panic!("the other connection holds the write lock"),
