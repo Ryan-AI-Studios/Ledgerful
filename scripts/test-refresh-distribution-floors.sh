@@ -132,6 +132,23 @@ else
   assert_fail "zero-pr write+check"
 fi
 
+# --- the index holds the latest version: whole sentences, no lag note --------
+seed_docs "${TMP}/current"
+mkdir -p "${TMP}/current-facts"
+printf 'v0.2.14\n' > "${TMP}/current-facts/latest.tag"
+printf '0.2.13\n0.2.14\n' > "${TMP}/current-facts/winget-dirs.txt"
+printf '2026-01-01\n' > "${TMP}/current-facts/as-of.txt"
+: > "${TMP}/current-facts/open-prs.txt"
+if bash "$SCRIPT" --write --docs-dir "${TMP}/current" --fixtures-dir "${TMP}/current-facts" \
+  && bash "$SCRIPT" --check --docs-dir "${TMP}/current" --fixtures-dir "${TMP}/current-facts" \
+  && grep -Fq 'GitHub Release **v0.2.14** is published.<!-- /lf-floor:I-57 -->' "${TMP}/current/installation.md" \
+  && grep -Fq 'GitHub **v0.2.14** published.<!-- /lf-floor:P-13 -->' "${TMP}/current/package-distribution.md" \
+  && grep -Fq 'GitHub Release **v0.2.14** is published (checked 2026-01-01).<!-- /lf-floor:P-217 -->' "${TMP}/current/package-distribution.md"; then
+  assert_pass "a current index gives whole sentences"
+else
+  assert_fail "a current index gives whole sentences"
+fi
+
 # --- several open PRs are sorted ------------------------------------------------
 seed_docs "${TMP}/multi"
 if bash "$SCRIPT" --write --docs-dir "${TMP}/multi" --fixtures-dir "${FIXTURES}/multi-prs"; then

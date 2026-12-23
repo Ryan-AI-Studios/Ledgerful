@@ -325,31 +325,35 @@ EOF
 lag_clause() {
   local index="$1" latest_ver="$2"
   if [[ "$index" == "$latest_ver" ]]; then
-    printf ''
+    printf '.'
     return
   fi
-  printf ' do not claim winget %s until that directory exists.' "$latest_ver"
+  printf '; do not claim winget %s until that directory exists.' "$latest_ver"
 }
 
 interior_i57() {
   local index="$1" tag_v="$2" date="$3" prs="$4" latest_ver="$5"
-  printf 'community index is live at **%s** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, %s). GitHub Release **%s** is published;%s%s' \
+  printf 'community index is live at **%s** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, %s). GitHub Release **%s** is published%s%s' \
     "$index" "$date" "$tag_v" "$(lag_clause "$index" "$latest_ver")" "$(pr_clause "$prs")"
 }
 
 interior_p13() {
   local index="$1" tag_v="$2" date="$3" prs="$4"
-  local extra=""
+  local latest_ver="$5"
+  local extra="" lag=""
+  if [[ "$index" != "$latest_ver" ]]; then
+    lag=", index may lag"
+  fi
   if [[ -n "$prs" ]]; then
     extra="$(pr_clause "$prs")"
   fi
-  printf 'Live at **%s** (manifests %s); GitHub **%s** published, index may lag.%s' \
-    "$index" "$date" "$tag_v" "$extra"
+  printf 'Live at **%s** (manifests %s); GitHub **%s** published%s.%s' \
+    "$index" "$date" "$tag_v" "$lag" "$extra"
 }
 
 interior_p191() {
   local index="$1" tag_v="$2" date="$3" prs="$4" latest_ver="$5"
-  printf 'live on winget at **%s** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, %s). GitHub Release **%s** is published;%s%s' \
+  printf 'live on winget at **%s** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, %s). GitHub Release **%s** is published%s%s' \
     "$index" "$date" "$tag_v" "$(lag_clause "$index" "$latest_ver")" "$(pr_clause "$prs")"
 }
 
@@ -360,11 +364,11 @@ interior_p215() {
 
 interior_p217() {
   local index="$1" tag_v="$2" date="$3" prs="$4" latest_ver="$5"
-  local lag=""
+  local lag="."
   if [[ "$index" != "$latest_ver" ]]; then
-    lag=" do not claim ${latest_ver} live until that directory exists."
+    lag="; do not claim ${latest_ver} live until that directory exists."
   fi
-  printf 'community index **%s**. GitHub Release **%s** published %s;%s%s' \
+  printf 'community index **%s**. GitHub Release **%s** is published (checked %s)%s%s' \
     "$index" "$tag_v" "$date" "$lag" "$(pr_clause "$prs")"
 }
 
@@ -497,7 +501,7 @@ check_site() {
 load_facts
 
 I57="$(interior_i57 "$FACT_INDEX" "$FACT_TAG_V" "$FACT_DATE" "$FACT_PRS" "$FACT_TAG")"
-P13="$(interior_p13 "$FACT_INDEX" "$FACT_TAG_V" "$FACT_DATE" "$FACT_PRS")"
+P13="$(interior_p13 "$FACT_INDEX" "$FACT_TAG_V" "$FACT_DATE" "$FACT_PRS" "$FACT_TAG")"
 P191="$(interior_p191 "$FACT_INDEX" "$FACT_TAG_V" "$FACT_DATE" "$FACT_PRS" "$FACT_TAG")"
 P215="$(interior_p215 "$FACT_INDEX" "$FACT_TAG_V" "$FACT_DATE")"
 P217="$(interior_p217 "$FACT_INDEX" "$FACT_TAG_V" "$FACT_DATE" "$FACT_PRS" "$FACT_TAG")"
