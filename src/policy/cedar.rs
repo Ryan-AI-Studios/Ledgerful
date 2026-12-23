@@ -135,9 +135,9 @@ impl CedarImporter {
     pub fn try_parse(
         &self,
         content: &str,
-    ) -> std::result::Result<Vec<CedarPolicy>, cedar_policy::ParseErrors> {
+    ) -> std::result::Result<Vec<CedarPolicy>, Box<cedar_policy::ParseErrors>> {
         let mut policies = Vec::new();
-        let policy_set = cedar_policy::PolicySet::from_str(content)?;
+        let policy_set = cedar_policy::PolicySet::from_str(content).map_err(Box::new)?;
 
         // 1. Process static and template-linked policies
         for policy in policy_set.policies() {
