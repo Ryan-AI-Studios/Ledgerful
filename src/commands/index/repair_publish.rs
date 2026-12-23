@@ -515,6 +515,8 @@ fn publish_steps(
             .into_diagnostic()?;
     }
 
+    // Asked before the deletes; the metadata is replaced below.
+    let had_centrality = crate::index::centrality::has_scores(live)?;
     // Derived tables: children first, then index metadata.
     for table in CLEARED_BY_FULL_INDEX
         .iter()
@@ -702,6 +704,9 @@ fn publish_steps(
     .into_diagnostic()?;
     // 0715: the publish deleted edges and changed symbols.
     crate::index::call_graph::invalidate_call_graph(live)?;
+    if had_centrality {
+        crate::index::centrality::set_stale(live)?;
+    }
     if let Some(millis) = call_graph_build_ms {
         crate::index::call_graph::set_build_ms(live, millis)?;
     }

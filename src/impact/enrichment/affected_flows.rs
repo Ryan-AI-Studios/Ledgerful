@@ -9,6 +9,7 @@
 use crate::impact::enrichment::blast::normalize_path;
 use crate::impact::enrichment::edge_confidence::{ConfidenceClass, confidence_class};
 use crate::impact::packet::{BlastEdge, BlastRadius, ChangedFile};
+use crate::index::derived_rows::{self, DerivedTable};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -28,6 +29,8 @@ pub enum AffectedFlowsStatus {
     MissingTable,
     NoChangeSeeds,
     Unavailable,
+    /// The index may lack route rows: the listed flows are not all.
+    Incomplete,
 }
 
 impl AffectedFlowsStatus {
@@ -38,6 +41,7 @@ impl AffectedFlowsStatus {
             Self::MissingTable => "missing_table",
             Self::NoChangeSeeds => "no_change_seeds",
             Self::Unavailable => "unavailable",
+            Self::Incomplete => "incomplete",
         }
     }
 }
@@ -903,7 +907,7 @@ pub fn compute_affected_flows(
     opts: &AffectedFlowsOpts,
 ) -> miette::Result<AffectedFlowsReport> {
     match match_affected_flows_uncapped(conn, changes, blast, opts)? {
-        MatchOutcome::Early(report) => Ok(report),
+        MatchOutcome::Early(report) => Ok(mark_incomplete(conn, report)),
         MatchOutcome::Matched(mut flows) => {
             let flow_total = flows.len();
             let flow_capped = flow_total > FLOWS_CAP;
@@ -915,16 +919,34 @@ pub fn compute_affected_flows(
             notes.sort();
             notes.dedup();
 
-            Ok(AffectedFlowsReport {
-                status: AffectedFlowsStatus::Available,
-                flow_count,
-                flow_capped,
-                flow_total,
-                flows,
-                notes,
-            })
+            Ok(mark_incomplete(
+                conn,
+                AffectedFlowsReport {
+                    status: AffectedFlowsStatus::Available,
+                    flow_count,
+                    flow_capped,
+                    flow_total,
+                    flows,
+                    notes,
+                },
+            ))
         }
     }
+}
+
+/// `available` and `empty_map` say that no flow is left out. With route rows
+/// missing that is not known.
+fn mark_incomplete(conn: &Connection, mut report: AffectedFlowsReport) -> AffectedFlowsReport {
+    if matches!(
+        report.status,
+        AffectedFlowsStatus::Available | AffectedFlowsStatus::EmptyMap
+    ) && let Some(note) = derived_rows::note(conn, &[DerivedTable::ApiRoutes])
+    {
+        report.status = AffectedFlowsStatus::Incomplete;
+        report.notes.push(note);
+        report.notes.sort();
+    }
+    report
 }
 
 /// Soft-open helper for PR path: existence-check only, never creates state.

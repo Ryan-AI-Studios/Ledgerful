@@ -295,6 +295,7 @@ fn mapping_freshness_row(
         mapping: probe_named_table(conn, "test_mapping"),
         routes: probe_named_table(conn, "api_routes"),
         embeddings: EmbeddingsProbe::NotConfigured,
+        derived: Vec::new(),
         permission_denied: false,
     })
     .into_iter()

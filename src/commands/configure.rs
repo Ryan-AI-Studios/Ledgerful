@@ -46,6 +46,9 @@ pub struct ConfigureEnvelope {
     pub items: Vec<ConfigChecklistItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied: Vec<AppliedItem>,
+    /// The route or data model rows that the items are read from can be missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_note: Option<String>,
 }
 
 /// CLI entry: resolve layout/storage/config, then [`execute_configure_in`].
@@ -109,6 +112,13 @@ pub fn execute_configure_in(
         kind: CONFIGURE_KIND.to_string(),
         items,
         applied,
+        index_note: crate::index::derived_rows::note(
+            storage.get_connection(),
+            &[
+                crate::index::derived_rows::DerivedTable::ApiRoutes,
+                crate::index::derived_rows::DerivedTable::DataModels,
+            ],
+        ),
     };
 
     emit_configure(&envelope, opts.json, out)?;
@@ -268,6 +278,9 @@ fn write_human(envelope: &ConfigureEnvelope, out: &mut impl Write) -> Result<()>
     writeln!(out, "id  status  next").into_diagnostic()?;
     for item in &envelope.items {
         writeln!(out, "{}  {}  {}", item.id, item.status.as_str(), item.next).into_diagnostic()?;
+    }
+    if let Some(note) = &envelope.index_note {
+        writeln!(out, "{note}").into_diagnostic()?;
     }
     Ok(())
 }

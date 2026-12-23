@@ -260,6 +260,10 @@ pub fn execute_data_models(args: DataModelsArgs) -> Result<()> {
             let model_rows = query_and_dedupe_data_models(conn, threshold)?;
             let (model_rows, fixtures_omitted) =
                 omit_fixture_data_model_rows(model_rows, include_fixtures);
+            let note = crate::index::derived_rows::note(
+                conn,
+                &[crate::index::derived_rows::DerivedTable::DataModels],
+            );
 
             if json {
                 let results: Vec<serde_json::Value> =
@@ -287,6 +291,9 @@ pub fn execute_data_models(args: DataModelsArgs) -> Result<()> {
                     reason.as_ref(),
                     true,
                 );
+                if let Some(note) = &note {
+                    crate::output::empty::attach_index_note(&mut output, note);
+                }
                 crate::output::json::emit(&output)?;
             } else {
                 println!(
@@ -317,6 +324,9 @@ pub fn execute_data_models(args: DataModelsArgs) -> Result<()> {
                     }
                     println!("{}", table);
                     print_data_models_omit_footer(fixtures_omitted);
+                }
+                if let Some(note) = &note {
+                    println!("  {note}");
                 }
             }
         }
@@ -388,6 +398,10 @@ pub fn execute_data_models(args: DataModelsArgs) -> Result<()> {
                 })
                 .collect();
 
+            let note = crate::index::derived_rows::note(
+                conn,
+                &[crate::index::derived_rows::DerivedTable::DataModels],
+            );
             if json {
                 let collection_empty = impacted.is_empty();
                 let (reason, _) = impact_json_empty_reason(changed, total_models, fixtures_omitted);
@@ -403,6 +417,9 @@ pub fn execute_data_models(args: DataModelsArgs) -> Result<()> {
                     collection_empty.then_some(&reason),
                     false,
                 );
+                if let Some(note) = &note {
+                    crate::output::empty::attach_index_note(&mut output, note);
+                }
                 crate::output::json::emit(&output)?;
             } else {
                 println!(
@@ -414,9 +431,12 @@ pub fn execute_data_models(args: DataModelsArgs) -> Result<()> {
                     let (reason, primary, footer) =
                         impact_human_empty_copy(changed, total_models, fixtures_omitted);
                     let line = impact_human_empty_line(&primary);
-                    if impact_human_empty_dim(&reason) {
+                    // With rows missing, "nothing changed" is not known.
+                    let unknown =
+                        note.is_some() && reason == crate::output::empty::EmptyReason::CleanDiff;
+                    if !unknown && impact_human_empty_dim(&reason) {
                         println!("{}", line.if_supports_color(Stream::Stdout, |s| s.dimmed()));
-                    } else {
+                    } else if !unknown {
                         println!("{line}");
                     }
                     if let Some(f) = footer {
@@ -449,6 +469,9 @@ pub fn execute_data_models(args: DataModelsArgs) -> Result<()> {
                     }
                     println!("{}", table);
                     print_data_models_omit_footer(fixtures_omitted);
+                }
+                if let Some(note) = &note {
+                    println!("  {note}");
                 }
             }
         }

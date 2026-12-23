@@ -113,6 +113,9 @@ pub fn build_change_context(
     ));
     let risk_reasons = trim_reasons(&impact.risk_reasons, opts.detail);
     let mut warnings = trim_reasons(&analysis_warnings, opts.detail);
+    // Never trimmed away: without it a low risk level reads as complete.
+    let derived_note = crate::index::derived_rows::risk_note(storage.get_connection());
+    warnings.extend(derived_note.clone());
     warnings.sort();
     warnings.dedup();
 
@@ -127,6 +130,7 @@ pub fn build_change_context(
     );
     if call_graph_incomplete(&impact)
         || crate::index::test_links::are_missing(storage.get_connection())
+        || derived_note.is_some()
     {
         next_actions.push("ledgerful index --incremental".to_string());
         next_actions.sort();
@@ -350,6 +354,7 @@ pub(crate) fn classify_change_context_freshness(
         mapping: probe_named_table(conn, "test_mapping"),
         routes: probe_named_table(conn, "api_routes"),
         embeddings: embeddings_probe_from_storage(configured, storage, layout.root.as_std_path()),
+        derived: crate::index::derived_rows::missing_names(conn),
         permission_denied,
     });
     if let Some(impact) =

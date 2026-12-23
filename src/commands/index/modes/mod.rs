@@ -128,6 +128,8 @@ fn execute_main_mode(
         // 0613: record the repair generation before any graph input is read.
         indexer.capture_graph_marker();
     }
+    // The extractors below build the derived tables for the whole project.
+    indexer.skip_derived_rows();
     let stats = if args.incremental && !args.full {
         indexer.incremental_index()?
     } else {

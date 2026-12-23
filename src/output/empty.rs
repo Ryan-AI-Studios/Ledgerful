@@ -42,6 +42,19 @@ pub fn format_json_empty_state<T: Serialize>(
     }
 }
 
+/// Adds the note that the index may lack rows. `cleanDiff` says that nothing
+/// changed, which is not known then.
+pub(crate) fn attach_index_note(output: &mut serde_json::Value, note: &str) {
+    let Some(map) = output.as_object_mut() else {
+        return;
+    };
+    map.insert("indexNote".to_string(), json!(note));
+    if map.get("emptyReason") == Some(&json!(EmptyReason::CleanDiff)) {
+        map.insert("emptyReason".to_string(), json!(EmptyReason::StaleIndex));
+        map.insert("message".to_string(), json!(note));
+    }
+}
+
 /// Builds the standardized `config set` enablement hint appended to empty-state
 /// messages when emptiness is caused by a disabled config gate. Produces
 /// identical phrasing across every CLI surface so users always see the same

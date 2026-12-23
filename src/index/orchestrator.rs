@@ -58,6 +58,9 @@ pub struct ProjectIndexer {
     /// 0613: `graph_refresh_required` generation observed before graph inputs
     /// were read. `None` = not captured yet (graph analysis reads it itself).
     graph_marker_snapshot: Option<Option<String>>,
+    /// An incremental run puts back the derived rows of the files it indexes.
+    /// Off for a caller that runs the whole-project extractors afterwards.
+    derive_rows: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -85,6 +88,7 @@ impl ProjectIndexer {
             content_cache: HashMap::new(),
             pinned_files: lifecycle::PinnedFiles::default(),
             graph_marker_snapshot: None,
+            derive_rows: true,
         }
     }
 
@@ -119,6 +123,11 @@ impl ProjectIndexer {
     #[cfg(test)]
     pub(crate) fn set_graph_marker_snapshot(&mut self, value: Option<String>) {
         self.graph_marker_snapshot = Some(value);
+    }
+
+    /// For a caller that runs the whole-project extractors next.
+    pub(crate) fn skip_derived_rows(&mut self) {
+        self.derive_rows = false;
     }
 
     pub(crate) fn content_cache(&self) -> &HashMap<String, Arc<str>> {
@@ -165,6 +174,7 @@ impl ProjectIndexer {
             content_cache: HashMap::new(),
             pinned_files: lifecycle::PinnedFiles::default(),
             graph_marker_snapshot: None,
+            derive_rows: true,
         }
     }
 

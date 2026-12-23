@@ -502,6 +502,9 @@ fn emit_json(
     } else {
         None
     };
+    if let Some(note) = services_index_note(storage) {
+        crate::output::empty::attach_index_note(&mut output, &note);
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&output).into_diagnostic()?
@@ -538,6 +541,9 @@ fn emit_human(
             (full, None)
         };
         println!("{}", msg.if_supports_color(Stream::Stdout, |s| s.dimmed()));
+        if let Some(note) = services_index_note(storage) {
+            println!("{note}");
+        }
         if omitted_count > 0 {
             println!("{}", modules_omitted_footer(omitted_count));
         }
@@ -587,7 +593,20 @@ fn emit_human(
     if omitted_count > 0 {
         println!("{}", modules_omitted_footer(omitted_count));
     }
+    if let Some(note) = services_index_note(storage) {
+        println!("{note}");
+    }
     Ok(())
+}
+
+fn services_index_note(storage: &StorageManager) -> Option<String> {
+    crate::index::derived_rows::note(
+        storage.get_connection(),
+        &[
+            crate::index::derived_rows::DerivedTable::ApiRoutes,
+            crate::index::derived_rows::DerivedTable::DataModels,
+        ],
+    )
 }
 
 fn human_title(preview: bool) -> &'static str {
