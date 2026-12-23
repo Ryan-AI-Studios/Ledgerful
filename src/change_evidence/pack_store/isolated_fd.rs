@@ -9,6 +9,12 @@ pub(super) const MAX_ANCHOR: i32 = 4095;
 pub(super) enum GuardError {
     Unavailable,
     Uninitialized,
+    /// The WAL or shared-memory file does not exist.
+    CompanionMissing,
+    /// No stock SQLite connection holds the shared-memory file.
+    NoLiveOwner,
+    /// An input or its name changed while it was being read.
+    Changed,
     Busy,
     Deadline,
     Budget,
