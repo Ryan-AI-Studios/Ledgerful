@@ -108,7 +108,8 @@ impl<'a> ConfidenceScorer<'a> {
                 "SELECT DISTINCT unresolved_callee FROM structural_edges \
                  WHERE unresolved_callee IS NOT NULL \
                    AND resolution_status IN ('AMBIGUOUS', 'UNRESOLVED', 'CAPPED') \
-                   AND call_kind IN ('METHOD_CALL', 'TRAIT_DISPATCH', 'DYNAMIC')",
+                   AND (call_kind IN ('METHOD_CALL', 'TRAIT_DISPATCH', 'DYNAMIC') \
+                        OR (call_kind = 'DIRECT' AND unresolved_callee GLOB 'Self.*'))",
             )
             .into_diagnostic()?;
         let rows = stmt
@@ -116,7 +117,12 @@ impl<'a> ConfidenceScorer<'a> {
             .into_diagnostic()?;
         let mut names = HashSet::new();
         for row in rows {
-            names.insert(row.into_diagnostic()?);
+            let name = row.into_diagnostic()?;
+            // `Self::name` may reach the method `name` of its type.
+            match name.strip_prefix("Self.") {
+                Some(method) => names.insert(method.to_string()),
+                None => names.insert(name),
+            };
         }
         Ok(names)
     }

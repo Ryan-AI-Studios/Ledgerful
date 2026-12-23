@@ -46,16 +46,18 @@ pub struct ResolveInput<'a> {
     pub caller_bindings: &'a HashMap<String, BindingInfo>,
     /// file_id → module path for candidate filtering.
     pub module_path_by_file: &'a HashMap<i64, String>,
-    /// Set for a Rust `x.name(..)` call, from [`rust_method_call`].
+    /// Set for a Rust `x.name(..)` or `Self::name(..)` call, from
+    /// [`rust_method_call`].
     pub rust_method_call: Option<RustMethodCall<'a>>,
     /// The indexed Rust files, from [`rust_file_ids`].
     pub rust_files: &'a HashSet<i64>,
 }
 
-/// A call written `receiver.name(..)` in a Rust file.
+/// A call written `receiver.name(..)` or `Self::name(..)` in a Rust file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RustMethodCall<'a> {
-    /// The type of the receiver when it is `self`; no other receiver is known.
+    /// The type of the receiver when it is `self`, or of `Self`; no other
+    /// receiver is known.
     pub self_type: Option<&'a str>,
 }
 
@@ -78,10 +80,10 @@ pub fn rust_method_call<'a>(
     caller_file_id: i64,
     rust_files: &HashSet<i64>,
 ) -> Option<RustMethodCall<'a>> {
-    (call.call_kind == CallKind::MethodCall && rust_files.contains(&caller_file_id)).then(|| {
-        RustMethodCall {
-            self_type: call.self_type.as_deref(),
-        }
+    // A `Self::name` call is `DIRECT` and is known by its `self_type`.
+    let applies = call.call_kind == CallKind::MethodCall || call.self_type.is_some();
+    (applies && rust_files.contains(&caller_file_id)).then_some(RustMethodCall {
+        self_type: call.self_type.as_deref(),
     })
 }
 
@@ -211,8 +213,9 @@ fn unresolved(original: &str) -> ResolveResult {
 
 /// Resolve a callee name against indexed symbol candidates.
 ///
-/// A Rust method call takes `resolve_rust_method` (0739). Order for all other
-/// calls (Parts A + B + 0092 Part 1):
+/// A Rust method call takes `resolve_rust_method` (0739), and so does
+/// `Self::name` with a known `Self` (0740). Order for all other calls
+/// (Parts A + B + 0092 Part 1):
 /// 1. Normalize `::` → `.`.
 /// 2. **Module/import arm (0092)** — ahead of QN: resolve `crate`/`self`/`super`
 ///    rooted paths and first-segment-local callees only when an enumerable
@@ -315,16 +318,18 @@ fn pick_by_name(
 /// `receiver.name(..)` in Rust can only reach a method (`Type.name`) of a Rust
 /// file. `self.name(..)` reaches the method of its own type in its own file.
 /// Any other receiver is unknown, so a name of the standard library stays
-/// unbound.
+/// unbound. `Self::name(..)` (stored as `Self.name`) reaches only the function
+/// of its own type in its own file.
 fn resolve_rust_method(
     input: &ResolveInput<'_>,
     name: &str,
     call: RustMethodCall<'_>,
 ) -> ResolveResult {
+    let self_path = name.strip_prefix("Self.");
     if let Some(type_name) = call.self_type {
         let qualified = input
             .candidates_by_qualified
-            .get(&format!("{type_name}.{name}"))
+            .get(&format!("{type_name}.{}", self_path.unwrap_or(name)))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let mut own = callable_only(qualified)
@@ -333,6 +338,9 @@ fn resolve_rust_method(
         if let (Some(method), None) = (own.next(), own.next()) {
             return resolved(method);
         }
+    }
+    if self_path.is_some() {
+        return unresolved(name);
     }
 
     let bare = input
@@ -725,6 +733,22 @@ mod tests {
         let rust = cand(2, 20, "render", "Page.render", "Method");
         let r = run_method("render", None, vec![script, rust]);
         assert_eq!(r.callee_symbol_id, Some(2));
+    }
+
+    #[test]
+    fn self_path_binds_only_to_its_own_type() {
+        let own = cand(1, 10, "new", "Queue.new", "Function");
+        let other = cand(2, 10, "new", "Other.new", "Function");
+        // `new` is a standard name; the type is known all the same.
+        let r = run_method("Self.new", Some("Queue"), vec![own.clone(), other.clone()]);
+        assert_eq!(r.callee_symbol_id, Some(1));
+        let elsewhere = cand(3, 20, "new", "Queue.new", "Function");
+        let twice = cand(4, 10, "new", "Queue.new", "Function");
+        for candidates in [vec![other], vec![elsewhere], vec![own, twice]] {
+            let r = run_method("Self.new", Some("Queue"), candidates);
+            assert_eq!(r.status, ResolutionStatus::Unresolved);
+            assert_eq!(r.unresolved_callee.as_deref(), Some("Self.new"));
+        }
     }
 
     #[test]

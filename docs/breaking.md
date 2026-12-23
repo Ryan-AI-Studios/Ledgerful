@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### `Self::` calls and calls with type arguments are linked (0740)
+
+A Rust call `Self::name()` was never linked. It is now linked to `name` of the same type in the same file, and stays `UNRESOLVED` when there is none. A call with type arguments, such as `x.get::<T>()` or `size_of::<T>()`, was stored as `TRAIT_DISPATCH` under the whole text before `::<`. It is now a `METHOD_CALL` named `get` or a `DIRECT` call named `size_of`, and Rust no longer produces `TRAIT_DISPATCH`. A method counts as unknown, not dead, when an unlinked `Self::` call has its name. A call graph built by an older release reads as `incomplete` until it is built again: run `ledgerful index --incremental`. No migration and no `schemaVersion` change.
+
 ### Rust method calls are no longer linked by name alone (0739)
 
 A Rust call `x.name()` was linked to the only function or method of that name in the index, so `path.join()` could count as a call of your own `join`, and `result.expect()` as a call of your own method `expect`. Now such a call never reaches a free function or a file of another language, and a name of the Rust standard library is linked only for `self.name()`, to the method of the same type in the same file. Callers, affected flows, coupling, centrality, dead code and exported documents change. A method without a known caller counts as unknown, not dead, when an unlinked call has its name. `dead-code --prune` offers only symbols whose findings say they are unreachable from the entry points, so a low `--threshold` offers fewer than before. A call graph built by an older release reads as `incomplete` until it is built again, also in a repository without Rust: run `ledgerful index --incremental`; the post-commit hook also does so when the build fits its time budget. Until then `dead-code --prune` is refused, unless `--auto-index` builds the graph first. A library caller that builds `ResolveInput` or `CallEdge` by literal must add the new fields. No migration and no `schemaVersion` change.

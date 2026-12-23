@@ -76,8 +76,17 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
    - \>1 → `AMBIGUOUS`
    - 0 and multi-segment → **`UNRESOLVED` always** (no bare-segment fallthrough). This keeps
      `json.loads` / `axios.get` external even when a same-file Method is named `loads` / `get`.
-4. **Rust method calls** (`x.name()`, 0739) skip steps 1 to 3. The type of the
-   receiver is unknown, except for `self`.
+   Type arguments are ignored (0740): `x.get::<T>()` is read as the method call
+   `x.get()`, and `size_of::<T>()` or `a::b::<T>()` as `DIRECT` calls of
+   `size_of` and `a::b`.
+4. **Rust method calls** (`x.name()`, 0739) and **`Self::name()`** (0740) skip
+   steps 1 to 3. The type of a receiver is unknown, except for `self`.
+   - `Self::name()` in a method of the type or trait `T` is `RESOLVED` to
+     `T.name` of the calling file, if there is exactly one. Otherwise it stays
+     `UNRESOLVED` as `Self.name` (an enum variant such as `Self::Ready(..)`, or a
+     derived `default`). Inside a nested `fn`, and for `Self::Assoc::name()` or
+     `<Self as Trait>::name()`, the steps above apply as before. Dead code counts
+     a method as unknown, not dead, when an unlinked `Self::` call has its name.
    - `self.name()` in a method of the type or trait `T` (not `self.field.name()`,
      not inside a nested `fn`) is `RESOLVED` to `T.name` of the calling file, if
      there is exactly one.

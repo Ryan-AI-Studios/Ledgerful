@@ -24,7 +24,12 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
 
     if kind == "call_expression" {
         let caller_name = find_enclosing_function(node, content);
-        let callee_node = node.child(0);
+        // Type arguments do not change what is called: `x.get::<T>()` is read
+        // as `x.get()`, and `size_of::<T>()` as `size_of()`.
+        let callee_node = node.child(0).map(|callee| match callee.kind() {
+            "generic_function" => callee.child_by_field_name("function").unwrap_or(callee),
+            _ => callee,
+        });
         if let Some(callee) = callee_node {
             match callee.kind() {
                 "identifier" => {
@@ -85,28 +90,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::Direct.default_confidence(),
                             evidence,
-                            self_type: None,
-                        });
-                    }
-                }
-                "generic_function" => {
-                    let func_name = callee
-                        .child(0)
-                        .and_then(|c| c.utf8_text(content.as_bytes()).ok())
-                        .unwrap_or("")
-                        .to_string();
-                    if !func_name.is_empty() {
-                        let evidence = format!("trait_dispatch:{}", func_name);
-                        edges.push(CallEdge {
-                            caller_name,
-                            caller_file: path.to_path_buf(),
-                            callee_name: func_name,
-                            callee_file: None,
-                            call_kind: CallKind::TraitDispatch,
-                            resolution_status: ResolutionStatus::Ambiguous,
-                            confidence: CallKind::TraitDispatch.default_confidence(),
-                            evidence,
-                            self_type: None,
+                            self_type: self_path_type(callee, content),
                         });
                     }
                 }
@@ -140,13 +124,28 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
     }
 }
 
-/// The type or trait of the method that holds `self.name(..)`, qualified as its
-/// symbol is. A closure belongs to the method around it; a nested `fn` has none.
+/// The type of `self` in `self.name(..)`.
 fn self_receiver_type(callee: Node, content: &str) -> Option<String> {
     if callee.child_by_field_name("value")?.kind() != "self" {
         return None;
     }
-    let mut current = callee.parent();
+    enclosing_self_type(callee, content)
+}
+
+/// The type of `Self` in `Self::name(..)`. A longer path such as
+/// `Self::Assoc::name` has none.
+fn self_path_type(callee: Node, content: &str) -> Option<String> {
+    let path = callee.child_by_field_name("path")?;
+    if path.utf8_text(content.as_bytes()).ok()? != "Self" {
+        return None;
+    }
+    enclosing_self_type(callee, content)
+}
+
+/// The type or trait of the method that holds `node`, qualified as its symbol
+/// is. A closure belongs to the method around it; a nested `fn` has none.
+fn enclosing_self_type(node: Node, content: &str) -> Option<String> {
+    let mut current = node.parent();
     while let Some(node) = current {
         if node.kind() == "function_item" {
             let name = node.child_by_field_name("name")?;
@@ -226,6 +225,54 @@ fn caller() {
             "evidence keeps original path text"
         );
         assert_eq!(scoped[0].call_kind, CallKind::Direct);
+    }
+
+    /// 0740: type arguments leave name and kind as they are, and `Self::name`
+    /// carries its type.
+    #[test]
+    fn type_arguments_and_self_paths_are_read_as_ordinary_calls() {
+        let content = r#"
+impl<T> Holder<T> {
+    fn run(&self) {
+        self.size::<u8>();
+        row.get::<u8>(0);
+        size_of::<T>();
+        serde_json::from_str::<T>(text);
+        Self::make();
+        Self::scale::<u8>();
+        Self::Assoc::make();
+        <Self as Named>::label();
+        fn inner() {
+            Self::make();
+        }
+    }
+}
+"#;
+        let edges = extract_calls(Path::new("test.rs"), content, &[]).unwrap();
+        let seen: Vec<(&str, CallKind, Option<&str>)> = edges
+            .iter()
+            .map(|e| {
+                (
+                    e.callee_name.as_str(),
+                    e.call_kind.clone(),
+                    e.self_type.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("size", CallKind::MethodCall, Some("Holder")),
+                ("get", CallKind::MethodCall, None),
+                ("size_of", CallKind::Direct, None),
+                ("serde_json.from_str", CallKind::Direct, None),
+                ("Self.make", CallKind::Direct, Some("Holder")),
+                ("Self.scale", CallKind::Direct, Some("Holder")),
+                ("Self.Assoc.make", CallKind::Direct, None),
+                ("<Self as Named>.label", CallKind::Direct, None),
+                ("Self.make", CallKind::Direct, None),
+            ]
+        );
     }
 
     /// R1-07: extract Foo::new + resolve against Foo.new / Bar.new → Foo only.
