@@ -12,6 +12,10 @@ use std::time::Duration;
 /// verification-failed rejection; this code is only the result row.
 pub const VERIFY_STEP_TIMEOUT_EXIT_CODE: i32 = 124;
 
+/// 0721: the pre-push hook sets this for its own `verify`. The checks that the
+/// run starts must not see it: a test may call `ledgerful` itself.
+pub(crate) const PRE_PUSH_ENV: &str = "LEDGERFUL_PRE_PUSH";
+
 pub enum StepExecution {
     Finished(ExecutionResult),
     TimedOut { timeout: Duration, message: String },
@@ -156,6 +160,7 @@ pub(crate) fn execute_step_outcome_metered(
         }
     };
     command.stdin(Stdio::null());
+    command.env_remove(PRE_PUSH_ENV);
     let cwd = env::current_dir().into_diagnostic()?;
     if let Some((budget, root)) = capture_budget
         && cwd != root

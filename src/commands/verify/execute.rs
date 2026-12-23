@@ -44,6 +44,7 @@ mod fast_outcome;
 mod verification_origin;
 use super::health::{emit_verify_health_json, execute_verify_health};
 use super::mapping::{TestMappingState, explain_test_mappings, step_relevant_to_entity};
+use super::pre_push;
 pub(crate) use verification_origin::AttemptPayload;
 use verification_origin::{
     CaptureAuthority, PlanningCaptureAuthority, emit_verify_dry_run_json, executed_json,
@@ -144,12 +145,49 @@ fn execute_verify_inner(
             None,
         ),
     };
+    // 0721: the pre-push hook sets the variable. Only then, and only for its
+    // plain quick check, is the setting read.
+    let pushed_remote = std::env::var_os(crate::verify::runner::PRE_PUSH_ENV).filter(|_| {
+        scope.is_fast()
+            && base_ref.is_none()
+            && command_str.is_none()
+            && !(health || dry_run || json || capture_change_evidence)
+    });
+    let hook_config = pushed_remote
+        .as_ref()
+        .and_then(|_| crate::config::load::load_config(&layout).ok());
+    let pushed_work = match (&pushed_remote, &hook_config) {
+        // Configured steps do not use a base, so they run as before.
+        (Some(remote), Some(config))
+            if config.verify.checks_pushed_commits()
+                && build_plan_from_config(&config.verify).is_none() =>
+        {
+            pre_push::bases_for_push(layout.root.as_std_path(), &remote.to_string_lossy())
+        }
+        _ => pre_push::PushedWork::default(),
+    };
+    let pushed = !pushed_work.bases.is_empty();
+    let gate_enforce = hook_config
+        .as_ref()
+        .is_some_and(|config| config.gate.is_enforce());
     // Read before anything else looks at the changes: a comparison that cannot
     // be made is an error, never a clean tree or a fallback.
-    let compared = base_ref
-        .as_deref()
-        .map(|base_ref| compare_with_base(&layout, base_ref))
-        .transpose()?;
+    let (base_ref, compared) = if pushed {
+        let found =
+            pre_push::common_base(layout.root.as_std_path(), &pushed_work.bases).and_then(|base| {
+                compare_with(&layout, &base.rev).map(|compared| (base.name, compared))
+            });
+        match found {
+            Ok((name, compared)) => (Some(name), Some(compared)),
+            Err(err) => return pre_push::refused(gate_enforce, &err.to_string()),
+        }
+    } else {
+        let compared = base_ref
+            .as_deref()
+            .map(|base_ref| compare_with_base(&layout, base_ref))
+            .transpose()?;
+        (base_ref, compared)
+    };
     // Keep the exact sampled inputs through the existing emitter. For live
     // verification only a conclusive refusal can bypass ordinary execution.
     let observed_dirty_plan = (capture_change_evidence && scope.is_fast() && command_str.is_none())
@@ -219,7 +257,7 @@ fn execute_verify_inner(
         ),
         None => (None, None, None),
     };
-    let config = sampled_config.unwrap_or_else(|| {
+    let config = sampled_config.or(hook_config).unwrap_or_else(|| {
         crate::config::load::load_config(&layout).unwrap_or_else(|e| {
             warn!("Config load failed: {e}. Using defaults.");
             crate::config::model::Config::default()
@@ -673,30 +711,38 @@ fn execute_verify_inner(
     // 0698: one outcome for a Deno, Python, Go or Node fast run, computed after the
     // plan is ordered and capped so the planned list is the executed order. It
     // is None for every other run, so their output does not change.
-    let fast_check = fast_outcome::classify_run(
-        &fast_outcome::RunFacts {
-            fast_scope: scope.is_fast(),
-            manual: manual_requested,
-            config_plan: config_plan_used,
-            sampled: fast_sampled,
-            dry_run,
-            material: working_material,
-            plan: plan.as_ref(),
-            packet: fast_packet.as_ref(),
-        },
-        || {
-            let profile = crate::platform::repository::detect_repository(layout.root.as_std_path());
-            crate::verify::plan::fast_language(
-                &profile,
-                fast_rust.unwrap_or(crate::verify::plan::RustCrates::Absent),
-                layout.root.as_std_path(),
-            )
-        },
-    );
+    let run_facts = fast_outcome::RunFacts {
+        fast_scope: scope.is_fast(),
+        manual: manual_requested,
+        config_plan: config_plan_used,
+        sampled: fast_sampled,
+        dry_run,
+        material: working_material,
+        plan: plan.as_ref(),
+        packet: fast_packet.as_ref(),
+    };
+    let fast_check = fast_outcome::classify_run(&run_facts, || {
+        let profile = crate::platform::repository::detect_repository(layout.root.as_std_path());
+        crate::verify::plan::fast_language(
+            &profile,
+            fast_rust.unwrap_or(crate::verify::plan::RustCrates::Absent),
+            layout.root.as_std_path(),
+        )
+    });
+    // 0721: a Rust run, or one without a planner, that planned no step must not
+    // read as passed.
+    let unowned_no_checks = fast_check
+        .is_none()
+        .then(|| fast_outcome::unowned_no_checks(&run_facts))
+        .flatten();
 
     let fast_check = match &compared {
         Some(_) => fast_check.map(fast_outcome::FastCheckOutcome::since_base),
         None => fast_check,
+    };
+    let unowned_no_checks = match &compared {
+        Some(_) => unowned_no_checks.map(fast_outcome::NoChecksReason::since_base),
+        None => unowned_no_checks,
     };
     if !json
         && !dry_run
@@ -705,9 +751,11 @@ fn execute_verify_inner(
         println!("{line}");
     }
 
-    // 0699: a zero-step Deno, Python, Go or Node fast run is saved as "no checks ran".
-    // The engine drops this when a step ran or anything failed.
-    ctx.no_checks = fast_outcome::no_checks_marker(fast_check.as_ref(), dry_run).map(str::to_owned);
+    // 0699, 0721: a zero-step fast run is saved as "no checks ran". The engine
+    // drops this when a step ran or anything failed.
+    ctx.no_checks = fast_outcome::no_checks_marker(fast_check.as_ref(), dry_run)
+        .or(unowned_no_checks.map(fast_outcome::reason_label))
+        .map(str::to_owned);
     // 0722: saved only with a run that executes; refused and dry runs save no row.
     ctx.coverage = Some(RunCoverage::for_run(
         manual_requested,
@@ -730,6 +778,14 @@ fn execute_verify_inner(
     };
     let plan_refused = plan.as_ref().is_some_and(|p| p.refused);
     if plan_refused {
+        // 0721: a refusal is not a failed check. Nothing is saved.
+        if pushed {
+            let reason = plan
+                .as_ref()
+                .and_then(|p| p.fallback_reason.as_deref())
+                .unwrap_or("fast scope unavailable; refusing full suite");
+            return pre_push::refused(gate_enforce, reason);
+        }
         if dry_run {
             let plan_source = plan.as_ref().and_then(|p| p.source.clone());
             let assurance =
@@ -1190,6 +1246,9 @@ fn execute_verify_inner(
             );
             print_cheap_command_line(&report.results, report.overall_pass);
             fast_outcome::print_after_assurance(fast_check.as_ref(), report);
+            if let Some(reason) = unowned_no_checks {
+                println!("{}", fast_outcome::no_checks_line(Some(reason), &[]));
+            }
         } else {
             // Quiet green: still surface prediction warnings on stderr; no
             // Suggested Actions header on stdout. Assurance sits immediately
@@ -1214,7 +1273,12 @@ fn execute_verify_inner(
                     tests_ran.as_ref(),
                 )
             {
-                println!("Verification passed");
+                match unowned_no_checks {
+                    Some(reason) => {
+                        println!("{}", fast_outcome::no_checks_line(Some(reason), &[]))
+                    }
+                    None => println!("Verification passed"),
+                }
             }
         }
     }
@@ -1260,6 +1324,10 @@ fn execute_verify_inner(
     }
 
     if report.overall_pass {
+        // 0721: last, so that the result above does not read as the whole push.
+        if let Some(line) = pushed_work.last_line {
+            println!("{line}");
+        }
         Ok(())
     } else {
         Err(miette::miette!("Verification failed"))
@@ -1657,13 +1725,15 @@ fn compare_with_base(
     layout: &crate::state::layout::Layout,
     base_ref: &str,
 ) -> Result<ComparedWithBase> {
-    let failed =
-        |err: miette::Report| miette::miette!("cannot compare with --base-ref '{base_ref}': {err}");
+    compare_with(layout, base_ref)
+        .map_err(|err| miette::miette!("cannot compare with --base-ref '{base_ref}': {err}"))
+}
+
+fn compare_with(layout: &crate::state::layout::Layout, base: &str) -> Result<ComparedWithBase> {
     let root = layout.root.as_std_path();
-    let merge_base = merge_base_commit(root, base_ref).map_err(failed)?;
-    let changes = files_changed_against_work_tree(root, &merge_base).map_err(failed)?;
-    let examined =
-        crate::git::status::filter_ignored_for_layout(layout, changes.clone()).map_err(failed)?;
+    let merge_base = merge_base_commit(root, base)?;
+    let changes = files_changed_against_work_tree(root, &merge_base)?;
+    let examined = crate::git::status::filter_ignored_for_layout(layout, changes.clone())?;
     Ok(ComparedWithBase {
         merge_base,
         changes,

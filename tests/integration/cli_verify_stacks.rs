@@ -45,8 +45,8 @@ fn test_verify_empty_repo_succeeds_without_cargo() {
     );
     // 0121 quiet success: no plan banner / SUCCESS step lines by default.
     assert!(
-        stdout.contains("Verification passed"),
-        "quiet green should print one-line ok; STDOUT: {stdout}\nSTDERR: {stderr}"
+        stdout.contains("No checks ran:") && !stdout.contains("Verification passed"),
+        "a run with no step says so in one line; STDOUT: {stdout}\nSTDERR: {stderr}"
     );
     assert!(
         !stdout.contains("Verification Plan"),

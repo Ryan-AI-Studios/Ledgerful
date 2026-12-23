@@ -106,7 +106,7 @@ presents a ledger artifact (or run those rules locally / in a job that has one).
 | Local | Latest bound run (`ORDER BY id DESC`). Idle (clean tree + 0 pending) + no bound → note, not violation (`policy check --format json` `notes`). Non-idle + no bound → still a violation. Idle + bound `overall_pass=false` still violates. |
 | `--pr` | **Full change-set coverage with newest-covering-run semantics.** For each changed path, the **newest** bound verification run whose committed ledger `entity` covers that path is decisive: if that run passed, the path is covered; if it failed, the path fails (a newer fail vetoes an older pass). Paths with no covering bound run → uncovered violation. Partial overlap (one of N paths covered) → violation. Non-empty change set + no bound runs → violation. Empty change set + no bound → same idle note as local. Empty change set + bound-failed still violates (fall back to latest bound `overall_pass`). |
 
-A bound run recorded as "no checks ran" (the `noChecks` marker in its stored plan, written by the Deno, Python, Go or Node fast check) still satisfies `verification_must_pass` exactly as a pass does; the rule reads only `overall_pass`.
+A bound run recorded as "no checks ran" (the `noChecks` marker in its stored plan, written by a fast check that ran nothing) still satisfies `verification_must_pass` exactly as a pass does; the rule reads only `overall_pass`.
 
 Unrelated later verifies (or verifies without `--tx-id`) cannot greenwash or
 red-wash a PR.

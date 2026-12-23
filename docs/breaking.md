@@ -18,6 +18,14 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A Rust or unplanned quick check with no step no longer reads as passed (0721)
+
+In quiet mode, `ledgerful verify --scope fast` on a Rust project with no readable root `Cargo.toml`, or a project without a planner, that planned no step ended with `Verification passed`. It now ends with a `No checks ran:` line, and the saved run carries `noChecks`, so `review`, `ledger audit` and the health and history endpoints do not count it as a pass, and `ledger status --global` reports `NO_CHECKS`. The policy rule `verification_must_pass` and the ledger detail run list still treat it as a pass. Exit codes, `ok`, `--json` output of the run and `schemaVersion` are unchanged.
+
+### Pre-push hook template v3 (0721)
+
+The verify block of the pre-push hook now runs `LEDGERFUL_PRE_PUSH="$1" ledgerful verify --scope fast`. `ledgerful init` and `doctor --apply-hook-refresh` refresh v2 and unstamped blocks; customised blocks are left alone. An older program ignores the variable. Behaviour changes only with the new `[verify] pre_push = "committed"` setting. A library caller that builds `VerifyConfig` by literal must add `pre_push`.
+
 ### A saved verification says what it covered (0722)
 
 Additive output. `latest-verify.json`, the rows of `verify-history.json` and the stored plan in SQLite gain an optional `coverage` object. `review --json` gains it on verification items, and `ledger audit --json` gains `ciTrendCoverage` and `coverage` on `ciTrendNoChecks` items. The `review` text output gains a line that lists the saved runs of the current commit, and the `ledger audit` text trend names what each run covered. There is no migration. Exit codes, `ok`, `ciEvidence.status` and `schemaVersion` are unchanged. A row saved by an older version has no value and reads as not recorded. An older binary ignores the field and drops it from `verify-history.json` when it rewrites that file.
