@@ -365,7 +365,17 @@ const TOP_SYMBOLS: usize = 5;
 /// Changed symbols: innermost first, then public before private, then by path
 /// and position, then removed names. Other names only when nothing is known to
 /// have changed (0720).
-pub(crate) fn top_symbols(impact: &ImpactPacket) -> Vec<String> {
+fn top_symbols(impact: &ImpactPacket) -> Vec<String> {
+    symbol_names(impact, false)
+}
+
+/// `affectedSymbols` of `review`: like `top_symbols`, but the names whose change
+/// is unknown always follow, so that a file that was not compared stays visible.
+pub(crate) fn affected_symbols(impact: &ImpactPacket) -> Vec<String> {
+    symbol_names(impact, true)
+}
+
+fn symbol_names(impact: &ImpactPacket, keep_unknown: bool) -> Vec<String> {
     let mut changed = Vec::new();
     let mut removed = Vec::new();
     let mut unknown: Vec<String> = Vec::new();
@@ -405,18 +415,18 @@ pub(crate) fn top_symbols(impact: &ImpactPacket) -> Vec<String> {
         }
     }
 
-    let mut names: Vec<String> = if changed.is_empty() && removed.is_empty() {
-        unknown.sort();
-        unknown
-    } else {
-        changed.sort();
-        removed.sort();
-        changed
-            .into_iter()
-            .map(|entry| entry.4)
-            .chain(removed.into_iter().map(|entry| entry.2))
-            .collect()
-    };
+    changed.sort();
+    removed.sort();
+    unknown.sort();
+    if !keep_unknown && !(changed.is_empty() && removed.is_empty()) {
+        unknown.clear();
+    }
+    let mut names: Vec<String> = changed
+        .into_iter()
+        .map(|entry| entry.4)
+        .chain(removed.into_iter().map(|entry| entry.2))
+        .chain(unknown)
+        .collect();
     let mut seen = BTreeSet::new();
     names.retain(|name| seen.insert(name.clone()));
     names.truncate(TOP_SYMBOLS);

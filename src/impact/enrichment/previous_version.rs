@@ -33,11 +33,11 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
     for change in primary_changes(&packet.changes) {
         // For renames, the previous content lives at old_path.
         let old_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
-        let other_side_on_disk = head.is_some_and(|head| {
-            !repo
-                .as_ref()
-                .is_some_and(|repo| disk_holds(repo, head, project_root, &change.path))
-        });
+        let other_side_on_disk = match (head, repo.as_ref()) {
+            (Some(head), Some(repo)) => !disk_holds(repo, head, project_root, &change.path),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
         let previous = if change.status == "Added" {
             PreviousContent::Absent
         } else if base_missing || other_side_on_disk {

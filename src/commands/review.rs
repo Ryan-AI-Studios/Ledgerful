@@ -3,7 +3,7 @@
 //! Does **not** call `build_change_context` / `--base-ref` (those diff
 //! `base…HEAD`). Does **not** rewrite `latest-impact.json`.
 
-use crate::commands::change_context::top_symbols;
+use crate::commands::change_context::affected_symbols;
 use crate::commands::release::pins::{GITHUB_API_BASE, GITHUB_API_VERSION};
 use crate::commands::scan::{
     compute_pr_scan_affected_flows, compute_pr_scan_test_gaps, files_changed_between,
@@ -757,7 +757,7 @@ fn review_blast_from_packet(
     let nodes = blast_radius
         .map(|b| b.must_touch_files.len() + b.must_touch_symbols.len())
         .unwrap_or(0);
-    let mut symbols = top_symbols(packet);
+    let mut symbols = affected_symbols(packet);
     symbols.truncate(MAX_AFFECTED_SYMBOLS);
     let reason = packet.completeness.as_ref().map(blast_reason_for);
     let honesty_notes = blast_radius
@@ -2355,6 +2355,8 @@ mod tests {
                 cancel,
                 overall_deadline: Some(expired_deadline()),
                 overall_budget_secs: Some(25),
+                base_ref,
+                head_ref,
             },
         );
         assert!(

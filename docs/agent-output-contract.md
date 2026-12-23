@@ -2166,8 +2166,11 @@ Signature deltas and runtime usage deltas compare with the same version.
   entry for it.
 - `review` on a range compares each file with the merge base of the range, when
   the file on disk is the one of the range's head (line endings aside).
-  `affectedSymbols` then follows the rules of `topSymbols`. A file that differs
-  on disk is not compared, so its names count as unknown.
+  `affectedSymbols` then lists the changed names in the order of `topSymbols`,
+  removed names, and after them the names whose change is unknown, up to five.
+  Unlike `topSymbols` it keeps the unknown names beside changed ones: a file
+  that differs on disk is not compared, so its names count as unknown. A deleted
+  file names no removed symbols here.
 - The editor note `Public symbol in a changed file` is given for the public
   symbols that a risk reason names. A saved report without risk reasons keeps
   the note for every public symbol.

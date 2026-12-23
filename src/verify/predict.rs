@@ -859,4 +859,45 @@ mod tests {
         // that's OK—the function is tested through integration tests.
         let _ = count_history_rows(&conn);
     }
+
+    #[test]
+    fn an_undeclared_env_var_is_not_called_new() {
+        let mut packet = ImpactPacket::default();
+        packet
+            .env_var_deps
+            .push(crate::index::env_schema::EnvVarDep {
+                var_name: "API_KEY".to_string(),
+                declared: false,
+                evidence: "src/lib.rs".to_string(),
+            });
+        packet.changes.push(ChangedFile {
+            path: PathBuf::from("src/lib.rs"),
+            status: "Modified".to_string(),
+            runtime_usage: Some(crate::index::runtime_usage::RuntimeUsage {
+                env_vars: vec!["API_KEY".to_string()],
+                config_keys: Vec::new(),
+            }),
+            ..ChangedFile::default()
+        });
+        let expected = PredictionReason::RuntimeDependency(
+            "Undeclared env var in a changed file: API_KEY".to_string(),
+        );
+
+        let structural = Predictor::predict(&packet, &[]);
+        let mapped = Predictor::predict_with_test_mappings(
+            &packet,
+            &[],
+            &BTreeMap::new(),
+            &StructuralCallData::default(),
+            &TestMappingData::default(),
+        );
+
+        for result in [structural, mapped] {
+            assert!(
+                result.files.iter().any(|file| file.reason == expected),
+                "{:?}",
+                result.files
+            );
+        }
+    }
 }

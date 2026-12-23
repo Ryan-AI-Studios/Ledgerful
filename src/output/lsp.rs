@@ -165,8 +165,16 @@ fn named_by_a_reason(packet: &ImpactPacket, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::impact::packet::{ChangedFile, FileAnalysisStatus, RiskLevel, TemporalCoupling};
+    use crate::config::model::Config;
+    use crate::impact::analysis::ImpactProvider;
+    use crate::impact::analysis::semantic::SemanticImpactProvider;
+    use crate::impact::packet::{
+        ChangedFile, FileAnalysisStatus, FileBasis, PreviousContent, RiskLevel, SymbolChange,
+        SymbolComparison, TemporalCoupling, symbol_id,
+    };
     use crate::index::symbols::{Symbol, SymbolKind};
+    use crate::policy::rules::Rules;
+    use std::collections::BTreeMap;
 
     #[test]
     fn test_map_impact_to_diagnostics() {
@@ -222,9 +230,8 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn only_the_public_symbols_that_a_reason_names_get_a_note() {
-        let public = |name: &str| Symbol {
+    fn public(name: &str) -> Symbol {
+        Symbol {
             name: name.to_string(),
             kind: SymbolKind::Function,
             is_public: true,
@@ -237,7 +244,61 @@ mod tests {
             byte_end: None,
             entrypoint_kind: None,
             metadata: Default::default(),
-        };
+        }
+    }
+
+    /// Fails when the wording of the semantic provider and of the note part.
+    #[test]
+    fn the_reasons_of_the_semantic_provider_keep_the_note() {
+        let sym = public("edited");
+        for (status, change, verb) in [
+            ("Modified", None, "Public symbol in a changed file"),
+            ("Added", None, "Public symbol added"),
+            (
+                "Modified",
+                Some(SymbolChange::Modified),
+                "Public symbol modified",
+            ),
+        ] {
+            let mut packet = ImpactPacket::default();
+            packet.changes.push(ChangedFile {
+                path: PathBuf::from("src/lib.rs"),
+                status: status.to_string(),
+                symbols: Some(vec![sym.clone()]),
+                ..ChangedFile::default()
+            });
+            if let Some(change) = change {
+                let comparison = SymbolComparison {
+                    symbol_changes: BTreeMap::from([(symbol_id(&sym), change)]),
+                    ..SymbolComparison::default()
+                };
+                packet.change_basis.files = Some(BTreeMap::from([(
+                    PathBuf::from("src/lib.rs"),
+                    FileBasis {
+                        previous: PreviousContent::Unknown,
+                        previous_symbols: None,
+                        comparison,
+                    },
+                )]));
+            }
+            packet.risk_reasons = SemanticImpactProvider
+                .analyze(&packet, &Rules::default(), &Config::default())
+                .unwrap()
+                .reasons;
+            assert_eq!(packet.risk_reasons, [format!("{verb}: edited")]);
+
+            let map = map_impact_to_diagnostics(&packet);
+            assert!(
+                map[&PathBuf::from("src/lib.rs")]
+                    .iter()
+                    .any(|d| d.message == "Public symbol in a changed file: edited"),
+                "no note for {verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_public_symbols_that_a_reason_names_get_a_note() {
         let mut packet = ImpactPacket {
             risk_reasons: vec!["Public symbol modified: edited".to_string()],
             ..ImpactPacket::default()

@@ -18,7 +18,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A variable that a changed file reads several times now gives one reason and one risk weight for that file, not one per read. Some risk levels are lower than before. `envVarDeps` holds one entry for each variable and file.
-- `ledgerful review` on a range now compares with the merge base of the range, so `affectedSymbols` names the changed symbols and not the first names of the alphabet. A file that differs on disk from the head of the range is not compared.
+- `ledgerful review` on a range now compares with the merge base of the range, so `affectedSymbols` names the changed symbols first and not the first names of the alphabet. A file that differs on disk from the head of the range is not compared; its names follow the changed ones, as far as the limit of five allows. A deleted file names no removed symbols.
 - The editor no longer notes every public symbol of a changed file, only those that a risk reason names.
 - `verify` and its predictions no longer call every undeclared environment variable a `New env var dependency`; they say `Undeclared env var in a changed file`.
 - A row of `verify-history.json` with a `coverage` value of another shape no longer makes the whole history unreadable. It reads as `scope not recorded`, and the next run writes old rows back as they were.
