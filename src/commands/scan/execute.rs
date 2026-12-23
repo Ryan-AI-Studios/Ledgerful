@@ -289,6 +289,43 @@ pub fn execute_scan_with_opts(
     full: bool,
     timeout: Option<u64>,
 ) -> Result<()> {
+    execute_scan_with_save(
+        run_impact,
+        summary,
+        json,
+        out,
+        base_ref,
+        pr,
+        format,
+        blast_depth,
+        paths,
+        include_governance,
+        mode,
+        full,
+        timeout,
+        true,
+    )
+}
+
+/// [`execute_scan_with_opts`]; with `save` off, the saved scan and impact
+/// reports and the stored packets stay as they are.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_scan_with_save(
+    run_impact: bool,
+    summary: bool,
+    json: bool,
+    out: Option<PathBuf>,
+    base_ref: Option<String>,
+    pr: Option<String>,
+    format: Option<String>,
+    blast_depth: Option<u32>,
+    paths: Vec<String>,
+    include_governance: bool,
+    mode: Option<ScanImpactMode>,
+    full: bool,
+    timeout: Option<u64>,
+    save: bool,
+) -> Result<()> {
     let current_dir = env::current_dir()
         .map_err(|e| miette::miette!("Failed to get current directory: {}", e))?;
 
@@ -397,7 +434,9 @@ pub fn execute_scan_with_opts(
 
         let scan_report = ScanReport::from_snapshot(&snapshot, diff_summaries);
         // Soft-degrade report writes under RO-class fail (0174-E) — no hard-fail.
-        let scan_written = crate::state::reports::soft_write_scan_report(&layout, &scan_report)?;
+        // Without `save` nothing is written, and nothing is said about it.
+        let scan_written =
+            !save || crate::state::reports::soft_write_scan_report(&layout, &scan_report)?;
         // Honesty: human only — never prefix machine stdout for --json / --out
         // (0174 review P1; impact puts honesty in analysis_warnings instead).
         if !scan_written {
@@ -611,6 +650,11 @@ pub fn execute_scan_with_opts(
             return Ok(());
         }
 
+        if !save {
+            // No scan report was written, which normally creates the state
+            // directory before the sqlite open.
+            layout.ensure_state_dir()?;
+        }
         // Working-tree / base_ref always take the persist-aware arm (0424).
         // Omitted `--timeout` is `for_run(None)` (25s Instant + skip-persist).
         // `--timeout 0` stays unbounded. Silent `execute_impact_silent*` is gone.
@@ -658,10 +702,11 @@ pub fn execute_scan_with_opts(
             impact_packet.analysis_warnings.sort();
             impact_packet.analysis_warnings.dedup();
         }
-        let skip_persist = crate::impact::budget::should_skip_persist(
-            impact_packet.completeness.as_ref(),
-            &cancel,
-        );
+        let skip_persist = !save
+            || crate::impact::budget::should_skip_persist(
+                impact_packet.completeness.as_ref(),
+                &cancel,
+            );
         if skip_persist {
             let _ = storage.shutdown();
             emit_scan_impact_in_memory(

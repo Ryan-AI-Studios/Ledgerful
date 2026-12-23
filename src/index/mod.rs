@@ -43,6 +43,7 @@ pub mod runtime_usage;
 /// Function/method signature extraction (not Ed25519 ledger crypto — see module docs).
 pub mod signature;
 pub mod staleness;
+mod std_methods;
 pub mod storage;
 /// Per-surface freshness rows for inspection (0313).
 pub mod surface_freshness;

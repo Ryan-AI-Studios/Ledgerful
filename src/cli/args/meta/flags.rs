@@ -110,6 +110,7 @@ impl Commands {
                 mode,
                 full,
                 timeout,
+                no_save,
             }) => {
                 if *impact {
                     f.push("impact");
@@ -149,6 +150,9 @@ impl Commands {
                 }
                 if timeout.is_some() {
                     f.push("timeout");
+                }
+                if *no_save {
+                    f.push("no_save");
                 }
             }
             Commands::Impact(ImpactArgs {

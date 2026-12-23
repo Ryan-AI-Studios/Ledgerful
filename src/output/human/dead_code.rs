@@ -13,8 +13,7 @@ pub const DEAD_CODE_EMPTY_STATE: &str = "No findings above threshold (heuristic 
 pub const DEAD_CODE_SCOPE_LINE: &str = "Only Function/Method symbols are scored.";
 
 /// Human-only 0363 line (not part of the frozen heuristic note).
-pub const DEAD_CODE_DISPATCH_SCOPE_LINE: &str =
-    "Trait-impl methods with unresolved dispatch are not scored as unreachable.";
+pub const DEAD_CODE_DISPATCH_SCOPE_LINE: &str = "Rust and trait-impl methods that a call without a known target may reach, and what they call, are not scored as unreachable.";
 
 pub fn print_dead_code_scope_line() {
     println!("  {DEAD_CODE_SCOPE_LINE}");

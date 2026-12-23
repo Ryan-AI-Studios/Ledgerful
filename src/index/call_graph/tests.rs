@@ -129,6 +129,7 @@ fn test_enumerate_from_route_handler() {
                 resolution_status: ResolutionStatus::Resolved,
                 confidence: 1.0,
                 evidence: "".to_string(),
+                self_type: None,
             },
             CallEdge {
                 caller_name: "service_b".to_string(),
@@ -139,6 +140,7 @@ fn test_enumerate_from_route_handler() {
                 resolution_status: ResolutionStatus::Resolved,
                 confidence: 1.0,
                 evidence: "".to_string(),
+                self_type: None,
             },
         ],
     };
@@ -186,6 +188,7 @@ fn test_cycle_terminates_at_max_depth() {
                 resolution_status: ResolutionStatus::Resolved,
                 confidence: 1.0,
                 evidence: "".to_string(),
+                self_type: None,
             },
             CallEdge {
                 caller_name: "B".to_string(),
@@ -196,6 +199,7 @@ fn test_cycle_terminates_at_max_depth() {
                 resolution_status: ResolutionStatus::Resolved,
                 confidence: 1.0,
                 evidence: "".to_string(),
+                self_type: None,
             },
         ],
     };
@@ -239,6 +243,7 @@ fn test_stdlib_excluded() {
                 resolution_status: ResolutionStatus::Resolved,
                 confidence: 1.0,
                 evidence: "".to_string(),
+                self_type: None,
             },
             CallEdge {
                 caller_name: "handler".to_string(),
@@ -249,6 +254,7 @@ fn test_stdlib_excluded() {
                 resolution_status: ResolutionStatus::Resolved,
                 confidence: 1.0,
                 evidence: "".to_string(),
+                self_type: None,
             },
         ],
     };
@@ -1033,6 +1039,271 @@ fn imported_type_call_has_the_same_edge_on_every_index_path() {
         }]))
         .expect("watch");
     assert_eq!(dump(&engine.indexer), after_commit);
+}
+
+/// 0739: a Rust method call is bound by how it is written, the same on the full
+/// build and after `watch` indexed the caller.
+#[test]
+fn rust_method_calls_bind_alike_on_every_index_path() {
+    use crate::config::model::Config;
+    use crate::index::incremental::IncrementalSyncEngine;
+    use crate::index::orchestrator::ProjectIndexer;
+    use crate::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
+    use camino::Utf8PathBuf;
+    use std::fs;
+
+    fn dump(indexer: &ProjectIndexer) -> Vec<(String, String, String)> {
+        let mut stmt = indexer
+            .storage()
+            .get_connection()
+            .prepare(
+                "SELECT caller.qualified_name, \
+                        COALESCE(callee.qualified_name, se.unresolved_callee, ''), \
+                        se.resolution_status \
+                 FROM structural_edges se \
+                 JOIN project_symbols caller ON se.caller_symbol_id = caller.id \
+                 LEFT JOIN project_symbols callee ON se.callee_symbol_id = callee.id \
+                 WHERE se.call_kind = 'METHOD_CALL' \
+                 ORDER BY 1, 2, 3",
+            )
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    // `Zed.visit` comes last and takes the calls of `Queue.visit` as their
+    // caller, which is looked up by its bare name. `self` must still be `Queue`.
+    let caller = r#"pub struct Queue;
+impl Queue {
+    pub fn len(&self) -> usize {
+        0
+    }
+    pub fn visit(&self) {
+        let _ = self.len();
+    }
+    pub fn closed(&self) {
+        let f = || self.len();
+    }
+    pub fn outer(&self) {
+        fn nested(q: &Queue) {
+            q.len();
+        }
+    }
+}
+pub trait Drain {
+    fn step(&self) {}
+    fn drain_all(&self) {
+        self.step();
+    }
+}
+pub struct Pipe;
+impl Drain for Pipe {
+    fn step(&self) {}
+    fn flush_all(&self) {
+        self.step();
+    }
+}
+pub struct Zed;
+impl Zed {
+    pub fn len(&self) -> usize {
+        1
+    }
+    pub fn visit(&self) {}
+}
+pub fn outside(value: Option<u8>, page: Page) {
+    value.expect("set");
+    page.tidy();
+    page.render();
+    page.state_subdir();
+}
+"#;
+    let repo = tempfile::tempdir().expect("repo");
+    let state = tempfile::tempdir().expect("state");
+    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    for (path, content) in [
+        ("src/lib.rs", "mod caller;\nmod helpers;\n"),
+        ("src/caller.rs", caller),
+        (
+            "src/helpers.rs",
+            "pub fn tidy() {}\npub struct Child;\nimpl Child {\n    pub fn expect(&self) {}\n    pub fn state_subdir(&self) {}\n}\n",
+        ),
+        (
+            "src/view.py",
+            "class View:\n    def render(self):\n        pass\n",
+        ),
+    ] {
+        fs::write(repo.path().join(path), content).unwrap();
+    }
+    let storage = StorageManager::init(&state.path().join("ledger.db")).expect("storage");
+    let mut indexer = ProjectIndexer::new(storage, root.clone(), Config::default());
+    indexer.full_index().expect("full index");
+    indexer.build_call_graph().expect("build");
+    let full = dump(&indexer);
+
+    for (caller, callee, status) in [
+        ("Queue.closed", "Queue.len", "RESOLVED"),
+        ("nested", "len", "AMBIGUOUS"),
+        ("Drain.drain_all", "Drain.step", "RESOLVED"),
+        ("Pipe.flush_all", "Pipe.step", "RESOLVED"),
+        ("outside", "expect", "AMBIGUOUS"),
+        ("outside", "tidy", "UNRESOLVED"),
+        ("outside", "render", "UNRESOLVED"),
+        ("outside", "Child.state_subdir", "RESOLVED"),
+    ] {
+        let edge = (caller.to_string(), callee.to_string(), status.to_string());
+        assert!(full.contains(&edge), "missing {edge:?} in {full:?}");
+    }
+
+    assert!(
+        full.iter().any(|(caller, callee, status)| {
+            caller.ends_with(".visit") && callee == "Queue.len" && status == "RESOLVED"
+        }),
+        "{full:?}"
+    );
+
+    let mut engine = IncrementalSyncEngine::new(indexer, root.clone());
+    engine
+        .process_batch(&WatchBatch::new(vec![WatchEvent {
+            path: root.join("src/caller.rs"),
+            kind: WatchEventKind::Modify,
+        }]))
+        .expect("watch");
+    assert_eq!(dump(&engine.indexer), full);
+}
+
+/// 0740: `Self::name` and calls with type arguments are bound, the same on the
+/// full build and after `watch` indexed the caller.
+#[test]
+fn self_path_and_type_argument_calls_bind_alike_on_every_index_path() {
+    use crate::config::model::Config;
+    use crate::index::incremental::IncrementalSyncEngine;
+    use crate::index::orchestrator::ProjectIndexer;
+    use crate::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
+    use camino::Utf8PathBuf;
+    use std::fs;
+
+    fn dump(indexer: &ProjectIndexer) -> Vec<(String, String, String, String)> {
+        let mut stmt = indexer
+            .storage()
+            .get_connection()
+            .prepare(
+                "SELECT caller.qualified_name, \
+                        COALESCE(callee.qualified_name, callee.symbol_name, se.unresolved_callee, ''), \
+                        se.resolution_status, se.call_kind \
+                 FROM structural_edges se \
+                 JOIN project_symbols caller ON se.caller_symbol_id = caller.id \
+                 LEFT JOIN project_symbols callee ON se.callee_symbol_id = callee.id \
+                 ORDER BY 1, 2, 3, 4",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    let caller = r#"use crate::helpers;
+pub struct Gauge;
+impl Gauge {
+    fn unit() {}
+    fn scale<T>() {}
+    fn size<T>(&self) {}
+    pub fn run(&self) {
+        Self::unit();
+        Self::scale::<u8>();
+        self.size::<u8>();
+        Self::Missing(1);
+        fn inner() {
+            Self::unit();
+        }
+    }
+}
+pub struct Dial;
+impl Dial {
+    fn unit() {}
+    pub fn spin() {
+        Self::unit();
+    }
+}
+pub struct Holder<T>(T);
+impl<T> Holder<T> {
+    fn make() {}
+    pub fn build() {
+        Self::make();
+    }
+}
+pub trait Named {
+    fn label() {}
+    fn show() {
+        Self::label();
+    }
+}
+fn free<T>() {}
+pub fn outside(row: Unknown) {
+    free::<u8>();
+    helpers::tidy::<u8>();
+    Holder::<u8>::make();
+    row.expect::<u8>();
+    row.fetch::<u8>();
+}
+"#;
+    let repo = tempfile::tempdir().expect("repo");
+    let state = tempfile::tempdir().expect("state");
+    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    for (path, content) in [
+        ("src/lib.rs", "mod caller;\nmod helpers;\n"),
+        ("src/caller.rs", caller),
+        (
+            "src/helpers.rs",
+            "pub fn tidy<T>() {}\npub struct Row;\nimpl Row {\n    pub fn expect<T>(&self) {}\n    pub fn fetch<T>(&self) {}\n}\n",
+        ),
+    ] {
+        fs::write(repo.path().join(path), content).unwrap();
+    }
+    let storage = StorageManager::init(&state.path().join("ledger.db")).expect("storage");
+    let mut indexer = ProjectIndexer::new(storage, root.clone(), Config::default());
+    indexer.full_index().expect("full index");
+    indexer.build_call_graph().expect("build");
+    let full = dump(&indexer);
+
+    for (caller, callee, status, kind) in [
+        ("Gauge.run", "Gauge.unit", "RESOLVED", "DIRECT"),
+        ("Gauge.run", "Gauge.scale", "RESOLVED", "DIRECT"),
+        ("Gauge.run", "Gauge.size", "RESOLVED", "METHOD_CALL"),
+        ("Gauge.run", "Self.Missing", "UNRESOLVED", "DIRECT"),
+        ("inner", "Self.unit", "UNRESOLVED", "DIRECT"),
+        ("Dial.spin", "Dial.unit", "RESOLVED", "DIRECT"),
+        ("Holder.build", "Holder.make", "RESOLVED", "DIRECT"),
+        ("Named.show", "Named.label", "RESOLVED", "DIRECT"),
+        ("outside", "free", "RESOLVED", "DIRECT"),
+        ("outside", "tidy", "RESOLVED", "DIRECT"),
+        ("outside", "Holder.make", "RESOLVED", "DIRECT"),
+        ("outside", "expect", "AMBIGUOUS", "METHOD_CALL"),
+        ("outside", "Row.fetch", "RESOLVED", "METHOD_CALL"),
+    ] {
+        let edge = (
+            caller.to_string(),
+            callee.to_string(),
+            status.to_string(),
+            kind.to_string(),
+        );
+        assert!(full.contains(&edge), "missing {edge:?} in {full:?}");
+    }
+
+    let mut engine = IncrementalSyncEngine::new(indexer, root.clone());
+    engine
+        .process_batch(&WatchBatch::new(vec![WatchEvent {
+            path: root.join("src/caller.rs"),
+            kind: WatchEventKind::Modify,
+        }]))
+        .expect("watch");
+    assert_eq!(dump(&engine.indexer), full);
 }
 
 /// 0189 B2: native wipe must keep SCIP evidence rows.

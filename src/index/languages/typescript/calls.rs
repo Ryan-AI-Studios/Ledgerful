@@ -49,6 +49,7 @@ fn collect_ts_call_edges(
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::Direct.default_confidence(),
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -69,6 +70,7 @@ fn collect_ts_call_edges(
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::MethodCall.default_confidence(),
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -89,6 +91,7 @@ fn collect_ts_call_edges(
                             resolution_status: ResolutionStatus::Unresolved,
                             confidence: CallKind::Dynamic.default_confidence(),
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -111,6 +114,7 @@ fn collect_ts_call_edges(
                     resolution_status: ResolutionStatus::Resolved,
                     confidence: CallKind::MethodCall.default_confidence(),
                     evidence,
+                    self_type: None,
                 });
             }
         }

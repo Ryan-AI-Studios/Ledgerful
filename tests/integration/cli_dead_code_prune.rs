@@ -149,7 +149,7 @@ fn seed_dead_code_fixture(root: &Path, _symbol_count: usize) {
 
     // Hand-seeded edges stand for a finished build.
     conn.execute(
-        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '2')",
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '4')",
         [],
     )
     .unwrap();
@@ -212,8 +212,9 @@ fn prune_multiple_symbols_one_file__removes_exact_lines_and_records_ledger() {
         assert_eq!(rows, expected, "seeded symbol ranges were not read back");
     }
 
+    // A display limit below the number of candidates: `--prune` scans again.
     let result = execute_dead_code_with_prompt(
-        0.75, 50, false, false, false, false, true, false, None, false, &AlwaysYes,
+        0.75, 2, false, false, false, false, true, false, None, false, &AlwaysYes,
     );
     assert!(result.is_ok(), "prune command failed: {result:?}");
 
@@ -317,7 +318,7 @@ fn seed_dead_symbols_in_lib(root: &Path, symbols: &[(&str, i64, i64)]) {
 
     // Hand-seeded edges stand for a finished build.
     conn.execute(
-        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '2')",
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '4')",
         [],
     )
     .unwrap();
