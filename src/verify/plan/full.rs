@@ -125,8 +125,9 @@ pub(crate) fn build_plan_with_scope(
     commands.sort_unstable();
     commands.dedup();
 
-    // Build initial steps
-    let mut steps: Vec<VerificationStep> = if commands.is_empty() && predicted_steps.is_empty() {
+    // Rules for the change itself replace the automatic steps. A predicted step
+    // only adds: a guess must not switch the normal checks off.
+    let mut steps: Vec<VerificationStep> = if commands.is_empty() {
         let auto_steps =
             crate::verify::auto_policy::build_auto_policy(profile, config, repo_root, scope);
         auto_steps

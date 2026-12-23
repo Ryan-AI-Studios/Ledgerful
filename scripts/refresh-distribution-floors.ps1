@@ -64,8 +64,8 @@ function Get-PrClause([string]$prsCsv) {
 }
 
 function Get-LagClause([string]$index, [string]$latestVer) {
-    if ($index -eq $latestVer) { return "" }
-    return " do not claim winget $latestVer until that directory exists."
+    if ($index -eq $latestVer) { return "." }
+    return "; do not claim winget $latestVer until that directory exists."
 }
 
 function Get-Facts {
@@ -154,12 +154,13 @@ $facts = Get-Facts
 $prClause = Get-PrClause $facts.Prs
 $lag = Get-LagClause $facts.Index $facts.Tag
 
-$i57 = "community index is live at **$($facts.Index)** (``microsoft/winget-pkgs`` ``manifests/l/Ledgerful/Ledgerful``, $($facts.Date)). GitHub Release **$($facts.TagV)** is published;$lag$prClause"
-$p13 = "Live at **$($facts.Index)** (manifests $($facts.Date)); GitHub **$($facts.TagV)** published, index may lag.$prClause"
-$p191 = "live on winget at **$($facts.Index)** (``microsoft/winget-pkgs`` ``manifests/l/Ledgerful/Ledgerful``, $($facts.Date)). GitHub Release **$($facts.TagV)** is published;$lag$prClause"
+$i57 = "community index is live at **$($facts.Index)** (``microsoft/winget-pkgs`` ``manifests/l/Ledgerful/Ledgerful``, $($facts.Date)). GitHub Release **$($facts.TagV)** is published$lag$prClause"
+$p13Lag = if ($facts.Index -eq $facts.Tag) { "" } else { ", index may lag" }
+$p13 = "Live at **$($facts.Index)** (manifests $($facts.Date)); GitHub **$($facts.TagV)** published$p13Lag.$prClause"
+$p191 = "live on winget at **$($facts.Index)** (``microsoft/winget-pkgs`` ``manifests/l/Ledgerful/Ledgerful``, $($facts.Date)). GitHub Release **$($facts.TagV)** is published$lag$prClause"
 $p215 = "live on winget at **$($facts.Index)**, manifests $($facts.Date)"
-$p217Lag = if ($facts.Index -eq $facts.Tag) { "" } else { " do not claim $($facts.Tag) live until that directory exists." }
-$p217 = "community index **$($facts.Index)**. GitHub Release **$($facts.TagV)** published $($facts.Date);$p217Lag$prClause"
+$p217Lag = if ($facts.Index -eq $facts.Tag) { "." } else { "; do not claim $($facts.Tag) live until that directory exists." }
+$p217 = "community index **$($facts.Index)**. GitHub Release **$($facts.TagV)** is published (checked $($facts.Date))$p217Lag$prClause"
 
 if ($Write) {
     Set-Site $installMd "I-57" $i57 'community index is live at \*\*[^*]+\*\* \([^)]+\)\. GitHub Release \*\*v[^*]+\*\* is published; do not claim winget [0-9.]+ until [^.]*\.'
