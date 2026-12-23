@@ -378,11 +378,10 @@ impl IncrementalSyncEngine {
         {
             built = Built::NOT_BUILT;
         }
-        let names = parsed.iter().zip(&paths).flat_map(|(item, path)| {
-            item.project_symbols
-                .iter()
-                .map(move |ps| (path.as_str(), ps.symbol_name.as_str()))
-        });
+        let names = parsed
+            .iter()
+            .flat_map(|item| &item.project_symbols)
+            .map(|ps| ps.symbol_name.as_str());
         derived_rows::restore(&tx, &before, built, names)?;
 
         // Phase 3: Build symbol resolution maps from the current DB state
@@ -713,7 +712,8 @@ mod tests {
     fn process_batch_writes_the_derived_rows_of_its_files() {
         let (_dir, repo_path) = temp_repo_with_file(
             "lib.rs",
-            "pub fn load() {\n    let _ = std::env::var(\"APP_TOKEN\");\n    tracing::error!(\"x\");\n}\n",
+            "pub fn load() {\n    let _ = std::env::var(\"APP_TOKEN\");\n    tracing::error!(\"x\");\n}\n\
+             pub fn app() -> Router {\n    Router::new().route(\"/x\", get(load))\n}\n",
         );
         let indexer = ProjectIndexer::new(
             in_memory_storage_without_cozo(),
@@ -745,6 +745,8 @@ mod tests {
             .unwrap();
         assert_eq!(count(&engine, ENV), 1);
         assert!(count(&engine, LOGS) >= 1);
+        const ROUTES: &str = "SELECT COUNT(*) FROM api_routes WHERE handler_symbol_id IS NOT NULL";
+        assert_eq!(count(&engine, ROUTES), 1);
         assert_eq!(count(&engine, MARKS), 0);
 
         std::fs::remove_file(repo_path.join("src/lib.rs")).unwrap();
