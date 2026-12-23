@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### The graph store waits for another process (0741)
 
-`ledger.cozo` keeps its format; nothing has to be built again. While another process writes to it, a command that writes to the graph waits up to five seconds and then fails with `database is locked`. Before, opening the file and writing search vectors were tried again a few times within about three seconds, and other graph writes failed at once. A write transaction now keeps other writers out from its start, not from its first write.
+`ledger.cozo` keeps its format; nothing has to be built again. While another process writes to it, each write to the graph waits up to five seconds and then fails with `database is locked`; a command that tries several writes can wait longer. Before, opening the file and writing search vectors were tried again a few times within about three seconds, and other graph writes failed at once. A write transaction now keeps other writers out from its start, not from its first write.
 
 Before this version, two processes that created the graph in the same file at the same moment could mix its rows. An existing file is not repaired. If a graph shows nodes or links that make no sense, stop every Ledgerful process, move each file in `.ledgerful/state` whose name starts with `ledger.cozo` into a new folder there, and run `ledgerful index --analyze-graph`. Do not delete the moved files: the new graph does not hold what is not in the index, such as nodes that `ledgerful ledger commit` added, imported advisories, SCIP links and ledger or bridge rows. Embeddings come back with `ledgerful index --semantic`.
 
