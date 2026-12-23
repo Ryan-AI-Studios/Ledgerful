@@ -124,16 +124,20 @@ impl CedarImporter {
         Self
     }
 
+    /// As [`Self::try_parse`], but text with a syntax error has no policies.
     pub fn parse(&self, content: &str) -> Vec<CedarPolicy> {
-        let mut policies = Vec::new();
+        self.try_parse(content).unwrap_or_else(|e| {
+            tracing::warn!("Failed to parse Cedar policies: {:?}", e);
+            Vec::new()
+        })
+    }
 
-        let policy_set = match cedar_policy::PolicySet::from_str(content) {
-            Ok(ps) => ps,
-            Err(e) => {
-                tracing::warn!("Failed to parse Cedar policies: {:?}", e);
-                return Vec::new();
-            }
-        };
+    pub fn try_parse(
+        &self,
+        content: &str,
+    ) -> std::result::Result<Vec<CedarPolicy>, cedar_policy::ParseErrors> {
+        let mut policies = Vec::new();
+        let policy_set = cedar_policy::PolicySet::from_str(content)?;
 
         // 1. Process static and template-linked policies
         for policy in policy_set.policies() {
@@ -206,7 +210,7 @@ impl CedarImporter {
             });
         }
 
-        policies
+        Ok(policies)
     }
 }
 

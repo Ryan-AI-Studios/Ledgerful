@@ -1069,134 +1069,118 @@ fn phase_security(ctx: &mut GraphLoadContext) -> Result<()> {
     // 9b. Read Cedar Policies
     let mut policy_nodes = Vec::new();
     let mut policy_edges = Vec::new();
-    let policy_dir = ctx.storage.root_path().join("policies");
-    if policy_dir.exists()
-        && let Ok(entries) = std::fs::read_dir(policy_dir)
-    {
-        let cedar_importer = crate::policy::cedar::CedarImporter::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("cedar") {
-                let content = match std::fs::read_to_string(&path) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!("Failed to read policy file {:?}: {}", path, e);
-                        continue;
-                    }
-                };
-                let policies = cedar_importer.parse(&content);
-                for (i, policy) in policies.iter().enumerate() {
-                    let rel_path = path.strip_prefix(ctx.storage.root_path()).unwrap_or(&path);
-                    let rel_path_str = rel_path.to_string_lossy().replace('\\', "/");
-                    let urn = format!("urn:ledgerful:policy:{}:{}", path.to_string_lossy(), i);
-                    let label = if policy.cedar_id.is_empty() {
-                        format!("Policy: {} {}", policy.effect, i)
-                    } else {
-                        policy.cedar_id.clone()
-                    };
-                    policy_nodes.push(GraphNode {
-                        id: urn.clone(),
-                        label,
-                        category: NodeKind::Policy,
-                        risk_score: 0.0,
-                        metadata: Some(json!({
-                            "effect": policy.effect,
-                            "action": policy.action,
-                            "raw": policy.raw,
-                            "conditions": policy.conditions,
-                            "annotations": policy.annotations,
-                            "cedar_id": policy.cedar_id,
-                            "is_template": policy.is_template,
-                            "template_id": policy.template_id,
-                            "source_file": rel_path_str,
-                            "schema_version": "v1"
-                        })),
-                    });
+    let (policy_files, policies_complete) =
+        read_policy_files(ctx.storage.root_path().join("policies").as_std_path());
+    for (path, policies) in &policy_files {
+        for (i, policy) in policies.iter().enumerate() {
+            let rel_path = path.strip_prefix(ctx.storage.root_path()).unwrap_or(path);
+            let rel_path_str = rel_path.to_string_lossy().replace('\\', "/");
+            let urn = format!("urn:ledgerful:policy:{}:{}", path.to_string_lossy(), i);
+            let label = if policy.cedar_id.is_empty() {
+                format!("Policy: {} {}", policy.effect, i)
+            } else {
+                policy.cedar_id.clone()
+            };
+            policy_nodes.push(GraphNode {
+                id: urn.clone(),
+                label,
+                category: NodeKind::Policy,
+                risk_score: 0.0,
+                metadata: Some(json!({
+                    "effect": policy.effect,
+                    "action": policy.action,
+                    "raw": policy.raw,
+                    "conditions": policy.conditions,
+                    "annotations": policy.annotations,
+                    "cedar_id": policy.cedar_id,
+                    "is_template": policy.is_template,
+                    "template_id": policy.template_id,
+                    "source_file": rel_path_str,
+                    "schema_version": "v1"
+                })),
+            });
 
-                    if let Some(ref tid) = policy.template_id {
-                        let t_urn = format!("urn:ledgerful:policy:template:{}", tid);
-                        policy_edges.push(GraphEdge {
-                            source: urn.clone(),
-                            target: t_urn,
-                            relation: EdgeKind::MapsTo,
-                            confidence: 1.0,
-                            provenance_id: ctx.provenance_id.to_string(),
-                        });
-                    }
+            if let Some(ref tid) = policy.template_id {
+                let t_urn = format!("urn:ledgerful:policy:template:{}", tid);
+                policy_edges.push(GraphEdge {
+                    source: urn.clone(),
+                    target: t_urn,
+                    relation: EdgeKind::MapsTo,
+                    confidence: 1.0,
+                    provenance_id: ctx.provenance_id.to_string(),
+                });
+            }
 
-                    if let Some(ref p) = policy.principal
-                        && p != "any"
-                        && !p.starts_with('?')
-                    {
-                        let p_urn = crate::platform::urn::build_urn(NodeKind::Principal, p);
-                        policy_nodes.push(GraphNode {
-                            id: p_urn.clone(),
-                            label: format!("Principal: {}", p),
-                            category: NodeKind::Principal,
-                            risk_score: 0.0,
-                            metadata: Some(json!({"name": p, "schema_version": "v1"})),
-                        });
-                        policy_edges.push(GraphEdge {
-                            source: urn.clone(),
-                            target: p_urn,
-                            relation: EdgeKind::Authorizes,
-                            confidence: 1.0,
-                            provenance_id: ctx.provenance_id.to_string(),
-                        });
-                    }
-                    if let Some(ref a) = policy.action
-                        && a != "any"
-                        && !a.starts_with('?')
-                    {
-                        let a_urn = crate::platform::urn::build_urn(NodeKind::Action, a);
-                        policy_nodes.push(GraphNode {
-                            id: a_urn.clone(),
-                            label: format!("Action: {}", a),
-                            category: NodeKind::Action,
-                            risk_score: 0.0,
-                            metadata: Some(json!({"name": a, "schema_version": "v1"})),
-                        });
-                        policy_edges.push(GraphEdge {
-                            source: urn.clone(),
-                            target: a_urn,
-                            relation: EdgeKind::Authorizes,
-                            confidence: 1.0,
-                            provenance_id: ctx.provenance_id.to_string(),
-                        });
-                    }
-                    if let Some(ref r) = policy.resource
-                        && r != "any"
-                        && !r.starts_with('?')
-                    {
-                        let r_urn = crate::platform::urn::build_urn(NodeKind::Resource, r);
-                        policy_nodes.push(GraphNode {
-                            id: r_urn.clone(),
-                            label: format!("Resource: {}", r),
-                            category: NodeKind::Resource,
-                            risk_score: 0.0,
-                            metadata: Some(json!({"name": r, "schema_version": "v1"})),
-                        });
-                        policy_edges.push(GraphEdge {
-                            source: urn.clone(),
-                            target: r_urn.clone(),
-                            relation: EdgeKind::Authorizes,
-                            confidence: 1.0,
-                            provenance_id: ctx.provenance_id.to_string(),
-                        });
+            if let Some(ref p) = policy.principal
+                && p != "any"
+                && !p.starts_with('?')
+            {
+                let p_urn = crate::platform::urn::build_urn(NodeKind::Principal, p);
+                policy_nodes.push(GraphNode {
+                    id: p_urn.clone(),
+                    label: format!("Principal: {}", p),
+                    category: NodeKind::Principal,
+                    risk_score: 0.0,
+                    metadata: Some(json!({"name": p, "schema_version": "v1"})),
+                });
+                policy_edges.push(GraphEdge {
+                    source: urn.clone(),
+                    target: p_urn,
+                    relation: EdgeKind::Authorizes,
+                    confidence: 1.0,
+                    provenance_id: ctx.provenance_id.to_string(),
+                });
+            }
+            if let Some(ref a) = policy.action
+                && a != "any"
+                && !a.starts_with('?')
+            {
+                let a_urn = crate::platform::urn::build_urn(NodeKind::Action, a);
+                policy_nodes.push(GraphNode {
+                    id: a_urn.clone(),
+                    label: format!("Action: {}", a),
+                    category: NodeKind::Action,
+                    risk_score: 0.0,
+                    metadata: Some(json!({"name": a, "schema_version": "v1"})),
+                });
+                policy_edges.push(GraphEdge {
+                    source: urn.clone(),
+                    target: a_urn,
+                    relation: EdgeKind::Authorizes,
+                    confidence: 1.0,
+                    provenance_id: ctx.provenance_id.to_string(),
+                });
+            }
+            if let Some(ref r) = policy.resource
+                && r != "any"
+                && !r.starts_with('?')
+            {
+                let r_urn = crate::platform::urn::build_urn(NodeKind::Resource, r);
+                policy_nodes.push(GraphNode {
+                    id: r_urn.clone(),
+                    label: format!("Resource: {}", r),
+                    category: NodeKind::Resource,
+                    risk_score: 0.0,
+                    metadata: Some(json!({"name": r, "schema_version": "v1"})),
+                });
+                policy_edges.push(GraphEdge {
+                    source: urn.clone(),
+                    target: r_urn.clone(),
+                    relation: EdgeKind::Authorizes,
+                    confidence: 1.0,
+                    provenance_id: ctx.provenance_id.to_string(),
+                });
 
-                        for ds in &ctx.config.services.definitions {
-                            if resource_matches_service(r, &ds.name) {
-                                let svc_urn =
-                                    crate::platform::urn::build_urn(NodeKind::Service, &ds.name);
-                                policy_edges.push(GraphEdge {
-                                    source: urn.clone(),
-                                    target: svc_urn,
-                                    relation: EdgeKind::ProtectedBy,
-                                    confidence: 0.8,
-                                    provenance_id: ctx.provenance_id.to_string(),
-                                });
-                            }
-                        }
+                for ds in &ctx.config.services.definitions {
+                    if resource_matches_service(r, &ds.name) {
+                        let svc_urn = crate::platform::urn::build_urn(NodeKind::Service, &ds.name);
+                        policy_edges.push(GraphEdge {
+                            source: urn.clone(),
+                            target: svc_urn,
+                            relation: EdgeKind::ProtectedBy,
+                            confidence: 0.8,
+                            provenance_id: ctx.provenance_id.to_string(),
+                        });
                     }
                 }
             }
@@ -1206,7 +1190,11 @@ fn phase_security(ctx: &mut GraphLoadContext) -> Result<()> {
     ctx.cozo.insert_edges(&policy_edges)?;
 
     // 9c. Cascade pruning of Cedar child nodes (principal / action / resource).
-    prune_cedar_nodes(ctx.cozo, &policy_nodes);
+    if policies_complete {
+        prune_cedar_nodes(ctx.cozo, &policy_nodes);
+    } else {
+        tracing::warn!("Cedar node cleanup skipped: not every policy file could be read");
+    }
 
     // 9d. Cross-surface security links
     let mut cross_edges = Vec::new();
@@ -1732,10 +1720,57 @@ fn resource_matches_service(resource: &str, service_name: &str) -> bool {
     r.eq_ignore_ascii_case(service_name) || r.eq_ignore_ascii_case(&service_name.replace('-', "_"))
 }
 
+type PolicyFile = (std::path::PathBuf, Vec<crate::policy::cedar::CedarPolicy>);
+
+/// The policies of each `.cedar` file in `dir`, and whether every file could be
+/// read and parsed. A missing directory has no policies.
+fn read_policy_files(dir: &std::path::Path) -> (Vec<PolicyFile>, bool) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), true),
+        Err(e) => {
+            tracing::warn!("Failed to read policy directory {dir:?}: {e}");
+            return (Vec::new(), false);
+        }
+    };
+    let importer = crate::policy::cedar::CedarImporter::new();
+    let mut files = Vec::new();
+    let mut complete = true;
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                tracing::warn!("Failed to read an entry of {dir:?}: {e}");
+                complete = false;
+                continue;
+            }
+        };
+        if path.extension().and_then(|e| e.to_str()) != Some("cedar") {
+            continue;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) => {
+                tracing::warn!("Failed to read policy file {path:?}: {e}");
+                complete = false;
+                continue;
+            }
+        };
+        match importer.try_parse(&content) {
+            Ok(policies) => files.push((path, policies)),
+            Err(e) => {
+                tracing::warn!("Failed to parse policy file {path:?}: {e:?}");
+                complete = false;
+            }
+        }
+    }
+    (files, complete)
+}
+
 /// Remove the Cedar nodes that this build did not make. `policy_nodes` holds
 /// every policy of `policies/` and every principal, action and resource that
-/// one of them names; nothing else writes these categories. A failed read
-/// removes nothing.
+/// one of them names, so call it only when all files were read. A failed read of
+/// the graph removes nothing.
 fn prune_cedar_nodes(cozo: &CozoStorage, policy_nodes: &[GraphNode]) {
     let current: std::collections::HashSet<&str> =
         policy_nodes.iter().map(|n| n.id.as_str()).collect();
@@ -1868,5 +1903,29 @@ mod tests {
     #[test]
     fn cedar_cleanup_without_policies_removes_all_of_them() {
         assert_eq!(ids_after_cleanup(&[]), ["src/a.rs"]);
+    }
+
+    #[test]
+    fn policy_files_that_cannot_be_read_or_parsed_make_the_list_incomplete() {
+        const GOOD: &str = "permit(principal, action, resource);";
+        let tmp = tempfile::tempdir().expect("dir");
+        let dir = tmp.path().join("policies");
+        let read = || {
+            let (files, complete) = read_policy_files(&dir);
+            let count: usize = files.iter().map(|(_, policies)| policies.len()).sum();
+            (count, complete)
+        };
+        assert_eq!(read(), (0, true), "no directory");
+        std::fs::create_dir(&dir).expect("policies");
+        std::fs::write(dir.join("a.cedar"), GOOD).expect("a");
+        std::fs::write(dir.join("empty.cedar"), "").expect("empty");
+        std::fs::write(dir.join("notes.txt"), "permit(").expect("notes");
+        assert_eq!(read(), (1, true));
+        std::fs::write(dir.join("b.cedar"), "permit(").expect("typo");
+        assert_eq!(read(), (1, false), "a typo");
+        std::fs::write(dir.join("b.cedar"), [0xff, 0xfe, 0x70]).expect("bytes");
+        assert_eq!(read(), (1, false), "not UTF-8");
+        std::fs::write(dir.join("b.cedar"), GOOD).expect("b");
+        assert_eq!(read(), (2, true));
     }
 }
