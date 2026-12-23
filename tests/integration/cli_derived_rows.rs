@@ -224,6 +224,31 @@ fn rows_after_the_quick_check_repair_equal_a_fresh_index__slow() {
 
 #[test]
 #[allow(non_snake_case)]
+fn a_commit_above_the_file_limit_is_repaired_by_an_incremental_index__slow() {
+    let tmp = repo_with_commit_hook();
+    let root = tmp.path();
+    for step in 100..=200 {
+        write(root, &format!("src/many/m{step}.rs"), &source(step));
+    }
+    commit_with_hook(root, "add 101 files");
+    for table in THREE_TABLES {
+        assert!(marked(root, table), "{table}");
+    }
+    // The hook indexed every file, so the next run has no changed file.
+    let indexed: i64 = database(root)
+        .query_row(
+            "SELECT COUNT(*) FROM project_files WHERE file_path LIKE 'src/many/%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, 101);
+    ledgerful(root, &["index", "--incremental"]);
+    assert_same_as_fresh_index(root, "above the file limit");
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn a_new_generated_directory_and_a_broken_file_are_equal_or_marked__slow() {
     let tmp = repo_with_commit_hook();
     let root = tmp.path();

@@ -1416,12 +1416,15 @@ written this way. When rows can be missing, outputs say so and name
 additive and omitted when nothing is missing.
 
 Rows can be missing when: a route file or a handler file was indexed again;
-more than 300 files or 8 MiB changed in one run; one batch held more than
+more than 100 files or 2 MiB changed in one run; one batch held more than
 50,000 rows; a file changed while it was indexed or does not parse under
 `watch`; a directory with a generated name is new (data models);
 `index --repair-metadata` or a full bootstrap by `--auto-index` ran; or the
 index was built by an older release. A release without these marks that uses
 the same database deletes rows without setting them.
+
+After a commit above one of these limits, run `ledgerful index --incremental`.
+It rebuilds the rows and removes the marks, also when no file has changed since.
 
 | Output | When rows are missing |
 |---|---|
