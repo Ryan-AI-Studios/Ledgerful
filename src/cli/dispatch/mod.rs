@@ -223,7 +223,8 @@ pub fn run_with(cli: Cli) -> Result<()> {
             mode,
             full,
             timeout,
-        }) => crate::commands::scan::execute_scan_with_opts(
+            no_save,
+        }) => crate::commands::scan::execute_scan_with_save(
             impact,
             summary,
             json,
@@ -237,6 +238,7 @@ pub fn run_with(cli: Cli) -> Result<()> {
             mode,
             full,
             timeout,
+            !no_save,
         ),
         Commands::Impact(ImpactArgs {
             all_parents,

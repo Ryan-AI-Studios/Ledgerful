@@ -3158,6 +3158,36 @@ to = "ui"
             assert_eq!(security, expected_structured_tree(&security_cli));
         }
 
+        /// 0736: the plan preview leaves the saved reports as they are, and the
+        /// `scan` tool still replaces them.
+        #[test]
+        #[allow(non_snake_case)]
+        fn verify_plan_preview_leaves_the_saved_reports__slow() {
+            // Not the temp directory itself: a scan also looks at sibling folders.
+            let tmp = tempdir().expect("tempdir");
+            let root = nested_repo_root(tmp.path());
+            setup_git_repo(&root);
+            std::fs::write(root.join("first.rs"), "pub fn first() {}\n").expect("first.rs");
+            git_add_and_commit(&root, "fixture: plan preview");
+            let mut session = spawn_session(&root);
+            session.initialize();
+            assert_structured_success(&session.call_tool("scan", json!({})));
+            let reports = root.join(".ledgerful").join("reports");
+            let read = |name: &str| std::fs::read(reports.join(name)).expect("saved report");
+            let saved = || (read("latest-impact.json"), read("latest-scan.json"));
+            let before = saved();
+
+            std::fs::write(root.join("later.rs"), "pub fn later() {}\n").expect("change");
+            let plan = assert_structured_success(&session.call_tool("verify_plan", json!({})));
+            assert!(plan["steps"].is_array(), "{plan}");
+            assert!(saved() == before, "the preview replaced a saved report");
+
+            assert_structured_success(&session.call_tool("scan", json!({})));
+            let after = saved();
+            assert!(String::from_utf8_lossy(&after.0).contains("later.rs"));
+            assert!(String::from_utf8_lossy(&after.1).contains("later.rs"));
+        }
+
         /// 0554: a framed `change_context` call over a fixture whose doctor sidecar
         /// carries a plaintext-key finding must never echo the credential value.
         #[test]
