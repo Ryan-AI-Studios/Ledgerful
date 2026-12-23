@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A predicted rule match adds to the full plan (0730)
+
+When a `[[overrides]]` rule in `rules.toml` matched only a file that was predicted to be affected, a full `ledgerful verify` ran that rule's commands in place of the automatic checks (format, lint, tests of other languages). It now runs both, so such a run can take longer. Global commands and rules that match a changed file replace the automatic checks as before.
+
 ### Settings, data models and error handling stay in the index after a commit (0724)
 
 The commit hook, `--auto-index`, the repair of the quick check and `watch` deleted the environment variable references, data models and logging, error handling and telemetry patterns of each file they indexed again. They are now written again. `riskLevel` and `riskReasons` after a commit include them, so a level that read `low` can now read `medium` or higher. API routes are still not written by these paths. A run that indexes more than 100 files or 2 MiB of files again (deleted files do not count) writes none of these rows and says that they can be missing; run `ledgerful index --incremental` after such a commit.
