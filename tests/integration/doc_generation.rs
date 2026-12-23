@@ -1,100 +1,67 @@
-use camino::Utf8Path;
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use tempfile::tempdir;
 
-use crate::common::{DirGuard, setup_git_repo};
+use crate::common::{git_add_and_commit, run_cli, setup_git_repo};
+
+fn exported(root: &Path) -> BTreeMap<String, String> {
+    fs::read_dir(root.join(".ledgerful").join("docs"))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read_to_string(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
 
 #[test]
-fn test_doc_generation_integration() {
+#[allow(non_snake_case)]
+fn export_docs_writes_the_documents_of_the_index__slow() {
     let tmp = tempdir().unwrap();
-    let root = Utf8Path::from_path(tmp.path()).unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "mod other;\nmod util;\n").unwrap();
+    fs::write(root.join("src/util.rs"), "pub fn helper() {}\n").unwrap();
+    fs::write(
+        root.join("src/other.rs"),
+        "pub fn caller() {\n    crate::util::helper();\n}\n",
+    )
+    .unwrap();
+    git_add_and_commit(root, "initial");
 
-    setup_git_repo(tmp.path());
+    let (stdout, stderr, code) =
+        run_cli(root, &["index", "--export-docs", "--doc-type", "nothing"]);
+    assert_ne!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert!(stderr.contains("dependency_graph"), "{stderr}");
+    assert!(!stdout.contains("Doc:"), "{stdout}");
 
-    // Create source files
-    let src_dir = root.join("src");
-    fs::create_dir_all(&src_dir).unwrap();
-    fs::write(src_dir.join("a.rs"), "pub fn foo() {}\n").unwrap();
-    fs::write(src_dir.join("b.rs"), "pub fn bar() {}\n").unwrap();
-
-    // Pre-populate CozoDB in a scoped block so it is dropped before execute_index
-    {
-        let state_dir = root.join(".ledgerful").join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-        let cozo_path = state_dir.join("ledger.cozo");
-        let cozo =
-            ledgerful::state::storage_cozo::CozoStorage::new(cozo_path.as_std_path()).unwrap();
-
-        cozo.run_script(
-            "?[id, label, category, risk_score, metadata] <- [
-                ['src/a.rs', 'src/a.rs', 'file', 0.0, {}],
-                ['src/b.rs', 'src/b.rs', 'file', 0.0, {}]
-            ] :put node",
-        )
-        .unwrap();
-
-        cozo.run_script(
-            "?[id, file_path, qualified_name, symbol_name, symbol_kind, is_public, line_start, line_end] <- [
-                [1, 'src/a.rs', 'foo', 'foo', 'fn', true, 1, 2],
-                [2, 'src/b.rs', 'bar', 'bar', 'fn', true, 1, 2]
-            ] :put project_symbol",
-        )
-        .unwrap();
-
-        cozo.run_script(
-            "?[source, target, relation, confidence, provenance_id] <- [
-                ['foo', 'bar', 'calls', 1.0, 'tx1']
-            ] :put edge",
-        )
-        .unwrap();
-    } // cozo dropped here, releasing sled lock
-
-    let _guard = DirGuard::from_utf8(root);
-
-    let result = ledgerful::commands::index::execute_index(ledgerful::commands::index::IndexArgs {
-        export_docs: true,
-        ..Default::default()
-    });
-
-    assert!(result.is_ok(), "execute_index failed: {:?}", result);
-
-    let docs_dir = root.join(".ledgerful").join("docs");
-    let dep_graph = docs_dir.join("dependency_graph.md");
-    let symbol_table = docs_dir.join("symbol_table.md");
-    let module_summary = docs_dir.join("module_summary.md");
-
-    assert!(dep_graph.exists(), "dependency_graph.md should exist");
-    assert!(symbol_table.exists(), "symbol_table.md should exist");
-    assert!(module_summary.exists(), "module_summary.md should exist");
-
-    let dep_content = fs::read_to_string(&dep_graph).unwrap();
-    let sym_content = fs::read_to_string(&symbol_table).unwrap();
-    let mod_content = fs::read_to_string(&module_summary).unwrap();
-
-    assert!(
-        !dep_content.is_empty(),
-        "dependency_graph.md should not be empty"
+    let (stdout, stderr, code) = run_cli(root, &["index", "--full", "--export-docs"]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    let first = exported(root);
+    assert_eq!(
+        first.keys().collect::<Vec<_>>(),
+        [
+            "ci_pipeline_map.md",
+            "dependency_graph.md",
+            "module_map.md",
+            "module_summary.md",
+            "symbol_index.md",
+        ]
     );
     assert!(
-        !sym_content.is_empty(),
-        "symbol_table.md should not be empty"
+        first["dependency_graph.md"].contains("| src/other.rs | src/util.rs | 1 |"),
+        "{}",
+        first["dependency_graph.md"]
     );
-    assert!(
-        !mod_content.is_empty(),
-        "module_summary.md should not be empty"
-    );
+    assert!(first.values().all(|content| !content.contains("urn:")));
 
-    // Verify expected content
-    assert!(
-        dep_content.contains("graph TD"),
-        "dependency_graph should contain Mermaid header"
-    );
-    assert!(
-        sym_content.contains("| Qualified Name |"),
-        "symbol_table should contain table header"
-    );
-    assert!(
-        mod_content.contains("src"),
-        "module_summary should list src module"
-    );
+    // Nothing changed, so this run skips the call graph; the bytes stay.
+    let (stdout, stderr, code) = run_cli(root, &["index", "--incremental", "--export-docs"]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert_eq!(exported(root), first);
 }

@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Exported documents that no longer exist (0738)
+
+`ledgerful index --export-docs` no longer writes `adr_staleness`, `call_graph_detail`, `change_hotspots`, `coverage_gaps`, `data_flow_diagram`, `dependency_health`, `federation_summary`, `observability_signals`, `semantic_neighbors`, `service_boundary`, `symbol_table` or `token_provenance`: they were empty, held one sentence or listed internal ids. `--doc-type` now refuses these and other unknown names. Files that an older release wrote stay in `.ledgerful/docs`; delete them if you do not want them. The Rust items `ledgerful::docs::generator`, `docs::templates` and `docs::types` are replaced by `ledgerful::docs::export`.
+
 ### Calls through an imported Rust type are resolved (0731)
 
 A call such as `Type::method()` on a type imported with a local `use` was stored as `UNRESOLVED`. It is now `RESOLVED` or `AMBIGUOUS` when the index holds matching methods, so callers, affected flows, coupling, centrality and dead-code results can change. A call graph built by an older release reads as `incomplete` until it is built again, also in a repository without Rust, where no link changes: run `ledgerful index --incremental`; the post-commit hook also does so when the build fits its time budget. Until then `dead-code --prune` is refused, unless `--auto-index` builds the graph first. No migration and no `schemaVersion` change.

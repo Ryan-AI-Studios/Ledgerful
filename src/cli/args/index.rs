@@ -27,10 +27,11 @@ pub struct IndexArgs {
     /// Automatically detect, generate, and ingest SCIP indices
     #[arg(long)]
     pub auto_scip: bool,
-    /// Export knowledge graph data to passive documentation
+    /// Write Markdown documents about modules, dependencies, symbols and CI jobs
     #[arg(long)]
     pub export_docs: bool,
-    /// Filter exported documentation by type (e.g. mermaid, markdown)
+    /// With --export-docs, write only these documents (comma-separated):
+    /// module_map, module_summary, dependency_graph, symbol_index, ci_pipeline_map
     #[arg(long)]
     pub doc_type: Option<String>,
     /// Check index freshness
