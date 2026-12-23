@@ -671,8 +671,9 @@ mod routes_unwrap_tests {
             .iter()
             .map(|r| (r.method.as_str(), r.path_pattern.as_str()))
             .collect();
-        assert_eq!(found, [("GET", "/users"), ("POST", "/items/<id>")]);
-        assert_eq!(routes[0].handler_name, "list_users");
+        assert_eq!(found, [("POST", "/items/<id>"), ("GET", "/users")]);
+        assert_eq!(routes[0].handler_name, "add_item");
+        assert_eq!(routes[1].handler_name, "list_users");
     }
 
     #[test]
