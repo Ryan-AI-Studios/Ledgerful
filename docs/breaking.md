@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### `Self::` calls and calls with type arguments are linked (0740)
 
-A Rust call `Self::name()` was never linked. It is now linked to `name` of the same type in the same file, and stays `UNRESOLVED` when there is none. A call with type arguments, such as `x.get::<T>()` or `size_of::<T>()`, was stored as `TRAIT_DISPATCH` under the whole text before `::<`. It is now a `METHOD_CALL` named `get` or a `DIRECT` call named `size_of`, and Rust no longer produces `TRAIT_DISPATCH`. A method counts as unknown, not dead, when an unlinked `Self::` call has its name. A call graph built by an older release reads as `incomplete` until it is built again: run `ledgerful index --incremental`. No migration and no `schemaVersion` change.
+A Rust call `Self::name()` was never linked. It is now linked to `name` of the same type in the same file, and stays `UNRESOLVED` when there is none. A call with type arguments, such as `x.get::<T>()` or `size_of::<T>()`, was stored as `TRAIT_DISPATCH` under the whole text before `::<`. It is now a `METHOD_CALL` named `get` or a `DIRECT` call named `size_of`, and Rust no longer produces `TRAIT_DISPATCH`. A method counts as unknown, not dead, when an unlinked `Self::name()` call has its name. A call graph built by an older release reads as `incomplete` until it is built again: run `ledgerful index --incremental`. No migration and no `schemaVersion` change.
 
 ### Rust method calls are no longer linked by name alone (0739)
 
