@@ -136,7 +136,7 @@ Examples:
 
 - `sig-pin` / `binary-behind-tree` / `binary-behind-latest` (non-optional **warn**) → expanded
 - `completion-unreachable` (optional **warn**) → hygiene (collapsed)
-- `hook-template-stale` (**warn** / gate) → expanded on default human (0226; was info/hygiene in 0174). Increments `summary.warnAction` by 1. GPU/gemini/SCIP optional info stay collapsed. Repair remains `doctor --apply-hook-refresh` (not `--fix`).
+- `hook-template-stale` (**warn** / gate) → expanded on default human (0226; was info/hygiene in 0174). Increments `summary.warnAction` by 1. GPU/gemini/SCIP optional info stay collapsed. Repair remains `doctor --apply-hook-refresh` (not `--fix`). It also reports a `post-merge` block that is missing beside Ledgerful's post-commit block; it does not under a hook manager.
 - Optional accelerators section still shows embedding/completion status lines always
 
 ### Flags

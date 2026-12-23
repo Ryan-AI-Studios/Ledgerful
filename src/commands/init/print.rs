@@ -25,7 +25,7 @@ pub(super) fn print_init_status_block(gate_mode: &str) {
         .map(|d| d.to_string_lossy().to_string())
         .unwrap_or_else(|_| "~/.ledgerful/keys".to_string());
     println!("  Keys:       {}", keys_dir);
-    println!("  Hooks:      commit-msg, post-commit, pre-push (.git/hooks/)");
+    println!("  Hooks:      commit-msg, post-commit, post-merge, pre-push (.git/hooks/)");
     println!(
         "  Pending tx: {}",
         "0".if_supports_color(Stream::Stdout, |s| s.green())

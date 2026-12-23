@@ -193,6 +193,7 @@ fn write_pending_sidecar_for_msg(root: &Path, msg: &str, risk: &str) -> String {
         observed: None,
         promote_failed: None,
         promote_error: None,
+        merge_parents: None,
     };
     fs::write(sidecar_path(root), serde_json::to_string(&pending).unwrap()).unwrap();
     tx_id
@@ -249,6 +250,7 @@ fn force_promote_fail_orphan(root: &Path) {
         observed: None,
         promote_failed: None,
         promote_error: None,
+        merge_parents: None,
     };
     fs::write(sidecar_path(root), serde_json::to_string(&pending).unwrap()).unwrap();
 }
@@ -585,6 +587,7 @@ fn is_gc_eligible_table() {
             observed: None,
             promote_failed: if *pf { Some(true) } else { None },
             promote_error: None,
+            merge_parents: None,
         };
         let ctx = GcContext {
             head_msg_hash: *head,

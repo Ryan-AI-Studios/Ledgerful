@@ -32,6 +32,10 @@ A variable that one changed file reads several times gave one reason and a risk 
 
 In quiet mode, `ledgerful verify --scope fast` on a Rust project whose root `Cargo.toml` is missing, cannot be read or does not parse, or a project without a planner, that planned no step ended with `Verification passed`. It now ends with a `No checks ran:` line, a verbose run prints that line too, and the saved run carries `noChecks`, so `review`, `ledger audit` and the health and history endpoints do not count it as a pass, and `ledger status --global` reports `NO_CHECKS`. The policy rule `verification_must_pass` and the ledger detail run list still treat it as a pass. Exit codes, `ok`, `--json` output of the run and `schemaVersion` are unchanged.
 
+### A post-merge hook records merge commits (0726)
+
+`ledgerful init` now installs a `post-merge` hook, and `doctor --apply-hook-refresh` and `update --repair-hooks` add it where the post-commit block is installed. It runs `LEDGERFUL_POST_MERGE="post-merge:${1:-0}" ledgerful internal hook-post-commit`; an older program ignores the variable. A merge that Git commits itself no longer links an open PENDING transaction without a `Ledger:` line. A library caller that builds `PendingHookTx` by literal must add `merge_parents`.
+
 ### Pre-push hook template v3 (0721)
 
 The verify block of the pre-push hook now runs `LEDGERFUL_PRE_PUSH="$1" ledgerful verify --scope fast`. `ledgerful init` and `doctor --apply-hook-refresh` refresh v2 and unstamped blocks; customised blocks are left alone. An older program ignores the variable. Behaviour changes only with the new `[verify] pre_push = "committed"` setting. A library caller that builds `VerifyConfig` by literal must add `pre_push`.
