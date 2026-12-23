@@ -1130,6 +1130,35 @@ mod tests {
     }
 
     #[test]
+    fn affected_flow_ignores_a_handler_of_an_unchanged_file_with_the_same_name() {
+        let conn = setup_conn();
+        let reg = insert_file(&conn, "src/router.rs");
+        let users = insert_file(&conn, "src/users.rs");
+        let orders = insert_file(&conn, "src/orders.rs");
+        insert_symbol(&conn, users, "list", "Api.list");
+        let other = insert_symbol(&conn, orders, "list", "Api.list");
+        insert_route(
+            &conn,
+            "GET",
+            "/orders",
+            Some(other),
+            Some("list"),
+            reg,
+            "Axum",
+            1.0,
+        );
+
+        let flows = |path: &str| {
+            let changes = vec![change_with_symbol(path, "list", Some("Api.list"))];
+            compute_affected_flows(&conn, &changes, None, &AffectedFlowsOpts::default())
+                .unwrap()
+                .flow_count
+        };
+        assert_eq!(flows("src/users.rs"), 0);
+        assert_eq!(flows("src/orders.rs"), 1);
+    }
+
+    #[test]
     fn affected_flow_handler_symbol_null_id_name_impl_file() {
         let conn = setup_conn();
         let reg = insert_file(&conn, "src/router.rs");

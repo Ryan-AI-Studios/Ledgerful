@@ -271,11 +271,12 @@ impl<'c> SeedLookup<'c> {
         })
     }
 
-    /// Index rows of one changed symbol, in this order:
-    /// 1. `qualified_name` in the symbol's file
-    /// 2. `file_path` + `symbol_name`
-    /// 3. `qualified_name` in another changed file: a moved symbol or a renamed
-    ///    file that is indexed only at its old place
+    /// Index rows of one changed symbol: `qualified_name` in the symbol's file.
+    /// Without such a row, both
+    /// - `file_path` + `symbol_name`, and
+    /// - `qualified_name` in another changed file: a moved symbol, or a renamed
+    ///   file that is indexed only at its old place. A symbol that has no
+    ///   qualified name (a free Rust function) is not found there.
     ///
     /// A row in an unchanged file is never a seed, even with the same
     /// `qualified_name`: methods and test helpers of many files share one.
@@ -304,14 +305,13 @@ impl<'c> SeedLookup<'c> {
             same_name.retain(|seed| seed.file_path == file_path);
             return Ok(same_name);
         }
-        let in_file: Vec<Seed> = self
+        same_name.retain(|seed| self.changed_files.contains(&seed.file_path));
+        for seed in self
             .by_file_and_name
             .query_map([file_path, name], to_seed)?
-            .collect::<rusqlite::Result<_>>()?;
-        if !in_file.is_empty() {
-            return Ok(in_file);
+        {
+            same_name.push(seed?);
         }
-        same_name.retain(|seed| self.changed_files.contains(&seed.file_path));
         Ok(same_name)
     }
 }
@@ -1185,6 +1185,13 @@ mod tests {
         let seeds = resolve_seeds(&packet, &conn).unwrap();
         assert_eq!(seeds.len(), 1, "{seeds:?}");
         assert_eq!(seeds[0].symbol_id, moved);
+
+        // Another `run` at the new place does not hide the moved one.
+        let new_f = insert_file(&conn, "src/new.rs");
+        let task = insert_symbol(&conn, new_f, "run", "Task.run");
+        let seeds = resolve_seeds(&packet, &conn).unwrap();
+        let ids: Vec<i64> = seeds.iter().map(|seed| seed.symbol_id).collect();
+        assert_eq!(ids, [task, moved]);
     }
 
     #[test]
