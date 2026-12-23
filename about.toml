@@ -66,17 +66,6 @@ path = "LICENSE"
 license = "PolyForm-Noncommercial-1.0.0"
 checksum = "f59787145eedf3d2962eef0aa29d73807f9a26307416e237ccc8c0abf7431da6"
 
-# parse-zoneinfo 0.3.1 ships one combined LICENSE (MIT + Apache-2.0) that
-# cargo-about does not match on its own, so the offline run fell back to the
-# canonical MIT text and lost the copyright line. Pin the packaged file.
-[parse-zoneinfo.clarify]
-license = "MIT"
-
-[[parse-zoneinfo.clarify.files]]
-path = "LICENSE"
-license = "MIT"
-checksum = "4789210f4df8abc03fce1cddd9c2ba517f184840687f2815d741de282c1aa93a"
-
 # Upstream copyright lines (track 0630). Each entry below pins the upstream LICENSE by
 # sha-256. cargo-about fetches it from the repository's raw files at the commit named in
 # the crate's own .cargo_vcs_info.json, so the pinned commit moves only when the crate

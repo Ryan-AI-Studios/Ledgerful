@@ -340,6 +340,7 @@ impl<'a> VectorStore<'a> {
 
         let script = "?[file_path, name, line_offset, embedding] <- $data :put snippet_embedding";
 
+        // Only a damaged index is retried; the store waits for a lock itself.
         let mut attempts = 0;
         let max_attempts = 3;
         loop {
@@ -363,18 +364,6 @@ impl<'a> VectorStore<'a> {
                         .storage
                         .run_script("::hnsw drop snippet_embedding:snippet_idx");
                     rebuild_after_put = !self.skip_hnsw;
-                }
-                Err(e)
-                    if attempts < max_attempts
-                        && (e.to_string().contains("locked") || e.to_string().contains("busy")) =>
-                {
-                    attempts += 1;
-                    let delay = std::time::Duration::from_millis(200 * attempts as u64);
-                    warn!(
-                        "Database busy, retrying in {:?} (attempt {}/{})...",
-                        delay, attempts, max_attempts
-                    );
-                    std::thread::sleep(delay);
                 }
                 Err(e) => return Err(e),
             }
@@ -402,21 +391,8 @@ impl<'a> VectorStore<'a> {
             self.dim
         );
 
-        // Wrap in retry for Windows filesystem sync
-        let mut attempts = 0;
-        loop {
-            match self.storage.run_script(&hnsw_script) {
-                Ok(_) => break,
-                Err(e)
-                    if attempts < 3
-                        && (e.to_string().contains("locked") || e.to_string().contains("busy")) =>
-                {
-                    attempts += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        // The store waits for a lock itself.
+        self.storage.run_script(&hnsw_script)?;
 
         debug!("HNSW index built successfully");
         Ok(())
@@ -856,6 +832,31 @@ mod tests {
             lines: (1, 1),
             offset: 0,
         }
+    }
+
+    /// 0741: the store waits five seconds for a lock; writing vectors must not
+    /// repeat that wait.
+    #[test]
+    fn index_chunks_in_a_locked_store_fails_after_one_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ledger.cozo");
+        let storage = CozoStorage::new(&path).expect("create the store");
+        let store = VectorStore::new_without_hnsw(&storage, 3).expect("store");
+        let write = || store.index_chunks(vec![test_chunk("a_fn")], vec![vec![1.0_f32, 0.0, 0.0]]);
+        let writer = rusqlite::Connection::open(&path).expect("second connection");
+        writer.execute_batch("BEGIN IMMEDIATE").expect("write lock");
+        let start = std::time::Instant::now();
+        let error = format!("{:?}", write().expect_err("the store is locked"));
+        // Four stacked waits would take 20 seconds.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(error.contains("locked"), "{error}");
+        drop(writer);
+        write().expect("write after the lock is gone");
+        assert_eq!(store.get_vector_count().expect("count"), 1);
     }
 
     /// DoD-2: index_chunks rejects all-zero embeddings independently of the embedder.
