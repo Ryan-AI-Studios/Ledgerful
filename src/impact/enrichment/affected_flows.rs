@@ -6,7 +6,7 @@
 //! (never bare `must_touch_*` name sets). `confidenceClass` is set only for
 //! blast-mediated hits from the justifying edge (0117 vocabulary).
 
-use crate::impact::enrichment::blast::normalize_path;
+use crate::impact::enrichment::blast::{SeedLookup, normalize_path};
 use crate::impact::enrichment::edge_confidence::{ConfidenceClass, confidence_class};
 use crate::impact::packet::{BlastEdge, BlastRadius, ChangedFile};
 use crate::index::derived_rows::{self, DerivedTable};
@@ -321,6 +321,7 @@ fn collect_change_seeds(
     changes: &[ChangedFile],
 ) -> Result<ChangeSeeds, rusqlite::Error> {
     let mut seeds = ChangeSeeds::default();
+    let mut lookup = SeedLookup::new(conn, changes)?;
 
     for change in changes {
         let file_path = normalize_path(&change.path.to_string_lossy());
@@ -338,36 +339,10 @@ fn collect_change_seeds(
                 .name_files
                 .insert((symbol.name.clone(), file_path.clone()));
 
-            // Prefer qualified_name when present (same order as resolve_seeds).
-            if let Some(ref qn) = symbol.qualified_name
-                && !qn.is_empty()
-            {
-                let mut stmt = conn
-                    .prepare("SELECT ps.id FROM project_symbols ps WHERE ps.qualified_name = ?1")?;
-                let ids = stmt.query_map([qn.as_str()], |row| row.get::<_, i64>(0))?;
-                let mut matched = false;
-                for id in ids {
-                    seeds.symbol_ids.insert(id?);
-                    matched = true;
-                }
-                if matched {
-                    continue;
-                }
-            }
-
-            // file_path + symbol_name
-            let mut stmt = conn.prepare(
-                "SELECT ps.id
-                 FROM project_symbols ps
-                 JOIN project_files pf ON ps.file_id = pf.id
-                 WHERE pf.file_path = ?1 AND ps.symbol_name = ?2",
-            )?;
-            let ids = stmt.query_map([file_path.as_str(), symbol.name.as_str()], |row| {
-                row.get::<_, i64>(0)
-            })?;
-            for id in ids {
-                seeds.symbol_ids.insert(id?);
-            }
+            let rows = lookup.rows(&file_path, &symbol.name, symbol.qualified_name.as_deref())?;
+            seeds
+                .symbol_ids
+                .extend(rows.into_iter().map(|seed| seed.symbol_id));
         }
     }
 

@@ -2,13 +2,15 @@
 //!
 //! Depth-1 default; hop N+1 only from nodes reached via high-confidence discovery
 //! edges (RESOLVED or evidence `scip:`), along high-confidence expansion edges.
-//! Seed join is always file_path+symbol_name and/or qualified_name — never bare name.
+//! Seed join is always bound to a changed file — never bare name, and never
+//! qualified_name alone: it has no file in it, so files can share one.
 
 use crate::impact::enrichment::edge_confidence::{
     EdgeConfidenceSummary, confidence_class, is_high_confidence as edge_is_high_confidence,
 };
 use crate::impact::packet::{
-    BlastEdge, BlastRadius, CoveringTest, ImpactPacket, StructuralCoupling, TestCoverage,
+    BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
+    TestCoverage,
 };
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
 use miette::{IntoDiagnostic, Result};
@@ -244,93 +246,96 @@ pub fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-/// Resolve seed symbols from the impact packet against the index.
-///
-/// Matching order per changed symbol:
-/// 1. `qualified_name` exact match when present
-/// 2. `file_path` + `symbol_name`
-///
-/// Never matches project-wide bare `symbol_name` alone.
+/// Binds changed symbols to index rows. Shared by blast and affected flows.
+pub(crate) struct SeedLookup<'c> {
+    by_qualified_name: rusqlite::Statement<'c>,
+    by_file_and_name: rusqlite::Statement<'c>,
+    changed_files: BTreeSet<String>,
+}
+
+impl<'c> SeedLookup<'c> {
+    pub(crate) fn new(conn: &'c Connection, changes: &[ChangedFile]) -> rusqlite::Result<Self> {
+        let select = "SELECT ps.id, ps.symbol_name, pf.file_path, ps.qualified_name
+             FROM project_symbols ps
+             JOIN project_files pf ON ps.file_id = pf.id";
+        Ok(Self {
+            by_qualified_name: conn.prepare(&format!("{select} WHERE ps.qualified_name = ?1"))?,
+            by_file_and_name: conn.prepare(&format!(
+                "{select} WHERE pf.file_path = ?1 AND ps.symbol_name = ?2"
+            ))?,
+            changed_files: changes
+                .iter()
+                .flat_map(|change| std::iter::once(&change.path).chain(&change.old_path))
+                .map(|path| normalize_path(&path.to_string_lossy()))
+                .collect(),
+        })
+    }
+
+    /// Index rows of one changed symbol, in this order:
+    /// 1. `qualified_name` in the symbol's file
+    /// 2. `file_path` + `symbol_name`
+    /// 3. `qualified_name` in another changed file: a moved symbol or a renamed
+    ///    file that is indexed only at its old place
+    ///
+    /// A row in an unchanged file is never a seed, even with the same
+    /// `qualified_name`: methods and test helpers of many files share one.
+    pub(crate) fn rows(
+        &mut self,
+        file_path: &str,
+        name: &str,
+        qualified_name: Option<&str>,
+    ) -> rusqlite::Result<Vec<Seed>> {
+        let to_seed = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Seed> {
+            Ok(Seed {
+                symbol_id: row.get(0)?,
+                name: row.get(1)?,
+                file_path: normalize_path(&row.get::<_, String>(2)?),
+                qualified_name: row.get(3)?,
+            })
+        };
+        let mut same_name: Vec<Seed> = match qualified_name.filter(|qn| !qn.is_empty()) {
+            Some(qn) => self
+                .by_qualified_name
+                .query_map([qn], to_seed)?
+                .collect::<rusqlite::Result<_>>()?,
+            None => Vec::new(),
+        };
+        if same_name.iter().any(|seed| seed.file_path == file_path) {
+            same_name.retain(|seed| seed.file_path == file_path);
+            return Ok(same_name);
+        }
+        let in_file: Vec<Seed> = self
+            .by_file_and_name
+            .query_map([file_path, name], to_seed)?
+            .collect::<rusqlite::Result<_>>()?;
+        if !in_file.is_empty() {
+            return Ok(in_file);
+        }
+        same_name.retain(|seed| self.changed_files.contains(&seed.file_path));
+        Ok(same_name)
+    }
+}
+
+/// Resolve seed symbols from the impact packet against the index
+/// (see [`SeedLookup::rows`]).
 pub fn resolve_seeds(packet: &ImpactPacket, conn: &Connection) -> Result<Vec<Seed>> {
     let mut seeds: Vec<Seed> = Vec::new();
     let mut seen_ids: BTreeSet<i64> = BTreeSet::new();
-
-    let mut qn_stmt = conn
-        .prepare(
-            "SELECT ps.id, ps.symbol_name, pf.file_path, ps.qualified_name
-             FROM project_symbols ps
-             JOIN project_files pf ON ps.file_id = pf.id
-             WHERE ps.qualified_name = ?1",
-        )
-        .into_diagnostic()?;
-    let mut file_name_stmt = conn
-        .prepare(
-            "SELECT ps.id, ps.symbol_name, pf.file_path, ps.qualified_name
-             FROM project_symbols ps
-             JOIN project_files pf ON ps.file_id = pf.id
-             WHERE pf.file_path = ?1 AND ps.symbol_name = ?2",
-        )
-        .into_diagnostic()?;
+    let mut lookup = SeedLookup::new(conn, &packet.changes).into_diagnostic()?;
 
     for change in &packet.changes {
         let Some(symbols) = change.symbols.as_ref() else {
             continue;
         };
         let file_path = normalize_path(&change.path.to_string_lossy());
-
         for symbol in symbols {
-            // Prefer qualified_name when present.
-            if let Some(ref qn) = symbol.qualified_name
-                && !qn.is_empty()
-            {
-                {
-                    let rows = qn_stmt
-                        .query_map([qn.as_str()], |row| {
-                            Ok(Seed {
-                                symbol_id: row.get(0)?,
-                                name: row.get(1)?,
-                                file_path: normalize_path(&row.get::<_, String>(2)?),
-                                qualified_name: row.get(3)?,
-                            })
-                        })
-                        .into_diagnostic()?
-                        .collect::<Result<Vec<_>, _>>()
-                        .into_diagnostic()?;
-                    for seed in rows {
-                        if seen_ids.insert(seed.symbol_id) {
-                            seeds.push(seed);
-                        }
-                    }
-                }
-                // If QN matched, skip file+name for this symbol.
-                if seeds
-                    .iter()
-                    .any(|s| s.qualified_name.as_deref() == Some(qn.as_str()))
-                {
-                    continue;
-                }
-            }
-
-            // file_path + symbol_name (mandatory; never bare name alone)
-            {
-                let rows = file_name_stmt
-                    .query_map([file_path.as_str(), symbol.name.as_str()], |row| {
-                        Ok(Seed {
-                            symbol_id: row.get(0)?,
-                            name: row.get(1)?,
-                            file_path: normalize_path(&row.get::<_, String>(2)?),
-                            qualified_name: row.get(3)?,
-                        })
-                    })
-                    .into_diagnostic()?
-                    .collect::<Result<Vec<_>, _>>()
-                    .into_diagnostic()?;
-                for seed in rows {
-                    if seen_ids.insert(seed.symbol_id) {
-                        seeds.push(seed);
-                    }
-                }
-            }
+            let rows = lookup
+                .rows(&file_path, &symbol.name, symbol.qualified_name.as_deref())
+                .into_diagnostic()?;
+            seeds.extend(
+                rows.into_iter()
+                    .filter(|seed| seen_ids.insert(seed.symbol_id)),
+            );
         }
     }
 
@@ -1144,6 +1149,42 @@ mod tests {
             !blast.edges.iter().any(|e| e.from_symbol == "call_b"),
             "common-name bare join must not fan into b.rs callers"
         );
+    }
+
+    #[test]
+    fn blast_shared_qualified_name_stays_in_the_changed_file() {
+        // The indexer writes `DirGuard.new` for every `DirGuard` of the project.
+        let conn = setup_conn();
+        let a_f = insert_file(&conn, "src/tests.rs");
+        let b_f = insert_file(&conn, "tests/common/mod.rs");
+        let new_a = insert_symbol(&conn, a_f, "new", "DirGuard.new");
+        let new_b = insert_symbol(&conn, b_f, "new", "DirGuard.new");
+
+        for (path, id) in [("src/tests.rs", new_a), ("tests/common/mod.rs", new_b)] {
+            let packet = packet_with_symbol(path, "new", Some("DirGuard.new"));
+            let seeds = resolve_seeds(&packet, &conn).unwrap();
+            let ids: Vec<i64> = seeds.iter().map(|seed| seed.symbol_id).collect();
+            assert_eq!(ids, [id], "{path}");
+        }
+
+        // A new, unindexed helper is not the helper of an unchanged file.
+        let packet = packet_with_symbol("src/new.rs", "new", Some("DirGuard.new"));
+        assert!(resolve_seeds(&packet, &conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn blast_moved_symbol_binds_to_its_old_place() {
+        let conn = setup_conn();
+        let old_f = insert_file(&conn, "src/old.rs");
+        let other_f = insert_file(&conn, "src/other.rs");
+        let moved = insert_symbol(&conn, old_f, "run", "Job.run");
+        insert_symbol(&conn, other_f, "run", "Job.run");
+
+        let mut packet = packet_with_symbol("src/new.rs", "run", Some("Job.run"));
+        packet.changes[0].old_path = Some(PathBuf::from("src\\old.rs"));
+        let seeds = resolve_seeds(&packet, &conn).unwrap();
+        assert_eq!(seeds.len(), 1, "{seeds:?}");
+        assert_eq!(seeds[0].symbol_id, moved);
     }
 
     #[test]
