@@ -131,6 +131,12 @@ pub(crate) enum ScopeCause {
     GuardUnavailable,
     /// The isolated reader's pager input was unavailable.
     PagerUnavailable,
+    /// The isolated reader found no WAL or shared-memory file.
+    CompanionMissing,
+    /// The isolated reader found no live SQLite owner of the database.
+    NoLiveOwner,
+    /// The isolated reader saw its input change during the read.
+    ChangedDuringRead,
 }
 
 #[allow(
@@ -171,6 +177,9 @@ impl ScopeCause {
             Self::ReadUnsupported => "read-unsupported",
             Self::GuardUnavailable => "guard-unavailable",
             Self::PagerUnavailable => "pager-unavailable",
+            Self::CompanionMissing => "companion-missing",
+            Self::NoLiveOwner => "no-live-owner",
+            Self::ChangedDuringRead => "changed-during-read",
         }
     }
 }
@@ -1321,7 +1330,7 @@ mod scope_cause_tests {
 
     /// The variant count of the 0629 site table, written by hand (not taken from the
     /// iterator), so an added or dropped variant is a visible change here.
-    const RECORDED_VARIANTS: usize = 30;
+    const RECORDED_VARIANTS: usize = 33;
 
     /// The expected code of every variant; no wildcard arm, so a new variant without a row
     /// does not compile.
@@ -1357,6 +1366,9 @@ mod scope_cause_tests {
             ScopeCause::ReadUnsupported => "read-unsupported",
             ScopeCause::GuardUnavailable => "guard-unavailable",
             ScopeCause::PagerUnavailable => "pager-unavailable",
+            ScopeCause::CompanionMissing => "companion-missing",
+            ScopeCause::NoLiveOwner => "no-live-owner",
+            ScopeCause::ChangedDuringRead => "changed-during-read",
         }
     }
 

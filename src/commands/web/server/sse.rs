@@ -223,69 +223,114 @@ enum StreamPhase {
 pub fn spawn_change_detector(
     layout: Layout,
     event_tx: broadcast::Sender<DaemonEvent>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     tick: Duration,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let db_path = layout.state_subdir().join("ledger.db");
-        let mut conn = open_pragma_connection(db_path.as_std_path());
-        let mut last_version: Option<i64> = None;
-        // Publish on the *next* successful baseline only after a failed/unavailable
-        // read (DB missing then created). Cold-start with an existing DB stays silent
-        // on first successful pragma so a client that connects immediately does not
-        // get a spurious second `data:` with no mutation (DoD-5 idle).
-        let mut publish_on_next_baseline = conn.is_none();
+        let conn = open_owner_connection(db_path.as_std_path());
+        run_change_detector(conn, layout, event_tx, shutdown_rx, tick).await;
+    })
+}
 
-        loop {
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        tracing::debug!("change detector shutting down");
-                        break;
-                    }
+/// [`spawn_change_detector`] with the connection already opened by
+/// [`open_owner_connection`].
+pub(crate) fn spawn_change_detector_with(
+    conn: Option<rusqlite::Connection>,
+    layout: Layout,
+    event_tx: broadcast::Sender<DaemonEvent>,
+    shutdown_rx: watch::Receiver<bool>,
+    tick: Duration,
+) -> JoinHandle<()> {
+    tokio::spawn(run_change_detector(
+        conn,
+        layout,
+        event_tx,
+        shutdown_rx,
+        tick,
+    ))
+}
+
+async fn run_change_detector(
+    mut conn: Option<rusqlite::Connection>,
+    layout: Layout,
+    event_tx: broadcast::Sender<DaemonEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    tick: Duration,
+) {
+    let db_path = layout.state_subdir().join("ledger.db");
+    let mut last_version: Option<i64> = None;
+    // Publish on the *next* successful baseline only after a failed/unavailable
+    // read (DB missing then created). Cold-start with an existing DB stays silent
+    // on first successful pragma so a client that connects immediately does not
+    // get a spurious second `data:` with no mutation (DoD-5 idle).
+    let mut publish_on_next_baseline = conn.is_none();
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    tracing::debug!("change detector shutting down");
+                    break;
                 }
-                _ = tokio::time::sleep(tick) => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    match read_data_version(&mut conn, db_path.as_std_path()) {
-                        Ok(version) => {
-                            match last_version {
-                                None => {
-                                    last_version = Some(version);
-                                    if publish_on_next_baseline {
-                                        publish_on_next_baseline = false;
-                                        let event = build_daemon_event(&layout);
-                                        let _ = event_tx.send(event);
-                                    }
-                                    // else: silent cold-start baseline (existing DB).
-                                }
-                                Some(prev) if prev == version => {
-                                    // Unchanged — no ledger reads, no send (DoD-5 idle).
-                                }
-                                Some(_) => {
-                                    last_version = Some(version);
+            }
+            _ = tokio::time::sleep(tick) => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                match read_data_version(&mut conn, db_path.as_std_path()) {
+                    Ok(version) => {
+                        match last_version {
+                            None => {
+                                last_version = Some(version);
+                                if publish_on_next_baseline {
+                                    publish_on_next_baseline = false;
                                     let event = build_daemon_event(&layout);
-                                    // Lagged/no subscribers is fine.
                                     let _ = event_tx.send(event);
                                 }
+                                // else: silent cold-start baseline (existing DB).
+                            }
+                            Some(prev) if prev == version => {
+                                // Unchanged — no ledger reads, no send (DoD-5 idle).
+                            }
+                            Some(_) => {
+                                last_version = Some(version);
+                                let event = build_daemon_event(&layout);
+                                // Lagged/no subscribers is fine.
+                                let _ = event_tx.send(event);
                             }
                         }
-                        Err(e) => {
-                            tracing::debug!(
-                                "change detector: data_version read failed (will retry): {e}"
-                            );
-                            // Drop and reopen next tick (missing/locked ledger.db).
-                            // Next successful open must publish (DB appeared / recovered).
-                            conn = None;
-                            last_version = None;
-                            publish_on_next_baseline = true;
-                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "change detector: data_version read failed (will retry): {e}"
+                        );
+                        // Drop and reopen next tick (missing/locked ledger.db).
+                        // Next successful open must publish (DB appeared / recovered).
+                        conn = None;
+                        last_version = None;
+                        publish_on_next_baseline = true;
                     }
                 }
             }
         }
-    })
+    }
+}
+
+/// Open the detector's connection and read the schema once, which makes SQLite
+/// open the WAL and hold its shared memory. `None` when there is no database or
+/// it cannot be read now; the detector then opens it on a later tick.
+pub(crate) fn open_owner_connection(path: &Path) -> Option<rusqlite::Connection> {
+    let conn = open_pragma_connection(path)?;
+    match conn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(_) => Some(conn),
+        Err(e) => {
+            tracing::debug!("change detector: schema read failed: {e}");
+            None
+        }
+    }
 }
 
 fn open_pragma_connection(path: &Path) -> Option<rusqlite::Connection> {
@@ -369,6 +414,17 @@ mod tests {
             auto_before, auto_after,
             "autocommit PRAGMA data_version must move when another process commits"
         );
+    }
+
+    #[test]
+    fn owner_connection_needs_a_readable_database() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ledger.db");
+        assert!(open_owner_connection(&path).is_none());
+        assert!(!path.exists(), "a missing database is not created");
+
+        std::fs::write(&path, [b'x'; 4096]).unwrap();
+        assert!(open_owner_connection(&path).is_none());
     }
 
     #[test]

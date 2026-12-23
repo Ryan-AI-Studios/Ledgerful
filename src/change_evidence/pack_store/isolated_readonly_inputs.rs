@@ -246,8 +246,8 @@ pub(super) fn with_isolated_readonly_inputs<'memory, T>(
     };
     let pins = [
         main,
-        pin_role(state, InputRole::Wal, work, io)?.ok_or(GuardError::Unavailable)?,
-        pin_role(state, InputRole::Shm, work, io)?.ok_or(GuardError::Unavailable)?,
+        pin_role(state, InputRole::Wal, work, io)?.ok_or(GuardError::CompanionMissing)?,
+        pin_role(state, InputRole::Shm, work, io)?.ok_or(GuardError::CompanionMissing)?,
     ];
     let expected = [
         normal_metadata(&pins[0], InputRole::Main, device)?,
@@ -366,6 +366,7 @@ fn scope_error(error: &str) -> GuardError {
     match error {
         "deadline" => GuardError::Deadline,
         "work-cap" | "memory-cap" | "pack-read-cap" => GuardError::Budget,
+        "namespace-changed" | "scope-changed" => GuardError::Changed,
         _ => GuardError::Unavailable,
     }
 }
@@ -426,9 +427,10 @@ fn verify_names(
     scope.check(work, io).map_err(scope_error)?;
     let state = scope.state();
     for role in ROLES {
-        let pin = pin_role(state, role, work, io)?.ok_or(GuardError::Unavailable)?;
-        if normal_metadata(&pin, role, device)? != expected[role as usize] {
-            return Err(GuardError::Unavailable);
+        // Each file was present and ordinary when its stamp was taken.
+        let pin = pin_role(state, role, work, io)?.ok_or(GuardError::Changed)?;
+        if !normal_metadata(&pin, role, device).is_ok_and(|now| now == expected[role as usize]) {
+            return Err(GuardError::Changed);
         }
     }
     checkpoint(io)?;
@@ -675,15 +677,17 @@ fn require_stock_owner(shm: &File) -> Result<(), GuardError> {
     match i32::from(conflict.l_type) {
         libc::F_RDLCK if conflict.l_pid > 0 => Ok(()),
         libc::F_WRLCK => Err(GuardError::Busy),
-        _ => Err(GuardError::Unavailable),
+        _ => Err(GuardError::NoLiveOwner),
     }
 }
 
 fn stable(files: &[PrivateFile<'_>; 3], expected: &[Stamp; 3]) -> Result<(), GuardError> {
     for role in ROLES {
         let i = role as usize;
-        if normal_metadata(files[i].file(), role, expected[i].dev)? != expected[i] {
-            return Err(GuardError::Unavailable);
+        if !normal_metadata(files[i].file(), role, expected[i].dev)
+            .is_ok_and(|now| now == expected[i])
+        {
+            return Err(GuardError::Changed);
         }
     }
     require_stock_owner(files[InputRole::Shm as usize].file())
@@ -701,10 +705,83 @@ fn read_exact_at(
             .read_at(out, offset)
             .map_err(|_| GuardError::Unavailable)?;
         if count == 0 {
-            return Err(GuardError::Unavailable);
+            // The range was inside the admitted length, so the file shrank.
+            return Err(GuardError::Changed);
         }
         offset += count as u64;
         out = &mut out[count..];
     }
     checkpoint(io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::change_evidence::buffer::MemoryBudget;
+    use std::{os::unix::fs::PermissionsExt, path::Path, sync::atomic::AtomicBool};
+
+    /// One guarded read of `root`, running `during` while the inputs are held.
+    fn read(root: &Path, during: impl FnOnce()) -> Result<(), GuardError> {
+        let memory = MemoryBudget::new(32 * 1024 * 1024);
+        let interrupted = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let io = ReadBudget::new(1024 * 1024, deadline, &interrupted);
+        let mut work = Work::new(deadline, &interrupted, 64 * 1024 * 1024, &memory);
+        let root = File::open(root).unwrap();
+        let proc_fd = File::open("/proc/self/fd").unwrap();
+        let scope = LinuxReadScope::arm(&root, &proc_fd, &mut work, &io).unwrap();
+        with_isolated_readonly_inputs(&scope, &io, &mut work, |_, _| {
+            during();
+            Ok(())
+        })
+    }
+
+    /// 0729: one test, because the reader admits one caller per process.
+    #[test]
+    fn refusals_name_a_missing_companion_a_missing_owner_and_a_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join(".ledgerful/state");
+        std::fs::create_dir_all(&state).unwrap();
+        let [db, wal, shm] = ROLES.map(|role| state.join(role.name()));
+        let owner = || {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t(x INTEGER);",
+            )
+            .unwrap();
+            conn
+        };
+
+        // The last close removes both companions.
+        let conn = owner();
+        let saved = [std::fs::read(&wal).unwrap(), std::fs::read(&shm).unwrap()];
+        drop(conn);
+        assert!(!wal.exists() && !shm.exists());
+        let result = read(temp.path(), || {});
+        assert!(
+            matches!(result, Err(GuardError::CompanionMissing)),
+            "{result:?}"
+        );
+
+        // The same bytes back, with nobody holding them.
+        std::fs::write(&wal, &saved[0]).unwrap();
+        std::fs::write(&shm, &saved[1]).unwrap();
+        let result = read(temp.path(), || {});
+        assert!(matches!(result, Err(GuardError::NoLiveOwner)), "{result:?}");
+
+        let conn = owner();
+        read(temp.path(), || {}).unwrap();
+
+        // Changes by name only: closing another descriptor of these files
+        // would drop the owner's process locks.
+        let result = read(temp.path(), || {
+            let mode = std::fs::metadata(&wal).unwrap().permissions().mode();
+            std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(mode ^ 0o040)).unwrap();
+        });
+        assert!(matches!(result, Err(GuardError::Changed)), "{result:?}");
+
+        let result = read(temp.path(), || std::fs::remove_file(&wal).unwrap());
+        assert!(matches!(result, Err(GuardError::Changed)), "{result:?}");
+        drop(conn);
+    }
 }
