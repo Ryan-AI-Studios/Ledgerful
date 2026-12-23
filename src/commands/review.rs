@@ -685,6 +685,7 @@ fn compose_impact(
             cancel,
             overall_budget_secs: params.overall_budget_secs,
             overall_deadline: params.overall_deadline,
+            base_commit: None,
         },
     );
     let (blast, symbols, completeness) = match impact {

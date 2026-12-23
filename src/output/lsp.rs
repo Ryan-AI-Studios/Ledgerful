@@ -68,7 +68,7 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
                         )),
                         code_description: None,
                         source: Some("Ledgerful".to_string()),
-                        message: format!("Public symbol modified: {}", symbol.name),
+                        message: format!("Public symbol in a changed file: {}", symbol.name),
                         related_information: None,
                         tags: None,
                         data: None,

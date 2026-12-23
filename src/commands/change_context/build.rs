@@ -4,10 +4,11 @@ use super::packet::*;
 use super::storage::{open_storage_for_change_context, storage_unavailable_reason};
 use crate::config::model::Config;
 use crate::git::RepoSnapshot;
-use crate::git::repo::{get_head_info, open_repo};
+use crate::git::repo::{get_head_info, merge_base_with_head, open_repo};
 use crate::impact::budget::is_overall_stop;
 use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
-use crate::impact::packet::{ImpactPacket, RiskLevel};
+use crate::impact::packet::{ImpactPacket, RiskLevel, SymbolChange, primary_changes};
+use crate::index::symbols::Symbol;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use chrono::{DateTime, Duration, Utc};
@@ -206,6 +207,8 @@ pub(crate) fn compute_structural_impact(
 
     if let Some(ref base_ref) = opts.base_ref {
         let snapshot = build_repo_snapshot_from_base_ref(project_root, base_ref, config)?;
+        let mut history_opts = history_opts_from(opts, config, "base_ref");
+        history_opts.base_commit = merge_base_with_head(&open_repo(project_root)?, base_ref);
         return crate::commands::impact::compute_impact_from_snapshot_in_memory_with_history(
             storage,
             config,
@@ -214,7 +217,7 @@ pub(crate) fn compute_structural_impact(
             opts.include_governance,
             "base_ref",
             Vec::new(),
-            history_opts_from(opts, config, "base_ref"),
+            history_opts,
         );
     }
 
@@ -357,6 +360,81 @@ pub(crate) fn classify_change_context_freshness(
     rows
 }
 
+const TOP_SYMBOLS: usize = 5;
+
+/// Changed symbols: innermost first, then public before private, then by path
+/// and position, then removed names. Other names only when nothing is known to
+/// have changed (0720).
+fn top_symbols(impact: &ImpactPacket) -> Vec<String> {
+    let mut changed = Vec::new();
+    let mut removed = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    for c in primary_changes(&impact.changes) {
+        if let Some(comparison) = impact.symbol_comparison(c)
+            && comparison.removal_proven
+        {
+            for s in &comparison.missing {
+                let name = s.qualified_name.as_ref().unwrap_or(&s.name);
+                removed.push((c.path.as_path(), s.byte_start, name.clone()));
+            }
+        }
+        let Some(ref syms) = c.symbols else {
+            continue;
+        };
+        let mut edited = Vec::new();
+        for s in syms {
+            let name = s.qualified_name.as_ref().unwrap_or(&s.name);
+            if name.is_empty() {
+                continue;
+            }
+            match impact.symbol_change(c, s) {
+                Some(SymbolChange::Unchanged) => {}
+                Some(_) => edited.push((s, name)),
+                None => unknown.push(name.clone()),
+            }
+        }
+        for &(s, name) in &edited {
+            let encloses = edited.iter().any(|&(inner, _)| encloses(s, inner));
+            changed.push((
+                encloses,
+                !s.is_public,
+                c.path.as_path(),
+                s.byte_start,
+                name.clone(),
+            ));
+        }
+    }
+
+    let mut names: Vec<String> = if changed.is_empty() && removed.is_empty() {
+        unknown.sort();
+        unknown
+    } else {
+        changed.sort();
+        removed.sort();
+        changed
+            .into_iter()
+            .map(|entry| entry.4)
+            .chain(removed.into_iter().map(|entry| entry.2))
+            .collect()
+    };
+    let mut seen = BTreeSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    names.truncate(TOP_SYMBOLS);
+    names
+}
+
+fn encloses(outer: &Symbol, inner: &Symbol) -> bool {
+    match (
+        outer.byte_start,
+        outer.byte_end,
+        inner.byte_start,
+        inner.byte_end,
+    ) {
+        (Some(a), Some(b), Some(c), Some(d)) => a <= c && d <= b && (a, b) != (c, d),
+        _ => false,
+    }
+}
+
 /// Build structured agentSummary from impact + optional changeHints (0173).
 pub(crate) fn build_agent_summary(
     impact: &ImpactPacket,
@@ -375,20 +453,7 @@ pub(crate) fn build_agent_summary(
         }
     }
 
-    let mut top_symbols: Vec<String> = Vec::new();
-    for c in &impact.changes {
-        if let Some(ref syms) = c.symbols {
-            for s in syms {
-                let name = s.qualified_name.clone().unwrap_or_else(|| s.name.clone());
-                if !name.is_empty() {
-                    top_symbols.push(name);
-                }
-            }
-        }
-    }
-    top_symbols.sort();
-    top_symbols.dedup();
-    top_symbols.truncate(5);
+    let top_symbols = top_symbols(impact);
 
     let mut must_touch_sample: Vec<String> = impact
         .blast_radius

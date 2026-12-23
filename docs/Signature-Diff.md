@@ -69,35 +69,43 @@ annotations are read as source text and never evaluated.
 
 ## HEAD comparison
 
-Previous content is read with **gix** (`git::read_head_blob`) — not a
-`Command::new("git")` subprocess. Failure modes (no HEAD, added file, deleted,
-rename via `old_path`, unparseable) degrade to **no delta**, never a false
-positive “signature changed”.
+Previous content is read with **gix** (`git::blob::read_blob_at`), from `HEAD`
+or on a `--base-ref` run from the merge base, not with a
+`Command::new("git")` subprocess. Failure modes (no HEAD or merge base, added file,
+deleted file, unparseable previous version) degrade to **no delta**, never a
+false positive “signature changed”. A renamed file is compared with its previous
+path (`old_path`).
 
-Matching is by `(kind, qualified_name || name)`. Unmatched symbols are
+Both use the same previous version. Matching is by `(kind, qualified_name || name)`. Unmatched symbols are
 adds/deletes, not signature changes.
 
 ## Coexistence with public-symbol risk wording
 
-Public-symbol risk reasons use a **status-aware verb** (0129) from
-`ChangedFile.status`:
+A public symbol gets a risk reason only when it changed or when that cannot be
+told. Each symbol is compared with the previous version of its file (`HEAD`, or
+the merge base of a `--base-ref` run):
 
-| File status | Reason prefix |
-|---|---|
-| `Added` | `Public symbol added: {name}` |
-| `Deleted` | `Public symbol deleted: {name}` |
-| `Renamed` | `Public symbol renamed: {name}` |
-| `Modified` / other | `Public symbol modified: {name}` |
+| What is known | Reason | Weight |
+|---|---|---|
+| New file or new symbol | `Public symbol added: {name}` | yes |
+| Its own text changed | `Public symbol modified: {name}` | yes |
+| Removed from a file that is still there | `Public symbol removed: {name}` | yes |
+| Stopped being public | `Public symbol modified: {name}` | yes |
+| Deleted file | none (its symbols are not read) | none |
+| Previous version not readable or not parsed | `Public symbol in a changed file: {name}` | yes |
+| Unchanged, also when moved or in a renamed file | none | none |
+| Code outside all symbols differs, except in a test file without public symbols | `Code outside known symbols changed: {path}` | yes, once per file |
+| Only a private symbol differs, in a file with public symbols | `Private code changed: {path}` | yes, once per file |
+| Only a private symbol differs, in a file without public symbols | none, as before; `topSymbols` can name it | none |
 
-The reason still fires for **every public symbol in a touched file** (not only
-symbols whose body actually changed) when `analysisMode` is `working_tree` or
-`base_ref`. On **prospective** `--paths` (`analysisMode=prospective`), the
-semantic provider emits one file-level
+What counts as a symbol's text, and what is not seen, is described in
+[agent-output-contract.md](agent-output-contract.md) under "Changed symbols".
+
+On **prospective** `--paths` (`analysisMode=prospective`), the semantic provider
+emits one file-level
 `Public API present (prospective): {path} ({n} public symbol(s))` at weight 0
-instead of the status-aware verbs (0284). Signature shape risk sits **beside**
-it with distinct wording (`Signature changed: …`). Filtering working-tree
-reasons to symbols that actually changed remains deferred (0088 residual —
-risk weight distribution).
+instead (0284). Signature shape risk sits **beside** these reasons with distinct
+wording (`Signature changed: …`).
 
 ## See also
 

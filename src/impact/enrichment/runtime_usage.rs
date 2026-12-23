@@ -1,5 +1,5 @@
-use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
-use crate::impact::packet::{ImpactPacket, RuntimeUsageDelta};
+use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
+use crate::impact::packet::{ImpactPacket, PreviousContent, RuntimeUsageDelta, primary_changes};
 use crate::index::runtime_usage::extract_runtime_usage;
 use miette::Result;
 
@@ -11,9 +11,13 @@ impl EnrichmentProvider for RuntimeUsageProvider {
     }
 
     fn enrich(&self, context: &EnrichmentContext, packet: &mut ImpactPacket) -> Result<()> {
+        previous_version::load(&context.project_root, packet);
+        let Some(files) = packet.change_basis.files.as_ref() else {
+            return Ok(());
+        };
         let mut deltas = Vec::new();
 
-        for change in &packet.changes {
+        for change in primary_changes(&packet.changes) {
             let current_env_vars = change
                 .runtime_usage
                 .as_ref()
@@ -30,26 +34,21 @@ impl EnrichmentProvider for RuntimeUsageProvider {
                 .map(|u| u.config_keys.len())
                 .unwrap_or(0);
 
-            let path_str = change.path.to_string_lossy().replace('\\', "/");
-
-            let output = crate::git::git_command_with_policy(
-                &context.config.verify.effective_process_policy(),
-            )?
-            .args(["show", &format!("HEAD:{}", path_str)])
-            .current_dir(&context.project_root)
-            .output();
-
             let mut previous_env_vars = 0;
             let mut previous_env_var_names: Vec<String> = Vec::new();
             let mut previous_config_keys = 0;
 
-            if let Some(output) = output.ok().filter(|o| o.status.success()) {
-                let prev_content = String::from_utf8_lossy(&output.stdout);
-                if let Some(prev_usage) = extract_runtime_usage(&change.path, &prev_content) {
-                    previous_env_vars = prev_usage.env_vars.len();
-                    previous_env_var_names = prev_usage.env_vars;
-                    previous_config_keys = prev_usage.config_keys.len();
+            match files.get(&change.path).map(|basis| &basis.previous) {
+                Some(PreviousContent::Text(content)) => {
+                    if let Some(prev_usage) = extract_runtime_usage(&change.path, content) {
+                        previous_env_vars = prev_usage.env_vars.len();
+                        previous_env_var_names = prev_usage.env_vars;
+                        previous_config_keys = prev_usage.config_keys.len();
+                    }
                 }
+                Some(PreviousContent::Absent) => {}
+                // Nothing to compare with: claim no difference.
+                Some(PreviousContent::Unknown) | None => continue,
             }
 
             let identity_changed = {
