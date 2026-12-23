@@ -298,6 +298,10 @@ pub fn execute_endpoints(args: EndpointsArgs) -> Result<()> {
     )?;
 
     let (rows, fixtures_omitted) = omit_fixture_endpoint_rows(rows, args.include_fixtures);
+    let note = crate::index::derived_rows::note(
+        conn,
+        &[crate::index::derived_rows::DerivedTable::ApiRoutes],
+    );
 
     if args.json {
         let mut results = Vec::new();
@@ -308,6 +312,9 @@ pub fn execute_endpoints(args: EndpointsArgs) -> Result<()> {
             endpoints_json_empty_reason(all_rows_empty, args.changed, fixtures_omitted)
         });
         attach_fixture_flags(&mut output, args.include_fixtures, fixtures_omitted);
+        if let Some(note) = &note {
+            crate::output::empty::attach_index_note(&mut output, note);
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&output).into_diagnostic()?
@@ -350,11 +357,14 @@ pub fn execute_endpoints(args: EndpointsArgs) -> Result<()> {
         if rows.is_empty() {
             let (reason, message) =
                 endpoints_json_empty_reason(all_rows_empty, args.changed, fixtures_omitted);
-            println!(
-                "{}",
-                endpoints_human_empty_line(&message)
-                    .if_supports_color(Stream::Stdout, |s| s.dimmed())
-            );
+            // With rows missing, "nothing changed" is not known.
+            if note.is_none() || reason != crate::output::empty::EmptyReason::CleanDiff {
+                println!(
+                    "{}",
+                    endpoints_human_empty_line(&message)
+                        .if_supports_color(Stream::Stdout, |s| s.dimmed())
+                );
+            }
             println!("{}", table);
             if endpoints_should_print_omit_footer(true, &reason) {
                 print_endpoints_omit_footer(fixtures_omitted);
@@ -362,6 +372,9 @@ pub fn execute_endpoints(args: EndpointsArgs) -> Result<()> {
         } else {
             println!("{}", table);
             print_endpoints_omit_footer(fixtures_omitted);
+        }
+        if let Some(note) = &note {
+            println!("  {note}");
         }
     }
 

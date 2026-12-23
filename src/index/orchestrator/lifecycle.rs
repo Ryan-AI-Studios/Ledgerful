@@ -1,5 +1,6 @@
 use super::ProjectIndexer;
 use crate::index::analysis::analyze_file;
+use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::durable_tables;
 use crate::index::languages::Language;
 use crate::index::reorder::ReorderBuffer;
@@ -222,6 +223,7 @@ fn parse_source_file(repo_path: &Utf8Path, path: &Utf8Path) -> Result<ParsedFile
         symbols: ps,
         bindings,
         content: outcome.content,
+        rows: None,
     })
 }
 
@@ -351,11 +353,25 @@ pub(crate) fn incremental_index_with(
     let pb = create_progress_bar(files_to_reindex.len());
     let pool = WorkerPool::new(opts.workers);
     let repo_path = indexer.repo_path.clone();
+    // Over the whole changed set, before the first batch.
+    let derive = indexer.derive_rows
+        && derived_rows::within_limit(files_to_reindex.iter().map(|path| path.as_std_path()));
 
     let stream = pool.process_parsing_with(
         files_to_reindex,
         Some(pb.clone()),
-        move |path| parse_source_file(&repo_path, path),
+        move |path| {
+            let mut job = parse_source_file(&repo_path, path)?;
+            if derive {
+                job.rows = Some(derived_rows::derive_file_rows(
+                    &job.file.file_path,
+                    job.file.language.as_deref(),
+                    job.content.as_deref(),
+                    &job.symbols,
+                ));
+            }
+            Ok(job)
+        },
         opts.parse,
     )?;
 
@@ -411,6 +427,7 @@ fn remove_deleted_files(
         }
     }
     if !confirmed.is_empty() {
+        let before = derived_rows::before_delete(&tx, &confirmed)?;
         row_helpers::delete_files_index_rows_on(&tx, &confirmed)?;
         for raw_path in &confirmed {
             tx.execute(
@@ -419,6 +436,7 @@ fn remove_deleted_files(
             )
             .into_diagnostic()?;
         }
+        derived_rows::restore(&tx, &before, Built::NOTHING_TO_BUILD, std::iter::empty())?;
     }
     tx.commit().into_diagnostic()?;
     Ok(confirmed.len())
@@ -496,6 +514,7 @@ struct PendingBatch {
     files: Vec<ProjectFile>,
     symbols: Vec<Vec<ProjectSymbol>>,
     bindings: Vec<Vec<crate::index::bindings::FileBinding>>,
+    rows: Vec<Option<FileRows>>,
 }
 
 impl PendingBatch {
@@ -511,11 +530,18 @@ impl PendingBatch {
         if is_full {
             insert_batch_pinned(storage, &self.files, &self.symbols, &self.bindings, pinned)?;
         } else {
-            upsert_batch(storage, &self.files, &self.symbols, &self.bindings)?;
+            upsert_batch_with_rows(
+                storage,
+                &self.files,
+                &self.symbols,
+                &self.bindings,
+                &self.rows,
+            )?;
         }
         self.files.clear();
         self.symbols.clear();
         self.bindings.clear();
+        self.rows.clear();
         Ok(())
     }
 }
@@ -573,6 +599,7 @@ fn collect_in_order(
                         symbols: ps,
                         bindings,
                         content,
+                        rows,
                     } = *job;
                     if let Some(content) = content {
                         indexer.content_cache.insert(pf.file_path.clone(), content);
@@ -589,6 +616,7 @@ fn collect_in_order(
                     batch.files.push(pf);
                     batch.symbols.push(ps);
                     batch.bindings.push(bindings);
+                    batch.rows.push(rows);
                 }
                 SeqOutcome::Failed(err) => {
                     warn!("Parallel index failure for {}: {}", msg.path, err);
@@ -793,7 +821,7 @@ thread_local! {
 /// One full batch in one `IMMEDIATE` transaction (0620 §3.2, §3.2b). It reads
 /// the id floor and the existing records for its paths before its first
 /// write, so it takes the write lock up front (same reason as
-/// [`upsert_batch`]). Per file, the record that ends up holding the path is
+/// [`upsert_batch_with_rows`]). Per file, the record that ends up holding the path is
 /// found, never assumed absent: a retained (pinned) id wins, then a record a
 /// concurrent writer created for the path, else a new allocator id. Symbols
 /// and bindings use that id, never `last_insert_rowid()`.
@@ -941,11 +969,25 @@ fn finalize_pinned_files(
     tx.commit().into_diagnostic()
 }
 
+/// [`upsert_batch_with_rows`] with no derived rows, so they stay marked.
+#[cfg(test)]
 pub fn upsert_batch(
     storage: &mut StorageManager,
     files: &[ProjectFile],
     symbols: &[Vec<ProjectSymbol>],
     bindings: &[Vec<crate::index::bindings::FileBinding>],
+) -> Result<()> {
+    upsert_batch_with_rows(storage, files, symbols, bindings, &[])
+}
+
+/// One incremental batch: the old rows of its files go and the new ones come in
+/// one transaction, with the derived rows in `rows` (one entry for each file).
+pub(crate) fn upsert_batch_with_rows(
+    storage: &mut StorageManager,
+    files: &[ProjectFile],
+    symbols: &[Vec<ProjectSymbol>],
+    bindings: &[Vec<crate::index::bindings::FileBinding>],
+    rows: &[Option<FileRows>],
 ) -> Result<()> {
     let conn = storage.get_connection_mut();
     // IMMEDIATE: the batch reads the main database (to collect the batch's
@@ -965,8 +1007,25 @@ pub fn upsert_batch(
     // column for the whole batch), so the writer lock is not held across a
     // dependent-table scan per file.
     let paths: Vec<&str> = files.iter().map(|pf| pf.file_path.as_str()).collect();
+    let before = derived_rows::before_delete(&tx, &paths)?;
     row_helpers::delete_files_index_rows_on(&tx, &paths)?;
-    upsert_batch_rows(&tx, files, symbols, bindings)?;
+    let ids = upsert_batch_rows(&tx, files, symbols, bindings)?;
+    let batch: Option<Vec<(i64, &str, &FileRows)>> = files
+        .iter()
+        .zip(&ids)
+        .zip(rows)
+        .map(|((pf, id), rows)| rows.as_ref().map(|r| (*id, pf.file_path.as_str(), r)))
+        .collect();
+    let built = match batch {
+        Some(batch) if rows.len() == files.len() => derived_rows::write_rows(&tx, &batch)?,
+        _ => Built::NOT_BUILT,
+    };
+    let names = files.iter().zip(symbols).flat_map(|(pf, symbols)| {
+        symbols
+            .iter()
+            .map(move |ps| (pf.file_path.as_str(), ps.symbol_name.as_str()))
+    });
+    derived_rows::restore(&tx, &before, built, names)?;
     tx.commit().into_diagnostic()
 }
 
@@ -977,10 +1036,11 @@ pub(crate) fn upsert_batch_rows(
     files: &[ProjectFile],
     symbols: &[Vec<ProjectSymbol>],
     bindings: &[Vec<crate::index::bindings::FileBinding>],
-) -> Result<()> {
+) -> Result<Vec<i64>> {
     // 0620 (D7): new records take ids from the shared allocator, never
     // SQLite's implicit `max(rowid) + 1`.
     let mut alloc = row_helpers::FileIdAllocator::begin(tx)?;
+    let mut ids = Vec::with_capacity(files.len());
     for (i, pf) in files.iter().enumerate() {
         let file_id = row_helpers::upsert_file_row_allocated(tx, &mut alloc, pf)?;
         for ps in &symbols[i] {
@@ -988,8 +1048,9 @@ pub(crate) fn upsert_batch_rows(
         }
         let file_bindings = bindings.get(i).map(Vec::as_slice).unwrap_or(&[]);
         row_helpers::replace_file_bindings(tx, file_id, file_bindings)?;
+        ids.push(file_id);
     }
-    Ok(())
+    Ok(ids)
 }
 
 pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
@@ -1283,6 +1344,7 @@ mod tests {
             ],
             bindings: Vec::new(),
             content: None,
+            rows: None,
         }
     }
 

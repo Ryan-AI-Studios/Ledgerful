@@ -1,4 +1,5 @@
-use crate::index::content_cache::load_source_content;
+use crate::index::content_cache::{CheckedSource, load_checked_source};
+use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::languages;
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
@@ -62,8 +63,6 @@ pub struct DataModelExtractor<'a> {
     content_cache: Option<&'a HashMap<String, Arc<str>>>,
 }
 
-const DATA_MODEL_BATCH_SIZE: usize = 500;
-
 impl<'a> DataModelExtractor<'a> {
     pub fn new(storage: &'a StorageManager, repo_path: PathBuf) -> Self {
         Self {
@@ -80,20 +79,23 @@ impl<'a> DataModelExtractor<'a> {
 
     pub fn extract(&self) -> Result<DataModelStats> {
         let conn = self.storage.get_connection();
+        // Before the first input: see `derived_rows::replace_table`.
+        let generation = crate::index::call_graph::call_graph_generation(conn)?;
 
         // 1. Query project_files
         let mut file_stmt = conn
             .prepare(
-                "SELECT id, file_path, language FROM project_files WHERE parse_status != 'DELETED'",
+                "SELECT id, file_path, language, content_hash FROM project_files WHERE parse_status != 'DELETED'",
             )
             .into_diagnostic()?;
 
-        let file_rows: Vec<(i64, String, Option<String>)> = file_stmt
+        let file_rows: Vec<(i64, String, Option<String>, Option<String>)> = file_stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .into_diagnostic()?
@@ -126,36 +128,25 @@ impl<'a> DataModelExtractor<'a> {
         // Full extract always rebuilds `data_models` (clear-before-insert). Empty
         // symbols still DELETE so re-extract does not leave stale stacked rows.
         if symbol_rows.is_empty() {
-            conn.execute("DELETE FROM data_models", [])
-                .into_diagnostic()?;
-            info!(
-                "No project symbols indexed; cleared data_models and skipping data model extraction."
-            );
+            let replaced = derived_rows::replace_table(
+                conn,
+                DerivedTable::DataModels,
+                generation.as_deref(),
+                |_| Ok(()),
+            )?;
+            info!("No project symbols indexed; skipping data model extraction.");
             return Ok(DataModelStats {
                 total_models: 0,
                 files_processed: 0,
                 files_skipped: 0,
-                partial: false,
+                partial: !replaced,
             });
         }
 
         // 3. Build symbols_by_file map
         let mut symbols_by_file: HashMap<i64, Vec<Symbol>> = HashMap::new();
         for (_sym_id, file_id, name, kind, is_public) in &symbol_rows {
-            let symbol = Symbol {
-                name: name.clone(),
-                kind: parse_symbol_kind(kind),
-                is_public: *is_public,
-                cognitive_complexity: None,
-                cyclomatic_complexity: None,
-                line_start: None,
-                line_end: None,
-                qualified_name: None,
-                byte_start: None,
-                byte_end: None,
-                entrypoint_kind: None,
-                metadata: std::collections::BTreeMap::new(),
-            };
+            let symbol = derived_rows::lean_symbol(name, parse_symbol_kind(kind), *is_public);
 
             symbols_by_file.entry(*file_id).or_default().push(symbol);
         }
@@ -176,25 +167,33 @@ impl<'a> DataModelExtractor<'a> {
         // 5. Walk source files and accumulate models (no DB writes yet).
         let mut files_processed = 0usize;
         let mut files_skipped = 0usize;
-        let mut all_models: Vec<ModelRow> = Vec::new();
+        // A skipped file that a later run can read: the table cannot be replaced.
+        let mut incomplete = false;
+        let mut all_models: Vec<(i64, bool, ExtractedModel)> = Vec::new();
 
-        for (file_id, file_path, language) in &file_rows {
+        for (file_id, file_path, language, content_hash) in &file_rows {
             // Skip non-source language files
-            if !matches!(
-                language.as_deref(),
-                Some("Rust")
-                    | Some("TypeScript")
-                    | Some("JavaScript")
-                    | Some("Python")
-                    | Some("Go")
-            ) {
+            if !derived_rows::has_extractors(language.as_deref()) {
                 continue;
             }
 
-            let content = match load_source_content(self.content_cache, file_path, &self.repo_path)
-            {
-                Ok(c) => c,
-                Err(e) => {
+            let content = match load_checked_source(
+                self.content_cache,
+                file_path,
+                content_hash.as_deref(),
+                &self.repo_path,
+            ) {
+                CheckedSource::Text(content) => content,
+                CheckedSource::Changed => {
+                    files_skipped += 1;
+                    incomplete = true;
+                    warn!(
+                        path = %file_path,
+                        "skipping data model extract: file changed since it was indexed"
+                    );
+                    continue;
+                }
+                CheckedSource::Unreadable(e) => {
                     files_skipped += 1;
                     warn!(
                         path = %file_path,
@@ -213,6 +212,7 @@ impl<'a> DataModelExtractor<'a> {
                     Ok(m) => m,
                     Err(e) => {
                         files_skipped += 1;
+                        incomplete = true;
                         warn!(
                             path = %file_path,
                             error = %e,
@@ -225,28 +225,37 @@ impl<'a> DataModelExtractor<'a> {
             // Ok([]) is NOT a skip — file is fine, just no models.
             files_processed += 1;
 
-            for model in &extracted_models {
-                // Check if file is in a Generated directory
-                let (model_kind, confidence) = if is_in_generated_dir(file_path, &generated_dirs) {
-                    (ModelKind::Generated, 0.6)
-                } else {
-                    (model.model_kind.clone(), model.confidence)
-                };
-
-                all_models.push(ModelRow {
-                    model_name: model.model_name.clone(),
-                    model_file_id: *file_id,
-                    language: model.language.clone(),
-                    model_kind: model_kind.as_str().to_string(),
-                    confidence,
-                    evidence: Some(model.evidence.clone()),
-                });
-            }
+            let in_generated = is_in_generated_dir(file_path, &generated_dirs);
+            all_models.extend(
+                extracted_models
+                    .into_iter()
+                    .map(|model| (*file_id, in_generated, model)),
+            );
         }
 
         // Fail-safe inventory: a partial walk must not DELETE good rows.
+        // 6. Atomic rebuild: one transaction DELETE + inserts. A crash mid-tx
+        //    rolls back to the pre-extract state.
+        let total_models = all_models.len();
+        let replaced = if incomplete {
+            derived_rows::set_missing(conn, DerivedTable::DataModels)?;
+            false
+        } else {
+            derived_rows::replace_table(
+                conn,
+                DerivedTable::DataModels,
+                generation.as_deref(),
+                |tx| {
+                    let now = chrono::Utc::now().to_rfc3339();
+                    for (file_id, in_generated, model) in &all_models {
+                        insert_model(tx, *file_id, model, *in_generated, &now)?;
+                    }
+                    Ok(())
+                },
+            )?
+        };
         // Leave `data_models` untouched and report existing count + skip honesty.
-        if files_skipped > 0 {
+        if !replaced {
             let existing_count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM data_models", [], |row| row.get(0))
                 .into_diagnostic()?;
@@ -264,21 +273,6 @@ impl<'a> DataModelExtractor<'a> {
             });
         }
 
-        // 6. Atomic rebuild: one outer transaction DELETE + batched inserts.
-        //    Crash during the file walk leaves the previous table intact; crash
-        //    mid-tx rolls back to the pre-extract state. Only when every source
-        //    file was readable and parseable.
-        let total_models = all_models.len();
-        {
-            let tx = conn.unchecked_transaction().into_diagnostic()?;
-            tx.execute("DELETE FROM data_models", [])
-                .into_diagnostic()?;
-            for chunk in all_models.chunks(DATA_MODEL_BATCH_SIZE) {
-                Self::insert_model_batch(&tx, chunk)?;
-            }
-            tx.commit().into_diagnostic()?;
-        }
-
         info!(
             "Data model extraction complete: {} models from {} files",
             total_models, files_processed
@@ -287,34 +281,9 @@ impl<'a> DataModelExtractor<'a> {
         Ok(DataModelStats {
             total_models,
             files_processed,
-            files_skipped: 0,
+            files_skipped,
             partial: false,
         })
-    }
-
-    /// Insert a batch of models on an open transaction (no commit).
-    fn insert_model_batch(tx: &rusqlite::Transaction<'_>, models: &[ModelRow]) -> Result<()> {
-        let now = chrono::Utc::now().to_rfc3339();
-
-        for model in models {
-            tx.execute(
-                "INSERT INTO data_models \
-                 (model_name, model_file_id, language, model_kind, confidence, evidence, last_indexed_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![
-                    model.model_name,
-                    model.model_file_id,
-                    model.language,
-                    model.model_kind,
-                    model.confidence,
-                    model.evidence,
-                    now,
-                ],
-            )
-            .into_diagnostic()?;
-        }
-
-        Ok(())
     }
 
     /// Delete data models belonging to specific file IDs, for incremental re-indexing.
@@ -334,14 +303,35 @@ impl<'a> DataModelExtractor<'a> {
     }
 }
 
-/// Internal struct for accumulating model rows before batch insert.
-struct ModelRow {
-    model_name: String,
-    model_file_id: i64,
-    language: String,
-    model_kind: String,
-    confidence: f64,
-    evidence: Option<String>,
+/// Insert one model. A model in a generated directory is stored as generated.
+pub(crate) fn insert_model(
+    conn: &rusqlite::Connection,
+    file_id: i64,
+    model: &ExtractedModel,
+    in_generated: bool,
+    now: &str,
+) -> Result<()> {
+    let (kind, confidence) = if in_generated {
+        (&ModelKind::Generated, 0.6)
+    } else {
+        (&model.model_kind, model.confidence)
+    };
+    conn.execute(
+        "INSERT INTO data_models \
+         (model_name, model_file_id, language, model_kind, confidence, evidence, last_indexed_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            model.model_name,
+            file_id,
+            model.language,
+            kind.as_str(),
+            confidence,
+            model.evidence,
+            now,
+        ],
+    )
+    .into_diagnostic()?;
+    Ok(())
 }
 
 /// Helper: parse a symbol_kind string from the DB into a SymbolKind enum.
@@ -363,7 +353,7 @@ fn parse_symbol_kind(kind: &str) -> SymbolKind {
 }
 
 /// Check whether a file path falls within any Generated-classified directory.
-fn is_in_generated_dir(file_path: &str, generated_dirs: &[String]) -> bool {
+pub(crate) fn is_in_generated_dir(file_path: &str, generated_dirs: &[String]) -> bool {
     // Normalize path separators
     let normalized = file_path.replace('\\', "/");
     for gen_dir in generated_dirs {
@@ -539,7 +529,7 @@ pub struct User {
         conn.execute(
             "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            ("src/models/user.rs", "Rust", "hash_e2e_dm", 200, "OK", "2026-05-01T00:00:00Z"),
+            ("src/models/user.rs", "Rust", blake3::hash(models_content.as_bytes()).to_hex().to_string(), 200, "OK", "2026-05-01T00:00:00Z"),
         ).unwrap();
         let file_id = conn.last_insert_rowid();
 
@@ -602,7 +592,7 @@ pub struct User {
         conn.execute(
             "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            ("src/models/user.rs", "Rust", "hash_e2e_dm2", 200, "OK", "2026-05-01T00:00:00Z"),
+            ("src/models/user.rs", "Rust", blake3::hash(models_content.as_bytes()).to_hex().to_string(), 200, "OK", "2026-05-01T00:00:00Z"),
         )
         .unwrap();
         let file_id = conn.last_insert_rowid();

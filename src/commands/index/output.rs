@@ -228,6 +228,9 @@ pub(crate) fn print_human_output(output: &IndexOutputStats) {
         output.obs_stats.telemetry_patterns
     );
     println!("  Files processed: {}", output.obs_stats.files_processed);
+    if output.obs_stats.files_skipped > 0 {
+        println!("  Files skipped: {}", output.obs_stats.files_skipped);
+    }
     println!();
     println!("Test Mapping:");
     println!("  Total mappings: {}", output.tm_stats.total_mappings);
@@ -265,6 +268,9 @@ pub(crate) fn print_human_output(output: &IndexOutputStats) {
         output.env_stats.config_declarations
     );
     println!("  Files processed: {}", output.env_stats.files_processed);
+    if output.env_stats.files_skipped > 0 {
+        println!("  Files skipped: {}", output.env_stats.files_skipped);
+    }
     if output.analyze_graph {
         println!();
         println!("Centrality:");

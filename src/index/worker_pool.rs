@@ -16,6 +16,8 @@ pub struct ParsedFileJob {
     pub bindings: Vec<FileBinding>,
     /// Encoding-aware source captured during `analyze_file` (DoD-1b).
     pub content: Option<Arc<str>>,
+    /// Derived rows of this file, when the run derives them.
+    pub(crate) rows: Option<crate::index::derived_rows::FileRows>,
 }
 
 pub enum JobResult {

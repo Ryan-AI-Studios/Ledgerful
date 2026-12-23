@@ -228,6 +228,14 @@ impl<'a> CentralityComputer<'a> {
             tx.commit().into_diagnostic()?;
         }
 
+        self.storage
+            .get_connection()
+            .execute(
+                "INSERT OR REPLACE INTO main.index_metadata (key, value) VALUES (?1, 'built')",
+                [STATE_KEY],
+            )
+            .into_diagnostic()?;
+
         info!(
             "Centrality computation complete: {} entry points, {} symbols computed, max reachable = {}",
             entry_points.len(),
@@ -241,6 +249,33 @@ impl<'a> CentralityComputer<'a> {
             max_reachable,
         })
     }
+}
+
+const STATE_KEY: &str = "symbol_centrality_state";
+
+/// The index changed after centrality was computed. Call it inside the
+/// transaction that changes symbols. Never computed stays never computed.
+pub(crate) fn mark_stale(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE main.index_metadata SET value = 'stale' WHERE key = ?1",
+        [STATE_KEY],
+    )
+    .into_diagnostic()?;
+    Ok(())
+}
+
+/// The line for a reader of centrality scores, when they are stale.
+pub(crate) fn stale_note(conn: &rusqlite::Connection) -> Option<&'static str> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM index_metadata WHERE key = ?1 AND value = 'stale')",
+        [STATE_KEY],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+    .then_some(
+        "Centrality was computed before the last index change and can lack symbols. \
+         `ledgerful index --analyze-graph` computes it again.",
+    )
 }
 
 pub fn enrich_hotspots_with_centrality(

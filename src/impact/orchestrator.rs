@@ -387,6 +387,9 @@ impl ImpactOrchestrator {
         if let Ok(w) = warnings_collector.lock() {
             packet.analysis_warnings.extend(w.iter().cloned());
         }
+        if let Some(note) = crate::index::derived_rows::risk_note(storage.get_connection()) {
+            packet.analysis_warnings.push(note);
+        }
 
         Ok(())
     }

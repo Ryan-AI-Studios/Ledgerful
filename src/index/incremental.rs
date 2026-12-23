@@ -2,6 +2,7 @@
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
 use crate::index::call_graph::{CallEdge, CallerLookupRow, lookup_caller_id};
+use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
@@ -135,7 +136,19 @@ impl IncrementalSyncEngine {
             project_symbols: Vec<ProjectSymbol>,
             calls: Vec<CallEdge>,
             bindings: Vec<FileBinding>,
+            /// The file exists but did not parse, so its rows go with no
+            /// replacement although it was not deleted.
+            unparsed: bool,
+            rows: Option<FileRows>,
         }
+
+        // Over the whole changed set, before the first write.
+        let changed: Vec<Utf8PathBuf> = events
+            .iter()
+            .filter(|event| matches!(event.kind, WatchEventKind::Create | WatchEventKind::Modify))
+            .map(|event| self.repo_path.join(&event.path))
+            .collect();
+        let derive = derived_rows::within_limit(changed.iter().map(|path| path.as_std_path()));
 
         let mut parsed: Vec<ParsedFile> = Vec::new();
         for event in events {
@@ -174,15 +187,39 @@ impl IncrementalSyncEngine {
                                     project_symbols: Vec::new(),
                                     calls: Vec::new(),
                                     bindings: Vec::new(),
+                                    unparsed: true,
+                                    rows: None,
                                 });
                                 continue;
                             }
+                            // The rows must come from the text that was indexed.
+                            let project_file = &indexed.project_file;
+                            let rows = indexed
+                                .content
+                                .as_deref()
+                                .filter(|content| {
+                                    derive
+                                        && project_file.content_hash.as_deref()
+                                            == Some(
+                                                blake3::hash(content.as_bytes()).to_hex().as_str(),
+                                            )
+                                })
+                                .map(|content| {
+                                    derived_rows::derive_file_rows(
+                                        &project_file.file_path,
+                                        project_file.language.as_deref(),
+                                        Some(content),
+                                        &indexed.project_symbols,
+                                    )
+                                });
                             parsed.push(ParsedFile {
                                 event: event.clone(),
                                 project_file: Some(indexed.project_file),
                                 project_symbols: indexed.project_symbols,
                                 calls: indexed.calls,
                                 bindings: indexed.bindings,
+                                unparsed: false,
+                                rows,
                             });
                         }
                         Err(e) => {
@@ -197,6 +234,8 @@ impl IncrementalSyncEngine {
                                 project_symbols: Vec::new(),
                                 calls: Vec::new(),
                                 bindings: Vec::new(),
+                                unparsed: true,
+                                rows: None,
                             });
                             continue;
                         }
@@ -209,6 +248,8 @@ impl IncrementalSyncEngine {
                         project_symbols: Vec::new(),
                         calls: Vec::new(),
                         bindings: Vec::new(),
+                        unparsed: false,
+                        rows: None,
                     });
                 }
                 _ => {}
@@ -222,6 +263,22 @@ impl IncrementalSyncEngine {
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
                 .into_diagnostic()?;
         let mut alloc = FileIdAllocator::begin(&tx)?;
+
+        let paths: Vec<String> = parsed
+            .iter()
+            .map(|item| {
+                Self::normalize_relative(
+                    item.event
+                        .path
+                        .strip_prefix(&self.repo_path)
+                        .unwrap_or(&item.event.path)
+                        .as_str(),
+                )
+            })
+            .collect();
+        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let before = derived_rows::before_delete(&tx, &path_refs)?;
+        let mut derived: Vec<(i64, String, &FileRows)> = Vec::new();
 
         let mut affected: Vec<AffectedFileRecord> = Vec::new();
         for item in &parsed {
@@ -263,6 +320,9 @@ impl IncrementalSyncEngine {
                         insert_symbol_row(&tx, ps, file_id)?;
                     }
                     replace_file_bindings(&tx, file_id, &item.bindings)?;
+                    if let Some(rows) = item.rows.as_ref() {
+                        derived.push((file_id, relative.clone(), rows));
+                    }
 
                     affected.push(AffectedFileRecord {
                         file_path: relative.clone(),
@@ -299,6 +359,24 @@ impl IncrementalSyncEngine {
                 _ => {}
             }
         }
+
+        let batch: Vec<(i64, &str, &FileRows)> = derived
+            .iter()
+            .map(|(file_id, path, rows)| (*file_id, path.as_str(), *rows))
+            .collect();
+        let mut built = derived_rows::write_rows(&tx, &batch)?;
+        if parsed
+            .iter()
+            .any(|item| item.unparsed || (item.project_file.is_some() && item.rows.is_none()))
+        {
+            built = Built::NOT_BUILT;
+        }
+        let names = parsed.iter().zip(&paths).flat_map(|(item, path)| {
+            item.project_symbols
+                .iter()
+                .map(move |ps| (path.as_str(), ps.symbol_name.as_str()))
+        });
+        derived_rows::restore(&tx, &before, built, names)?;
 
         // Phase 3: Build symbol resolution maps from the current DB state
         let symbol_maps = Self::build_symbol_maps(&tx)?;
@@ -621,6 +699,54 @@ mod tests {
         let mut file = std::fs::File::create(&file_path).unwrap();
         file.write_all(content.as_bytes()).unwrap();
         (dir, repo_path)
+    }
+
+    /// 0724: watch puts the derived rows of its files back.
+    #[test]
+    fn process_batch_writes_the_derived_rows_of_its_files() {
+        let (_dir, repo_path) = temp_repo_with_file(
+            "lib.rs",
+            "pub fn load() {\n    let _ = std::env::var(\"APP_TOKEN\");\n    tracing::info!(\"x\");\n}\n",
+        );
+        let indexer = ProjectIndexer::new(
+            in_memory_storage_without_cozo(),
+            repo_path.clone(),
+            Config::default(),
+        );
+        let mut engine = IncrementalSyncEngine::new(indexer, repo_path.clone());
+        let event = |kind| {
+            WatchBatch::new(vec![WatchEvent {
+                path: repo_path.join("src/lib.rs"),
+                kind,
+            }])
+        };
+        let count = |engine: &IncrementalSyncEngine, sql: &str| -> i64 {
+            engine
+                .indexer
+                .storage()
+                .get_connection()
+                .query_row(sql, [], |row| row.get(0))
+                .unwrap()
+        };
+        const ENV: &str = "SELECT COUNT(*) FROM env_references";
+        const LOGS: &str = "SELECT COUNT(*) FROM observability_patterns";
+        const MARKS: &str =
+            "SELECT COUNT(*) FROM index_metadata WHERE key LIKE 'derived_rows_missing:%'";
+
+        engine
+            .process_batch(&event(WatchEventKind::Create))
+            .unwrap();
+        assert_eq!(count(&engine, ENV), 1);
+        assert!(count(&engine, LOGS) >= 1);
+        assert_eq!(count(&engine, MARKS), 0);
+
+        std::fs::remove_file(repo_path.join("src/lib.rs")).unwrap();
+        engine
+            .process_batch(&event(WatchEventKind::Delete))
+            .unwrap();
+        assert_eq!(count(&engine, ENV), 0);
+        assert_eq!(count(&engine, LOGS), 0);
+        assert_eq!(count(&engine, MARKS), 0);
     }
 
     #[test]

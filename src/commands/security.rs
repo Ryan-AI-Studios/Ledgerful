@@ -496,6 +496,10 @@ fn execute_impact(
         .collect();
 
     let coverage = impact_coverage(cozo, indexed);
+    let note = crate::index::derived_rows::note(
+        storage.get_connection(),
+        &[crate::index::derived_rows::DerivedTable::ApiRoutes],
+    );
 
     if displayed.is_empty() {
         let on_disk = crate::commands::surfaces::repo_root_cedar_present(&layout.root);
@@ -527,12 +531,22 @@ fn execute_impact(
                     .to_string(),
             )
         };
+        // With route rows missing, "no changed policies" is not known.
+        let (reason, message) = match &note {
+            Some(note) if reason == crate::output::empty::EmptyReason::CleanDiff => {
+                (crate::output::empty::EmptyReason::StaleIndex, note.clone())
+            }
+            _ => (reason, message),
+        };
         if json {
             let mut output =
                 crate::output::empty::format_json_empty_state(displayed, "impacted", || {
                     (reason, message)
                 });
             inject_impact_envelope(&mut output, diff_scope, indexed, &coverage)?;
+            if let Some(note) = &note {
+                crate::output::empty::attach_index_note(&mut output, note);
+            }
             crate::output::json::emit(&output)?;
         } else {
             println!(
@@ -557,6 +571,9 @@ fn execute_impact(
                         .if_supports_color(Stream::Stdout, |s| s.bold()),
                 );
             }
+            if let Some(note) = note.as_ref().filter(|note| **note != message) {
+                println!("  {note}");
+            }
         }
     } else if json {
         let mut output =
@@ -564,6 +581,9 @@ fn execute_impact(
                 (crate::output::empty::EmptyReason::NoMatches, String::new())
             });
         inject_impact_envelope(&mut output, diff_scope, indexed, &coverage)?;
+        if let Some(note) = &note {
+            crate::output::empty::attach_index_note(&mut output, note);
+        }
         crate::output::json::emit(&output)?;
     } else {
         println!(
@@ -622,6 +642,9 @@ fn execute_impact(
                     .to_string()
                     .if_supports_color(Stream::Stdout, |s| s.style(Style::new().yellow().bold())),
             );
+        }
+        if let Some(note) = &note {
+            println!("  {note}");
         }
     }
 
@@ -1064,6 +1087,13 @@ fn execute_boundaries(
     let mount_rows = crate::commands::endpoints::load_route_mount_rows(storage.get_connection())?;
     let operator_links =
         security_boundary_links(&boundary_edges, &policy_meta, &layout.root, &mount_rows);
+    let note = crate::index::derived_rows::note(
+        storage.get_connection(),
+        &[
+            crate::index::derived_rows::DerivedTable::ApiRoutes,
+            crate::index::derived_rows::DerivedTable::DataModels,
+        ],
+    );
 
     if json {
         let empty = if auth_nodes.is_empty() {
@@ -1088,7 +1118,7 @@ fn execute_boundaries(
         };
         let policies = complete_policy_count(cozo)?;
         let coverage = security_coverage(cozo, &boundary_edges, policies)?;
-        let json_out = boundaries_cli_json(
+        let mut json_out = boundaries_cli_json(
             &counts,
             &auth_nodes,
             &boundary_edges,
@@ -1096,6 +1126,9 @@ fn execute_boundaries(
             &coverage,
             empty,
         )?;
+        if let Some(note) = &note {
+            crate::output::empty::attach_index_note(&mut json_out, note);
+        }
         crate::output::json::emit(&json_out)?;
     } else if auth_nodes.is_empty() {
         // CG-F35: empty taxonomy + DX1 prompt unchanged (no PDP one-liner).
@@ -1239,6 +1272,9 @@ fn execute_boundaries(
             }
             println!("{}", auth_table);
         }
+    }
+    if !json && let Some(note) = &note {
+        println!("  {note}");
     }
 
     Ok(())

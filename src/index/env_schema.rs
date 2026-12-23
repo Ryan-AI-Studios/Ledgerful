@@ -1,9 +1,12 @@
+use crate::index::content_cache::{CheckedSource, load_checked_source};
+use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::env_patterns::*;
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use tracing::warn;
 
 // --- Redacted value markers ---
 pub const HAS_DEFAULT: &str = "HAS_DEFAULT";
@@ -776,20 +779,18 @@ struct EnvDeclarationRow {
     confidence: f64,
 }
 
-#[allow(dead_code)]
-struct EnvReferenceRow {
-    file_id: i64,
-    symbol_id: Option<i64>,
-    var_name: String,
-    reference_kind: String,
-    confidence: f64,
-    line_start: Option<i64>,
-}
+/// The files that reference extraction reads.
+const REFERENCE_EXTENSIONS: [&str; 6] = ["rs", "ts", "js", "tsx", "jsx", "py"];
 
-/// `.env.example` declarations parsed outside the write lock (0620, D22);
-/// `None` when the file does not exist.
+/// Declarations and references parsed outside the write lock (0620, D22);
+/// `example` is `None` when `.env.example` does not exist.
 pub(crate) struct EnvSchemaInputs {
     example: Option<Vec<EnvDeclaration>>,
+    generation: Option<String>,
+    references: Vec<(i64, Vec<EnvReference>)>,
+    files_skipped: usize,
+    /// A skipped file that a later run can read.
+    incomplete: bool,
 }
 
 impl<'a> EnvSchemaIndexer<'a> {
@@ -802,8 +803,12 @@ impl<'a> EnvSchemaIndexer<'a> {
         self.write(inputs)
     }
 
-    /// Reads and parses `.env.example` before any lock is taken (0620, D22).
+    /// Reads and parses every input before any lock is taken (0620, D22).
     pub(crate) fn read_inputs(&self) -> Result<EnvSchemaInputs> {
+        let conn = self.storage.get_connection();
+        // Before the first input: see `derived_rows::replace_table`.
+        let generation = crate::index::call_graph::call_graph_generation(conn)?;
+
         let example_path = self.repo_path.join(".env.example");
         let example = if example_path.exists() {
             let content =
@@ -812,7 +817,65 @@ impl<'a> EnvSchemaIndexer<'a> {
         } else {
             None
         };
-        Ok(EnvSchemaInputs { example })
+
+        let files: Vec<(i64, String, Option<String>)> = {
+            let mut file_stmt = conn
+                .prepare(
+                    "SELECT id, file_path, content_hash FROM project_files \
+                     WHERE parse_status != 'DELETED'",
+                )
+                .into_diagnostic()?;
+
+            file_stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .into_diagnostic()?
+                .collect::<Result<Vec<_>, _>>()
+                .into_diagnostic()?
+        };
+
+        let mut references = Vec::new();
+        let mut files_skipped = 0;
+        let mut incomplete = false;
+        for (file_id, file_path, content_hash) in files {
+            let path = std::path::Path::new(&file_path);
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| REFERENCE_EXTENSIONS.contains(&e))
+            {
+                continue;
+            }
+            match load_checked_source(None, &file_path, content_hash.as_deref(), &self.repo_path) {
+                CheckedSource::Text(content) => references.push((
+                    file_id,
+                    EnvSchemaExtractor::extract_references_from_source(path, &content),
+                )),
+                CheckedSource::Changed => {
+                    files_skipped += 1;
+                    incomplete = true;
+                    warn!(
+                        path = %file_path,
+                        "skipping env reference extract: file changed since it was indexed"
+                    );
+                }
+                CheckedSource::Unreadable(e) => {
+                    files_skipped += 1;
+                    warn!(
+                        path = %file_path,
+                        error = %e,
+                        "skipping env reference extract: file unreadable"
+                    );
+                }
+            }
+        }
+
+        Ok(EnvSchemaInputs {
+            example,
+            generation,
+            references,
+            files_skipped,
+            incomplete,
+        })
     }
 
     /// One `IMMEDIATE` transaction (0620, D22): resolves or creates the exact
@@ -876,67 +939,44 @@ impl<'a> EnvSchemaIndexer<'a> {
             decls.extend(rows);
         }
 
-        // 3. Extract references from all source files
-        let files: Vec<(i64, String)> = {
-            let mut file_stmt = tx
-                .prepare("SELECT id, file_path FROM project_files WHERE parse_status != 'DELETED'")
-                .into_diagnostic()?;
-
-            file_stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .into_diagnostic()?
-                .collect::<Result<Vec<_>, _>>()
-                .into_diagnostic()?
+        // 3. Replace the references
+        let files_processed = inputs.references.len();
+        let mut total_references: usize = inputs.references.iter().map(|(_, r)| r.len()).sum();
+        let replaced = if inputs.incomplete {
+            derived_rows::set_missing(&tx, DerivedTable::EnvReferences)?;
+            false
+        } else {
+            derived_rows::replace_table_on(
+                &tx,
+                DerivedTable::EnvReferences,
+                inputs.generation.as_deref(),
+                |tx| {
+                    for (file_id, references) in &inputs.references {
+                        for reference in references {
+                            insert_reference(tx, *file_id, reference, &now)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?
         };
-
-        let mut all_refs = Vec::new();
-        let mut files_processed = 0;
-
-        for (file_id, file_path) in files {
-            let full_path = self.repo_path.join(&file_path);
-            if let Ok(content) = crate::util::fs::read_to_string_with_encoding(&full_path) {
-                let refs = EnvSchemaExtractor::extract_references_from_source(
-                    std::path::Path::new(&file_path),
-                    &content,
-                );
-
-                // Always clear existing references for this file to avoid duplicates
-                tx.execute("DELETE FROM env_references WHERE file_id = ?", [file_id])
-                    .into_diagnostic()?;
-
-                if !refs.is_empty() {
-                    let ref_rows: Vec<EnvReferenceRow> = refs
-                        .into_iter()
-                        .map(|r| EnvReferenceRow {
-                            file_id,
-                            symbol_id: None,
-                            var_name: r.var_name,
-                            reference_kind: r.reference_kind.to_string(),
-                            confidence: r.confidence,
-                            line_start: None,
-                        })
-                        .collect();
-                    self.insert_reference_batch(&tx, &ref_rows, &now)?;
-                    all_refs.extend(ref_rows);
-                }
-                files_processed += 1;
-            }
+        if !replaced {
+            let existing: i64 = tx
+                .query_row("SELECT COUNT(*) FROM env_references", [], |row| row.get(0))
+                .into_diagnostic()?;
+            total_references = existing as usize;
         }
-
-        // 4. Prune references for files that are no longer tracked
-        tx.execute(
-            "DELETE FROM env_references WHERE file_id NOT IN (SELECT id FROM project_files WHERE parse_status != 'DELETED')",
-            [],
-        ).into_diagnostic()?;
 
         tx.commit().into_diagnostic()?;
 
         let stats = EnvSchemaStats {
             total_declarations: decls.len(),
-            total_references: all_refs.len(),
+            total_references,
             dotenv_declarations: dotenv_count,
             config_declarations: decls.len() - dotenv_count,
             files_processed,
+            files_skipped: inputs.files_skipped,
+            partial: !replaced,
         };
 
         Ok(stats)
@@ -957,22 +997,28 @@ impl<'a> EnvSchemaIndexer<'a> {
         }
         Ok(())
     }
+}
 
-    fn insert_reference_batch(
-        &self,
-        tx: &rusqlite::Transaction,
-        rows: &[EnvReferenceRow],
-        now: &str,
-    ) -> Result<()> {
-        for row in rows {
-            tx.execute(
-                "INSERT OR IGNORE INTO env_references (file_id, symbol_id, var_name, reference_kind, confidence, line_start, last_indexed_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![row.file_id, row.symbol_id, row.var_name, row.reference_kind, row.confidence, row.line_start, now],
-            ).into_diagnostic()?;
-        }
-        Ok(())
-    }
+pub(crate) fn insert_reference(
+    conn: &rusqlite::Connection,
+    file_id: i64,
+    reference: &EnvReference,
+    now: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO env_references (file_id, symbol_id, var_name, reference_kind, confidence, line_start, last_indexed_at) \
+         VALUES (?1, NULL, ?2, ?3, ?4, NULL, ?5)",
+    )
+    .into_diagnostic()?
+    .execute(rusqlite::params![
+        file_id,
+        reference.var_name,
+        reference.reference_kind.to_string(),
+        reference.confidence,
+        now,
+    ])
+    .into_diagnostic()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -983,6 +1029,11 @@ pub struct EnvSchemaStats {
     pub dotenv_declarations: usize,
     pub config_declarations: usize,
     pub files_processed: usize,
+    #[serde(default)]
+    pub files_skipped: usize,
+    /// The references stay as they were because they could not be replaced.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[cfg(test)]
