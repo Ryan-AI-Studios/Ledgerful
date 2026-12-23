@@ -5,15 +5,6 @@
 
 [advisories]
 ignore = [
-    # Cozo 0.7.6 transitively pins these Sled/graph dependencies and no
-    # compatible safe upgrade exists without replacing Cozo storage.
-    "RUSTSEC-2023-0089",
-    "RUSTSEC-2025-0057",
-    "RUSTSEC-2025-0052",
-    "RUSTSEC-2025-0141",
-    # cozo 0.8.1 → smartstring 1.0.1 unmaintained (RUSTSEC-2026-0249). No safe
-    # upgrade without replacing Cozo; tracked with dep hygiene 0169–0172.
-    "RUSTSEC-2026-0249",
     # serde_yaml 0.9.34+deprecated → unsafe-libyaml 0.2.11 unmaintained
     # (RUSTSEC-2024-0449). No safe upgrade without replacing serde_yaml.
     "RUSTSEC-2024-0449",
@@ -30,19 +21,9 @@ ignore = [
     # chrono 0.4.45 unmaintained (RUSTSEC-2026-0543). The advisory covers all
     # versions, so no patched release exists. chrono is a direct dependency
     # (Cargo.toml, crates/ledgerful-ledger/Cargo.toml) and is also pulled in
-    # by cedar-policy-core and cozo 0.8.1. Migrating off chrono is out of
+    # by cedar-policy-core and cozo. Migrating off chrono is out of
     # scope for dependency patching.
     # Remove when chrono is replaced (e.g. by jiff) or the advisory names a
     # maintained successor release.
     "RUSTSEC-2026-0543",
-    # chrono-tz 0.9.0 unmaintained (RUSTSEC-2026-0555). Reached only via
-    # cozo 0.8.1; no safe upgrade without replacing Cozo, same as the Cozo
-    # entries above.
-    # Remove when cozo no longer depends on chrono-tz.
-    "RUSTSEC-2026-0555",
-    # chrono-tz-build 0.3.0 unmaintained (RUSTSEC-2026-0559). Build-dependency
-    # of chrono-tz 0.9.0, reached only via cozo 0.8.1; no safe upgrade without
-    # replacing Cozo.
-    # Remove when cozo no longer depends on chrono-tz.
-    "RUSTSEC-2026-0559",
 ]

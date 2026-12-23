@@ -18,6 +18,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `ledgerful index --incremental` no longer builds the call graph, routes, data models and observability patterns again when no source file, generated directory, table or program build changed since the last complete run. These steps took most of the time of such a run. Documents, CI gates, deployment files, settings, links to tests, services and the search index are brought up to date as before. The output says `Up to date`, and `--json` has `up_to_date_steps`. A run after a source change takes as long as before.
+- The graph store moves to `cozo-redux` 0.8.2 (`e975ec11`). While another process writes to `ledger.cozo`, Ledgerful waits up to five seconds before it reports `database is locked`, and the index for semantic search builds faster. Two processes that create the graph at the same moment can no longer mix its rows. The outdated packages `fxhash`, `bincode`, `atomic-polyfill` and `chrono-tz` are gone, and seven security exceptions with them. See `docs/breaking.md`.
 - Indexing, the commit hooks and search chunking now compile each tree-sitter query once per process instead of once per file. Results are the same.
 
 ### Fixed

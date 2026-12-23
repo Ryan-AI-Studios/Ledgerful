@@ -18,6 +18,12 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### The graph store waits for another process (0741)
+
+`ledger.cozo` keeps its format; nothing has to be built again. While another process writes to it, a command waits up to five seconds and then fails with `database is locked`. Before, opening the file and writing search vectors were tried again a few times within about three seconds, and other graph writes failed at once. A write transaction now keeps other writers out from its start, not from its first write.
+
+Before this version, two processes that created the graph in the same file at the same moment could mix its rows. An existing file is not repaired. If a graph shows nodes or links that make no sense, stop Ledgerful, delete `.ledgerful/state/ledger.cozo` and run `ledgerful index --analyze-graph`. Semantic search then needs `ledgerful index --semantic` again.
+
 ### Rust logging and telemetry are counted anew (0737)
 
 For Rust, `loggingCoverageDelta` counts each use of `trace!`, `debug!`, `info!`, `warn!` and `error!` once (bare, `tracing::` or `log::`). `telemetryCoverageDelta` counts spans (`span!`, `info_span!` and so on) and `#[instrument]`; it held the same rows as logging before. Uses in `#[test]` functions and `#[cfg(test)]` modules no longer count. A migration marks the stored counts of an existing index as old. Until `ledgerful index --incremental` builds them again, no logging, error handling or telemetry delta is reported, for any language, and `change-context` says that risk reasons may be missing. An older Ledgerful cannot open the state folder after the migration.

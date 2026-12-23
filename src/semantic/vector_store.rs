@@ -340,6 +340,7 @@ impl<'a> VectorStore<'a> {
 
         let script = "?[file_path, name, line_offset, embedding] <- $data :put snippet_embedding";
 
+        // Only a damaged index is retried; the store waits for a lock itself.
         let mut attempts = 0;
         let max_attempts = 3;
         loop {
@@ -363,18 +364,6 @@ impl<'a> VectorStore<'a> {
                         .storage
                         .run_script("::hnsw drop snippet_embedding:snippet_idx");
                     rebuild_after_put = !self.skip_hnsw;
-                }
-                Err(e)
-                    if attempts < max_attempts
-                        && (e.to_string().contains("locked") || e.to_string().contains("busy")) =>
-                {
-                    attempts += 1;
-                    let delay = std::time::Duration::from_millis(200 * attempts as u64);
-                    warn!(
-                        "Database busy, retrying in {:?} (attempt {}/{})...",
-                        delay, attempts, max_attempts
-                    );
-                    std::thread::sleep(delay);
                 }
                 Err(e) => return Err(e),
             }
@@ -402,21 +391,8 @@ impl<'a> VectorStore<'a> {
             self.dim
         );
 
-        // Wrap in retry for Windows filesystem sync
-        let mut attempts = 0;
-        loop {
-            match self.storage.run_script(&hnsw_script) {
-                Ok(_) => break,
-                Err(e)
-                    if attempts < 3
-                        && (e.to_string().contains("locked") || e.to_string().contains("busy")) =>
-                {
-                    attempts += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        // The store waits for a lock itself.
+        self.storage.run_script(&hnsw_script)?;
 
         debug!("HNSW index built successfully");
         Ok(())
