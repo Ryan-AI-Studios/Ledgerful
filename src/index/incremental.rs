@@ -7,6 +7,7 @@ use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
     ResolveCandidate, ResolveInput, build_resolve_maps, resolve_callee, resolve_candidate_from_row,
+    rust_file_ids, rust_method_call,
 };
 use crate::index::rows::{
     FileIdAllocator, delete_file_index_dependents, get_file_id_by_path, insert_symbol_row,
@@ -33,6 +34,7 @@ struct SymbolMaps {
     module_path_by_file: HashMap<i64, String>,
     /// file_id → bound_name → BindingInfo
     bindings_by_file: HashMap<i64, HashMap<String, crate::index::bindings::BindingInfo>>,
+    rust_files: std::collections::HashSet<i64>,
 }
 
 pub struct IncrementalSyncEngine {
@@ -463,6 +465,8 @@ impl IncrementalSyncEngine {
                     caller_module_path: caller_module.map(String::as_str),
                     caller_bindings,
                     module_path_by_file: &symbol_maps.module_path_by_file,
+                    rust_method_call: rust_method_call(call, file_id, &symbol_maps.rust_files),
+                    rust_files: &symbol_maps.rust_files,
                 });
                 let resolution_status = resolved.status.as_str();
 
@@ -624,13 +628,16 @@ impl IncrementalSyncEngine {
             })
             .into_diagnostic()?;
         let mut module_path_by_file = HashMap::new();
+        let mut file_paths = Vec::new();
         for row in file_rows {
             let (fid, path) = row.into_diagnostic()?;
             if let Some(mp) = derive_module_path(&path, None) {
                 module_path_by_file.insert(fid, mp);
             }
+            file_paths.push((fid, path));
         }
         drop(file_stmt);
+        let rust_files = rust_file_ids(file_paths.iter().map(|(id, path)| (*id, path.as_str())));
 
         let bindings_by_file = load_all_file_bindings(conn)?;
 
@@ -640,6 +647,7 @@ impl IncrementalSyncEngine {
             name_to_qualified,
             module_path_by_file,
             bindings_by_file,
+            rust_files,
         })
     }
 

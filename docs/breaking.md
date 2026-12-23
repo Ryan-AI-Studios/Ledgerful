@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Rust method calls are no longer linked by name alone (0739)
+
+A Rust call `x.name()` was linked to the only function or method of that name in the index, so `path.join()` could count as a call of your own `join`, and `result.expect()` as a call of your own method `expect`. Now such a call never reaches a free function or a file of another language, and a name of the Rust standard library is linked only for `self.name()`, to the method of the same type in the same file. Callers, affected flows, coupling, centrality, dead code and exported documents change. A method without a known caller counts as unknown, not dead, when an unlinked call has its name. `dead-code --prune` offers only symbols whose findings say they are unreachable from the entry points, so a low `--threshold` offers fewer than before. A call graph built by an older release reads as `incomplete` until it is built again, also in a repository without Rust: run `ledgerful index --incremental`; the post-commit hook also does so when the build fits its time budget. Until then `dead-code --prune` is refused, unless `--auto-index` builds the graph first. A library caller that builds `ResolveInput` or `CallEdge` by literal must add the new fields. No migration and no `schemaVersion` change.
+
 ### Calls through an imported Rust type are resolved (0731)
 
 A call such as `Type::method()` on a type imported with a local `use` was stored as `UNRESOLVED`. It is now `RESOLVED` or `AMBIGUOUS` when the index holds matching methods, so callers, affected flows, coupling, centrality and dead-code results can change. A call graph built by an older release reads as `incomplete` until it is built again, also in a repository without Rust, where no link changes: run `ledgerful index --incremental`; the post-commit hook also does so when the build fits its time budget. Until then `dead-code --prune` is refused, unless `--auto-index` builds the graph first. No migration and no `schemaVersion` change.

@@ -14,7 +14,7 @@ pub const DEAD_CODE_SCOPE_LINE: &str = "Only Function/Method symbols are scored.
 
 /// Human-only 0363 line (not part of the frozen heuristic note).
 pub const DEAD_CODE_DISPATCH_SCOPE_LINE: &str =
-    "Trait-impl methods with unresolved dispatch are not scored as unreachable.";
+    "Methods that a call without a known target may reach are not scored as unreachable.";
 
 pub fn print_dead_code_scope_line() {
     println!("  {DEAD_CODE_SCOPE_LINE}");

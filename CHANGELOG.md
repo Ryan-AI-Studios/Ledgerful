@@ -22,6 +22,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A Rust method call such as `path.join()` or `result.expect()` is no longer linked to an unrelated function or method of the same name, so callers, impact and dead-code results change. An existing call graph reads as incomplete until `ledgerful index --incremental` builds it again. See `docs/breaking.md`.
 - `ledgerful index --analyze-graph` removes a Cedar policy from the graph when it is deleted and other policies remain, and the principals, actions and resources that no policy names any more; before, the policy stayed. Nothing is removed while a policy file cannot be read or parsed. The cleanup no longer searches all edges for each of them, which took about 11 of 91 seconds on this repository.
 - A call through an imported Rust type (`use crate::a::Type; Type::method()`, also through a re-export, `super::`, `self::` or an alias) was stored as unresolved, so its caller was missing from `review`, `change-context` and affected flows. An existing call graph reads as incomplete until `ledgerful index --incremental` builds it again. See `docs/breaking.md`.
 - A Rust route attribute (`#[get("/users")]`) is found when other attributes stand between it and the function; such a route was missing from the index. Attributes without a path (`#[trace]`) are no routes any more, and the path no longer includes further arguments. Run `ledgerful index --incremental` once to read them again.

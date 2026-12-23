@@ -151,6 +151,7 @@ pub fn get_all_call_edges_from_storage(
                 },
                 confidence: row.get(6)?,
                 evidence: row.get(7)?,
+                self_type: None,
             })
         })
         .into_diagnostic()?

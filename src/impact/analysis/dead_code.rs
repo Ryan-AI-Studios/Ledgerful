@@ -149,7 +149,7 @@ pub struct ConfidenceScorer<'a> {
     pub(super) precomputed_git_activity: Option<GitActivityIndex>,
     /// Bare names with Ambiguous/unresolved METHOD_CALL / TRAIT_DISPATCH /
     /// DYNAMIC edges. `None` until first lock-4 lookup.
-    pub(super) unresolved_dispatch_names: std::cell::RefCell<Option<HashSet<String>>>,
+    pub(super) unbound_call_names: std::cell::RefCell<Option<HashSet<String>>>,
 }
 
 impl<'a> ConfidenceScorer<'a> {
@@ -178,7 +178,7 @@ impl<'a> ConfidenceScorer<'a> {
             precomputed_tested_symbols: None,
             precomputed_symbol_ids: None,
             precomputed_git_activity: None,
-            unresolved_dispatch_names: std::cell::RefCell::new(None),
+            unbound_call_names: std::cell::RefCell::new(None),
         }
     }
 
@@ -1813,6 +1813,54 @@ mod tests {
             Some(1.0),
             "lock-4 query Err must keep unreachable, not unknown"
         );
+    }
+
+    #[test]
+    fn rust_method_with_an_unbound_call_of_its_name_is_unknown() {
+        let (storage, _cozo) = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        seed_rs_edge_and_mapping(conn);
+        conn.execute(
+            "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at) VALUES ('src/lib.rs', 'Rust', 'hlib', 80, 'OK', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let lib_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, last_indexed_at) VALUES (?1, 'Bar.analyze', 'analyze', 'Function', 'INTERNAL', '2026-01-01')",
+            [lib_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, last_indexed_at) VALUES (?1, 'analyze', 'analyze', 'Function', 'INTERNAL', '2026-01-01')",
+            [lib_id],
+        )
+        .unwrap();
+        let (entry_id, entry_file): (i64, i64) = conn
+            .query_row(
+                "SELECT id, file_id FROM project_symbols WHERE symbol_name = 'entry_main'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, unresolved_callee, call_kind, resolution_status) VALUES (?1, ?2, NULL, NULL, 'analyze', 'METHOD_CALL', 'AMBIGUOUS')",
+            [entry_id, entry_file],
+        )
+        .unwrap();
+        let config = default_config();
+        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let mut method = make_symbol_with_kind("analyze", SymbolKind::Function, Vec::new());
+        method.qualified_name = Some("Bar.analyze".to_string());
+        let mut free = make_symbol_with_kind("analyze", SymbolKind::Function, Vec::new());
+        free.qualified_name = None;
+        let reachability = |symbol: &Symbol| {
+            scorer
+                .reachability_score(symbol, Path::new("src/lib.rs"))
+                .unwrap()
+        };
+        assert_eq!(reachability(&method), None);
+        assert_eq!(reachability(&free), Some(1.0));
     }
 
     #[test]

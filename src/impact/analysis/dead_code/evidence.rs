@@ -38,7 +38,7 @@ impl<'a> ConfidenceScorer<'a> {
             if cache.contains(&symbol_id) {
                 return Ok(Some(0.0));
             }
-            return self.unreachable_or_unresolved_dispatch(symbol);
+            return self.unreachable_or_unknown_call(symbol, file_path);
         }
 
         let reachable = match self.cozo {
@@ -48,7 +48,7 @@ impl<'a> ConfidenceScorer<'a> {
 
         match reachable {
             Ok(true) => Ok(Some(0.0)),
-            Ok(false) => self.unreachable_or_unresolved_dispatch(symbol),
+            Ok(false) => self.unreachable_or_unknown_call(symbol, file_path),
             Err(e) => {
                 warn!("Reachability query failed for {}: {}", symbol.name, e);
                 Ok(None)
@@ -56,39 +56,52 @@ impl<'a> ConfidenceScorer<'a> {
         }
     }
 
-    /// Lock 4: Ambiguous/unresolved trait-impl dispatch is unknown, not dead.
-    /// Query `Err` keeps unreachable (do not convert a broken lookup into unknown).
-    fn unreachable_or_unresolved_dispatch(&self, symbol: &Symbol) -> Result<Option<f64>> {
-        match self.has_unresolved_trait_dispatch(symbol) {
+    /// A method that an unbound call may reach is unknown, not dead (lock 4,
+    /// 0739). Query `Err` keeps unreachable (do not convert a broken lookup into
+    /// unknown).
+    fn unreachable_or_unknown_call(
+        &self,
+        symbol: &Symbol,
+        file_path: &Path,
+    ) -> Result<Option<f64>> {
+        match self.has_unbound_call_by_name(symbol, file_path) {
             Ok(true) => Ok(None),
             Ok(false) => Ok(Some(1.0)),
             Err(e) => {
-                warn!(
-                    "Unresolved trait-dispatch lookup failed for {}: {}",
-                    symbol.name, e
-                );
+                warn!("Unbound call lookup failed for {}: {}", symbol.name, e);
                 Ok(Some(1.0))
             }
         }
     }
 
-    pub(super) fn has_unresolved_trait_dispatch(&self, symbol: &Symbol) -> Result<bool> {
-        if !symbol.metadata.contains_key("impl_trait") {
+    /// Only for methods of trait impls and Rust methods (`Type.name`). A free
+    /// Rust function cannot be called as `x.name()`.
+    pub(super) fn has_unbound_call_by_name(
+        &self,
+        symbol: &Symbol,
+        file_path: &Path,
+    ) -> Result<bool> {
+        let rust_method = path_file_extension(file_path).as_deref() == Some("rs")
+            && symbol
+                .qualified_name
+                .as_deref()
+                .is_some_and(|q| q.contains('.'));
+        if !rust_method && !symbol.metadata.contains_key("impl_trait") {
             return Ok(false);
         }
         {
-            let cache = self.unresolved_dispatch_names.borrow();
+            let cache = self.unbound_call_names.borrow();
             if let Some(names) = cache.as_ref() {
                 return Ok(names.contains(&symbol.name));
             }
         }
-        let loaded = self.load_unresolved_dispatch_names()?;
+        let loaded = self.load_unbound_call_names()?;
         let hit = loaded.contains(&symbol.name);
-        *self.unresolved_dispatch_names.borrow_mut() = Some(loaded);
+        *self.unbound_call_names.borrow_mut() = Some(loaded);
         Ok(hit)
     }
 
-    fn load_unresolved_dispatch_names(&self) -> Result<HashSet<String>> {
+    fn load_unbound_call_names(&self) -> Result<HashSet<String>> {
         let conn = self.storage.get_connection();
         let mut stmt = conn
             .prepare(

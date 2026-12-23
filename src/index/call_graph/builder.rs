@@ -3,7 +3,7 @@ use crate::index::languages;
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::resolve::{
     ResolveCandidate, ResolveInput, build_resolve_maps, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row,
+    resolve_candidate_from_row, rust_file_ids, rust_method_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
@@ -239,6 +239,7 @@ impl<'a> CallGraphBuilder<'a> {
             }
         }
         let bindings_by_file = crate::index::rows::load_all_file_bindings(conn)?;
+        let rust_files = rust_file_ids(file_paths.iter().map(|(id, path)| (*id, path.as_str())));
 
         let has_symbols = !symbol_rows.is_empty();
         let mut uncovered_code_file = false;
@@ -356,6 +357,8 @@ impl<'a> CallGraphBuilder<'a> {
                     caller_module_path: caller_module.map(String::as_str),
                     caller_bindings,
                     module_path_by_file: &module_path_by_file,
+                    rust_method_call: rust_method_call(call_edge, *file_id, &rust_files),
+                    rust_files: &rust_files,
                 });
 
                 let callee_is_public = resolved
