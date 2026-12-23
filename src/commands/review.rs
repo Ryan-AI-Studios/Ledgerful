@@ -3,13 +3,14 @@
 //! Does **not** call `build_change_context` / `--base-ref` (those diff
 //! `base…HEAD`). Does **not** rewrite `latest-impact.json`.
 
+use crate::commands::change_context::top_symbols;
 use crate::commands::release::pins::{GITHUB_API_BASE, GITHUB_API_VERSION};
 use crate::commands::scan::{
     compute_pr_scan_affected_flows, compute_pr_scan_test_gaps, files_changed_between,
     parse_pr_range, resolve_commit_oid,
 };
 use crate::config::model::{Config, ReviewConfig};
-use crate::git::repo::{get_head_info, open_repo};
+use crate::git::repo::{get_head_info, merge_base_of, open_repo};
 use crate::git::{ChangeType, FileChange, RepoSnapshot};
 use crate::impact::budget::{
     AnalysisCompleteness, CompletenessScope, CompletenessStop, REVIEW_BUDGET_WARN,
@@ -419,6 +420,8 @@ pub fn execute_review_in(
                 cancel: Arc::clone(&cancel),
                 overall_deadline: deadline,
                 overall_budget_secs: budget_secs,
+                base_ref: base_ref.clone(),
+                head_ref: head_ref.clone(),
             },
         ),
         None => (
@@ -652,6 +655,18 @@ struct ComposeParams {
     cancel: Arc<AtomicBool>,
     overall_deadline: Option<Instant>,
     overall_budget_secs: Option<u64>,
+    base_ref: String,
+    head_ref: String,
+}
+
+/// Merge base and head of the range, as commit ids. `None` when either cannot be
+/// found; the run then claims nothing about how a symbol changed.
+fn range_commits(work_dir: &Path, base_ref: &str, head_ref: &str) -> Option<(String, String)> {
+    let repo = open_repo(work_dir).ok()?;
+    let base = resolve_commit_oid(work_dir, base_ref).ok()?;
+    let head = resolve_commit_oid(work_dir, head_ref).ok()?;
+    let merge_base = merge_base_of(&repo, &base, &head)?;
+    Some((merge_base, head))
 }
 
 fn compose_impact(
@@ -672,6 +687,8 @@ fn compose_impact(
     let files_total = params.files_total;
     let files_changed_truncated = params.files_changed_truncated;
     let cancel = Arc::clone(&params.cancel);
+    let (base_commit, head_commit) =
+        range_commits(work_dir, &params.base_ref, &params.head_ref).unzip();
     let impact = crate::commands::impact::compute_impact_from_snapshot_in_memory_with_history(
         storage,
         config,
@@ -685,7 +702,8 @@ fn compose_impact(
             cancel,
             overall_budget_secs: params.overall_budget_secs,
             overall_deadline: params.overall_deadline,
-            base_commit: None,
+            base_commit,
+            head_commit,
         },
     );
     let (blast, symbols, completeness) = match impact {
@@ -739,7 +757,7 @@ fn review_blast_from_packet(
     let nodes = blast_radius
         .map(|b| b.must_touch_files.len() + b.must_touch_symbols.len())
         .unwrap_or(0);
-    let mut symbols = top_symbols_from_packet(packet);
+    let mut symbols = top_symbols(packet);
     symbols.truncate(MAX_AFFECTED_SYMBOLS);
     let reason = packet.completeness.as_ref().map(blast_reason_for);
     let honesty_notes = blast_radius
@@ -846,24 +864,6 @@ fn github_skip_stop(deadline: Option<Instant>, cancel: &AtomicBool) -> Completen
 struct DeadlineCancel<'a> {
     deadline: Option<Instant>,
     cancel: &'a AtomicBool,
-}
-
-fn top_symbols_from_packet(packet: &crate::impact::packet::ImpactPacket) -> Vec<String> {
-    let mut symbols = Vec::new();
-    for c in &packet.changes {
-        if let Some(ref syms) = c.symbols {
-            for s in syms {
-                let name = s.qualified_name.clone().unwrap_or_else(|| s.name.clone());
-                if !name.is_empty() {
-                    symbols.push(name);
-                }
-            }
-        }
-    }
-    symbols.sort();
-    symbols.dedup();
-    symbols.truncate(MAX_AFFECTED_SYMBOLS);
-    symbols
 }
 
 fn tests_from_gaps(gaps: &TestGapsReport) -> ReviewTests {

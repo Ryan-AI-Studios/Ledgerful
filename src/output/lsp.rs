@@ -6,6 +6,9 @@ use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, Position, Range
 /// Maps an ImpactPacket to a collection of LSP Diagnostics, grouped by file path.
 pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<Diagnostic>> {
     let mut diagnostics_map: HashMap<PathBuf, Vec<Diagnostic>> = HashMap::new();
+    // A saved packet keeps no previous versions, but its reasons name the public
+    // symbols that changed or may have. Without reasons nothing is known.
+    let judged = !packet.risk_reasons.is_empty() && packet.analysis_mode != "prospective";
 
     for file in &packet.changes {
         let mut diagnostics = Vec::new();
@@ -59,7 +62,7 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
         if let Some(symbols) = &file.symbols {
             for symbol in symbols {
                 // If it's a public symbol modification, that's interesting
-                if symbol.is_public {
+                if symbol.is_public && (!judged || named_by_a_reason(packet, &symbol.name)) {
                     diagnostics.push(Diagnostic {
                         range: Range::new(Position::new(0, 0), Position::new(0, 0)),
                         severity: Some(DiagnosticSeverity::INFORMATION),
@@ -146,10 +149,24 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
     diagnostics_map
 }
 
+/// The reasons of `impact::analysis::semantic` for a current public symbol.
+fn named_by_a_reason(packet: &ImpactPacket, name: &str) -> bool {
+    packet.risk_reasons.iter().any(|reason| {
+        [
+            "Public symbol modified: ",
+            "Public symbol added: ",
+            "Public symbol in a changed file: ",
+        ]
+        .iter()
+        .any(|prefix| reason.strip_prefix(prefix) == Some(name))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::impact::packet::{ChangedFile, FileAnalysisStatus, RiskLevel, TemporalCoupling};
+    use crate::index::symbols::{Symbol, SymbolKind};
 
     #[test]
     fn test_map_impact_to_diagnostics() {
@@ -203,5 +220,46 @@ mod tests {
             d.message
                 .contains("Temporal coupling detected with src/lib.rs")
         }));
+    }
+
+    #[test]
+    fn only_the_public_symbols_that_a_reason_names_get_a_note() {
+        let public = |name: &str| Symbol {
+            name: name.to_string(),
+            kind: SymbolKind::Function,
+            is_public: true,
+            cognitive_complexity: None,
+            cyclomatic_complexity: None,
+            line_start: None,
+            line_end: None,
+            qualified_name: None,
+            byte_start: None,
+            byte_end: None,
+            entrypoint_kind: None,
+            metadata: Default::default(),
+        };
+        let mut packet = ImpactPacket {
+            risk_reasons: vec!["Public symbol modified: edited".to_string()],
+            ..ImpactPacket::default()
+        };
+        packet.changes.push(ChangedFile {
+            path: PathBuf::from("src/lib.rs"),
+            status: "Modified".to_string(),
+            symbols: Some(vec![public("edit"), public("edited")]),
+            ..ChangedFile::default()
+        });
+        let notes = |packet: &ImpactPacket| -> Vec<String> {
+            map_impact_to_diagnostics(packet)[&PathBuf::from("src/lib.rs")]
+                .iter()
+                .filter(|d| d.message.starts_with("Public symbol in a changed file:"))
+                .map(|d| d.message.clone())
+                .collect()
+        };
+
+        assert_eq!(notes(&packet), ["Public symbol in a changed file: edited"]);
+
+        // A snapshot without an analysis knows nothing: every one is listed.
+        packet.risk_reasons.clear();
+        assert_eq!(notes(&packet).len(), 2);
     }
 }

@@ -365,7 +365,7 @@ const TOP_SYMBOLS: usize = 5;
 /// Changed symbols: innermost first, then public before private, then by path
 /// and position, then removed names. Other names only when nothing is known to
 /// have changed (0720).
-fn top_symbols(impact: &ImpactPacket) -> Vec<String> {
+pub(crate) fn top_symbols(impact: &ImpactPacket) -> Vec<String> {
     let mut changed = Vec::new();
     let mut removed = Vec::new();
     let mut unknown: Vec<String> = Vec::new();

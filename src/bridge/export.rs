@@ -226,6 +226,7 @@ where
                 overall_budget_secs: None,
                 overall_deadline: None,
                 base_commit: None,
+                head_commit: None,
             },
         )?;
     } else {

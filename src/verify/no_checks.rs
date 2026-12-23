@@ -158,9 +158,10 @@ mod tests {
     }
 
     #[test]
-    fn reason_label_keeps_the_five_known_reasons_and_hides_unknown_text() {
+    fn reason_label_keeps_the_six_known_reasons_and_hides_unknown_text() {
         for label in [
             "no-examined-changes",
+            "no-changes-since-base",
             "documents-only",
             "ignored-paths-only",
             "git-unavailable",

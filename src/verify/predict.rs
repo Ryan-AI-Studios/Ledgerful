@@ -133,22 +133,23 @@ impl Predictor {
         // -------------------------------------------------------------
         // E4-4 Runtime/Config Dependency Prediction Integration
         // -------------------------------------------------------------
-        let new_env_vars: std::collections::HashSet<&str> = packet
+        let undeclared_env_vars: std::collections::HashSet<&str> = packet
             .env_var_deps
             .iter()
             .filter(|dep| !dep.declared)
             .map(|dep| dep.var_name.as_str())
             .collect();
 
-        // Predict files that introduce new env var dependencies
+        // Predict changed files that use an undeclared env var. Whether the use
+        // is new is not known here: a saved packet keeps no previous versions.
         for file in &packet.changes {
             if let Some(ref usage) = file.runtime_usage {
                 for var in &usage.env_vars {
-                    if new_env_vars.contains(var.as_str()) {
+                    if undeclared_env_vars.contains(var.as_str()) {
                         files.push(PredictedFile {
                             path: file.path.clone(),
                             reason: PredictionReason::RuntimeDependency(format!(
-                                "New env var dependency: {}",
+                                "Undeclared env var in a changed file: {}",
                                 var
                             )),
                         });
@@ -245,22 +246,23 @@ impl Predictor {
         // -------------------------------------------------------------
         // E4-4 Runtime/Config Dependency Prediction Integration
         // -------------------------------------------------------------
-        let new_env_vars: std::collections::HashSet<&str> = packet
+        let undeclared_env_vars: std::collections::HashSet<&str> = packet
             .env_var_deps
             .iter()
             .filter(|dep| !dep.declared)
             .map(|dep| dep.var_name.as_str())
             .collect();
 
-        // Predict files that introduce new env var dependencies
+        // Predict changed files that use an undeclared env var. Whether the use
+        // is new is not known here: a saved packet keeps no previous versions.
         for file in &packet.changes {
             if let Some(ref usage) = file.runtime_usage {
                 for var in &usage.env_vars {
-                    if new_env_vars.contains(var.as_str()) {
+                    if undeclared_env_vars.contains(var.as_str()) {
                         files.push(PredictedFile {
                             path: file.path.clone(),
                             reason: PredictionReason::RuntimeDependency(format!(
-                                "New env var dependency: {}",
+                                "Undeclared env var in a changed file: {}",
                                 var
                             )),
                         });

@@ -15,7 +15,8 @@ hook uses this scope.
 Without it, `--scope fast` sees uncommitted and untracked changes only, so a branch that is fully committed looks like a clean tree. `ledgerful verify --scope fast --base-ref <ref>` plans for everything that differs between the merge base of `<ref>` and `HEAD` and the files on disk, because the tests run on the files on disk. That covers committed, staged, unstaged and untracked changes, and leaves out changes made only on `<ref>`. Git does not report edits of files marked `assume-unchanged` or `skip-worktree`, so they are not seen, with or without this option. The watch ignore patterns apply as usual. Where this guide says that a committed change is not seen, it describes a run without `--base-ref`.
 
 - The work tree whitespace check becomes `git diff --check <merge base commit>`, so committed lines are checked too.
-- The run stops with an error for an unknown ref, a ref that starts with `-`, a shallow clone, no merge base, more than one merge base, or a Git failure. It never falls back to a clean tree, a saved impact packet or a full run.
+- The run stops with an error for an unknown ref, a ref that starts with `-`, a shallow clone, no merge base, more than one merge base, or a Git failure. A comparison that fails is never replaced by a clean tree, a saved impact packet or a full run. As without the option, a change of shared infrastructure, or `--allow-full-fallback` after a refusal, still leads to a full run.
+- Run it from the repository root. The planned commands run in the current folder, and their paths start at the root.
 - It needs the fast scope. An executed run defaults to full, so pass `--scope fast`. It cannot be combined with a command, `--health`, `--signatures`, `--chain` and its options, or `--capture-change-evidence`.
 - With `[[verify.steps]]` the configured steps run as before and the result says that the base was not used.
 - The output names the base and the merge base. `--json` adds `baseRef` and `baseCommit`.
@@ -36,10 +37,10 @@ This starts real test runs on a push. Hooks installed by an older version need `
 - The base of a pushed branch is the commit the remote has, when this repository has it. For a new branch, or a remote commit that was never fetched, it is the default branch of the remote (`<remote>/HEAD`, else `main`, else `master`). Several branches get one run from their common base.
 - The run is then the same as `--base-ref <base>`: it covers the files on disk, including uncommitted changes, and the saved run names the base.
 - Deleted refs are skipped. A tag is not checked, and the output names it, unless it points straight at the commit of a compared branch. A pushed commit that is not the one checked out is not checked, and the output names it.
-- When nothing can be compared (no ref lines, because nothing new is pushed or another hook read them, a line that cannot be understood, no default branch, only deletions or tags), the output says so and the check runs on uncommitted changes, as without the setting.
-- When the quick check cannot check the change, or the base cannot be compared, the output says that nothing was verified and names `ledgerful verify --scope full`. The push continues unless `gate.mode` is `enforce`. A check that runs and fails blocks the push in both modes.
+- When nothing can be compared (no ref lines, because nothing new is pushed or another hook read them, a line that cannot be understood, no default branch, only deletions or tags), the output says so and the usual check of uncommitted changes runs, as without the setting. If that check refuses, the push is blocked, also when `gate.mode` is not `enforce`.
+- When pushed commits are compared and the quick check cannot check the change, or when the base cannot be compared, the output says that nothing was verified and names `ledgerful verify --scope full`. The push continues unless `gate.mode` is `enforce`. A check that runs and fails blocks the push in both modes.
 - A passing run that left a pushed branch out, or could not use the ref lines, ends with `[Ledgerful] Not everything that is pushed was checked, see above.` With no ref lines at all it ends with `[Ledgerful] If something new was pushed, it was not checked, see above.` Deletions add no line.
-- With `[[verify.steps]]` the configured steps run as before.
+- With `[[verify.steps]]` the setting has no effect. The configured steps run as before, and the run prints no notice about the setting.
 
 ### What `--scope fast` actually runs (when ScopedOk)
 

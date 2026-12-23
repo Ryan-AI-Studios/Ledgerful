@@ -41,8 +41,12 @@ impl EnrichmentProvider for EnvironmentProvider {
                 continue;
             };
 
+            // Ordered, so that the kind named in the evidence is always the same.
             let mut ref_stmt = conn
-                .prepare("SELECT var_name, reference_kind FROM env_references WHERE file_id = ?1")
+                .prepare(
+                    "SELECT var_name, reference_kind FROM env_references WHERE file_id = ?1
+                     ORDER BY var_name, reference_kind",
+                )
                 .into_diagnostic()?;
 
             let refs = ref_stmt
@@ -69,10 +73,12 @@ impl EnrichmentProvider for EnvironmentProvider {
                     PreviousContent::Unknown => None,
                 });
 
+            // One entry, and so one reason and one weight, per variable and file.
+            let mut seen = HashSet::new();
             for res in refs {
                 let (var_name, reference_kind) = res.into_diagnostic()?;
 
-                if var_name == "*" {
+                if var_name == "*" || !seen.insert(var_name.clone()) {
                     continue;
                 }
 
@@ -169,6 +175,66 @@ mod tests {
         assert_eq!(packet.env_var_deps.len(), 1);
         assert_eq!(packet.env_var_deps[0].var_name, "UNDECLARED_VAR");
         assert!(!packet.env_var_deps[0].declared);
+    }
+
+    #[test]
+    fn a_variable_read_several_times_in_one_file_counts_once() {
+        use crate::impact::analysis::ImpactProvider;
+        use crate::impact::analysis::environment::EnvironmentImpactProvider;
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        get_migrations().to_latest(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
+             VALUES ('src/main.rs', 'Rust', 'hash', 1, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let file_id = conn.last_insert_rowid();
+        for kind in ["READ_WITH_DEFAULT", "READ", "READ"] {
+            conn.execute(
+                "INSERT INTO env_references (file_id, var_name, reference_kind, last_indexed_at)
+                 VALUES (?1, 'THRICE', ?2, '2026-01-01T00:00:00Z')",
+                rusqlite::params![file_id, kind],
+            )
+            .unwrap();
+        }
+
+        let storage = StorageManager::init_from_conn(conn);
+        let config = crate::config::model::Config::default();
+        let context = EnrichmentContext {
+            storage: &storage,
+            config: &config,
+            file_id_map: HashMap::from([(PathBuf::from("src/main.rs"), file_id)]),
+            project_root: PathBuf::new(),
+            warnings: Arc::new(Mutex::new(Vec::new())),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+            skip_git_history_enrichment: false,
+            history_budget: None,
+            overall_deadline: None,
+        };
+        let mut packet = ImpactPacket {
+            changes: vec![ChangedFile {
+                path: PathBuf::from("src/main.rs"),
+                status: "Modified".to_string(),
+                ..ChangedFile::default()
+            }],
+            ..Default::default()
+        };
+
+        EnvironmentProvider.enrich(&context, &mut packet).unwrap();
+        let impact = EnvironmentImpactProvider
+            .analyze(&packet, &Default::default(), &config)
+            .unwrap();
+
+        assert_eq!(packet.env_var_deps.len(), 1);
+        assert!(
+            packet.env_var_deps[0]
+                .evidence
+                .starts_with("Referenced as READ in ")
+        );
+        assert_eq!(impact.reasons.len(), 1);
+        assert_eq!(impact.weight, 15);
     }
 
     #[test]

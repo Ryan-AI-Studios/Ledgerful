@@ -25,6 +25,7 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
     // holds the change.
     let base_missing =
         base.is_none() && matches!(packet.analysis_mode.as_str(), "base_ref" | "range");
+    let head = packet.change_basis.head_commit.as_deref();
     // Prospective paths have no edit to compare.
     let comparable = packet.analysis_mode != "prospective";
 
@@ -32,9 +33,14 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
     for change in primary_changes(&packet.changes) {
         // For renames, the previous content lives at old_path.
         let old_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
+        let other_side_on_disk = head.is_some_and(|head| {
+            !repo
+                .as_ref()
+                .is_some_and(|repo| disk_holds(repo, head, project_root, &change.path))
+        });
         let previous = if change.status == "Added" {
             PreviousContent::Absent
-        } else if base_missing {
+        } else if base_missing || other_side_on_disk {
             PreviousContent::Unknown
         } else {
             repo.as_ref()
@@ -88,6 +94,20 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
     }
 
     packet.change_basis.files = Some(files);
+}
+
+/// Whether the file on disk is the one of `commit`, or is missing in both.
+/// Line endings are not compared: a checkout may write CRLF.
+fn disk_holds(repo: &gix::Repository, commit: &str, project_root: &Path, path: &Path) -> bool {
+    let committed = read_blob_at(repo, Some(commit), path);
+    match (committed, std::fs::read(project_root.join(path))) {
+        (Some(committed), Ok(disk)) => committed
+            .iter()
+            .filter(|&&byte| byte != b'\r')
+            .eq(disk.iter().filter(|&&byte| byte != b'\r')),
+        (None, Err(err)) => err.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 /// The current file gave no symbols: what it had may or may not still be there.

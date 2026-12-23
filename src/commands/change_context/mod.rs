@@ -10,7 +10,7 @@ mod packet;
 mod storage;
 
 pub use build::{build_change_context, build_change_context_from_cwd};
-pub(crate) use build::{not_ready_packet, read_doctor_section};
+pub(crate) use build::{not_ready_packet, read_doctor_section, top_symbols};
 pub(crate) use emit::emit_packet;
 pub(crate) use packet::NotReadyErrorClass;
 pub use packet::{

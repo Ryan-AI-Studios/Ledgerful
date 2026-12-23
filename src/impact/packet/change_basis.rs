@@ -11,6 +11,9 @@ use std::path::PathBuf;
 pub struct ChangeBasis {
     /// Commit the run compares with. `None` means `HEAD`.
     pub base_commit: Option<String>,
+    /// Commit that holds the new side of a range run. The run reads the files on
+    /// disk, so a file that differs from this commit is not compared.
+    pub head_commit: Option<String>,
     /// Keyed by `ChangedFile::path`. `None` until loaded.
     pub files: Option<BTreeMap<PathBuf, FileBasis>>,
     /// The entries of `env_var_deps` whose file is proven not to have referred to
