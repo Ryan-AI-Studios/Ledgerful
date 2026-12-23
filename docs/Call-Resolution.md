@@ -60,9 +60,12 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
 
      The index does not store whether a `use` stands in an inline module such as
      `mod tests`. So the first two steps read `super` both ways, from the file's
-     module and from a module inside it; if the readings give different answers,
-     or one of them names a type of that module that has no such method in the
-     index, the call is `AMBIGUOUS`.
+     module and from a module inside it. If both find a method and these differ,
+     or one finds it and the other names a declared type without it, the call is
+     `AMBIGUOUS`, except when the file itself adds the method in an `impl` of a
+     type it does not declare. If neither finds one, step 3 decides. A type that
+     the file has only from `use other::*` or a `type` alias is not seen here, so
+     a type of that name in the parent module can be taken instead.
 
      A name that two `use` declarations of one file bind to different paths is
      not looked up this way: one of the paths is taken as a module, as before

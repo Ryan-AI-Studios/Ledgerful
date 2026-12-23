@@ -364,6 +364,7 @@ fn resolve_through_use(
     let supers = path.iter().take_while(|s| **s == "super").count();
     let mut found: Option<ResolveResult> = None;
     let mut only_declared = false;
+    let mut found_in_impl = false;
     for skipped in 0..=supers {
         let mut reading = path[skipped..].to_vec();
         if supers > 0 && skipped == supers {
@@ -376,16 +377,21 @@ fn resolve_through_use(
         let declared = supers > 0 && declares_type(input, &base, &lookup);
         lookup.extend_from_slice(remaining);
         let result = resolve_in_module(input, original, &base, &lookup);
-        match (&found, result.status) {
-            (_, ResolutionStatus::Unresolved) => only_declared |= declared,
-            (None, _) => found = Some(result),
-            (Some(first), _) if first.callee_symbol_id == result.callee_symbol_id => {}
-            (Some(_), _) => return ambiguous(original),
+        if result.status == ResolutionStatus::Unresolved {
+            only_declared |= declared;
+        } else if let Some(first) = &found {
+            if first.callee_symbol_id != result.callee_symbol_id {
+                return ambiguous(original);
+            }
+        } else {
+            // The file itself adds the method to a type it does not declare.
+            found_in_impl = supers > 0 && skipped == supers && !declared;
+            found = Some(result);
         }
     }
     if let Some(found) = found {
         // Another reading names a type that has no such method in the index.
-        return if only_declared {
+        return if only_declared && !found_in_impl {
             ambiguous(original)
         } else {
             found
@@ -1509,6 +1515,36 @@ mod tests {
         );
         assert_eq!(r.status, ResolutionStatus::Ambiguous);
         assert_eq!(r.callee_symbol_id, None);
+    }
+
+    #[test]
+    fn a_method_added_to_the_parents_type_is_still_resolved() {
+        // `use super::Widget; impl Widget { fn extra() {} }`
+        let (by_bare, by_qn) = maps(vec![
+            cand(1, 99, "extra", "Widget.extra", "Method"),
+            cand(2, 10, "Widget", "", "Struct"),
+        ]);
+        let bindings = bindings_to_map(&[FileBinding {
+            bound_name: "Widget".to_string(),
+            source_path: "super::Widget".to_string(),
+            binding_kind: "use".to_string(),
+            is_enumerable: true,
+            is_local: true,
+        }]);
+        let modules = HashMap::from([
+            (10, "crate::caller".to_string()),
+            (99, "crate::caller::here".to_string()),
+        ]);
+        let r = run_with_ctx(
+            "Widget::extra",
+            99,
+            &by_bare,
+            &by_qn,
+            Some("crate::caller::here"),
+            &bindings,
+            &modules,
+        );
+        assert_eq!(r.callee_symbol_id, Some(1));
     }
 
     #[test]
