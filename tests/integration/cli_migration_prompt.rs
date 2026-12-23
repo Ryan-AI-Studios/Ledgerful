@@ -122,8 +122,13 @@ fn a_reading_command_upgrades_an_older_database_and_answers(#[case] args: &[&str
 #[test]
 fn a_command_that_leaves_the_database_alone_does_not_upgrade_it() {
     let (tmp, db) = older_repo();
-    let (_, stderr) = run(tmp.path(), &["timings", "--global", "--json"]);
-    assert_eq!(version(&db), 10, "{stderr}");
+    for args in [
+        &["ledger", "status", "--global", "--json"][..],
+        &["reset", "--dry-run"],
+    ] {
+        let (_, stderr) = run(tmp.path(), args);
+        assert_eq!(version(&db), 10, "{args:?}: {stderr}");
+    }
 }
 
 #[test]

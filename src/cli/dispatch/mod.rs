@@ -709,13 +709,14 @@ const GLOBAL_CONFIG_LOAD_FALLBACK_WARN: &str =
     "Global rollup configuration load failed. Using default configuration.";
 
 /// The startup of an ordinary command: its configuration, and a database that
-/// this version can read. `update` decides about the upgrade itself.
+/// this version can read. `update` decides about the upgrade itself, and `reset`
+/// removes the database.
 fn prepare_state(
     layout: &crate::state::layout::Layout,
     command: &Commands,
 ) -> Result<crate::config::model::Config> {
     let config = load_startup_config(layout)?;
-    if !matches!(command, Commands::Update(_)) {
+    if !matches!(command, Commands::Update(_) | Commands::Reset(_)) {
         crate::state::storage::StorageManager::upgrade_older_database(layout)?;
     }
     Ok(config)
