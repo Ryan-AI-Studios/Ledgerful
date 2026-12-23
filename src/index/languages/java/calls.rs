@@ -213,6 +213,7 @@ fn method_invocation_edge(
         resolution_status: status,
         confidence: CallKind::Direct.default_confidence(),
         evidence: format!("call_expr:{name}()"),
+        self_type: None,
     })
 }
 
@@ -370,6 +371,7 @@ fn object_creation_edge(
         resolution_status: status,
         confidence: CallKind::Direct.default_confidence(),
         evidence: format!("new:{last}"),
+        self_type: None,
     })
 }
 
@@ -389,6 +391,7 @@ fn explicit_ctor_edge(path: &Path, node: Node, content: &str, package: &str) -> 
         resolution_status: ResolutionStatus::Unresolved,
         confidence: CallKind::Direct.default_confidence(),
         evidence: format!("ctor:{which}"),
+        self_type: None,
     })
 }
 

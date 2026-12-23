@@ -393,7 +393,11 @@ fn node_text_owned(node: Node<'_>, content: &str) -> Option<String> {
 ///
 /// Nested local `fn`s inside a default trait method body are **not**
 /// qualified (stop at an intervening `function_item`).
-fn qualify_trait_method(node: Node<'_>, content: &str, method_name: &str) -> Option<String> {
+pub(super) fn qualify_trait_method(
+    node: Node<'_>,
+    content: &str,
+    method_name: &str,
+) -> Option<String> {
     let mut current = node.parent();
     while let Some(n) = current {
         if n.kind() == "trait_item" {
@@ -423,7 +427,11 @@ fn qualify_trait_method(node: Node<'_>, content: &str, method_name: &str) -> Opt
 ///
 /// Codex 0088 P2: walking past an intervening `function_item` mislabeled
 /// `impl Foo { fn bar() { fn helper() {} } }` as `Foo.helper`.
-fn qualify_impl_method(node: Node<'_>, content: &str, method_name: &str) -> Option<String> {
+pub(super) fn qualify_impl_method(
+    node: Node<'_>,
+    content: &str,
+    method_name: &str,
+) -> Option<String> {
     let impl_item = enclosing_direct_impl_item(node)?;
     let type_node = impl_item.child_by_field_name("type")?;
     let type_name = first_type_identifier(type_node, content)?;

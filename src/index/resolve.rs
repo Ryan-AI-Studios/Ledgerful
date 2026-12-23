@@ -8,9 +8,10 @@
 //! semantics. See `docs/Call-Resolution.md`.
 
 use crate::index::bindings::BindingInfo;
-use crate::index::call_graph::ResolutionStatus;
+use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
-use std::collections::HashMap;
+use crate::index::std_methods::is_std_method;
+use std::collections::{HashMap, HashSet};
 
 /// Callable kinds accepted as call targets (locked kind-filter decision).
 pub const CALLABLE_KINDS: &[&str] = &["Function", "Method"];
@@ -45,6 +46,43 @@ pub struct ResolveInput<'a> {
     pub caller_bindings: &'a HashMap<String, BindingInfo>,
     /// file_id → module path for candidate filtering.
     pub module_path_by_file: &'a HashMap<i64, String>,
+    /// Set for a Rust `x.name(..)` call, from [`rust_method_call`].
+    pub rust_method_call: Option<RustMethodCall<'a>>,
+    /// The indexed Rust files, from [`rust_file_ids`].
+    pub rust_files: &'a HashSet<i64>,
+}
+
+/// A call written `receiver.name(..)` in a Rust file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RustMethodCall<'a> {
+    /// The type of the receiver when it is `self`; no other receiver is known.
+    pub self_type: Option<&'a str>,
+}
+
+/// The files of `(file_id, file_path)` pairs that are Rust.
+pub fn rust_file_ids<'a>(files: impl IntoIterator<Item = (i64, &'a str)>) -> HashSet<i64> {
+    files
+        .into_iter()
+        .filter(|(_, path)| {
+            std::path::Path::new(path)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// `Some` when the Rust method rules apply to `call`.
+pub fn rust_method_call<'a>(
+    call: &'a CallEdge,
+    caller_file_id: i64,
+    rust_files: &HashSet<i64>,
+) -> Option<RustMethodCall<'a>> {
+    (call.call_kind == CallKind::MethodCall && rust_files.contains(&caller_file_id)).then_some(
+        RustMethodCall {
+            self_type: call.self_type.as_deref(),
+        },
+    )
 }
 
 /// Outcome of [`resolve_callee`].
@@ -173,7 +211,8 @@ fn unresolved(original: &str) -> ResolveResult {
 
 /// Resolve a callee name against indexed symbol candidates.
 ///
-/// Order (Parts A + B + 0092 Part 1):
+/// A Rust method call takes `resolve_rust_method` (0739). Order for all other
+/// calls (Parts A + B + 0092 Part 1):
 /// 1. Normalize `::` → `.`.
 /// 2. **Module/import arm (0092)** — ahead of QN: resolve `crate`/`self`/`super`
 ///    rooted paths and first-segment-local callees only when an enumerable
@@ -193,6 +232,11 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
     let original = input.callee_name;
     if original.is_empty() {
         return unresolved(original);
+    }
+
+    // Ahead of the qualified lookup: a bare name can be a qualified-map key.
+    if let Some(call) = input.rust_method_call {
+        return resolve_rust_method(&input, original, call);
     }
 
     let normalized = normalize_callee_name(original);
@@ -242,13 +286,22 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
         .unwrap_or(&[]);
     let matches = callable_only(bare_raw);
 
+    pick_by_name(input.caller_file_id, original, matches)
+}
+
+/// One candidate wins; of several, the only one in the calling file.
+fn pick_by_name(
+    caller_file_id: i64,
+    original: &str,
+    matches: Vec<&ResolveCandidate>,
+) -> ResolveResult {
     match matches.len() {
         0 => unresolved(original),
         1 => resolved(matches[0]),
         _ => {
             let same_file: Vec<&ResolveCandidate> = matches
                 .into_iter()
-                .filter(|c| c.file_id == input.caller_file_id)
+                .filter(|c| c.file_id == caller_file_id)
                 .collect();
             if same_file.len() == 1 {
                 resolved(same_file[0])
@@ -256,6 +309,48 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
                 ambiguous(original)
             }
         }
+    }
+}
+
+/// `receiver.name(..)` in Rust can only reach a method (`Type.name`) of a Rust
+/// file. `self.name(..)` reaches the method of its own type in its own file.
+/// Any other receiver is unknown, so a name of the standard library stays
+/// unbound.
+fn resolve_rust_method(
+    input: &ResolveInput<'_>,
+    name: &str,
+    call: RustMethodCall<'_>,
+) -> ResolveResult {
+    if let Some(type_name) = call.self_type {
+        let qualified = input
+            .candidates_by_qualified
+            .get(&format!("{type_name}.{name}"))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut own = callable_only(qualified)
+            .into_iter()
+            .filter(|c| c.file_id == input.caller_file_id);
+        if let (Some(method), None) = (own.next(), own.next()) {
+            return resolved(method);
+        }
+    }
+
+    let bare = input
+        .candidates_by_bare_name
+        .get(name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let methods: Vec<&ResolveCandidate> = callable_only(bare)
+        .into_iter()
+        .filter(|c| c.qualified_name.contains('.') && input.rust_files.contains(&c.file_id))
+        .collect();
+
+    if !is_std_method(name) {
+        pick_by_name(input.caller_file_id, name, methods)
+    } else if methods.is_empty() {
+        unresolved(name)
+    } else {
+        ambiguous(name)
     }
 }
 
@@ -562,6 +657,8 @@ mod tests {
             caller_module_path: None,
             caller_bindings: &bindings,
             module_path_by_file: &modules,
+            rust_method_call: None,
+            rust_files: &HashSet::new(),
         })
     }
 
@@ -582,7 +679,98 @@ mod tests {
             caller_module_path: caller_module,
             caller_bindings: bindings,
             module_path_by_file: modules,
+            rust_method_call: None,
+            rust_files: &HashSet::new(),
         })
+    }
+
+    /// `receiver.name()` from file 10; files 10 and 20 are Rust, 30 is not.
+    fn run_method(
+        name: &str,
+        self_type: Option<&str>,
+        candidates: Vec<ResolveCandidate>,
+    ) -> ResolveResult {
+        let (by_bare, by_qn) = maps(candidates);
+        let rust_files = rust_file_ids([(10, "src/a.rs"), (20, "src/b.RS"), (30, "web/c.js")]);
+        resolve_callee(ResolveInput {
+            callee_name: name,
+            caller_file_id: 10,
+            candidates_by_bare_name: &by_bare,
+            candidates_by_qualified: &by_qn,
+            caller_module_path: None,
+            caller_bindings: &empty_bindings(),
+            module_path_by_file: &empty_modules(),
+            rust_method_call: Some(RustMethodCall { self_type }),
+            rust_files: &rust_files,
+        })
+    }
+
+    #[test]
+    fn method_call_never_binds_to_a_free_function() {
+        let free = cand(1, 10, "helper", "helper", "Function");
+        let r = run_method("helper", None, vec![free.clone()]);
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+        assert_eq!(r.unresolved_callee.as_deref(), Some("helper"));
+        // The free function is not counted beside a method.
+        let method = cand(2, 20, "helper", "Tool.helper", "Function");
+        let r = run_method("helper", None, vec![free, method]);
+        assert_eq!(r.callee_symbol_id, Some(2));
+    }
+
+    #[test]
+    fn method_call_never_binds_to_another_language() {
+        let script = cand(1, 30, "render", "View.render", "Method");
+        let r = run_method("render", None, vec![script.clone()]);
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+        let rust = cand(2, 20, "render", "Page.render", "Method");
+        let r = run_method("render", None, vec![script, rust]);
+        assert_eq!(r.callee_symbol_id, Some(2));
+    }
+
+    #[test]
+    fn standard_method_name_is_not_bound_on_an_unknown_receiver() {
+        for file in [10, 20] {
+            let method = cand(1, file, "expect", "Child.expect", "Method");
+            let r = run_method("expect", None, vec![method]);
+            assert_eq!(r.status, ResolutionStatus::Ambiguous, "{file}");
+            assert_eq!(r.callee_symbol_id, None, "{file}");
+            assert_eq!(r.unresolved_callee.as_deref(), Some("expect"));
+        }
+        let free = cand(1, 10, "join", "join", "Function");
+        let r = run_method("join", None, vec![free]);
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+    }
+
+    #[test]
+    fn self_call_binds_to_the_method_of_its_own_type() {
+        let own = cand(1, 10, "len", "Queue.len", "Function");
+        let other = cand(2, 10, "len", "Other.len", "Function");
+        let r = run_method("len", Some("Queue"), vec![own.clone(), other.clone()]);
+        assert_eq!(r.callee_symbol_id, Some(1));
+        // A method of another type of the same file never satisfies `self`.
+        let r = run_method("len", Some("Queue"), vec![other]);
+        assert_eq!(r.status, ResolutionStatus::Ambiguous);
+        assert_eq!(r.callee_symbol_id, None);
+        // The same type name in another file is not the caller's type.
+        let elsewhere = cand(3, 20, "len", "Queue.len", "Function");
+        let r = run_method("len", Some("Queue"), vec![elsewhere]);
+        assert_eq!(r.status, ResolutionStatus::Ambiguous);
+        // Without `self` the own method is as unknown as any other.
+        let r = run_method("len", None, vec![own]);
+        assert_eq!(r.status, ResolutionStatus::Ambiguous);
+    }
+
+    #[test]
+    fn method_call_of_a_project_name_binds_as_before() {
+        let one = cand(1, 20, "state_subdir", "Layout.state_subdir", "Function");
+        let r = run_method("state_subdir", None, vec![one.clone()]);
+        assert_eq!(r.callee_symbol_id, Some(1));
+        let two = cand(2, 20, "state_subdir", "Other.state_subdir", "Function");
+        let r = run_method("state_subdir", None, vec![one.clone(), two.clone()]);
+        assert_eq!(r.status, ResolutionStatus::Ambiguous);
+        let here = cand(3, 10, "state_subdir", "Here.state_subdir", "Function");
+        let r = run_method("state_subdir", None, vec![one, two, here]);
+        assert_eq!(r.callee_symbol_id, Some(3));
     }
 
     #[test]

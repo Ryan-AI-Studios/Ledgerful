@@ -76,7 +76,18 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
    - \>1 → `AMBIGUOUS`
    - 0 and multi-segment → **`UNRESOLVED` always** (no bare-segment fallthrough). This keeps
      `json.loads` / `axios.get` external even when a same-file Method is named `loads` / `get`.
-4. **Bare single-segment match**, callable kinds only:
+4. **Rust method calls** (`x.name()`, 0739) skip steps 1 to 3. The type of the
+   receiver is unknown, except for `self`.
+   - `self.name()` in a method of the type or trait `T` (not `self.field.name()`,
+     not inside a nested `fn`) is `RESOLVED` to `T.name` of the calling file, if
+     there is exactly one.
+   - Otherwise only methods (`Type.name`) of Rust files are candidates. A free
+     function or a symbol of another language is never one.
+   - A name that is a method of the Rust standard library (a fixed list in
+     `src/index/std_methods.rs`) is not bound: `AMBIGUOUS` with a candidate,
+     else `UNRESOLVED`.
+   - Any other name follows step 5.
+5. **Bare single-segment match**, callable kinds only:
    - 0 → `UNRESOLVED`
    - 1 → `RESOLVED`
    - \>1 and exactly one candidate in the caller file → that one (`RESOLVED`)
@@ -101,6 +112,10 @@ for name+path heuristics is roughly **1–2% of structural edges**:
   names would be a regression, not progress.
 - The **ambiguous majority is `METHOD_CALL`** and needs **receiver-type
   inference** this engine does not perform (stack-graphs / SCIP territory).
+- A method name that is not on the standard list can still bind wrongly: with an
+  unknown receiver, `x.route()` of a third-party crate goes to the only local
+  method named `route`. The other way round, a local method with a standard name
+  (`insert`, `len`) has no link from `x.insert()` unless `x` is `self`.
 - **Glob / wildcard imports** bind names this engine cannot enumerate and never
   prove locality.
 - **Go imports** whose package name diverges from the import path's last segment
@@ -368,6 +383,8 @@ constructors, and `ctor.this` / `ctor.super` stay `UNRESOLVED`.
 dead-code evidence, and structural coupling only consume non-null callees. Making
 resolution more precise therefore **moves** those outputs (more or fewer edges
 with a concrete callee). That is intentional and is called out in `CHANGELOG.md`.
-The dead-code scorer also inspects NULL Ambiguous method-call rows as unknown
-reachability for labeled trait-impl callables; it does not treat those rows as
-resolved callees.
+The dead-code scorer also reads the names of unlinked method calls: a Rust
+method (`Type.name`) or a trait-impl method without a known caller has unknown
+reachability when such a call has its name. It does not treat those rows as
+resolved callees. `dead-code --prune` offers only symbols that are proven
+unreachable.
