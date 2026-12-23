@@ -118,6 +118,11 @@ pub(crate) fn are_missing(conn: &Connection, table: DerivedTable) -> bool {
     .unwrap_or(false)
 }
 
+/// Tracked and not marked. Unlike [`are_missing`] a failed read is an error.
+pub(crate) fn is_current(conn: &Connection, table: DerivedTable) -> Result<bool> {
+    Ok(has(conn, &table.tracked_key())? && !has(conn, &table.missing_key())?)
+}
+
 pub(crate) fn missing_names(conn: &Connection) -> Vec<&'static str> {
     ALL_TABLES
         .into_iter()

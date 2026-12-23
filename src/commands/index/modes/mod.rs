@@ -8,6 +8,7 @@ use super::repair::{RepairRequest, run_repair_metadata_in};
 use super::semantic::{execute_semantic_dry_run, execute_semantic_index};
 use crate::commands::helpers::get_layout;
 use crate::config::load::load_config;
+use crate::index::derived_steps::{self, RunFlags, StepStats};
 use crate::index::{ProjectIndexer, ServiceIndexStats};
 use crate::scip::maybe_run_scip_augment;
 use crate::state::layout::Layout;
@@ -148,8 +149,33 @@ fn execute_main_mode(
     // Index directory topology
     let topo_stats = indexer.index_topology()?;
 
+    // 0733: the call graph, routes, data models and observability steps are
+    // skipped together when nothing that they read or wrote changed.
+    let program = derived_steps::current_program();
+    let flags = RunFlags {
+        incremental: args.incremental,
+        full: args.full,
+        analyze_graph: args.analyze_graph,
+        scip: args.scip.is_some(),
+        auto_scip: args.auto_scip,
+    };
+    let conn = indexer.storage().get_connection();
+    let done = derived_steps::decide(conn, flags, program.as_deref()).ok();
+    let pending = match done {
+        Some(_) => None,
+        None => derived_steps::begin(conn, flags, program.as_deref())?,
+    };
+    let up_to_date_steps: &'static [&'static str] = if done.is_some() {
+        &derived_steps::STEP_NAMES
+    } else {
+        &[]
+    };
+
     // Classify entry points and build the call graph
-    let (ep_stats, cg_stats) = indexer.classify_and_build_call_graph()?;
+    let (ep_stats, cg_stats) = match &done {
+        Some(done) => (done.entrypoints.clone(), done.call_graph.clone()),
+        None => indexer.classify_and_build_call_graph()?,
+    };
 
     // ── SCIP augment (0095 §2.2b): mutually exclusive call sites ────────
     // - without --analyze-graph → only here, after build_call_graph
@@ -173,14 +199,23 @@ fn execute_main_mode(
         )
     };
 
-    // Extract API routes
-    let route_stats = indexer.extract_routes()?;
-
-    // Extract data models
-    let dm_stats = indexer.extract_data_models()?;
-
-    // Extract observability patterns
-    let obs_stats = indexer.extract_observability()?;
+    let steps = match done {
+        Some(done) => done,
+        None => {
+            let steps = StepStats {
+                entrypoints: ep_stats,
+                call_graph: cg_stats,
+                routes: indexer.extract_routes()?,
+                data_models: indexer.extract_data_models()?,
+                observability: indexer.extract_observability()?,
+            };
+            if let Some(pending) = pending {
+                let conn = indexer.storage().get_connection();
+                derived_steps::finish(conn, layout.root.as_std_path(), &pending, &steps);
+            }
+            steps
+        }
+    };
 
     // Extract test-to-symbol mappings
     let tm_stats = indexer.extract_test_mappings()?;
@@ -253,12 +288,13 @@ fn execute_main_mode(
         stats,
         doc_stats,
         topo_stats,
-        ep_stats,
+        ep_stats: steps.entrypoints,
         service_stats,
-        cg_stats,
-        route_stats,
-        dm_stats,
-        obs_stats,
+        cg_stats: steps.call_graph,
+        route_stats: steps.routes,
+        dm_stats: steps.data_models,
+        obs_stats: steps.observability,
+        up_to_date_steps,
         tm_stats,
         ci_stats,
         env_stats,

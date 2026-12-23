@@ -17,6 +17,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `ledgerful index --incremental` no longer builds the call graph, routes, data models and observability patterns again when no source file, generated directory, table or program build changed since the last complete run. These steps took most of the time of such a run. Documents, CI gates, deployment files, settings, links to tests, services and the search index are brought up to date as before. The output says `Up to date`, and `--json` has `up_to_date_steps`. A run after a source change takes as long as before.
 - Indexing, the commit hooks and search chunking now compile each tree-sitter query once per process instead of once per file. Results are the same.
 
 ### Fixed
