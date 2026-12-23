@@ -1,9 +1,10 @@
+use camino::Utf8Path;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-use crate::common::{git_add_and_commit, run_cli, setup_git_repo};
+use crate::common::{git_add_and_commit, nested_repo_root, run_cli, setup_git_repo};
 
 fn exported(root: &Path) -> BTreeMap<String, String> {
     fs::read_dir(root.join(".ledgerful").join("docs"))
@@ -22,8 +23,12 @@ fn exported(root: &Path) -> BTreeMap<String, String> {
 #[allow(non_snake_case)]
 fn export_docs_writes_the_documents_of_the_index__slow() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
     setup_git_repo(root);
+    ledgerful::state::layout::Layout::new(Utf8Path::from_path(root).unwrap())
+        .ensure_state_dir()
+        .unwrap();
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("src/lib.rs"), "mod other;\nmod util;\n").unwrap();
     fs::write(root.join("src/util.rs"), "pub fn helper() {}\n").unwrap();

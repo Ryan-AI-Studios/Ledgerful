@@ -116,10 +116,7 @@ fn a_diagram_has_the_strongest_edges_and_the_table_has_all() {
     );
     let docs = documents(&index(&[&sql, COMPLETE]));
     let graph = &docs["dependency_graph"];
-    assert!(
-        graph.contains("100 here, 122 in the table"),
-        "{graph}"
-    );
+    assert!(graph.contains("100 here, 122 in the table"), "{graph}");
     assert_eq!(graph.matches(" -->").count(), 100);
     assert!(graph.contains("    n2[\"src/m220.rs\"]\n"), "{graph}");
     assert!(!graph.contains("[\"tests/it.rs\"]"), "{graph}");
