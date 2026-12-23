@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### A predicted rule match adds to the full plan (0730)
 
-When a `[[overrides]]` rule in `rules.toml` matched only a file that was predicted to be affected, a full `ledgerful verify` ran that rule's commands in place of the automatic checks (format, lint, tests of other languages). It now runs both, so such a run can take longer. Global commands and rules that match a changed file replace the automatic checks as before.
+When a `[[overrides]]` rule in `rules.toml` matched only a file that was predicted to be affected, a full plan held that rule's commands in place of the automatic checks (whitespace, format, lint, the `ci` tests, tests of other languages). It now holds both, so such a run can take longer, and a check that was left out before can fail. A full plan is built by `ledgerful verify --scope full`, and in the quick check for shared infrastructure files and with `--allow-full-fallback`. Global commands and rules that match a changed file replace the automatic checks as before.
 
 ### Settings, data models and error handling stay in the index after a commit (0724)
 
