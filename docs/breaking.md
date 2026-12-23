@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Only changed routes and data models are risk reasons (0732)
+
+Every route and data model that the index held for a changed file was a reason with a risk weight, changed or not. Now only those that the change adds, edits or removes are, so `riskLevel` and `riskReasons` can be lower than before (High starts above 50, Medium above 20). A removed route reads `Public API removal: {method} {path}` and a removed model `Data model removed: {name} ({kind})`, each with the usual weight, so a change that removes or renames one can read higher than before. A new file, or a new route that is not indexed yet, is now named from its text. `apiRoutes` and `dataModels` are unchanged. A library caller that builds `ChangeBasis` by literal must add `surfaces`, and one that builds `ExtractedRoute` must add `arguments` and `router_calls`. `schemaVersion` is unchanged.
+
 ### A predicted rule match adds to the full plan (0730)
 
 When a `[[overrides]]` rule in `rules.toml` matched only a file that was predicted to be affected, a full plan held that rule's commands in place of the automatic checks (whitespace, format, lint, the `ci` tests, tests of other languages). It now holds both, so such a run can take longer, and a check that was left out before can fail. A full plan is built by `ledgerful verify --scope full`, and in the quick check for shared infrastructure files and with `--allow-full-fallback`. Global commands and rules that match a changed file replace the automatic checks as before.

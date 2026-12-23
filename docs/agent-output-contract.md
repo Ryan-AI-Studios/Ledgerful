@@ -2220,6 +2220,40 @@ Signature deltas and runtime usage deltas compare with the same version.
 
 `schemaVersion` is unchanged; only values differ.
 
+### Changed routes and data models (0732)
+
+A route or data model of a changed file is a reason only when the change touches
+it. The extractors of the index run on the previous and the current text of the
+file (Rust, TypeScript `.ts` and `.tsx`, Python and Go).
+
+- `Public API route change: {method} {path}` means the route is new or
+  different, or a function that its registration names is not proven unchanged:
+  the handler, middleware, or a name in a decorator, an attribute or the
+  parameters of a Python handler. The one in the same file decides, else one of
+  that name in another changed file. Names are taken as words, so a word in a
+  string or comment can count. A layer or an inline `nest` prefix that the
+  router expression of Rust puts on the route counts when it is added, removed
+  or edited. `Public API removal: {method} {path}` means the previous version
+  had it and the current one does not. A changed method or path gives both
+  lines.
+- `Data model changed: {name} ({kind})` means the model is new or different, or
+  its struct, enum, class, interface or type declaration is not proven
+  unchanged. `Data model removed: {name} ({kind})` means it is gone.
+- Moved but equal code is no change. Equal routes count by number. Each line has
+  the same risk weight as before, also a removal.
+- Every route and model of the indexed file is still a reason, as before, when
+  the previous version is unknown, either version has syntax errors (also JSX
+  that the extractor grammar cannot read), the language has no comparison, or
+  the run is prospective.
+- Not seen: a change of a nested type, of a `nest` or mount prefix in another
+  file, and of the body of a layer applied to the whole router. Also not seen: a
+  layer or prefix added in another statement (`app.use`, `include_router`), a
+  function in an unchanged or unparsed file, code that a handler calls, and, for
+  a model that is read by a row mapper, an edit of the mapper that changes no
+  declaration.
+- `apiRoutes` and `dataModels` of a changed file still list what the index holds
+  for the file, changed or not.
+
 ### Path mode (code vs governance) — 0173 / 0202
 
 Default **`pathMode=code`**: process/governance temporal couplings (conductor /

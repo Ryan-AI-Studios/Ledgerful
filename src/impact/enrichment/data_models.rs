@@ -1,4 +1,4 @@
-use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
+use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, surface_changes};
 use crate::impact::packet::{DataModel, ImpactPacket};
 use miette::{IntoDiagnostic, Result};
 use tracing::debug;
@@ -11,6 +11,8 @@ impl EnrichmentProvider for DataModelProvider {
     }
 
     fn enrich(&self, context: &EnrichmentContext, packet: &mut ImpactPacket) -> Result<()> {
+        // Before the table check: a removed model has no row.
+        surface_changes::load(context, packet);
         if !context.storage.table_exists_and_has_data("data_models")? {
             debug!("Skipping data model enrichment: data_models table is empty or missing.");
             return Ok(());

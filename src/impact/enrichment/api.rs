@@ -1,4 +1,4 @@
-use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
+use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, surface_changes};
 use crate::impact::packet::{ApiRoute, ImpactPacket};
 use miette::{IntoDiagnostic, Result};
 use tracing::debug;
@@ -11,6 +11,8 @@ impl EnrichmentProvider for ApiProvider {
     }
 
     fn enrich(&self, context: &EnrichmentContext, packet: &mut ImpactPacket) -> Result<()> {
+        // Before the table check: a removed route has no row.
+        surface_changes::load(context, packet);
         if !context.storage.table_exists_and_has_data("api_routes")? {
             debug!("Skipping API enrichment: api_routes table is empty or missing.");
             return Ok(());
@@ -30,6 +32,14 @@ impl EnrichmentProvider for ApiProvider {
                      FROM api_routes WHERE handler_file_id = ?1"
                 )
                 .into_diagnostic()?;
+
+            // A compared file names its removed routes in the analysis.
+            let compared = packet
+                .change_basis
+                .surfaces
+                .as_ref()
+                .and_then(|files| files.get(&changed_file.path))
+                .is_some_and(|surfaces| surfaces.routes.is_some());
 
             let routes = stmt
                 .query_map([file_id], |row| {
@@ -63,7 +73,7 @@ impl EnrichmentProvider for ApiProvider {
                 let route = route.into_diagnostic()?;
 
                 // Add impact reasons for API changes
-                if changed_file.status == "Deleted" {
+                if changed_file.status == "Deleted" && !compared {
                     packet.risk_reasons.push(format!(
                         "Public API removal: {} {}",
                         route.method, route.path_pattern

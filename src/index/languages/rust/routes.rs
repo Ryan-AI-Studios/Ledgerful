@@ -149,15 +149,16 @@ fn collect_rust_routes(
         // Check previous siblings (standard for outer attributes in many rust grammars)
         let mut prev = node.prev_sibling();
         while let Some(p) = prev {
-            if p.kind() == "attribute_item"
-                && let Some(pending) = extract_decorator_route(
+            if p.kind() == "attribute_item" {
+                // The route can stand above other attributes.
+                if let Some(pending) = extract_decorator_route(
                     p.utf8_text(content.as_bytes()).unwrap_or(""),
                     &node,
                     content,
                     handler_info,
-                )
-            {
-                routes.push(pending);
+                ) {
+                    routes.push(pending);
+                }
             } else if p.kind() == "line_comment" || p.kind() == "block_comment" {
                 // skip
             } else {
@@ -355,6 +356,62 @@ fn builder_layer_is_secured(route_node: Node, content: &str) -> bool {
     false
 }
 
+/// The layers that the router expression puts on the route, and the prefix of
+/// a `nest` that holds the expression.
+fn router_calls(route_node: Node, content: &str) -> Vec<String> {
+    let text = |node: Node| node.utf8_text(content.as_bytes()).unwrap_or("");
+    let mut calls = Vec::new();
+    let mut current = route_node;
+    while let Some(parent) = current.parent() {
+        if matches!(
+            parent.kind(),
+            "let_declaration" | "function_item" | "source_file"
+        ) {
+            break;
+        }
+        if parent.kind() == "call_expression" {
+            let callee = call_callee_name(parent, content);
+            if matches!(callee.as_str(), "layer" | "route_layer")
+                && arrived_via_receiver(parent, current)
+                && let Some(arguments) = parent.child_by_field_name("arguments")
+            {
+                calls.push(format!("{callee}{}", text(arguments)));
+            }
+            if callee == "nest" && !arrived_via_receiver(parent, current) {
+                let mut cursor = current.walk();
+                if let Some(prefix) = current.named_children(&mut cursor).next() {
+                    calls.push(format!("nest {}", text(prefix)));
+                }
+            }
+        }
+        current = parent;
+    }
+    calls
+}
+
+/// All attributes of a function with a decorator route, also the ones that add
+/// middleware.
+fn attribute_texts(fn_node: Node, content: &str) -> Vec<String> {
+    let text = |node: Node| node.utf8_text(content.as_bytes()).unwrap_or("");
+    let mut attributes = Vec::new();
+    let mut cursor = fn_node.walk();
+    for child in fn_node.children(&mut cursor) {
+        if child.kind() == "attribute_item" {
+            attributes.push(text(child).to_string());
+        }
+    }
+    let mut previous = fn_node.prev_sibling();
+    while let Some(node) = previous {
+        match node.kind() {
+            "attribute_item" => attributes.push(text(node).to_string()),
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        previous = node.prev_sibling();
+    }
+    attributes
+}
+
 fn arrived_via_receiver(call: Node, child: Node) -> bool {
     call.child_by_field_name("function")
         .is_some_and(|func| func.id() == child.id())
@@ -461,6 +518,8 @@ fn extract_axum_route(
                             schema_refs: schemas,
                             owning_service: None,
                             consumers: None,
+                            arguments: vec![text.to_string()],
+                            router_calls: router_calls(*call_node, content),
                         },
                         builder: builder.clone(),
                     });
@@ -501,23 +560,18 @@ fn extract_decorator_route(
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
 ) -> Option<PendingRoute> {
     let text = attr_text.to_lowercase();
+    // `#[get("/x")]` or `#[actix_web::get("/x")]`; `#[trace]` is no route.
+    let (name, _) = text.split_once('(')?;
+    let name = name.trim_start_matches(['#', '[', ' ']);
+    // `#[doc = "see http::get(url)"]` holds a call in a string.
+    if name.contains('"') {
+        return None;
+    }
+    let name = name.rsplit("::").next().unwrap_or(name).trim();
+    // The first string is the path; `data` or `guard` can follow.
+    let path = attr_text.split('"').nth(1)?.to_string();
     for &method in HTTP_METHODS {
-        // Match #[get(...)] or #[actix_web::get(...)] or @get(...) etc.
-        if text.contains(&format!("[{}(", method))
-            || text.contains(&format!("::{}", method))
-            || text.contains(&format!("[{}", method))
-        // Some might not have ( if no path
-        {
-            let path = if let Some(start) = attr_text.find('(') {
-                if let Some(end) = attr_text.rfind(')') {
-                    attr_text[start + 1..end].trim_matches('"').to_string()
-                } else {
-                    "/unknown".to_string()
-                }
-            } else {
-                "/".to_string()
-            };
-
+        if name == method {
             let name_node = fn_node.child_by_field_name("name")?;
             let handler = name_node
                 .utf8_text(content.as_bytes())
@@ -563,6 +617,8 @@ fn extract_decorator_route(
                     schema_refs: schemas,
                     owning_service: None,
                     consumers: None,
+                    arguments: attribute_texts(*fn_node, content),
+                    router_calls: Vec::new(),
                 },
                 builder: enclosing_let_ident(*fn_node, content),
             });
@@ -591,6 +647,33 @@ mod routes_unwrap_tests {
         let mut routes = Vec::new();
         extract_axum_route(&call, source, &mut routes, &Default::default());
         assert!(routes.is_empty());
+    }
+
+    #[test]
+    fn a_route_attribute_is_found_above_other_attributes() {
+        let source = r#"
+            #[actix_web::get("/users")]
+            #[instrument(name = "get users")]
+            #[trace]
+            async fn list_users() {}
+
+            #[trace]
+            #[doc = "see reqwest::get(url)"]
+            fn helper() {}
+
+            #[rocket::post(
+                "/items/<id>", data = "<item>"
+            )]
+            fn add_item() {}
+        "#;
+        let routes = extract_routes(source, &[]).expect("extract");
+        let found: Vec<_> = routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path_pattern.as_str()))
+            .collect();
+        assert_eq!(found, [("POST", "/items/<id>"), ("GET", "/users")]);
+        assert_eq!(routes[0].handler_name, "add_item");
+        assert_eq!(routes[1].handler_name, "list_users");
     }
 
     #[test]
