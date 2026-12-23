@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use tempfile::tempdir;
 
-use crate::common::{git_add_and_commit, setup_git_repo};
+use crate::common::{git_add_and_commit, git_add_and_commit_if_dirty, setup_git_repo};
 
 fn spawn_verify(root: &Path, args: &[&str], path_prefix: Option<&Path>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ledgerful"));
@@ -7758,4 +7758,104 @@ fn cli_verify_jest_failure_keeps_the_exit_code_and_hints_at_a_missing_test() {
         !value.to_string().contains("hint: Jest found no test"),
         "{value}"
     );
+}
+
+/// An indexed Rust project at a branch `base`: `src/util.rs` has a test file,
+/// `src/other.rs` and `src/gone.rs` have no test.
+fn indexed_sources_repo() -> tempfile::TempDir {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_rust_manifest(root);
+    fs::create_dir_all(root.join("src/util")).unwrap();
+    fs::write(root.join(".gitignore"), ".ledgerful/\n").unwrap();
+    fs::write(root.join("src/lib.rs"), "mod other;\nmod util;\n").unwrap();
+    fs::write(root.join("src/util.rs"), "pub fn helper() {}\n").unwrap();
+    fs::write(
+        root.join("src/util/tests.rs"),
+        "#[test]\nfn checks_util() {}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/other.rs"), "pub fn caller() {}\n").unwrap();
+    fs::write(root.join("src/gone.rs"), "pub fn old() {}\n").unwrap();
+    git_add_and_commit(root, "init");
+    let out = spawn_verify(root, &["init"], None);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    // The later commits of these tests must not run the installed hooks.
+    for hook in ["pre-commit", "pre-push", "commit-msg", "post-commit"] {
+        let _ = fs::remove_file(root.join(".git/hooks").join(hook));
+    }
+    git_add_and_commit_if_dirty(root, "ledgerful init");
+    let branch = Command::new("git")
+        .args(["branch", "base"])
+        .current_dir(root)
+        .status()
+        .expect("git branch");
+    assert!(branch.success());
+    let out = spawn_verify(root, &["index", "--full"], None);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    tmp
+}
+
+const SOURCES_DRY_JSON: [&str; 5] = ["verify", "--scope", "fast", "--dry-run", "--json"];
+
+#[test]
+#[allow(non_snake_case)]
+fn cli_verify_names_changed_sources_without_a_known_test__slow() {
+    const LINE: &str = "Changed sources with no known test: src/other.rs.";
+    let tmp = indexed_sources_repo();
+    let root = tmp.path();
+    fs::write(root.join("src/util.rs"), "pub fn helper() { let _ = 1; }\n").unwrap();
+    fs::write(root.join("README.md"), "notes\n").unwrap();
+
+    let out = spawn_verify(root, &SOURCES_DRY_JSON, None);
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert!(value.get("changedSourcesWithoutTests").is_none(), "{value}");
+
+    fs::write(
+        root.join("src/other.rs"),
+        "pub fn caller() { let _ = 1; }\n",
+    )
+    .unwrap();
+    let out = spawn_verify(root, &SOURCES_DRY_JSON, None);
+    let value = parse_json(&out);
+    assert!(out.status.success(), "{value}");
+    assert_eq!(
+        value["changedSourcesWithoutTests"],
+        serde_json::json!(["src/other.rs"]),
+        "{value}"
+    );
+
+    let out = spawn_verify(root, &["verify", "--scope", "fast", "--dry-run"], None);
+    let stdout = stdout_text(&out);
+    assert!(out.status.success(), "{stdout} {}", stderr_text(&out));
+    assert!(stdout.contains(LINE), "{stdout}");
+    assert!(nonempty_lines(&stdout)[0].starts_with("scope:"), "{stdout}");
+
+    let shim = tempdir().unwrap();
+    write_cargo_shims(shim.path(), &shim.path().join("cargo-invocations.log"));
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], Some(shim.path()));
+    let stdout = stdout_text(&out);
+    assert!(stdout.contains(LINE), "{stdout} {}", stderr_text(&out));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn cli_verify_names_a_deleted_source_without_a_known_test__slow() {
+    let tmp = indexed_sources_repo();
+    let root = tmp.path();
+    fs::write(root.join("src/util.rs"), "pub fn helper() { let _ = 1; }\n").unwrap();
+    fs::remove_file(root.join("src/gone.rs")).unwrap();
+    let named = serde_json::json!(["src/gone.rs"]);
+
+    let value = parse_json(&spawn_verify(root, &SOURCES_DRY_JSON, None));
+    assert_eq!(value["changedSourcesWithoutTests"], named, "{value}");
+
+    git_add_and_commit(root, "change");
+    let mut args = SOURCES_DRY_JSON.to_vec();
+    args.extend(["--base-ref", "base"]);
+    let value = parse_json(&spawn_verify(root, &args, None));
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["changedSourcesWithoutTests"], named, "{value}");
 }

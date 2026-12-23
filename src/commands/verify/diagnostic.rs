@@ -51,6 +51,10 @@ pub struct VerifyDryRunJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dataset_keys: Option<usize>,
     pub steps: Vec<VerifyDryRunStepJson>,
+    /// Changed Rust sources for which the planned fast run knows no test.
+    /// Omitted when empty. schemaVersion stays 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_sources_without_tests: Vec<String>,
     /// Planned assurance. Absent on legacy dry-run payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_assurance: Option<ExecutionAssuranceJson>,
@@ -483,6 +487,7 @@ mod diagnostic_dto_tests {
                 timeout_secs: 60,
                 budget_source: None,
             }],
+            changed_sources_without_tests: Vec::new(),
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
@@ -525,6 +530,7 @@ mod diagnostic_dto_tests {
             matched_steps: None,
             dataset_keys: None,
             steps: vec![],
+            changed_sources_without_tests: Vec::new(),
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
@@ -580,6 +586,7 @@ mod diagnostic_dto_tests {
             matched_steps: None,
             dataset_keys: None,
             steps: vec![],
+            changed_sources_without_tests: Vec::new(),
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
@@ -618,6 +625,7 @@ mod diagnostic_dto_tests {
             matched_steps: None,
             dataset_keys: None,
             steps: vec![],
+            changed_sources_without_tests: Vec::new(),
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,

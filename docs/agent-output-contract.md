@@ -662,6 +662,7 @@ Failed step example with path enrichment (additive; **schemaVersion stays 1**):
 | `timestamp` | ISO 8601 | From the run report |
 | `txId` | string (omitted when null) | Bound pending transaction if any |
 | `changedTestsNotRun` | string[] (omitted when empty) | Changed Rust test files with tests that a fast run did not run: ignored, outside the nextest `default-filter`, or not readable |
+| `changedSourcesWithoutTests` | string[] (omitted when empty) | Changed Rust sources for which a fast run that chose tests knows no test: no link to a test and no test of its own that runs. The links are incomplete, so this does not say that no test covers them. Does not change `ok`. Also on dry-run payloads |
 | `baseRef` | string (omitted without `--base-ref`) | The ref given to `--base-ref`. Also on dry-run payloads |
 | `baseCommit` | string (omitted without `--base-ref`) | Full id of the merge base of that ref and `HEAD`. The run planned for everything that differs between it and the files on disk. Also on dry-run payloads |
 | `baseUsed` | boolean (omitted unless `false`) | `false` when `--base-ref` was given but `[[verify.steps]]` decided the plan. Also on dry-run payloads |
