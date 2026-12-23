@@ -198,7 +198,8 @@ pub fn is_rust_handler_attr(attr: &str) -> bool {
 
 /// Parse Rust source to extract a map of function name -> list of attribute paths.
 pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
-    use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+    use crate::index::query_cache;
+    use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
     let mut parser = Parser::new();
     let language = tree_sitter_rust::LANGUAGE;
@@ -212,19 +213,13 @@ pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
     };
 
     // Query for function_item nodes and their preceding attributes
-    let query_str = r#"
-        (function_item
-          name: (identifier) @func_name)
-        (attribute_item) @attr
-    "#;
-
-    let query = match Query::new(&language.into(), query_str) {
+    let query = match query_cache::get(&query_cache::RUST_ATTRIBUTES) {
         Ok(q) => q,
         Err(_) => return HashMap::new(),
     };
 
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     let mut attr_map: HashMap<String, Vec<String>> = HashMap::new();
 
