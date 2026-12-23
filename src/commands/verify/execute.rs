@@ -1622,8 +1622,12 @@ const PATH_RULES_NOT_APPLIED: &str =
 /// Where the changed files of a full plan come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FullPlanChange {
-    /// The saved report as it is: it describes this change, or nothing changed.
+    /// The saved report as it is, if there is one: it describes this change, or
+    /// nothing changed since its commit. `scan --impact --base-ref` leaves such
+    /// a report of a branch.
     Saved,
+    /// Nothing changed, and the report of another commit is not used.
+    Clean,
     /// The live change replaced a missing report or one of another change.
     Live,
     /// The changed files could not be listed. No report is used.
@@ -1652,6 +1656,13 @@ fn use_live_change_for_full_plan(
         }
     };
     if live.changes.is_empty() {
+        let other_commit = packet
+            .as_ref()
+            .is_some_and(|saved| saved.head_hash.is_some() && saved.head_hash != live.head_hash);
+        if other_commit {
+            *packet = None;
+            return FullPlanChange::Clean;
+        }
         return FullPlanChange::Saved;
     }
     let same_change = packet.as_ref().is_some_and(|saved| {

@@ -7,7 +7,7 @@ their safe combinations.
 
 - `ledgerful verify --scope full` runs the configured full tier: `cargo fmt`, `cargo clippy`, `cargo nextest run --workspace --all-features --profile ci` when that profile exists, doctests, and `--profile slow` when that profile exists. On a Python-only project (see Python projects below) the full plan is the two whitespace checks plus `python -m pytest` when the project has a test-named file. On a Go-only project (see Go projects below) the full plan is the two whitespace checks plus `go test ./...` when the project holds a counted `.go` file. The configured full tier is not population completeness and does not establish affected-test coverage. `results-recorded` means command results were recorded. CI is split jobs
 (fmt, clippy, `test`, `test-slow`), not one `verify` invocation.
-- The full plan applies the `[[overrides]]` of `rules.toml` to the changed files of the work tree, with or without a saved impact report. On a clean tree the saved report is used. If the changed files cannot be listed, the output says that path rules were not applied.
+- The full plan applies the `[[overrides]]` of `rules.toml` to the changed files of the work tree, with or without a saved impact report. On a clean tree a saved report counts only when it was made at the commit that is checked out (`ledgerful scan --impact --base-ref <ref>` leaves such a report of a branch). If the changed files cannot be listed and there are `[[overrides]]`, the output says that path rules were not applied.
 - `ledgerful verify --scope fast` is the **local convenience gate**. The pre-push
 hook uses this scope.
 

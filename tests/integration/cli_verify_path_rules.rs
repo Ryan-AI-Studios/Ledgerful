@@ -146,7 +146,7 @@ fn cli_verify_path_rules_ignore_a_report_of_an_older_change__slow() {
 
 #[test]
 #[allow(non_snake_case)]
-fn cli_verify_path_rules_clean_tree_keeps_the_saved_report__slow() {
+fn cli_verify_path_rules_clean_tree_uses_a_report_of_its_commit_only__slow() {
     let (_tmp, root) = repo();
     let without = verify_json(&root, &FULL_DRY_JSON);
     assert!(
@@ -159,9 +159,20 @@ fn cli_verify_path_rules_clean_tree_keeps_the_saved_report__slow() {
 
     write(&root, "api/a.py", "A = 2\n");
     save_report(&root);
-    write(&root, "api/a.py", "A = 1\n");
-    let with = verify_json(&root, &FULL_DRY_JSON);
-    assert_eq!(commands(&with), [API], "{with}");
+    git_add_and_commit_no_verify(&root, "api");
+    let old = verify_json(&root, &FULL_DRY_JSON);
+    assert_eq!(commands(&old), commands(&without), "{old}");
+    assert!(!health_wants_python(&root));
+
+    // The report of a branch describes the commit that is checked out.
+    let scan = ledgerful(&root, &["scan", "--impact", "--base-ref", "HEAD~1"]);
+    assert!(
+        scan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let branch = verify_json(&root, &FULL_DRY_JSON);
+    assert_eq!(commands(&branch), [API], "{branch}");
     assert!(health_wants_python(&root));
 }
 
