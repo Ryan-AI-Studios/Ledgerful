@@ -77,21 +77,22 @@ impl EnrichmentProvider for EnvironmentProvider {
                 }
 
                 if !declared_names.contains(&var_name) {
-                    if previous_names
+                    let is_new = previous_names
                         .as_ref()
-                        .is_some_and(|names| !names.contains(&var_name))
-                    {
-                        packet.change_basis.new_env_vars.insert(var_name.clone());
-                    }
-                    packet.env_var_deps.push(EnvVarDep {
-                        var_name: var_name.clone(),
+                        .is_some_and(|names| !names.contains(&var_name));
+                    let dep = EnvVarDep {
+                        var_name,
                         declared: false,
                         evidence: format!(
                             "Referenced as {} in {} but not declared in any env config",
                             reference_kind,
                             change.path.display()
                         ),
-                    });
+                    };
+                    if is_new {
+                        packet.change_basis.new_env_vars.insert(dep.clone());
+                    }
+                    packet.env_var_deps.push(dep);
                 }
             }
         }
@@ -221,7 +222,13 @@ mod tests {
             "fn a() { std::env::var(\"OLD_VAR\").ok(); }\n",
         )
         .unwrap();
-        git(&["add", "lib.rs"]);
+        // Another changed file that has always used the variable new in lib.rs.
+        std::fs::write(
+            dir.path().join("other.rs"),
+            "fn b() { std::env::var(\"NEW_VAR\").ok(); }\n",
+        )
+        .unwrap();
+        git(&["add", "lib.rs", "other.rs"]);
         git(&["commit", "-m", "base", "--no-gpg-sign"]);
 
         let mut conn = Connection::open_in_memory().unwrap();
@@ -233,7 +240,18 @@ mod tests {
         )
         .unwrap();
         let file_id = conn.last_insert_rowid();
-        for name in ["OLD_VAR", "NEW_VAR"] {
+        conn.execute(
+            "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
+             VALUES ('other.rs', 'Rust', 'hash', 1, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let other_id = conn.last_insert_rowid();
+        for (file_id, name) in [
+            (file_id, "OLD_VAR"),
+            (file_id, "NEW_VAR"),
+            (other_id, "NEW_VAR"),
+        ] {
             conn.execute(
                 "INSERT INTO env_references (file_id, var_name, reference_kind, last_indexed_at)
                  VALUES (?1, ?2, 'READ', '2026-01-01T00:00:00Z')",
@@ -247,7 +265,10 @@ mod tests {
         let context = EnrichmentContext {
             storage: &storage,
             config: &config,
-            file_id_map: HashMap::from([(PathBuf::from("lib.rs"), file_id)]),
+            file_id_map: HashMap::from([
+                (PathBuf::from("lib.rs"), file_id),
+                (PathBuf::from("other.rs"), other_id),
+            ]),
             project_root: dir.path().to_path_buf(),
             warnings: Arc::new(Mutex::new(Vec::new())),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
@@ -256,11 +277,13 @@ mod tests {
             overall_deadline: None,
         };
         let mut packet = ImpactPacket {
-            changes: vec![ChangedFile {
-                path: PathBuf::from("lib.rs"),
-                status: "Modified".to_string(),
-                ..ChangedFile::default()
-            }],
+            changes: ["lib.rs", "other.rs"]
+                .map(|path| ChangedFile {
+                    path: PathBuf::from(path),
+                    status: "Modified".to_string(),
+                    ..ChangedFile::default()
+                })
+                .to_vec(),
             ..Default::default()
         };
 
@@ -269,16 +292,16 @@ mod tests {
             .analyze(&packet, &Default::default(), &config)
             .unwrap();
 
-        assert!(
-            impact
-                .reasons
-                .contains(&"New environment variable dependency: NEW_VAR".to_string())
+        let mut reasons = impact.reasons.clone();
+        reasons.sort();
+        assert_eq!(
+            reasons,
+            [
+                "New environment variable dependency: NEW_VAR",
+                "Undeclared environment variable in a changed file: NEW_VAR",
+                "Undeclared environment variable in a changed file: OLD_VAR",
+            ]
         );
-        assert!(
-            impact.reasons.contains(
-                &"Undeclared environment variable in a changed file: OLD_VAR".to_string()
-            )
-        );
-        assert_eq!(impact.weight, 30);
+        assert_eq!(impact.weight, 45);
     }
 }

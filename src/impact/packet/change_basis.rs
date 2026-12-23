@@ -2,6 +2,7 @@
 //! Lives for one run only: never serialized.
 
 use super::{ChangedFile, ImpactPacket};
+use crate::index::env_schema::EnvVarDep;
 use crate::index::symbols::Symbol;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -12,8 +13,9 @@ pub struct ChangeBasis {
     pub base_commit: Option<String>,
     /// Keyed by `ChangedFile::path`. `None` until loaded.
     pub files: Option<BTreeMap<PathBuf, FileBasis>>,
-    /// Variables that a changed file is proven not to have referred to before.
-    pub new_env_vars: BTreeSet<String>,
+    /// The entries of `env_var_deps` whose file is proven not to have referred to
+    /// the variable before. Another changed file may have.
+    pub new_env_vars: BTreeSet<EnvVarDep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
