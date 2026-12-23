@@ -1,4 +1,5 @@
-use crate::impact::packet::ImpactPacket;
+use crate::impact::enrichment::blast::{Seed, resolve_seeds};
+use crate::impact::packet::{ImpactPacket, primary_changes};
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use crate::state::storage::packets::{PREDICTOR_SNAPSHOT_HISTORY_CAP, PacketHistory};
@@ -8,10 +9,11 @@ use crate::verify::predict::{
 };
 use crate::verify::semantic_predictor;
 use miette::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use rusqlite::Connection;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use std::path::{Path, PathBuf};
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Optional verify-prediction embed budget (0285). Must not be 6s — TCP-open
 /// HTTP-dead would hang `embed_long_text` on a down backend.
@@ -82,14 +84,9 @@ impl OutcomePredictor {
             return Ok(PredictionResult::default());
         };
 
-        let call_data = match &ctx.storage {
-            Some(storage) => Self::fetch_structural_call_data(&packet, storage, &mut ctx.warnings),
-            None => StructuralCallData::default(),
-        };
-
-        let test_mapping_data = match &ctx.storage {
-            Some(storage) => Self::fetch_test_mapping_data(&packet, storage, &mut ctx.warnings),
-            None => TestMappingData::default(),
+        let (call_data, test_mapping_data) = match &ctx.storage {
+            Some(storage) => Self::fetch_index_data(&packet, storage, &mut ctx.warnings),
+            None => Default::default(),
         };
 
         let mut prediction = Predictor::predict_with_test_mappings(
@@ -267,155 +264,173 @@ impl OutcomePredictor {
         }
     }
 
-    fn fetch_structural_call_data(
+    /// Callers and covering tests of the changed symbols. Both start from the
+    /// index rows of those symbols: many symbols share a name like `new`.
+    fn fetch_index_data(
         packet: &ImpactPacket,
         storage: &StorageManager,
-        _warnings: &mut Vec<String>,
-    ) -> StructuralCallData {
-        use rusqlite::OptionalExtension;
-
-        let conn = storage.get_connection();
-
-        // Check if structural_edges table exists and has data
-        let has_edges: Option<i64> = match conn
-            .query_row("SELECT count(*) FROM structural_edges LIMIT 1", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .optional()
-        {
-            Ok(Some(count)) if count > 0 => Some(count),
-            Ok(_) => None, // Table exists but is empty
-            Err(_) => {
-                // Table doesn't exist — graceful degradation
-                return StructuralCallData::default();
-            }
-        };
-
-        if has_edges.is_none() {
-            return StructuralCallData::default();
-        }
-
-        // Collect changed symbol names
-        let changed_symbols: Vec<String> = packet
+        warnings: &mut Vec<String>,
+    ) -> (StructuralCallData, TestMappingData) {
+        let names: BTreeSet<&str> = packet
             .changes
             .iter()
             .filter_map(|f| f.symbols.as_ref())
-            .flat_map(|symbols| symbols.iter().map(|s| s.name.clone()))
+            .flat_map(|symbols| symbols.iter().map(|s| s.name.as_str()))
             .collect();
-
-        if changed_symbols.is_empty() {
-            return StructuralCallData::default();
+        if names.is_empty() {
+            return Default::default();
         }
 
-        let mut callers = Vec::new();
+        // A missing or empty table has nothing to predict from.
+        let conn = storage.get_connection();
+        let has_rows = |sql: &str| conn.query_row(sql, [], |_| Ok(())).is_ok();
+        let has_edges = has_rows("SELECT 1 FROM structural_edges LIMIT 1");
+        let has_mappings = has_rows("SELECT 1 FROM test_mapping LIMIT 1");
+        if !has_edges && !has_mappings {
+            return Default::default();
+        }
 
-        for callee_name in &changed_symbols {
-            // Resolved edges
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT pf_caller.file_path, ps_caller.symbol_name
+        let mut degraded = |what: &str, err: String| {
+            let warning = format!("{what} prediction degraded: {err}");
+            warn!("{warning}");
+            warnings.push(warning);
+        };
+
+        let seeds = match resolve_seeds(packet, conn) {
+            Ok(seeds) => seeds,
+            Err(err) => {
+                degraded("Index-based", err.to_string());
+                return Default::default();
+            }
+        };
+
+        let mut call_data = StructuralCallData::default();
+        if has_edges {
+            match Self::fetch_structural_call_data(conn, &names, &seeds) {
+                Ok(data) => call_data = data,
+                Err(err) => degraded("Call graph", err.to_string()),
+            }
+        }
+
+        let mut test_mapping_data = TestMappingData::default();
+        if has_mappings {
+            match Self::fetch_test_mapping_data(conn, &seeds) {
+                Ok(data) => test_mapping_data = data,
+                Err(err) => degraded("Test mapping", err.to_string()),
+            }
+        }
+
+        // Nothing in the index can call a symbol of a new file yet.
+        let known_before = primary_changes(&packet.changes).iter().any(|file| {
+            file.status != "Added" && file.symbols.as_ref().is_some_and(|s| !s.is_empty())
+        });
+        if seeds.is_empty() && known_before {
+            let warning =
+                "Index-based prediction is incomplete: no changed symbol is bound to the index"
+                    .to_string();
+            warn!("{warning}");
+            warnings.push(warning);
+        }
+        (call_data, test_mapping_data)
+    }
+
+    fn fetch_structural_call_data(
+        conn: &Connection,
+        names: &BTreeSet<&str>,
+        seeds: &[Seed],
+    ) -> rusqlite::Result<StructuralCallData> {
+        fn caller(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
+            Ok((row.get(0)?, row.get(1)?))
+        }
+
+        let mut resolved = conn.prepare(
+            "SELECT pf_caller.file_path, ps_caller.symbol_name
              FROM structural_edges se
              JOIN project_symbols ps_caller ON se.caller_symbol_id = ps_caller.id
              JOIN project_files pf_caller ON se.caller_file_id = pf_caller.id
-             JOIN project_symbols ps_callee ON se.callee_symbol_id = ps_callee.id
-             WHERE ps_callee.symbol_name = ?1
-             AND se.callee_symbol_id IS NOT NULL",
-            ) && let Ok(rows) = stmt.query_map([callee_name], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    callers.push((PathBuf::from(row.0), row.1, callee_name.clone()));
-                }
-            }
-
-            // Unresolved edges
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT pf_caller.file_path, ps_caller.symbol_name
+             WHERE se.callee_symbol_id = ?1",
+        )?;
+        let mut name_only = conn.prepare(
+            "SELECT pf_caller.file_path, ps_caller.symbol_name
              FROM structural_edges se
              JOIN project_symbols ps_caller ON se.caller_symbol_id = ps_caller.id
              JOIN project_files pf_caller ON se.caller_file_id = pf_caller.id
              WHERE se.unresolved_callee = ?1",
-            ) && let Ok(rows) = stmt.query_map([callee_name], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    // Deduplicate with resolved edges
-                    let already_exists = callers.iter().any(|(path, sym, callee)| {
-                        path == row.0.as_str() && sym == &row.1 && callee == callee_name
-                    });
-                    if !already_exists {
-                        callers.push((PathBuf::from(&row.0), row.1, callee_name.clone()));
-                    }
-                }
+        )?;
+        let mut holders = conn.prepare("SELECT id FROM project_symbols WHERE symbol_name = ?1")?;
+
+        let mut callers = Vec::new();
+        let mut seen: HashSet<(String, String, String)> = HashSet::new();
+        for seed in seeds {
+            for row in resolved.query_map([seed.symbol_id], caller)?.flatten() {
+                seen.insert((row.0.clone(), row.1.clone(), seed.name.clone()));
+                callers.push((PathBuf::from(row.0), row.1, seed.name.clone()));
             }
         }
 
-        if callers.is_empty() {
-            return StructuralCallData::default();
+        // A call without a target has only a name. Use it only when every symbol
+        // with that name is a changed one, or the index has none. The rest is
+        // only logged: it is there in almost every change.
+        let changed_ids: HashSet<i64> = seeds.iter().map(|seed| seed.symbol_id).collect();
+        let mut shared = Vec::new();
+        for &name in names {
+            let rows: Vec<(String, String)> =
+                name_only.query_map([name], caller)?.flatten().collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let ids = holders
+                .query_map([name], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let usable = ids.iter().all(|id| changed_ids.contains(id));
+            let mut left_out = false;
+            for (path, symbol) in rows {
+                let key = (path.clone(), symbol.clone(), name.to_string());
+                if usable {
+                    if seen.insert(key) {
+                        callers.push((PathBuf::from(path), symbol, name.to_string()));
+                    }
+                } else if !seen.contains(&key) {
+                    left_out = true;
+                }
+            }
+            if left_out {
+                shared.push(name.to_string());
+            }
         }
 
-        StructuralCallData { callers }
+        if !shared.is_empty() {
+            debug!(
+                "calls known only by name not used, the name can also mean an unchanged symbol: {}",
+                shared.join(", ")
+            );
+        }
+        Ok(StructuralCallData { callers })
     }
 
     fn fetch_test_mapping_data(
-        packet: &ImpactPacket,
-        storage: &StorageManager,
-        _warnings: &mut Vec<String>,
-    ) -> TestMappingData {
-        use rusqlite::OptionalExtension;
-
-        let conn = storage.get_connection();
-
-        // Gracefully skip if test_mapping table doesn't exist or is empty
-        let has_mappings: Option<i64> = match conn
-            .query_row("SELECT count(*) FROM test_mapping LIMIT 1", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .optional()
-        {
-            Ok(Some(count)) if count > 0 => Some(count),
-            Ok(_) => None,                               // Table exists but is empty
-            Err(_) => return TestMappingData::default(), // Table doesn't exist
-        };
-
-        if has_mappings.is_none() {
-            return TestMappingData::default();
-        }
-
-        // Collect changed symbol names
-        let changed_symbols: Vec<String> = packet
-            .changes
-            .iter()
-            .filter_map(|f| f.symbols.as_ref())
-            .flat_map(|symbols| symbols.iter().map(|s| s.name.clone()))
-            .collect();
-
-        if changed_symbols.is_empty() {
-            return TestMappingData::default();
-        }
-
-        // For each changed symbol, find test files that cover it
-        let mut mappings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
-        for symbol_name in &changed_symbols {
-            // Query test_mapping joined with project_symbols and project_files
-            // to find test files that cover this symbol
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT DISTINCT pf_test.file_path, ps_test.symbol_name
+        conn: &Connection,
+        seeds: &[Seed],
+    ) -> rusqlite::Result<TestMappingData> {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT pf_test.file_path, ps_test.symbol_name
              FROM test_mapping tm
              JOIN project_symbols ps_test ON tm.test_symbol_id = ps_test.id
              JOIN project_files pf_test ON tm.test_file_id = pf_test.id
-             JOIN project_symbols ps_tested ON tm.tested_symbol_id = ps_tested.id
-             WHERE ps_tested.symbol_name = ?1",
-            ) && let Ok(rows) = stmt.query_map([symbol_name], |row| {
+             WHERE tm.tested_symbol_id = ?1",
+        )?;
+
+        let mut mappings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for seed in seeds {
+            let rows = stmt.query_map([seed.symbol_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    mappings.entry(row.0).or_default().insert(row.1);
-                }
+            })?;
+            for row in rows.flatten() {
+                mappings.entry(row.0).or_default().insert(row.1);
             }
         }
 
-        TestMappingData { mappings }
+        Ok(TestMappingData { mappings })
     }
 }
 
@@ -424,6 +439,7 @@ mod tests {
     use super::*;
     use crate::config::model::Config;
     use crate::impact::packet::{ChangedFile, TemporalCoupling};
+    use crate::index::symbols::{Symbol, SymbolKind};
     use crate::state::storage::connection::in_memory_storage;
     use std::path::PathBuf;
 
@@ -465,6 +481,157 @@ mod tests {
 
     fn is_truncate_warning(warning: &str) -> bool {
         warning.contains("packet history truncated")
+    }
+
+    fn add_symbol(conn: &Connection, path: &str, name: &str, qualified_name: &str) -> i64 {
+        conn.execute(
+            "INSERT OR IGNORE INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
+             VALUES (?1, 'Rust', 'h', 1, '2026-01-01T00:00:00Z')",
+            [path],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, last_indexed_at)
+             SELECT id, ?2, ?3, 'Function', '2026-01-01T00:00:00Z'
+             FROM project_files WHERE file_path = ?1",
+            [path, qualified_name, name],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn add_call(conn: &Connection, caller: i64, callee: i64) {
+        conn.execute(
+            "INSERT INTO structural_edges
+             (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id)
+             SELECT a.id, a.file_id, b.id, b.file_id
+             FROM project_symbols a, project_symbols b WHERE a.id = ?1 AND b.id = ?2",
+            [caller, callee],
+        )
+        .unwrap();
+    }
+
+    fn add_name_only_call(conn: &Connection, caller: i64, name: &str) {
+        conn.execute(
+            "INSERT INTO structural_edges
+             (caller_symbol_id, caller_file_id, unresolved_callee, resolution_status)
+             SELECT id, file_id, ?2, 'AMBIGUOUS' FROM project_symbols WHERE id = ?1",
+            rusqlite::params![caller, name],
+        )
+        .unwrap();
+    }
+
+    fn add_test_of(conn: &Connection, test: i64, tested: i64) {
+        conn.execute(
+            "INSERT INTO test_mapping
+             (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id, last_indexed_at)
+             SELECT a.id, a.file_id, b.id, b.file_id, '2026-01-01T00:00:00Z'
+             FROM project_symbols a, project_symbols b WHERE a.id = ?1 AND b.id = ?2",
+            [test, tested],
+        )
+        .unwrap();
+    }
+
+    fn packet_with_symbol(name: &str, qualified_name: Option<&str>) -> ImpactPacket {
+        let mut packet = packet_with_change();
+        packet.changes[0].symbols = Some(vec![Symbol {
+            name: name.into(),
+            kind: SymbolKind::Function,
+            is_public: true,
+            cognitive_complexity: None,
+            cyclomatic_complexity: None,
+            line_start: None,
+            line_end: None,
+            qualified_name: qualified_name.map(str::to_string),
+            byte_start: None,
+            byte_end: None,
+            entrypoint_kind: None,
+            metadata: BTreeMap::new(),
+        }]);
+        packet
+    }
+
+    /// Caller files, test files and warnings.
+    fn index_data(
+        storage: &StorageManager,
+        packet: &ImpactPacket,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let (calls, tests) = OutcomePredictor::fetch_index_data(packet, storage, &mut warnings);
+        let callers = calls
+            .callers
+            .iter()
+            .map(|(path, _, _)| path.to_string_lossy().into_owned())
+            .collect();
+        (callers, tests.mappings.into_keys().collect(), warnings)
+    }
+
+    /// `src/a.rs` and `src/other.rs` each have the symbol, a caller and a test.
+    fn same_name_twice(name: &str, qualified_name: &str) -> StorageManager {
+        let storage = in_memory_storage();
+        let conn = storage.get_connection();
+        for (path, caller, test) in [
+            ("src/a.rs", "src/use_a.rs", "tests/a.rs"),
+            ("src/other.rs", "src/use_other.rs", "tests/other.rs"),
+        ] {
+            let symbol = add_symbol(conn, path, name, qualified_name);
+            add_call(conn, add_symbol(conn, caller, "run", "run"), symbol);
+            add_test_of(conn, add_symbol(conn, test, "check", "check"), symbol);
+        }
+        storage
+    }
+
+    #[test]
+    fn shared_method_name_brings_only_the_changed_files_callers_and_tests() {
+        let storage = same_name_twice("new", "DirGuard.new");
+        let packet = packet_with_symbol("new", Some("DirGuard.new"));
+        let (callers, tests, warnings) = index_data(&storage, &packet);
+        assert_eq!(callers, ["src/use_a.rs"]);
+        assert_eq!(tests, ["tests/a.rs"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn shared_free_function_name_drops_name_only_calls() {
+        let storage = same_name_twice("text", "text");
+        let conn = storage.get_connection();
+        let third = add_symbol(conn, "src/third.rs", "run", "run");
+        add_name_only_call(conn, third, "text");
+
+        let (callers, tests, warnings) = index_data(&storage, &packet_with_symbol("text", None));
+        assert_eq!(callers, ["src/use_a.rs"]);
+        assert_eq!(tests, ["tests/a.rs"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn name_only_call_is_used_when_the_name_has_no_other_meaning() {
+        let storage = in_memory_storage();
+        let conn = storage.get_connection();
+        let user = add_symbol(conn, "src/user.rs", "run", "run");
+        add_name_only_call(conn, user, "text");
+
+        // The index has no `text` yet.
+        let packet = packet_with_symbol("text", None);
+        let (callers, _, warnings) = index_data(&storage, &packet);
+        assert_eq!(callers, ["src/user.rs"]);
+        assert!(
+            warnings.iter().any(|w| w.contains("no changed symbol")),
+            "{warnings:?}"
+        );
+
+        // A new file is not in the index yet; that is no gap.
+        let mut added = packet.clone();
+        added.changes[0].status = "Added".into();
+        // Staged, then edited again: the path is there twice.
+        added.changes.push(packet.changes[0].clone());
+        assert!(index_data(&storage, &added).2.is_empty());
+
+        // The only `text` is the changed one.
+        add_symbol(conn, "src/a.rs", "text", "text");
+        let (callers, _, warnings) = index_data(&storage, &packet);
+        assert_eq!(callers, ["src/user.rs"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
