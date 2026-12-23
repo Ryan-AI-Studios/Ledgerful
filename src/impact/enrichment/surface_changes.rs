@@ -12,7 +12,7 @@ use crate::index::routes::ExtractedRoute;
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::read_to_string_with_encoding;
 use rusqlite::Connection;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Fill `packet.change_basis.surfaces`. Does nothing when already filled.
@@ -49,6 +49,9 @@ fn compare(
         return surfaces;
     };
     let primaries = primary_changes(&packet.changes);
+    // Once per run: a file can register hundreds of routes.
+    let handlers = SymbolNames::new(packet, &primaries, is_handler_kind);
+    let declarations = SymbolNames::new(packet, &primaries, is_declaration_kind);
     for &change in &primaries {
         let Some(basis) = files.get(&change.path) else {
             continue;
@@ -92,8 +95,8 @@ fn compare(
             .ok()
             .zip(languages::extract_routes(new_path, &current, &[]).ok())
             .map(|(before, after)| {
-                route_changes(&before, &after, |name| {
-                    symbol_changed(packet, &primaries, change, name, is_handler_kind)
+                route_changes(&before, &after, |route| {
+                    handler_changed(&handlers, &change.path, route)
                 })
             });
         let models = languages::extract_data_models(old_path, previous, &[])
@@ -114,15 +117,7 @@ fn compare(
                     if !equal {
                         *unmatched.entry(model.model_name.as_str()).or_default() += 1;
                     }
-                    if !equal
-                        || symbol_changed(
-                            packet,
-                            &primaries,
-                            change,
-                            &model.model_name,
-                            is_declaration_kind,
-                        )
-                    {
+                    if !equal || declarations.changed(&change.path, &model.model_name) {
                         changes.push(ModelChange {
                             name: model.model_name.clone(),
                             kind: kind(new_path, model),
@@ -190,38 +185,92 @@ fn is_declaration_kind(file: &ChangedFile, sym: &Symbol) -> bool {
     }
 }
 
-/// Whether a symbol called `name` is not proven unchanged: one of `file`, or
-/// when it has none, one of another changed file.
-fn symbol_changed(
-    packet: &ImpactPacket,
-    primaries: &[&ChangedFile],
-    file: &ChangedFile,
-    name: &str,
-    wanted: fn(&ChangedFile, &Symbol) -> bool,
-) -> bool {
-    let changed = |owner: &ChangedFile, sym: &Symbol| {
-        packet.symbol_change(owner, sym) != Some(SymbolChange::Unchanged)
-    };
-    let mut found_here = false;
-    for sym in file.symbols.iter().flatten() {
-        if sym.name == name && wanted(file, sym) {
-            if changed(file, sym) {
-                return true;
+/// The symbols of one kind in the changed files, by name, with whether one of
+/// that name is not proven unchanged.
+struct SymbolNames<'a> {
+    files: HashMap<&'a Path, HashMap<&'a str, bool>>,
+    changed_anywhere: HashSet<&'a str>,
+}
+
+impl<'a> SymbolNames<'a> {
+    fn new(
+        packet: &ImpactPacket,
+        primaries: &[&'a ChangedFile],
+        wanted: fn(&ChangedFile, &Symbol) -> bool,
+    ) -> Self {
+        let mut files: HashMap<&'a Path, HashMap<&'a str, bool>> = HashMap::new();
+        let mut changed_anywhere = HashSet::new();
+        for &file in primaries {
+            for sym in file.symbols.iter().flatten() {
+                if !wanted(file, sym) {
+                    continue;
+                }
+                let changed = packet.symbol_change(file, sym) != Some(SymbolChange::Unchanged);
+                *files
+                    .entry(file.path.as_path())
+                    .or_default()
+                    .entry(sym.name.as_str())
+                    .or_default() |= changed;
+                if changed {
+                    changed_anywhere.insert(sym.name.as_str());
+                }
             }
-            found_here = true;
+        }
+        Self {
+            files,
+            changed_anywhere,
         }
     }
-    !found_here
-        && primaries
+
+    /// `None` when `file` has no symbol of that name.
+    fn in_file(&self, file: &Path, name: &str) -> Option<bool> {
+        self.files.get(file)?.get(name).copied()
+    }
+
+    /// The symbol of `file` decides; without one, any other changed file does.
+    fn changed(&self, file: &Path, name: &str) -> bool {
+        self.in_file(file, name)
+            .unwrap_or_else(|| self.changed_anywhere.contains(name))
+    }
+}
+
+/// Whether the handler, or a function that the registration names, changed.
+fn handler_changed(handlers: &SymbolNames, file: &Path, route: &ExtractedRoute) -> bool {
+    handlers.changed(file, &route.handler_name)
+        || route
+            .arguments
             .iter()
-            .filter(|other| other.path != file.path)
-            .any(|other| {
-                other
-                    .symbols
-                    .iter()
-                    .flatten()
-                    .any(|sym| sym.name == name && wanted(other, sym) && changed(other, sym))
+            .flat_map(|argument| identifiers(argument))
+            .any(|(name, routing_call)| {
+                if routing_call {
+                    // `get(..)` is the router's, unless this file has its own.
+                    handlers.in_file(file, name) == Some(true)
+                } else {
+                    handlers.changed(file, name)
+                }
             })
+}
+
+const ROUTING_METHODS: &[&str] = &[
+    "get", "post", "put", "delete", "patch", "head", "options", "trace", "any", "route",
+];
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Every identifier of `text`, also inside strings and comments: one too many
+/// is better than one too few. The flag marks the call of a routing method.
+fn identifiers(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let tail = &rest[rest.find(is_word)?..];
+        let end = tail.find(|c| !is_word(c)).unwrap_or(tail.len());
+        let (name, after) = tail.split_at(end);
+        rest = after;
+        let routing_call = after.starts_with('(') && ROUTING_METHODS.contains(&name);
+        Some((name, routing_call))
+    })
 }
 
 /// Pair equal items by number: whether each item of `after` has an equal one
@@ -245,16 +294,19 @@ fn model_shape(model: &ExtractedModel) -> String {
     )
 }
 
+/// Without the indentation, which moved code can change.
+fn code_lines(parts: &[String]) -> Vec<&str> {
+    parts
+        .iter()
+        .flat_map(|part| part.lines())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
 /// What makes two routes the same. Not the evidence: it keeps the indentation
 /// of inline handlers.
 fn route_shape(route: &ExtractedRoute) -> String {
-    let arguments: Vec<&str> = route
-        .arguments
-        .iter()
-        .flat_map(|argument| argument.lines())
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
     format!(
         "{:?}",
         (
@@ -267,33 +319,16 @@ fn route_shape(route: &ExtractedRoute) -> String {
             route.is_dynamic,
             &route.auth_requirements,
             &route.schema_refs,
-            arguments,
+            code_lines(&route.arguments),
+            code_lines(&route.router_calls),
         )
     )
-}
-
-/// The handler of the route, and every argument that is only a name, so that
-/// the handler behind a middleware counts too.
-fn handler_names(route: &ExtractedRoute) -> impl Iterator<Item = &str> {
-    let named = route
-        .arguments
-        .iter()
-        .map(|argument| argument.trim())
-        .filter(|argument| {
-            argument
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
-        })
-        .filter_map(|argument| argument.rsplit(['.', ':']).next());
-    std::iter::once(route.handler_name.as_str())
-        .chain(named)
-        .filter(|name| !name.is_empty())
 }
 
 fn route_changes(
     before: &[ExtractedRoute],
     after: &[ExtractedRoute],
-    handler_changed: impl Fn(&str) -> bool,
+    handler_changed: impl Fn(&ExtractedRoute) -> bool,
 ) -> Vec<RouteChange> {
     let (equal, left) = pair(before, after, route_shape);
     let mut unmatched: HashMap<(&str, &str), usize> = HashMap::new();
@@ -304,7 +339,7 @@ fn route_changes(
                 .entry((&route.method, &route.path_pattern))
                 .or_default() += 1;
         }
-        if !equal || handler_names(route).any(&handler_changed) {
+        if !equal || handler_changed(route) {
             changes.push(RouteChange {
                 method: route.method.clone(),
                 path_pattern: route.path_pattern.clone(),

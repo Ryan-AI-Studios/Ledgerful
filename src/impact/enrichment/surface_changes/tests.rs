@@ -454,3 +454,155 @@ fn a_model_of_a_generated_directory_keeps_its_weight() {
     assert_eq!(run.reasons(), ["Data model changed: Team (GENERATED)"]);
     assert_eq!(run.impact.weight, 20);
 }
+
+const CHANGED_USERS: [&str; 1] = ["Public API route change: GET /users"];
+
+#[test]
+fn a_handler_inside_a_call_counts() {
+    let wrapped = replaced(ROUTES, "get(list_users)", "get(with_audit(list_users))");
+    let run = edit(
+        "routes.rs",
+        &wrapped,
+        &replaced(&wrapped, "    1\n", "    5\n"),
+    );
+    assert_eq!(run.reasons(), CHANGED_USERS);
+
+    let chain = replaced(ROUTES, "get(list_users)", "get(list_users).post(add_user)");
+    let run = edit("routes.rs", &chain, &replaced(&chain, "    1\n", "    5\n"));
+    assert_eq!(run.reasons(), CHANGED_USERS);
+}
+
+#[test]
+fn a_called_middleware_counts_in_typescript() {
+    let before = "function requireAuth() {\n  return 1;\n}\nfunction getUsers() {\n  return 2;\n}\napp.get(\"/x\", requireAuth(), getUsers);\n";
+    let run = edit(
+        "server.ts",
+        before,
+        &replaced(before, "return 1", "return 7"),
+    );
+    assert_eq!(run.reasons(), ["Public API route change: GET /x"]);
+}
+
+#[test]
+fn a_routing_method_is_not_a_changed_function_of_another_file() {
+    let other = "pub fn get() -> u32 {\n    1\n}\n";
+    let edited_routes = replaced(ROUTES, "    3\n", "    4\n");
+    let edited_other = replaced(other, "    1\n", "    2\n");
+    let run = run(
+        &[("routes.rs", ROUTES), ("cache.rs", other)],
+        &[
+            ("routes.rs", Some(&edited_routes)),
+            ("cache.rs", Some(&edited_other)),
+        ],
+        None,
+    );
+    assert_eq!(run.reasons(), Vec::<String>::new());
+}
+
+#[test]
+fn a_function_named_by_a_python_decorator_or_parameter_counts() {
+    let before = r#"from fastapi import APIRouter, Depends
+
+router = APIRouter()
+
+
+def verify_token():
+    return 1
+
+
+def get_user():
+    return 2
+
+
+def other():
+    return 3
+
+
+@router.get("/items", dependencies=[Depends(verify_token)])
+def list_items():
+    return []
+
+
+@router.get("/me")
+def me(user=Depends(get_user)):
+    return user
+"#;
+    for (from, expected) in [
+        ("return 1", vec!["Public API route change: GET /items"]),
+        ("return 2", vec!["Public API route change: GET /me"]),
+        ("return 3", Vec::new()),
+    ] {
+        let run = edit("api.py", before, &replaced(before, from, "return 9"));
+        assert_eq!(run.reasons(), expected, "{from}");
+    }
+}
+
+#[test]
+fn a_function_named_by_a_rust_attribute_counts() {
+    let before = "fn audit() -> u32 {\n    1\n}\n\n#[get(\"/users\")]\n#[wrap(audit)]\nasync fn list_users() {}\n";
+    let run = edit("routes.rs", before, &replaced(before, "    1\n", "    5\n"));
+    assert_eq!(run.reasons(), CHANGED_USERS);
+}
+
+#[test]
+fn a_layer_or_prefix_of_the_router_expression_counts_for_its_routes() {
+    let both = [
+        "Public API route change: GET /users",
+        "Public API route change: POST /add",
+    ];
+    let last = ".route(\"/add\", post(add_user))";
+    let layered = replaced(
+        ROUTES,
+        last,
+        &format!("{last}\n        .layer(from_fn(other))"),
+    );
+    let run = edit("routes.rs", ROUTES, &layered);
+    assert_eq!(run.reasons(), both);
+    // The body of a layer on the whole router is not followed.
+    let run = edit(
+        "routes.rs",
+        &layered,
+        &replaced(&layered, "    3\n", "    4\n"),
+    );
+    assert_eq!(run.reasons(), Vec::<String>::new());
+
+    let nested = "pub fn app() -> Router {\n    Router::new().nest(\"/v1\", Router::new().route(\"/users\", get(list_users)))\n}\n";
+    let run = edit("routes.rs", nested, &replaced(nested, "/v1", "/v2"));
+    assert_eq!(run.reasons(), CHANGED_USERS);
+}
+
+#[test]
+fn an_attribute_of_a_handler_counts_and_a_doc_comment_does_not() {
+    let handler = "pub async fn list_users()";
+    let traced = replaced(ROUTES, handler, &format!("#[instrument]\n{handler}"));
+    assert_eq!(edit("routes.rs", ROUTES, &traced).reasons(), CHANGED_USERS);
+    let documented = replaced(ROUTES, handler, &format!("/// Lists.\n{handler}"));
+    assert_eq!(
+        edit("routes.rs", ROUTES, &documented).reasons(),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn what_stands_in_front_of_a_model_is_part_of_it() {
+    let team = "#[derive(sqlx::FromRow)]\npub struct Team";
+    let renamed = replaced(
+        MODELS,
+        team,
+        "#[derive(sqlx::FromRow)]\n#[serde(rename_all = \"camelCase\")]\npub struct Team",
+    );
+    let run = edit("models.rs", MODELS, &renamed);
+    assert_eq!(run.reasons(), ["Data model changed: Team (SCHEMA)"]);
+
+    let python = "@dataclass(frozen=True)\nclass User:\n    id: int\n";
+    let run = edit("models.py", python, &replaced(python, "True", "False"));
+    assert_eq!(run.reasons(), ["Data model changed: User (CLASS)"]);
+
+    let typescript = "@Entity(\"users\")\nexport class User {\n  id: number;\n}\n";
+    let run = edit(
+        "user.ts",
+        typescript,
+        &replaced(typescript, "\"users\"", "\"accounts\""),
+    );
+    assert_eq!(run.reasons(), ["Data model changed: User (CLASS)"]);
+}

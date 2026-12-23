@@ -355,6 +355,62 @@ fn builder_layer_is_secured(route_node: Node, content: &str) -> bool {
     false
 }
 
+/// The layers that the router expression puts on the route, and the prefix of
+/// a `nest` that holds the expression.
+fn router_calls(route_node: Node, content: &str) -> Vec<String> {
+    let text = |node: Node| node.utf8_text(content.as_bytes()).unwrap_or("");
+    let mut calls = Vec::new();
+    let mut current = route_node;
+    while let Some(parent) = current.parent() {
+        if matches!(
+            parent.kind(),
+            "let_declaration" | "function_item" | "source_file"
+        ) {
+            break;
+        }
+        if parent.kind() == "call_expression" {
+            let callee = call_callee_name(parent, content);
+            if matches!(callee.as_str(), "layer" | "route_layer")
+                && arrived_via_receiver(parent, current)
+                && let Some(arguments) = parent.child_by_field_name("arguments")
+            {
+                calls.push(format!("{callee}{}", text(arguments)));
+            }
+            if callee == "nest" && !arrived_via_receiver(parent, current) {
+                let mut cursor = current.walk();
+                if let Some(prefix) = current.named_children(&mut cursor).next() {
+                    calls.push(format!("nest {}", text(prefix)));
+                }
+            }
+        }
+        current = parent;
+    }
+    calls
+}
+
+/// All attributes of a function with a decorator route, also the ones that add
+/// middleware.
+fn attribute_texts(fn_node: Node, content: &str) -> Vec<String> {
+    let text = |node: Node| node.utf8_text(content.as_bytes()).unwrap_or("");
+    let mut attributes = Vec::new();
+    let mut cursor = fn_node.walk();
+    for child in fn_node.children(&mut cursor) {
+        if child.kind() == "attribute_item" {
+            attributes.push(text(child).to_string());
+        }
+    }
+    let mut previous = fn_node.prev_sibling();
+    while let Some(node) = previous {
+        match node.kind() {
+            "attribute_item" => attributes.push(text(node).to_string()),
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        previous = node.prev_sibling();
+    }
+    attributes
+}
+
 fn arrived_via_receiver(call: Node, child: Node) -> bool {
     call.child_by_field_name("function")
         .is_some_and(|func| func.id() == child.id())
@@ -462,6 +518,7 @@ fn extract_axum_route(
                             owning_service: None,
                             consumers: None,
                             arguments: vec![text.to_string()],
+                            router_calls: router_calls(*call_node, content),
                         },
                         builder: builder.clone(),
                     });
@@ -564,7 +621,8 @@ fn extract_decorator_route(
                     schema_refs: schemas,
                     owning_service: None,
                     consumers: None,
-                    arguments: Vec::new(),
+                    arguments: attribute_texts(*fn_node, content),
+                    router_calls: Vec::new(),
                 },
                 builder: enclosing_let_ident(*fn_node, content),
             });

@@ -116,6 +116,7 @@ fn collect_ts_routes(
                                 schema_refs: None,
                                 owning_service: None,
                                 consumers: None,
+                                router_calls: Vec::new(),
                                 arguments: args[1..]
                                     .iter()
                                     .filter(|n| n.kind() != "comment")

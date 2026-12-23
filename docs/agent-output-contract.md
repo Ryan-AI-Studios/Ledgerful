@@ -2227,10 +2227,15 @@ it. The extractors of the index run on the previous and the current text of the
 file (Rust, TypeScript `.ts` and `.tsx`, Python and Go).
 
 - `Public API route change: {method} {path}` means the route is new or
-  different, or a function that its handler name points to is not proven
-  unchanged: one in the same file, else one of that name in another changed
-  file. `Public API removal: {method} {path}` means the previous version had it
-  and the current one does not. A changed method or path gives both lines.
+  different, or a function that its registration names is not proven unchanged:
+  the handler, middleware, or a name in a decorator, an attribute or the
+  parameters of a Python handler. The one in the same file decides, else one of
+  that name in another changed file. Names are taken as words, so a word in a
+  string or comment can count. A layer or an inline `nest` prefix that the
+  router expression of Rust puts on the route counts when it is added, removed
+  or edited. `Public API removal: {method} {path}` means the previous version
+  had it and the current one does not. A changed method or path gives both
+  lines.
 - `Data model changed: {name} ({kind})` means the model is new or different, or
   its struct, enum, class, interface or type declaration is not proven
   unchanged. `Data model removed: {name} ({kind})` means it is gone.
@@ -2240,10 +2245,12 @@ file (Rust, TypeScript `.ts` and `.tsx`, Python and Go).
   the previous version is unknown, either version has syntax errors (also JSX
   that the extractor grammar cannot read), the language has no comparison, or
   the run is prospective.
-- Not seen: a handler in an unchanged or unparsed file, code that an inline or
-  named handler calls, a middleware that wraps the handler by a call in Python or
-  Rust, and, for a model that is read by a row mapper, an edit of the mapper
-  that changes no declaration.
+- Not seen: a change of a nested type, of a `nest` or mount prefix in another
+  file, and of the body of a layer applied to the whole router. Also not seen: a
+  layer or prefix added in another statement (`app.use`, `include_router`), a
+  function in an unchanged or unparsed file, code that a handler calls, and, for
+  a model that is read by a row mapper, an edit of the mapper that changes no
+  declaration.
 - `apiRoutes` and `dataModels` of a changed file still list what the index holds
   for the file, changed or not.
 

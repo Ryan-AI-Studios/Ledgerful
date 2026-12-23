@@ -139,7 +139,8 @@ fn collect_py_routes(
                         schema_refs: None,
                         owning_service: None,
                         consumers: None,
-                        arguments: Vec::new(),
+                        arguments: registration(node, content),
+                        router_calls: Vec::new(),
                     });
                 }
             }
@@ -169,7 +170,8 @@ fn collect_py_routes(
                     schema_refs: None,
                     owning_service: None,
                     consumers: None,
-                    arguments: Vec::new(),
+                    arguments: registration(node, content),
+                    router_calls: Vec::new(),
                 });
             }
         }
@@ -180,6 +182,32 @@ fn collect_py_routes(
     for child in node.children(&mut cursor) {
         collect_py_routes(child, content, fastapi_routers, flask_objects, routes);
     }
+}
+
+/// Every decorator and the parameters of the decorated function: what runs for
+/// the route besides the body.
+fn registration(decorator: tree_sitter::Node, content: &str) -> Vec<String> {
+    let text = |node: tree_sitter::Node| node.utf8_text(content.as_bytes()).unwrap_or("");
+    let Some(parent) = decorator
+        .parent()
+        .filter(|parent| parent.kind() == "decorated_definition")
+    else {
+        return vec![text(decorator).to_string()];
+    };
+    let mut parts = Vec::new();
+    let mut cursor = parent.walk();
+    for child in parent.children(&mut cursor) {
+        match child.kind() {
+            "decorator" => parts.push(text(child).to_string()),
+            "function_definition" => {
+                if let Some(parameters) = child.child_by_field_name("parameters") {
+                    parts.push(text(parameters).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    parts
 }
 
 /// Extract the path string from a Python decorator text like `@router.get("/items/{item_id}")`.

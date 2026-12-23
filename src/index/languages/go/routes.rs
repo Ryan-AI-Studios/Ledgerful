@@ -208,6 +208,7 @@ fn extract_nethttp_route(
         schema_refs: None,
         owning_service: None,
         consumers: None,
+        router_calls: Vec::new(),
         arguments: arg_nodes
             .iter()
             .skip(1)
@@ -284,6 +285,7 @@ fn extract_gin_route(
         schema_refs: None,
         owning_service: None,
         consumers: None,
+        router_calls: Vec::new(),
         arguments: arg_nodes
             .iter()
             .skip(1)
