@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Verify names changed sources without a known test (0718)
+
+`VerifyCliJson` and `VerifyDryRunJson` gain `changed_sources_without_tests: Vec<String>`, serialized as the optional `changedSourcesWithoutTests` key and left out when empty. A library caller that builds either struct by literal must add the field. Exit codes, `ok`, `refused` and `schemaVersion` are unchanged.
+
 ### Review and audit list runs that checked nothing separately (0712)
 
 | Before | After |

@@ -145,6 +145,7 @@ pub(super) fn executed_json(
     if let Some(outcome) = selection.fast_check {
         root = root.with_fast_check(fast_outcome::executed_json(outcome, report));
     }
+    root.base = selection.base.cloned();
     offer_capture(capture, CaptureRoot::Executed(&root, execution));
     root
 }
@@ -165,8 +166,9 @@ pub(super) fn refused_json(
         false,
         warning_count,
     );
-    let root = VerifyCliJson::from_report(report, selection.scope, matched_steps, assurance)
+    let mut root = VerifyCliJson::from_report(report, selection.scope, matched_steps, assurance)
         .with_selection_evidence(source);
+    root.base = selection.base.cloned();
     offer_capture(capture, CaptureRoot::Refused(&root, report));
     root
 }
@@ -246,9 +248,13 @@ pub(super) fn emit_verify_dry_run_json(
         matched_steps,
         dataset_keys,
         steps: planned,
+        changed_sources_without_tests: plan
+            .map(crate::verify::plan::changed_sources_without_tests)
+            .unwrap_or_default(),
         execution_assurance: Some(assurance.clone()),
         selection_evidence: Some(selection.build(steps, &[], plan, true, warning_count)),
         fast_check: selection.fast_check.map(fast_outcome::planned_json),
+        base: selection.base.cloned(),
     };
     offer_capture(capture, CaptureRoot::Preview(&payload));
     if json {

@@ -1,12 +1,14 @@
 //! 0555 — execution assurance on verify CLI JSON, human lines, and MCP preview.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::Mutex;
 
 use tempfile::tempdir;
 
-use crate::common::{git_add_and_commit, setup_git_repo};
+use crate::common::{git_add_and_commit, git_add_and_commit_if_dirty, setup_git_repo};
 
 fn spawn_verify(root: &Path, args: &[&str], path_prefix: Option<&Path>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ledgerful"));
@@ -91,9 +93,9 @@ fn write_cargo_shims(bin_dir: &Path, log: &Path) {
     #[cfg(windows)]
     {
         let _ = script;
-        let shim_rs = bin_dir.join("cargo_shim.rs");
-        fs::write(
-            &shim_rs,
+        install_program(
+            bin_dir,
+            "cargo",
             r#"use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -114,17 +116,39 @@ fn main() {
     std::process::exit(if ok { 0 } else { 1 });
 }
 "#,
-        )
-        .expect("shim source");
-        let exe = bin_dir.join("cargo.exe");
+        );
+    }
+}
+
+/// Compile `source` and put the program into `bin_dir` as `name`, on Windows as
+/// `<name>.exe` and without an extension. A test that asks for the same source
+/// again gets the same program: compiling takes seconds on Windows.
+fn install_program(bin_dir: &Path, name: &str, source: &str) {
+    static COMPILED: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+    let mut compiled = COMPILED.lock().expect("compiled programs");
+    let program: &[u8] = compiled.entry(source.to_string()).or_insert_with(|| {
+        let dir = tempdir().expect("compile folder");
+        let source_file = dir.path().join("shim.rs");
+        let exe = dir.path().join("shim.exe");
+        fs::write(&source_file, source).expect("shim source");
         let status = Command::new("rustc")
-            .arg(&shim_rs)
+            .arg(&source_file)
             .arg("-o")
             .arg(&exe)
             .status()
             .expect("rustc");
-        assert!(status.success(), "rustc cargo shim");
-        fs::copy(&exe, bin_dir.join("cargo")).expect("extensionless cargo pe");
+        assert!(status.success(), "rustc {name} shim");
+        fs::read(&exe).expect("compiled shim")
+    });
+    if cfg!(windows) {
+        fs::write(bin_dir.join(format!("{name}.exe")), program).expect("shim program");
+    }
+    let plain = bin_dir.join(name);
+    fs::write(&plain, program).expect("shim program");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 }
 
@@ -3212,7 +3236,6 @@ fn write_tool_shim(bin_dir: &Path, name: &str, log: &Path, sleep_seconds: u64) {
     #[cfg(windows)]
     {
         let _ = script;
-        let shim_rs = bin_dir.join(format!("{name}_shim.rs"));
         let source = r#"use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -3231,16 +3254,7 @@ fn main() {
 }
 "#
         .replace("SLEEP_SECONDS_TOKEN", &sleep_seconds.to_string());
-        fs::write(&shim_rs, source).expect("shim source");
-        let exe = bin_dir.join(format!("{name}.exe"));
-        let status = Command::new("rustc")
-            .arg(&shim_rs)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .expect("rustc");
-        assert!(status.success(), "rustc {name} shim");
-        fs::copy(&exe, bin_dir.join(name)).expect("extensionless pe");
+        install_program(bin_dir, name, &source);
     }
 }
 
@@ -5344,9 +5358,9 @@ const REPORTER_FLAG_PREFIX: &str = "--reporter=./";
 #[cfg(windows)]
 fn write_report_shim(bin_dir: &Path) {
     fs::create_dir_all(bin_dir).expect("shim dir");
-    let shim_rs = bin_dir.join("node_shim.rs");
-    fs::write(
-        &shim_rs,
+    install_program(
+        bin_dir,
+        "node",
         r#"use std::env;
 use std::fs;
 use std::io::Write;
@@ -5587,17 +5601,7 @@ fn main() {
     std::process::exit(code);
 }
 "#,
-    )
-    .expect("shim source");
-    let exe = bin_dir.join("node.exe");
-    let status = Command::new("rustc")
-        .arg(&shim_rs)
-        .arg("-o")
-        .arg(&exe)
-        .status()
-        .expect("rustc");
-    assert!(status.success(), "rustc node shim");
-    fs::copy(&exe, bin_dir.join("node")).expect("extensionless pe");
+    );
 }
 
 #[cfg(windows)]
@@ -7094,9 +7098,9 @@ fn mocha_spawn(root: &Path, args: &[&str], shim: Option<&Path>, options: Option<
 /// or hangs with a child that keeps writing `beats.txt`. A `jest-<n>.json` beside
 /// it is copied to the `--outputFile` of that name.
 fn write_mocha_shim(bin_dir: &Path) {
-    let shim_rs = bin_dir.join("node_shim.rs");
-    fs::write(
-        &shim_rs,
+    install_program(
+        bin_dir,
+        "node",
         r#"use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -7150,19 +7154,7 @@ fn main() {
     std::process::exit(code);
 }
 "#,
-    )
-    .expect("shim source");
-    let exe = bin_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
-    let status = Command::new("rustc")
-        .arg(&shim_rs)
-        .arg("-o")
-        .arg(&exe)
-        .status()
-        .expect("rustc");
-    assert!(status.success(), "rustc node shim");
-    if cfg!(windows) {
-        fs::copy(&exe, bin_dir.join("node")).expect("extensionless pe");
-    }
+    );
 }
 
 /// One live run in a fresh repository with the files of `edits` changed. The
@@ -7766,4 +7758,104 @@ fn cli_verify_jest_failure_keeps_the_exit_code_and_hints_at_a_missing_test() {
         !value.to_string().contains("hint: Jest found no test"),
         "{value}"
     );
+}
+
+/// An indexed Rust project at a branch `base`: `src/util.rs` has a test file,
+/// `src/other.rs` and `src/gone.rs` have no test.
+fn indexed_sources_repo() -> tempfile::TempDir {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_rust_manifest(root);
+    fs::create_dir_all(root.join("src/util")).unwrap();
+    fs::write(root.join(".gitignore"), ".ledgerful/\n").unwrap();
+    fs::write(root.join("src/lib.rs"), "mod other;\nmod util;\n").unwrap();
+    fs::write(root.join("src/util.rs"), "pub fn helper() {}\n").unwrap();
+    fs::write(
+        root.join("src/util/tests.rs"),
+        "#[test]\nfn checks_util() {}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/other.rs"), "pub fn caller() {}\n").unwrap();
+    fs::write(root.join("src/gone.rs"), "pub fn old() {}\n").unwrap();
+    git_add_and_commit(root, "init");
+    let out = spawn_verify(root, &["init"], None);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    // The later commits of these tests must not run the installed hooks.
+    for hook in ["pre-commit", "pre-push", "commit-msg", "post-commit"] {
+        let _ = fs::remove_file(root.join(".git/hooks").join(hook));
+    }
+    git_add_and_commit_if_dirty(root, "ledgerful init");
+    let branch = Command::new("git")
+        .args(["branch", "base"])
+        .current_dir(root)
+        .status()
+        .expect("git branch");
+    assert!(branch.success());
+    let out = spawn_verify(root, &["index", "--full"], None);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    tmp
+}
+
+const SOURCES_DRY_JSON: [&str; 5] = ["verify", "--scope", "fast", "--dry-run", "--json"];
+
+#[test]
+#[allow(non_snake_case)]
+fn cli_verify_names_changed_sources_without_a_known_test__slow() {
+    const LINE: &str = "Changed sources with no known test: src/other.rs.";
+    let tmp = indexed_sources_repo();
+    let root = tmp.path();
+    fs::write(root.join("src/util.rs"), "pub fn helper() { let _ = 1; }\n").unwrap();
+    fs::write(root.join("README.md"), "notes\n").unwrap();
+
+    let out = spawn_verify(root, &SOURCES_DRY_JSON, None);
+    let value = parse_json(&out);
+    assert_eq!(value["refused"], false, "{value}");
+    assert!(value.get("changedSourcesWithoutTests").is_none(), "{value}");
+
+    fs::write(
+        root.join("src/other.rs"),
+        "pub fn caller() { let _ = 1; }\n",
+    )
+    .unwrap();
+    let out = spawn_verify(root, &SOURCES_DRY_JSON, None);
+    let value = parse_json(&out);
+    assert!(out.status.success(), "{value}");
+    assert_eq!(
+        value["changedSourcesWithoutTests"],
+        serde_json::json!(["src/other.rs"]),
+        "{value}"
+    );
+
+    let out = spawn_verify(root, &["verify", "--scope", "fast", "--dry-run"], None);
+    let stdout = stdout_text(&out);
+    assert!(out.status.success(), "{stdout} {}", stderr_text(&out));
+    assert!(stdout.contains(LINE), "{stdout}");
+    assert!(nonempty_lines(&stdout)[0].starts_with("scope:"), "{stdout}");
+
+    let shim = tempdir().unwrap();
+    write_cargo_shims(shim.path(), &shim.path().join("cargo-invocations.log"));
+    let out = spawn_verify(root, &["verify", "--scope", "fast"], Some(shim.path()));
+    let stdout = stdout_text(&out);
+    assert!(stdout.contains(LINE), "{stdout} {}", stderr_text(&out));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn cli_verify_names_a_deleted_source_without_a_known_test__slow() {
+    let tmp = indexed_sources_repo();
+    let root = tmp.path();
+    fs::write(root.join("src/util.rs"), "pub fn helper() { let _ = 1; }\n").unwrap();
+    fs::remove_file(root.join("src/gone.rs")).unwrap();
+    let named = serde_json::json!(["src/gone.rs"]);
+
+    let value = parse_json(&spawn_verify(root, &SOURCES_DRY_JSON, None));
+    assert_eq!(value["changedSourcesWithoutTests"], named, "{value}");
+
+    git_add_and_commit(root, "change");
+    let mut args = SOURCES_DRY_JSON.to_vec();
+    args.extend(["--base-ref", "base"]);
+    let value = parse_json(&spawn_verify(root, &args, None));
+    assert_eq!(value["refused"], false, "{value}");
+    assert_eq!(value["changedSourcesWithoutTests"], named, "{value}");
 }

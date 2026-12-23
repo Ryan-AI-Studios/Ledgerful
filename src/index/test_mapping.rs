@@ -541,7 +541,7 @@ pub(crate) fn is_test_path(path: &str) -> bool {
 /// - `a/b_tests.rs` and `a/b_test.rs`: `a/b.rs` and `a/b/mod.rs`.
 ///
 /// Both paths use `/`. Files outside a `src` folder have no such module.
-fn is_module_of_test_file(file: &str, test_file: &str) -> bool {
+pub(crate) fn is_module_of_test_file(file: &str, test_file: &str) -> bool {
     let (Some(module), Some(test)) = (module_path(file), module_path(test_file)) else {
         return false;
     };

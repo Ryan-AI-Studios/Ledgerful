@@ -51,6 +51,7 @@ fn test_impact_packet_is_loadable_by_verify_after_scan() {
         health: false,
         dry_run: false,
         scope: VerifyScope::Full,
+        base_ref: None,
         auto_index: false,
         allow_full_fallback: false,
         json: false,
