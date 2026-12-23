@@ -23,6 +23,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Rust `Self::name()` calls are now linked to the function of the same type, and calls with type arguments such as `x.get::<T>()` or `Type::<T>::new()` are read as ordinary calls, so callers, impact and dead-code results change. An existing call graph reads as incomplete until `ledgerful index --incremental` builds it again. See `docs/breaking.md`.
 - A Rust method call such as `path.join()` or `result.expect()` is no longer linked to an unrelated function or method of the same name, so callers, impact and dead-code results change. An existing call graph reads as incomplete until `ledgerful index --incremental` builds it again. See `docs/breaking.md`.
 - The MCP tool `verify_plan` no longer replaces the saved scan and impact reports. It is a preview, but a later full verification or review could read its report in place of the one that you made, for example of a branch.
 - `ledgerful index --analyze-graph` removes a Cedar policy from the graph when it is deleted and other policies remain, and the principals, actions and resources that no policy names any more; before, the policy stayed. Nothing is removed while a policy file cannot be read or parsed. The cleanup no longer searches all edges for each of them, which took about 20 of 95 seconds on this repository.

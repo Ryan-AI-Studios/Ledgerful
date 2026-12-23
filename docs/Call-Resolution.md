@@ -76,8 +76,18 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
    - \>1 → `AMBIGUOUS`
    - 0 and multi-segment → **`UNRESOLVED` always** (no bare-segment fallthrough). This keeps
      `json.loads` / `axios.get` external even when a same-file Method is named `loads` / `get`.
-4. **Rust method calls** (`x.name()`, 0739) skip steps 1 to 3. The type of the
-   receiver is unknown, except for `self`.
+   Type arguments are ignored (0740): `x.get::<T>()` is read as the method call
+   `x.get()`, and `size_of::<T>()`, `a::b::<T>()` or `Type::<T>::new()` as
+   `DIRECT` calls of `size_of`, `a.b` and `Type.new`.
+4. **Rust method calls** (`x.name()`, 0739) and **`Self::name()`** (0740) skip
+   steps 1 to 3. The type of a receiver is unknown, except for `self`.
+   - `Self::name()` in a method of the type or trait `T` is `RESOLVED` to
+     `T.name` of the calling file, if there is exactly one. Otherwise it stays
+     `UNRESOLVED` as `Self.name` (an enum variant such as `Self::Ready(..)`, or a
+     derived `default`). Inside a nested `fn`, and for `Self::Assoc::name()` or
+     `<Self as Trait>::name()`, the steps above apply as before. Dead code counts
+     a method as unknown, not dead, when an unlinked call of one of these forms
+     has its name.
    - `self.name()` in a method of the type or trait `T` (not `self.field.name()`,
      not inside a nested `fn`) is `RESOLVED` to `T.name` of the calling file, if
      there is exactly one.
@@ -383,8 +393,10 @@ constructors, and `ctor.this` / `ctor.super` stay `UNRESOLVED`.
 dead-code evidence, and structural coupling only consume non-null callees. Making
 resolution more precise therefore **moves** those outputs (more or fewer edges
 with a concrete callee). That is intentional and is called out in `CHANGELOG.md`.
-The dead-code scorer also reads the names of unlinked method calls: a Rust
+The dead-code scorer also reads the names of unlinked method calls and of the
+`Self::` and `<T as Trait>::` calls named in step 4: a Rust
 method (`Type.name`) or a trait-impl method without a known caller has unknown
-reachability when such a call has its name. It does not treat those rows as
+reachability when such a call has its name, and so has each callable that such a
+method calls, directly or not. It does not treat those rows as
 resolved callees. `dead-code --prune` offers only symbols that are proven
 unreachable.

@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### `Self::` calls and calls with type arguments are linked (0740)
+
+A Rust call `Self::name()` was never linked. It is now linked to `name` of the same type in the same file, and stays `UNRESOLVED` when there is none. A call with type arguments, such as `x.get::<T>()` or `size_of::<T>()`, was stored as `TRAIT_DISPATCH` under the whole text before `::<`. It is now a `METHOD_CALL` named `get` or a `DIRECT` call named `size_of`, and Rust no longer produces `TRAIT_DISPATCH`. `Type::<T>::new()` is read as `Type::new()`. A method counts as unknown, not dead, when an unlinked `Self::name()`, `Self::Assoc::name()` or `<T as Trait>::name()` call has its name. A call graph built by an older release reads as `incomplete` until it is built again: run `ledgerful index --incremental`. No migration and no `schemaVersion` change.
+
 ### The graph store waits for another process (0741)
 
 `ledger.cozo` keeps its format; nothing has to be built again. While another process writes to it, each write to the graph waits up to five seconds and then fails with `database is locked`; a command that tries several writes can wait longer. Before, opening the file and writing search vectors were tried again a few times within about three seconds, and other graph writes failed at once. A write transaction now keeps other writers out from its start, not from its first write.

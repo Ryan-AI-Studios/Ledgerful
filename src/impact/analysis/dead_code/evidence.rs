@@ -92,7 +92,11 @@ impl<'a> ConfidenceScorer<'a> {
     /// Every symbol that is called, directly or not, by a method for which
     /// [`Self::has_unbound_call_by_name`] holds. One pass over the edges.
     fn load_called_below_unknown(&self) -> Result<HashSet<i64>> {
-        let names = self.load_unbound_call_names()?;
+        self.ensure_unbound_call_names()?;
+        let names = self.unbound_call_names.borrow();
+        let Some(names) = names.as_ref().filter(|names| !names.is_empty()) else {
+            return Ok(HashSet::new());
+        };
         let conn = self.storage.get_connection();
         let mut stmt = conn
             .prepare(
@@ -159,16 +163,19 @@ impl<'a> ConfidenceScorer<'a> {
         if !rust_method && !symbol.metadata.contains_key("impl_trait") {
             return Ok(false);
         }
-        {
-            let cache = self.unbound_call_names.borrow();
-            if let Some(names) = cache.as_ref() {
-                return Ok(names.contains(&symbol.name));
-            }
+        self.ensure_unbound_call_names()?;
+        let names = self.unbound_call_names.borrow();
+        Ok(names
+            .as_ref()
+            .is_some_and(|names| names.contains(&symbol.name)))
+    }
+
+    fn ensure_unbound_call_names(&self) -> Result<()> {
+        if self.unbound_call_names.borrow().is_none() {
+            let loaded = self.load_unbound_call_names()?;
+            *self.unbound_call_names.borrow_mut() = Some(loaded);
         }
-        let loaded = self.load_unbound_call_names()?;
-        let hit = loaded.contains(&symbol.name);
-        *self.unbound_call_names.borrow_mut() = Some(loaded);
-        Ok(hit)
+        Ok(())
     }
 
     fn load_unbound_call_names(&self) -> Result<HashSet<String>> {
@@ -178,7 +185,9 @@ impl<'a> ConfidenceScorer<'a> {
                 "SELECT DISTINCT unresolved_callee FROM structural_edges \
                  WHERE unresolved_callee IS NOT NULL \
                    AND resolution_status IN ('AMBIGUOUS', 'UNRESOLVED', 'CAPPED') \
-                   AND call_kind IN ('METHOD_CALL', 'TRAIT_DISPATCH', 'DYNAMIC')",
+                   AND (call_kind IN ('METHOD_CALL', 'TRAIT_DISPATCH', 'DYNAMIC') \
+                        OR (call_kind = 'DIRECT' \
+                            AND (unresolved_callee GLOB 'Self.*' OR unresolved_callee GLOB '<*')))",
             )
             .into_diagnostic()?;
         let rows = stmt
@@ -186,7 +195,18 @@ impl<'a> ConfidenceScorer<'a> {
             .into_diagnostic()?;
         let mut names = HashSet::new();
         for row in rows {
-            names.insert(row.into_diagnostic()?);
+            let name = row.into_diagnostic()?;
+            // `Self::name`, `Self::Assoc::name` and `<T as Trait>::name` may
+            // reach a method `name`.
+            let method = match name.rsplit_once('.') {
+                Some((path, method))
+                    if path == "Self" || path.starts_with("Self.") || path.starts_with('<') =>
+                {
+                    method.to_string()
+                }
+                _ => name,
+            };
+            names.insert(method);
         }
         Ok(names)
     }

@@ -391,7 +391,7 @@ fn seed_dead_code_fixture(symbol_count: usize) {
     }
 
     conn.execute(
-        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '3')",
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '4')",
         [],
     )
     .unwrap();
@@ -521,7 +521,7 @@ fn main() {
     );
     assert!(
         expl.contains(
-            "Methods that a call without a known target may reach, and what they call, are not scored as unreachable."
+            "Rust and trait-impl methods that a call without a known target may reach, and what they call, are not scored as unreachable."
         ),
         "0363 scope line missing: {expl}"
     );
@@ -585,7 +585,7 @@ fn main() { run(&T); }
     );
     assert!(
         expl.contains(
-            "Methods that a call without a known target may reach, and what they call, are not scored as unreachable."
+            "Rust and trait-impl methods that a call without a known target may reach, and what they call, are not scored as unreachable."
         ),
         "0363 scope line missing: {expl}"
     );

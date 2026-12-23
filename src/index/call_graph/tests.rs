@@ -1174,6 +1174,138 @@ pub fn outside(value: Option<u8>, page: Page) {
     assert_eq!(dump(&engine.indexer), full);
 }
 
+/// 0740: `Self::name` and calls with type arguments are bound, the same on the
+/// full build and after `watch` indexed the caller.
+#[test]
+fn self_path_and_type_argument_calls_bind_alike_on_every_index_path() {
+    use crate::config::model::Config;
+    use crate::index::incremental::IncrementalSyncEngine;
+    use crate::index::orchestrator::ProjectIndexer;
+    use crate::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
+    use camino::Utf8PathBuf;
+    use std::fs;
+
+    fn dump(indexer: &ProjectIndexer) -> Vec<(String, String, String, String)> {
+        let mut stmt = indexer
+            .storage()
+            .get_connection()
+            .prepare(
+                "SELECT caller.qualified_name, \
+                        COALESCE(callee.qualified_name, callee.symbol_name, se.unresolved_callee, ''), \
+                        se.resolution_status, se.call_kind \
+                 FROM structural_edges se \
+                 JOIN project_symbols caller ON se.caller_symbol_id = caller.id \
+                 LEFT JOIN project_symbols callee ON se.callee_symbol_id = callee.id \
+                 ORDER BY 1, 2, 3, 4",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    let caller = r#"use crate::helpers;
+pub struct Gauge;
+impl Gauge {
+    fn unit() {}
+    fn scale<T>() {}
+    fn size<T>(&self) {}
+    pub fn run(&self) {
+        Self::unit();
+        Self::scale::<u8>();
+        self.size::<u8>();
+        Self::Missing(1);
+        fn inner() {
+            Self::unit();
+        }
+    }
+}
+pub struct Dial;
+impl Dial {
+    fn unit() {}
+    pub fn spin() {
+        Self::unit();
+    }
+}
+pub struct Holder<T>(T);
+impl<T> Holder<T> {
+    fn make() {}
+    pub fn build() {
+        Self::make();
+    }
+}
+pub trait Named {
+    fn label() {}
+    fn show() {
+        Self::label();
+    }
+}
+fn free<T>() {}
+pub fn outside(row: Unknown) {
+    free::<u8>();
+    helpers::tidy::<u8>();
+    Holder::<u8>::make();
+    row.expect::<u8>();
+    row.fetch::<u8>();
+}
+"#;
+    let repo = tempfile::tempdir().expect("repo");
+    let state = tempfile::tempdir().expect("state");
+    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    for (path, content) in [
+        ("src/lib.rs", "mod caller;\nmod helpers;\n"),
+        ("src/caller.rs", caller),
+        (
+            "src/helpers.rs",
+            "pub fn tidy<T>() {}\npub struct Row;\nimpl Row {\n    pub fn expect<T>(&self) {}\n    pub fn fetch<T>(&self) {}\n}\n",
+        ),
+    ] {
+        fs::write(repo.path().join(path), content).unwrap();
+    }
+    let storage = StorageManager::init(&state.path().join("ledger.db")).expect("storage");
+    let mut indexer = ProjectIndexer::new(storage, root.clone(), Config::default());
+    indexer.full_index().expect("full index");
+    indexer.build_call_graph().expect("build");
+    let full = dump(&indexer);
+
+    for (caller, callee, status, kind) in [
+        ("Gauge.run", "Gauge.unit", "RESOLVED", "DIRECT"),
+        ("Gauge.run", "Gauge.scale", "RESOLVED", "DIRECT"),
+        ("Gauge.run", "Gauge.size", "RESOLVED", "METHOD_CALL"),
+        ("Gauge.run", "Self.Missing", "UNRESOLVED", "DIRECT"),
+        ("inner", "Self.unit", "UNRESOLVED", "DIRECT"),
+        ("Dial.spin", "Dial.unit", "RESOLVED", "DIRECT"),
+        ("Holder.build", "Holder.make", "RESOLVED", "DIRECT"),
+        ("Named.show", "Named.label", "RESOLVED", "DIRECT"),
+        ("outside", "free", "RESOLVED", "DIRECT"),
+        ("outside", "tidy", "RESOLVED", "DIRECT"),
+        ("outside", "Holder.make", "RESOLVED", "DIRECT"),
+        ("outside", "expect", "AMBIGUOUS", "METHOD_CALL"),
+        ("outside", "Row.fetch", "RESOLVED", "METHOD_CALL"),
+    ] {
+        let edge = (
+            caller.to_string(),
+            callee.to_string(),
+            status.to_string(),
+            kind.to_string(),
+        );
+        assert!(full.contains(&edge), "missing {edge:?} in {full:?}");
+    }
+
+    let mut engine = IncrementalSyncEngine::new(indexer, root.clone());
+    engine
+        .process_batch(&WatchBatch::new(vec![WatchEvent {
+            path: root.join("src/caller.rs"),
+            kind: WatchEventKind::Modify,
+        }]))
+        .expect("watch");
+    assert_eq!(dump(&engine.indexer), full);
+}
+
 /// 0189 B2: native wipe must keep SCIP evidence rows.
 #[test]
 fn build_wipes_native_edges_and_keeps_scip() {
