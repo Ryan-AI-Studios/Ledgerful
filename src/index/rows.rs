@@ -538,11 +538,7 @@ pub fn load_file_bindings_map(
         };
         map.entry(bound)
             .and_modify(|existing: &mut crate::index::bindings::BindingInfo| {
-                let better = (info.is_local && info.is_enumerable)
-                    && !(existing.is_local && existing.is_enumerable);
-                if better {
-                    *existing = info.clone();
-                }
+                crate::index::bindings::merge_binding(existing, info.clone());
             })
             .or_insert(info);
     }
@@ -593,11 +589,7 @@ pub fn load_all_file_bindings(
         let map = by_file.entry(file_id).or_default();
         map.entry(bound)
             .and_modify(|existing| {
-                let better = (info.is_local && info.is_enumerable)
-                    && !(existing.is_local && existing.is_enumerable);
-                if better {
-                    *existing = info.clone();
-                }
+                crate::index::bindings::merge_binding(existing, info.clone());
             })
             .or_insert(info);
     }

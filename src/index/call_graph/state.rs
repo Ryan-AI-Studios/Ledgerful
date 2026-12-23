@@ -10,7 +10,11 @@ use std::time::Duration;
 use tracing::debug;
 
 /// Present only after a complete build. Every path that deletes edges removes it.
+/// Its value is the [`RESOLVE_RULES`] of that build.
 const BUILT_KEY: &str = "call_graph_built";
+/// Raise this when unchanged sources give different edges. A graph built under
+/// other rules then reads as incomplete until it is built again.
+const RESOLVE_RULES: &str = "2";
 /// Duration of the last build, or the budget of an attempt that did not finish.
 const BUILD_MS_KEY: &str = "call_graph_build_ms";
 /// A new unique value from every writer that deletes edges or changes symbols.
@@ -29,10 +33,11 @@ pub enum CallGraphState {
 
 /// The one reader of the call graph state.
 pub fn call_graph_state(conn: &Connection) -> Result<CallGraphState> {
-    if read(conn, BUILT_KEY)?.is_some() {
+    let built = read(conn, BUILT_KEY)?;
+    if built.as_deref() == Some(RESOLVE_RULES) {
         return Ok(CallGraphState::Complete);
     }
-    if has_edges(conn)? || read(conn, BUILD_MS_KEY)?.is_some() {
+    if built.is_some() || has_edges(conn)? || read(conn, BUILD_MS_KEY)?.is_some() {
         return Ok(CallGraphState::Incomplete);
     }
     Ok(CallGraphState::NeverBuilt)
@@ -63,7 +68,7 @@ pub(crate) fn clear_built(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn set_built(conn: &Connection) -> Result<()> {
-    write(conn, BUILT_KEY, "1")
+    write(conn, BUILT_KEY, RESOLVE_RULES)
 }
 
 pub(crate) fn build_ms(conn: &Connection) -> Result<Option<u64>> {

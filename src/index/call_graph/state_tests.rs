@@ -105,6 +105,19 @@ fn edges_without_the_key_are_incomplete() {
 }
 
 #[test]
+fn a_graph_of_older_resolution_rules_is_incomplete_until_built_again() {
+    let fixture = Fixture::new();
+    let indexer = fixture.built();
+    execute(
+        &indexer,
+        "UPDATE index_metadata SET value = '1' WHERE key = 'call_graph_built'",
+    );
+    assert_eq!(state(&indexer), CallGraphState::Incomplete);
+    indexer.build_call_graph().expect("build");
+    assert_eq!(state(&indexer), CallGraphState::Complete);
+}
+
+#[test]
 fn a_project_without_calls_is_complete() {
     let fixture = Fixture::new();
     fixture.write("src/other.rs", "pub fn caller() {}\n");

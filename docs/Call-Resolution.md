@@ -45,6 +45,32 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
      (`use foo::*`) are stored as non-enumerable and never prove locality.
    - Name-only matching of a path segment against a global module-name set
      (without a binding) is forbidden.
+   - **Rust `use path::Name` of a local path (0731)**, also with `as Alias`. A
+     leading `self` or `super` is read from the module of the calling file.
+     `Alias::method` is then looked up in this order, always with the imported
+     `Name`, and the first step that finds a candidate decides:
+     1. `method` in the module `path::Name`;
+     2. `Name.method` in the module `path`;
+     3. `Name.method` anywhere in the index: one callable is `RESOLVED`;
+        several callables, or two declared types with that name, are
+        `AMBIGUOUS`. `pub use` is not followed; this step finds a re-exported
+        type only because its name is unique, so it can still pick a type that
+        the import does not mean, for example when the import re-exports a
+        type of another package.
+
+     The index does not store whether a `use` stands in an inline module such as
+     `mod tests`. So the first two steps read `super` both ways, from the file's
+     module and from a module inside it. If both find a method and these differ,
+     or one finds it and the other names a declared type without it, the call is
+     `AMBIGUOUS`, except when the file itself adds the method in an `impl` of a
+     type it does not declare. If neither finds one, step 3 decides. A type that
+     the file has only from `use other::*` or a `type` alias is not seen here, so
+     a type of that name in the parent module can be taken instead.
+
+     A name that two `use` declarations of one file bind to different paths is
+     not looked up this way: one of the paths is taken as a module, as before
+     0731. An import of the package by its own name (`my_crate::Type`) counts as
+     external and stays `UNRESOLVED`.
 3. **Qualified match** (when the name contains `.` or is an exact QN key): among callable kinds only.
    - 1 match → `RESOLVED`
    - \>1 → `AMBIGUOUS`
@@ -299,7 +325,7 @@ counts-only by design** (token budget). Full edges:
 
 The following remain out of reach of a name+path heuristic:
 
-- Re-exports (`pub use`)
+- Re-exports (`pub use`) are not followed (see the imported-type lookup above)
 - Glob imports (`use foo::*`, `from x import *`) — recorded non-enumerable; never prove locality
 - Conditional compilation (`#[cfg(...)]`)
 - Macro-generated symbols

@@ -1376,7 +1376,7 @@ The state covers the native call graph only, not SCIP edges.
 | State | Meaning |
 |---|---|
 | `complete` | A finished build covers the indexed files. |
-| `incomplete` | Edges may be missing: files were indexed again since the build, `watch` stored edges without a build, a build did not finish or could not read an indexed code file, or the database is from a release that did not record builds. |
+| `incomplete` | Edges may be missing: files were indexed again since the build, `watch` stored edges without a build, a build did not finish or could not read an indexed code file, the graph was built by a release with other call resolution rules, or the database is from a release that did not record builds. |
 | `neverBuilt` | No build, no edges and no recorded build duration. |
 
 `ledgerful index --incremental` rebuilds the graph; in a large repository this
