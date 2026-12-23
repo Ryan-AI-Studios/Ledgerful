@@ -212,8 +212,9 @@ fn prune_multiple_symbols_one_file__removes_exact_lines_and_records_ledger() {
         assert_eq!(rows, expected, "seeded symbol ranges were not read back");
     }
 
+    // A display limit below the number of candidates: `--prune` scans again.
     let result = execute_dead_code_with_prompt(
-        0.75, 50, false, false, false, false, true, false, None, false, &AlwaysYes,
+        0.75, 2, false, false, false, false, true, false, None, false, &AlwaysYes,
     );
     assert!(result.is_ok(), "prune command failed: {result:?}");
 

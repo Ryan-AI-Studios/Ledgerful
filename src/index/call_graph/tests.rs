@@ -1247,6 +1247,7 @@ fn free<T>() {}
 pub fn outside(row: Unknown) {
     free::<u8>();
     helpers::tidy::<u8>();
+    Holder::<u8>::make();
     row.expect::<u8>();
     row.fetch::<u8>();
 }
@@ -1282,6 +1283,7 @@ pub fn outside(row: Unknown) {
         ("Named.show", "Named.label", "RESOLVED", "DIRECT"),
         ("outside", "free", "RESOLVED", "DIRECT"),
         ("outside", "tidy", "RESOLVED", "DIRECT"),
+        ("outside", "Holder.make", "RESOLVED", "DIRECT"),
         ("outside", "expect", "AMBIGUOUS", "METHOD_CALL"),
         ("outside", "Row.fetch", "RESOLVED", "METHOD_CALL"),
     ] {

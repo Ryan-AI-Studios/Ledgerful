@@ -1981,20 +1981,33 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, unresolved_callee, call_kind, resolution_status) VALUES (?1, ?2, NULL, NULL, 'Self.analyze', 'DIRECT', 'UNRESOLVED')",
-            [entry_id, entry_file],
+            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, unresolved_callee, call_kind, resolution_status) VALUES (?1, ?2, NULL, NULL, ?3, 'DIRECT', 'UNRESOLVED')",
+            rusqlite::params![entry_id, entry_file, "Self.analyze"],
         )
         .unwrap();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
         let mut method = make_symbol_with_kind("analyze", SymbolKind::Function, Vec::new());
         method.qualified_name = Some("Bar.analyze".to_string());
-        assert_eq!(
-            scorer
-                .reachability_score(&method, Path::new("src/lib.rs"))
-                .unwrap(),
-            None
-        );
+        for (callee, expected) in [
+            ("Self.analyze", None),
+            ("Self.Assoc.analyze", None),
+            ("<T as Tool>.analyze", None),
+            ("other.analyze", Some(1.0)),
+        ] {
+            conn.execute(
+                "UPDATE structural_edges SET unresolved_callee = ?1 WHERE unresolved_callee IS NOT NULL",
+                [callee],
+            )
+            .unwrap();
+            let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+            assert_eq!(
+                scorer
+                    .reachability_score(&method, Path::new("src/lib.rs"))
+                    .unwrap(),
+                expected,
+                "{callee}"
+            );
+        }
     }
 
     #[test]

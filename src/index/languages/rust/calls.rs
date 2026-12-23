@@ -79,7 +79,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                         .unwrap_or("")
                         .to_string();
                     if !name.is_empty() {
-                        let dotted = name.replace("::", ".");
+                        let dotted = dotted_path(callee, content);
                         let evidence = format!("call_expr:{}", name);
                         edges.push(CallEdge {
                             caller_name,
@@ -122,6 +122,26 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
     for child in node.children(&mut cursor) {
         collect_call_edges(path, child, content, edges);
     }
+}
+
+/// `a::Type::<T>::name` as `a.Type.name`: type arguments of a path segment do
+/// not change what is called.
+fn dotted_path(node: Node, content: &str) -> String {
+    let field = |name| {
+        node.child_by_field_name(name)
+            .map(|child| dotted_path(child, content))
+    };
+    let parts = match node.kind() {
+        "generic_type" => field("type"),
+        "scoped_identifier" => {
+            field("name").map(|name| format!("{}.{name}", field("path").unwrap_or_default()))
+        }
+        _ => None,
+    };
+    parts.unwrap_or_else(|| {
+        let text = node.utf8_text(content.as_bytes()).unwrap_or("");
+        text.replace("::", ".")
+    })
 }
 
 /// The type of `self` in `self.name(..)`.
@@ -242,6 +262,10 @@ impl<T> Holder<T> {
         Self::scale::<u8>();
         Self::Assoc::make();
         <Self as Named>::label();
+        Matrix::<f64>::zeros();
+        a::Grid::<
+            Vec<u8>,
+        >::fill::<u8>();
         fn inner() {
             Self::make();
         }
@@ -270,6 +294,8 @@ impl<T> Holder<T> {
                 ("Self.scale", CallKind::Direct, Some("Holder")),
                 ("Self.Assoc.make", CallKind::Direct, None),
                 ("<Self as Named>.label", CallKind::Direct, None),
+                ("Matrix.zeros", CallKind::Direct, None),
+                ("a.Grid.fill", CallKind::Direct, None),
                 ("Self.make", CallKind::Direct, None),
             ]
         );

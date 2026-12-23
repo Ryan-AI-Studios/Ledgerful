@@ -186,7 +186,8 @@ impl<'a> ConfidenceScorer<'a> {
                  WHERE unresolved_callee IS NOT NULL \
                    AND resolution_status IN ('AMBIGUOUS', 'UNRESOLVED', 'CAPPED') \
                    AND (call_kind IN ('METHOD_CALL', 'TRAIT_DISPATCH', 'DYNAMIC') \
-                        OR (call_kind = 'DIRECT' AND unresolved_callee GLOB 'Self.*'))",
+                        OR (call_kind = 'DIRECT' \
+                            AND (unresolved_callee GLOB 'Self.*' OR unresolved_callee GLOB '<*')))",
             )
             .into_diagnostic()?;
         let rows = stmt
@@ -195,11 +196,17 @@ impl<'a> ConfidenceScorer<'a> {
         let mut names = HashSet::new();
         for row in rows {
             let name = row.into_diagnostic()?;
-            // `Self::name` may reach the method `name` of its type.
-            match name.strip_prefix("Self.") {
-                Some(method) => names.insert(method.to_string()),
-                None => names.insert(name),
+            // `Self::name`, `Self::Assoc::name` and `<T as Trait>::name` may
+            // reach a method `name`.
+            let method = match name.rsplit_once('.') {
+                Some((path, method))
+                    if path == "Self" || path.starts_with("Self.") || path.starts_with('<') =>
+                {
+                    method.to_string()
+                }
+                _ => name,
             };
+            names.insert(method);
         }
         Ok(names)
     }
