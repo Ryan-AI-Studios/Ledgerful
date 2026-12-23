@@ -170,6 +170,7 @@ impl<'a> ObservabilityExtractor<'a> {
                 }
                 Err(e) => {
                     files_skipped += 1;
+                    incomplete = true;
                     warn!(
                         path = %file_path,
                         error = %e,

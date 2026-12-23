@@ -300,6 +300,7 @@ pub(crate) fn derive_file_rows(
 /// Above these, a run derives nothing and the marks stay: the commit hook has
 /// one deadline and other writers wait 5 s at most. Measured on the Engine on
 /// hosted Windows: post-commit took 3.2 s at 100 files and 9 s at 300.
+/// Files to index again are counted and weighed; deleted files are not.
 const MAX_FILES: usize = 100;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Rows of one batch. Counted before the batch is written.

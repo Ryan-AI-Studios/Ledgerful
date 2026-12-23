@@ -375,6 +375,27 @@ fn readers_say_that_rows_can_be_missing__slow() {
     assert_reports_missing_rows(root);
 }
 
+#[test]
+#[allow(non_snake_case)]
+fn ask_says_that_routes_can_be_missing__slow() {
+    let tmp = repo_with_commit_hook();
+    let root = tmp.path();
+    let conn = database(root);
+    conn.execute("DELETE FROM api_routes", []).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('derived_rows_missing:api_routes', '1')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    // No model is configured, so only the lines before the fallback are asked.
+    let (stdout, stderr, _) = run_cli_isolated(root, &["ask", "--timeout", "1", "list routes"]);
+    assert!(
+        stderr.contains("The index may lack rows: API routes"),
+        "stdout={stdout} stderr={stderr}"
+    );
+}
+
 /// An index of an older release has no tracked keys and can have holes.
 #[test]
 #[allow(non_snake_case)]

@@ -742,6 +742,8 @@ fn clear_pinned_inner(
             stmt.execute([id]).into_diagnostic()?;
         }
     }
+    // Before the deletes: it looks for the rows.
+    crate::index::centrality::mark_stale(&tx)?;
     for table in CLEARED_BY_FULL_INDEX {
         if table == "project_files" {
             tx.execute(

@@ -346,6 +346,8 @@ pub fn get_file_id_by_path(conn: &Connection, file_path: &str) -> Result<i64> {
 }
 
 pub fn delete_file_index_dependents(conn: &Connection, file_path: &str) -> Result<()> {
+    // Before the deletes: it looks for the rows.
+    crate::index::centrality::mark_stale(conn)?;
     let file_id_subquery = "SELECT id FROM project_files WHERE file_path = ?1";
     let symbol_id_subquery = "SELECT id FROM project_symbols WHERE file_id IN (SELECT id FROM project_files WHERE file_path = ?1)";
     for statement in [
@@ -414,6 +416,8 @@ pub fn delete_files_index_rows_on(conn: &Connection, file_paths: &[&str]) -> Res
     if file_paths.is_empty() {
         return Ok(());
     }
+    // Before the deletes: it looks for the rows.
+    crate::index::centrality::mark_stale(conn)?;
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS batch_files (id INTEGER PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS batch_symbols (id INTEGER PRIMARY KEY);

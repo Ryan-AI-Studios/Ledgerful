@@ -1416,7 +1416,8 @@ written this way. When rows can be missing, outputs say so and name
 additive and omitted when nothing is missing.
 
 Rows can be missing when: a route file or a handler file was indexed again;
-more than 100 files or 2 MiB changed in one run; one batch held more than
+one run indexed more than 100 files or 2 MiB of files again (deleted files do
+not count); one batch held more than
 50,000 rows; a file changed while it was indexed or does not parse under
 `watch`; a directory with a generated name is new (data models);
 `index --repair-metadata` or a full bootstrap by `--auto-index` ran; or the
@@ -1431,7 +1432,7 @@ It rebuilds the rows and removes the marks, also when no file has changed since.
 | `affectedFlows.status` (`impact`, `scan --impact`, `change-context`, `scan --pr`, `review`) | `incomplete` instead of `available` or `empty_map`, with a note in `notes`; the flows that were found are still listed |
 | `endpoints --changed`, `data-models impact --changed`, `security impact --changed` with no result | `emptyReason: "staleIndex"` instead of `cleanDiff`, and `message` is the note |
 | `endpoints`, `data-models list`, `data-models impact`, `config diff`, `security impact`, `security boundaries`, `services list` / `diff`, `configure` | `indexNote` (string) in `--json`; one line in text |
-| `ask` route questions answered from the index | one more line |
+| `ask` route questions | one more line, also when the index has no matching route (then on stderr) |
 | `change-context`, `impact`, `scan --impact` (also `latest-impact.json`) | one `analysisWarnings` entry: risk reasons and changes may be missing, and which. It covers `riskLevel`, the three deltas, `serviceMapDelta` and `dataFlowMatches`. `change-context` never trims it and adds the command to `nextActions` |
 | `index --check` and `change-context` `freshness[]` | one more row, `id: "derived"`, `status: "stale"`, `source: "indexHead"`, whose `reason` names the tables. `--strict` exits 1 |
 
@@ -1439,11 +1440,11 @@ It rebuilds the rows and removes the marks, also when no file has changed since.
 field. `/api/status` is unchanged and does not report missing rows.
 
 `hotspots --centrality` prints a line on stderr when centrality was computed
-before the last index change; `ledgerful index --analyze-graph` computes it
-again.
+before the last index change, or by an older release; `ledgerful index
+--analyze-graph` computes it again.
 
 `index --incremental --json` adds `obs_files_skipped`, `obs_partial`,
-`env_files_skipped` and `env_partial`. A file that cannot be read is counted as
+`env_filesSkipped` and `env_partial`. A file that cannot be read is counted as
 skipped and has no rows. A file that changed during the run is also counted, and
 its table stays as it was (`*_partial: true`).
 
