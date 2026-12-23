@@ -543,7 +543,7 @@ Quiet success prints the assurance line immediately before `Verification passed`
 |---|---|
 | `language` | `deno`, `python`, `go` or `node` |
 | `coverage` | `checks`, `partly-checked`, `whitespace-only`, `none` or `incomplete`. It says how much of the changed set the plan covered. It is not the verdict: read `ok` |
-| `reason` | only when `coverage` is `none`: `no-examined-changes`, `git-unavailable`, `documents-only`, `ignored-paths-only` or `no-steps-planned` |
+| `reason` | only when `coverage` is `none`: `no-examined-changes`, `git-unavailable`, `documents-only`, `ignored-paths-only` or `no-steps-planned`; with `--base-ref`, `no-changes-since-base` takes the place of `no-examined-changes` |
 | `state` | `ran` on an executed payload, `planned` on a dry-run payload |
 | `checkCount` | length of `checksRan` (executed) or `checksPlanned` (dry run) |
 | `checksRan` | executed only: the recorded commands in the order they ran; `description` is present only when the run recorded exactly as many results as the plan has steps and the command at that position equals the planned command; after a run that stopped early it is omitted |
@@ -662,6 +662,11 @@ Failed step example with path enrichment (additive; **schemaVersion stays 1**):
 | `timestamp` | ISO 8601 | From the run report |
 | `txId` | string (omitted when null) | Bound pending transaction if any |
 | `changedTestsNotRun` | string[] (omitted when empty) | Changed Rust test files with tests that a fast run did not run: ignored, outside the nextest `default-filter`, or not readable |
+| `baseRef` | string (omitted without `--base-ref`) | The ref given to `--base-ref`. Also on dry-run payloads |
+| `baseCommit` | string (omitted without `--base-ref`) | Full id of the merge base of that ref and `HEAD`. The run planned for everything that differs between it and the files on disk. Also on dry-run payloads |
+| `baseUsed` | boolean (omitted unless `false`) | `false` when `--base-ref` was given but `[[verify.steps]]` decided the plan. Also on dry-run payloads |
+
+A `--base-ref` that cannot be compared (unknown ref, shallow clone, no or several merge bases, Git failure, full scope) is an error on stderr with no JSON payload. On a `--base-ref` dry run, `cleanTree: true` means that nothing the check examines differs from the merge base; with `baseUsed: false` it describes uncommitted changes only.
 
 A step timeout is `status: "fail"`, `exitCode: 124`, `ok: false`. Manual
 `--timeout 0` is an immediate timeout row (`Duration::ZERO`), not a disabled

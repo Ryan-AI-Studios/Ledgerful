@@ -9,6 +9,19 @@ use serde::{Deserialize, Serialize};
 /// Distinct from the persisted `VerificationReport` / `latest-verify.json`.
 pub const VERIFY_JSON_SCHEMA_VERSION: u32 = 1;
 
+/// What `verify --base-ref` compared with. Present only when the option was given.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyBaseJson {
+    /// The ref as it was given.
+    pub base_ref: String,
+    /// The merge base of that ref and `HEAD`.
+    pub base_commit: String,
+    /// `false` when `[[verify.steps]]` decided the plan. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_used: Option<bool>,
+}
+
 /// Versioned machine-readable payload for `ledgerful verify --json`.
 /// Built *from* `VerificationReport` — does not extend the persisted report.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,6 +61,9 @@ pub struct VerifyCliJson {
     /// schemaVersion stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "fastCheck")]
     pub fast_check: Option<FastCheckJson>,
+    /// `baseRef`, `baseCommit` and `baseUsed`. schemaVersion stays 1.
+    #[serde(flatten)]
+    pub base: Option<VerifyBaseJson>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -184,6 +200,7 @@ impl VerifyCliJson {
             execution_assurance: Some(execution_assurance),
             selection_evidence: None,
             fast_check: None,
+            base: None,
         }
     }
 

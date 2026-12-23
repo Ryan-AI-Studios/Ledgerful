@@ -343,6 +343,11 @@ pub struct VerifyArgs {
     /// SharedInfra. Pre-push uses `fast`. See `docs/verify-performance.md`.
     #[arg(long, value_name = "SCOPE")]
     pub scope: Option<crate::verify::plan::VerifyScope>,
+    /// With `--scope fast`, plan for everything that differs between the merge
+    /// base of REF and HEAD and the files on disk, committed or not. Without
+    /// it the fast check sees uncommitted changes only.
+    #[arg(long, value_name = "REF", conflicts_with_all = ["command", "health", "signatures", "chain", "against_export", "exact", "strict_signatures", "accept_adoption", "capture_change_evidence"])]
+    pub base_ref: Option<String>,
     /// Refresh empty / unverifiable `test_mapping` before scoped selection
     /// on `--scope fast`. Head-lag (index head behind packet/HEAD) auto-
     /// repairs once without this flag — see `docs/verify-performance.md`.

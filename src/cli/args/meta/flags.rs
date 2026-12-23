@@ -295,6 +295,7 @@ impl Commands {
                 strict_signatures,
                 accept_adoption,
                 dry_run,
+                base_ref,
                 auto_index,
                 allow_full_fallback,
                 capture_change_evidence,
@@ -349,6 +350,9 @@ impl Commands {
                 }
                 if *dry_run {
                     f.push("dry_run");
+                }
+                if base_ref.is_some() {
+                    f.push("base_ref");
                 }
                 // Always note scope was part of the shape (defaulted or not).
                 f.push("scope");

@@ -1,5 +1,7 @@
 //! `ledgerful verify` execution path (0251 extract from `verify/mod.rs`).
 
+use crate::commands::scan::{files_changed_against_work_tree, merge_base_commit};
+use crate::commands::verify::VerifyBaseJson;
 use crate::output::human::print_verify_plan;
 use crate::output::verification::{
     VerificationReporter, dry_run_scope_line, format_assurance_line, print_dry_run_human,
@@ -59,6 +61,9 @@ pub struct ExecuteVerifyOpts {
     pub health: bool,
     pub dry_run: bool,
     pub scope: VerifyScope,
+    /// `--base-ref`: plan for everything that differs from the merge base of
+    /// this ref and `HEAD`. Fast scope only.
+    pub base_ref: Option<String>,
     pub auto_index: bool,
     pub allow_full_fallback: bool,
     pub json: bool,
@@ -97,6 +102,7 @@ fn execute_verify_inner(
         health,
         dry_run,
         scope,
+        base_ref,
         auto_index,
         allow_full_fallback,
         json,
@@ -106,6 +112,18 @@ fn execute_verify_inner(
         return Err(miette::miette!(
             "--capture-change-evidence cannot be combined with verification diagnostics"
         ));
+    }
+    if base_ref.is_some() {
+        if !scope.is_fast() {
+            return Err(miette::miette!(
+                "--base-ref needs the fast scope; add `--scope fast` (a run that executes defaults to full)"
+            ));
+        }
+        if command_str.is_some() || health || capture_change_evidence {
+            return Err(miette::miette!(
+                "--base-ref cannot be combined with a command, --health or --capture-change-evidence"
+            ));
+        }
     }
     let isolated_preview = isolated_capture_preview(capture_change_evidence, dry_run);
     let capture_budget = capture_change_evidence
@@ -125,6 +143,12 @@ fn execute_verify_inner(
             None,
         ),
     };
+    // Read before anything else looks at the changes: a comparison that cannot
+    // be made is an error, never a clean tree or a fallback.
+    let compared = base_ref
+        .as_deref()
+        .map(|base_ref| compare_with_base(&layout, base_ref))
+        .transpose()?;
     // Keep the exact sampled inputs through the existing emitter. For live
     // verification only a conclusive refusal can bypass ordinary execution.
     let observed_dirty_plan = (capture_change_evidence && scope.is_fast() && command_str.is_none())
@@ -258,6 +282,14 @@ fn execute_verify_inner(
     let config_plan = build_plan_from_config(&config.verify);
     // 0600: captured before `config_plan` is moved into the plan match below.
     let config_plan_used = config_plan.is_some();
+    let base_json = base_ref
+        .zip(compared.as_ref())
+        .map(|(base_ref, compared)| VerifyBaseJson {
+            base_ref,
+            base_commit: compared.merge_base.clone(),
+            base_used: config_plan_used.then_some(false),
+        });
+    let base_line = base_json.as_ref().map(base_line_for);
 
     // CG-F35 (requirement #1, #6): the packet just loaded above feeds
     // `OutcomePredictor` and the plan-reordering heuristics below. If it's
@@ -316,7 +348,15 @@ fn execute_verify_inner(
     let (working_material, rust_crates, non_rust_present) = if sampled_fast_plan.is_some() {
         (WorkingTreeMaterial::Dirty, None, false)
     } else {
-        classify_working_tree_material(layout.root.as_std_path(), detect_rust)
+        classify_working_tree_material(
+            layout.root.as_std_path(),
+            detect_rust,
+            // Configured steps do not use the base.
+            compared
+                .as_ref()
+                .filter(|_| config_plan.is_none())
+                .map(|compared| compared.changes.as_slice()),
+        )
     };
 
     // 0698: the change packet and the Rust memo the fast planner saw, kept only
@@ -399,6 +439,9 @@ fn execute_verify_inner(
                                     allow_full_fallback,
                                     rust_crates,
                                     non_rust_present,
+                                    compared
+                                        .as_ref()
+                                        .map(|compared| compared.examined.as_slice()),
                                 );
                             fast_packet = live_packet;
                             built
@@ -444,6 +487,9 @@ fn execute_verify_inner(
                                         allow_full_fallback,
                                         rust_crates,
                                         non_rust_present,
+                                        compared
+                                            .as_ref()
+                                            .map(|compared| compared.examined.as_slice()),
                                     );
                                 fast_packet = live_packet;
                                 built
@@ -501,6 +547,9 @@ fn execute_verify_inner(
                     }
                 }
 
+                if let Some(compared) = &compared {
+                    check_whitespace_since(&mut plan, &compared.merge_base);
+                }
                 announce_live_plan(&plan, json, dry_run, verbose);
                 for step in &mut plan.steps {
                     step.timeout_secs = cap_auto_step_timeout(step.timeout_secs, timeout_secs);
@@ -644,6 +693,17 @@ fn execute_verify_inner(
         },
     );
 
+    let fast_check = match &compared {
+        Some(_) => fast_check.map(fast_outcome::FastCheckOutcome::since_base),
+        None => fast_check,
+    };
+    if !json
+        && !dry_run
+        && let Some(line) = &base_line
+    {
+        println!("{line}");
+    }
+
     // 0699: a zero-step Deno, Python, Go or Node fast run is saved as "no checks ran".
     // The engine drops this when a step ran or anything failed.
     ctx.no_checks = fast_outcome::no_checks_marker(fast_check.as_ref(), dry_run).map(str::to_owned);
@@ -656,6 +716,7 @@ fn execute_verify_inner(
         prediction_state,
         impact_freshness: impact_freshness.as_ref(),
         fast_check: fast_check.as_ref(),
+        base: base_json.as_ref(),
     };
     let plan_refused = plan.as_ref().is_some_and(|p| p.refused);
     if plan_refused {
@@ -699,6 +760,9 @@ fn execute_verify_inner(
                 .and_then(|p| p.fallback_reason.clone())
                 .unwrap_or_else(|| "fast scope unavailable; refusing full suite".to_string());
             print_fallback_announcement(&reason, true);
+            if let Some(line) = &base_line {
+                println!("{line}");
+            }
             println!("{}", format_assurance_line(&assurance));
             println!(
                 "\n{}",
@@ -856,6 +920,9 @@ fn execute_verify_inner(
                 scope,
                 &assurance,
             );
+        }
+        if let Some(line) = &base_line {
+            println!("{line}");
         }
         if let Some(ack) = &capture_ack {
             print_human(ack.get());
@@ -1212,7 +1279,7 @@ fn observe_dirty_fast_plan(
         return None;
     }
     let (material, rust, non_rust) =
-        classify_working_tree_material(layout.root.as_std_path(), true);
+        classify_working_tree_material(layout.root.as_std_path(), true, None);
     if material != WorkingTreeMaterial::Dirty {
         return None;
     }
@@ -1222,6 +1289,7 @@ fn observe_dirty_fast_plan(
         crate::impact::packet::ImpactPacket::default(),
         rust.is_some_and(RustCrates::is_strict),
         non_rust,
+        None,
     ) {
         Ok(packet) => packet,
         Err(_) => {
@@ -1340,12 +1408,13 @@ fn overlay_fast_classifier_packet(
     packet: crate::impact::packet::ImpactPacket,
 ) -> miette::Result<crate::impact::packet::ImpactPacket> {
     let (_, rust, non_rust_present) =
-        classify_working_tree_material(layout.root.as_std_path(), true);
+        classify_working_tree_material(layout.root.as_std_path(), true, None);
     overlay_fast_classifier_packet_with_rust(
         layout,
         packet,
         rust.is_some_and(crate::verify::plan::RustCrates::is_strict),
         non_rust_present,
+        None,
     )
 }
 
@@ -1354,8 +1423,12 @@ fn overlay_fast_classifier_packet_with_rust(
     mut packet: crate::impact::packet::ImpactPacket,
     rust: bool,
     non_rust_present: bool,
+    since_base: Option<&[crate::git::FileChange]>,
 ) -> miette::Result<crate::impact::packet::ImpactPacket> {
-    let live = crate::git::status::collect_changed_files_for_filter(layout)?;
+    let live = match since_base {
+        Some(changes) => changes.to_vec(),
+        None => crate::git::status::collect_changed_files_for_filter(layout)?,
+    };
     let mut changes: Vec<crate::impact::packet::ChangedFile> = live
         .into_iter()
         .filter(|c| {
@@ -1426,6 +1499,7 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
     allow_full_fallback: bool,
     rust_crates: Option<crate::verify::plan::RustCrates>,
     non_rust_present: bool,
+    since_base: Option<&[crate::git::FileChange]>,
 ) -> (
     crate::verify::plan::VerificationPlan,
     Option<crate::impact::packet::ImpactPacket>,
@@ -1436,6 +1510,7 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
         base,
         rust_crates.is_some_and(crate::verify::plan::RustCrates::is_strict),
         non_rust_present,
+        since_base,
     ) {
         Ok(packet) => packet,
         Err(err) => {
@@ -1523,35 +1598,98 @@ enum WorkingTreeMaterial {
     Unavailable,
 }
 
+/// The changes of a `--base-ref` run, read once so that the material gate and
+/// the planner packet cannot disagree.
+struct ComparedWithBase {
+    merge_base: String,
+    /// What the gate reads: like the live status, without the ignore patterns.
+    changes: Vec<crate::git::FileChange>,
+    /// What the planner reads: `changes` without the ignored paths.
+    examined: Vec<crate::git::FileChange>,
+}
+
+fn compare_with_base(
+    layout: &crate::state::layout::Layout,
+    base_ref: &str,
+) -> Result<ComparedWithBase> {
+    let failed =
+        |err: miette::Report| miette::miette!("cannot compare with --base-ref '{base_ref}': {err}");
+    let root = layout.root.as_std_path();
+    let merge_base = merge_base_commit(root, base_ref).map_err(failed)?;
+    let changes = files_changed_against_work_tree(root, &merge_base).map_err(failed)?;
+    let examined =
+        crate::git::status::filter_ignored_for_layout(layout, changes.clone()).map_err(failed)?;
+    Ok(ComparedWithBase {
+        merge_base,
+        changes,
+        examined,
+    })
+}
+
+fn base_line_for(base: &VerifyBaseJson) -> String {
+    let short = base.base_commit.get(..12).unwrap_or(&base.base_commit);
+    if base.base_used == Some(false) {
+        format!(
+            "Base {} (merge base {short}) was not used: [[verify.steps]] decides the plan.",
+            base.base_ref
+        )
+    } else {
+        format!(
+            "Compared with {} (merge base {short}), including uncommitted changes.",
+            base.base_ref
+        )
+    }
+}
+
+/// The work tree whitespace check sees uncommitted lines only; with a base it
+/// compares the files on disk with the merge base.
+fn check_whitespace_since(plan: &mut VerificationPlan, merge_base: &str) {
+    for step in &mut plan.steps {
+        if step.command == "git diff --check" {
+            step.command = format!("git diff --check {merge_base}");
+            step.description = "Check for whitespace errors since the base".to_string();
+        }
+    }
+}
+
 fn classify_working_tree_material(
     repo_root: &std::path::Path,
     detect_nested: bool,
+    since_base: Option<&[crate::git::FileChange]>,
 ) -> (
     WorkingTreeMaterial,
     Option<crate::verify::plan::RustCrates>,
     bool,
 ) {
-    let Ok(repo) = crate::git::repo::open_repo(repo_root) else {
-        return (WorkingTreeMaterial::Unavailable, None, false);
-    };
-    let Ok(changes) = crate::git::status::get_repo_status(&repo) else {
-        return if detect_nested {
-            (
-                WorkingTreeMaterial::Dirty,
-                Some(crate::verify::plan::RustCrates::Unknown("unreadable")),
-                false,
-            )
-        } else {
-            (WorkingTreeMaterial::Unavailable, None, false)
-        };
+    let live;
+    let changes = match since_base {
+        Some(changes) => changes,
+        None => {
+            let Ok(repo) = crate::git::repo::open_repo(repo_root) else {
+                return (WorkingTreeMaterial::Unavailable, None, false);
+            };
+            let Ok(status) = crate::git::status::get_repo_status(&repo) else {
+                return if detect_nested {
+                    (
+                        WorkingTreeMaterial::Dirty,
+                        Some(crate::verify::plan::RustCrates::Unknown("unreadable")),
+                        false,
+                    )
+                } else {
+                    (WorkingTreeMaterial::Unavailable, None, false)
+                };
+            };
+            live = status;
+            live.as_slice()
+        }
     };
     let outcome = classify_material_changes(
         repo_root,
-        &changes,
+        changes,
         detect_nested,
         crate::verify::plan::repo_has_rust_crates,
     );
-    widen_gate_for_planner_owned_repository(repo_root, &changes, outcome, detect_nested, |root| {
+    widen_gate_for_planner_owned_repository(repo_root, changes, outcome, detect_nested, |root| {
         crate::verify::plan::fast_planner_owns_repository(
             &crate::platform::repository::detect_repository(root),
             root,
@@ -1741,6 +1879,8 @@ struct SelectionInvocation<'a> {
     impact_freshness: Option<&'a ImpactFreshness>,
     /// 0698: the Deno, Python, Go or Node fast outcome, when one applies.
     fast_check: Option<&'a fast_outcome::FastCheckOutcome>,
+    /// `--base-ref`, when it was given.
+    base: Option<&'a VerifyBaseJson>,
 }
 
 impl SelectionInvocation<'_> {
@@ -1937,6 +2077,7 @@ mod overlay_fast_tests {
             allow_full,
             Some(crate::verify::plan::RustCrates::Unknown("unreadable")),
             false,
+            None,
         )
         .0
     }
@@ -2094,6 +2235,35 @@ mod overlay_fast_tests {
 }
 
 #[cfg(test)]
+mod base_ref_whitespace_tests {
+    use super::*;
+    use crate::verify::assurance::is_whitespace_check_since_commit;
+
+    #[test]
+    fn worktree_whitespace_check_compares_with_the_base_and_stays_a_known_command() {
+        let merge_base = "0123456789abcdef0123456789abcdef01234567";
+        let mut plan = VerificationPlan {
+            source: None,
+            steps: vec![
+                manual_step("git diff --check".to_string(), 60),
+                manual_step("git diff --cached --check".to_string(), 60),
+            ],
+            fallback_reason: None,
+            refused: false,
+        };
+        check_whitespace_since(&mut plan, merge_base);
+        assert_eq!(
+            plan.steps[0].command,
+            format!("git diff --check {merge_base}")
+        );
+        assert_eq!(plan.steps[1].command, "git diff --cached --check");
+        assert!(is_whitespace_check_since_commit(&plan.steps[0].command));
+        assert!(!is_whitespace_check_since_commit("git diff --check main"));
+        assert!(!is_whitespace_check_since_commit("git diff --check"));
+    }
+}
+
+#[cfg(test)]
 mod execute_verify_json_gate_tests {
     /// DoD-15: clap-level fatal rejects before `execute_verify` runs — no path
     /// that could emit a partial `VerifyCliJson` payload.
@@ -2214,8 +2384,10 @@ mod execute_verify_json_gate_tests {
         // `layout.root.as_std_path()` this test used to look for. Assert the
         // equivalent fact instead: that snapshot is still classified from the
         // real repo root path, not from an abstract flag.
+        let unspaced: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            prod.contains("classify_working_tree_material(layout.root.as_std_path(), detect_rust)"),
+            unspaced
+                .contains("classify_working_tree_material(layout.root.as_std_path(),detect_rust,"),
             "material snapshot must be classified from the real repo root path"
         );
         let extract_at = prod
