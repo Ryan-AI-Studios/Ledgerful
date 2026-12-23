@@ -287,8 +287,14 @@ impl CozoStorage {
         init::migrate_cozo_schema(self)
     }
 
+    /// Runs a system query that only reads. As a mutable script it would take
+    /// the write lock of the store and wait for another process that writes.
+    fn read_system(&self, script: &str) -> Result<NamedRows> {
+        self.run_script_with_params(script, Default::default(), ScriptMutability::Immutable)
+    }
+
     pub fn get_relations(&self) -> Result<Vec<String>> {
-        let res = self.run_script("::relations")?;
+        let res = self.read_system("::relations")?;
         let mut relations = Vec::new();
         for row in res.rows {
             if let Some(DataValue::Str(name)) = row.first() {
@@ -300,7 +306,7 @@ impl CozoStorage {
 
     pub fn get_indices(&self, relation: &str) -> Result<Vec<String>> {
         let script = format!("::indices {}", relation);
-        let res = self.run_script(&script)?;
+        let res = self.read_system(&script)?;
         let mut indices = Vec::new();
         for row in res.rows {
             if let Some(DataValue::Str(name)) = row.first() {
@@ -317,7 +323,7 @@ impl CozoStorage {
         if !relations.contains(&"snippet_embedding".to_string()) {
             return Ok(None);
         }
-        let res = self.run_script("::columns snippet_embedding")?;
+        let res = self.read_system("::columns snippet_embedding")?;
         for row in res.rows {
             let Some((name, typ)) = cozo_column_name_and_type(&row) else {
                 continue;
@@ -338,7 +344,7 @@ impl CozoStorage {
             ));
         }
         let script = format!("::columns {}", relation);
-        let res = self.run_script(&script)?;
+        let res = self.read_system(&script)?;
         for row in res.rows {
             let Some((name, typ)) = cozo_column_name_and_type(&row) else {
                 continue;

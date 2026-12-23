@@ -2505,16 +2505,9 @@ fn package_distribution_winget_sha_matches_release_yml() {
 }
 
 const AUDIT_IGNORE_IDS: &[&str] = &[
-    "RUSTSEC-2023-0089",
-    "RUSTSEC-2025-0057",
-    "RUSTSEC-2025-0052",
-    "RUSTSEC-2025-0141",
-    "RUSTSEC-2026-0249",
     "RUSTSEC-2024-0449",
     "RUSTSEC-2026-0381",
     "RUSTSEC-2026-0543",
-    "RUSTSEC-2026-0555",
-    "RUSTSEC-2026-0559",
 ];
 
 const FORBIDDEN_AUDIT_IGNORE_IDS: &[&str] = &["RUSTSEC-2026-0253", "RUSTSEC-2026-0186"];
