@@ -1,9 +1,10 @@
+use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
-use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
 pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let mut parser = Parser::new();
@@ -14,14 +15,9 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         .parse(content, None)
         .ok_or_else(|| miette::miette!("Failed to parse Python content"))?;
 
-    let query_str = r#"
-        (function_definition name: (identifier) @name) @symbol
-        (class_definition name: (identifier) @name) @symbol
-    "#;
-
-    let query = Query::new(&language.into(), query_str).into_diagnostic()?;
+    let query = query_cache::get(&query_cache::PYTHON_SYMBOLS)?;
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     let mut symbols = Vec::new();
 

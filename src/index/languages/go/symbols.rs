@@ -1,4 +1,5 @@
 use super::common::{extract_receiver_type, is_exported, node_text};
+use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
@@ -19,27 +20,25 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
 
     // Functions
     extract_via_query(
-        &language.into(),
+        query_cache::get(&query_cache::GO_FUNCTIONS)?,
         &tree,
         content,
-        r#"(function_declaration name: (identifier) @name)"#,
         SymbolKind::Function,
         false,
         &mut symbols,
     )?;
 
     // Methods with receiver qualification
-    extract_methods(&language.into(), &tree, content, &mut symbols)?;
+    extract_methods(&tree, content, &mut symbols)?;
 
     // Type specs: struct / interface / other
-    extract_type_specs(&language.into(), &tree, content, &mut symbols)?;
+    extract_type_specs(&tree, content, &mut symbols)?;
 
     // Top-level const only (skip nested inside funcs/methods/closures)
     extract_via_query(
-        &language.into(),
+        query_cache::get(&query_cache::GO_CONSTANTS)?,
         &tree,
         content,
-        r#"(const_declaration (const_spec name: (identifier) @name))"#,
         SymbolKind::Constant,
         true,
         &mut symbols,
@@ -47,10 +46,9 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
 
     // Top-level var only (skip nested inside funcs/methods/closures)
     extract_via_query(
-        &language.into(),
+        query_cache::get(&query_cache::GO_VARIABLES)?,
         &tree,
         content,
-        r#"(var_declaration (var_spec name: (identifier) @name))"#,
         SymbolKind::Variable,
         true,
         &mut symbols,
@@ -73,17 +71,15 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
 }
 
 fn extract_via_query(
-    language: &tree_sitter::Language,
+    query: &Query,
     tree: &tree_sitter::Tree,
     content: &str,
-    query_str: &str,
     kind: SymbolKind,
     top_level_only: bool,
     symbols: &mut Vec<Symbol>,
 ) -> Result<()> {
-    let query = Query::new(language, query_str).into_diagnostic()?;
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     while let Some(m) = matches.next() {
         for capture in m.captures() {
@@ -163,18 +159,13 @@ fn find_declaration_ancestor(node: tree_sitter::Node) -> Option<tree_sitter::Nod
 }
 
 fn extract_methods(
-    language: &tree_sitter::Language,
     tree: &tree_sitter::Tree,
     content: &str,
     symbols: &mut Vec<Symbol>,
 ) -> Result<()> {
-    let query = Query::new(
-        language,
-        r#"(method_declaration name: (field_identifier) @name)"#,
-    )
-    .into_diagnostic()?;
+    let query = query_cache::get(&query_cache::GO_METHODS)?;
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     while let Some(m) = matches.next() {
         for capture in m.captures() {
@@ -224,18 +215,13 @@ fn extract_methods(
 }
 
 fn extract_type_specs(
-    language: &tree_sitter::Language,
     tree: &tree_sitter::Tree,
     content: &str,
     symbols: &mut Vec<Symbol>,
 ) -> Result<()> {
-    let query = Query::new(
-        language,
-        r#"(type_declaration (type_spec name: (type_identifier) @name) @spec)"#,
-    )
-    .into_diagnostic()?;
+    let query = query_cache::get(&query_cache::GO_TYPE_SPECS)?;
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     while let Some(m) = matches.next() {
         let mut name = String::new();

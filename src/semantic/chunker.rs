@@ -1,7 +1,8 @@
+use crate::index::query_cache;
 use crate::index::symbols::SymbolKind;
 use miette::{IntoDiagnostic, Result, miette};
 use std::path::Path;
-use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
 fn is_standalone_chunk_kind(kind: &SymbolKind) -> bool {
     match kind {
@@ -277,17 +278,9 @@ impl AstChunker {
             .parse(content, None)
             .ok_or_else(|| miette!("Failed to parse TypeScript content"))?;
 
-        let query_str = r#"
-            (function_declaration name: (identifier) @name) @symbol
-            (class_declaration name: (type_identifier) @name) @symbol
-            (interface_declaration name: (type_identifier) @name) @symbol
-            (method_definition name: (property_identifier) @name) @symbol
-            (export_statement declaration: (function_declaration name: (identifier) @name)) @symbol
-        "#;
-
-        let query = Query::new(&language.into(), query_str).into_diagnostic()?;
+        let query = query_cache::get(&query_cache::TYPESCRIPT_CHUNKS)?;
         let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+        let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
         let mut chunks = Vec::new();
         let file_path = path.to_string_lossy().to_string();
@@ -376,14 +369,9 @@ impl AstChunker {
             .parse(content, None)
             .ok_or_else(|| miette!("Failed to parse Python content"))?;
 
-        let query_str = r#"
-            (function_definition name: (identifier) @name) @symbol
-            (class_definition name: (identifier) @name) @symbol
-        "#;
-
-        let query = Query::new(&language.into(), query_str).into_diagnostic()?;
+        let query = query_cache::get(&query_cache::PYTHON_CHUNKS)?;
         let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+        let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
         let mut chunks = Vec::new();
         let file_path = path.to_string_lossy().to_string();

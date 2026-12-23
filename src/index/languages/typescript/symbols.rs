@@ -1,10 +1,11 @@
+use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
 use std::path::Path;
-use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
 /// Extract TypeScript/JavaScript symbols.
 ///
@@ -21,23 +22,13 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
         .parse(content, None)
         .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
 
-    let query_str = r#"
-        (function_declaration name: (identifier) @name) @symbol
-        (class_declaration name: (type_identifier) @name) @symbol
-        (abstract_class_declaration name: (type_identifier) @name) @symbol
-        (interface_declaration name: (type_identifier) @name) @symbol
-        (type_alias_declaration name: (type_identifier) @name) @symbol
-        (enum_declaration name: (identifier) @name) @symbol
-        (method_definition name: (property_identifier) @name) @symbol
-        (method_signature name: (property_identifier) @name) @symbol
-        (abstract_method_signature name: (property_identifier) @name) @symbol
-        (function_signature name: (identifier) @name) @symbol
-        (arrow_function) @arrow
-    "#;
-
-    let query = Query::new(&language, query_str).into_diagnostic()?;
+    let query = query_cache::get(if is_tsx(path) {
+        &query_cache::TSX_SYMBOLS
+    } else {
+        &query_cache::TYPESCRIPT_SYMBOLS
+    })?;
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     let mut symbols = Vec::new();
 
@@ -193,10 +184,19 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
 }
 
 pub(crate) fn select_ts_language(path: Option<&Path>) -> tree_sitter::Language {
-    match path.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
-        Some("tsx") | Some("jsx") => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        _ => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+    if is_tsx(path) {
+        tree_sitter_typescript::LANGUAGE_TSX.into()
+    } else {
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
     }
+}
+
+/// Whether the file needs the JSX-aware grammar.
+fn is_tsx(path: Option<&Path>) -> bool {
+    matches!(
+        path.and_then(|p| p.extension()).and_then(|e| e.to_str()),
+        Some("tsx") | Some("jsx")
+    )
 }
 
 struct ArrowHost {

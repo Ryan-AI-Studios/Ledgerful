@@ -1,10 +1,11 @@
+use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
 use std::collections::BTreeMap;
-use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
 pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let mut parser = Parser::new();
@@ -15,22 +16,9 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         .parse(content, None)
         .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
 
-    // function_signature_item = trait method declarations (no body) — §2.8b coverage.
-    let query_str = r#"
-        (function_item name: (identifier) @name) @symbol
-        (function_signature_item name: (identifier) @name) @symbol
-        (struct_item name: (type_identifier) @name) @symbol
-        (enum_item name: (type_identifier) @name) @symbol
-        (trait_item name: (type_identifier) @name) @symbol
-        (mod_item name: (identifier) @name) @symbol
-        (type_item name: (type_identifier) @name) @symbol
-        (use_declaration) @symbol
-        (impl_item) @symbol
-    "#;
-
-    let query = Query::new(&language.into(), query_str).into_diagnostic()?;
+    let query = query_cache::get(&query_cache::RUST_SYMBOLS)?;
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     let mut symbols = Vec::new();
 
