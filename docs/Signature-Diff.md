@@ -71,9 +71,10 @@ annotations are read as source text and never evaluated.
 
 Previous content is read with **gix** (`git::blob::read_blob_at`), from `HEAD`
 or on a `--base-ref` run from the merge base, not with a
-`Command::new("git")` subprocess. Failure modes (no HEAD, added file, deleted,
-rename via `old_path`, unparseable) degrade to **no delta**, never a false
-positive “signature changed”.
+`Command::new("git")` subprocess. Failure modes (no HEAD or merge base, added file,
+deleted file, unparseable previous version) degrade to **no delta**, never a
+false positive “signature changed”. A renamed file is compared with its previous
+path (`old_path`).
 
 Both use the same previous version. Matching is by `(kind, qualified_name || name)`. Unmatched symbols are
 adds/deletes, not signature changes.
