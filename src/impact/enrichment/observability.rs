@@ -1,5 +1,6 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
 use crate::impact::packet::{CoverageDelta, ImpactPacket};
+use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::languages::{
     extract_error_handling, extract_logging_patterns, extract_telemetry_patterns,
 };
@@ -26,8 +27,10 @@ impl EnrichmentProvider for ObservabilityProvider {
         }
 
         let conn = context.storage.get_connection();
+        // Marked rows can be old or incomplete: a count of them is no baseline.
+        let comparable = !derived_rows::are_missing(conn, DerivedTable::Observability);
 
-        for change in &packet.changes {
+        for change in packet.changes.iter().filter(|_| comparable) {
             let Some(&file_id) = context.file_id_map.get(&change.path) else {
                 continue;
             };
@@ -206,5 +209,83 @@ mod tests {
         assert!(packet.logging_coverage_delta.is_empty());
         assert!(packet.error_handling_delta.is_empty());
         assert!(packet.telemetry_coverage_delta.is_empty());
+    }
+
+    /// Logging deltas of `lib.rs`, which has one `info!`, against two stored
+    /// rows. The rows are stored at schema `seeded_at`, then migrated.
+    fn logging_deltas(seeded_at: usize) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "fn f() { tracing::info!(\"x\"); }\n",
+        )
+        .unwrap();
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        get_migrations().to_version(&mut conn, seeded_at).unwrap();
+        conn.execute(
+            "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
+             VALUES ('lib.rs', 'Rust', 'hash', 1, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let file_id = conn.last_insert_rowid();
+        for _ in 0..2 {
+            conn.execute(
+                "INSERT INTO observability_patterns (file_id, pattern_kind, confidence, in_test, last_indexed_at)
+                 VALUES (?1, 'LOG', 1.0, 0, '2026-01-01T00:00:00Z')",
+                [file_id],
+            )
+            .unwrap();
+        }
+        get_migrations().to_latest(&mut conn).unwrap();
+
+        let storage = StorageManager::init_from_conn(conn);
+        let config = crate::config::model::Config::default();
+        let context = EnrichmentContext {
+            storage: &storage,
+            config: &config,
+            file_id_map: HashMap::from([(PathBuf::from("lib.rs"), file_id)]),
+            project_root: dir.path().to_path_buf(),
+            warnings: Arc::new(Mutex::new(Vec::new())),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+            skip_git_history_enrichment: false,
+            history_budget: None,
+            overall_deadline: None,
+        };
+        let mut packet = ImpactPacket {
+            changes: vec![ChangedFile {
+                path: PathBuf::from("lib.rs"),
+                status: "Modified".to_string(),
+                old_path: None,
+                is_staged: false,
+                symbols: None,
+                imports: None,
+                runtime_usage: None,
+                analysis_status: FileAnalysisStatus::default(),
+                analysis_warnings: Vec::new(),
+                api_routes: Vec::new(),
+                data_models: Vec::new(),
+                ci_gates: Vec::new(),
+            }],
+            ..Default::default()
+        };
+
+        ObservabilityProvider.enrich(&context, &mut packet).unwrap();
+        packet.logging_coverage_delta.len()
+    }
+
+    #[test]
+    fn rows_from_before_the_recount_give_no_delta() {
+        // 63 is the schema before m59.
+        assert_eq!(logging_deltas(63), 0);
+    }
+
+    #[test]
+    fn rows_of_the_current_schema_give_a_delta() {
+        assert_eq!(
+            logging_deltas(crate::state::migrations::get_migrations_count()),
+            1
+        );
     }
 }
