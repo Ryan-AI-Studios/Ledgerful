@@ -18,6 +18,12 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### The full check takes path rules from the work tree (0734)
+
+`ledgerful verify --scope full` took the changed files for `[[overrides]]` in `rules.toml` from the saved impact report only. It now reads them from the work tree, as the quick check does, so it can plan other commands than before, including with no saved report. A saved report of the same change (same files, same `HEAD`) is still used with its predictions. Otherwise predictions are computed from the live change, which holds no symbols. A clean tree plans as before.
+
+When the changed files cannot be listed (for example outside a Git repository) and `rules.toml` has `[[overrides]]`, no path rule of an old report is applied. The plan says so in `fallbackReason`, so `selectionEvidence.basis` reads `fallback-full`. The same applies to the `--scope fast --allow-full-fallback` plan in that case.
+
 ### Settings, data models, error handling and routes stay in the index after a commit (0724)
 
 The commit hook, `--auto-index`, the repair of the quick check and `watch` deleted the environment variable references, data models and logging, error handling and telemetry patterns of each file they indexed again. They are now written again. `riskLevel` and `riskReasons` after a commit include them, so a level that read `low` can now read `medium` or higher. API routes are written again too, also the handler of a route whose file did not change. A run that indexes more than 100 files or 2 MiB of files again (deleted files do not count) writes none of these rows and says that they can be missing; run `ledgerful index --incremental` after such a commit.

@@ -25,10 +25,10 @@ pub(crate) fn execute_verify_health(
     let mut all_ok = true;
 
     let profile = crate::platform::repository::detect_repository(layout.root.as_std_path());
-    let empty_packet = crate::impact::packet::ImpactPacket::default();
+    let live_packet = super::execute::live_change_packet(layout);
     let rules = crate::policy::load::load_rules(layout).unwrap_or_default();
     let effective_plan = crate::verify::plan::build_plan(
-        &empty_packet,
+        &live_packet,
         &rules,
         &[],
         &config.verify,
@@ -162,10 +162,10 @@ fn collect_verify_health_json(
     config: &crate::config::model::Config,
 ) -> VerifyHealthJson {
     let profile = crate::platform::repository::detect_repository(layout.root.as_std_path());
-    let empty_packet = crate::impact::packet::ImpactPacket::default();
+    let live_packet = super::execute::live_change_packet(layout);
     let rules = crate::policy::load::load_rules(layout).unwrap_or_default();
     let effective_plan = crate::verify::plan::build_plan(
-        &empty_packet,
+        &live_packet,
         &rules,
         &[],
         &config.verify,

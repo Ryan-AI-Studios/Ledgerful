@@ -357,9 +357,18 @@ fn execute_verify_inner(
     } else {
         None
     };
+    // The full plan applies path rules to the change of the work tree. A saved
+    // report of another change is replaced before predictions read it.
+    let full_change =
+        if !scope.is_fast() && !health && command_str.is_none() && config_plan.is_none() {
+            use_live_change_for_full_plan(&layout, &mut ctx.packet)
+        } else {
+            FullPlanChange::Saved
+        };
     if let Some(reason) = impact_freshness
         .as_ref()
         .and_then(crate::state::reports::stale_reason_from_freshness)
+        .filter(|_| full_change == FullPlanChange::Saved)
     {
         ctx.add_warning(format!(
             "Verification predictions are based on data where the {reason} — plan ordering may not reflect the current working tree."
@@ -396,6 +405,14 @@ fn execute_verify_inner(
                 .filter(|_| config_plan.is_none())
                 .map(|compared| compared.changes.as_slice()),
         )
+    };
+
+    // A live change that replaced the report is not a clean tree, also when it
+    // holds no legacy file type: the preview must predict as the run does.
+    let working_material = if full_change == FullPlanChange::Live {
+        WorkingTreeMaterial::Dirty
+    } else {
+        working_material
     };
 
     // 0698: the change packet and the Rust memo the fast planner saw, kept only
@@ -559,6 +576,10 @@ fn execute_verify_inner(
                         }
                     }
                 };
+
+                if full_change == FullPlanChange::Unreadable {
+                    note_path_rules_not_applied(&mut plan, &rules);
+                }
 
                 // Apply probabilistic ordering if storage is available
                 if let Some(stg) = &ctx.storage
@@ -1593,6 +1614,86 @@ fn is_material_for_profile(path: &std::path::Path, rust: bool) -> bool {
     }
 }
 
+const PATH_RULES_NOT_APPLIED: &str =
+    "Path rules in rules.toml were not applied: the changed files could not be read.";
+
+/// Where the changed files of a full plan come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullPlanChange {
+    /// The saved report as it is: it describes this change, or nothing changed.
+    Saved,
+    /// The live change replaced a missing report or one of another change.
+    Live,
+    /// The changed files could not be listed. No report is used.
+    Unreadable,
+}
+
+/// Make `packet` describe the change of the work tree, read as the quick check
+/// reads it. Nothing is stored.
+fn use_live_change_for_full_plan(
+    layout: &crate::state::layout::Layout,
+    packet: &mut Option<crate::impact::packet::ImpactPacket>,
+) -> FullPlanChange {
+    // `rust: true` keeps every path a rule could name, not only source files.
+    let live = match overlay_fast_classifier_packet_with_rust(
+        layout,
+        crate::impact::packet::ImpactPacket::default(),
+        true,
+        false,
+        None,
+    ) {
+        Ok(live) => live,
+        Err(err) => {
+            debug!("full-scope live change unavailable: {err}");
+            *packet = None;
+            return FullPlanChange::Unreadable;
+        }
+    };
+    if live.changes.is_empty() {
+        return FullPlanChange::Saved;
+    }
+    let same_change = packet.as_ref().is_some_and(|saved| {
+        let saved_paths: std::collections::BTreeSet<&std::path::Path> = saved
+            .changes
+            .iter()
+            .map(|change| change.path.as_path())
+            .filter(|path| is_material_or_cheap_verify_path(path, true))
+            .collect();
+        let live_paths: std::collections::BTreeSet<&std::path::Path> = live
+            .changes
+            .iter()
+            .map(|change| change.path.as_path())
+            .collect();
+        saved.head_hash == live.head_hash && saved_paths == live_paths
+    });
+    if same_change {
+        return FullPlanChange::Saved;
+    }
+    *packet = Some(live);
+    FullPlanChange::Live
+}
+
+/// The live change for `--health`, so that it looks for the programs of the
+/// path rules that a run would use.
+pub(super) fn live_change_packet(
+    layout: &crate::state::layout::Layout,
+) -> crate::impact::packet::ImpactPacket {
+    let mut packet = None;
+    use_live_change_for_full_plan(layout, &mut packet);
+    packet.unwrap_or_default()
+}
+
+/// Without path rules there is nothing to say.
+fn note_path_rules_not_applied(plan: &mut VerificationPlan, rules: &crate::policy::rules::Rules) {
+    if rules.overrides.is_empty() {
+        return;
+    }
+    plan.fallback_reason = Some(match plan.fallback_reason.take() {
+        Some(reason) => format!("{reason}. {PATH_RULES_NOT_APPLIED}"),
+        None => PATH_RULES_NOT_APPLIED.to_string(),
+    });
+}
+
 /// Live overlay + classifier for `--scope fast` dirty trees. Shared by Some-packet
 /// and None-packet (P2) arms. Overlay failure is fail-closed (snapshot or refuse).
 ///
@@ -1643,9 +1744,14 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
             }
             match snapshot {
                 Some(packet) => {
-                    let plan = crate::verify::plan::build_plan_scoped_with_rust_crates(
+                    // An old report must not decide which path rules run.
+                    let without_path_rules = crate::policy::rules::Rules {
+                        overrides: Vec::new(),
+                        ..rules.clone()
+                    };
+                    let mut plan = crate::verify::plan::build_plan_scoped_with_rust_crates(
                         packet,
-                        rules,
+                        &without_path_rules,
                         predicted,
                         verify_config,
                         profile,
@@ -1656,6 +1762,9 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
                         allow_full_fallback,
                         rust_crates,
                     );
+                    if !plan.refused && plan.fallback_reason.is_some() {
+                        note_path_rules_not_applied(&mut plan, rules);
+                    }
                     return (plan, None);
                 }
                 None => {
@@ -1674,6 +1783,7 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
                                 .to_string(),
                         );
                         plan.refused = false;
+                        note_path_rules_not_applied(&mut plan, rules);
                         return (plan, None);
                     }
                     return (
@@ -2288,6 +2398,73 @@ mod overlay_fast_tests {
                 .unwrap()
                 .contains("malformed Cargo.toml")
         );
+    }
+
+    #[test]
+    fn full_plan_keeps_a_report_only_when_it_describes_the_change() {
+        let dir = tempdir().unwrap();
+        init_repo_with_commit(dir.path());
+        fs::write(dir.path().join("CHANGELOG.md"), "unreleased\n").unwrap();
+        let layout = Layout::new(camino::Utf8Path::from_path(dir.path()).unwrap());
+        let mut current = overlay_fast_classifier_packet(&layout, ImpactPacket::default()).unwrap();
+        current.risk_reasons = vec!["from the report".to_string()];
+
+        let mut packet = Some(current.clone());
+        assert_eq!(
+            super::use_live_change_for_full_plan(&layout, &mut packet),
+            super::FullPlanChange::Saved
+        );
+        assert_eq!(packet.unwrap().risk_reasons, current.risk_reasons);
+
+        let mut packet = Some(snapshot_with_src());
+        assert_eq!(
+            super::use_live_change_for_full_plan(&layout, &mut packet),
+            super::FullPlanChange::Live
+        );
+        let paths: Vec<PathBuf> = packet
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        assert_eq!(paths, [PathBuf::from("CHANGELOG.md")]);
+    }
+
+    #[test]
+    fn unreadable_change_applies_no_path_rule_and_says_so() {
+        let dir = tempdir().unwrap(); // intentionally not a Git repository
+        let layout = Layout::new(camino::Utf8Path::from_path(dir.path()).unwrap());
+        let rules: crate::policy::rules::Rules = toml::from_str(
+            "[[overrides]]\npattern = \"src/**\"\nrequired_verifications = [\"old-rule\"]\n",
+        )
+        .unwrap();
+        let snapshot = snapshot_with_src();
+        for saved in [Some(&snapshot), None] {
+            let plan = super::build_fast_scoped_from_overlay_or_fail_closed(
+                saved,
+                &layout,
+                &rules,
+                &[],
+                &crate::config::model::VerifyConfig::default(),
+                &crate::platform::repository::RepositoryProfile::default(),
+                None,
+                false,
+                true,
+                None,
+                false,
+                None,
+            )
+            .0;
+            assert!(!plan.steps.iter().any(|step| step.command == "old-rule"));
+            assert!(
+                plan.fallback_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains(super::PATH_RULES_NOT_APPLIED),
+                "{:?}",
+                plan.fallback_reason
+            );
+        }
     }
 
     #[test]
