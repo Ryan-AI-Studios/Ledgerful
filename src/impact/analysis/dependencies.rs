@@ -3,6 +3,12 @@ use crate::impact::analysis::ImpactProvider;
 use crate::impact::packet::{ImpactPacket, RiskImpact};
 use crate::policy::rules::Rules;
 use miette::Result;
+use std::collections::BTreeSet;
+
+fn model_weight(kind: &str, weight_mult: f64) -> u32 {
+    let weight = if kind == "GENERATED" { 20 } else { 35 };
+    (weight as f64 * weight_mult) as u32
+}
 
 /// Provider that analyzes dependency-related risk: coupling, data contracts, and APIs.
 pub struct DependencyImpactProvider;
@@ -36,33 +42,70 @@ impl ImpactProvider for DependencyImpactProvider {
         }
         total_weight += structural_weight;
 
+        // Routes and models of a compared file are reasons only when they
+        // changed (0732). A path can be listed twice; it is compared once.
+        let compared = packet.change_basis.surfaces.as_ref();
+
         // 2. Data Contract Risk
-        // 2. Data Contract Risk
+        let mut counted = BTreeSet::new();
         for change in &packet.changes {
             let weight_mult = config.impact.get_path_weight(&change.path);
-            for model in &change.data_models {
-                let weight = if model.model_kind == "GENERATED" {
-                    20
-                } else {
-                    35
-                };
-                total_weight += (weight as f64 * weight_mult) as u32;
-                reasons.push(format!(
-                    "Data model changed: {} ({})",
-                    model.model_name, model.model_kind
-                ));
+            match compared.and_then(|files| files.get(&change.path)?.models.as_ref()) {
+                Some(models) => {
+                    if counted.insert(&change.path) {
+                        for model in models {
+                            total_weight += model_weight(&model.kind, weight_mult);
+                            let what = if model.removed { "removed" } else { "changed" };
+                            reasons.push(format!(
+                                "Data model {what}: {} ({})",
+                                model.name, model.kind
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    for model in &change.data_models {
+                        total_weight += model_weight(&model.model_kind, weight_mult);
+                        reasons.push(format!(
+                            "Data model changed: {} ({})",
+                            model.model_name, model.model_kind
+                        ));
+                    }
+                }
             }
         }
 
         // 3. API Surface Risk
+        let mut counted = BTreeSet::new();
         for change in &packet.changes {
             let weight_mult = config.impact.get_path_weight(&change.path);
-            for route in &change.api_routes {
-                reasons.push(format!(
-                    "Public API route change: {} {}",
-                    route.method, route.path_pattern
-                ));
-                total_weight += (30.0 * weight_mult) as u32;
+            let route_weight = (30.0 * weight_mult) as u32;
+            match compared.and_then(|files| files.get(&change.path)?.routes.as_ref()) {
+                Some(routes) => {
+                    if counted.insert(&change.path) {
+                        for route in routes {
+                            let what = if route.removed {
+                                "removal"
+                            } else {
+                                "route change"
+                            };
+                            reasons.push(format!(
+                                "Public API {what}: {} {}",
+                                route.method, route.path_pattern
+                            ));
+                            total_weight += route_weight;
+                        }
+                    }
+                }
+                None => {
+                    for route in &change.api_routes {
+                        reasons.push(format!(
+                            "Public API route change: {} {}",
+                            route.method, route.path_pattern
+                        ));
+                        total_weight += route_weight;
+                    }
+                }
             }
         }
 

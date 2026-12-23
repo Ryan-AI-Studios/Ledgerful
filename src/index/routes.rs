@@ -34,6 +34,15 @@ pub struct ExtractedRoute {
     pub owning_service: Option<String>,
     #[serde(default)]
     pub consumers: Option<Vec<String>>,
+    /// What is registered for the path, as written: handlers, middleware,
+    /// decorators. A change of it, or of a function it names, is a change of
+    /// the route (0732). Not stored.
+    #[serde(skip)]
+    pub arguments: Vec<String>,
+    /// The layers and inline prefixes that the router expression puts on the
+    /// route, as written. Not stored.
+    #[serde(skip)]
+    pub router_calls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -507,6 +516,8 @@ mod tests {
             schema_refs: None,
             owning_service: None,
             consumers: None,
+            arguments: Vec::new(),
+            router_calls: Vec::new(),
         };
         let r2 = r1.clone();
         assert_eq!(r1, r2);
