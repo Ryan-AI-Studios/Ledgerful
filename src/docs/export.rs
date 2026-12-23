@@ -6,7 +6,7 @@
 use crate::index::call_graph::{CallGraphState, call_graph_state};
 use crate::index::test_mapping::is_test_path;
 use camino::{Utf8Path, Utf8PathBuf};
-use miette::{IntoDiagnostic, Result, WrapErr, miette};
+use miette::{IntoDiagnostic, Result, miette};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -100,7 +100,7 @@ pub fn export(
             "The index holds no files. Run `ledgerful index --full` to fill it.\n".to_string()
         } else if document.needs_calls && !graph_complete {
             "The call graph is not complete, so no dependencies are listed. \
-             Run `ledgerful index --full` to build it.\n"
+             Run `ledgerful index --incremental` to build it.\n"
                 .to_string()
         } else {
             (document.body)(conn)?
@@ -121,9 +121,7 @@ fn write_atomic(path: &Utf8Path, content: &str) -> Result<()> {
             let _ = std::fs::remove_file(&temporary);
         })
     });
-    written
-        .into_diagnostic()
-        .wrap_err_with(|| format!("Failed to write {path}"))
+    written.map_err(|error| miette!("Failed to write {path}: {error}"))
 }
 
 fn repository_path(path: String) -> String {
@@ -183,9 +181,7 @@ fn module_dependencies<'a>(files: impl Iterator<Item = (&'a (String, String), &'
     modules
 }
 
-fn from_product_code<'a>(
-    edges: &'a Edges,
-) -> impl Iterator<Item = (&'a (String, String), &'a u64)> {
+fn from_product_code(edges: &Edges) -> impl Iterator<Item = (&(String, String), &u64)> {
     edges.iter().filter(|((from, _), _)| !is_test_path(from))
 }
 
@@ -251,8 +247,9 @@ fn dependency_diagram(shown_from: Edges, in_all: usize) -> String {
         );
     }
     let text = format!(
-        "The diagram shows {} of the {in_all} dependencies in the table: those with the \
-         most calls, without calls made from test files. The numbers count calls.\n",
+        "The diagram leaves out calls made from test files and shows at most \
+         {MAX_DIAGRAM_EDGES} dependencies, those with the most calls: {} here, {in_all} in \
+         the table. The numbers count calls.\n",
         strongest.len()
     );
     let chart = flowchart(
@@ -263,7 +260,8 @@ fn dependency_diagram(shown_from: Edges, in_all: usize) -> String {
     format!("{text}\n{chart}")
 }
 
-const CALLS_NOTE: &str = "Calls whose target is not known are not included.";
+const CALLS_NOTE: &str = "Targets are matched by name and path, so a link can be wrong; \
+     calls whose target is not known are not included.";
 
 fn dependency_table(edges: &Edges) -> String {
     table(

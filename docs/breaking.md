@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### Exported documents that no longer exist (0738)
 
-`ledgerful index --export-docs` no longer writes `adr_staleness`, `call_graph_detail`, `change_hotspots`, `coverage_gaps`, `data_flow_diagram`, `dependency_health`, `federation_summary`, `observability_signals`, `semantic_neighbors`, `service_boundary`, `symbol_table` or `token_provenance`: they were empty, held one sentence or listed internal ids. `--doc-type` now refuses these and other unknown names. Files that an older release wrote stay in `.ledgerful/docs`; delete them if you do not want them. The Rust items `ledgerful::docs::generator`, `docs::templates` and `docs::types` are replaced by `ledgerful::docs::export`.
+`ledgerful index --export-docs` no longer writes `adr_staleness`, `call_graph_detail`, `change_hotspots`, `coverage_gaps`, `data_flow_diagram`, `dependency_health`, `federation_summary`, `observability_signals`, `semantic_neighbors`, `service_boundary`, `symbol_table` or `token_provenance`: they were empty, held one sentence or listed internal ids. `--export-docs --doc-type` now refuses these and other unknown names. Files that an older release wrote stay in `.ledgerful/docs`; delete them if you do not want them. The Rust items `ledgerful::docs::generator`, `docs::templates` and `docs::types` are replaced by `ledgerful::docs::export`.
 
 ### Calls through an imported Rust type are resolved (0731)
 
