@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### Exact semantic search and one index rebuild (0743)
 
-`ledger.cozo` keeps its format, and an older Ledgerful can still open it. The first command that writes snippets, normally `ledgerful index --semantic`, builds the vector index of an existing store again, once, and removes the text index `snippet_embedding:fts_idx`, which no query read. Embeddings are kept. Results can change, because a query now compares with every vector in stores of up to about 50,000 snippets, where the index used to miss some near ones.
+`ledger.cozo` keeps its format, and an older Ledgerful can still open it. The first `ledgerful index --semantic` builds the vector index of an existing store again, once, because row changes by older versions left wrong link counts in it, and removes the text index `snippet_embedding:fts_idx`, which no query read. Embeddings are kept. Results can change, because a query now compares with every vector in stores of up to about 50,000 snippets, where the index used to miss some near ones.
 
 The graph file is now read through a memory map. If the disk or a network share that holds `.ledgerful/state` fails during a read, the operating system can end the process instead of reporting an error. On Windows, another program cannot shorten or replace `ledger.cozo` while Ledgerful has it open.
 

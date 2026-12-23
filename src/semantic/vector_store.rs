@@ -179,11 +179,17 @@ impl<'a> VectorStore<'a> {
                 );
                 // HP3: must drop FTS + HNSW indices before dropping the relation.
                 // Cozo uses `::remove` to drop a stored relation (`:drop` is a no-op here).
-                for script in [
-                    "::fts drop snippet_embedding:fts_idx",
-                    "::hnsw drop snippet_embedding:snippet_idx",
-                    "::remove snippet_embedding",
-                ] {
+                // Only a store of an older release has the text index (0743).
+                let indices = self.storage.get_indices("snippet_embedding")?;
+                let has_text_index = indices.iter().any(|name| name == "fts_idx");
+                for script in has_text_index
+                    .then_some("::fts drop snippet_embedding:fts_idx")
+                    .into_iter()
+                    .chain([
+                        "::hnsw drop snippet_embedding:snippet_idx",
+                        "::remove snippet_embedding",
+                    ])
+                {
                     if let Err(e) = self.storage.run_script(script) {
                         warn!("Failed to run migration cleanup script: {script} — {e}");
                     }
@@ -194,22 +200,35 @@ impl<'a> VectorStore<'a> {
             if self.storage.is_read_only() {
                 return Ok(());
             }
-            let indices = self.storage.get_indices("snippet_embedding")?;
-            // 0743: no query reads this text index; it only costs time.
-            if indices.iter().any(|name| name == "fts_idx")
-                && let Err(e) = self
-                    .storage
-                    .run_script("::fts drop snippet_embedding:fts_idx")
-            {
-                warn!("Failed to drop the unused snippet text index: {e}");
+            if !self.skip_hnsw {
+                let indices = self.storage.get_indices("snippet_embedding")?;
+                if !indices.iter().any(|name| name == "snippet_idx") {
+                    self.rebuild_hnsw_index()?;
+                }
             }
-            if !self.skip_hnsw
-                && (!indices.iter().any(|name| name == "snippet_idx")
-                    || (relations.iter().any(|name| name == "cozo_meta")
-                        && !self.index_build_is_current()?))
-            {
-                self.rebuild_hnsw_index()?;
-            }
+        }
+        Ok(())
+    }
+
+    /// Bring the indexes of an older store up to date, once (0743). Only
+    /// `index --semantic` calls this: a question must not wait for it.
+    pub(crate) fn refresh_older_indexes(&self) -> Result<()> {
+        let indices = self.storage.get_indices("snippet_embedding")?;
+        // No query reads this text index; it only costs time.
+        if indices.iter().any(|name| name == "fts_idx")
+            && let Err(e) = self
+                .storage
+                .run_script("::fts drop snippet_embedding:fts_idx")
+        {
+            warn!("Failed to drop the unused snippet text index: {e}");
+        }
+        let has_meta = self
+            .storage
+            .get_relations()?
+            .iter()
+            .any(|name| name == "cozo_meta");
+        if !self.skip_hnsw && has_meta && !self.index_build_is_current()? {
+            self.rebuild_hnsw_index()?;
         }
         Ok(())
     }
@@ -929,23 +948,28 @@ mod tests {
         // A store that carries the mark keeps its index.
         let planted = plant();
         assert_ne!(planted, fresh);
-        VectorStore::new(&storage, 3, false).expect("open a marked store");
+        store.refresh_older_indexes().expect("marked store");
         assert_eq!(indices(), planted);
 
         run("?[key] <- [['snippet_index_build']] :rm cozo_meta {key}");
         run("::fts create snippet_embedding:fts_idx {extractor: name, tokenizer: Simple}");
         assert_ne!(indices(), planted);
         // With the vector index switched off, only the text index goes.
-        VectorStore::new(&storage, 3, true).expect("open without the vector index");
+        VectorStore::new(&storage, 3, true)
+            .and_then(|store| store.refresh_older_indexes())
+            .expect("without the vector index");
         assert_eq!(indices(), planted);
 
-        VectorStore::new(&storage, 3, false).expect("open an older store");
+        // Opening the store, as `ask` does, changes nothing.
+        let store = VectorStore::new(&storage, 3, false).expect("open an older store");
+        assert_eq!(indices(), planted);
+        store.refresh_older_indexes().expect("older store");
         assert_eq!(indices(), fresh);
         let hits = store.query(vec![1.0, 0.0, 0.0], 1).expect("query");
         assert_eq!(hits.len(), 1);
 
         let planted = plant();
-        VectorStore::new(&storage, 3, false).expect("open again");
+        store.refresh_older_indexes().expect("second time");
         assert_eq!(indices(), planted);
     }
 
