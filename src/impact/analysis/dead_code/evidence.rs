@@ -38,7 +38,7 @@ impl<'a> ConfidenceScorer<'a> {
             if cache.contains(&symbol_id) {
                 return Ok(Some(0.0));
             }
-            return self.unreachable_or_unknown_call(symbol, file_path);
+            return self.unreachable_or_unknown_call(symbol, symbol_id, file_path);
         }
 
         let reachable = match self.cozo {
@@ -48,7 +48,7 @@ impl<'a> ConfidenceScorer<'a> {
 
         match reachable {
             Ok(true) => Ok(Some(0.0)),
-            Ok(false) => self.unreachable_or_unknown_call(symbol, file_path),
+            Ok(false) => self.unreachable_or_unknown_call(symbol, symbol_id, file_path),
             Err(e) => {
                 warn!("Reachability query failed for {}: {}", symbol.name, e);
                 Ok(None)
@@ -57,14 +57,18 @@ impl<'a> ConfidenceScorer<'a> {
     }
 
     /// A method that an unbound call may reach is unknown, not dead (lock 4,
-    /// 0739). Query `Err` keeps unreachable (do not convert a broken lookup into
-    /// unknown).
+    /// 0739), and so is what such a method calls. Query `Err` keeps unreachable
+    /// (do not convert a broken lookup into unknown).
     fn unreachable_or_unknown_call(
         &self,
         symbol: &Symbol,
+        symbol_id: i64,
         file_path: &Path,
     ) -> Result<Option<f64>> {
-        match self.has_unbound_call_by_name(symbol, file_path) {
+        let unknown = self
+            .has_unbound_call_by_name(symbol, file_path)
+            .and_then(|by_name| Ok(by_name || self.is_called_below_unknown(symbol_id)?));
+        match unknown {
             Ok(true) => Ok(None),
             Ok(false) => Ok(Some(1.0)),
             Err(e) => {
@@ -72,6 +76,72 @@ impl<'a> ConfidenceScorer<'a> {
                 Ok(Some(1.0))
             }
         }
+    }
+
+    /// True when a method that an unbound call may reach leads to `symbol_id`.
+    fn is_called_below_unknown(&self, symbol_id: i64) -> Result<bool> {
+        if let Some(ids) = self.called_below_unknown.borrow().as_ref() {
+            return Ok(ids.contains(&symbol_id));
+        }
+        let loaded = self.load_called_below_unknown()?;
+        let hit = loaded.contains(&symbol_id);
+        *self.called_below_unknown.borrow_mut() = Some(loaded);
+        Ok(hit)
+    }
+
+    /// Every symbol that is called, directly or not, by a method for which
+    /// [`Self::has_unbound_call_by_name`] holds. One pass over the edges.
+    fn load_called_below_unknown(&self) -> Result<HashSet<i64>> {
+        let names = self.load_unbound_call_names()?;
+        let conn = self.storage.get_connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT ps.id, ps.symbol_name FROM project_symbols ps \
+                 JOIN project_files pf ON ps.file_id = pf.id \
+                 WHERE ps.symbol_kind IN ('Function', 'Method') \
+                   AND ((pf.file_path LIKE '%.rs' AND instr(ps.qualified_name, '.') > 0) \
+                     OR instr(ps.metadata, '\"impl_trait\"') > 0)",
+            )
+            .into_diagnostic()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .into_diagnostic()?;
+        let mut queue = Vec::new();
+        for row in rows {
+            let (id, name) = row.into_diagnostic()?;
+            if names.contains(&name) {
+                queue.push(id);
+            }
+        }
+        let callees = self.load_callees()?;
+        let mut called = HashSet::new();
+        while let Some(id) = queue.pop() {
+            for &callee in callees.get(&id).into_iter().flatten() {
+                if called.insert(callee) {
+                    queue.push(callee);
+                }
+            }
+        }
+        Ok(called)
+    }
+
+    /// Callee ids by caller id, for every bound edge.
+    fn load_callees(&self) -> Result<HashMap<i64, Vec<i64>>> {
+        let conn = self.storage.get_connection();
+        let mut stmt = conn
+            .prepare("SELECT caller_symbol_id, callee_symbol_id FROM structural_edges WHERE callee_symbol_id IS NOT NULL")
+            .into_diagnostic()?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .into_diagnostic()?;
+        let mut callees: HashMap<i64, Vec<i64>> = HashMap::new();
+        for row in rows {
+            let (caller, callee) = row.into_diagnostic()?;
+            callees.entry(caller).or_default().push(callee);
+        }
+        Ok(callees)
     }
 
     /// Only for methods of trait impls and Rust methods (`Type.name`). A free
@@ -194,18 +264,7 @@ impl<'a> ConfidenceScorer<'a> {
             return Ok(false);
         }
 
-        let mut stmt = conn
-            .prepare("SELECT caller_symbol_id, callee_symbol_id FROM structural_edges WHERE callee_symbol_id IS NOT NULL")
-            .into_diagnostic()?;
-        let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
-        let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-            .into_diagnostic()?;
-        for row in rows {
-            let (caller, callee) = row.into_diagnostic()?;
-            adj.entry(caller).or_default().push(callee);
-        }
-        drop(stmt);
+        let adj = self.load_callees()?;
 
         let mut visited: HashSet<i64> = HashSet::new();
         let mut queue: Vec<i64> = entrypoint_ids.iter().copied().collect();
@@ -250,18 +309,7 @@ impl<'a> ConfidenceScorer<'a> {
             .collect();
         drop(stmt);
 
-        let mut stmt = conn
-            .prepare("SELECT caller_symbol_id, callee_symbol_id FROM structural_edges WHERE callee_symbol_id IS NOT NULL")
-            .into_diagnostic()?;
-        let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
-        let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-            .into_diagnostic()?;
-        for row in rows {
-            let (caller, callee) = row.into_diagnostic()?;
-            adj.entry(caller).or_default().push(callee);
-        }
-        drop(stmt);
+        let adj = self.load_callees()?;
 
         let mut visited: HashSet<i64> = HashSet::new();
         let mut queue: Vec<i64> = entrypoint_ids.iter().copied().collect();
