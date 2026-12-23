@@ -506,6 +506,7 @@ pub(crate) fn restore<'a>(
     built: Built,
     new_names: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
+    let mut routes_back = built.routes;
     // Without earlier routes, the batch resolved its own when it wrote them.
     if before.route_rows > 0 {
         let names: HashSet<&str> = before
@@ -515,18 +516,25 @@ pub(crate) fn restore<'a>(
             .chain(new_names)
             .collect();
         resolve_again(conn, &names)?;
-        // As a fresh index does, when the batch took the last symbol.
-        conn.execute(
-            "DELETE FROM api_routes WHERE NOT EXISTS (SELECT 1 FROM project_symbols)",
-            [],
-        )
-        .into_diagnostic()?;
+        // As a fresh index does, when the batch took the last symbol. The next
+        // batch of the same run can bring symbols: the routes would be back
+        // then, but their files are not read again. So the mark stays.
+        let removed = conn
+            .execute(
+                "DELETE FROM api_routes WHERE NOT EXISTS (SELECT 1 FROM project_symbols)",
+                [],
+            )
+            .into_diagnostic()?;
+        if removed > 0 {
+            set_missing(conn, DerivedTable::ApiRoutes)?;
+            routes_back = false;
+        }
     }
     for (table, back) in [
         (DerivedTable::EnvReferences, built.env),
         (DerivedTable::DataModels, built.models),
         (DerivedTable::Observability, built.patterns),
-        (DerivedTable::ApiRoutes, built.routes),
+        (DerivedTable::ApiRoutes, routes_back),
     ] {
         if back && !before.marked.contains(&table) {
             clear_mark(conn, table)?;
@@ -678,6 +686,41 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM env_references", [], |row| row.get(0))
             .unwrap();
         assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn routes_removed_with_the_last_symbol_stay_marked() {
+        let storage = storage();
+        let conn = storage.get_connection();
+        extracted(conn);
+        conn.execute_batch(
+            "INSERT INTO project_files (id, file_path, last_indexed_at) \
+             VALUES (1, 'app.js', 'now'), (2, 'lib.js', 'now'); \
+             INSERT INTO project_symbols \
+             (file_id, qualified_name, symbol_name, symbol_kind, last_indexed_at) \
+             VALUES (2, 'help', 'help', 'Function', 'now'); \
+             INSERT INTO api_routes \
+             (method, path_pattern, handler_file_id, framework, last_indexed_at) \
+             VALUES ('GET', '/health', 1, 'express', 'now');",
+        )
+        .unwrap();
+        let routes = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM api_routes", [], |row| row.get(0))
+                .unwrap()
+        };
+        let run = || {
+            let before = before_delete(conn, &["lib.js"]).unwrap();
+            restore(conn, &before, Built::NOTHING_TO_BUILD, std::iter::empty()).unwrap();
+        };
+
+        run();
+        assert_eq!(routes(), 1);
+        assert!(missing_names(conn).is_empty());
+
+        conn.execute("DELETE FROM project_symbols", []).unwrap();
+        run();
+        assert_eq!(routes(), 0);
+        assert_eq!(missing_names(conn), ["api_routes"]);
     }
 
     #[test]
