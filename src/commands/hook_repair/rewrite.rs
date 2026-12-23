@@ -650,7 +650,15 @@ fn repair_hooks_in_dir(
             continue;
         };
         let name = name.to_string();
-        let content = fs::read_to_string(hook_path.as_std_path()).into_diagnostic()?;
+        let content = match fs::read_to_string(hook_path.as_std_path()) {
+            Ok(content) => content,
+            // A user's own post-merge need not be text.
+            Err(_) if name == "post-merge" => {
+                report.skipped.push(name);
+                continue;
+            }
+            Err(e) => return Err(e).into_diagnostic(),
+        };
         let (rewritten, changed, near_misses) = repair_content(&content);
 
         for block in near_misses {

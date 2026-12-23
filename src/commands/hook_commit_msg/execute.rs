@@ -6,7 +6,7 @@ use super::record::{LinkPendingArgs, link_pending_provenance};
 use super::sot::{ProvenanceSotClass, resolve_provenance_sot};
 use super::staged::{canonical_entity, capture_staged_snapshot, get_staged_files};
 use crate::commands::helpers::{get_layout, load_ledger_config};
-use crate::commands::hook_sidecar::CODE_INTENT_NEVER_UNDER_ENFORCE;
+use crate::commands::hook_sidecar::{CODE_INTENT_NEVER_UNDER_ENFORCE, pending_merge_parents};
 use miette::{IntoDiagnostic, Result};
 use std::fs;
 use std::path::Path;
@@ -58,8 +58,15 @@ pub fn execute_hook_commit_msg(msg_file: &Path) -> Result<()> {
         .trim()
         .to_string();
 
+    // Only a merge that Git commits itself hands over MERGE_MSG. A merge
+    // finished by `git commit` is an ordinary commit.
+    let merge_parents = msg_file
+        .file_name()
+        .filter(|name| *name == "MERGE_MSG")
+        .and_then(|_| pending_merge_parents(repo_root));
+
     // 3b. Provenance SoT classifier — after raw msg, BEFORE adaptive / conventional / LLM (B1).
-    match resolve_provenance_sot(&raw_commit_msg, &layout, &config)? {
+    match resolve_provenance_sot(&raw_commit_msg, &layout, &config, merge_parents.is_some())? {
         ProvenanceSotClass::AlreadyCommitted { tx_id } => {
             tracing::info!(
                 target: "cli_summary",
@@ -76,6 +83,7 @@ pub fn execute_hook_commit_msg(msg_file: &Path) -> Result<()> {
                 tx_id: &tx_id,
                 raw_commit_msg: &raw_commit_msg,
                 snapshot_id: snapshot_capture.as_ref().map(|s| s.snapshot_id),
+                merge_parents: merge_parents.as_deref(),
             })?;
             tracing::info!(
                 target: "cli_summary",
@@ -109,6 +117,7 @@ pub fn execute_hook_commit_msg(msg_file: &Path) -> Result<()> {
         staged_files: &staged_files,
         raw_commit_msg: &raw_commit_msg,
         snapshot_id: snapshot_capture.as_ref().map(|s| s.snapshot_id),
+        merge_parents: merge_parents.as_deref(),
     })? {
         IntentOutcome::Done => Ok(()),
         IntentOutcome::Abort => {

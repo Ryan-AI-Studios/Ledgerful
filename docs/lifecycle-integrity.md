@@ -20,6 +20,25 @@ Git has already created the commit when `post-commit` runs. Ledgerful therefore
 4. **Next commit-msg** / `ledger status --exit-code` / `doctor` gate the
    orphan until recovery.
 
+### Merge commits (post-merge)
+
+Git runs `post-merge`, not `post-commit`, for a merge that it commits itself
+(`git merge` or `git pull` without conflicts). There commit-msg is handed
+`MERGE_MSG`: it records the parents of the coming commit in the sidecar and
+does not link an open PENDING transaction unless the message has a
+`Ledger: <uuid>` line. If that transaction has the same entity, the merge is
+recorded as `<entity> (merge)`. `post-merge` promotes the entry only when HEAD
+has exactly the recorded parents, then samples and indexes as post-commit does.
+A fast-forward, a squash or `merge --abort` changes no entry. A merge that you
+finish with `git commit` (after a conflict or `--no-commit`) is an ordinary
+commit and may link the single open transaction. `merge --no-verify` records
+nothing, like `commit --no-verify`.
+
+If a merge fails after commit-msg has recorded it (for example, signing the
+commit fails), the entry stays PENDING. Under enforce the pre-commit check
+blocks before commit-msg can collect it: run
+`ledgerful ledger recover-orphan --abandon --reason "..."`.
+
 ### Intent drafting in commit-msg (loopback only)
 
 When commit-msg needs an intent for a commit that is not a well-formed

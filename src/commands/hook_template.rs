@@ -22,11 +22,16 @@ pub const VERIFY_GATE_TEMPLATE_VERSION: u32 = 3;
 pub const LEDGER_GATE_TEMPLATE_VERSION: u32 = 2;
 pub const INTENT_GATE_TEMPLATE_VERSION: u32 = 2;
 pub const POST_COMMIT_GATE_TEMPLATE_VERSION: u32 = 2;
+pub const POST_MERGE_GATE_TEMPLATE_VERSION: u32 = 1;
 
 pub const LEDGER_GATE_MARKER: &str = "# ledgerful-ledger-gate";
 pub const VERIFY_GATE_MARKER: &str = "# ledgerful-verify-gate";
 pub const INTENT_GATE_MARKER: &str = "# ledgerful-intent-gate";
 pub const POST_COMMIT_GATE_MARKER: &str = "# ledgerful-post-commit-gate";
+pub const POST_MERGE_GATE_MARKER: &str = "# ledgerful-post-merge-gate";
+
+/// Label of the one block that refresh may add.
+const MISSING_POST_MERGE_LABEL: &str = "post-merge:post-merge-gate (missing)";
 
 /// Classification of an installed marker-bounded block vs the binary template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +51,7 @@ pub enum GateKind {
     Verify,
     Intent,
     PostCommit,
+    PostMerge,
 }
 
 impl GateKind {
@@ -55,6 +61,7 @@ impl GateKind {
             Self::Verify => VERIFY_GATE_MARKER,
             Self::Intent => INTENT_GATE_MARKER,
             Self::PostCommit => POST_COMMIT_GATE_MARKER,
+            Self::PostMerge => POST_MERGE_GATE_MARKER,
         }
     }
 
@@ -64,6 +71,7 @@ impl GateKind {
             Self::Verify => VERIFY_GATE_TEMPLATE_VERSION,
             Self::Intent => INTENT_GATE_TEMPLATE_VERSION,
             Self::PostCommit => POST_COMMIT_GATE_TEMPLATE_VERSION,
+            Self::PostMerge => POST_MERGE_GATE_TEMPLATE_VERSION,
         };
         format!("{}:v{v}", self.marker())
     }
@@ -74,6 +82,7 @@ impl GateKind {
             Self::Verify => "verify-gate",
             Self::Intent => "intent-gate",
             Self::PostCommit => "post-commit-gate",
+            Self::PostMerge => "post-merge-gate",
         }
     }
 }
@@ -135,6 +144,20 @@ pub fn post_commit_gate_block() -> String {
 # ledgerful-post-commit-gate:v{POST_COMMIT_GATE_TEMPLATE_VERSION} auto-installed by `ledgerful init`
 if command -v ledgerful &>/dev/null; then
     ledgerful internal hook-post-commit \"$@\"
+fi
+"
+    )
+}
+
+/// `post-merge` runs the post-commit command in merge mode. No new subcommand,
+/// so an older binary ignores the variable. POSIX only: the block is also
+/// written into a user's `#!/bin/sh` hook.
+pub fn post_merge_gate_block() -> String {
+    format!(
+        "\
+# ledgerful-post-merge-gate:v{POST_MERGE_GATE_TEMPLATE_VERSION} auto-installed by `ledgerful init`
+if command -v ledgerful >/dev/null 2>&1; then
+    LEDGERFUL_POST_MERGE=\"post-merge:${{1:-0}}\" ledgerful internal hook-post-commit || true
 fi
 "
     )
@@ -213,6 +236,7 @@ fn current_body(kind: GateKind, bypass_command: &str) -> String {
         GateKind::Verify => verify_gate_block(bypass_command),
         GateKind::Intent => intent_gate_block(),
         GateKind::PostCommit => post_commit_gate_block(),
+        GateKind::PostMerge => post_merge_gate_block(),
     }
 }
 
@@ -222,6 +246,7 @@ fn historical_bodies(kind: GateKind, bypass_command: &str) -> Vec<String> {
         GateKind::Verify => historical_verify_gate_bodies(bypass_command),
         GateKind::Intent => historical_intent_gate_bodies(),
         GateKind::PostCommit => historical_post_commit_gate_bodies(),
+        GateKind::PostMerge => Vec::new(),
     }
 }
 
@@ -427,6 +452,7 @@ pub fn gates_for_hook(hook_name: &str) -> Vec<GateKind> {
         "pre-push" => vec![GateKind::Ledger, GateKind::Verify],
         "commit-msg" => vec![GateKind::Intent],
         "post-commit" => vec![GateKind::PostCommit],
+        "post-merge" => vec![GateKind::PostMerge],
         _ => Vec::new(),
     }
 }
@@ -527,8 +553,8 @@ fn repo_relative_slash(root: &Utf8Path, path: &Utf8Path) -> Option<String> {
 
 /// Refresh stale product templates under the resolved hooks dir.
 ///
-/// Refuses third-party managers and outside-repo hooksPath. Never appends
-/// missing markers (that is `init`); only upgrades existing marker blocks.
+/// Refuses third-party managers and outside-repo hooksPath. Upgrades existing
+/// marker blocks; the only block it adds is post-merge beside post-commit.
 pub fn refresh_product_templates_at(
     repo_root: &Utf8Path,
     dry_run: bool,
@@ -584,6 +610,7 @@ pub fn refresh_product_templates_at(
     }
 
     refresh_hooks_in_dir(&hooks_dir, dry_run, &mut report)?;
+    add_missing_post_merge(&hooks_dir, dry_run, &mut report);
     report.refreshed.sort();
     report.already_current.sort();
     report.skipped_unknown.sort_by(|a, b| a.0.cmp(&b.0));
@@ -622,7 +649,12 @@ fn refresh_hooks_in_dir(
 
     for hook_path in files {
         let name = hook_path.file_name().unwrap_or("").to_string();
-        let content = fs::read_to_string(hook_path.as_std_path()).into_diagnostic()?;
+        let content = match fs::read_to_string(hook_path.as_std_path()) {
+            Ok(content) => content,
+            // A user's own post-merge must not stop the refresh of the others.
+            Err(_) if name == "post-merge" => continue,
+            Err(e) => return Err(e).into_diagnostic(),
+        };
         let bypass = bypass_for_hook(&name);
         let mut next = content.clone();
         let mut any_write = false;
@@ -665,6 +697,175 @@ fn refresh_hooks_in_dir(
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The post-merge block: the one block that may be written into an existing
+// project, because without it a merge commit leaves its entry pending.
+// ---------------------------------------------------------------------------
+
+/// Outcome of writing the post-merge block into a hooks directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PostMergeInstall {
+    Present,
+    /// Written, or would be in a dry run. `note` says why it may not run.
+    Added {
+        note: Option<String>,
+    },
+    /// The user's file was left alone.
+    Skipped {
+        reason: String,
+    },
+}
+
+/// Used by `init` and by refresh.
+pub(crate) fn install_post_merge_gate(
+    hooks_dir: &Utf8Path,
+    dry_run: bool,
+) -> Result<PostMergeInstall> {
+    let path = hooks_dir.join("post-merge");
+    let block = post_merge_gate_block();
+    let skipped = |why: &str| PostMergeInstall::Skipped {
+        reason: format!("{why}; not written. Recommended snippet:\n{block}"),
+    };
+
+    if !path.as_std_path().exists() {
+        if !dry_run {
+            fs::write(path.as_std_path(), format!("#!/bin/sh\n\n{block}")).into_diagnostic()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path.as_std_path(), fs::Permissions::from_mode(0o755))
+                    .into_diagnostic()?;
+            }
+        }
+        return Ok(PostMergeInstall::Added { note: None });
+    }
+
+    let existing = match fs::read_to_string(path.as_std_path()) {
+        Ok(existing) => existing,
+        Err(e) => return Ok(skipped(&format!("post-merge cannot be read as text ({e})"))),
+    };
+    if existing.contains(POST_MERGE_GATE_MARKER) {
+        return Ok(PostMergeInstall::Present);
+    }
+    let next = match insert_post_merge_block(&existing, &block) {
+        Ok(next) => next,
+        Err(why) => return Ok(skipped(why)),
+    };
+    if !dry_run {
+        fs::write(path.as_std_path(), next).into_diagnostic()?;
+    }
+    Ok(PostMergeInstall::Added {
+        note: not_executable_note(&path),
+    })
+}
+
+/// The mode of a user's file is theirs; only say that Git will not run it.
+fn not_executable_note(path: &Utf8Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path.as_std_path())
+            && meta.permissions().mode() & 0o111 == 0
+        {
+            return Some("post-merge is not executable, so Git does not run it".to_string());
+        }
+    }
+    let _ = path;
+    None
+}
+
+/// Insert directly after the shebang, so a user's `exit` or `exec` cannot skip
+/// the block. Keeps the file's line ends.
+fn insert_post_merge_block(
+    existing: &str,
+    block: &str,
+) -> std::result::Result<String, &'static str> {
+    let shebang = existing.starts_with("#!");
+    if shebang && !has_posix_shell_shebang(existing) {
+        return Err("post-merge is not a sh, bash, dash or zsh script");
+    }
+    let mut code = existing
+        .lines()
+        .skip(usize::from(shebang))
+        .map(str::trim_start)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .peekable();
+    if code.peek().is_some_and(|first| {
+        first.starts_with("''''") || first.starts_with("\":\"") || first.starts_with("':'")
+    }) {
+        return Err("post-merge is a polyglot script");
+    }
+    // Our block would run before the user's PATH and might not find the binary.
+    if code.any(|line| {
+        line.split(|c: char| c.is_whitespace() || c == ';')
+            .any(|word| word.starts_with("PATH=") || word.starts_with("PATH+="))
+    }) {
+        return Err("post-merge sets PATH");
+    }
+
+    let eol = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let head = if shebang {
+        existing.find('\n').map_or(existing.len(), |i| i + 1)
+    } else {
+        0
+    };
+    let mut out = existing[..head].to_string();
+    if shebang && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out.push_str(&block.replace('\n', eol));
+    out.push_str(&existing[head..]);
+    Ok(out)
+}
+
+fn has_posix_shell_shebang(content: &str) -> bool {
+    let line = content.lines().next().unwrap_or("");
+    let mut words = line.trim_start_matches("#!").split_whitespace();
+    let base = |word: &str| word.rsplit('/').next().unwrap_or("").to_string();
+    let mut program = words.next().map(base);
+    if program.as_deref() == Some("env") {
+        program = words
+            .find(|word| !word.starts_with('-') && !word.contains('='))
+            .map(base);
+    }
+    matches!(program.as_deref(), Some("sh" | "bash" | "dash" | "zsh"))
+}
+
+/// Ledgerful's post-commit block is installed and no post-merge block is.
+fn lacks_post_merge(hooks_dir: &Utf8Path) -> bool {
+    let has = |name: &str, marker: &str| {
+        fs::read_to_string(hooks_dir.join(name).as_std_path())
+            .is_ok_and(|content| content.contains(marker))
+    };
+    has("post-commit", POST_COMMIT_GATE_MARKER) && !has("post-merge", POST_MERGE_GATE_MARKER)
+}
+
+fn add_missing_post_merge(
+    hooks_dir: &Utf8Path,
+    dry_run: bool,
+    report: &mut HookTemplateRefreshReport,
+) {
+    if !lacks_post_merge(hooks_dir) {
+        return;
+    }
+    let label = MISSING_POST_MERGE_LABEL.to_string();
+    match install_post_merge_gate(hooks_dir, dry_run) {
+        Ok(PostMergeInstall::Present) => {}
+        Ok(PostMergeInstall::Added { note }) => {
+            report.refreshed.push(label);
+            report.discovery_notes.extend(note);
+        }
+        Ok(PostMergeInstall::Skipped { reason }) => report.skipped_unknown.push((label, reason)),
+        Err(e) => report
+            .skipped_unknown
+            .push((label, format!("post-merge could not be written: {e}"))),
+    }
 }
 
 /// Doctor findings for product template stamp drift (Info + Gate).
@@ -726,6 +927,14 @@ pub fn hook_template_stale_findings(
         }
     }
 
+    // Refresh refuses under a hook manager, so do not advise it there.
+    if detect_third_party_hook_manager(repo_root).is_none()
+        && detect_third_party_at_hooks_dir(&hooks_dir).is_none()
+        && lacks_post_merge(&hooks_dir)
+    {
+        stale_labels.push(MISSING_POST_MERGE_LABEL.to_string());
+    }
+
     if !stale_labels.is_empty() {
         stale_labels.sort();
         let list = stale_labels.join(", ");
@@ -733,7 +942,7 @@ pub fn hook_template_stale_findings(
             "hook-template-stale",
             DoctorCategory::Gate,
             format!(
-                "Ledgerful hook product template(s) are stale ({list}). Run `ledgerful doctor --apply-hook-refresh` (or `ledgerful update --repair-hooks`) to refresh known marker-bounded blocks. Third-party managers are refused — paste the snippet from docs."
+                "Ledgerful hook product template(s) are stale or missing ({list}). Run `ledgerful doctor --apply-hook-refresh` (or `ledgerful update --repair-hooks`) to refresh known marker-bounded blocks and add a missing post-merge block. Third-party managers are refused — paste the snippet from docs."
             ),
         ));
     }
@@ -1631,5 +1840,120 @@ fi
             text.contains("Dry-run completed. No hook files were modified."),
             "{text}"
         );
+    }
+
+    fn hooks_fixture() -> (tempfile::TempDir, Utf8PathBuf, Utf8PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let hooks = root.join(".git").join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(
+            hooks.join("post-commit"),
+            format!("#!/usr/bin/env bash\n\n{}", post_commit_gate_block()),
+        )
+        .unwrap();
+        (tmp, root, hooks)
+    }
+
+    #[test]
+    fn post_merge_block_is_posix_and_current() {
+        let block = post_merge_gate_block();
+        assert!(!block.contains("&>"), "{block}");
+        assert!(block.contains(r#"LEDGERFUL_POST_MERGE="post-merge:${1:-0}" ledgerful"#));
+        let hook = format!("#!/bin/sh\n\n{block}echo after\n");
+        let MarkerExtract::Found { block: found, .. } =
+            extract_marker_block(&hook, GateKind::PostMerge)
+        else {
+            panic!("block not found in {hook}");
+        };
+        assert_eq!(
+            classify_block(GateKind::PostMerge, &found, ""),
+            TemplateClass::Current
+        );
+    }
+
+    #[test]
+    fn post_merge_block_goes_after_a_shell_shebang() {
+        let block = "BLOCK\n";
+        for (before, after) in [
+            (
+                "#!/bin/sh\necho u\nexit 0\n",
+                "#!/bin/sh\nBLOCK\necho u\nexit 0\n",
+            ),
+            (
+                "#!/usr/bin/env bash\nexec x\n",
+                "#!/usr/bin/env bash\nBLOCK\nexec x\n",
+            ),
+            ("#!/bin/zsh", "#!/bin/zsh\nBLOCK\n"),
+            ("echo u\n", "BLOCK\necho u\n"),
+            (
+                "#!/bin/dash\r\necho u\r\n",
+                "#!/bin/dash\r\nBLOCK\r\necho u\r\n",
+            ),
+        ] {
+            assert_eq!(
+                insert_post_merge_block(before, block).as_deref(),
+                Ok(after),
+                "{before:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_merge_block_leaves_other_scripts_alone() {
+        for before in [
+            "#!/usr/bin/env python3\nprint(1)\n",
+            "#!/usr/bin/fish\necho u\n",
+            "#!/bin/sh\nPATH=\"$HOME/bin:$PATH\"\n",
+            "#!/bin/sh\n  export PATH=/x:$PATH; y\n",
+            "#!/bin/sh\n''''exec python3 \"$0\"\n",
+            "#!/bin/sh\n\":\" //# ; exec node \"$0\"\n",
+        ] {
+            assert!(
+                insert_post_merge_block(before, "BLOCK\n").is_err(),
+                "{before:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_adds_a_missing_post_merge_beside_post_commit() {
+        let (_tmp, root, hooks) = hooks_fixture();
+        assert!(
+            hook_template_stale_findings(&root)
+                .iter()
+                .any(|f| f.message.contains(MISSING_POST_MERGE_LABEL))
+        );
+
+        let preview = refresh_product_templates_at(&root, true).unwrap();
+        assert_eq!(preview.refreshed, [MISSING_POST_MERGE_LABEL]);
+        assert!(!hooks.join("post-merge").exists());
+
+        let applied = refresh_product_templates_at(&root, false).unwrap();
+        assert_eq!(applied.refreshed, [MISSING_POST_MERGE_LABEL]);
+        let written = fs::read_to_string(hooks.join("post-merge")).unwrap();
+        assert!(written.starts_with("#!/bin/sh\n"), "{written}");
+
+        let again = refresh_product_templates_at(&root, false).unwrap();
+        assert!(again.refreshed.is_empty(), "{:?}", again.refreshed);
+        assert!(hook_template_stale_findings(&root).is_empty());
+    }
+
+    #[test]
+    fn refresh_skips_an_unreadable_post_merge() {
+        let (_tmp, root, hooks) = hooks_fixture();
+        let bytes: &[u8] = b"#!/bin/sh\n# caf\xe9\n";
+        fs::write(hooks.join("post-merge"), bytes).unwrap();
+        let report = refresh_product_templates_at(&root, false).unwrap();
+        assert_eq!(report.skipped_unknown.len(), 1, "{report:?}");
+        assert_eq!(report.already_current, ["post-commit:post-commit-gate"]);
+        assert_eq!(fs::read(hooks.join("post-merge")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn no_missing_post_merge_finding_under_a_hook_manager() {
+        let (_tmp, root, _hooks) = hooks_fixture();
+        fs::create_dir_all(root.join(".husky")).unwrap();
+        assert!(hook_template_stale_findings(&root).is_empty());
     }
 }

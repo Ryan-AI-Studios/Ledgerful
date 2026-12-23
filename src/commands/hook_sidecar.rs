@@ -42,6 +42,11 @@ pub struct PendingHookTx {
     /// Human-readable promote error when `promote_failed` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promote_error: Option<String>,
+    /// Parents of the commit that an automatic merge is about to make: HEAD,
+    /// then each merged head. `post-merge` promotes only for these parents.
+    /// Not signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_parents: Option<Vec<String>>,
 }
 
 impl PendingHookTx {
@@ -131,6 +136,36 @@ pub fn head_message_hash(repo_root: &Path) -> Option<String> {
     Some(hash_message(&cleaned))
 }
 
+/// Parents of HEAD, in order. `None` when HEAD cannot be read.
+pub(crate) fn head_parents(repo_root: &Path) -> Option<Vec<String>> {
+    let repo = crate::git::repo::open_repo(repo_root).ok()?;
+    let commit = repo.head_commit().ok()?;
+    Some(commit.parent_ids().map(|id| id.to_string()).collect())
+}
+
+/// Parents of the merge commit in progress: HEAD, then the lines of
+/// `MERGE_HEAD`. `None` without a merge. A read failure is logged and is also
+/// `None`, because `commit-msg` can stop a merge.
+pub(crate) fn pending_merge_parents(repo_root: &Path) -> Option<Vec<String>> {
+    let read = || -> std::result::Result<Option<Vec<String>>, String> {
+        let repo = crate::git::repo::open_repo(repo_root).map_err(|e| e.to_string())?;
+        // The git dir, not `.git`: a linked worktree has its own MERGE_HEAD.
+        let merge_head = repo.git_dir().join("MERGE_HEAD");
+        if !merge_head.exists() {
+            return Ok(None);
+        }
+        let merged = fs::read_to_string(&merge_head).map_err(|e| e.to_string())?;
+        let head = repo.head_id().map_err(|e| e.to_string())?;
+        let mut parents = vec![head.to_string()];
+        parents.extend(merged.split_whitespace().map(str::to_string));
+        Ok(Some(parents))
+    };
+    read().unwrap_or_else(|e| {
+        tracing::warn!("Could not read the parents of the merge: {e}");
+        None
+    })
+}
+
 /// Load COMMIT_EDITMSG hash from a repo root (best-effort).
 pub fn editmsg_hash(repo_root: &Path) -> Option<String> {
     let editmsg_path = repo_root.join(".git").join("COMMIT_EDITMSG");
@@ -178,7 +213,17 @@ mod tests {
             } else {
                 None
             },
+            merge_parents: None,
         }
+    }
+
+    #[test]
+    fn sidecar_without_merge_parents_still_parses() {
+        let json = r#"{"tx_id":"t","commit_msg_hash":"h","summary":"s","reason":"r",
+            "committed_at":null,"risk":null,"related_tickets":null,"signature":null,
+            "public_key":null,"snapshot_id":null,"observed":null}"#;
+        let pending: PendingHookTx = serde_json::from_str(json).unwrap();
+        assert!(pending.merge_parents.is_none());
     }
 
     #[test]

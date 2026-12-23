@@ -111,7 +111,8 @@ pub fn run_cli(dir: &Path, args: &[&str]) -> (String, String, i32) {
 /// `src/config/model/env.rs`, `GEMINI_API_KEY` in
 /// `src/commands/config_verify.rs`, `LEDGERFUL_CONFIG_HOME` in
 /// `src/state/rollup.rs`, and `LEDGERFUL_STATE_DIR` in `src/state/layout.rs`
-/// (an inherited state override would redirect writes out of the fixture).
+/// (an inherited state override would redirect writes out of the fixture), and
+/// `LEDGERFUL_POST_MERGE` in `src/commands/hook_post_commit.rs`.
 /// Template/home names are *set* by [`isolate_cli_env`] instead of removed.
 pub const ISOLATED_REMOVED_ENV: &[&str] = &[
     "GEMINI_API_KEY",
@@ -138,6 +139,7 @@ pub const ISOLATED_REMOVED_ENV: &[&str] = &[
     "LEDGERFUL_MODEL_ALLOWED_ORIGINS",
     "LEDGERFUL_OPENROUTER_ENDPOINT_KEY",
     "LEDGERFUL_OLLAMA_CLOUD_ENDPOINT_KEY",
+    "LEDGERFUL_POST_MERGE",
 ];
 
 /// Isolate a child `ledgerful` command from the host template and provider keys

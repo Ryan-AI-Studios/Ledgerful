@@ -21,6 +21,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A merge commit from `git merge` or `git pull` now finishes its ledger entry and is indexed; before, the entry stayed pending and blocked the next push under `enforce`. Such a merge no longer takes over an open transaction. Existing projects run `ledgerful doctor --apply-hook-refresh` to add the `post-merge` hook.
 - A variable that a changed file reads several times now gives one reason and one risk weight for that file, not one per read. Some risk levels are lower than before. `envVarDeps` holds one entry for each variable and file.
 - `ledgerful review` on a range now compares with the merge base of the range, so `affectedSymbols` names the changed symbols first and not the first names of the alphabet. A file that differs on disk from the head of the range is not compared; its names follow the changed ones, as far as the limit of five allows. A deleted file names no removed symbols.
 - The editor no longer notes every public symbol of a changed file, only those that a risk reason names.

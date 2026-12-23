@@ -40,6 +40,7 @@ pub(super) struct IntentArgs<'a> {
     pub staged_files: &'a [String],
     pub raw_commit_msg: &'a str,
     pub snapshot_id: Option<i64>,
+    pub merge_parents: Option<&'a [String]>,
 }
 
 pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
@@ -52,6 +53,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
         staged_files,
         raw_commit_msg,
         snapshot_id,
+        merge_parents,
     } = args;
 
     // 4. Check adaptive bypass
@@ -76,6 +78,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
                     raw_commit_msg,
                     why: "Adaptive trivial bypass under enforce (acknowledged non-coverage)",
                     snapshot_id,
+                    merge_parents,
                 })?;
                 return Ok(IntentOutcome::Done);
             }
@@ -205,6 +208,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
             related: drafted_related,
             raw_commit_msg: &final_commit_msg,
             snapshot_id,
+            merge_parents,
             skipped: false,
         })?;
 
@@ -244,6 +248,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
                     raw_commit_msg,
                     why: "TUI Skip under enforce (acknowledged non-coverage / non-material)",
                     snapshot_id,
+                    merge_parents,
                 })?;
                 return Ok(IntentOutcome::Done);
             }
@@ -277,6 +282,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
             related: final_state.related.clone(),
             raw_commit_msg: &updated_msg,
             snapshot_id,
+            merge_parents,
             skipped: false,
         })?;
 
