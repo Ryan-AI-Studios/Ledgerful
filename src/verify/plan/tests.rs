@@ -309,9 +309,20 @@ fn test_build_plan_with_predicted_files() {
         std::path::Path::new("."),
     );
 
-    // Predicted rule match overrides default, but full scope appends the
-    // fallback full-suite cargo test command.
-    assert_eq!(plan.steps.len(), 1);
+    // A predicted rule match adds its command to the automatic steps.
+    let automatic = build_plan(
+        &packet,
+        &rules,
+        &[],
+        &config,
+        &profile,
+        std::path::Path::new("."),
+    );
+    assert!(!automatic.steps.is_empty());
+    assert_eq!(plan.steps.len(), automatic.steps.len() + 1);
+    for step in &automatic.steps {
+        assert!(plan.steps.iter().any(|s| s.command == step.command));
+    }
     assert!(
         plan.steps
             .iter()
