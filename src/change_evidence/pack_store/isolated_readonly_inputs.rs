@@ -721,10 +721,20 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, path::Path, sync::atomic::AtomicBool};
 
     /// One guarded read of `root`, running `during` while the inputs are held.
-    fn read(root: &Path, during: impl FnOnce()) -> Result<(), GuardError> {
+    /// `cargo test` runs other readers in this process: wait while one is in.
+    fn read(root: &Path, during: impl Fn()) -> Result<(), GuardError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match read_once(root, &during, deadline) {
+                Err(GuardError::Busy) if Instant::now() < deadline => std::thread::yield_now(),
+                result => return result,
+            }
+        }
+    }
+
+    fn read_once(root: &Path, during: impl Fn(), deadline: Instant) -> Result<(), GuardError> {
         let memory = MemoryBudget::new(32 * 1024 * 1024);
         let interrupted = AtomicBool::new(false);
-        let deadline = Instant::now() + Duration::from_secs(10);
         let io = ReadBudget::new(1024 * 1024, deadline, &interrupted);
         let mut work = Work::new(deadline, &interrupted, 64 * 1024 * 1024, &memory);
         let root = File::open(root).unwrap();
@@ -737,6 +747,7 @@ mod tests {
     }
 
     /// 0729: one test, because the reader admits one caller per process.
+    /// Needs ext4, as the reader does.
     #[test]
     fn refusals_name_a_missing_companion_a_missing_owner_and_a_change() {
         let temp = tempfile::tempdir().unwrap();
