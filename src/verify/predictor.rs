@@ -1,5 +1,5 @@
 use crate::impact::enrichment::blast::{Seed, resolve_seeds};
-use crate::impact::packet::ImpactPacket;
+use crate::impact::packet::{ImpactPacket, primary_changes};
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use crate::state::storage::packets::{PREDICTOR_SNAPSHOT_HISTORY_CAP, PacketHistory};
@@ -321,7 +321,7 @@ impl OutcomePredictor {
         }
 
         // Nothing in the index can call a symbol of a new file yet.
-        let known_before = packet.changes.iter().any(|file| {
+        let known_before = primary_changes(&packet.changes).iter().any(|file| {
             file.status != "Added" && file.symbols.as_ref().is_some_and(|s| !s.is_empty())
         });
         if seeds.is_empty() && known_before {
@@ -623,6 +623,8 @@ mod tests {
         // A new file is not in the index yet; that is no gap.
         let mut added = packet.clone();
         added.changes[0].status = "Added".into();
+        // Staged, then edited again: the path is there twice.
+        added.changes.push(packet.changes[0].clone());
         assert!(index_data(&storage, &added).2.is_empty());
 
         // The only `text` is the changed one.
