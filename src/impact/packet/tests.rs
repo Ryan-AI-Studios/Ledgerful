@@ -351,6 +351,7 @@ fn test_schema_stability_golden() {
         glossary: None,
         hotspot_provenance: None,
         scope_note: None,
+        change_basis: Default::default(),
     };
 
     let json = serde_json::to_string_pretty(&packet).unwrap();

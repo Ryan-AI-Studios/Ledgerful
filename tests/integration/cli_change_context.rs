@@ -189,6 +189,50 @@ fn change_context_base_ref_accepted() {
 }
 
 #[test]
+fn change_context_base_ref_names_only_the_committed_edit() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    let before = "pub fn alpha() {}\n\npub fn beta() {}\n\npub fn gamma() {}\n\nfn helper() -> u32 {\n    1\n}\n";
+    fs::write(root.join("src/lib.rs"), before).unwrap();
+    git_add_and_commit(root, "first");
+    fs::write(root.join("src/lib.rs"), before.replace("    1", "    2")).unwrap();
+    git_add_and_commit(root, "edit helper");
+
+    let layout = Layout::new(root.to_string_lossy().as_ref());
+    layout.ensure_state_dir().unwrap();
+    let storage =
+        StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path()).unwrap();
+    storage.shutdown().unwrap();
+
+    let _guard = DirGuard::new(root);
+    let (stdout, stderr, code) =
+        run_cli_isolated(root, &["change-context", "--json", "--base-ref", "HEAD~1"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(json["status"], "ready", "{json}");
+    let reasons = json["riskReasons"].as_array().unwrap();
+    assert!(
+        !reasons
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").starts_with("Public symbol")),
+        "untouched public functions must not be reported: {reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str() == Some("Private code changed: src/lib.rs")),
+        "the edit itself must show: {reasons:?}"
+    );
+    assert_eq!(
+        json["agentSummary"]["topSymbols"],
+        serde_json::json!(["helper"]),
+        "{json}"
+    );
+}
+
+#[test]
 fn change_context_invalid_base_ref_is_not_ready() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

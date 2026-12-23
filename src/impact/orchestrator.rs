@@ -29,6 +29,8 @@ pub struct ImpactHistoryOpts {
     pub overall_budget_secs: Option<u64>,
     /// Resolved Instant for `overall_budget_secs` (`None` when disabled).
     pub overall_deadline: Option<Instant>,
+    /// Merge base of a `--base-ref` run; previous versions are read from it.
+    pub base_commit: Option<String>,
 }
 
 impl Default for ImpactHistoryOpts {
@@ -38,6 +40,7 @@ impl Default for ImpactHistoryOpts {
             cancel: Arc::new(AtomicBool::new(false)),
             overall_budget_secs: None,
             overall_deadline: None,
+            base_commit: None,
         }
     }
 }
@@ -76,6 +79,7 @@ impl ImpactHistoryOpts {
             cancel,
             overall_budget_secs,
             overall_deadline,
+            base_commit: None,
         }
     }
 }
@@ -257,6 +261,10 @@ impl ImpactOrchestrator {
         // the local model is down.
         if let Some(status) = Self::ai_enrichment_status(config) {
             packet.analysis_warnings.push(status);
+        }
+
+        if opts.base_commit.is_some() {
+            packet.change_basis.base_commit = opts.base_commit.clone();
         }
 
         // 1. Prepare Context — 0257: ChangedFile.path only (not rename old_path).
@@ -481,7 +489,8 @@ pub(crate) fn map_snapshot_to_packet_with_progress(
                 }
             };
 
-            let outcome = if matches!(c.change_type, ChangeType::Added | ChangeType::Modified) {
+            // A renamed file is analyzed too, so that its edits can be named.
+            let outcome = if !matches!(c.change_type, ChangeType::Deleted) {
                 analyze_file(&c.path, base_dir)
             } else {
                 AnalysisOutcome {
@@ -911,6 +920,7 @@ mod tests {
             called: Arc::clone(&called),
         }));
         let opts = ImpactHistoryOpts {
+            base_commit: None,
             overall_budget_secs: Some(25),
             overall_deadline: Some(
                 Instant::now()
@@ -996,6 +1006,7 @@ mod tests {
         orchestrator.register_enrichment_provider(Box::new(PollingSpy));
         let started = Instant::now();
         let opts = ImpactHistoryOpts {
+            base_commit: None,
             overall_budget_secs: Some(1),
             overall_deadline: Some(Instant::now() + Duration::from_millis(120)),
             ..ImpactHistoryOpts::default()
@@ -1063,6 +1074,7 @@ mod tests {
         packet.analysis_mode = "prospective".to_string();
         let started = Instant::now();
         let opts = ImpactHistoryOpts {
+            base_commit: None,
             overall_budget_secs: Some(1),
             // 1ms stays in the future at entry (not 0347 expired-at-entry) but
             // fires during the first builtin on fast CI hosts (Ubuntu ~60ms).
@@ -1124,6 +1136,7 @@ mod tests {
             called: Arc::clone(&called),
         }));
         let opts = ImpactHistoryOpts {
+            base_commit: None,
             overall_budget_secs: Some(0),
             overall_deadline: None,
             ..ImpactHistoryOpts::default()
@@ -1273,6 +1286,7 @@ mod tests {
             n: Arc::clone(&analyze_count),
         }));
         let opts = ImpactHistoryOpts {
+            base_commit: None,
             overall_budget_secs: Some(25),
             overall_deadline: Some(Instant::now() + Duration::from_millis(150)),
             ..ImpactHistoryOpts::default()
@@ -1348,6 +1362,7 @@ mod tests {
         let mut orchestrator = ImpactOrchestrator::new();
         orchestrator.register_enrichment_provider(Box::new(SkipSpy));
         let opts = ImpactHistoryOpts {
+            base_commit: None,
             overall_budget_secs: Some(25),
             overall_deadline: Some(
                 Instant::now()
@@ -1427,6 +1442,7 @@ mod tests {
             n: Arc::clone(&analyze_count),
         }));
         let opts = ImpactHistoryOpts {
+            base_commit: None,
             cancel: Arc::new(AtomicBool::new(true)),
             overall_budget_secs: None,
             overall_deadline: None,
@@ -1523,6 +1539,7 @@ mod tests {
             n: Arc::clone(&analyze_count),
         }));
         let opts = ImpactHistoryOpts {
+            base_commit: None,
             overall_budget_secs: Some(8),
             overall_deadline: Some(Instant::now() + Duration::from_millis(40)),
             ..ImpactHistoryOpts::default()

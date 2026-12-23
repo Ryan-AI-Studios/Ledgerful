@@ -33,6 +33,28 @@ pub fn read_head_blob(project_root: &Path, path: &Path) -> Option<String> {
     String::from_utf8(blob.data.clone()).ok()
 }
 
+/// Bytes of a repo-relative file at `commit` (`None` means HEAD).
+pub(crate) fn read_blob_at(
+    repo: &gix::Repository,
+    commit: Option<&str>,
+    path: &Path,
+) -> Option<Vec<u8>> {
+    let tree = match commit {
+        Some(commit) => {
+            let id = repo.rev_parse_single(commit).ok()?;
+            id.object().ok()?.peel_to_tree().ok()?
+        }
+        None => repo.head_tree().ok()?,
+    };
+    let path_str = path.to_string_lossy().replace('\\', "/");
+    if path_str.is_empty() {
+        return None;
+    }
+    let entry = tree.lookup_entry_by_path(path_str.as_str()).ok()??;
+    let blob = entry.object().ok()?.try_into_blob().ok()?;
+    Some(blob.data.clone())
+}
+
 /// Normalize a repo-relative path for gix tree lookup (POSIX slashes).
 pub fn normalize_tree_path(path: &str) -> String {
     path.replace('\\', "/")
