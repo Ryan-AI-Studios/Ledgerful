@@ -47,6 +47,16 @@ fn commands(value: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Whether `--health` looks for the program of the path rules.
+fn health_wants_python(root: &Path) -> bool {
+    let health = verify_json(root, &["--health", "--json"]);
+    health["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .any(|tool| tool["name"] == "python")
+}
+
 fn write(root: &Path, path: &str, body: &str) {
     let full = root.join(path);
     fs::create_dir_all(full.parent().expect("parent")).expect("dirs");
@@ -116,15 +126,7 @@ fn cli_verify_path_rules_apply_without_a_saved_report__slow() {
     assert_eq!(commands(&value), [API], "{value}");
     assert!(value.get("fallbackReason").is_none(), "{value}");
 
-    let health = verify_json(&root, &["--health", "--json"]);
-    assert!(
-        health["tools"]
-            .as_array()
-            .expect("tools")
-            .iter()
-            .any(|tool| tool["name"] == "python"),
-        "{health}"
-    );
+    assert!(health_wants_python(&root));
 }
 
 #[test]
@@ -153,12 +155,14 @@ fn cli_verify_path_rules_clean_tree_keeps_the_saved_report__slow() {
             .any(|command| command == API || command == DOCS),
         "{without}"
     );
+    assert!(!health_wants_python(&root));
 
     write(&root, "api/a.py", "A = 2\n");
     save_report(&root);
     write(&root, "api/a.py", "A = 1\n");
     let with = verify_json(&root, &FULL_DRY_JSON);
     assert_eq!(commands(&with), [API], "{with}");
+    assert!(health_wants_python(&root));
 }
 
 #[test]

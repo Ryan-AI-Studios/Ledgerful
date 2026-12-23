@@ -359,12 +359,13 @@ fn execute_verify_inner(
     };
     // The full plan applies path rules to the change of the work tree. A saved
     // report of another change is replaced before predictions read it.
-    let full_change =
-        if !scope.is_fast() && !health && command_str.is_none() && config_plan.is_none() {
-            use_live_change_for_full_plan(&layout, &mut ctx.packet)
-        } else {
-            FullPlanChange::Saved
-        };
+    // `--health` looks for the programs of the same rules.
+    let plans_full = !scope.is_fast() && command_str.is_none() && config_plan.is_none();
+    let full_change = if health || plans_full {
+        use_live_change_for_full_plan(&layout, &mut ctx.packet)
+    } else {
+        FullPlanChange::Saved
+    };
     if let Some(reason) = impact_freshness
         .as_ref()
         .and_then(crate::state::reports::stale_reason_from_freshness)
@@ -378,10 +379,11 @@ fn execute_verify_inner(
     // Health mode early exit — skip OutcomePredictor::predict and full plan building
     if health {
         refuse_mixed_verify_diagnostics(true, dry_run, false, false, false)?;
+        let packet = ctx.packet.take().unwrap_or_default();
         if json {
-            return emit_verify_health_json(&layout, &config);
+            return emit_verify_health_json(&layout, &config, &packet);
         }
-        return execute_verify_health(&layout, &config);
+        return execute_verify_health(&layout, &config, &packet);
     }
 
     // Bayesian apply hit count for honesty log + VerifyCliJson.matchedSteps (0140).
@@ -1671,16 +1673,6 @@ fn use_live_change_for_full_plan(
     }
     *packet = Some(live);
     FullPlanChange::Live
-}
-
-/// The live change for `--health`, so that it looks for the programs of the
-/// path rules that a run would use.
-pub(super) fn live_change_packet(
-    layout: &crate::state::layout::Layout,
-) -> crate::impact::packet::ImpactPacket {
-    let mut packet = None;
-    use_live_change_for_full_plan(layout, &mut packet);
-    packet.unwrap_or_default()
 }
 
 /// Without path rules there is nothing to say.
