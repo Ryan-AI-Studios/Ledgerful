@@ -86,6 +86,7 @@ mod cli_usage;
 mod cli_verify;
 mod cli_verify_assurance;
 mod cli_verify_base_ref;
+mod cli_verify_coverage;
 mod cli_verify_embedded;
 mod cli_verify_embedded_qualification;
 mod cli_verify_explain_test_mapping;

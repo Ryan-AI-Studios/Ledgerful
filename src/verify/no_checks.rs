@@ -1,4 +1,5 @@
 //! 0699: the "no checks ran" marker stored with a fast verification run.
+//! 0722: the stored plan also says what the run covered.
 
 use crate::verify::results::VerificationReport;
 
@@ -7,14 +8,20 @@ pub(crate) const NO_CHECKS_KEY: &str = "noChecks";
 impl VerificationReport {
     pub(crate) fn plan_json_for_storage(&self) -> Option<String> {
         let plan = self.plan.as_ref()?;
-        let Some(reason) = self.no_checks.as_deref() else {
+        if self.no_checks.is_none() && self.coverage.is_none() {
             return serde_json::to_string(plan).ok();
-        };
+        }
         let mut value = serde_json::to_value(plan).ok()?;
-        value.as_object_mut()?.insert(
-            NO_CHECKS_KEY.to_string(),
-            serde_json::Value::String(reason.to_string()),
-        );
+        let object = value.as_object_mut()?;
+        if let Some(reason) = &self.no_checks {
+            object.insert(
+                NO_CHECKS_KEY.to_string(),
+                serde_json::Value::String(reason.clone()),
+            );
+        }
+        if let Some(coverage) = &self.coverage {
+            object.insert("coverage".to_string(), serde_json::to_value(coverage).ok()?);
+        }
         serde_json::to_string(&value).ok()
     }
 }
@@ -105,6 +112,24 @@ mod tests {
         let text = report.plan_json_for_storage().expect("plan json");
         assert_eq!(text, serde_json::to_string(&plan).expect("plain"));
         assert!(!text.contains("noChecks"));
+    }
+
+    #[test]
+    fn plan_json_for_storage_carries_the_coverage_of_the_report() {
+        let plan = one_step_plan();
+        let mut report = VerificationReport::new(Some(plan.clone()), vec![]);
+        report.coverage = Some(crate::verify::run_coverage::RunCoverage::for_run(
+            false,
+            false,
+            crate::verify::plan::VerifyScope::Fast,
+            None,
+        ));
+        let text = report.plan_json_for_storage().expect("plan json");
+        let parsed: VerificationPlan = serde_json::from_str(&text).expect("plan");
+        assert_eq!(parsed, plan);
+        let value: serde_json::Value = serde_json::from_str(&text).expect("value");
+        assert_eq!(value["coverage"], serde_json::json!({"scope":"fast"}));
+        assert!(value.get("noChecks").is_none());
     }
 
     #[test]

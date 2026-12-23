@@ -343,6 +343,7 @@ mod tests {
                 },
             ],
             prediction_warnings: vec![],
+            coverage: None,
             suggested_actions: vec![],
             overall_pass: false,
             timestamp: "t".into(),

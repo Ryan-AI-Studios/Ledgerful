@@ -18,6 +18,12 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A saved verification says what it covered (0722)
+
+Additive output. `latest-verify.json`, the rows of `verify-history.json` and the stored plan in SQLite gain an optional `coverage` object. `review --json` gains it on verification items, and `ledger audit --json` gains `ciTrendCoverage` and `coverage` on `ciTrendNoChecks` items. The `review` text output gains a line that lists the saved runs of the current commit, and the `ledger audit` text trend names what each run covered. There is no migration. Exit codes, `ok`, `ciEvidence.status` and `schemaVersion` are unchanged. A row saved by an older version has no value and reads as not recorded. An older binary ignores the field and drops it from `verify-history.json` when it rewrites that file.
+
+A library caller that builds `VerificationReport`, `VerifyHistoryRecord`, `VerificationContext`, `ReviewCiNoCheckItem`, `CiTrendNoCheckItem` or `ReviewCiItem::VerifyHistory` by literal must add `coverage`. A literal of `ProjectAuditReport` cannot be built outside the crate, as before.
+
 ### Verify names changed sources without a known test (0718)
 
 `VerifyCliJson` and `VerifyDryRunJson` gain `changed_sources_without_tests: Vec<String>`, serialized as the optional `changedSourcesWithoutTests` key and left out when empty. A library caller that builds either struct by literal must add the field. Exit codes, `ok`, `refused` and `schemaVersion` are unchanged.

@@ -3215,7 +3215,7 @@ const WORDING_README_LINE: &str =
 /// exits 0 (`sleep_seconds == 0`) or sleeps that long. Same technique as
 /// `write_cargo_shims`: a POSIX script on Unix; on Windows the same logic is
 /// compiled with `rustc` to `<name>.exe` and copied to an extensionless `<name>`.
-fn write_tool_shim(bin_dir: &Path, name: &str, log: &Path, sleep_seconds: u64) {
+pub(crate) fn write_tool_shim(bin_dir: &Path, name: &str, log: &Path, sleep_seconds: u64) {
     fs::create_dir_all(bin_dir).expect("shim dir");
     let posix_log = log.display().to_string().replace('\\', "/");
     let pause = if sleep_seconds == 0 {
