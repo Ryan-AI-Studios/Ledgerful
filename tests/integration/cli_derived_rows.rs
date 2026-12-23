@@ -25,7 +25,7 @@ fn source(step: u32) -> String {
     format!(
         "#[derive(sqlx::FromRow)]\npub struct Account{step} {{\n    pub id: i64,\n}}\n\n\
          pub fn load() {{\n    let _ = std::env::var(\"APP_TOKEN_{step}\");\n    \
-         tracing::info!(\"loaded {step}\");\n}}\n"
+         tracing::error!(\"loaded {step}\");\n}}\n"
     )
 }
 
@@ -209,12 +209,15 @@ fn rows_after_the_quick_check_repair_equal_a_fresh_index__slow() {
     write(root, "src/app.rs", &format!("{APP}// one\n"));
     commit_with_hook(root, "edit app");
     change_files(root);
-    ledgerful(root, &["verify", "--scope", "fast", "--dry-run", "--json"]);
+    // The exit code is not asked: after the repair the plan can still refuse,
+    // because no test is linked to the changed files.
+    let (stdout, stderr, code) =
+        run_cli_isolated(root, &["verify", "--scope", "fast", "--dry-run", "--json"]);
     assert!(
         rows(root, "data_models")
             .iter()
             .any(|row| row.contains("Account1")),
-        "the quick check did not index the edit"
+        "the quick check did not index the edit: {code} {stdout} {stderr}"
     );
     assert_same_as_fresh_index(root, "quick check");
 }
@@ -265,12 +268,20 @@ fn risk_after_a_commit_includes_the_data_model__slow() {
     let root = tmp.path();
     write(root, "src/account.rs", &source(1));
     commit_with_hook(root, "edit the model");
-    write(root, "src/account.rs", &source(2));
-    let risk = |packet: Value| (packet["riskLevel"].clone(), packet["riskReasons"].clone());
-    let after_hook = risk(json(root, &["change-context", "--json"]));
+    let risk_of_an_edit = || {
+        write(root, "src/account.rs", &source(2));
+        let packet = json(root, &["change-context", "--json"]);
+        (packet["riskLevel"].clone(), packet["riskReasons"].clone())
+    };
+    let after_hook = risk_of_an_edit();
+    assert!(
+        after_hook.1.to_string().contains("Data model changed"),
+        "{after_hook:?}"
+    );
+    // The same state for the fresh index: the committed tree, then the edit.
+    write(root, "src/account.rs", &source(1));
     ledgerful(root, &["index"]);
-    let fresh = risk(json(root, &["change-context", "--json"]));
-    assert_eq!(after_hook, fresh);
+    assert_eq!(after_hook, risk_of_an_edit());
 }
 
 /// What each reader says while rows can be missing.

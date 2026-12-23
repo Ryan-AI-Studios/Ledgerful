@@ -256,6 +256,9 @@ impl IncrementalSyncEngine {
             }
         }
 
+        let fits =
+            derived_rows::within_row_limit(parsed.iter().filter_map(|item| item.rows.as_ref()));
+
         // Phase 2: SQLite mutations within the transaction (mutable borrow)
         let conn = self.indexer.storage_mut().get_connection_mut();
         // 0620 (D7): `IMMEDIATE`, so the id floor read below holds until commit.
@@ -364,7 +367,11 @@ impl IncrementalSyncEngine {
             .iter()
             .map(|(file_id, path, rows)| (*file_id, path.as_str(), *rows))
             .collect();
-        let mut built = derived_rows::write_rows(&tx, &batch)?;
+        let mut built = if fits {
+            derived_rows::write_rows(&tx, &batch)?
+        } else {
+            Built::NOT_BUILT
+        };
         if parsed
             .iter()
             .any(|item| item.unparsed || (item.project_file.is_some() && item.rows.is_none()))
@@ -706,7 +713,7 @@ mod tests {
     fn process_batch_writes_the_derived_rows_of_its_files() {
         let (_dir, repo_path) = temp_repo_with_file(
             "lib.rs",
-            "pub fn load() {\n    let _ = std::env::var(\"APP_TOKEN\");\n    tracing::info!(\"x\");\n}\n",
+            "pub fn load() {\n    let _ = std::env::var(\"APP_TOKEN\");\n    tracing::error!(\"x\");\n}\n",
         );
         let indexer = ProjectIndexer::new(
             in_memory_storage_without_cozo(),

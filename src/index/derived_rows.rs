@@ -339,13 +339,18 @@ impl Built {
     };
 }
 
-/// Insert the rows of the files of one batch, after their symbols.
-pub(crate) fn write_rows(conn: &Connection, files: &[(i64, &str, &FileRows)]) -> Result<Built> {
-    let total: usize = files.iter().map(|(_, _, rows)| rows.len()).sum();
+/// Whether the rows of one batch are few enough to write. Asked before the
+/// transaction, so that the write lock never covers a batch that is too large.
+pub(crate) fn within_row_limit<'a>(files: impl IntoIterator<Item = &'a FileRows>) -> bool {
+    let total: usize = files.into_iter().map(FileRows::len).sum();
     if total > MAX_ROWS {
         warn!("{total} derived rows in one batch are over the limit of {MAX_ROWS}; not written");
-        return Ok(Built::NOT_BUILT);
     }
+    total <= MAX_ROWS
+}
+
+/// Insert the rows of the files of one batch, after their symbols.
+pub(crate) fn write_rows(conn: &Connection, files: &[(i64, &str, &FileRows)]) -> Result<Built> {
     let now = chrono::Utc::now().to_rfc3339();
     let has_models = files
         .iter()
@@ -638,11 +643,13 @@ mod tests {
         assert!(!within_limit(many.iter().copied()));
         assert!(within_limit(many.iter().take(MAX_FILES).copied()));
 
-        let storage = storage();
         let mut rows = derive_file_rows("a.rs", Some("Rust"), Some(CODE), &[]);
+        rows.models = None;
+        rows.patterns = None;
         rows.env = vec![rows.env[0].clone(); MAX_ROWS + 1];
-        let built = write_rows(storage.get_connection(), &[(1, "a.rs", &rows)]).unwrap();
-        assert!(!built.env && !built.models && !built.patterns && !built.no_routes);
+        assert!(!within_row_limit([&rows]));
+        rows.env.truncate(MAX_ROWS);
+        assert!(within_row_limit([&rows]));
     }
 
     #[test]

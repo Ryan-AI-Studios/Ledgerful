@@ -989,6 +989,7 @@ pub(crate) fn upsert_batch_with_rows(
     bindings: &[Vec<crate::index::bindings::FileBinding>],
     rows: &[Option<FileRows>],
 ) -> Result<()> {
+    let fits = derived_rows::within_row_limit(rows.iter().flatten());
     let conn = storage.get_connection_mut();
     // IMMEDIATE: the batch reads the main database (to collect the batch's
     // file and symbol ids) before its first write. A DEFERRED transaction
@@ -1017,7 +1018,7 @@ pub(crate) fn upsert_batch_with_rows(
         .map(|((pf, id), rows)| rows.as_ref().map(|r| (*id, pf.file_path.as_str(), r)))
         .collect();
     let built = match batch {
-        Some(batch) if rows.len() == files.len() => derived_rows::write_rows(&tx, &batch)?,
+        Some(batch) if fits && rows.len() == files.len() => derived_rows::write_rows(&tx, &batch)?,
         _ => Built::NOT_BUILT,
     };
     let names = files.iter().zip(symbols).flat_map(|(pf, symbols)| {
