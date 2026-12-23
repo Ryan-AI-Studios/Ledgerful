@@ -1,3 +1,4 @@
+use super::symbols::{qualify_impl_method, qualify_trait_method};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
@@ -42,6 +43,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::Direct.default_confidence(),
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -60,6 +62,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::MethodCall.default_confidence(),
                             evidence,
+                            self_type: self_receiver_type(callee, content),
                         });
                     }
                 }
@@ -82,6 +85,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::Direct.default_confidence(),
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -102,6 +106,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             resolution_status: ResolutionStatus::Ambiguous,
                             confidence: CallKind::TraitDispatch.default_confidence(),
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -121,6 +126,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             resolution_status: ResolutionStatus::Unresolved,
                             confidence: CallKind::Dynamic.default_confidence(),
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -132,6 +138,26 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
     for child in node.children(&mut cursor) {
         collect_call_edges(path, child, content, edges);
     }
+}
+
+/// The type or trait of the method that holds `self.name(..)`, qualified as its
+/// symbol is. A closure belongs to the method around it; a nested `fn` has none.
+fn self_receiver_type(callee: Node, content: &str) -> Option<String> {
+    if callee.child_by_field_name("value")?.kind() != "self" {
+        return None;
+    }
+    let mut current = callee.parent();
+    while let Some(node) = current {
+        if node.kind() == "function_item" {
+            let name = node.child_by_field_name("name")?;
+            let name = name.utf8_text(content.as_bytes()).ok()?;
+            let qualified = qualify_impl_method(node, content, name)
+                .or_else(|| qualify_trait_method(node, content, name))?;
+            return qualified.rsplit_once('.').map(|(t, _)| t.to_string());
+        }
+        current = node.parent();
+    }
+    None
 }
 
 fn extract_method_call_name(node: Node, content: &str) -> String {
@@ -247,6 +273,8 @@ fn caller() {
             caller_module_path: None,
             caller_bindings: &bindings,
             module_path_by_file: &modules,
+            rust_method_call: None,
+            rust_files: &std::collections::HashSet::new(),
         });
         assert_eq!(r.status, ResolutionStatus::Resolved);
         assert_eq!(r.callee_symbol_id, Some(1));

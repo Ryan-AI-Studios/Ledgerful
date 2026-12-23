@@ -63,6 +63,10 @@ pub struct CallEdge {
     pub resolution_status: ResolutionStatus,
     pub confidence: f64,
     pub evidence: String,
+    /// `T` when a Rust call is written `self.name(..)` in a method of the type
+    /// or trait `T`.
+    #[serde(default)]
+    pub self_type: Option<String>,
 }
 
 pub struct CallGraph {

@@ -391,7 +391,7 @@ fn seed_dead_code_fixture(symbol_count: usize) {
     }
 
     conn.execute(
-        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '2')",
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '3')",
         [],
     )
     .unwrap();
@@ -520,7 +520,9 @@ fn main() {
         "0314 scope line missing: {expl}"
     );
     assert!(
-        expl.contains("Trait-impl methods with unresolved dispatch are not scored as unreachable."),
+        expl.contains(
+            "Methods that a call without a known target may reach, and what they call, are not scored as unreachable."
+        ),
         "0363 scope line missing: {expl}"
     );
     assert!(
@@ -582,7 +584,9 @@ fn main() { run(&T); }
         "0314 scope line missing: {expl}"
     );
     assert!(
-        expl.contains("Trait-impl methods with unresolved dispatch are not scored as unreachable."),
+        expl.contains(
+            "Methods that a call without a known target may reach, and what they call, are not scored as unreachable."
+        ),
         "0363 scope line missing: {expl}"
     );
     assert!(

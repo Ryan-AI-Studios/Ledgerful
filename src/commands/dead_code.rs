@@ -1,6 +1,6 @@
 use crate::commands::helpers::{get_layout, load_ledger_config};
 use crate::impact::analysis::dead_code::ConfidenceScorer;
-use crate::impact::packet::DeadCodeFinding;
+use crate::impact::packet::{ConfidenceFactor, DeadCodeFinding};
 use crate::index::call_graph::{CallGraphState, call_graph_state};
 use crate::index::staleness::{check_index_staleness, warn_if_stale};
 use crate::index::test_links;
@@ -413,6 +413,14 @@ fn build_prune_targets(
         // threshold may differ from the config value; re-apply it here to honor
         // the runtime flag exactly.
         if finding.confidence <= threshold {
+            continue;
+        }
+        // Only a symbol proven unreachable is offered. Unknown reachability
+        // scores 0.0, which a low threshold still passes.
+        if !finding
+            .factors
+            .contains(&ConfidenceFactor::UnreachableFromEntrypoints)
+        {
             continue;
         }
 
@@ -976,6 +984,30 @@ mod tests {
         fn ask(&self, _message: &str, _default: bool) -> Result<bool> {
             Ok(false)
         }
+    }
+
+    #[test]
+    fn prune_offers_only_symbols_proven_unreachable() {
+        let finding = |name: &str, factors: Vec<ConfidenceFactor>| DeadCodeFinding {
+            symbol_name: name.into(),
+            file_path: std::path::PathBuf::from("src/u.rs"),
+            confidence: 0.66,
+            factors,
+            recommendation: "review".into(),
+            line_start: Some(1),
+            line_end: Some(2),
+        };
+        // Unknown reachability carries no reachability factor, whatever else it has.
+        let findings = [
+            finding("unknown", vec![ConfidenceFactor::NoTestCoverage]),
+            finding(
+                "unreachable",
+                vec![ConfidenceFactor::UnreachableFromEntrypoints],
+            ),
+        ];
+        let targets = build_prune_targets(&findings, 0.0, camino::Utf8Path::new("repo")).unwrap();
+        let names: Vec<&str> = targets.iter().map(|t| t.symbol_name.as_str()).collect();
+        assert_eq!(names, ["unreachable"]);
     }
 
     #[test]

@@ -61,6 +61,7 @@ fn collect_go_call_edges(
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::Direct.default_confidence(),
                             evidence: format!("call_expr:{name}()"),
+                            self_type: None,
                         });
                     }
                 }
@@ -94,6 +95,7 @@ fn collect_go_call_edges(
                                 CallKind::MethodCall.default_confidence()
                             },
                             evidence: format!("method_call:{full}"),
+                            self_type: None,
                         });
                     }
                 }
@@ -109,6 +111,7 @@ fn collect_go_call_edges(
                             resolution_status: ResolutionStatus::Unresolved,
                             confidence: CallKind::Dynamic.default_confidence(),
                             evidence: format!("dynamic:{text}"),
+                            self_type: None,
                         });
                     }
                 }
