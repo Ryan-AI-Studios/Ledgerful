@@ -267,7 +267,8 @@ fn truncate_at_boundary(s: &str, max_chars: usize) -> &str {
 
 /// Query the embedding server for chunks relevant to the user's query.
 ///
-/// 1. Embeds the query text via the local embedding server.
+/// 1. Embeds the query text via the local embedding server, unless `embedded`
+///    holds the answer for this text already.
 /// 2. Retrieves top candidates from `doc_chunks` and `project_symbols` by cosine similarity.
 /// 3. Filters out chunks below `min_similarity`.
 /// 4. Deduplicates near-duplicate chunks (word Jaccard > `dedup_threshold`).
@@ -279,13 +280,14 @@ pub fn query_relevant_chunks(
     top_k: usize,
     min_similarity: f32,
     dedup_threshold: f32,
+    embedded: Option<Result<Vec<f32>, String>>,
 ) -> Result<Vec<RankedChunk>, String> {
     if !is_embedding_backend_configured(config) || top_k == 0 {
         return Ok(Vec::new());
     }
 
     // Graceful degradation: if embedding fails, fall back to empty chunks
-    let query_vec = match embed_long_text(config, query) {
+    let query_vec = match embedded.unwrap_or_else(|| embed_long_text(config, query)) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("Embedding server unavailable ({e}), skipping semantic retrieval");

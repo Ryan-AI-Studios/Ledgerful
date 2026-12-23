@@ -566,7 +566,7 @@ pub(crate) fn gather_semantic_and_kg_with(
             &gathered.query_string,
             limit,
             &config.local_model,
-            question,
+            &mut question,
             plan.include_kg_neighborhood,
         ),
     };
@@ -666,6 +666,7 @@ pub(crate) fn gather_semantic_and_kg_with(
             limit,
             config.local_model.chunk_min_similarity,
             config.local_model.chunk_dedup_threshold,
+            question.map(|question| question.vector),
         )
         .unwrap_or_else(|e| {
             tracing::warn!("Chunk retrieval failed: {e}, proceeding without chunks");

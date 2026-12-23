@@ -373,11 +373,32 @@ fn a_semantic_question_sends_one_embedding_request__slow() {
     let root = tmp.path();
     hermetic_repo(root);
     let server = MockServer::start();
-    let mut indexing = mock_embed_batch(&server, 2);
     write_embed_config(root, &server.base_url());
+    let ask = |words: &str| {
+        Command::new(ledgerful_bin())
+            .args(["ask", "--semantic", "--backend", "local", words])
+            .current_dir(root)
+            .env("LEDGERFUL_NON_INTERACTIVE", "1")
+            .env("LEDGERFUL_CLOUD_POLICY", "forbidden")
+            .output()
+            .unwrap()
+    };
+
+    // No index and no match: the last resort of `ask` reuses the answer too.
+    let mut question = mock_embed_batch(&server, 1);
+    let output = ask("where is zzqxv handled");
+    assert_eq!(question.calls(), 1, "{}", combined(&output));
+    question.delete();
+
+    let mut indexing = mock_embed_batch(&server, 2);
     let index = run_in(root, &["index", "--semantic"]);
     assert!(index.status.success(), "{}", combined(&index));
     indexing.delete();
+
+    question = mock_embed_batch(&server, 1);
+    let output = ask("where is alpha_helper handled");
+    assert_eq!(question.calls(), 1, "{}", combined(&output));
+    question.delete();
 
     let mut one = mock_embed_batch(&server, 1);
     let output = run_in(root, &["search", "--semantic", "alpha helper", "--json"]);
