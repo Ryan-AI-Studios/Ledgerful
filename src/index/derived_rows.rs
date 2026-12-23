@@ -515,6 +515,12 @@ pub(crate) fn restore<'a>(
             .chain(new_names)
             .collect();
         resolve_again(conn, &names)?;
+        // As a fresh index does, when the batch took the last symbol.
+        conn.execute(
+            "DELETE FROM api_routes WHERE NOT EXISTS (SELECT 1 FROM project_symbols)",
+            [],
+        )
+        .into_diagnostic()?;
     }
     for (table, back) in [
         (DerivedTable::EnvReferences, built.env),
