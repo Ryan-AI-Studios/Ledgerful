@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### Calls through an imported Rust type are resolved (0731)
 
-A call such as `Type::method()` on a type imported with a local `use` was stored as `UNRESOLVED`. It is now `RESOLVED` or `AMBIGUOUS` when the index holds matching methods, so callers, affected flows, coupling, centrality and dead-code results can change. A call graph built by an older release reads as `incomplete` until it is built again: run `ledgerful index --incremental`; the post-commit hook also does so when the build fits its time budget. Until then `dead-code --prune` is refused. No migration and no `schemaVersion` change.
+A call such as `Type::method()` on a type imported with a local `use` was stored as `UNRESOLVED`. It is now `RESOLVED` or `AMBIGUOUS` when the index holds matching methods, so callers, affected flows, coupling, centrality and dead-code results can change. A call graph built by an older release reads as `incomplete` until it is built again, also in a repository without Rust, where no link changes: run `ledgerful index --incremental`; the post-commit hook also does so when the build fits its time budget. Until then `dead-code --prune` is refused, unless `--auto-index` builds the graph first. No migration and no `schemaVersion` change.
 
 ### A predicted rule match adds to the full plan (0730)
 

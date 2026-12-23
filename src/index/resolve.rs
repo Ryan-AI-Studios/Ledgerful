@@ -357,13 +357,39 @@ fn resolve_through_use(
         path.pop();
     }
 
-    // Also reads `self::` and `super::` from the module of the calling file.
-    if let Some((base, mut lookup)) = expand_rooted_callee(&path, input.caller_module_path) {
-        lookup.extend_from_slice(remaining);
-        let found = resolve_in_module(input, original, &base, &lookup);
-        if found.status != ResolutionStatus::Unresolved {
-            return found;
+    // Also reads `self::` and `super::` from the module of the calling file. The
+    // bindings do not say whether the `use` stands in an inline module such as
+    // `mod tests`, where each `super` may only lead out of that one: every
+    // reading is tried, and readings that disagree are ambiguous.
+    let supers = path.iter().take_while(|s| **s == "super").count();
+    let mut found: Option<ResolveResult> = None;
+    let mut only_declared = false;
+    for skipped in 0..=supers {
+        let mut reading = path[skipped..].to_vec();
+        if supers > 0 && skipped == supers {
+            reading.insert(0, "self");
         }
+        let Some((base, mut lookup)) = expand_rooted_callee(&reading, input.caller_module_path)
+        else {
+            continue;
+        };
+        let declared = supers > 0 && declares_type(input, &base, &lookup);
+        lookup.extend_from_slice(remaining);
+        let result = resolve_in_module(input, original, &base, &lookup);
+        match (&found, result.status) {
+            (_, ResolutionStatus::Unresolved) => only_declared |= declared,
+            (None, _) => found = Some(result),
+            (Some(first), _) if first.callee_symbol_id == result.callee_symbol_id => {}
+            (Some(_), _) => return ambiguous(original),
+        }
+    }
+    if let Some(found) = found {
+        // Another reading names a type that has no such method in the index.
+        return if only_declared {
+            ambiguous(original)
+        } else {
+            found
+        };
     }
 
     // A re-export hides the declaring module, so only the type's name is left.
@@ -391,6 +417,29 @@ fn resolve_through_use(
         1 if declared < 2 => resolved(matches[0]),
         _ => ambiguous(original),
     }
+}
+
+/// Whether the module `base::..` of `path` declares the type that `path` ends with.
+fn declares_type(input: &ResolveInput<'_>, base: &str, path: &[String]) -> bool {
+    let Some((name, parents)) = path.split_last() else {
+        return false;
+    };
+    let module = std::iter::once(base)
+        .chain(parents.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("::");
+    input
+        .candidates_by_bare_name
+        .get(name)
+        .into_iter()
+        .flatten()
+        .any(|c| {
+            DECLARED_TYPE_KINDS.contains(&c.symbol_kind.as_str())
+                && input
+                    .module_path_by_file
+                    .get(&c.file_id)
+                    .is_some_and(|m| *m == module)
+        })
 }
 
 fn resolve_in_caller_file(input: &ResolveInput<'_>, original: &str, bare: &str) -> ResolveResult {
@@ -1409,6 +1458,57 @@ mod tests {
             assert_eq!(r.status, ResolutionStatus::Resolved, "{source}");
             assert_eq!(r.callee_symbol_id, Some(2), "{source}");
         }
+    }
+
+    #[test]
+    fn super_in_an_inline_module_is_not_read_one_level_too_high() {
+        let here = "crate::caller::here";
+        // `mod tests { use super::Widget; }` means the type of the file itself.
+        let r = run_imported(
+            "Widget::run",
+            "Widget",
+            "super::Widget",
+            &[("crate::other", "Widget"), (here, "Widget")],
+        );
+        assert_eq!(r.callee_symbol_id, Some(2));
+        // The same path at the top of the file means the parent's type.
+        let both = [("crate::caller", "Widget"), (here, "Widget")];
+        for source in ["super::Widget", "super::super::Widget"] {
+            let r = run_imported("Widget::run", "Widget", source, &both);
+            assert_eq!(r.status, ResolutionStatus::Ambiguous, "{source}");
+            assert_eq!(r.callee_symbol_id, None, "{source}");
+        }
+    }
+
+    #[test]
+    fn super_does_not_skip_a_type_without_the_method() {
+        let (by_bare, by_qn) = maps(vec![
+            cand(1, 10, "default", "Widget.default", "Method"),
+            cand(2, 10, "Widget", "", "Struct"),
+            cand(3, 99, "Widget", "", "Struct"),
+        ]);
+        let bindings = bindings_to_map(&[FileBinding {
+            bound_name: "Widget".to_string(),
+            source_path: "super::Widget".to_string(),
+            binding_kind: "use".to_string(),
+            is_enumerable: true,
+            is_local: true,
+        }]);
+        let modules = HashMap::from([
+            (10, "crate::caller".to_string()),
+            (99, "crate::caller::here".to_string()),
+        ]);
+        let r = run_with_ctx(
+            "Widget::default",
+            99,
+            &by_bare,
+            &by_qn,
+            Some("crate::caller::here"),
+            &bindings,
+            &modules,
+        );
+        assert_eq!(r.status, ResolutionStatus::Ambiguous);
+        assert_eq!(r.callee_symbol_id, None);
     }
 
     #[test]

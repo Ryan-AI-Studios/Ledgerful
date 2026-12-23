@@ -58,10 +58,16 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
         the import does not mean, for example when the import re-exports a
         type of another package.
 
-     A name that two `use` declarations of one file bind to different paths gets
-     the first step only. `super` inside an inline module is read from the
-     file's module. An import of the package by its own name
-     (`my_crate::Type`) counts as external and stays `UNRESOLVED`.
+     The index does not store whether a `use` stands in an inline module such as
+     `mod tests`. So the first two steps read `super` both ways, from the file's
+     module and from a module inside it; if the readings give different answers,
+     or one of them names a type of that module that has no such method in the
+     index, the call is `AMBIGUOUS`.
+
+     A name that two `use` declarations of one file bind to different paths is
+     not looked up this way: one of the paths is taken as a module, as before
+     0731. An import of the package by its own name (`my_crate::Type`) counts as
+     external and stays `UNRESOLVED`.
 3. **Qualified match** (when the name contains `.` or is an exact QN key): among callable kinds only.
    - 1 match → `RESOLVED`
    - \>1 → `AMBIGUOUS`
