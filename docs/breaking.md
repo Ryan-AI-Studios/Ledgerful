@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Rust logging and telemetry are counted anew (0737)
+
+For Rust, `loggingCoverageDelta` counts each use of `trace!`, `debug!`, `info!`, `warn!` and `error!` once (bare, `tracing::` or `log::`). `telemetryCoverageDelta` counts spans (`span!`, `info_span!` and so on) and `#[instrument]`; it held the same rows as logging before. Uses in `#[test]` functions and `#[cfg(test)]` modules no longer count. A migration marks the stored counts of an existing index as old. Until `ledgerful index --incremental` builds them again, no logging, error handling or telemetry delta is reported, for any language, and `change-context` says that risk reasons may be missing. An older Ledgerful cannot open the state folder after the migration.
+
 ### Calls through an imported Rust type are resolved (0731)
 
 A call such as `Type::method()` on a type imported with a local `use` was stored as `UNRESOLVED`. It is now `RESOLVED` or `AMBIGUOUS` when the index holds matching methods, so callers, affected flows, coupling, centrality and dead-code results can change. A call graph built by an older release reads as `incomplete` until it is built again, also in a repository without Rust, where no link changes: run `ledgerful index --incremental`; the post-commit hook also does so when the build fits its time budget. Until then `dead-code --prune` is refused, unless `--auto-index` builds the graph first. No migration and no `schemaVersion` change.
