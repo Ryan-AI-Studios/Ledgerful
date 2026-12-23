@@ -227,20 +227,26 @@ pub fn execute_search(args: SearchArgs) -> Result<()> {
                 }
             };
 
-        let semantic_ready = {
+        let (question, semantic_ready) = {
             let _stage = stage_span!("semantic_ready").entered();
-            crate::semantic::SemanticDiscovery::new(config.local_model.clone(), cozo).and_then(
-                |engine| {
-                    engine.check_readiness().map(|mut readiness| {
-                        crate::semantic::overlay_semantic_walk_stale(
-                            &mut readiness,
-                            layout.root.as_std_path(),
-                            cozo,
-                        );
-                        (engine, readiness)
-                    })
-                },
+            // 0746: the one request of a search; readiness and width follow from it.
+            let question = crate::semantic::EmbeddedQuestion::ask(&config.local_model, &args.query);
+            let ready = crate::semantic::SemanticDiscovery::for_question(
+                config.local_model.clone(),
+                cozo,
+                question.clone(),
             )
+            .and_then(|engine| {
+                engine.check_readiness().map(|mut readiness| {
+                    crate::semantic::overlay_semantic_walk_stale(
+                        &mut readiness,
+                        layout.root.as_std_path(),
+                        cozo,
+                    );
+                    (engine, readiness)
+                })
+            });
+            (question, ready)
         };
         let (mut results, query_succeeded, semantic_readiness) = match semantic_ready {
             Ok((semantic_engine, readiness)) => {
@@ -252,7 +258,7 @@ pub fn execute_search(args: SearchArgs) -> Result<()> {
                 let semantic_fetch = args.limit.saturating_add(1);
                 let query_result = {
                     let _stage = stage_span!("semantic_query").entered();
-                    semantic_engine.query(layout.root.as_std_path(), &args.query, semantic_fetch)
+                    semantic_engine.query_question(layout.root.as_std_path(), semantic_fetch)
                 };
                 match query_result {
                     Ok((r, filtered_foreign)) => {
@@ -283,9 +289,7 @@ pub fn execute_search(args: SearchArgs) -> Result<()> {
                 }
             }
             Err(e) => {
-                let probe = crate::embed::client::check_local_model(&config.local_model);
-                let backend_status =
-                    crate::semantic::backend_status_from_probe(&config.local_model, &probe);
+                let backend_status = question.backend_status(&config.local_model);
                 if backend_status == crate::semantic::BackendStatus::Ready {
                     apply_semantic_constructor_err(&mut collector, &args, &e);
                     debug!("Semantic engine unavailable ({e}); falling through to BM25");

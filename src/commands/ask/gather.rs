@@ -499,12 +499,21 @@ pub(crate) fn gather_semantic_and_kg_with(
     // 0096 DoD-5: removed interactive `index --semantic` prompt (same defect as
     // search — named semantic index, ran non-semantic incremental; re-prompted
     // forever on empty repos). State-driven warnings replace it.
+    let mut question = None;
     if semantic
         && !auto_index
         && let Some(cozo) = storage.cozo()
         && cozo.snippet_embedding_dim().ok().flatten().is_some()
-        && let Ok(semantic_engine) =
-            crate::semantic::SemanticDiscovery::new(config.local_model.clone(), cozo)
+        && let Ok(semantic_engine) = crate::semantic::SemanticDiscovery::for_question(
+            config.local_model.clone(),
+            cozo,
+            question
+                .insert(crate::semantic::EmbeddedQuestion::ask(
+                    &config.local_model,
+                    &gathered.query_string,
+                ))
+                .clone(),
+        )
         && let Ok(mut readiness) = semantic_engine.check_readiness()
     {
         crate::semantic::overlay_semantic_walk_stale(
@@ -557,7 +566,7 @@ pub(crate) fn gather_semantic_and_kg_with(
             &gathered.query_string,
             limit,
             &config.local_model,
-            gathered.is_global,
+            question,
             plan.include_kg_neighborhood,
         ),
     };

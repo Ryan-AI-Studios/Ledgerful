@@ -269,9 +269,59 @@ pub struct QueryDimResolution {
     pub stored_read_failed: bool,
 }
 
+/// The answer of the model server to a question. It also says whether the
+/// server is ready and how wide its vectors are, so that a search sends one
+/// request instead of three (0746).
+#[derive(Debug, Clone)]
+pub struct EmbeddedQuestion {
+    pub(crate) vector: std::result::Result<Vec<f32>, String>,
+    probe: std::result::Result<crate::embed::client::Dimensions, String>,
+}
+
+impl EmbeddedQuestion {
+    pub fn ask(config: &LocalModelConfig, text: &str) -> Self {
+        let vector = SemanticEmbedder::new(config.clone())
+            .embed(text)
+            .map_err(|error| error.to_string());
+        let probe = match &vector {
+            Ok(vector) => Ok(crate::embed::client::Dimensions {
+                dimensions: vector.len(),
+                model_name: config.embedding_model.clone(),
+                active: !vector.is_empty(),
+            }),
+            // A server can refuse this text and still be ready.
+            Err(_) => crate::embed::client::check_local_model(config),
+        };
+        Self { vector, probe }
+    }
+
+    pub fn backend_status(&self, config: &LocalModelConfig) -> BackendStatus {
+        backend_status_from_probe(config, &self.probe)
+    }
+}
+
 pub fn resolve_query_dimensions(
     config: &LocalModelConfig,
     storage: &CozoStorage,
+) -> QueryDimResolution {
+    resolve_dimensions(config, storage, || {
+        crate::embed::client::check_local_model(config)
+    })
+}
+
+/// As [`resolve_query_dimensions`], with the width of an answer that is there.
+pub(crate) fn resolve_question_dimensions(
+    config: &LocalModelConfig,
+    storage: &CozoStorage,
+    question: &EmbeddedQuestion,
+) -> QueryDimResolution {
+    resolve_dimensions(config, storage, || question.probe.clone())
+}
+
+fn resolve_dimensions(
+    config: &LocalModelConfig,
+    storage: &CozoStorage,
+    probe: impl FnOnce() -> std::result::Result<crate::embed::client::Dimensions, String>,
 ) -> QueryDimResolution {
     let (stored, stored_read_failed) = match storage.snippet_embedding_dim() {
         Ok(d) => (d, false),
@@ -279,7 +329,7 @@ pub fn resolve_query_dimensions(
     };
     let configured = (config.dimensions > 0).then_some(config.dimensions);
     let probed = if is_embedding_backend_configured(config) {
-        match crate::embed::client::check_local_model(config) {
+        match probe() {
             Ok(d) if d.dimensions > 0 => Some(d.dimensions),
             _ => None,
         }
@@ -311,6 +361,7 @@ pub struct SemanticDiscovery<'a> {
     vector_store: VectorStore<'a>,
     config: LocalModelConfig,
     query_mismatch: bool,
+    question: Option<EmbeddedQuestion>,
 }
 
 impl<'a> SemanticDiscovery<'a> {
@@ -319,11 +370,33 @@ impl<'a> SemanticDiscovery<'a> {
     }
 
     pub fn new_with_semantic_config(
-        mut config: LocalModelConfig,
+        config: LocalModelConfig,
         semantic_config: SemanticConfig,
         storage: &'a CozoStorage,
     ) -> Result<Self> {
         let resolved = resolve_query_dimensions(&config, storage);
+        Self::open(config, semantic_config, storage, resolved, None)
+    }
+
+    /// Open for one question whose embedding is there already. Readiness and
+    /// [`Self::query_question`] send no further request.
+    pub fn for_question(
+        config: LocalModelConfig,
+        storage: &'a CozoStorage,
+        question: EmbeddedQuestion,
+    ) -> Result<Self> {
+        let resolved = resolve_question_dimensions(&config, storage, &question);
+        let semantic_config = SemanticConfig::default();
+        Self::open(config, semantic_config, storage, resolved, Some(question))
+    }
+
+    fn open(
+        mut config: LocalModelConfig,
+        semantic_config: SemanticConfig,
+        storage: &'a CozoStorage,
+        resolved: QueryDimResolution,
+        question: Option<EmbeddedQuestion>,
+    ) -> Result<Self> {
         if resolved.stored_read_failed {
             return Err(miette::miette!(
                 "Could not read stored snippet_embedding dimension; refusing to open the vector store (index not modified)."
@@ -358,6 +431,7 @@ impl<'a> SemanticDiscovery<'a> {
             vector_store,
             config,
             query_mismatch: resolved.dimension_mismatch,
+            question,
         })
     }
 
@@ -405,6 +479,7 @@ impl<'a> SemanticDiscovery<'a> {
             vector_store,
             config,
             query_mismatch: resolved.dimension_mismatch,
+            question: None,
         };
         if recreated {
             this.ensure_file_hash_schema()?;
@@ -414,7 +489,10 @@ impl<'a> SemanticDiscovery<'a> {
     }
 
     pub fn check_readiness(&self) -> Result<SemanticReadiness> {
-        let probe = crate::embed::client::check_local_model(&self.config);
+        let probe = match &self.question {
+            Some(question) => question.probe.clone(),
+            None => crate::embed::client::check_local_model(&self.config),
+        };
         let backend_status = backend_status_from_probe(&self.config, &probe);
         let model_name = probe
             .as_ref()
@@ -527,6 +605,23 @@ impl<'a> SemanticDiscovery<'a> {
     ) -> Result<crate::semantic::vector_store::ScopedQueryResult> {
         let query_vector = self.embedder.embed(query_text)?;
         self.vector_store.query_scoped(work_root, query_vector, k)
+    }
+
+    /// [`Self::query`] for the question of [`Self::for_question`].
+    pub fn query_question(
+        &self,
+        work_root: &std::path::Path,
+        k: usize,
+    ) -> Result<crate::semantic::vector_store::ScopedQueryResult> {
+        let question = self
+            .question
+            .as_ref()
+            .ok_or_else(|| miette::miette!("No question was embedded"))?;
+        let vector = question
+            .vector
+            .clone()
+            .map_err(|error| miette::miette!("{error}"))?;
+        self.vector_store.query_scoped(work_root, vector, k)
     }
 
     /// Unscoped raw vector query (tests). Prefer [`Self::query`] / `query_scoped` in production.

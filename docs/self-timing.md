@@ -120,7 +120,8 @@ Span names are **engine-internal** labels. `search` records a closed set of
 eight distinct names: `auto_index`, `fts_rebuild`, `semantic_query`,
 `lexical_query` (`lexical_query` is the Tantivy retrieve path — bm25, hybrid,
 and regex fallthrough), plus `config_load`, `storage_open`, `index_open`, and
-`semantic_ready` (constructor + readiness; `query` stays `semantic_query`).
+`semantic_ready` (embedding of the question, constructor and readiness; the
+store lookup stays `semantic_query`).
 Names must not embed user data (paths, queries). High-cardinality names are a
 bug; `doctor` will warn.
 

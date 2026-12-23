@@ -226,10 +226,9 @@ pub(crate) fn gather_semantic_chunks(
     query_string: &str,
     limit: usize,
     config: &LocalModelConfig,
-    is_global: bool,
+    question: Option<crate::semantic::EmbeddedQuestion>,
     include_kg_neighborhood: bool,
 ) -> SemanticGather {
-    let _ = is_global;
     let Some(cozo) = storage.cozo() else {
         return SemanticGather::Skipped {
             reason: "CozoDB storage not available".to_string(),
@@ -242,7 +241,10 @@ pub(crate) fn gather_semantic_chunks(
         };
     }
 
-    let resolved = crate::semantic::resolve_query_dimensions(config, cozo);
+    // 0746: the embedded question also answers whether the server is ready.
+    let question =
+        question.unwrap_or_else(|| crate::semantic::EmbeddedQuestion::ask(config, query_string));
+    let resolved = crate::semantic::resolve_question_dimensions(config, cozo, &question);
     if let Some(gate) = ask_resolution_gate(&resolved) {
         return gate;
     }
@@ -267,9 +269,7 @@ pub(crate) fn gather_semantic_chunks(
             }
         };
 
-    let query_vector = match crate::semantic::embedder::SemanticEmbedder::new(config.clone())
-        .embed(query_string)
-    {
+    let query_vector = match question.vector {
         Ok(v) => v,
         Err(e) => {
             return SemanticGather::Failed {
@@ -496,7 +496,7 @@ mod tests {
             "configuration provenance",
             3,
             &config,
-            true,
+            None,
             true,
         );
         match outcome {
@@ -561,7 +561,7 @@ mod tests {
             "how does indexing work",
             5,
             &config,
-            true,
+            None,
             true,
         );
         match outcome {

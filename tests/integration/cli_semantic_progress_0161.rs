@@ -362,3 +362,55 @@ fn test_index_semantic_json_purity__slow() {
     assert_eq!(warm_json["filesProcessed"], 0);
     assert_eq!(warm_json["filesCandidates"], 2);
 }
+
+/// 0746: one question is one request; its answer also says that the server is
+/// ready and how wide its vectors are.
+#[test]
+#[serial(test)]
+#[allow(non_snake_case)]
+fn a_semantic_question_sends_one_embedding_request__slow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    hermetic_repo(root);
+    let server = MockServer::start();
+    let mut indexing = mock_embed_batch(&server, 2);
+    write_embed_config(root, &server.base_url());
+    let index = run_in(root, &["index", "--semantic"]);
+    assert!(index.status.success(), "{}", combined(&index));
+    indexing.delete();
+
+    let mut one = mock_embed_batch(&server, 1);
+    let output = run_in(root, &["search", "--semantic", "alpha helper", "--json"]);
+    let found: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", combined(&output)));
+    assert_eq!(found["mode"], "semantic", "{found}");
+    assert_eq!(found["semantic"]["backendStatus"], "ready", "{found}");
+    assert_eq!(found["semantic"]["dimensionMismatch"], false, "{found}");
+    assert_eq!(one.calls(), 1);
+    one.delete();
+
+    // An answer of another width is named, and the index stays.
+    let mut wide = server.mock(|when, then| {
+        when.method(POST).path("/v1/embeddings");
+        then.status(200)
+            .json_body(serde_json::json!({ "data": [{ "embedding": [1.0, 0.0, 0.0, 0.0] }] }));
+    });
+    let output = run_in(root, &["search", "--semantic", "alpha helper", "--json"]);
+    let found: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", combined(&output)));
+    assert_eq!(found["semantic"]["dimensionMismatch"], true, "{found}");
+    assert_eq!(found["semantic"]["vectorCount"], 2, "{found}");
+    wide.delete();
+
+    // A server that refuses the question is asked once more whether it is ready.
+    let refusing = server.mock(|when, then| {
+        when.method(POST).path("/v1/embeddings");
+        then.status(500).body("broken");
+    });
+    let output = run_in(root, &["search", "--semantic", "alpha helper", "--json"]);
+    let found: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", combined(&output)));
+    assert_ne!(found["mode"], "semantic", "{found}");
+    assert_eq!(found["semantic"]["backendStatus"], "unreachable", "{found}");
+    assert_eq!(refusing.calls(), 2);
+}
