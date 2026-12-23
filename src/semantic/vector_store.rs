@@ -834,7 +834,6 @@ mod tests {
         }
     }
 
-    /// DoD-2: index_chunks rejects all-zero embeddings independently of the embedder.
     /// 0741: the store waits five seconds for a lock; writing vectors must not
     /// repeat that wait.
     #[test]
@@ -860,6 +859,7 @@ mod tests {
         assert_eq!(store.get_vector_count().expect("count"), 1);
     }
 
+    /// DoD-2: index_chunks rejects all-zero embeddings independently of the embedder.
     #[test]
     fn index_chunks_rejects_all_zero_embeddings() {
         let storage = CozoStorage::new_in_memory().expect("in-memory cozo");
