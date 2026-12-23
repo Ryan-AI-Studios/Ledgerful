@@ -1206,148 +1206,7 @@ fn phase_security(ctx: &mut GraphLoadContext) -> Result<()> {
     ctx.cozo.insert_edges(&policy_edges)?;
 
     // 9c. Cascade pruning of Cedar child nodes (principal / action / resource).
-    const CHILD_CATEGORIES: [NodeKind; 3] =
-        [NodeKind::Principal, NodeKind::Action, NodeKind::Resource];
-
-    const POLICY_URN_PREFIX: &str = "urn:ledgerful:policy:";
-    let valid_cedar_stems: Vec<String> = {
-        let mut stems: Vec<String> = policy_nodes
-            .iter()
-            .filter(|n| n.category == NodeKind::Policy)
-            .filter_map(|n| {
-                let body = n.id.strip_prefix(POLICY_URN_PREFIX)?;
-                let last_colon = body.rfind(':')?;
-                let path_str = &body[..last_colon];
-                let path = std::path::Path::new(path_str);
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_lowercase())
-            })
-            .collect();
-        stems.sort();
-        stems.dedup();
-        stems
-    };
-
-    if valid_cedar_stems.is_empty() {
-        if let Err(e) = ctx
-            .cozo
-            .run_script("?[id] := *node{id, category: 'policy'} :rm node {id}")
-        {
-            tracing::warn!("Cedar policy cleanup: failed to prune all policy nodes: {e}");
-        }
-    } else {
-        if let Ok(pol_res) = ctx
-            .cozo
-            .run_script("?[id] := *node{id, category: 'policy'}")
-        {
-            let stale_policy_ids: Vec<String> = pol_res
-                .rows
-                .iter()
-                .filter_map(|row| {
-                    let id = row.first()?.to_string();
-                    let id_lower = id.to_lowercase();
-                    let is_valid = valid_cedar_stems
-                        .iter()
-                        .any(|stem| id_lower.contains(stem.as_str()));
-                    if is_valid { None } else { Some(id) }
-                })
-                .collect();
-            if !stale_policy_ids.is_empty()
-                && let Err(e) = ctx.cozo.remove_nodes_by_id(&stale_policy_ids)
-            {
-                tracing::warn!("Cedar policy cleanup: failed to prune stale policy nodes: {e}");
-            }
-        }
-    }
-
-    if valid_cedar_stems.is_empty() {
-        for cat in &CHILD_CATEGORIES {
-            let cat_str = cat.to_string();
-            let mut params = std::collections::BTreeMap::new();
-            params.insert("cat".into(), cozo::DataValue::Str(cat_str.clone().into()));
-            if let Err(e) = ctx.cozo.run_script_with_params(
-                "?[id] := *node{id, category: $cat} :rm node {id}",
-                params,
-                cozo::ScriptMutability::Mutable,
-            ) {
-                tracing::warn!(
-                    "Cedar child node cleanup (empty): failed to prune {cat_str} nodes: {e}"
-                );
-            }
-        }
-        tracing::info!(
-            "Cedar child node cleanup: pruned all principal/action/resource orphans (no valid policies)"
-        );
-    } else {
-        for cat in &CHILD_CATEGORIES {
-            let cat_str = cat.to_string();
-            let mut params = std::collections::BTreeMap::new();
-            params.insert("cat".into(), cozo::DataValue::Str(cat_str.clone().into()));
-            let Ok(child_res) = ctx.cozo.run_script_with_params(
-                "?[id] := *node{id, category: $cat}",
-                params,
-                cozo::ScriptMutability::Immutable,
-            ) else {
-                continue;
-            };
-
-            let stale_ids: Vec<String> = child_res
-                .rows
-                .into_iter()
-                .filter_map(|row| {
-                    let child_id = match row.into_iter().next() {
-                        Some(cozo::DataValue::Str(s)) => s.to_string(),
-                        other => {
-                            debug!(?other, "security prune skipped non-Str child_id");
-                            return None;
-                        }
-                    };
-                    let mut edge_params = std::collections::BTreeMap::new();
-                    edge_params.insert("tgt".into(), cozo::DataValue::Str(child_id.clone().into()));
-                    let check = "?[src] := *edge{source: src, target: $tgt, relation: 'authorizes'}, \
-                                 *node{id: src, category: 'policy'}";
-                    let has_live_edge = ctx.cozo
-                        .run_script_with_params(
-                            check,
-                            edge_params,
-                            cozo::ScriptMutability::Immutable,
-                        )
-                        .ok()
-                        .map(|r| {
-                            r.rows.iter().any(|edge_row| {
-                                match edge_row.first() {
-                                    Some(cozo::DataValue::Str(src_id)) => {
-                                        let src_lower = src_id.to_lowercase();
-                                        valid_cedar_stems
-                                            .iter()
-                                            .any(|stem| src_lower.contains(stem.as_str()))
-                                    }
-                                    other => {
-                                        debug!(?other, "security prune skipped non-Str live-edge src");
-                                        false
-                                    }
-                                }
-                            })
-                        })
-                        .unwrap_or(false);
-
-                    if has_live_edge {
-                        None
-                    } else {
-                        Some(child_id)
-                    }
-                })
-                .collect();
-
-            let pruned = stale_ids.len();
-            if let Err(e) = ctx.cozo.remove_nodes_by_id(&stale_ids) {
-                tracing::warn!("Cedar child node cleanup: failed to prune {cat_str} orphans: {e}");
-            } else {
-                tracing::info!("Cedar child node cleanup: pruned {pruned} stale {cat_str} nodes");
-            }
-        }
-    }
+    prune_cedar_nodes(ctx.cozo, &policy_nodes);
 
     // 9d. Cross-surface security links
     let mut cross_edges = Vec::new();
@@ -1873,6 +1732,45 @@ fn resource_matches_service(resource: &str, service_name: &str) -> bool {
     r.eq_ignore_ascii_case(service_name) || r.eq_ignore_ascii_case(&service_name.replace('-', "_"))
 }
 
+/// Remove the Cedar nodes that this build did not make. `policy_nodes` holds
+/// every policy of `policies/` and every principal, action and resource that
+/// one of them names; nothing else writes these categories. A failed read
+/// removes nothing.
+fn prune_cedar_nodes(cozo: &CozoStorage, policy_nodes: &[GraphNode]) {
+    let current: std::collections::HashSet<&str> =
+        policy_nodes.iter().map(|n| n.id.as_str()).collect();
+    for category in [
+        NodeKind::Policy,
+        NodeKind::Principal,
+        NodeKind::Action,
+        NodeKind::Resource,
+    ] {
+        let rows = match cozo.query_nodes_by_category(&category.to_string()) {
+            Ok(res) => res.rows,
+            Err(e) => {
+                tracing::warn!("Cedar node cleanup: failed to read {category} nodes: {e}");
+                continue;
+            }
+        };
+        // Not `DataValue::to_string()`: it puts quotes around the id.
+        let stale: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.first()?.get_str())
+            .filter(|id| !current.contains(id))
+            .map(str::to_string)
+            .collect();
+        match cozo.remove_nodes_by_id(&stale) {
+            Ok(()) => info!(
+                "Cedar node cleanup: pruned {} stale {category} nodes",
+                stale.len()
+            ),
+            Err(e) => {
+                tracing::warn!("Cedar node cleanup: failed to prune stale {category} nodes: {e}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1900,5 +1798,75 @@ mod tests {
             "MyService"
         ));
         assert!(resource_matches_service("My_Service", "My-Service"));
+    }
+
+    fn cedar_node(id: &str, category: NodeKind) -> GraphNode {
+        GraphNode {
+            id: id.to_string(),
+            label: id.to_string(),
+            category,
+            risk_score: 0.0,
+            metadata: None,
+        }
+    }
+
+    /// The name of the first file is also part of the path of the second.
+    const KEPT: &str = "urn:ledgerful:policy:C:/auth/policies/auth.cedar:0";
+    const GONE: &str = "urn:ledgerful:policy:C:/auth/policies/gone.cedar:0";
+
+    fn kept_nodes() -> Vec<GraphNode> {
+        vec![
+            cedar_node(KEPT, NodeKind::Policy),
+            cedar_node("alice", NodeKind::Principal),
+            cedar_node("read", NodeKind::Action),
+        ]
+    }
+
+    /// Two policies that share the principal `alice`; each has its own action.
+    fn all_nodes() -> Vec<GraphNode> {
+        let mut nodes = kept_nodes();
+        nodes.extend([
+            cedar_node(GONE, NodeKind::Policy),
+            cedar_node("write", NodeKind::Action),
+            cedar_node("photo", NodeKind::Resource),
+        ]);
+        nodes
+    }
+
+    fn ids_after_cleanup(current: &[GraphNode]) -> Vec<String> {
+        let cozo = CozoStorage::new_in_memory().expect("cozo");
+        cozo.insert_nodes(&all_nodes()).expect("nodes");
+        cozo.insert_nodes(&[cedar_node("src/a.rs", NodeKind::File)])
+            .expect("file");
+        prune_cedar_nodes(&cozo, current);
+        let rows = cozo
+            .run_script("?[id] := *node{id} :order id")
+            .expect("ids");
+        rows.rows
+            .iter()
+            .filter_map(|row| row.first()?.get_str())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn cedar_cleanup_keeps_the_nodes_of_this_build() {
+        assert_eq!(
+            ids_after_cleanup(&all_nodes()),
+            ["alice", "photo", "read", "src/a.rs", KEPT, GONE, "write"]
+        );
+    }
+
+    #[test]
+    fn cedar_cleanup_removes_a_deleted_policy_and_its_own_children() {
+        assert_eq!(
+            ids_after_cleanup(&kept_nodes()),
+            ["alice", "read", "src/a.rs", KEPT]
+        );
+    }
+
+    #[test]
+    fn cedar_cleanup_without_policies_removes_all_of_them() {
+        assert_eq!(ids_after_cleanup(&[]), ["src/a.rs"]);
     }
 }
