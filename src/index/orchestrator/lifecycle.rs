@@ -1023,11 +1023,7 @@ pub(crate) fn upsert_batch_with_rows(
         Some(batch) if fits && rows.len() == files.len() => derived_rows::write_rows(&tx, &batch)?,
         _ => Built::NOT_BUILT,
     };
-    let names = files.iter().zip(symbols).flat_map(|(pf, symbols)| {
-        symbols
-            .iter()
-            .map(move |ps| (pf.file_path.as_str(), ps.symbol_name.as_str()))
-    });
+    let names = symbols.iter().flatten().map(|ps| ps.symbol_name.as_str());
     derived_rows::restore(&tx, &before, built, names)?;
     tx.commit().into_diagnostic()
 }

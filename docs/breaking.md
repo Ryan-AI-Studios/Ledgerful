@@ -18,9 +18,9 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
-### Settings, data models and error handling stay in the index after a commit (0724)
+### Settings, data models, error handling and routes stay in the index after a commit (0724)
 
-The commit hook, `--auto-index`, the repair of the quick check and `watch` deleted the environment variable references, data models and logging, error handling and telemetry patterns of each file they indexed again. They are now written again. `riskLevel` and `riskReasons` after a commit include them, so a level that read `low` can now read `medium` or higher. API routes are still not written by these paths. A run that indexes more than 100 files or 2 MiB of files again (deleted files do not count) writes none of these rows and says that they can be missing; run `ledgerful index --incremental` after such a commit.
+The commit hook, `--auto-index`, the repair of the quick check and `watch` deleted the environment variable references, data models and logging, error handling and telemetry patterns of each file they indexed again. They are now written again. `riskLevel` and `riskReasons` after a commit include them, so a level that read `low` can now read `medium` or higher. API routes are written again too, also the handler of a route whose file did not change. A run that indexes more than 100 files or 2 MiB of files again (deleted files do not count) writes none of these rows and says that they can be missing; run `ledgerful index --incremental` after such a commit.
 
 An index built by an older release can have such holes: until `ledgerful index --incremental` runs once, outputs say that rows can be missing and `ledgerful index --check --strict` exits 1. `affectedFlows.status` has a new value, `incomplete`, and `freshness[]` / `surfaces[]` can hold a new row `derived`. A library caller that builds `ClassifySurfaceFreshness`, `ObservabilityStats`, `EnvSchemaStats`, `ConfigureEnvelope`, `IndexedFileWithEdges` or `ParsedFileJob` by literal, or matches `AffectedFlowsStatus` exhaustively, must add the new field or arm. `schemaVersion` is unchanged.
 

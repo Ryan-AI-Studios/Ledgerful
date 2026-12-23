@@ -4,6 +4,7 @@ use crate::index::languages;
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -101,31 +102,22 @@ impl<'a> RouteExtractor<'a> {
 
         drop(file_stmt);
 
-        // 2. Query all project_symbols in a total semantic order (0619): path,
-        //    then earliest known span (missing spans last), then qualified name.
-        //    The handler resolver below takes the first same-file candidate,
-        //    else the first candidate overall, so this order decides ties; the
-        //    row id breaks only rows identical in every semantic column.
+        // 2. Query all project_symbols, in the order they were extracted.
+        //    Handlers are resolved by `resolve_handler`, not from this list.
         let mut sym_stmt = conn
             .prepare(
-                r"SELECT ps.id, ps.file_id, ps.symbol_name, ps.symbol_kind, ps.is_public
-                  FROM project_symbols ps LEFT JOIN project_files pf ON pf.id = ps.file_id
-                  ORDER BY (pf.file_path IS NULL), replace(pf.file_path, '\', '/'),
-                           (ps.line_start IS NULL), ps.line_start,
-                           (ps.byte_start IS NULL), ps.byte_start,
-                           ps.qualified_name, ps.symbol_kind,
-                           (ps.signature_hash IS NULL), ps.signature_hash, ps.id",
+                "SELECT file_id, symbol_name, symbol_kind, is_public FROM project_symbols \
+                 ORDER BY id",
             )
             .into_diagnostic()?;
 
-        let symbol_rows: Vec<(i64, i64, String, String, bool)> = sym_stmt
+        let symbol_rows: Vec<(i64, String, String, bool)> = sym_stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i32>(4)? != 0,
+                    row.get::<_, i32>(3)? != 0,
                 ))
             })
             .into_diagnostic()?
@@ -156,17 +148,10 @@ impl<'a> RouteExtractor<'a> {
         // 3. Build lookup maps
         // symbols_by_file: file_id -> Vec<Symbol>
         let mut symbols_by_file: HashMap<i64, Vec<Symbol>> = HashMap::new();
-        // symbol_name_to_ids: symbol_name -> Vec<(symbol_id, file_id)>
-        let mut symbol_name_to_ids: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
 
-        for (sym_id, file_id, name, kind, is_public) in &symbol_rows {
+        for (file_id, name, kind, is_public) in &symbol_rows {
             let symbol = derived_rows::lean_symbol(name, parse_symbol_kind(kind), *is_public);
-
             symbols_by_file.entry(*file_id).or_default().push(symbol);
-            symbol_name_to_ids
-                .entry(name.clone())
-                .or_default()
-                .push((*sym_id, *file_id));
         }
 
         // 4. Walk source files and accumulate routes (no DB writes yet).
@@ -233,39 +218,7 @@ impl<'a> RouteExtractor<'a> {
             for route in &extracted_routes {
                 frameworks.insert(route.framework.clone());
 
-                // Try to resolve the handler name against symbol_name_to_ids
-                let (handler_symbol_id, handler_symbol_name) =
-                    if let Some(ids) = symbol_name_to_ids.get(&route.handler_name) {
-                        // Prefer symbols in the same file
-                        let same_file = ids.iter().find(|(_, fid)| *fid == *file_id);
-                        if let Some((sym_id, _)) = same_file {
-                            (Some(*sym_id), Some(route.handler_name.clone()))
-                        } else if let Some((sym_id, _)) = ids.first() {
-                            (Some(*sym_id), Some(route.handler_name.clone()))
-                        } else {
-                            (None, Some(route.handler_name.clone()))
-                        }
-                    } else {
-                        (None, Some(route.handler_name.clone()))
-                    };
-
-                all_routes.push(RouteRow {
-                    method: route.method.clone(),
-                    path_pattern: route.path_pattern.clone(),
-                    handler_symbol_id,
-                    handler_symbol_name,
-                    handler_file_id: *file_id,
-                    framework: route.framework.clone(),
-                    route_source: route.route_source.clone(),
-                    mount_prefix: route.mount_prefix.clone(),
-                    is_dynamic: route.is_dynamic,
-                    route_confidence: route.route_confidence,
-                    evidence: Some(route.evidence.clone()),
-                    auth_requirements: route.auth_requirements.clone(),
-                    schema_refs: route.schema_refs.clone(),
-                    owning_service: route.owning_service.clone(),
-                    consumers: route.consumers.clone(),
-                });
+                all_routes.push(route_row(conn, *file_id, route)?);
             }
         }
 
@@ -327,7 +280,7 @@ impl<'a> RouteExtractor<'a> {
     }
 
     /// Insert a batch of routes on an open transaction (no commit).
-    fn insert_route_batch(tx: &rusqlite::Transaction<'_>, routes: &[RouteRow]) -> Result<()> {
+    pub(crate) fn insert_route_batch(tx: &Connection, routes: &[RouteRow]) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
 
         for route in routes {
@@ -385,7 +338,7 @@ impl<'a> RouteExtractor<'a> {
 }
 
 /// Internal struct for accumulating route rows before batch insert.
-struct RouteRow {
+pub(crate) struct RouteRow {
     method: String,
     path_pattern: String,
     handler_symbol_id: Option<i64>,
@@ -401,6 +354,59 @@ struct RouteRow {
     schema_refs: Option<Vec<String>>,
     owning_service: Option<String>,
     consumers: Option<Vec<String>>,
+}
+
+/// The symbol that the handler `name` of a route means: one in the file that
+/// registers the route, else the first one of the project. The order is total
+/// and semantic (0619: path, then earliest known span, then qualified name);
+/// the row id breaks only rows identical in every semantic column.
+pub(crate) fn resolve_handler(
+    conn: &Connection,
+    name: &str,
+    registration_file_id: i64,
+) -> Result<Option<i64>> {
+    conn.prepare_cached(
+        r"SELECT ps.id FROM project_symbols ps
+          LEFT JOIN project_files pf ON pf.id = ps.file_id
+          WHERE ps.symbol_name = ?1
+          ORDER BY (ps.file_id <> ?2), (pf.file_path IS NULL), replace(pf.file_path, '\', '/'),
+                   (ps.line_start IS NULL), ps.line_start,
+                   (ps.byte_start IS NULL), ps.byte_start,
+                   ps.qualified_name, ps.symbol_kind,
+                   (ps.signature_hash IS NULL), ps.signature_hash, ps.id
+          LIMIT 1",
+    )
+    .into_diagnostic()?
+    .query_row(rusqlite::params![name, registration_file_id], |row| {
+        row.get(0)
+    })
+    .optional()
+    .into_diagnostic()
+}
+
+/// The row of one route that the file `file_id` registers.
+pub(crate) fn route_row(
+    conn: &Connection,
+    file_id: i64,
+    route: &ExtractedRoute,
+) -> Result<RouteRow> {
+    Ok(RouteRow {
+        method: route.method.clone(),
+        path_pattern: route.path_pattern.clone(),
+        handler_symbol_id: resolve_handler(conn, &route.handler_name, file_id)?,
+        handler_symbol_name: Some(route.handler_name.clone()),
+        handler_file_id: file_id,
+        framework: route.framework.clone(),
+        route_source: route.route_source.clone(),
+        mount_prefix: route.mount_prefix.clone(),
+        is_dynamic: route.is_dynamic,
+        route_confidence: route.route_confidence,
+        evidence: Some(route.evidence.clone()),
+        auth_requirements: route.auth_requirements.clone(),
+        schema_refs: route.schema_refs.clone(),
+        owning_service: route.owning_service.clone(),
+        consumers: route.consumers.clone(),
+    })
 }
 
 /// Helper: parse a symbol_kind string from the DB into a SymbolKind enum.

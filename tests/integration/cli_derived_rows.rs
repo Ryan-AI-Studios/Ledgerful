@@ -1,5 +1,5 @@
-//! 0724: environment references, data models and observability patterns are the
-//! same after any index path as after a fresh `ledgerful index`, or a mark says
+//! 0724: environment references, data models, observability patterns and API
+//! routes are the same after any index path as after a fresh `ledgerful index`, or a mark says
 //! that they can be missing.
 
 use crate::common::{
@@ -13,7 +13,12 @@ use std::process::Command;
 use tempfile::tempdir;
 
 const COMMAND: &str = "ledgerful index --incremental";
-const THREE_TABLES: [&str; 3] = ["env_references", "data_models", "observability_patterns"];
+const TABLES: [&str; 4] = [
+    "env_references",
+    "data_models",
+    "observability_patterns",
+    "api_routes",
+];
 
 const MANIFEST: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 const APP: &str = "pub fn run() {\n    helper();\n}\n\nfn helper() {}\n";
@@ -67,6 +72,15 @@ fn rows(root: &Path, table: &str) -> Vec<String> {
         "data_models" => (
             "t.model_name, t.language, t.model_kind, t.confidence, t.evidence",
             "t.model_file_id",
+        ),
+        "api_routes" => (
+            "t.method, t.path_pattern, t.handler_symbol_name, t.framework, t.route_source, \
+             t.mount_prefix, t.is_dynamic, t.route_confidence, t.evidence, t.auth_requirements, \
+             t.schema_refs, t.owning_service, t.consumers, \
+             (SELECT hf.file_path || ':' || s.qualified_name || ':' || s.line_start \
+              FROM project_symbols s JOIN project_files hf ON hf.id = s.file_id \
+              WHERE s.id = t.handler_symbol_id)",
+            "t.handler_file_id",
         ),
         _ => (
             "t.line_start, t.pattern_kind, t.level, t.framework, t.confidence, t.evidence, t.in_test",
@@ -151,14 +165,14 @@ fn commit_with_hook(root: &Path, message: &str) {
     }
 }
 
-/// The three tables are unmarked now and a fresh index finds the same rows.
+/// The tables are unmarked now and a fresh index finds the same rows.
 fn assert_same_as_fresh_index(root: &Path, case: &str) {
-    for table in THREE_TABLES {
+    for table in TABLES {
         assert!(!marked(root, table), "{case}: {table} is marked");
     }
-    let before: Vec<_> = THREE_TABLES.iter().map(|t| rows(root, t)).collect();
+    let before: Vec<_> = TABLES.iter().map(|t| rows(root, t)).collect();
     ledgerful(root, &["index"]);
-    for (table, before) in THREE_TABLES.iter().zip(before) {
+    for (table, before) in TABLES.iter().zip(before) {
         assert!(!before.is_empty(), "{case}: {table} is empty");
         assert_eq!(before, rows(root, table), "{case}: {table}");
     }
@@ -231,7 +245,7 @@ fn a_commit_above_the_file_limit_is_repaired_by_an_incremental_index__slow() {
         write(root, &format!("src/many/m{step}.rs"), &source(step));
     }
     commit_with_hook(root, "add 101 files");
-    for table in THREE_TABLES {
+    for table in TABLES {
         assert!(marked(root, table), "{table}");
     }
     // The hook indexed every file, so the next run has no changed file.
@@ -255,35 +269,73 @@ fn a_new_generated_directory_and_a_broken_file_are_equal_or_marked__slow() {
     write(root, "src/__generated__/model.rs", &source(4));
     write(root, "src/broken.rs", "pub fn broken( {\n");
     commit_with_hook(root, "add files");
-    let before: Vec<_> = THREE_TABLES
+    let before: Vec<_> = TABLES
         .iter()
         .map(|t| (marked(root, t), rows(root, t)))
         .collect();
     assert!(!before[0].0, "environment references need the text only");
     ledgerful(root, &["index"]);
-    for (table, (was_marked, before)) in THREE_TABLES.iter().zip(before) {
+    for (table, (was_marked, before)) in TABLES.iter().zip(before) {
         assert!(was_marked || before == rows(root, table), "{table}");
     }
 }
 
+/// The file and name of the handler of the one route that has `path`.
+fn handler_of(root: &Path, path: &str) -> Option<String> {
+    database(root)
+        .query_row(
+            "SELECT (SELECT f.file_path || ':' || s.symbol_name FROM project_symbols s \
+              JOIN project_files f ON f.id = s.file_id WHERE s.id = r.handler_symbol_id) \
+             FROM api_routes r WHERE r.path_pattern = ?1",
+            [path],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// The route file does not change until the last step; its handler does.
 #[test]
 #[allow(non_snake_case)]
-fn routes_stay_marked_when_a_route_or_handler_file_changes__slow() {
+fn routes_after_a_commit_follow_their_handlers__slow() {
     let tmp = repo_with_commit_hook();
     let root = tmp.path();
-    assert!(!marked(root, "api_routes"));
+    let users = |file: &str| Some(format!("src/{file}:get_users"));
+    assert_eq!(handler_of(root, "/users"), users("handlers.rs"));
+    change_files(root);
+    commit_with_hook(root, "change other files");
 
-    write(root, "src/app.rs", &format!("{APP}// unrelated\n"));
-    commit_with_hook(root, "edit an unrelated file");
-    assert!(!marked(root, "api_routes"), "no route or handler changed");
+    write(
+        root,
+        "src/handlers.rs",
+        &format!("// moved down\n{HANDLERS}"),
+    );
+    commit_with_hook(root, "edit the handler file");
+    assert_eq!(handler_of(root, "/users"), users("handlers.rs"));
+    assert_same_as_fresh_index(root, "handler in another file");
 
-    for (path, content) in [("src/handlers.rs", HANDLERS), ("src/routes.rs", ROUTES)] {
-        write(root, path, &format!("{content}// edited\n"));
-        commit_with_hook(root, "edit a route or handler file");
-        assert!(marked(root, "api_routes"), "{path}");
-        ledgerful(root, &["index", "--incremental"]);
-        assert!(!marked(root, "api_routes"), "{path}");
-    }
+    write(root, "src/extra.rs", HANDLERS);
+    commit_with_hook(root, "a second handler of the same name");
+    assert_eq!(handler_of(root, "/users"), users("extra.rs"));
+    assert_same_as_fresh_index(root, "two handlers of one name");
+
+    fs::remove_file(root.join("src/extra.rs")).unwrap();
+    commit_with_hook(root, "delete the first handler");
+    assert_eq!(handler_of(root, "/users"), users("handlers.rs"));
+    assert_same_as_fresh_index(root, "deleted handler file");
+
+    write(root, "src/handlers.rs", "pub async fn list_users() {}\n");
+    commit_with_hook(root, "rename the handler");
+    assert_eq!(handler_of(root, "/users"), None);
+    assert_same_as_fresh_index(root, "renamed handler");
+
+    let routes = ROUTES.replace("get(get_users)", "get(list_users)");
+    write(root, "src/routes.rs", &routes);
+    commit_with_hook(root, "edit the route file");
+    assert_eq!(
+        handler_of(root, "/users"),
+        Some("src/handlers.rs:list_users".to_string())
+    );
+    assert_same_as_fresh_index(root, "edited route file");
 }
 
 #[test]
@@ -359,7 +411,7 @@ fn assert_reports_missing_rows(root: &Path) {
 fn readers_say_that_rows_can_be_missing__slow() {
     let tmp = repo_with_commit_hook();
     let root = tmp.path();
-    for table in THREE_TABLES.iter().chain(&["api_routes"]) {
+    for table in TABLES {
         database(root)
             .execute(
                 "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, '1')",
@@ -428,7 +480,7 @@ fn repair_metadata_leaves_the_tables_marked__slow() {
         )
         .unwrap();
     ledgerful(root, &["index", "--repair-metadata", "--yes"]);
-    for table in THREE_TABLES {
+    for table in TABLES {
         assert!(marked(root, table), "{table}");
     }
 }
