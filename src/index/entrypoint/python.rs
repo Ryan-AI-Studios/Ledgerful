@@ -149,7 +149,8 @@ pub fn is_python_handler_decorator(decorator: &str) -> bool {
 }
 
 pub fn parse_python_decorators(content: &str) -> HashMap<String, Vec<String>> {
-    use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+    use crate::index::query_cache;
+    use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
     let mut dec_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut parser = Parser::new();
@@ -164,19 +165,13 @@ pub fn parse_python_decorators(content: &str) -> HashMap<String, Vec<String>> {
     };
 
     // Find decorated definitions
-    let query_str = r#"
-        (decorated_definition
-          (decorator) @deco
-          definition: (function_definition name: (identifier) @func_name)) @def
-    "#;
-
-    let query = match Query::new(&language.into(), query_str) {
+    let query = match query_cache::get(&query_cache::PYTHON_DECORATORS) {
         Ok(q) => q,
         Err(_) => return dec_map,
     };
 
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     while let Some(m) = matches.next() {
         let mut func_name = String::new();

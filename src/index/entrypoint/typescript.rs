@@ -108,7 +108,8 @@ pub fn detect_typescript_entrypoints(
 }
 
 pub fn parse_typescript_handlers(content: &str) -> HashMap<String, String> {
-    use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+    use crate::index::query_cache;
+    use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
     let mut handlers: HashMap<String, String> = HashMap::new();
     let mut parser = Parser::new();
@@ -123,21 +124,13 @@ pub fn parse_typescript_handlers(content: &str) -> HashMap<String, String> {
     };
 
     // Look for call expressions like app.get("/path", handler) or router.post(...)
-    let query_str = r#"
-        (call_expression
-          function: (member_expression
-            object: (identifier) @obj
-            property: (property_identifier) @method)
-          arguments: (arguments . (string) @route)) @call
-    "#;
-
-    let query = match Query::new(&language.into(), query_str) {
+    let query = match query_cache::get(&query_cache::TYPESCRIPT_HANDLERS) {
         Ok(q) => q,
         Err(_) => return handlers,
     };
 
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     let http_methods = ["get", "post", "put", "delete", "patch"];
     let handler_objects = ["app", "router"];
@@ -187,7 +180,8 @@ pub fn parse_typescript_handlers(content: &str) -> HashMap<String, String> {
 }
 
 pub fn parse_typescript_tests(content: &str) -> Vec<String> {
-    use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+    use crate::index::query_cache;
+    use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
     let mut test_names = Vec::new();
     let mut parser = Parser::new();
@@ -202,19 +196,13 @@ pub fn parse_typescript_tests(content: &str) -> Vec<String> {
     };
 
     // Find describe() and it() and test() calls
-    let query_str = r#"
-        (call_expression
-          function: (identifier) @func_name
-          arguments: (arguments (string) @test_desc)) @call
-    "#;
-
-    let query = match Query::new(&language.into(), query_str) {
+    let query = match query_cache::get(&query_cache::TYPESCRIPT_TESTS) {
         Ok(q) => q,
         Err(_) => return test_names,
     };
 
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     let test_funcs = ["describe", "it", "test"];
 
