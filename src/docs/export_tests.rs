@@ -20,8 +20,6 @@ const SAME_NAME: &str = "
     INSERT INTO structural_edges (caller_symbol_id, caller_file_id, unresolved_callee)
         VALUES (3, 2, 'run');
 ";
-const COMPLETE: &str = "INSERT OR REPLACE INTO index_metadata (key, value) \
-     VALUES ('call_graph_built', '2');";
 
 fn index(sql: &[&str]) -> Connection {
     let mut conn = Connection::open_in_memory().expect("open");
@@ -29,6 +27,13 @@ fn index(sql: &[&str]) -> Connection {
     for batch in sql {
         conn.execute_batch(batch).expect("fixture");
     }
+    conn
+}
+
+/// An index with a finished call graph, by the current rules.
+fn complete(sql: &[&str]) -> Connection {
+    let conn = index(sql);
+    crate::index::call_graph::set_built(&conn).expect("built");
     conn
 }
 
@@ -51,7 +56,7 @@ fn documents(conn: &Connection) -> BTreeMap<String, String> {
 
 #[test]
 fn a_dependency_goes_from_the_calling_file_to_the_called_file() {
-    let docs = documents(&index(&[SAME_NAME, COMPLETE]));
+    let docs = documents(&complete(&[SAME_NAME]));
     assert_eq!(docs.len(), 5);
 
     let graph = &docs["dependency_graph"];
@@ -77,9 +82,8 @@ fn a_dependency_goes_from_the_calling_file_to_the_called_file() {
 
 #[test]
 fn a_deleted_file_does_not_count() {
-    let conn = index(&[
+    let conn = complete(&[
         SAME_NAME,
-        COMPLETE,
         "UPDATE project_files SET parse_status = 'DELETED' WHERE id = 2;",
     ]);
     for (name, content) in documents(&conn) {
@@ -114,7 +118,7 @@ fn a_diagram_has_the_strongest_edges_and_the_table_has_all() {
          (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id) VALUES \
          (1, 1, 220, 220), (2, 2, 220, 220), (2, 2, 220, 220), (2, 2, 220, 220);",
     );
-    let docs = documents(&index(&[&sql, COMPLETE]));
+    let docs = documents(&complete(&[&sql]));
     let graph = &docs["dependency_graph"];
     assert!(graph.contains("100 here, 122 in the table"), "{graph}");
     assert_eq!(graph.matches(" -->").count(), 100);
@@ -143,7 +147,7 @@ fn an_empty_index_or_graph_is_said_in_one_sentence() {
 
 #[test]
 fn the_same_index_gives_the_same_bytes() {
-    let conn = index(&[SAME_NAME, COMPLETE]);
+    let conn = complete(&[SAME_NAME]);
     assert_eq!(documents(&conn), documents(&conn));
 }
 
