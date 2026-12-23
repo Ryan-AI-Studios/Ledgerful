@@ -2,6 +2,7 @@
 //! repository. A stand-in takes the place of python; no real test tool runs.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -51,6 +52,19 @@ impl Fixture {
     /// A Python project on `main`, pushed to a bare repository, then given the
     /// product pre-push verify block.
     fn new(config: &str) -> Self {
+        Self::with_project(
+            config,
+            "python",
+            &[
+                ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+                ("src/pkg/mod.py", "def value():\n    return 1\n"),
+                ("src/pkg/test_mod.py", "def test_value():\n    pass\n"),
+            ],
+        )
+    }
+
+    /// Like [`Fixture::new`], for the given stand-in tool and project files.
+    fn with_project(config: &str, tool: &str, files: &[(&str, &str)]) -> Self {
         let tmp = tempdir().expect("tempdir");
         let root = tmp.path().join("work");
         let remote = tmp.path().join("remote.git");
@@ -60,8 +74,8 @@ impl Fixture {
             fs::create_dir_all(dir).expect("fixture dir");
         }
         fs::write(home.join("gitconfig"), "").expect("git config");
-        install_program(&shim, "python", STAND_IN);
-        let log = tmp.path().join("python.log");
+        install_program(&shim, tool, STAND_IN);
+        let log = tmp.path().join("tool.log");
         let fixture = Self {
             _tmp: tmp,
             root,
@@ -77,9 +91,9 @@ impl Fixture {
         fixture.git(&["config", "user.email", "test@test.com"]);
         fixture.git(&["config", "user.name", "Test User"]);
         fixture.write(".gitignore", ".ledgerful/\n");
-        fixture.write("pyproject.toml", "[project]\nname = \"fx\"\n");
-        fixture.write("src/pkg/mod.py", "def value():\n    return 1\n");
-        fixture.write("src/pkg/test_mod.py", "def test_value():\n    pass\n");
+        for (path, body) in files {
+            fixture.write(path, body);
+        }
         fixture.write(".ledgerful/config.toml", config);
         fixture.commit("init");
         let remote = fixture.remote.to_string_lossy().replace('\\', "/");
@@ -219,7 +233,9 @@ fn cli_pre_push_committed_checks_the_pushed_commits__slow() {
     fixture.git(&["checkout", "-b", "feature"]);
     fixture.write("src/pkg/mod.py", "def value():\n    return 2\n");
     fixture.commit("change");
-    let output = fixture.push_ok(&["origin", "feature"]);
+    // Two new branches at one commit are one run.
+    fixture.git(&["branch", "twin"]);
+    let output = fixture.push_ok(&["origin", "feature", "twin"]);
     assert!(
         output.contains(&compared_with("origin/main", &init)),
         "{output}"
@@ -235,6 +251,15 @@ fn cli_pre_push_committed_checks_the_pushed_commits__slow() {
         json!({"scope":"fast","baseRef":"origin/main","baseCommit":init}),
         "{saved}"
     );
+
+    // A push with nothing new: Git still runs the hook, with no ref lines.
+    let output = fixture.push_ok(&["origin", "feature"]);
+    assert!(
+        output.contains("Git passed no ref lines: nothing new is pushed"),
+        "{output}"
+    );
+    assert!(output.contains(NOTHING_UNCOMMITTED), "{output}");
+    assert_eq!(fixture.pytest_runs(), 1, "{output}");
 
     // A second push: only what the remote does not have, here a document.
     let first = fixture.git(&["rev-parse", "HEAD"]);
@@ -336,25 +361,132 @@ fn cli_pre_push_committed_refusal_blocks_only_in_enforce__slow() {
 #[test]
 #[allow(non_snake_case)]
 fn cli_pre_push_committed_failed_check_blocks_the_push__slow() {
-    let fixture = Fixture::new(COMMITTED);
-    fixture.git(&["checkout", "-b", "broken"]);
-    fixture.write("src/pkg/mod.py", "def value():\n    return 2\n");
-    fixture.commit("change");
+    for config in [COMMITTED, ENFORCE] {
+        let fixture = Fixture::new(config);
+        fixture.git(&["checkout", "-b", "broken"]);
+        fixture.write("src/pkg/mod.py", "def value():\n    return 2\n");
+        fixture.commit("change");
 
-    let out = fixture
-        .command("git", &fixture.root)
-        .args(["push", "origin", "broken"])
-        .env("PRE_PUSH_SHIM_FAIL", "1")
-        .output()
-        .expect("spawn git push");
+        let out = fixture
+            .command("git", &fixture.root)
+            .args(["push", "origin", "broken"])
+            .env("PRE_PUSH_SHIM_FAIL", "1")
+            .output()
+            .expect("spawn git push");
+        let output = combined(&out);
+        assert!(!out.status.success(), "{config}: {output}");
+        assert!(
+            output.contains("Push blocked by verification failure."),
+            "{config}: {output}"
+        );
+        assert!(!output.contains("Nothing was verified"), "{output}");
+        assert_eq!(fixture.pytest_runs(), 1, "{config}: {output}");
+        assert!(!fixture.remote_has("broken"), "{config}: {output}");
+    }
+}
+
+/// The hook is run directly, so that standard output is its own.
+#[test]
+#[allow(non_snake_case)]
+fn cli_pre_push_passing_run_ends_by_naming_unchecked_work__slow() {
+    let fixture = Fixture::with_project(
+        COMMITTED,
+        "cargo",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", "pub fn x() {}\n"),
+        ],
+    );
+    fixture.git(&["checkout", "-b", "other"]);
+    fixture.write("src/lib.rs", "pub fn x() { let _ = 1; }\n");
+    fixture.commit("other");
+    let other = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&["checkout", "main"]);
+
+    let mut child = fixture
+        .command(env!("CARGO_BIN_EXE_ledgerful"), &fixture.root)
+        .args(["verify", "--scope", "fast"])
+        .env("LEDGERFUL_PRE_PUSH", "origin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ledgerful");
+    let zero = "0".repeat(40);
+    let line = format!(
+        "refs/heads/other {} refs/heads/other {zero}\n",
+        other.trim()
+    );
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(line.as_bytes())
+        .expect("ref lines");
+    let out = child.wait_with_output().expect("ledgerful");
     let output = combined(&out);
-    assert!(!out.status.success(), "{output}");
-    assert!(
-        output.contains("Push blocked by verification failure."),
+    assert_eq!(out.status.code(), Some(0), "{output}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.lines().rfind(|line| !line.trim().is_empty()),
+        Some("[Ledgerful] Not everything that is pushed was checked, see above."),
         "{output}"
     );
-    assert_eq!(fixture.pytest_runs(), 1, "{output}");
-    assert!(!fixture.remote_has("broken"), "{output}");
+    let log = fixture.log_lines();
+    for tool in [" fmt ", " clippy "] {
+        assert!(log.iter().any(|line| line.contains(tool)), "{log:?}");
+    }
+}
+
+/// Crates below the root and no root `Cargo.toml`: a clean tree plans no step.
+#[test]
+#[allow(non_snake_case)]
+fn cli_pre_push_rust_run_without_steps_does_not_read_as_passed__slow() {
+    let fixture = Fixture::with_project(
+        COMMITTED,
+        "cargo",
+        &[
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("crates/a/src/lib.rs", "pub fn x() {}\n"),
+        ],
+    );
+    fixture.git(&["checkout", "-b", "other"]);
+    fixture.write("crates/a/src/lib.rs", "pub fn x() { let _ = 1; }\n");
+    fixture.commit("other");
+    fixture.git(&["checkout", "main"]);
+
+    let output = fixture.push_ok(&["origin", "other"]);
+    assert!(
+        output.contains("Not checked: refs/heads/other is not the commit checked out"),
+        "{output}"
+    );
+    assert!(output.contains("No checks ran:"), "{output}");
+    assert!(
+        output
+            .lines()
+            .all(|line| !line.starts_with("Verification passed")),
+        "{output}"
+    );
+    assert!(
+        fixture
+            .log_lines()
+            .iter()
+            .all(|line| !line.contains(" fmt ") && !line.contains(" clippy ")),
+        "{:?}",
+        fixture.log_lines()
+    );
+    let saved: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.root.join(".ledgerful/reports/latest-verify.json"))
+            .expect("saved run"),
+    )
+    .expect("JSON");
+    assert_eq!(saved["noChecks"], "no-examined-changes", "{saved}");
 }
 
 #[test]

@@ -5,6 +5,9 @@
 //! material class and the overlaid change packet. The human lines and the
 //! optional `fastCheck` JSON object are derived from it. Nothing here runs a
 //! command, reads git, changes an exit code or changes a refusal.
+//!
+//! 0721: a run that no language owns (Rust, or no planner) gets no outcome and
+//! no `fastCheck`, only a reason when it planned no step.
 
 use super::WorkingTreeMaterial;
 use crate::commands::verify::{FastCheckJson, FastCheckStepJson};
@@ -62,6 +65,16 @@ pub(super) enum NoChecksReason {
     NoStepsPlanned,
 }
 
+impl NoChecksReason {
+    /// Reword "no uncommitted changes" for a run that also compared commits.
+    pub(super) fn since_base(self) -> Self {
+        match self {
+            Self::NoExaminedChanges => Self::NoChangesSinceBase,
+            other => other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PlannedCheck {
     pub(super) command: String,
@@ -91,9 +104,7 @@ pub(super) struct FastCheckOutcome {
 impl FastCheckOutcome {
     /// Reword "no uncommitted changes" for a run that also compared commits.
     pub(super) fn since_base(mut self) -> Self {
-        if self.reason == Some(NoChecksReason::NoExaminedChanges) {
-            self.reason = Some(NoChecksReason::NoChangesSinceBase);
-        }
+        self.reason = self.reason.map(NoChecksReason::since_base);
         self
     }
 }
@@ -140,6 +151,16 @@ pub(super) fn classify_run(
     Some(classify(language()?, facts.material, plan, facts.packet))
 }
 
+/// 0721: why a run without an outcome planned no step, so that it does not read
+/// as passed. `None` when it has steps or the wording does not apply.
+pub(super) fn unowned_no_checks(facts: &RunFacts<'_>) -> Option<NoChecksReason> {
+    let plan = facts.plan?;
+    if !facts.applies() || facts.dry_run || !plan.steps.is_empty() {
+        return None;
+    }
+    Some(no_checks_reason(None, facts.material, facts.packet))
+}
+
 /// Classify a non-refused plan. Pure: no git read, no I/O.
 pub(super) fn classify(
     language: FastLanguage,
@@ -164,7 +185,7 @@ pub(super) fn classify(
         changes_listed: true,
     };
     if plan.steps.is_empty() {
-        let reason = no_checks_reason(language, material, packet);
+        let reason = no_checks_reason(Some(language), material, packet);
         outcome.kind = FastKind::NoChecks;
         outcome.reason = Some(reason);
         if reason == NoChecksReason::DocumentsOnly
@@ -206,8 +227,9 @@ pub(super) fn classify(
     outcome
 }
 
+/// Without a language there is no documents rule to claim.
 fn no_checks_reason(
-    language: FastLanguage,
+    language: Option<FastLanguage>,
     material: WorkingTreeMaterial,
     packet: Option<&ImpactPacket>,
 ) -> NoChecksReason {
@@ -216,7 +238,9 @@ fn no_checks_reason(
         WorkingTreeMaterial::Unavailable => NoChecksReason::GitUnavailable,
         WorkingTreeMaterial::Dirty => match packet {
             Some(packet) if packet.changes.is_empty() => NoChecksReason::IgnoredPathsOnly,
-            Some(packet) if documents_only(language, packet) => NoChecksReason::DocumentsOnly,
+            Some(packet) if language.is_some_and(|language| documents_only(language, packet)) => {
+                NoChecksReason::DocumentsOnly
+            }
             Some(_) | None => NoChecksReason::NoStepsPlanned,
         },
     }
@@ -329,14 +353,15 @@ fn check_count_phrase(count: usize) -> String {
     }
 }
 
-fn no_checks_line(outcome: &FastCheckOutcome) -> String {
-    match outcome.reason {
+/// `unchecked_paths` is read only for `DocumentsOnly`.
+pub(super) fn no_checks_line(reason: Option<NoChecksReason>, unchecked_paths: &[String]) -> String {
+    match reason {
         Some(NoChecksReason::NoExaminedChanges) => NO_EXAMINED_CHANGES_LINE.to_string(),
         Some(NoChecksReason::NoChangesSinceBase) => NO_CHANGES_SINCE_BASE_LINE.to_string(),
         Some(NoChecksReason::GitUnavailable) => GIT_UNAVAILABLE_LINE.to_string(),
         Some(NoChecksReason::DocumentsOnly) => format!(
             "No checks ran: the changes the fast check examines are documents or images ({}). It has no check for them.",
-            path_list(&outcome.unchecked_paths)
+            path_list(unchecked_paths)
         ),
         Some(NoChecksReason::IgnoredPathsOnly) => IGNORED_PATHS_LINE.to_string(),
         Some(NoChecksReason::NoStepsPlanned) | None => NO_STEPS_LINE.to_string(),
@@ -358,7 +383,9 @@ pub(super) fn pass_lines_with(
     }
     let mut lines = Vec::new();
     match outcome.kind {
-        FastKind::NoChecks => return vec![no_checks_line(outcome)],
+        FastKind::NoChecks => {
+            return vec![no_checks_line(outcome.reason, &outcome.unchecked_paths)];
+        }
         FastKind::WhitespaceOnly => lines.push(format!(
             "Only whitespace checks ran and passed ({}). No {} were planned for this project.",
             names(report.results.iter().map(|result| result.command.as_str())),
@@ -499,7 +526,7 @@ fn coverage_label(kind: FastKind) -> &'static str {
     }
 }
 
-fn reason_label(reason: NoChecksReason) -> &'static str {
+pub(super) fn reason_label(reason: NoChecksReason) -> &'static str {
     match reason {
         NoChecksReason::NoExaminedChanges => "no-examined-changes",
         NoChecksReason::NoChangesSinceBase => "no-changes-since-base",
@@ -685,6 +712,10 @@ mod tests {
         classify(language, WorkingTreeMaterial::Dirty, plan, packet)
     }
 
+    fn line_of(outcome: &FastCheckOutcome) -> String {
+        no_checks_line(outcome.reason, &outcome.unchecked_paths)
+    }
+
     fn facts<'a>(plan: &'a VerificationPlan, packet: Option<&'a ImpactPacket>) -> RunFacts<'a> {
         RunFacts {
             fast_scope: true,
@@ -743,6 +774,37 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_a_language_has_a_reason_only_when_it_planned_no_step() {
+        let empty = plan(&[]);
+        let mut run = facts(&empty, None);
+        run.material = WorkingTreeMaterial::Clean;
+        assert_eq!(
+            unowned_no_checks(&run),
+            Some(NoChecksReason::NoExaminedChanges)
+        );
+        run.material = WorkingTreeMaterial::Unavailable;
+        assert_eq!(
+            unowned_no_checks(&run),
+            Some(NoChecksReason::GitUnavailable)
+        );
+        let ignored = packet(&[]);
+        assert_eq!(
+            unowned_no_checks(&facts(&empty, Some(&ignored))),
+            Some(NoChecksReason::IgnoredPathsOnly)
+        );
+        let documents = packet(&["README.md"]);
+        assert_eq!(
+            unowned_no_checks(&facts(&empty, Some(&documents))),
+            Some(NoChecksReason::NoStepsPlanned)
+        );
+
+        run.dry_run = true;
+        assert_eq!(unowned_no_checks(&run), None);
+        let with_step = plan(&["cargo fmt --all -- --check"]);
+        assert_eq!(unowned_no_checks(&facts(&with_step, None)), None);
+    }
+
+    #[test]
     fn u01_zero_step_clean_tree_is_no_examined_changes_for_every_language() {
         let saved = packet(&["README.md"]);
         for language in LANGUAGES {
@@ -757,7 +819,7 @@ mod tests {
                 assert!(outcome.planned.is_empty());
                 assert!(outcome.unchecked_paths.is_empty());
                 assert!(outcome.changes_listed);
-                assert_eq!(no_checks_line(&outcome), NO_EXAMINED_CHANGES_LINE);
+                assert_eq!(line_of(&outcome), NO_EXAMINED_CHANGES_LINE);
             }
         }
     }
@@ -768,7 +830,7 @@ mod tests {
             let outcome = classify(language, WorkingTreeMaterial::Unavailable, &plan(&[]), None);
             assert_eq!(outcome.kind, FastKind::NoChecks);
             assert_eq!(outcome.reason, Some(NoChecksReason::GitUnavailable));
-            assert_eq!(no_checks_line(&outcome), GIT_UNAVAILABLE_LINE);
+            assert_eq!(line_of(&outcome), GIT_UNAVAILABLE_LINE);
         }
     }
 
@@ -779,7 +841,7 @@ mod tests {
         assert_eq!(outcome.reason, Some(NoChecksReason::DocumentsOnly));
         assert_eq!(outcome.unchecked_paths, vec!["README.md", "docs/b.md"]);
         assert_eq!(
-            no_checks_line(&outcome),
+            line_of(&outcome),
             "No checks ran: the changes the fast check examines are documents or images (README.md, docs/b.md). It has no check for them."
         );
         let rename = packet_of(vec![change("docs/guide.md", Some("src/app.py"))]);
@@ -795,7 +857,7 @@ mod tests {
             let outcome = dirty(language, &plan(&[]), Some(&empty));
             assert_eq!(outcome.kind, FastKind::NoChecks);
             assert_eq!(outcome.reason, Some(NoChecksReason::IgnoredPathsOnly));
-            assert_eq!(no_checks_line(&outcome), IGNORED_PATHS_LINE);
+            assert_eq!(line_of(&outcome), IGNORED_PATHS_LINE);
         }
     }
 
@@ -804,7 +866,7 @@ mod tests {
         let source = packet(&["src/app.py"]);
         let outcome = dirty(FastLanguage::Python, &plan(&[]), Some(&source));
         assert_eq!(outcome.reason, Some(NoChecksReason::NoStepsPlanned));
-        assert_eq!(no_checks_line(&outcome), NO_STEPS_LINE);
+        assert_eq!(line_of(&outcome), NO_STEPS_LINE);
     }
 
     #[test]
@@ -1727,7 +1789,7 @@ mod tests {
             (&no_steps, "no-steps-planned"),
         ];
         for (outcome, label) in fixed {
-            let line = no_checks_line(outcome);
+            let line = line_of(outcome);
             let clause = line.strip_prefix("No checks ran: ").expect("line prefix");
             assert_eq!(
                 crate::verify::no_checks::health_message(label),
@@ -1737,7 +1799,7 @@ mod tests {
         }
         let docs = packet(&["README.md"]);
         let documents = dirty(FastLanguage::Go, &plan(&[]), Some(&docs));
-        let line = no_checks_line(&documents).replace(" (README.md)", "");
+        let line = line_of(&documents).replace(" (README.md)", "");
         let clause = line.strip_prefix("No checks ran: ").expect("line prefix");
         assert_eq!(
             crate::verify::no_checks::health_message("documents-only"),

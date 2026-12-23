@@ -357,14 +357,14 @@ fn cli_verify_assurance_non_rust_clean_fast_human() {
     let lines = nonempty_lines(&stdout);
     assert!(
         lines.len() >= 2,
-        "expected assurance then Verification passed: {lines:?}"
+        "expected assurance then No checks ran: {lines:?}"
     );
     let last = lines[lines.len() - 1];
     let before = lines[lines.len() - 2];
-    assert_eq!(last, "Verification passed", "{lines:?}");
+    assert_eq!(last, WORDING_NO_CHANGES_LINE, "{lines:?}");
     assert!(
         before.contains("no verification steps planned; nothing executed"),
-        "before the trailing pass line: {before:?}"
+        "before the trailing result line: {before:?}"
     );
 }
 
@@ -3051,15 +3051,28 @@ fn cli_verify_wording_pin_p1_node_only_clean_fast_says_no_checks_ran() {
 }
 
 #[test]
-fn cli_verify_wording_pin_p2_python_marker_beside_package_json_keeps_the_bare_pass_line() {
-    assert_bare_pass_and_no_fast_check(
-        &[
-            ("pyproject.toml", WORDING_PY_MARKER),
-            ("package.json", WORDING_NODE_MARKER),
-        ],
-        "fast",
-        "python_plus_package_json",
+fn cli_verify_wording_pin_p2_python_marker_beside_package_json_says_no_checks_ran() {
+    let files = [
+        ("pyproject.toml", WORDING_PY_MARKER),
+        ("package.json", WORDING_NODE_MARKER),
+    ];
+    let repo = wording_repo(&files);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    let stdout = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert_eq!(
+        nonempty_lines(&stdout).last().copied(),
+        Some(WORDING_NO_CHANGES_LINE),
+        "{stdout}"
     );
+
+    let repo = wording_repo(&files);
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast", "--json"], None);
+    let stdout = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{value}");
+    assert!(value.get("fastCheck").is_none(), "{value}");
 }
 
 #[test]
@@ -3752,7 +3765,7 @@ fn last_history_record(root: &Path) -> Option<serde_json::Value> {
 }
 
 #[test]
-fn cli_verify_stored_verdict_pin_p1_unmarked_clean_fast_stores_no_marker() {
+fn cli_verify_stored_verdict_pin_p1_unmarked_clean_fast_stores_no_examined_changes() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     setup_git_repo(root);
@@ -3761,15 +3774,15 @@ fn cli_verify_stored_verdict_pin_p1_unmarked_clean_fast_stores_no_marker() {
     let runs = stored_runs(root);
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].0, 1);
-    if let Some(plan_json) = runs[0].1.as_deref() {
-        assert!(!plan_json.contains("noChecks"), "{plan_json}");
-    }
+    let plan_json = runs[0].1.as_deref().expect("stored run carries plan_json");
+    let plan: serde_json::Value = serde_json::from_str(plan_json).expect("stored plan_json parses");
+    assert_eq!(plan["noChecks"], "no-examined-changes", "{plan}");
     let latest = read_latest_verify(root).expect("latest-verify.json");
     assert_eq!(latest["overallPass"], true, "{latest}");
-    assert!(latest.get("noChecks").is_none(), "{latest}");
+    assert_eq!(latest["noChecks"], "no-examined-changes", "{latest}");
     let history = last_history_record(root).expect("verify-history record");
     assert_eq!(history["passed"], true, "{history}");
-    assert!(history.get("no_checks").is_none(), "{history}");
+    assert_eq!(history["no_checks"], "no-examined-changes", "{history}");
 }
 
 #[test]

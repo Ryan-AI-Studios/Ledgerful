@@ -156,7 +156,7 @@ fn execute_verify_inner(
     let hook_config = pushed_remote
         .as_ref()
         .and_then(|_| crate::config::load::load_config(&layout).ok());
-    let pushed_bases = match (&pushed_remote, &hook_config) {
+    let pushed_work = match (&pushed_remote, &hook_config) {
         // Configured steps do not use a base, so they run as before.
         (Some(remote), Some(config))
             if config.verify.checks_pushed_commits()
@@ -164,9 +164,9 @@ fn execute_verify_inner(
         {
             pre_push::bases_for_push(layout.root.as_std_path(), &remote.to_string_lossy())
         }
-        _ => Vec::new(),
+        _ => pre_push::PushedWork::default(),
     };
-    let pushed = !pushed_bases.is_empty();
+    let pushed = !pushed_work.bases.is_empty();
     let gate_enforce = hook_config
         .as_ref()
         .is_some_and(|config| config.gate.is_enforce());
@@ -174,7 +174,7 @@ fn execute_verify_inner(
     // be made is an error, never a clean tree or a fallback.
     let (base_ref, compared) = if pushed {
         let found =
-            pre_push::common_base(layout.root.as_std_path(), &pushed_bases).and_then(|base| {
+            pre_push::common_base(layout.root.as_std_path(), &pushed_work.bases).and_then(|base| {
                 compare_with(&layout, &base.rev).map(|compared| (base.name, compared))
             });
         match found {
@@ -711,30 +711,38 @@ fn execute_verify_inner(
     // 0698: one outcome for a Deno, Python, Go or Node fast run, computed after the
     // plan is ordered and capped so the planned list is the executed order. It
     // is None for every other run, so their output does not change.
-    let fast_check = fast_outcome::classify_run(
-        &fast_outcome::RunFacts {
-            fast_scope: scope.is_fast(),
-            manual: manual_requested,
-            config_plan: config_plan_used,
-            sampled: fast_sampled,
-            dry_run,
-            material: working_material,
-            plan: plan.as_ref(),
-            packet: fast_packet.as_ref(),
-        },
-        || {
-            let profile = crate::platform::repository::detect_repository(layout.root.as_std_path());
-            crate::verify::plan::fast_language(
-                &profile,
-                fast_rust.unwrap_or(crate::verify::plan::RustCrates::Absent),
-                layout.root.as_std_path(),
-            )
-        },
-    );
+    let run_facts = fast_outcome::RunFacts {
+        fast_scope: scope.is_fast(),
+        manual: manual_requested,
+        config_plan: config_plan_used,
+        sampled: fast_sampled,
+        dry_run,
+        material: working_material,
+        plan: plan.as_ref(),
+        packet: fast_packet.as_ref(),
+    };
+    let fast_check = fast_outcome::classify_run(&run_facts, || {
+        let profile = crate::platform::repository::detect_repository(layout.root.as_std_path());
+        crate::verify::plan::fast_language(
+            &profile,
+            fast_rust.unwrap_or(crate::verify::plan::RustCrates::Absent),
+            layout.root.as_std_path(),
+        )
+    });
+    // 0721: a Rust run, or one without a planner, that planned no step must not
+    // read as passed.
+    let unowned_no_checks = fast_check
+        .is_none()
+        .then(|| fast_outcome::unowned_no_checks(&run_facts))
+        .flatten();
 
     let fast_check = match &compared {
         Some(_) => fast_check.map(fast_outcome::FastCheckOutcome::since_base),
         None => fast_check,
+    };
+    let unowned_no_checks = match &compared {
+        Some(_) => unowned_no_checks.map(fast_outcome::NoChecksReason::since_base),
+        None => unowned_no_checks,
     };
     if !json
         && !dry_run
@@ -743,9 +751,11 @@ fn execute_verify_inner(
         println!("{line}");
     }
 
-    // 0699: a zero-step Deno, Python, Go or Node fast run is saved as "no checks ran".
-    // The engine drops this when a step ran or anything failed.
-    ctx.no_checks = fast_outcome::no_checks_marker(fast_check.as_ref(), dry_run).map(str::to_owned);
+    // 0699, 0721: a zero-step fast run is saved as "no checks ran". The engine
+    // drops this when a step ran or anything failed.
+    ctx.no_checks = fast_outcome::no_checks_marker(fast_check.as_ref(), dry_run)
+        .or(unowned_no_checks.map(fast_outcome::reason_label))
+        .map(str::to_owned);
     // 0722: saved only with a run that executes; refused and dry runs save no row.
     ctx.coverage = Some(RunCoverage::for_run(
         manual_requested,
@@ -1236,6 +1246,9 @@ fn execute_verify_inner(
             );
             print_cheap_command_line(&report.results, report.overall_pass);
             fast_outcome::print_after_assurance(fast_check.as_ref(), report);
+            if let Some(reason) = unowned_no_checks {
+                println!("{}", fast_outcome::no_checks_line(Some(reason), &[]));
+            }
         } else {
             // Quiet green: still surface prediction warnings on stderr; no
             // Suggested Actions header on stdout. Assurance sits immediately
@@ -1260,7 +1273,12 @@ fn execute_verify_inner(
                     tests_ran.as_ref(),
                 )
             {
-                println!("Verification passed");
+                match unowned_no_checks {
+                    Some(reason) => {
+                        println!("{}", fast_outcome::no_checks_line(Some(reason), &[]))
+                    }
+                    None => println!("Verification passed"),
+                }
             }
         }
     }
@@ -1306,6 +1324,10 @@ fn execute_verify_inner(
     }
 
     if report.overall_pass {
+        // 0721: last, so that the result above does not read as the whole push.
+        if pushed_work.unchecked {
+            println!("{}", pre_push::UNCHECKED_LINE);
+        }
         Ok(())
     } else {
         Err(miette::miette!("Verification failed"))

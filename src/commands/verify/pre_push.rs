@@ -13,6 +13,11 @@ use crate::commands::scan::resolve_commit_oid;
 /// Far more than a real push writes.
 const INPUT_LIMIT: u64 = 1024 * 1024;
 const FALLBACK: &str = "Running the check of uncommitted changes only.";
+const NO_REF_LINES: &str =
+    "Git passed no ref lines: nothing new is pushed, or another hook has read them.";
+/// The last line of a passing run that left pushed work out.
+pub(super) const UNCHECKED_LINE: &str =
+    "[Ledgerful] Not everything that is pushed was checked, see above.";
 
 /// A commit to compare with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +26,14 @@ pub(super) struct Base {
     pub(super) rev: String,
     /// What the output and the saved run call it.
     pub(super) name: String,
+}
+
+/// What the ref lines leave to check.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct PushedWork {
+    pub(super) bases: Vec<Base>,
+    /// Something pushed may not be part of the check.
+    pub(super) unchecked: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,8 +54,9 @@ struct Choice {
 
 /// The bases of the pushed branches, from the ref lines on standard input.
 /// Empty when there is nothing to compare; the output then says why.
-pub(super) fn bases_for_push(repo_root: &Path, remote: &str) -> Vec<Base> {
-    match read_choice(repo_root, remote) {
+pub(super) fn bases_for_push(repo_root: &Path, remote: &str) -> PushedWork {
+    let read = read_choice(repo_root, remote);
+    match &read {
         Ok(choice) => {
             for note in &choice.notes {
                 println!("[Ledgerful] {note}");
@@ -50,12 +64,24 @@ pub(super) fn bases_for_push(repo_root: &Path, remote: &str) -> Vec<Base> {
             if choice.bases.is_empty() {
                 println!("[Ledgerful] No pushed branch can be compared. {FALLBACK}");
             }
-            choice.bases
         }
-        Err(why) => {
-            println!("[Ledgerful] {why} {FALLBACK}");
-            Vec::new()
-        }
+        Err(why) => println!("[Ledgerful] {why} {FALLBACK}"),
+    }
+    pushed_work(read)
+}
+
+/// No ref lines at all can mean that nothing new is pushed, so that alone does
+/// not count as unchecked.
+fn pushed_work(read: Result<Choice, &'static str>) -> PushedWork {
+    match read {
+        Ok(choice) => PushedWork {
+            unchecked: !choice.notes.is_empty(),
+            bases: choice.bases,
+        },
+        Err(why) => PushedWork {
+            bases: Vec::new(),
+            unchecked: why != NO_REF_LINES,
+        },
     }
 }
 
@@ -96,7 +122,7 @@ pub(super) fn refused(enforce: bool, reason: &str) -> Result<()> {
             "Nothing was verified, and gate.mode is enforce"
         ));
     }
-    println!("[Ledgerful] The push is not blocked (gate.mode = observe).");
+    println!("[Ledgerful] The push is not blocked (gate.mode is not enforce).");
     Ok(())
 }
 
@@ -133,7 +159,7 @@ fn read_input() -> Result<String, &'static str> {
 
 fn parse(input: &str) -> Result<Vec<RefLine<'_>>, &'static str> {
     if input.trim().is_empty() {
-        return Err("Git passed no ref lines (another hook may have read them).");
+        return Err(NO_REF_LINES);
     }
     input
         .lines()
@@ -331,5 +357,24 @@ mod tests {
         );
         let default = main_branch();
         assert_eq!(chosen(&input, Some(&default)).bases, [old(), default]);
+    }
+
+    #[test]
+    fn pushed_work_is_unchecked_only_when_something_is_left_out() {
+        let choice = |notes: &[&str]| {
+            Ok(Choice {
+                bases: vec![main_branch()],
+                notes: notes.iter().map(|note| note.to_string()).collect(),
+            })
+        };
+        assert!(!pushed_work(choice(&[])).unchecked);
+        // One branch compared and another not.
+        let mixed = pushed_work(choice(&["Not checked: refs/heads/b"]));
+        assert!(mixed.unchecked);
+        assert_eq!(mixed.bases, [main_branch()]);
+        // Deletions and tags only: no base and no note.
+        assert!(!pushed_work(Ok(Choice::default())).unchecked);
+        assert!(pushed_work(Err("A ref line from Git could not be understood.")).unchecked);
+        assert!(!pushed_work(parse("").map(|_| Choice::default())).unchecked);
     }
 }
