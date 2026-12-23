@@ -394,6 +394,7 @@ resolution more precise therefore **moves** those outputs (more or fewer edges
 with a concrete callee). That is intentional and is called out in `CHANGELOG.md`.
 The dead-code scorer also reads the names of unlinked method calls: a Rust
 method (`Type.name`) or a trait-impl method without a known caller has unknown
-reachability when such a call has its name. It does not treat those rows as
+reachability when such a call has its name, and so has each callable that such a
+method calls, directly or not. It does not treat those rows as
 resolved callees. `dead-code --prune` offers only symbols that are proven
 unreachable.

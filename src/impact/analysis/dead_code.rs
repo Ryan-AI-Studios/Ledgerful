@@ -151,6 +151,9 @@ pub struct ConfidenceScorer<'a> {
     /// DYNAMIC edges and unlinked `Self::name` calls. `None` until first lock-4
     /// lookup.
     pub(super) unbound_call_names: std::cell::RefCell<Option<HashSet<String>>>,
+    /// Ids that a method with an unbound call of its name leads to. `None`
+    /// until the first lookup.
+    pub(super) called_below_unknown: std::cell::RefCell<Option<HashSet<i64>>>,
 }
 
 impl<'a> ConfidenceScorer<'a> {
@@ -180,6 +183,7 @@ impl<'a> ConfidenceScorer<'a> {
             precomputed_symbol_ids: None,
             precomputed_git_activity: None,
             unbound_call_names: std::cell::RefCell::new(None),
+            called_below_unknown: std::cell::RefCell::new(None),
         }
     }
 
@@ -254,7 +258,8 @@ impl<'a> ConfidenceScorer<'a> {
     /// This populates the same cache fields as `precompute()` but with data
     /// limited to the symbols in the requested file. It does NOT load the full
     /// structural edge table or full test history — it only issues batched
-    /// queries scoped to the target file's symbol ids.
+    /// queries scoped to the target file's symbol ids. A symbol that these find
+    /// unreachable is then looked up in the full edge table, read once (0739).
     pub fn precompute_for_file(&mut self, file_path: &Path) -> Result<()> {
         let resolved = self.get_symbols_for_file(file_path)?;
         self.precompute_for_file_with_symbols(&resolved)
@@ -1781,6 +1786,94 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// `Eval.run` may be reached by an unbound `x.run()`, so what it calls is
+    /// unknown too, also through a second function. What only a function
+    /// without callers calls stays unreachable.
+    #[test]
+    fn callees_of_a_method_with_an_unbound_call_are_unknown() {
+        let (storage, _cozo) = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        seed_rs_edge_and_mapping(conn);
+        conn.execute(
+            "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at) VALUES ('src/lib.rs', 'Rust', 'hlib', 80, 'OK', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let file = conn.last_insert_rowid();
+        let add = |qualified: &str, name: &str| {
+            conn.execute(
+                "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, last_indexed_at) VALUES (?1, ?2, ?3, 'Function', 'INTERNAL', '2026-01-01')",
+                rusqlite::params![file, qualified, name],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let run = add("Eval.run", "run");
+        let headline = add("headline", "headline");
+        let format_line = add("format_line", "format_line");
+        // Known as a method only by its trait metadata.
+        let by_trait = add("dispatch", "dispatch");
+        conn.execute(
+            r#"UPDATE project_symbols SET metadata = '{"impl_trait":"Foo"}' WHERE id = ?1"#,
+            [by_trait],
+        )
+        .unwrap();
+        let below_trait = add("below_trait", "below_trait");
+        let orphan = add("orphan", "orphan");
+        let orphan_helper = add("orphan_helper", "orphan_helper");
+        for (caller, callee) in [
+            (run, headline),
+            (headline, format_line),
+            (by_trait, below_trait),
+            (orphan, orphan_helper),
+        ] {
+            conn.execute(
+                "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, call_kind, resolution_status) VALUES (?1, ?2, ?3, ?2, 'DIRECT', 'RESOLVED')",
+                [caller, file, callee],
+            )
+            .unwrap();
+        }
+        let (entry, entry_file): (i64, i64) = conn
+            .query_row(
+                "SELECT id, file_id FROM project_symbols WHERE symbol_name = 'entry_main'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        for name in ["run", "dispatch"] {
+            conn.execute(
+                "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, unresolved_callee, call_kind, resolution_status) VALUES (?1, ?2, ?3, 'METHOD_CALL', 'AMBIGUOUS')",
+                rusqlite::params![entry, entry_file, name],
+            )
+            .unwrap();
+        }
+        let config = default_config();
+        for precompute in ["all", "file", "none"] {
+            let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+            match precompute {
+                "all" => scorer.precompute().unwrap(),
+                "file" => scorer.precompute_for_file(Path::new("src/lib.rs")).unwrap(),
+                _ => {}
+            }
+            for (name, expected) in [
+                ("headline", None),
+                ("format_line", None),
+                ("below_trait", None),
+                ("orphan", Some(1.0)),
+                ("orphan_helper", Some(1.0)),
+            ] {
+                let symbol = make_symbol_with_kind(name, SymbolKind::Function, Vec::new());
+                assert_eq!(
+                    scorer
+                        .reachability_score(&symbol, Path::new("src/lib.rs"))
+                        .unwrap(),
+                    expected,
+                    "{name}, precompute {precompute}"
+                );
+            }
+        }
     }
 
     #[test]

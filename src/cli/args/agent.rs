@@ -60,6 +60,10 @@ pub struct ScanArgs {
     /// Requires `--impact`.
     #[arg(long, value_name = "SECS")]
     pub timeout: Option<u64>,
+    /// Leave the saved reports and the stored packets as they are. For the MCP
+    /// `verify_plan` preview. Requires `--impact`.
+    #[arg(long, hide = true, requires = "impact")]
+    pub no_save: bool,
 }
 
 /// Analyze impact of current changes.

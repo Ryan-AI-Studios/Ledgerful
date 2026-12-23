@@ -521,7 +521,7 @@ fn main() {
     );
     assert!(
         expl.contains(
-            "Methods that a call without a known target may reach are not scored as unreachable."
+            "Rust and trait-impl methods that a call without a known target may reach, and what they call, are not scored as unreachable."
         ),
         "0363 scope line missing: {expl}"
     );
@@ -585,7 +585,7 @@ fn main() { run(&T); }
     );
     assert!(
         expl.contains(
-            "Methods that a call without a known target may reach are not scored as unreachable."
+            "Rust and trait-impl methods that a call without a known target may reach, and what they call, are not scored as unreachable."
         ),
         "0363 scope line missing: {expl}"
     );

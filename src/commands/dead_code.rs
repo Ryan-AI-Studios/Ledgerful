@@ -317,10 +317,7 @@ pub fn execute_dead_code_with_prompt(
         let original_scan_was_capped = all_findings.len() >= limit;
         let prune_findings = if original_scan_was_capped {
             let prune_limit = limit.saturating_mul(10).max(limit).min(10_000);
-            let mut scorer =
-                ConfidenceScorer::new(cozo, &storage, &config.dead_code, repo_path, include_traits)
-                    .with_path_include(include_tests, include_vendor);
-            scorer.precompute()?;
+            // The same scorer: its evidence is loaded already.
             scorer.scan_repo(prune_limit)?
         } else {
             all_findings
