@@ -120,6 +120,7 @@ mod federated_discovery;
 mod gate_mode;
 mod hook_commit_msg;
 mod hook_post_commit;
+mod hook_post_merge;
 mod hotspot_ranking;
 mod impact_verify_pipeline;
 mod incremental_graph_consistency;

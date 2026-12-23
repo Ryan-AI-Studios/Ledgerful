@@ -119,6 +119,7 @@ pub(super) fn resolve_provenance_sot(
     raw_commit_msg: &str,
     layout: &Layout,
     config: &Config,
+    automatic_merge: bool,
 ) -> Result<ProvenanceSotClass> {
     let extracted = extract_ledger_tx_ref(raw_commit_msg);
     let mut storage = StorageManager::init_with_layout(layout)?;
@@ -129,7 +130,13 @@ pub(super) fn resolve_provenance_sot(
         .map_err(|e| miette::miette!("Failed to list pending transactions: {}", e))?;
     // Deterministic order for single-pending pick when multiple rows ever race.
     pending.sort_by(|a, b| a.tx_id.cmp(&b.tx_id));
-    let pending_ids: Vec<String> = pending.iter().map(|t| t.tx_id.clone()).collect();
+    // A merge does not borrow a transaction that someone opened for other
+    // work. A `Ledger:` line still links it.
+    let pending_ids: Vec<String> = if automatic_merge {
+        Vec::new()
+    } else {
+        pending.iter().map(|t| t.tx_id.clone()).collect()
+    };
 
     let ref_status = if let Some(ref tx_id) = extracted {
         match tx_mgr

@@ -2,8 +2,9 @@ use crate::commands::hook_repair::{
     HooksDirResolution, contains_legacy_gate_suffix, resolve_hooks_dir,
 };
 use crate::commands::hook_template::{
-    GateKind, INTENT_GATE_MARKER, LEDGER_GATE_MARKER, POST_COMMIT_GATE_MARKER,
-    ensure_gate_on_hook_file, intent_gate_block, ledger_gate_block, post_commit_gate_block,
+    GateKind, INTENT_GATE_MARKER, LEDGER_GATE_MARKER, POST_COMMIT_GATE_MARKER, PostMergeInstall,
+    ensure_gate_on_hook_file, install_post_merge_gate, intent_gate_block, ledger_gate_block,
+    post_commit_gate_block,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use miette::{IntoDiagnostic, Result};
@@ -147,6 +148,27 @@ fn install_post_commit_hook(root: &Utf8PathBuf) -> Result<bool> {
     Ok(true)
 }
 
+fn install_post_merge_hook(root: &Utf8PathBuf) -> Result<bool> {
+    let Some(hooks_dir) = hooks_dir_for_install(root) else {
+        return Ok(false);
+    };
+    fs::create_dir_all(&hooks_dir).into_diagnostic()?;
+
+    match install_post_merge_gate(&hooks_dir, false)? {
+        PostMergeInstall::Present => Ok(false),
+        PostMergeInstall::Added { note } => {
+            if let Some(note) = note {
+                eprintln!("Warning: {note}");
+            }
+            Ok(true)
+        }
+        PostMergeInstall::Skipped { reason } => {
+            eprintln!("Warning: post-merge hook: {reason}");
+            Ok(false)
+        }
+    }
+}
+
 pub(super) fn install_ledger_gate_hooks(root: &Utf8PathBuf) -> Result<Vec<&'static str>> {
     // Skip if a third-party hook manager owns this repo's hooks
     if let Some(manager) =
@@ -179,6 +201,10 @@ pub(super) fn install_ledger_gate_hooks(root: &Utf8PathBuf) -> Result<Vec<&'stat
 
     if install_post_commit_hook(root)? {
         installed.push("post-commit");
+    }
+
+    if install_post_merge_hook(root)? {
+        installed.push("post-merge");
     }
 
     Ok(installed)

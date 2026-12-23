@@ -1,5 +1,7 @@
 use crate::commands::helpers::{get_layout, load_ledger_config};
-use crate::commands::hook_sidecar::{RECOVER_HINT, hash_message, mark_promote_failed};
+use crate::commands::hook_sidecar::{
+    RECOVER_HINT, hash_message, head_parents, mark_promote_failed,
+};
 // Re-export so existing `hook_post_commit::PendingHookTx` / `read_pending_sidecar`
 // call sites keep working.
 pub use crate::commands::hook_sidecar::{PendingHookTx, read_pending_sidecar};
@@ -18,16 +20,42 @@ use crate::state::storage::hotspot_trends::{
 use chrono::{Duration as ChronoDuration, Utc};
 use miette::{IntoDiagnostic, Result, miette};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Set by the `post-merge` hook to `post-merge:` and Git's squash flag.
+pub(crate) const POST_MERGE_ENV: &str = "LEDGERFUL_POST_MERGE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookMode {
+    Commit,
+    Merge,
+    Squash,
+}
+
+/// Any other value is ordinary mode, so a variable exported by accident
+/// (`1`, `true`) does no harm.
+fn hook_mode(value: Option<&OsStr>) -> HookMode {
+    match value.and_then(OsStr::to_str) {
+        Some("post-merge:0") => HookMode::Merge,
+        Some("post-merge:1") => HookMode::Squash,
+        _ => HookMode::Commit,
+    }
+}
+
 /// Entry point for the `internal hook-post-commit` command. This is invoked by
-/// the git `post-commit` hook and must never block or fail the commit: any
-/// error is logged at debug level and the function returns `Ok(())`.
+/// the git `post-commit` and `post-merge` hooks and must never block or fail
+/// Git: any error is logged and the function returns `Ok(())`.
 pub fn execute_hook_post_commit() -> Result<()> {
+    let mode = hook_mode(std::env::var_os(POST_MERGE_ENV).as_deref());
+    // A squash makes no commit; the `git commit` after it does.
+    if mode == HookMode::Squash {
+        return Ok(());
+    }
     let layout = match get_layout() {
         Ok(l) => l,
         Err(e) => {
@@ -36,21 +64,31 @@ pub fn execute_hook_post_commit() -> Result<()> {
         }
     };
 
-    execute_hook_post_commit_for_layout(&layout)
+    run_hook(&layout, mode)
 }
 
 pub fn execute_hook_post_commit_for_layout(layout: &crate::state::layout::Layout) -> Result<()> {
+    run_hook(layout, HookMode::Commit)
+}
+
+fn run_hook(layout: &crate::state::layout::Layout, mode: HookMode) -> Result<()> {
     // First, run the existing ledger-promotion sidecar logic synchronously so
     // pending transactions are committed immediately. Git must never be blocked
     // (always return Ok). Under enforce, promote failures retain PENDING+sidecar
     // with promote_failed and emit CRITICAL (not debug-only).
-    if let Err(e) = promote_pending_ledger_tx(layout) {
+    let promoted = promote_pending_ledger_tx(layout, mode).unwrap_or_else(|e| {
         let msg = format!(
             "[Ledgerful] CRITICAL: post-commit promote failed (trail retained): {}. Recover with: {}",
             e, RECOVER_HINT
         );
         // Single emission via cli_summary (0093 DoD-9); error! → stderr via level-split.
         tracing::error!(target: "cli_summary", "{msg}");
+        false
+    });
+    // After a merge, sample and index only for a commit that was recorded: a
+    // fast-forward also runs `post-merge`.
+    if mode == HookMode::Merge && !promoted {
+        return Ok(());
     }
 
     // One 10-second deadline for the insert and for the index that follows it.
@@ -138,53 +176,69 @@ fn rebuild_call_graph_after_commit(indexer: &crate::index::ProjectIndexer, deadl
 }
 
 /// Promote a pending ledger sidecar transaction if one exists and matches the
-/// current HEAD commit message hash.
-fn promote_pending_ledger_tx(layout: &crate::state::layout::Layout) -> Result<()> {
+/// current HEAD commit message hash; after a merge, HEAD's parents instead.
+/// Returns whether it was promoted. In merge mode a sidecar that does not match
+/// stays as it is.
+fn promote_pending_ledger_tx(
+    layout: &crate::state::layout::Layout,
+    mode: HookMode,
+) -> Result<bool> {
     let config = load_ledger_config(layout)?;
     let sidecar_path = layout.state_subdir().join("pending_hook_tx");
 
     if !sidecar_path.exists() {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut pending = match read_pending_sidecar(sidecar_path.as_std_path())? {
         Some(p) => p,
-        None => return Ok(()),
+        None => return Ok(false),
     };
 
-    // Verify commit hash (message-hash heuristic; not git oid).
     let repo_root = layout.root.clone();
-    let Some(current_commit_msg) = crate::git::local_read::head_message(
-        repo_root.as_std_path(),
-        &config.verify.effective_process_policy(),
-    ) else {
-        // Marked, so that a later commit with another message does not
-        // discard it.
-        let error = "the message of HEAD could not be read";
-        mark_promote_failed(sidecar_path.as_std_path(), &mut pending, error)?;
-        return Err(miette!("{error}"));
-    };
-    let cleaned_msg = crate::util::text::clean_commit_msg(&current_commit_msg);
-    let current_hash = hash_message(&cleaned_msg);
-
-    if pending.commit_msg_hash != current_hash {
-        // Never discard a promote-failed orphan on hash mismatch — recovery owns it.
-        if pending.is_promote_failed() {
-            tracing::warn!(
-                target: "cli_summary",
-                "[Ledgerful] Promote-failed orphan {} does not match HEAD message-hash; retaining for recovery. {}",
-                pending.tx_id,
-                RECOVER_HINT
-            );
-            return Ok(());
+    if mode == HookMode::Merge {
+        // The parents bind the sidecar; a later hook may have changed the
+        // message. A sidecar without them belongs to an ordinary commit, even
+        // if a merged commit has its message.
+        if pending.merge_parents.is_none()
+            || head_parents(repo_root.as_std_path()) != pending.merge_parents
+        {
+            return Ok(false);
         }
-        tracing::info!(
-            target: "cli_summary",
-            "[Ledgerful] Pending transaction {} was for a different commit; discarding sidecar.",
-            pending.tx_id
-        );
-        let _ = fs::remove_file(&sidecar_path);
-        return Ok(());
+    } else {
+        // Verify commit hash (message-hash heuristic; not git oid).
+        let Some(current_commit_msg) = crate::git::local_read::head_message(
+            repo_root.as_std_path(),
+            &config.verify.effective_process_policy(),
+        ) else {
+            // Marked, so that a later commit with another message does not
+            // discard it.
+            let error = "the message of HEAD could not be read";
+            mark_promote_failed(sidecar_path.as_std_path(), &mut pending, error)?;
+            return Err(miette!("{error}"));
+        };
+        let cleaned_msg = crate::util::text::clean_commit_msg(&current_commit_msg);
+        let current_hash = hash_message(&cleaned_msg);
+
+        if pending.commit_msg_hash != current_hash {
+            // Never discard a promote-failed orphan on hash mismatch — recovery owns it.
+            if pending.is_promote_failed() {
+                tracing::warn!(
+                    target: "cli_summary",
+                    "[Ledgerful] Promote-failed orphan {} does not match HEAD message-hash; retaining for recovery. {}",
+                    pending.tx_id,
+                    RECOVER_HINT
+                );
+                return Ok(false);
+            }
+            tracing::info!(
+                target: "cli_summary",
+                "[Ledgerful] Pending transaction {} was for a different commit; discarding sidecar.",
+                pending.tx_id
+            );
+            let _ = fs::remove_file(&sidecar_path);
+            return Ok(false);
+        }
     }
 
     // RT-H3: promote never sets Verified/ManualInspection. Only bound
@@ -244,7 +298,7 @@ fn promote_pending_ledger_tx(layout: &crate::state::layout::Layout) -> Result<()
                 );
             }
             let _ = fs::remove_file(&sidecar_path);
-            Ok(())
+            Ok(true)
         }
         Err(e) => {
             // RT-H1: never destroy the trail. Keep PENDING + sidecar, mark
@@ -262,7 +316,7 @@ fn promote_pending_ledger_tx(layout: &crate::state::layout::Layout) -> Result<()
 
             if config.gate.is_enforce() {
                 // Single CRITICAL surface is the outer handler
-                // (`execute_hook_post_commit_for_layout`) — do not double-print here.
+                // (`run_hook`) — do not double-print here.
                 return Err(miette!(
                     "post-commit promote failed for {} (PENDING+sidecar retained): {}",
                     committed_tx_id,
@@ -277,7 +331,7 @@ fn promote_pending_ledger_tx(layout: &crate::state::layout::Layout) -> Result<()
             );
             // Observe: keep trail without hard-failing the promote path; still Ok
             // so the outer hook stays quiet beyond the warn.
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -747,6 +801,18 @@ mod tests {
     use crate::state::storage::hotspot_trends::insert_hotspot_trends;
     use rusqlite::Connection;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_git_s_squash_flag_selects_merge_mode() {
+        assert_eq!(hook_mode(Some(OsStr::new("post-merge:0"))), HookMode::Merge);
+        assert_eq!(
+            hook_mode(Some(OsStr::new("post-merge:1"))),
+            HookMode::Squash
+        );
+        for value in [None, Some(""), Some("0"), Some("1"), Some("post-merge:")] {
+            assert_eq!(hook_mode(value.map(OsStr::new)), HookMode::Commit);
+        }
+    }
 
     fn in_memory_storage() -> StorageManager {
         let mut conn = Connection::open_in_memory().unwrap();

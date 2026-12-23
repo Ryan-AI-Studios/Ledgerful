@@ -120,6 +120,15 @@ Notes:
 - Customised marker blocks that no longer match a known product body are
   **skipped** (unknown), never partial-rewritten.
 - Second apply is a no-op (“already current”).
+- Merge commits need a `post-merge` hook. Where Ledgerful's post-commit block is
+  installed and no post-merge block is, the refresh adds one
+  (`post-merge:post-merge-gate (missing)`). A hook of your own is kept and the
+  block is inserted after its shebang line. A file that is not a sh, bash, dash
+  or zsh script, sets `PATH`, is a polyglot, a symbolic link or not text is left
+  alone and the snippet is printed.
+- Under a hook manager, add this command at its `post-merge` stage (husky:
+  `.husky/post-merge`):
+  `LEDGERFUL_POST_MERGE="post-merge:${1:-0}" ledgerful internal hook-post-commit`
 - If a **local** pre-push prefix runs `scripts/check-coordination-paths.mjs`
   (or a similar operator check), that prefix **must not** `exit 0` before
   `# ledgerful-ledger-gate` / `# ledgerful-verify-gate`. An early `exit 0`
