@@ -70,7 +70,8 @@ impl Walker<'_> {
                 return;
             }
             "macro_invocation" => self.macro_invocation(node, in_test),
-            "token_tree" => self.token_tree(node, in_test),
+            // `token_repetition` is `$( .. )*` in a macro definition.
+            "token_tree" | "token_repetition" => self.token_tree(node, in_test),
             _ => {}
         }
         self.walk_children(node, in_test);
@@ -396,6 +397,13 @@ mod tests {
             found.logging[0].evidence,
             "tracing::info!(\"x {}\", error!(\"y\"))"
         );
+    }
+
+    #[test]
+    fn a_use_in_a_repetition_of_a_macro_definition_counts() {
+        let source = "macro_rules! m {\n    ($($x:expr),*) => {\n        \
+                      $( info!(\"{}\", $x); )*\n    };\n}\n";
+        assert_eq!(levels(source), vec![(3, Some(LogLevel::Info))]);
     }
 
     #[test]
