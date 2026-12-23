@@ -459,6 +459,7 @@ mod tests {
             suppress_human_output: true,
             verbose: false,
             no_checks: None,
+            coverage: None,
         }
     }
 
@@ -540,6 +541,7 @@ mod tests {
             suppress_human_output: true,
             verbose: false,
             no_checks: None,
+            coverage: None,
         };
         let result = OutcomePredictor::predict(&mut ctx).unwrap();
         assert!(result.files.is_empty());
@@ -617,6 +619,7 @@ mod no_network_d2_tests {
             suppress_human_output: true,
             verbose: false,
             no_checks: None,
+            coverage: None,
         }
     }
 

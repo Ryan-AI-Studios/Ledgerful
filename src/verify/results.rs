@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use super::plan::VerificationPlan;
+use super::run_coverage::RunCoverage;
 
 pub const LATEST_VERIFY_REPORT: &str = "latest-verify.json";
 pub const VERIFY_HISTORY: &str = "verify-history.json";
@@ -40,6 +41,8 @@ pub struct VerificationReport {
     pub tx_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_checks: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<RunCoverage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +56,8 @@ pub struct VerifyHistoryRecord {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_checks: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<RunCoverage>,
 }
 
 impl VerificationReport {
@@ -67,6 +72,7 @@ impl VerificationReport {
             timestamp: Utc::now().to_rfc3339(),
             tx_id: None,
             no_checks: None,
+            coverage: None,
         }
     }
 
@@ -143,6 +149,7 @@ fn update_verify_history(layout: &Layout, report: &VerificationReport) -> Result
         tx_id: report.tx_id.clone(),
         head: resolve_verify_history_head(layout),
         no_checks: report.no_checks.clone(),
+        coverage: report.coverage.clone(),
     });
 
     if history.len() > 100 {
@@ -376,6 +383,7 @@ mod tests {
             tx_id: None,
             head: None,
             no_checks: Some("documents-only".to_string()),
+            coverage: None,
         };
         let value = serde_json::to_value(&marked).unwrap();
         assert_eq!(
@@ -394,5 +402,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.no_checks, None);
+    }
+
+    #[test]
+    fn history_row_without_coverage_stays_unknown_and_is_written_back_unchanged() {
+        let old =
+            r#"{"timestamp":"2026-01-01T00:00:00Z","passed":true,"duration_secs":1,"tx_id":"old"}"#;
+        let parsed: VerifyHistoryRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.coverage, None);
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            serde_json::from_str::<serde_json::Value>(old).unwrap()
+        );
+    }
+
+    #[test]
+    fn coverage_is_copied_into_the_report_and_the_history_row() {
+        let tmp = tempdir().unwrap();
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        let layout = Layout::new(root);
+        let coverage = RunCoverage::for_run(
+            false,
+            false,
+            crate::verify::plan::VerifyScope::Fast,
+            Some(("main", "abc")),
+        );
+        let mut report = sample_report();
+        report.coverage = Some(coverage.clone());
+
+        write_verify_report(&layout, &report).unwrap();
+
+        let saved = fs::read_to_string(layout.reports_dir().join(LATEST_VERIFY_REPORT)).unwrap();
+        let loaded: VerificationReport = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.coverage.as_ref(), Some(&coverage));
+        let history = fs::read_to_string(layout.reports_dir().join(VERIFY_HISTORY)).unwrap();
+        let rows = parse_verify_history(&history).unwrap();
+        assert_eq!(rows[0].coverage.as_ref(), Some(&coverage));
     }
 }

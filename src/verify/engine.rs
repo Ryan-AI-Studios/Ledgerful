@@ -43,6 +43,8 @@ pub struct VerificationContext {
     pub verbose: bool,
     /// 0699: the "no checks ran" reason for this run, set by the caller before the run; the engine drops it unless no step ran and nothing failed.
     pub no_checks: Option<String>,
+    /// 0722: what this run covers, set by the caller and saved with the report.
+    pub coverage: Option<crate::verify::run_coverage::RunCoverage>,
 }
 
 impl VerificationContext {
@@ -67,6 +69,7 @@ impl VerificationContext {
             suppress_human_output: false,
             verbose: false,
             no_checks: None,
+            coverage: None,
         }
     }
 
@@ -419,6 +422,7 @@ impl VerifyEngine {
             report.results.len(),
             overall_success,
         );
+        report.coverage = ctx.coverage.clone();
 
         write_verify_report(&ctx.layout, &report)?;
         let mut execution = CompletedExecution {

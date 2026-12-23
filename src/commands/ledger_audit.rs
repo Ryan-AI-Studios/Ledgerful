@@ -23,6 +23,7 @@ use crate::output::human::{format_audit_hotspot_line, format_churn_line};
 use crate::output::table::{apply_table_style, resolve_table_style};
 use crate::state::storage::StorageManager;
 use crate::verify::results::{VERIFY_HISTORY, VerifyHistoryRecord};
+use crate::verify::run_coverage::{RunCoverage, coverage_label};
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -42,6 +43,9 @@ pub struct ProjectAuditReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completeness: Option<crate::impact::budget::AnalysisCompleteness>,
     pub ci_trend: Vec<bool>,
+    /// What each `ci_trend` run covered, same order; empty when none says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_trend_coverage: Vec<Option<RunCoverage>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ci_trend_no_checks: Vec<CiTrendNoCheckItem>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -65,18 +69,21 @@ pub struct CiTrendNoCheckItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<RunCoverage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CiTrendRenderOutcome {
-    Passed,
-    Failed,
-    NoChecks(String),
+    Passed(Option<RunCoverage>),
+    Failed(Option<RunCoverage>),
+    NoChecks(String, Option<RunCoverage>),
 }
 
 #[derive(Debug, Default)]
 struct CiTrendProjection {
     ci_trend: Vec<bool>,
+    ci_trend_coverage: Vec<Option<RunCoverage>>,
     ci_trend_no_checks: Vec<CiTrendNoCheckItem>,
     ci_trend_no_checks_truncated: bool,
     ci_trend_render: Vec<CiTrendRenderOutcome>,
@@ -206,6 +213,7 @@ fn empty_project_audit_report(
         hotspots: vec![],
         completeness,
         ci_trend: vec![],
+        ci_trend_coverage: vec![],
         ci_trend_no_checks: vec![],
         ci_trend_no_checks_truncated: false,
         ci_trend_corrupt: false,
@@ -538,6 +546,7 @@ fn gather_audit_data(
             hotspots: vec![],
             completeness: Some(overall_completeness(stop, overall_secs, "federated")),
             ci_trend: vec![],
+            ci_trend_coverage: vec![],
             ci_trend_no_checks: vec![],
             ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
@@ -562,6 +571,7 @@ fn gather_audit_data(
             hotspots: vec![],
             completeness: Some(overall_completeness(stop, overall_secs, "churn")),
             ci_trend: vec![],
+            ci_trend_coverage: vec![],
             ci_trend_no_checks: vec![],
             ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
@@ -604,6 +614,7 @@ fn gather_audit_data(
             hotspots: vec![],
             completeness: Some(overall_completeness(stop, overall_secs, "hotspots")),
             ci_trend: vec![],
+            ci_trend_coverage: vec![],
             ci_trend_no_checks: vec![],
             ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
@@ -671,6 +682,7 @@ fn gather_audit_data(
             hotspots,
             completeness,
             ci_trend: vec![],
+            ci_trend_coverage: vec![],
             ci_trend_no_checks: vec![],
             ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
@@ -688,6 +700,7 @@ fn gather_audit_data(
             hotspots,
             completeness,
             ci_trend: vec![],
+            ci_trend_coverage: vec![],
             ci_trend_no_checks: vec![],
             ci_trend_no_checks_truncated: false,
             ci_trend_corrupt: false,
@@ -700,6 +713,7 @@ fn gather_audit_data(
     let mut ci_trend_corrupt = false;
     let CiTrendProjection {
         ci_trend,
+        ci_trend_coverage,
         ci_trend_no_checks,
         ci_trend_no_checks_truncated,
         ci_trend_render,
@@ -730,6 +744,7 @@ fn gather_audit_data(
             hotspots,
             completeness,
             ci_trend,
+            ci_trend_coverage,
             ci_trend_no_checks,
             ci_trend_no_checks_truncated,
             ci_trend_corrupt,
@@ -755,6 +770,7 @@ fn gather_audit_data(
         hotspots,
         completeness,
         ci_trend,
+        ci_trend_coverage,
         ci_trend_no_checks,
         ci_trend_no_checks_truncated,
         ci_trend_corrupt,
@@ -773,6 +789,7 @@ fn project_ci_history(history: Vec<VerifyHistoryRecord>, limit: usize) -> CiTren
             tx_id,
             head,
             no_checks: stored_reason,
+            coverage,
         } = record;
         let outcome = if passed && let Some(stored_reason) = stored_reason {
             let reason = crate::verify::no_checks::reason_label(&stored_reason).to_string();
@@ -783,19 +800,21 @@ fn project_ci_history(history: Vec<VerifyHistoryRecord>, limit: usize) -> CiTren
                     tx_id,
                     head,
                     reason: reason.clone(),
+                    coverage: coverage.clone(),
                 });
             } else {
                 projection.ci_trend_no_checks_truncated = true;
             }
-            CiTrendRenderOutcome::NoChecks(reason)
+            CiTrendRenderOutcome::NoChecks(reason, coverage)
         } else {
             if projection.ci_trend.len() < limit {
                 projection.ci_trend.push(passed);
+                projection.ci_trend_coverage.push(coverage.clone());
             }
             if passed {
-                CiTrendRenderOutcome::Passed
+                CiTrendRenderOutcome::Passed(coverage)
             } else {
-                CiTrendRenderOutcome::Failed
+                CiTrendRenderOutcome::Failed(coverage)
             }
         };
         // The text report shows the last `limit` runs of any kind.
@@ -804,6 +823,9 @@ fn project_ci_history(history: Vec<VerifyHistoryRecord>, limit: usize) -> CiTren
         }
     }
     projection.ci_trend_render.reverse();
+    if projection.ci_trend_coverage.iter().all(Option::is_none) {
+        projection.ci_trend_coverage.clear();
+    }
     projection
 }
 
@@ -875,31 +897,34 @@ fn ci_trend_human_placeholder(ci_trend_corrupt: bool) -> &'static str {
 }
 
 fn push_ci_trend_outcome(trend_str: &mut String, outcome: &CiTrendRenderOutcome) {
-    match outcome {
-        CiTrendRenderOutcome::Passed => {
+    let coverage = match outcome {
+        CiTrendRenderOutcome::Passed(coverage) => {
             trend_str.push_str(
                 &"PASS"
                     .if_supports_color(Stream::Stdout, |s| s.green())
                     .to_string(),
             );
+            coverage
         }
-        CiTrendRenderOutcome::Failed => {
+        CiTrendRenderOutcome::Failed(coverage) => {
             trend_str.push_str(
                 &"FAIL"
                     .if_supports_color(Stream::Stdout, |s| s.red())
                     .to_string(),
             );
+            coverage
         }
-        CiTrendRenderOutcome::NoChecks(reason) => {
+        CiTrendRenderOutcome::NoChecks(reason, coverage) => {
             let text = format!("NO CHECKS ({reason})");
             trend_str.push_str(
                 &text
                     .if_supports_color(Stream::Stdout, |s| s.yellow())
                     .to_string(),
             );
+            coverage
         }
-    }
-    trend_str.push(' ');
+    };
+    trend_str.push_str(&format!(" ({}) ", coverage_label(coverage.as_ref())));
 }
 
 fn ci_trend_human_line(report: &ProjectAuditReport) -> String {
@@ -1337,6 +1362,7 @@ mod tests {
             hotspots: vec![],
             completeness: None,
             ci_trend: vec![],
+            ci_trend_coverage: vec![],
             ci_trend_no_checks: vec![],
             ci_trend_no_checks_truncated: false,
             ci_trend_corrupt,
@@ -1383,6 +1409,7 @@ mod tests {
     fn report_from_projection(projection: CiTrendProjection) -> ProjectAuditReport {
         let mut report = empty_audit_report(false);
         report.ci_trend = projection.ci_trend;
+        report.ci_trend_coverage = projection.ci_trend_coverage;
         report.ci_trend_no_checks = projection.ci_trend_no_checks;
         report.ci_trend_no_checks_truncated = projection.ci_trend_no_checks_truncated;
         report.ci_trend_render = projection.ci_trend_render;
@@ -1456,6 +1483,40 @@ mod tests {
         assert!(value["ciTrendNoChecks"][0].get("head").is_none());
         assert_eq!(value["ciTrendNoChecks"][1]["reason"], "no-examined-changes");
         assert_eq!(value["ciTrendNoChecksTruncated"], true);
+    }
+
+    #[test]
+    fn audit_ci_trend_coverage_stays_aligned_across_runs_without_checks() {
+        let fast = json!({"scope":"fast","baseRef":"main","baseCommit":"1a2b3c4d"});
+        let report = report_from_projection(project_rows(
+            &[
+                json!({"timestamp":"2026-09-01T00:00:00Z","passed":true,"duration_secs":1,"coverage":{"scope":"command"}}),
+                json!({"timestamp":"2026-09-02T00:00:00Z","passed":true,"duration_secs":1,"coverage":{"scope":"full"}}),
+                json!({"timestamp":"2026-09-03T00:00:00Z","passed":true,"duration_secs":0,"no_checks":"documents-only","coverage":{"scope":"fast"}}),
+                json!({"timestamp":"2026-09-04T00:00:00Z","passed":false,"duration_secs":1}),
+                json!({"timestamp":"2026-09-05T00:00:00Z","passed":true,"duration_secs":1,"coverage":fast}),
+            ],
+            3,
+        ));
+        let value = serde_json::to_value(&report).expect("json");
+        assert_eq!(value["ciTrend"], json!([true, false, true]));
+        assert_eq!(
+            value["ciTrendCoverage"],
+            json!([fast, null, {"scope":"full"}])
+        );
+        assert_eq!(
+            value["ciTrendNoChecks"][0]["coverage"],
+            json!({"scope":"fast"})
+        );
+        let human = ci_trend_human_line(&report);
+        let positions = [
+            "(quick check)",
+            "(scope not recorded)",
+            "(quick check since main (1a2b3c4))",
+        ]
+        .map(|text| human.find(text).expect(&human));
+        assert!(positions.is_sorted(), "{human}");
+        assert!(!human.contains("full run"), "{human}");
     }
 
     #[test]

@@ -21,6 +21,7 @@ use crate::ledger::db::LedgerDb;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use crate::verify::results::{VERIFY_HISTORY, VerifyHistoryRecord, parse_verify_history};
+use crate::verify::run_coverage::{RunCoverage, coverage_label};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use miette::Result;
 use serde::{Deserialize, Serialize};
@@ -265,6 +266,8 @@ pub struct ReviewCiNoCheckItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<RunCoverage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -279,6 +282,8 @@ pub enum ReviewCiItem {
         tx_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coverage: Option<RunCoverage>,
     },
     #[serde(rename_all = "camelCase")]
     GithubCheck {
@@ -1832,6 +1837,7 @@ fn load_ci_evidence(
                             tx_id,
                             head,
                             no_checks: stored_reason,
+                            coverage,
                         } = r;
                         if passed && let Some(stored_reason) = stored_reason {
                             let item = ReviewCiNoCheckItem {
@@ -1841,6 +1847,7 @@ fn load_ci_evidence(
                                 head,
                                 reason: crate::verify::no_checks::reason_label(&stored_reason)
                                     .to_string(),
+                                coverage,
                             };
                             if verify_history_target_bound(item.head.as_deref(), bound) {
                                 no_checks.push(item);
@@ -1854,6 +1861,7 @@ fn load_ci_evidence(
                                 duration_secs,
                                 tx_id,
                                 head,
+                                coverage,
                             };
                             if verify_history_target_bound(item_head(&item), bound) {
                                 items.push(item);
@@ -2027,6 +2035,39 @@ fn fetch_github_checks(
     Some((sha, items))
 }
 
+/// 0722: the saved runs of the reviewed commit, each with what it covered.
+fn current_runs_line(ci: &ReviewCiEvidence) -> Option<String> {
+    let mut runs: Vec<String> = ci
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ReviewCiItem::VerifyHistory {
+                passed, coverage, ..
+            } => Some(format!(
+                "{}, {}",
+                if *passed { "passed" } else { "failed" },
+                coverage_label(coverage.as_ref())
+            )),
+            ReviewCiItem::GithubCheck { .. } => None,
+        })
+        .collect();
+    runs.extend(
+        ci.no_checks
+            .iter()
+            .map(|item| format!("no checks ran, {}", coverage_label(item.coverage.as_ref()))),
+    );
+    if runs.is_empty() {
+        return None;
+    }
+    if ci.truncated || ci.no_checks_truncated {
+        runs.push("more not shown".to_string());
+    }
+    Some(format!(
+        "Saved verification of this commit: {}.",
+        runs.join("; ")
+    ))
+}
+
 fn emit_review(envelope: &ReviewEnvelope, json: bool, out: &mut impl Write) -> Result<()> {
     if json {
         if envelope
@@ -2058,6 +2099,9 @@ fn emit_review(envelope: &ReviewEnvelope, json: bool, out: &mut impl Write) -> R
     }
     for note in &envelope.blast.honesty_notes {
         writeln!(out, "{note}").map_err(|e| miette::miette!("review write: {e}"))?;
+    }
+    if let Some(line) = current_runs_line(&envelope.ci_evidence) {
+        writeln!(out, "{line}").map_err(|e| miette::miette!("review write: {e}"))?;
     }
     writeln!(out, "Use --json for the agent envelope.")
         .map_err(|e| miette::miette!("review write: {e}"))?;
@@ -3476,6 +3520,40 @@ mod tests {
     }
 
     #[test]
+    fn review_ci_shows_coverage_and_an_old_row_as_not_recorded() {
+        let (_tmp, layout, work, _config) = harness();
+        let head = rev_parse_head(&work);
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let fast = json!({"scope":"fast","baseRef":"main","baseCommit":"1a2b3c4d"});
+        write_history_rows(
+            &layout,
+            &[
+                json!({"timestamp":"2026-09-09T00:00:00Z","passed":true,"duration_secs":1,"head":head.as_str(),"coverage":fast}),
+                json!({"timestamp":"2026-09-08T00:00:00Z","passed":false,"duration_secs":1,"head":head.as_str()}),
+                json!({"timestamp":"2026-09-07T00:00:00Z","passed":true,"duration_secs":0,"head":head.as_str(),"no_checks":"documents-only","coverage":{"scope":"fast"}}),
+                json!({"timestamp":"2026-09-06T00:00:00Z","passed":true,"duration_secs":1,"head":other,"coverage":{"scope":"configured"}}),
+                json!({"timestamp":"2026-09-05T00:00:00Z","passed":true,"duration_secs":0,"head":other,"no_checks":"documents-only","coverage":{"scope":"command"}}),
+            ],
+        );
+        let ci = load_ci_for_test(&layout, &work, Some(&head), 1);
+        let value = serde_json::to_value(&ci).expect("json");
+        assert_eq!(value["items"][0]["coverage"], fast, "{value}");
+        assert!(value["items"][1].get("coverage").is_none(), "{value}");
+        assert_eq!(value["noChecks"][0]["coverage"]["scope"], "fast");
+        assert_eq!(value["historical"][0]["coverage"]["scope"], "configured");
+        assert_eq!(
+            value["historicalNoChecks"][0]["coverage"]["scope"],
+            "command"
+        );
+        assert_eq!(
+            current_runs_line(&ci).as_deref(),
+            Some(
+                "Saved verification of this commit: passed, quick check since main (1a2b3c4); failed, scope not recorded; no checks ran, quick check."
+            )
+        );
+    }
+
+    #[test]
     fn review_ci_failing_row_with_marker_stays_ordinary_failure() {
         let (_tmp, layout, work, _config) = harness();
         let head = rev_parse_head(&work);
@@ -3612,6 +3690,7 @@ mod tests {
             duration_secs: 1,
             tx_id: Some("zzz".into()),
             head: None,
+            coverage: None,
         };
         let newer = ReviewCiItem::VerifyHistory {
             timestamp: "2026-09-01T00:00:00Z".into(),
@@ -3619,6 +3698,7 @@ mod tests {
             duration_secs: 1,
             tx_id: Some("aaa".into()),
             head: None,
+            coverage: None,
         };
         let check = ReviewCiItem::GithubCheck {
             name: "ci".into(),
@@ -5492,6 +5572,7 @@ mod tests {
             duration_secs: 4,
             tx_id: Some("tx-hist".to_string()),
             head: Some("abc".to_string()),
+            coverage: None,
         };
         let json = serde_json::to_value(&item).unwrap();
         assert!(json.get("step").is_none(), "{json}");

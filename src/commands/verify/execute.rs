@@ -19,6 +19,7 @@ use crate::verify::plan::{
 };
 use crate::verify::predictor::OutcomePredictor;
 use crate::verify::results::{VerificationReport, VerificationResult};
+use crate::verify::run_coverage::RunCoverage;
 use crate::verify::selection_evidence::{
     PredictionState, SelectionEvidenceInputs, SelectionEvidenceJson, build_selection_evidence,
     prediction_state_for,
@@ -707,6 +708,15 @@ fn execute_verify_inner(
     // 0699: a zero-step Deno, Python, Go or Node fast run is saved as "no checks ran".
     // The engine drops this when a step ran or anything failed.
     ctx.no_checks = fast_outcome::no_checks_marker(fast_check.as_ref(), dry_run).map(str::to_owned);
+    // 0722: saved only with a run that executes; refused and dry runs save no row.
+    ctx.coverage = Some(RunCoverage::for_run(
+        manual_requested,
+        config_plan_used,
+        scope,
+        base_json
+            .as_ref()
+            .map(|base| (base.base_ref.as_str(), base.base_commit.as_str())),
+    ));
 
     // MappingRefuse early path: never execute cargo; force fail (vacuous-pass guard).
     // Dry-run and live share this: refuse → exit 1 / Err.
