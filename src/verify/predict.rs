@@ -133,22 +133,23 @@ impl Predictor {
         // -------------------------------------------------------------
         // E4-4 Runtime/Config Dependency Prediction Integration
         // -------------------------------------------------------------
-        let new_env_vars: std::collections::HashSet<&str> = packet
+        let undeclared_env_vars: std::collections::HashSet<&str> = packet
             .env_var_deps
             .iter()
             .filter(|dep| !dep.declared)
             .map(|dep| dep.var_name.as_str())
             .collect();
 
-        // Predict files that introduce new env var dependencies
+        // Predict changed files that use an undeclared env var. Whether the use
+        // is new is not known here: a saved packet keeps no previous versions.
         for file in &packet.changes {
             if let Some(ref usage) = file.runtime_usage {
                 for var in &usage.env_vars {
-                    if new_env_vars.contains(var.as_str()) {
+                    if undeclared_env_vars.contains(var.as_str()) {
                         files.push(PredictedFile {
                             path: file.path.clone(),
                             reason: PredictionReason::RuntimeDependency(format!(
-                                "New env var dependency: {}",
+                                "Undeclared env var in a changed file: {}",
                                 var
                             )),
                         });
@@ -245,22 +246,23 @@ impl Predictor {
         // -------------------------------------------------------------
         // E4-4 Runtime/Config Dependency Prediction Integration
         // -------------------------------------------------------------
-        let new_env_vars: std::collections::HashSet<&str> = packet
+        let undeclared_env_vars: std::collections::HashSet<&str> = packet
             .env_var_deps
             .iter()
             .filter(|dep| !dep.declared)
             .map(|dep| dep.var_name.as_str())
             .collect();
 
-        // Predict files that introduce new env var dependencies
+        // Predict changed files that use an undeclared env var. Whether the use
+        // is new is not known here: a saved packet keeps no previous versions.
         for file in &packet.changes {
             if let Some(ref usage) = file.runtime_usage {
                 for var in &usage.env_vars {
-                    if new_env_vars.contains(var.as_str()) {
+                    if undeclared_env_vars.contains(var.as_str()) {
                         files.push(PredictedFile {
                             path: file.path.clone(),
                             reason: PredictionReason::RuntimeDependency(format!(
-                                "New env var dependency: {}",
+                                "Undeclared env var in a changed file: {}",
                                 var
                             )),
                         });
@@ -856,5 +858,46 @@ mod tests {
         // Table may not exist in an in-memory connection without migrations;
         // that's OK—the function is tested through integration tests.
         let _ = count_history_rows(&conn);
+    }
+
+    #[test]
+    fn an_undeclared_env_var_is_not_called_new() {
+        let mut packet = ImpactPacket::default();
+        packet
+            .env_var_deps
+            .push(crate::index::env_schema::EnvVarDep {
+                var_name: "API_KEY".to_string(),
+                declared: false,
+                evidence: "src/lib.rs".to_string(),
+            });
+        packet.changes.push(ChangedFile {
+            path: PathBuf::from("src/lib.rs"),
+            status: "Modified".to_string(),
+            runtime_usage: Some(crate::index::runtime_usage::RuntimeUsage {
+                env_vars: vec!["API_KEY".to_string()],
+                config_keys: Vec::new(),
+            }),
+            ..ChangedFile::default()
+        });
+        let expected = PredictionReason::RuntimeDependency(
+            "Undeclared env var in a changed file: API_KEY".to_string(),
+        );
+
+        let structural = Predictor::predict(&packet, &[]);
+        let mapped = Predictor::predict_with_test_mappings(
+            &packet,
+            &[],
+            &BTreeMap::new(),
+            &StructuralCallData::default(),
+            &TestMappingData::default(),
+        );
+
+        for result in [structural, mapped] {
+            assert!(
+                result.files.iter().any(|file| file.reason == expected),
+                "{:?}",
+                result.files
+            );
+        }
     }
 }

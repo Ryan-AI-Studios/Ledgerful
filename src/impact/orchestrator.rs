@@ -31,6 +31,10 @@ pub struct ImpactHistoryOpts {
     pub overall_deadline: Option<Instant>,
     /// Merge base of a `--base-ref` run; previous versions are read from it.
     pub base_commit: Option<String>,
+    /// Head commit of a range review; see [`ChangeBasis::head_commit`].
+    ///
+    /// [`ChangeBasis::head_commit`]: crate::impact::packet::ChangeBasis::head_commit
+    pub head_commit: Option<String>,
 }
 
 impl Default for ImpactHistoryOpts {
@@ -41,6 +45,7 @@ impl Default for ImpactHistoryOpts {
             overall_budget_secs: None,
             overall_deadline: None,
             base_commit: None,
+            head_commit: None,
         }
     }
 }
@@ -80,6 +85,7 @@ impl ImpactHistoryOpts {
             overall_budget_secs,
             overall_deadline,
             base_commit: None,
+            head_commit: None,
         }
     }
 }
@@ -265,6 +271,7 @@ impl ImpactOrchestrator {
 
         if opts.base_commit.is_some() {
             packet.change_basis.base_commit = opts.base_commit.clone();
+            packet.change_basis.head_commit = opts.head_commit.clone();
         }
 
         // 1. Prepare Context — 0257: ChangedFile.path only (not rename old_path).
@@ -921,6 +928,7 @@ mod tests {
         }));
         let opts = ImpactHistoryOpts {
             base_commit: None,
+            head_commit: None,
             overall_budget_secs: Some(25),
             overall_deadline: Some(
                 Instant::now()
@@ -1007,6 +1015,7 @@ mod tests {
         let started = Instant::now();
         let opts = ImpactHistoryOpts {
             base_commit: None,
+            head_commit: None,
             overall_budget_secs: Some(1),
             overall_deadline: Some(Instant::now() + Duration::from_millis(120)),
             ..ImpactHistoryOpts::default()
@@ -1075,6 +1084,7 @@ mod tests {
         let started = Instant::now();
         let opts = ImpactHistoryOpts {
             base_commit: None,
+            head_commit: None,
             overall_budget_secs: Some(1),
             // 1ms stays in the future at entry (not 0347 expired-at-entry) but
             // fires during the first builtin on fast CI hosts (Ubuntu ~60ms).
@@ -1137,6 +1147,7 @@ mod tests {
         }));
         let opts = ImpactHistoryOpts {
             base_commit: None,
+            head_commit: None,
             overall_budget_secs: Some(0),
             overall_deadline: None,
             ..ImpactHistoryOpts::default()
@@ -1287,6 +1298,7 @@ mod tests {
         }));
         let opts = ImpactHistoryOpts {
             base_commit: None,
+            head_commit: None,
             overall_budget_secs: Some(25),
             overall_deadline: Some(Instant::now() + Duration::from_millis(150)),
             ..ImpactHistoryOpts::default()
@@ -1363,6 +1375,7 @@ mod tests {
         orchestrator.register_enrichment_provider(Box::new(SkipSpy));
         let opts = ImpactHistoryOpts {
             base_commit: None,
+            head_commit: None,
             overall_budget_secs: Some(25),
             overall_deadline: Some(
                 Instant::now()
@@ -1443,6 +1456,7 @@ mod tests {
         }));
         let opts = ImpactHistoryOpts {
             base_commit: None,
+            head_commit: None,
             cancel: Arc::new(AtomicBool::new(true)),
             overall_budget_secs: None,
             overall_deadline: None,
@@ -1540,6 +1554,7 @@ mod tests {
         }));
         let opts = ImpactHistoryOpts {
             base_commit: None,
+            head_commit: None,
             overall_budget_secs: Some(8),
             overall_deadline: Some(Instant::now() + Duration::from_millis(40)),
             ..ImpactHistoryOpts::default()

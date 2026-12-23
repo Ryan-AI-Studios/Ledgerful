@@ -56,10 +56,18 @@ fn normalize_sha_hex(s: &str) -> String {
 
 /// Merge base of `base` and HEAD, the commit that `base...HEAD` compares with.
 pub fn merge_base_with_head(repo: &Repository, base: &str) -> Option<String> {
-    let spec = format!("{}^{{commit}}", base.trim());
-    let base = repo.rev_parse_single(spec.as_str()).ok()?.detach();
     let head = repo.head_id().ok()?.detach();
-    match repo.merge_base(base, head) {
+    merge_base_of(repo, base, &head.to_string())
+}
+
+/// Merge base of the commits `base` and `head`, or `None` when it cannot be
+/// found.
+pub(crate) fn merge_base_of(repo: &Repository, base: &str, head: &str) -> Option<String> {
+    let resolve = |rev: &str| {
+        let spec = format!("{}^{{commit}}", rev.trim());
+        Some(repo.rev_parse_single(spec.as_str()).ok()?.detach())
+    };
+    match repo.merge_base(resolve(base)?, resolve(head)?) {
         Ok(Some(id)) => Some(id.detach().to_string()),
         _ => None,
     }

@@ -56,8 +56,26 @@ pub struct VerifyHistoryRecord {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_checks: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "coverage_or_not_recorded"
+    )]
     pub coverage: Option<RunCoverage>,
+}
+
+/// A `coverage` of another shape reads as not recorded, so that one row cannot
+/// make the whole history unreadable.
+fn coverage_or_not_recorded<'de, D>(deserializer: D) -> Result<Option<RunCoverage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    // An array would otherwise be read field by field.
+    Ok(value
+        .is_object()
+        .then(|| serde_json::from_value(value).ok())
+        .flatten())
 }
 
 impl VerificationReport {
@@ -124,9 +142,11 @@ pub fn parse_verify_history(content: &str) -> Result<Vec<VerifyHistoryRecord>, s
 
 fn update_verify_history(layout: &Layout, report: &VerificationReport) -> Result<()> {
     let history_path = layout.reports_dir().join(VERIFY_HISTORY);
-    let mut history: Vec<VerifyHistoryRecord> = if history_path.exists() {
+    // Old rows are kept as JSON values, so that what this version cannot read is
+    // written back unchanged.
+    let mut history: Vec<serde_json::Value> = if history_path.exists() {
         let content = fs::read_to_string(&history_path).into_diagnostic()?;
-        match parse_verify_history(&content) {
+        match parse_verify_history(&content).and_then(|_| serde_json::from_str(&content)) {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!(
@@ -142,7 +162,7 @@ fn update_verify_history(layout: &Layout, report: &VerificationReport) -> Result
     };
 
     let total_duration_ms: u64 = report.results.iter().map(|r| r.duration_ms).sum();
-    history.push(VerifyHistoryRecord {
+    let record = VerifyHistoryRecord {
         timestamp: report.timestamp.clone(),
         passed: report.overall_pass,
         duration_secs: total_duration_ms / 1000,
@@ -150,7 +170,8 @@ fn update_verify_history(layout: &Layout, report: &VerificationReport) -> Result
         head: resolve_verify_history_head(layout),
         no_checks: report.no_checks.clone(),
         coverage: report.coverage.clone(),
-    });
+    };
+    history.push(serde_json::to_value(record).into_diagnostic()?);
 
     if history.len() > 100 {
         history.remove(0);
@@ -414,6 +435,45 @@ mod tests {
             serde_json::to_value(&parsed).unwrap(),
             serde_json::from_str::<serde_json::Value>(old).unwrap()
         );
+    }
+
+    #[test]
+    fn coverage_of_another_shape_reads_as_not_recorded_and_is_written_back() {
+        let tmp = tempdir().unwrap();
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        let layout = Layout::new(root);
+        layout.ensure_state_dir().unwrap();
+        let history_path = layout.reports_dir().join(VERIFY_HISTORY);
+        let shapes = [
+            serde_json::json!(5),
+            serde_json::json!({"level": "all"}),
+            serde_json::json!(["full"]),
+            serde_json::json!({"scope": "later"}),
+        ];
+        let rows: Vec<serde_json::Value> = shapes
+            .iter()
+            .map(|coverage| {
+                serde_json::json!({
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "passed": true,
+                    "duration_secs": 1,
+                    "coverage": coverage,
+                })
+            })
+            .collect();
+        let old = serde_json::to_string(&rows).unwrap();
+        fs::write(&history_path, &old).unwrap();
+
+        let parsed = parse_verify_history(&old).expect("history");
+        assert!(parsed[..3].iter().all(|row| row.coverage.is_none()));
+        assert!(parsed[3].coverage.is_some());
+
+        write_verify_report(&layout, &sample_report()).unwrap();
+
+        let after: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(&history_path).unwrap()).unwrap();
+        assert_eq!(after.len(), rows.len() + 1);
+        assert_eq!(after[..rows.len()], rows[..]);
     }
 
     #[test]

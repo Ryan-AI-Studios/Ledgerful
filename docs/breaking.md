@@ -18,9 +18,13 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### One reason per variable and file, changed symbols in reviews (0723)
+
+A variable that one changed file reads several times gave one reason and a risk weight of 15 for each read. It now gives one of each, so `riskLevel` can be lower than before (High starts above 50, Medium above 20). `envVarDeps` holds one entry per variable and file, and `traceEnvVars` loses the repeats within a file but can still list a variable twice when two files read it; when a file both reads and writes a variable, the one entry names one kind. `affectedSymbols` of `review --json` now lists changed symbols first, then names whose change is unknown, and can be shorter or empty; a deleted file names no removed symbols there. The editor gives fewer `Public symbol in a changed file` notes: only for symbols that a risk reason names. Where the lower total drops the level, the web health score rises with it, and the Gemini model choice can move from the deep model to the fast one. The reason text of an environment prediction changed from `New env var dependency: {name}` to `Undeclared env var in a changed file: {name}`. A library caller that builds `ImpactHistoryOpts` or `ChangeBasis` by literal must add `head_commit`. `schemaVersion` is unchanged.
+
 ### A Rust or unplanned quick check with no step no longer reads as passed (0721)
 
-In quiet mode, `ledgerful verify --scope fast` on a Rust project with no readable root `Cargo.toml`, or a project without a planner, that planned no step ended with `Verification passed`. It now ends with a `No checks ran:` line, and the saved run carries `noChecks`, so `review`, `ledger audit` and the health and history endpoints do not count it as a pass, and `ledger status --global` reports `NO_CHECKS`. The policy rule `verification_must_pass` and the ledger detail run list still treat it as a pass. Exit codes, `ok`, `--json` output of the run and `schemaVersion` are unchanged.
+In quiet mode, `ledgerful verify --scope fast` on a Rust project whose root `Cargo.toml` is missing, cannot be read or does not parse, or a project without a planner, that planned no step ended with `Verification passed`. It now ends with a `No checks ran:` line, a verbose run prints that line too, and the saved run carries `noChecks`, so `review`, `ledger audit` and the health and history endpoints do not count it as a pass, and `ledger status --global` reports `NO_CHECKS`. The policy rule `verification_must_pass` and the ledger detail run list still treat it as a pass. Exit codes, `ok`, `--json` output of the run and `schemaVersion` are unchanged.
 
 ### Pre-push hook template v3 (0721)
 
