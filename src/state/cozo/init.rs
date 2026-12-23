@@ -925,7 +925,9 @@ pub fn initialize_instance(db_path: &Path, read_only: bool) -> Result<DbInstance
 
     let is_new = engine == "sqlite" && !db_path.exists();
 
-    // Bounded Retry Loop for Locks
+    // Bounded retry loop for a file that cannot be opened yet. The store itself
+    // waits five seconds for a database lock, so "database is locked" is final:
+    // retrying would multiply that wait.
     let mut retries = 0;
     let max_retries = if read_only { 3 } else { 5 };
     let base_delay_ms = 100;
@@ -935,7 +937,7 @@ pub fn initialize_instance(db_path: &Path, read_only: bool) -> Result<DbInstance
             Ok(db) => break db,
             Err(e) if engine == "sqlite" && retries < max_retries => {
                 let err_debug = format!("{:?}", e).to_lowercase();
-                if err_debug.contains("lock")
+                if (err_debug.contains("lock") && !err_debug.contains("database is locked"))
                     || err_debug.contains("access is denied")
                     || err_debug.contains("os error 33")
                     || err_debug.contains("unable to open database file")

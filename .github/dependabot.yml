@@ -20,11 +20,8 @@ updates:
         update-types:
           - minor
           - patch
-    # Exact pins must not be rewritten (Dependabot #143 rewrote rayon =1.10 → =1.11
-    # and broke graph_builder/cozo). Keep all three intentional `=` pins.
+    # Exact pins must not be rewritten. Keep both intentional `=` pins.
     ignore:
-      - dependency-name: "rayon"
-        # Exact pin =1.10: graph_builder (cozo) fails on rayon 1.11+
       - dependency-name: "fs4"
         # Exact pin =0.13.1 — do not rewrite
       - dependency-name: "url"
