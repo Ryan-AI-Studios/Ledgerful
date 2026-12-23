@@ -1249,8 +1249,8 @@ fn index_repair_metadata__missing_db__refuses_and_creates_nothing(
 #[rstest::rstest]
 fn index_repair_metadata__schema_mismatch__refuses_without_writes(
     #[values(
-        (62, "is older than this binary", "Run `ledgerful update --migrate`, then retry."),
-        (64, "is newer than this binary", "upgrade ledgerful.")
+        (-1, "is older than this binary", "Run `ledgerful update --migrate`, then retry."),
+        (1, "is newer than this binary", "upgrade ledgerful.")
     )]
     mismatch: (i64, &str, &str),
     #[values(
@@ -1259,7 +1259,9 @@ fn index_repair_metadata__schema_mismatch__refuses_without_writes(
     )]
     args: &[&str],
 ) {
-    let (version, text, action) = mismatch;
+    let (offset, text, action) = mismatch;
+    let current = ledgerful::state::migrations::get_migrations_count() as i64;
+    let version = current + offset;
     let fx = indexed_fixture();
     {
         let conn = rusqlite::Connection::open(fx.db()).expect("open");
