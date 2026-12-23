@@ -176,7 +176,7 @@ fn rebuild_call_graph_after_commit(indexer: &crate::index::ProjectIndexer, deadl
 }
 
 /// Promote a pending ledger sidecar transaction if one exists and matches the
-/// current HEAD commit message hash, or, after a merge, HEAD's parents.
+/// current HEAD commit message hash; after a merge, HEAD's parents instead.
 /// Returns whether it was promoted. In merge mode a sidecar that does not match
 /// stays as it is.
 fn promote_pending_ledger_tx(
@@ -196,9 +196,13 @@ fn promote_pending_ledger_tx(
     };
 
     let repo_root = layout.root.clone();
-    if let (HookMode::Merge, Some(parents)) = (mode, pending.merge_parents.as_ref()) {
-        // The parents bind the sidecar; a later hook may have changed the message.
-        if head_parents(repo_root.as_std_path()).as_ref() != Some(parents) {
+    if mode == HookMode::Merge {
+        // The parents bind the sidecar; a later hook may have changed the
+        // message. A sidecar without them belongs to an ordinary commit, even
+        // if a merged commit has its message.
+        if pending.merge_parents.is_none()
+            || head_parents(repo_root.as_std_path()) != pending.merge_parents
+        {
             return Ok(false);
         }
     } else {
@@ -207,9 +211,6 @@ fn promote_pending_ledger_tx(
             repo_root.as_std_path(),
             &config.verify.effective_process_policy(),
         ) else {
-            if mode == HookMode::Merge {
-                return Ok(false);
-            }
             // Marked, so that a later commit with another message does not
             // discard it.
             let error = "the message of HEAD could not be read";
@@ -220,9 +221,6 @@ fn promote_pending_ledger_tx(
         let current_hash = hash_message(&cleaned_msg);
 
         if pending.commit_msg_hash != current_hash {
-            if mode == HookMode::Merge {
-                return Ok(false);
-            }
             // Never discard a promote-failed orphan on hash mismatch — recovery owns it.
             if pending.is_promote_failed() {
                 tracing::warn!(
@@ -318,7 +316,7 @@ fn promote_pending_ledger_tx(
 
             if config.gate.is_enforce() {
                 // Single CRITICAL surface is the outer handler
-                // (`execute_hook_post_commit_for_layout`) — do not double-print here.
+                // (`run_hook`) — do not double-print here.
                 return Err(miette!(
                     "post-commit promote failed for {} (PENDING+sidecar retained): {}",
                     committed_tx_id,

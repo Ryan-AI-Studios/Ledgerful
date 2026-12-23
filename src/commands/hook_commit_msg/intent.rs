@@ -169,13 +169,21 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
     }
 
     // 6. Check if we can commit silently (confidence >= 0.85)
-    let tui_allowed = config.intent.tui_enabled && is_terminal && !env_no_tui;
+    //    A merge that Git commits itself asks nothing: leaving the prompt would
+    //    stop the merge.
+    let tui_allowed =
+        config.intent.tui_enabled && is_terminal && !env_no_tui && merge_parents.is_none();
 
     if confidence >= 0.85 || !tui_allowed {
         if confidence >= 0.85 {
             tracing::info!(target: "cli_summary", "[Ledgerful] High-confidence intent drafted silently.");
         } else {
-            tracing::info!(target: "cli_summary", "[Ledgerful] Non-interactive shell detected; committing silently.");
+            let why = if merge_parents.is_some() {
+                "Automatic merge"
+            } else {
+                "Non-interactive shell detected"
+            };
+            tracing::info!(target: "cli_summary", "[Ledgerful] {why}; committing silently.");
         }
 
         // Update commit message file if LLM refined it.

@@ -413,11 +413,12 @@ fn merge_no_verify_and_fast_forward_keep_a_foreign_sidecar__slow() {
     repo.commit("src/more.rs", "pub fn more() {}\n", "feat: more");
     repo.branch("ahead", "src/ahead.rs", "pub fn ahead() {}\n");
 
-    // A sidecar for a commit that was never made.
+    // A sidecar for a commit that was never made, with the message of the
+    // commit that the fast-forward brings.
     repo.write(&repo.root, "src/wip.rs", "pub fn wip() {}\n");
     repo.git(&["add", "src/wip.rs"]);
     let message = repo.root.join(".git").join("COMMIT_EDITMSG");
-    fs::write(&message, "feat: never committed\n").unwrap();
+    fs::write(&message, "feat: ahead\n").unwrap();
     repo.ledgerful(&["internal", "hook-commit-msg", message.to_str().unwrap()]);
     repo.git(&["reset", "-q"]);
     fs::remove_file(repo.root.join("src/wip.rs")).unwrap();

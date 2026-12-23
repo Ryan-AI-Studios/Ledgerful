@@ -729,7 +729,9 @@ pub(crate) fn install_post_merge_gate(
         reason: format!("{why}; not written. Recommended snippet:\n{block}"),
     };
 
-    if !path.as_std_path().exists() {
+    // The file behind a link can belong to other repositories.
+    let linked = path.as_std_path().is_symlink();
+    if !linked && !path.as_std_path().exists() {
         if !dry_run {
             fs::write(path.as_std_path(), format!("#!/bin/sh\n\n{block}")).into_diagnostic()?;
             #[cfg(unix)]
@@ -748,6 +750,9 @@ pub(crate) fn install_post_merge_gate(
     };
     if existing.contains(POST_MERGE_GATE_MARKER) {
         return Ok(PostMergeInstall::Present);
+    }
+    if linked {
+        return Ok(skipped("post-merge is a symbolic link"));
     }
     let next = match insert_post_merge_block(&existing, &block) {
         Ok(next) => next,
@@ -1948,6 +1953,26 @@ fi
         assert_eq!(report.skipped_unknown.len(), 1, "{report:?}");
         assert_eq!(report.already_current, ["post-commit:post-commit-gate"]);
         assert_eq!(fs::read(hooks.join("post-merge")).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_does_not_write_through_a_link() {
+        let (_tmp, root, hooks) = hooks_fixture();
+        let shared = root.join("shared-hook");
+        let link = hooks.join("post-merge");
+        std::os::unix::fs::symlink(&shared, &link).unwrap();
+        let dangling = refresh_product_templates_at(&root, false).unwrap();
+        assert_eq!(dangling.skipped_unknown.len(), 1, "{dangling:?}");
+        assert!(!shared.exists());
+
+        fs::write(&shared, "#!/bin/sh\necho shared\n").unwrap();
+        let report = refresh_product_templates_at(&root, false).unwrap();
+        assert_eq!(report.skipped_unknown.len(), 1, "{report:?}");
+        assert_eq!(
+            fs::read_to_string(&shared).unwrap(),
+            "#!/bin/sh\necho shared\n"
+        );
     }
 
     #[test]

@@ -124,8 +124,8 @@ Notes:
   installed and no post-merge block is, the refresh adds one
   (`post-merge:post-merge-gate (missing)`). A hook of your own is kept and the
   block is inserted after its shebang line. A file that is not a sh, bash, dash
-  or zsh script, sets `PATH`, is a polyglot or is not text is left alone and the
-  snippet is printed.
+  or zsh script, sets `PATH`, is a polyglot, a symbolic link or not text is left
+  alone and the snippet is printed.
 - Under a hook manager, add this command at its `post-merge` stage (husky:
   `.husky/post-merge`):
   `LEDGERFUL_POST_MERGE="post-merge:${1:-0}" ledgerful internal hook-post-commit`

@@ -29,6 +29,7 @@ does not link an open PENDING transaction unless the message has a
 `Ledger: <uuid>` line. If that transaction has the same entity, the merge is
 recorded as `<entity> (merge)`. `post-merge` promotes the entry only when HEAD
 has exactly the recorded parents, then samples and indexes as post-commit does.
+The intent prompt does not open for such a merge.
 A fast-forward, a squash or `merge --abort` changes no entry. A merge that you
 finish with `git commit` (after a conflict or `--no-commit`) is an ordinary
 commit and may link the single open transaction. `merge --no-verify` records
