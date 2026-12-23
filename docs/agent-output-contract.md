@@ -1409,18 +1409,16 @@ can take a minute or more. A database from an earlier release counts as
 
 The index keeps environment variable references, data models, logging, error
 handling and telemetry patterns, and API routes. Indexing a file again (commit
-hook, `--auto-index`, repair of the quick check, `watch`) now writes the first
-three again, so they match a fresh `ledgerful index`. API routes are not yet
-written this way. When rows can be missing, outputs say so and name
-`ledgerful index --incremental`, which rebuilds all four. All fields below are
-additive and omitted when nothing is missing.
+hook, `--auto-index`, repair of the quick check, `watch`) now writes them
+again, so they match a fresh `ledgerful index`. When rows can be missing,
+outputs say so and name `ledgerful index --incremental`, which rebuilds all
+four. All fields below are additive and omitted when nothing is missing.
 
-Rows can be missing when: a route file or a handler file was indexed again;
-one run indexed more than 100 files or 2 MiB of files again (deleted files do
-not count); one batch held more than
-50,000 rows; a file changed while it was indexed or does not parse under
+Rows can be missing when: one run indexed more than 100 files or 2 MiB of files
+again (deleted files do not count); one batch held more than 50,000 rows; a file changed while it was indexed or does not parse under
 `watch`; a directory with a generated name is new (data models);
-`index --repair-metadata` or a full bootstrap by `--auto-index` ran; or the
+`index --repair-metadata` or a full bootstrap by `--auto-index` ran; a run removed
+the last code symbol of the project while it had routes (API routes); or the
 index was built by an older release. A release without these marks that uses
 the same database deletes rows without setting them.
 

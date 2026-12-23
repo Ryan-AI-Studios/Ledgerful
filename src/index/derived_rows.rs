@@ -9,6 +9,7 @@
 use crate::index::data_models::{ExtractedModel, is_in_generated_dir};
 use crate::index::env_schema::{EnvReference, EnvSchemaExtractor};
 use crate::index::observability::ObservedPattern;
+use crate::index::routes::{ExtractedRoute, RouteExtractor, resolve_handler, route_row};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::topology::{DirectoryRole, classify_by_path};
 use crate::index::types::ProjectSymbol;
@@ -249,8 +250,8 @@ pub(crate) struct FileRows {
     models: Option<Vec<ExtractedModel>>,
     /// `None`: the extractor failed.
     patterns: Option<Vec<ObservedPattern>>,
-    /// The file registers a route, or that cannot be told.
-    has_routes: bool,
+    /// `None`: the extractor failed.
+    routes: Option<Vec<ExtractedRoute>>,
 }
 
 impl FileRows {
@@ -258,6 +259,7 @@ impl FileRows {
         self.env.len()
             + self.models.as_ref().map_or(0, Vec::len)
             + self.patterns.as_ref().map_or(0, Vec::len)
+            + self.routes.as_ref().map_or(0, Vec::len)
     }
 }
 
@@ -273,7 +275,7 @@ pub(crate) fn derive_file_rows(
         env: Vec::new(),
         models: Some(Vec::new()),
         patterns: Some(Vec::new()),
-        has_routes: false,
+        routes: Some(Vec::new()),
     };
     let Some(content) = content else {
         return rows;
@@ -290,10 +292,9 @@ pub(crate) fn derive_file_rows(
     rows.patterns = crate::index::observability::file_patterns(file, content)
         .inspect_err(|e| warn!("Observability extraction failed for {path}: {e}"))
         .ok();
-    rows.has_routes = !matches!(
-        crate::index::languages::extract_routes(file, content, &symbols),
-        Ok(routes) if routes.is_empty()
-    );
+    rows.routes = crate::index::languages::extract_routes(file, content, &symbols)
+        .inspect_err(|e| warn!("Route extraction failed for {path}: {e}"))
+        .ok();
     rows
 }
 
@@ -321,8 +322,7 @@ pub(crate) struct Built {
     env: bool,
     models: bool,
     patterns: bool,
-    /// None of the files registers a route.
-    no_routes: bool,
+    routes: bool,
 }
 
 impl Built {
@@ -331,13 +331,13 @@ impl Built {
         env: true,
         models: true,
         patterns: true,
-        no_routes: true,
+        routes: true,
     };
     pub(crate) const NOT_BUILT: Self = Self {
         env: false,
         models: false,
         patterns: false,
-        no_routes: false,
+        routes: false,
     };
 }
 
@@ -367,6 +367,13 @@ pub(crate) fn write_rows(conn: &Connection, files: &[(i64, &str, &FileRows)]) ->
         .filter(|(_, role)| role.as_str() == "GENERATED")
         .map(|(dir, _)| dir.clone())
         .collect();
+
+    // A project without any symbol has no routes (`RouteExtractor::extract`).
+    let any_symbol: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM project_symbols)", [], |row| {
+            row.get(0)
+        })
+        .into_diagnostic()?;
 
     let mut built = Built::NOTHING_TO_BUILD;
     for (file_id, path, rows) in files {
@@ -398,8 +405,16 @@ pub(crate) fn write_rows(conn: &Connection, files: &[(i64, &str, &FileRows)]) ->
             }
             None => built.patterns = false,
         }
-        if rows.has_routes {
-            built.no_routes = false;
+        match &rows.routes {
+            Some(routes) if any_symbol => {
+                let routes = routes
+                    .iter()
+                    .map(|route| route_row(conn, *file_id, route))
+                    .collect::<Result<Vec<_>>>()?;
+                RouteExtractor::insert_route_batch(conn, &routes)?;
+            }
+            Some(_) => {}
+            None => built.routes = false,
         }
     }
     Ok(built)
@@ -433,15 +448,12 @@ fn generated_can_differ(path: &str, roles: &HashMap<String, String>) -> bool {
 pub(crate) struct BeforeDelete {
     marked: Vec<DerivedTable>,
     route_rows: i64,
-    /// (file, symbol name) of the files, read only when there are routes.
-    names: HashSet<(String, String)>,
+    /// Symbol names of the files, read only when there are routes.
+    names: HashSet<String>,
 }
 
-fn route_rows(conn: &Connection) -> Result<i64> {
-    conn.query_row("SELECT COUNT(*) FROM api_routes", [], |row| row.get(0))
-        .into_diagnostic()
-}
-
+/// Also lets go of the handlers that are about to be deleted, so that a route
+/// of another file is not deleted with them; [`restore`] resolves it again.
 pub(crate) fn before_delete(conn: &Connection, paths: &[&str]) -> Result<BeforeDelete> {
     let mut marked = Vec::new();
     for table in ALL_TABLES {
@@ -449,22 +461,32 @@ pub(crate) fn before_delete(conn: &Connection, paths: &[&str]) -> Result<BeforeD
             marked.push(table);
         }
     }
-    let route_rows = route_rows(conn)?;
+    let route_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM api_routes", [], |row| row.get(0))
+        .into_diagnostic()?;
     let mut names = HashSet::new();
     if route_rows > 0 {
-        let mut stmt = conn
+        let mut read = conn
             .prepare(
                 "SELECT ps.symbol_name FROM project_symbols ps \
                  JOIN project_files pf ON ps.file_id = pf.id WHERE pf.file_path = ?1",
             )
             .into_diagnostic()?;
+        let mut let_go = conn
+            .prepare(
+                "UPDATE api_routes SET handler_symbol_id = NULL WHERE handler_symbol_id IN \
+                 (SELECT ps.id FROM project_symbols ps \
+                  JOIN project_files pf ON ps.file_id = pf.id WHERE pf.file_path = ?1)",
+            )
+            .into_diagnostic()?;
         for path in paths {
-            let found = stmt
+            let found = read
                 .query_map([path], |row| row.get::<_, String>(0))
                 .into_diagnostic()?;
             for name in found {
-                names.insert((path.to_string(), name.into_diagnostic()?));
+                names.insert(name.into_diagnostic()?);
             }
+            let_go.execute([path]).into_diagnostic()?;
         }
     }
     Ok(BeforeDelete {
@@ -474,31 +496,46 @@ pub(crate) fn before_delete(conn: &Connection, paths: &[&str]) -> Result<BeforeD
     })
 }
 
-/// Remove the marks that the deletion added, for the tables whose rows are all
-/// back. `symbols` are the (file, symbol name) pairs the writer inserted.
+/// Call after the new rows of the batch are in: resolves the handlers again
+/// that the batch can have changed, and removes the marks that the deletion
+/// added, for the tables whose rows are all back. `new_names` are the names of
+/// the symbols the writer inserted.
 pub(crate) fn restore<'a>(
     conn: &Connection,
-    before: &BeforeDelete,
+    before: &'a BeforeDelete,
     built: Built,
-    symbols: impl IntoIterator<Item = (&'a str, &'a str)>,
+    new_names: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
-    let mut restored = vec![
+    let mut routes_back = built.routes;
+    // Without earlier routes, the batch resolved its own when it wrote them.
+    if before.route_rows > 0 {
+        let names: HashSet<&str> = before
+            .names
+            .iter()
+            .map(String::as_str)
+            .chain(new_names)
+            .collect();
+        resolve_again(conn, &names)?;
+        // As a fresh index does, when the batch took the last symbol. The next
+        // batch of the same run can bring symbols: the routes would be back
+        // then, but their files are not read again. So the mark stays.
+        let removed = conn
+            .execute(
+                "DELETE FROM api_routes WHERE NOT EXISTS (SELECT 1 FROM project_symbols)",
+                [],
+            )
+            .into_diagnostic()?;
+        if removed > 0 {
+            set_missing(conn, DerivedTable::ApiRoutes)?;
+            routes_back = false;
+        }
+    }
+    for (table, back) in [
         (DerivedTable::EnvReferences, built.env),
         (DerivedTable::DataModels, built.models),
         (DerivedTable::Observability, built.patterns),
-    ];
-    // Routes cross files and are not built here. Their mark goes only when no
-    // row was deleted, no file registers one, and no new symbol has the name of
-    // a handler, which could change how that name is resolved.
-    let routes_unchanged = built.no_routes && route_rows(conn)? == before.route_rows && {
-        let handlers = handler_names(conn)?;
-        !symbols.into_iter().any(|(path, name)| {
-            handlers.contains(name) && !before.names.contains(&(path.to_string(), name.to_string()))
-        })
-    };
-    restored.push((DerivedTable::ApiRoutes, routes_unchanged));
-
-    for (table, back) in restored {
+        (DerivedTable::ApiRoutes, routes_back),
+    ] {
         if back && !before.marked.contains(&table) {
             clear_mark(conn, table)?;
         }
@@ -506,17 +543,30 @@ pub(crate) fn restore<'a>(
     Ok(())
 }
 
-fn handler_names(conn: &Connection) -> Result<HashSet<String>> {
+/// A symbol of one of `names` came, went or moved: which one a route means can
+/// differ now, in any file.
+fn resolve_again(conn: &Connection, names: &HashSet<&str>) -> Result<()> {
     let mut stmt = conn
         .prepare(
-            "SELECT DISTINCT handler_symbol_name FROM api_routes \
+            "SELECT id, handler_symbol_name, handler_file_id FROM api_routes \
              WHERE handler_symbol_name IS NOT NULL",
         )
         .into_diagnostic()?;
-    stmt.query_map([], |row| row.get::<_, String>(0))
+    let routes: Vec<(i64, String, i64)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .into_diagnostic()?
         .collect::<rusqlite::Result<_>>()
-        .into_diagnostic()
+        .into_diagnostic()?;
+    for (id, name, file_id) in routes {
+        if names.contains(name.as_str()) {
+            conn.execute(
+                "UPDATE api_routes SET handler_symbol_id = ?1 WHERE id = ?2",
+                rusqlite::params![resolve_handler(conn, &name, file_id)?, id],
+            )
+            .into_diagnostic()?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -636,6 +686,41 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM env_references", [], |row| row.get(0))
             .unwrap();
         assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn routes_removed_with_the_last_symbol_stay_marked() {
+        let storage = storage();
+        let conn = storage.get_connection();
+        extracted(conn);
+        conn.execute_batch(
+            "INSERT INTO project_files (id, file_path, last_indexed_at) \
+             VALUES (1, 'app.js', 'now'), (2, 'lib.js', 'now'); \
+             INSERT INTO project_symbols \
+             (file_id, qualified_name, symbol_name, symbol_kind, last_indexed_at) \
+             VALUES (2, 'help', 'help', 'Function', 'now'); \
+             INSERT INTO api_routes \
+             (method, path_pattern, handler_file_id, framework, last_indexed_at) \
+             VALUES ('GET', '/health', 1, 'express', 'now');",
+        )
+        .unwrap();
+        let routes = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM api_routes", [], |row| row.get(0))
+                .unwrap()
+        };
+        let run = || {
+            let before = before_delete(conn, &["lib.js"]).unwrap();
+            restore(conn, &before, Built::NOTHING_TO_BUILD, std::iter::empty()).unwrap();
+        };
+
+        run();
+        assert_eq!(routes(), 1);
+        assert!(missing_names(conn).is_empty());
+
+        conn.execute("DELETE FROM project_symbols", []).unwrap();
+        run();
+        assert_eq!(routes(), 0);
+        assert_eq!(missing_names(conn), ["api_routes"]);
     }
 
     #[test]
