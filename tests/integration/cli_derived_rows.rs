@@ -347,7 +347,8 @@ fn risk_after_a_commit_includes_the_data_model__slow() {
     commit_with_hook(root, "edit the model");
     let risk_of_an_edit = || {
         write(root, "src/account.rs", &source(2));
-        let packet = json(root, &["change-context", "--json"]);
+        // Without a time limit: a slow machine would stop before some reasons.
+        let packet = json(root, &["change-context", "--json", "--timeout", "0"]);
         (packet["riskLevel"].clone(), packet["riskReasons"].clone())
     };
     let after_hook = risk_of_an_edit();
