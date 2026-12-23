@@ -3,6 +3,7 @@
 //! Barrel split of the former `commands/hook_commit_msg.rs` (0270). Public
 //! path stays `crate::commands::hook_commit_msg`.
 
+mod draft_pause;
 mod execute;
 mod gc;
 mod helpers;
