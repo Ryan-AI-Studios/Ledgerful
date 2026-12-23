@@ -7,6 +7,7 @@ mod dto;
 mod execute;
 mod health;
 mod mapping;
+mod pre_push;
 mod signatures;
 
 pub use diagnostic::{

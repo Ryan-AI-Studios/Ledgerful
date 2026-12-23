@@ -314,8 +314,8 @@ fi
         "Should retain user content"
     );
     assert!(
-        pre_push.contains("# ledgerful-verify-gate:v2"),
-        "Historical product body should be stamp-refreshed to v2; got:\n{pre_push}"
+        pre_push.contains("# ledgerful-verify-gate:v3"),
+        "Historical product body should be stamp-refreshed to v3; got:\n{pre_push}"
     );
     assert!(
         pre_push.contains("[Ledgerful] Push blocked by verification failure."),

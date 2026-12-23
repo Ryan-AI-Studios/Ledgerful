@@ -18,7 +18,7 @@ use crate::commands::hook_repair::{
 };
 
 /// Product template version stamped into marker comments (`:vN`).
-pub const VERIFY_GATE_TEMPLATE_VERSION: u32 = 2;
+pub const VERIFY_GATE_TEMPLATE_VERSION: u32 = 3;
 pub const LEDGER_GATE_TEMPLATE_VERSION: u32 = 2;
 pub const INTENT_GATE_TEMPLATE_VERSION: u32 = 2;
 pub const POST_COMMIT_GATE_TEMPLATE_VERSION: u32 = 2;
@@ -79,7 +79,7 @@ impl GateKind {
 }
 
 // ---------------------------------------------------------------------------
-// Current product templates (stamped v2)
+// Current product templates (stamped)
 // ---------------------------------------------------------------------------
 
 /// Ledger cleanliness gate (pre-commit / pre-push). `{bypass_command}` substituted.
@@ -101,13 +101,14 @@ fi
     )
 }
 
-/// Pre-push only: fast scoped verify.
+/// Pre-push only: fast scoped verify. `LEDGERFUL_PRE_PUSH` carries the remote
+/// name that Git passes; see `[verify] pre_push`. Older binaries ignore it.
 pub fn verify_gate_block(bypass_command: &str) -> String {
     format!(
         "\
 # ledgerful-verify-gate:v{VERIFY_GATE_TEMPLATE_VERSION} fast scoped verification (pre-push only)
 if command -v ledgerful &>/dev/null; then
-    if ! ledgerful verify --scope fast; then
+    if ! LEDGERFUL_PRE_PUSH=\"$1\" ledgerful verify --scope fast; then
         echo \"[Ledgerful] Push blocked by verification failure.\"
         echo \"[Ledgerful] Fix the issues or bypass with: {bypass_command}\"
         exit 1
@@ -140,7 +141,7 @@ fi
 }
 
 // ---------------------------------------------------------------------------
-// Historical (unstamped / pre-v2) product bodies — treat as stale
+// Historical (unstamped or older stamp) product bodies — treat as stale
 // ---------------------------------------------------------------------------
 
 fn historical_ledger_gate_bodies(bypass_command: &str) -> Vec<String> {
@@ -162,9 +163,13 @@ fi
 }
 
 fn historical_verify_gate_bodies(bypass_command: &str) -> Vec<String> {
-    vec![format!(
-        "\
-# ledgerful-verify-gate: fast scoped verification (pre-push only)
+    // Unstamped, then v2. Both ran the same command.
+    ["", "v2"]
+        .iter()
+        .map(|stamp| {
+            format!(
+                "\
+# ledgerful-verify-gate:{stamp} fast scoped verification (pre-push only)
 if command -v ledgerful &>/dev/null; then
     if ! ledgerful verify --scope fast; then
         echo \"[Ledgerful] Push blocked by verification failure.\"
@@ -173,7 +178,9 @@ if command -v ledgerful &>/dev/null; then
     fi
 fi
 "
-    )]
+            )
+        })
+        .collect()
 }
 
 fn historical_intent_gate_bodies() -> Vec<String> {
@@ -1069,7 +1076,8 @@ mod tests {
             classify_block(GateKind::Verify, &body, "git push --no-verify"),
             TemplateClass::Current
         );
-        assert!(body.contains("# ledgerful-verify-gate:v2"));
+        assert!(body.contains("# ledgerful-verify-gate:v3"));
+        assert!(body.contains("LEDGERFUL_PRE_PUSH=\"$1\" ledgerful verify --scope fast;"));
         assert!(body.contains("# ledgerful-verify-gate")); // prefix for contains checks
     }
 
@@ -1077,6 +1085,16 @@ mod tests {
     fn classify_historical_unstamped_verify_as_stale() {
         let hist = &historical_verify_gate_bodies("git push --no-verify")[0];
         assert!(!hist.contains(":v2"));
+        assert_eq!(
+            classify_block(GateKind::Verify, hist, "git push --no-verify"),
+            TemplateClass::Stale
+        );
+    }
+
+    #[test]
+    fn classify_v2_verify_as_stale() {
+        let hist = &historical_verify_gate_bodies("git push --no-verify")[1];
+        assert!(hist.starts_with("# ledgerful-verify-gate:v2 "), "{hist}");
         assert_eq!(
             classify_block(GateKind::Verify, hist, "git push --no-verify"),
             TemplateClass::Stale
@@ -1108,7 +1126,7 @@ fi
         assert_eq!(action, EnsureAction::Refreshed);
         assert!(out.contains("# user line"));
         assert!(out.contains("echo after"));
-        assert!(out.contains("# ledgerful-verify-gate:v2"));
+        assert!(out.contains("# ledgerful-verify-gate:v3"));
         assert!(!out.contains("# ledgerful-verify-gate: fast scoped"));
     }
 
@@ -1186,7 +1204,7 @@ fi
         let (out, action) =
             ensure_block_in_content(&crlf, GateKind::Verify, "git push --no-verify");
         assert_eq!(action, EnsureAction::Refreshed);
-        assert!(out.contains("# ledgerful-verify-gate:v2"));
+        assert!(out.contains("# ledgerful-verify-gate:v3"));
         assert!(out.contains("echo after"));
         assert!(!out.contains("# ledgerful-verify-gate: fast scoped"));
     }
@@ -1211,7 +1229,7 @@ if command -v ledgerful &>/dev/null; then
                     "reason={reason}"
                 );
                 assert!(
-                    snippet.contains("# ledgerful-verify-gate:v2"),
+                    snippet.contains("# ledgerful-verify-gate:v3"),
                     "recommended snippet must include current stamp"
                 );
                 assert!(snippet.contains("ledgerful verify --scope fast"));
@@ -1269,7 +1287,7 @@ if command -v ledgerful &>/dev/null; then
             r1.refreshed
         );
         let after = fs::read_to_string(&hook).unwrap();
-        assert!(after.contains("# ledgerful-verify-gate:v2"));
+        assert!(after.contains("# ledgerful-verify-gate:v3"));
         assert!(after.contains("# ledgerful-ledger-gate:v2"));
 
         let r2 = refresh_product_templates_at(&root, false).unwrap();

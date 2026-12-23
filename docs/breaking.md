@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Pre-push hook template v3 (0721)
+
+The verify block of the pre-push hook now runs `LEDGERFUL_PRE_PUSH="$1" ledgerful verify --scope fast`. `ledgerful init` and `doctor --apply-hook-refresh` refresh v2 and unstamped blocks; customised blocks are left alone. An older program ignores the variable. Behaviour changes only with the new `[verify] pre_push = "committed"` setting. A library caller that builds `VerifyConfig` by literal must add `pre_push`.
+
 ### A saved verification says what it covered (0722)
 
 Additive output. `latest-verify.json`, the rows of `verify-history.json` and the stored plan in SQLite gain an optional `coverage` object. `review --json` gains it on verification items, and `ledger audit --json` gains `ciTrendCoverage` and `coverage` on `ciTrendNoChecks` items. The `review` text output gains a line that lists the saved runs of the current commit, and the `ledger audit` text trend names what each run covered. There is no migration. Exit codes, `ok`, `ciEvidence.status` and `schemaVersion` are unchanged. A row saved by an older version has no value and reads as not recorded. An older binary ignores the field and drops it from `verify-history.json` when it rewrites that file.

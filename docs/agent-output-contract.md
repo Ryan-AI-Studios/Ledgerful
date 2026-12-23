@@ -458,6 +458,8 @@ elapsed), aggregate “Running N step(s)…” progress `info!`, and Suggested A
 on green. Step-start `[i/n] Running:` still emits under verbose. `--json`
 never emits step-start / compact ok (pure schema + existing `durationMs`).
 
+With `[verify] pre_push = "committed"` the hook's run prints lines that begin `[Ledgerful]`, and a refusal there prints `Nothing was verified:` and exits 0 unless `gate.mode` is `enforce` (see `verify-performance.md`). This applies only when `LEDGERFUL_PRE_PUSH` is set, never with `--json`.
+
 ### Structured fail block (stdout, non-json fail)
 
 Printed **before** Suggested Actions and before the final miette error:

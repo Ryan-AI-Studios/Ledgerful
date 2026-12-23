@@ -26,6 +26,14 @@ pub enum VerifyMode {
     Explicit,
 }
 
+/// What the pre-push hook checks.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PrePushCheck {
+    Uncommitted,
+    Committed,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct VerifyConfig {
     /// The verification mode. Auto infers checks; Explicit uses only defined steps.
@@ -67,6 +75,9 @@ pub struct VerifyConfig {
     /// Does **not** gate interactive `ledgerful verify -c`.
     #[serde(default)]
     pub allow_shell_steps: bool,
+    /// What the pre-push hook checks. `None` means `uncommitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_push: Option<PrePushCheck>,
 }
 
 impl VerifyConfig {
@@ -83,6 +94,11 @@ impl VerifyConfig {
                 }
             }
         }
+    }
+
+    /// `pre_push = "committed"`: the hook checks the commits that are pushed.
+    pub fn checks_pushed_commits(&self) -> bool {
+        self.pre_push == Some(PrePushCheck::Committed)
     }
 
     /// Build the effective [`ProcessPolicy`] for verify/validator execution.
@@ -122,6 +138,7 @@ impl Default for VerifyConfig {
             denied_commands: Vec::new(),
             strict: None,
             allow_shell_steps: false,
+            pre_push: None,
         }
     }
 }
@@ -201,6 +218,19 @@ shell = true
         assert_eq!(config.strict, Some(false));
         assert!(config.allow_shell_steps);
         assert!(config.steps[0].shell);
+    }
+
+    #[test]
+    fn pre_push_is_off_unless_set_and_is_not_written_by_default() {
+        let config = VerifyConfig::default();
+        assert!(!config.checks_pushed_commits());
+        let written = toml::to_string(&config).unwrap();
+        assert!(!written.contains("pre_push"), "{written}");
+
+        let config: VerifyConfig = toml::from_str("pre_push = \"uncommitted\"").unwrap();
+        assert!(!config.checks_pushed_commits());
+        let config: VerifyConfig = toml::from_str("pre_push = \"committed\"").unwrap();
+        assert!(config.checks_pushed_commits());
     }
 
     #[test]

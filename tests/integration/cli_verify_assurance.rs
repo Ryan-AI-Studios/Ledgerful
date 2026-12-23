@@ -123,7 +123,7 @@ fn main() {
 /// Compile `source` and put the program into `bin_dir` as `name`, on Windows as
 /// `<name>.exe` and without an extension. A test that asks for the same source
 /// again gets the same program: compiling takes seconds on Windows.
-fn install_program(bin_dir: &Path, name: &str, source: &str) {
+pub(crate) fn install_program(bin_dir: &Path, name: &str, source: &str) {
     static COMPILED: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
     let mut compiled = COMPILED.lock().expect("compiled programs");
     let program: &[u8] = compiled.entry(source.to_string()).or_insert_with(|| {

@@ -20,7 +20,25 @@ Without it, `--scope fast` sees uncommitted and untracked changes only, so a bra
 - With `[[verify.steps]]` the configured steps run as before and the result says that the base was not used.
 - The output names the base and the merge base. `--json` adds `baseRef` and `baseCommit`.
 
-The pre-push hook and the GitHub Action do not pass `--base-ref`.
+The GitHub Action does not pass `--base-ref`. The pre-push hook checks uncommitted changes unless you set `pre_push` (below).
+
+### Checking what is pushed (`[verify] pre_push`)
+
+Work is normally committed before a push, so by default the pre-push check examines little or nothing. To make the hook check the commits that are pushed, set this in `.ledgerful/config.toml`:
+
+```toml
+[verify]
+pre_push = "committed"  # the default is "uncommitted"
+```
+
+This starts real test runs on a push. Hooks installed by an older version need `ledgerful doctor --apply-hook-refresh` once. The hook sets `LEDGERFUL_PRE_PUSH` to the remote name and the quick check reads Git's ref lines from standard input.
+
+- The base of a pushed branch is the commit the remote has, when this repository has it. For a new branch, or a remote commit that was never fetched, it is the default branch of the remote (`<remote>/HEAD`, else `main`, else `master`). Several branches get one run from their common base.
+- The run is then the same as `--base-ref <base>`: it covers the files on disk, including uncommitted changes, and the saved run names the base.
+- Deleted refs and tags are skipped. A pushed commit that is not the one checked out is not checked, and the output names it.
+- When nothing can be compared (no ref lines, for example because another hook read them, a line that cannot be understood, no default branch, only deletions or tags), the output says so and the check runs on uncommitted changes, as without the setting.
+- When the quick check cannot check the change, or the base cannot be compared, the output says that nothing was verified and names `ledgerful verify --scope full`. The push continues unless `gate.mode` is `enforce`. A check that runs and fails blocks the push in both modes.
+- With `[[verify.steps]]` the configured steps run as before.
 
 ### What `--scope fast` actually runs (when ScopedOk)
 
