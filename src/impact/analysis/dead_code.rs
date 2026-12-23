@@ -1812,11 +1812,20 @@ mod tests {
         let run = add("Eval.run", "run");
         let headline = add("headline", "headline");
         let format_line = add("format_line", "format_line");
+        // Known as a method only by its trait metadata.
+        let by_trait = add("dispatch", "dispatch");
+        conn.execute(
+            r#"UPDATE project_symbols SET metadata = '{"impl_trait":"Foo"}' WHERE id = ?1"#,
+            [by_trait],
+        )
+        .unwrap();
+        let below_trait = add("below_trait", "below_trait");
         let orphan = add("orphan", "orphan");
         let orphan_helper = add("orphan_helper", "orphan_helper");
         for (caller, callee) in [
             (run, headline),
             (headline, format_line),
+            (by_trait, below_trait),
             (orphan, orphan_helper),
         ] {
             conn.execute(
@@ -1832,22 +1841,25 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        conn.execute(
-            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, unresolved_callee, call_kind, resolution_status) VALUES (?1, ?2, 'run', 'METHOD_CALL', 'AMBIGUOUS')",
-            [entry, entry_file],
-        )
-        .unwrap();
+        for name in ["run", "dispatch"] {
+            conn.execute(
+                "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, unresolved_callee, call_kind, resolution_status) VALUES (?1, ?2, ?3, 'METHOD_CALL', 'AMBIGUOUS')",
+                rusqlite::params![entry, entry_file, name],
+            )
+            .unwrap();
+        }
         let config = default_config();
-        for full in [true, false] {
+        for precompute in ["all", "file", "none"] {
             let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
-            if full {
-                scorer.precompute().unwrap();
-            } else {
-                scorer.precompute_for_file(Path::new("src/lib.rs")).unwrap();
+            match precompute {
+                "all" => scorer.precompute().unwrap(),
+                "file" => scorer.precompute_for_file(Path::new("src/lib.rs")).unwrap(),
+                _ => {}
             }
             for (name, expected) in [
                 ("headline", None),
                 ("format_line", None),
+                ("below_trait", None),
                 ("orphan", Some(1.0)),
                 ("orphan_helper", Some(1.0)),
             ] {
@@ -1857,7 +1869,7 @@ mod tests {
                         .reachability_score(&symbol, Path::new("src/lib.rs"))
                         .unwrap(),
                     expected,
-                    "{name}, full {full}"
+                    "{name}, precompute {precompute}"
                 );
             }
         }
