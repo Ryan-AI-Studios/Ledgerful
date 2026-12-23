@@ -1,3 +1,4 @@
+use super::draft_pause::DraftPause;
 use super::helpers::{
     are_files_trivial, extract_trailers, is_trivial_commit, is_well_formed_conventional,
     load_skip_history, parse_category_from_message, risk_from_category, save_skip_history,
@@ -7,6 +8,7 @@ use super::record::{
 };
 use crate::ai::intent_drafter::{IntentDraft, draft_intent, draft_preflight};
 use crate::config::model::Config;
+use crate::local_model::client::DraftSkip;
 use crate::state::layout::Layout;
 use crate::ui::intent_tui::{IntentState, run_tui};
 use miette::{IntoDiagnostic, Result};
@@ -132,31 +134,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
         confidence = 1.0;
         conventional_bypass = true;
     } else {
-        // 0614 D3: draft only with a verified loopback model. Announce an
-        // attempt only when one is made; otherwise say why and fall back to
-        // the commit message.
-        let attempt = draft_preflight(&config.local_model).and_then(|()| {
-            tracing::info!(target: "cli_summary", "[Ledgerful] Drafting intent with the local model...");
-            let spinner = if is_terminal && !env_no_tui {
-                Some(crate::ui::spinner::Spinner::new(
-                    "Drafting intent with the local model...",
-                ))
-            } else {
-                None
-            };
-            let result = draft_intent(&config.local_model, repo_root);
-            if let Some(s) = spinner {
-                s.finish();
-            }
-            result
-        });
-        let draft = attempt.unwrap_or_else(|skip| {
-            tracing::info!(
-                target: "cli_summary",
-                "[Ledgerful] Local intent draft unavailable ({skip}); using the commit message."
-            );
-            IntentDraft::default()
-        });
+        let draft = drafted_intent(config, layout, repo_root, is_terminal && !env_no_tui);
 
         // Fill defaults from git if LLM returned empty
         drafted_what = if draft.what.is_empty() {
@@ -306,6 +284,53 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
     } else {
         Ok(IntentOutcome::Abort)
     }
+}
+
+/// 0614 D3: draft only with a verified loopback model. Announce an attempt only
+/// when one is made; otherwise say why and fall back to the commit message
+/// (an empty draft).
+fn drafted_intent(
+    config: &Config,
+    layout: &Layout,
+    repo_root: &Path,
+    show_spinner: bool,
+) -> IntentDraft {
+    let unavailable = |skip: DraftSkip| {
+        tracing::info!(
+            target: "cli_summary",
+            "[Ledgerful] Local intent draft unavailable ({skip}); using the commit message."
+        );
+        IntentDraft::default()
+    };
+    if let Err(skip) = draft_preflight(&config.local_model) {
+        return unavailable(skip);
+    }
+
+    // 0717: a model that keeps missing the budget is left alone for a while.
+    let pause_path = layout.state_subdir().join("draft_pause.json");
+    let mut pause = DraftPause::load(&pause_path, &config.local_model);
+    if let Some(until) = pause.paused_until(chrono::Utc::now()) {
+        tracing::info!(
+            target: "cli_summary",
+            "[Ledgerful] Local intent draft paused until {}: the model did not answer in time. Using the commit message.",
+            until.format("%Y-%m-%d %H:%M UTC")
+        );
+        return IntentDraft::default();
+    }
+
+    tracing::info!(target: "cli_summary", "[Ledgerful] Drafting intent with the local model...");
+    let spinner = show_spinner
+        .then(|| crate::ui::spinner::Spinner::new("Drafting intent with the local model..."));
+    let result = draft_intent(&config.local_model, repo_root);
+    if let Some(s) = spinner {
+        s.finish();
+    }
+    let before = pause.clone();
+    pause.record(&result, chrono::Utc::now());
+    if pause != before {
+        pause.save(&pause_path);
+    }
+    result.unwrap_or_else(unavailable)
 }
 
 pub(crate) fn should_rewrite_commit_editmsg(
