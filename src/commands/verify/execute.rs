@@ -369,11 +369,16 @@ fn execute_verify_inner(
     if let Some(reason) = impact_freshness
         .as_ref()
         .and_then(crate::state::reports::stale_reason_from_freshness)
-        .filter(|_| full_change == FullPlanChange::Saved)
     {
-        ctx.add_warning(format!(
-            "Verification predictions are based on data where the {reason} — plan ordering may not reflect the current working tree."
-        ));
+        match full_change {
+            FullPlanChange::Saved => ctx.add_warning(format!(
+                "Verification predictions are based on data where the {reason} — plan ordering may not reflect the current working tree."
+            )),
+            FullPlanChange::Clean => ctx.add_warning(format!(
+                "The {reason}. It was not used: nothing has changed in the working tree."
+            )),
+            FullPlanChange::Live | FullPlanChange::Unreadable => {}
+        }
     }
 
     // Health mode early exit — skip OutcomePredictor::predict and full plan building
