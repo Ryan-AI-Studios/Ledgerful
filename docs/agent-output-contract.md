@@ -2121,8 +2121,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   lines and trailing blanks count only inside a string. A symbol that is the
   same, also after a move, gets no reason and adds no risk weight.
 - Each file also gets at most one of these, with the weight of one public symbol:
-  `Code outside known symbols changed: {path}` when the lines outside all symbols
-  and what stands in front of them differ (imports, constants, macros, code); they
+  `Code outside known symbols changed: {path}` when the lines that belong to no
+  symbol and stand in front of none differ (imports, constants, macros, code); they
   are compared as a sorted list, so moving them is no change. Else, when no other
   reason names the file, `Private code changed: {path}` when a symbol that gets
   no reason of its own was edited, added or removed and the file has public
@@ -2150,7 +2150,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   inline comment that is added or removed where there was no space can read as a
   change.
 - `New environment variable dependency: {name}` means the previous version of a
-  changed file did not refer to it. Otherwise the reason is
+  changed file did not refer to it. That is judged for each file, so a variable
+  that is new in one changed file and old in another gives both lines. Otherwise the reason is
   `Undeclared environment variable in a changed file: {name}`, and on
   prospective runs `Undeclared environment variable: {name}`.
 

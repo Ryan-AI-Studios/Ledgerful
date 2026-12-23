@@ -69,7 +69,8 @@ annotations are read as source text and never evaluated.
 
 ## HEAD comparison
 
-Previous content is read with **gix** (`git::read_head_blob`) — not a
+Previous content is read with **gix** (`git::blob::read_blob_at`), from `HEAD`
+or on a `--base-ref` run from the merge base, not with a
 `Command::new("git")` subprocess. Failure modes (no HEAD, added file, deleted,
 rename via `old_path`, unparseable) degrade to **no delta**, never a false
 positive “signature changed”.
