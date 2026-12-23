@@ -761,10 +761,11 @@ mod tests {
         #[cfg(windows)]
         let cmd = {
             // No pause between the writes: `poll_size_stable` takes 400 ms
-            // without growth as stopped.
+            // without growth as stopped. The loop has an end, so that nothing
+            // writes forever if this process dies first.
             std::fs::write(
                 dir.path().join("heartbeat.cmd"),
-                "@echo off\r\n:beat\r\n>>heartbeat.txt echo x\r\ngoto beat\r\n",
+                "@for /L %%i in (1,1,100000) do @(>>heartbeat.txt echo x)\r\n",
             )
             .unwrap();
             // Relative names keep the temp path out of the nested quoting.
