@@ -51,10 +51,12 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
      `Name`, and the first step that finds a candidate decides:
      1. `method` in the module `path::Name`;
      2. `Name.method` in the module `path`;
-     3. `Name.method` anywhere in the index: one callable is `RESOLVED`, several
-        are `AMBIGUOUS`. `pub use` is not followed; this step finds a
-        re-exported type only because its name is unique, so it can pick a
-        same-named type that the import does not mean.
+     3. `Name.method` anywhere in the index: one callable is `RESOLVED`;
+        several callables, or two declared types with that name, are
+        `AMBIGUOUS`. `pub use` is not followed; this step finds a re-exported
+        type only because its name is unique, so it can still pick a type that
+        the import does not mean, for example when the import re-exports a
+        type of another package.
 
      A name that two `use` declarations of one file bind to different paths gets
      the first step only. `super` inside an inline module is read from the

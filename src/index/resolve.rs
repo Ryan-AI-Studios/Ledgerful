@@ -15,6 +15,10 @@ use std::collections::HashMap;
 /// Callable kinds accepted as call targets (locked kind-filter decision).
 pub const CALLABLE_KINDS: &[&str] = &["Function", "Method"];
 
+/// Kinds that declare a type. `Type` is left out: it also marks `impl` blocks
+/// and re-exports.
+const DECLARED_TYPE_KINDS: &[&str] = &["Struct", "Enum", "Trait", "Class", "Interface"];
+
 /// One indexed symbol that may be a resolution candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveCandidate {
@@ -372,9 +376,19 @@ fn resolve_through_use(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let matches = callable_only(qualified);
+    // Of two types with this name, the import may mean the one without the
+    // method (a derived `default` has no symbol).
+    let declared = input
+        .candidates_by_bare_name
+        .get(*name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|c| DECLARED_TYPE_KINDS.contains(&c.symbol_kind.as_str()))
+        .count();
     match matches.len() {
         0 => unresolved(original),
-        1 => resolved(matches[0]),
+        1 if declared < 2 => resolved(matches[0]),
         _ => ambiguous(original),
     }
 }
@@ -1342,6 +1356,40 @@ mod tests {
             "crate::shapes::Widget",
             &[("crate::a", "Widget"), ("crate::b", "Widget")],
         );
+        assert_eq!(r.status, ResolutionStatus::Ambiguous);
+        assert_eq!(r.callee_symbol_id, None);
+    }
+
+    #[test]
+    fn one_method_of_two_declared_types_is_ambiguous_behind_a_re_export() {
+        let run = |types: Vec<ResolveCandidate>| {
+            let mut all = vec![cand(1, 10, "default", "Widget.default", "Method")];
+            all.extend(types);
+            let (by_bare, by_qn) = maps(all);
+            let bindings = bindings_to_map(&[FileBinding {
+                bound_name: "Widget".to_string(),
+                source_path: "crate::shapes::Widget".to_string(),
+                binding_kind: "use".to_string(),
+                is_enumerable: true,
+                is_local: true,
+            }]);
+            let modules =
+                HashMap::from([(10, "crate::a".to_string()), (20, "crate::b".to_string())]);
+            run_with_ctx(
+                "Widget.default",
+                99,
+                &by_bare,
+                &by_qn,
+                Some("crate::caller"),
+                &bindings,
+                &modules,
+            )
+        };
+        let first = cand(2, 10, "Widget", "", "Struct");
+        // An `impl` block or a re-export is no second type.
+        let r = run(vec![first.clone(), cand(3, 20, "Widget", "", "Type")]);
+        assert_eq!(r.callee_symbol_id, Some(1));
+        let r = run(vec![first, cand(3, 20, "Widget", "", "Struct")]);
         assert_eq!(r.status, ResolutionStatus::Ambiguous);
         assert_eq!(r.callee_symbol_id, None);
     }
