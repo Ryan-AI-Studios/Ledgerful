@@ -561,24 +561,17 @@ fn extract_decorator_route(
 ) -> Option<PendingRoute> {
     let text = attr_text.to_lowercase();
     // `#[get("/x")]` or `#[actix_web::get("/x")]`; `#[trace]` is no route.
-    let (name, arguments) = text.split_once('(')?;
+    let (name, _) = text.split_once('(')?;
     let name = name.trim_start_matches(['#', '[', ' ']);
-    let name = name.rsplit("::").next().unwrap_or(name).trim();
-    if !arguments.contains('"') {
+    // `#[doc = "see http::get(url)"]` holds a call in a string.
+    if name.contains('"') {
         return None;
     }
+    let name = name.rsplit("::").next().unwrap_or(name).trim();
+    // The first string is the path; `data` or `guard` can follow.
+    let path = attr_text.split('"').nth(1)?.to_string();
     for &method in HTTP_METHODS {
         if name == method {
-            let path = if let Some(start) = attr_text.find('(') {
-                if let Some(end) = attr_text.rfind(')') {
-                    attr_text[start + 1..end].trim_matches('"').to_string()
-                } else {
-                    "/unknown".to_string()
-                }
-            } else {
-                "/".to_string()
-            };
-
             let name_node = fn_node.child_by_field_name("name")?;
             let handler = name_node
                 .utf8_text(content.as_bytes())
@@ -665,14 +658,20 @@ mod routes_unwrap_tests {
             async fn list_users() {}
 
             #[trace]
+            #[doc = "see reqwest::get(url)"]
             fn helper() {}
+
+            #[rocket::post(
+                "/items/<id>", data = "<item>"
+            )]
+            fn add_item() {}
         "#;
         let routes = extract_routes(source, &[]).expect("extract");
         let found: Vec<_> = routes
             .iter()
             .map(|r| (r.method.as_str(), r.path_pattern.as_str()))
             .collect();
-        assert_eq!(found, [("GET", "/users")]);
+        assert_eq!(found, [("GET", "/users"), ("POST", "/items/<id>")]);
         assert_eq!(routes[0].handler_name, "list_users");
     }
 
