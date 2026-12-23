@@ -160,7 +160,8 @@ fn execute_main_mode(
         auto_scip: args.auto_scip,
     };
     let conn = indexer.storage().get_connection();
-    let done = derived_steps::decide(conn, flags, program.as_deref()).ok();
+    let done =
+        derived_steps::decide(conn, layout.root.as_std_path(), flags, program.as_deref()).ok();
     let pending = match done {
         Some(_) => None,
         None => derived_steps::begin(conn, flags, program.as_deref())?,

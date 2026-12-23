@@ -101,7 +101,10 @@ pub(crate) fn current_program() -> Option<String> {
     if sha == "unknown" {
         return None;
     }
-    let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    // Legitimate: only tells builds apart; at worst the steps run once more.
+    // nosemgrep: rust.lang.security.current-exe.current-exe
+    let exe = std::env::current_exe().ok()?;
+    let meta = std::fs::metadata(exe).ok()?;
     let modified = meta
         .modified()
         .ok()?
@@ -118,13 +121,15 @@ pub(crate) fn current_program() -> Option<String> {
 /// The stored numbers when the steps can be skipped, else the reason to run.
 pub(crate) fn decide(
     conn: &Connection,
+    repo_path: &Path,
     flags: RunFlags,
     program: Option<&str>,
 ) -> Result<StepStats, String> {
     let answer = if !flags.may_skip() {
         Err("the options of this run ask for them".to_string())
     } else if let Some(program) = program {
-        check(conn, program).unwrap_or_else(|e| Err(format!("the index state cannot be read: {e}")))
+        check(conn, repo_path, program)
+            .unwrap_or_else(|e| Err(format!("the index state cannot be read: {e}")))
     } else {
         Err("this build cannot be identified".to_string())
     };
@@ -134,7 +139,7 @@ pub(crate) fn decide(
     answer
 }
 
-fn check(conn: &Connection, program: &str) -> Result<Result<StepStats, String>> {
+fn check(conn: &Connection, repo_path: &Path, program: &str) -> Result<Result<StepStats, String>> {
     let stored: Option<String> = conn
         .query_row(
             "SELECT value FROM index_metadata WHERE key = ?1",
@@ -162,6 +167,12 @@ fn check(conn: &Connection, program: &str) -> Result<Result<StepStats, String>> 
         if !derived_rows::is_current(conn, table)? {
             return Ok(Err(format!("{} is marked or not tracked", table.name())));
         }
+    }
+    // A file that kept its size and time was not indexed again.
+    if !files_match(conn, repo_path)? {
+        return Ok(Err(
+            "a source file differs from its indexed text".to_string()
+        ));
     }
     Ok(Ok(record.stats))
 }
@@ -213,7 +224,8 @@ fn store(
     pending: &Pending,
     stats: &StepStats,
 ) -> Result<bool> {
-    // Before the write lock: this reads every source file.
+    // A file edited and reverted during the run would leave its calls in the
+    // graph. Before the write lock: this reads every source file.
     if !files_match(conn, repo_path)? {
         return Ok(false);
     }
@@ -311,8 +323,7 @@ fn outputs(conn: &Connection) -> Result<Outputs> {
     })
 }
 
-/// Whether the files on disk still have the indexed text: a file edited and
-/// reverted during the run would leave its calls in the graph. One row per
+/// Whether the files on disk still have the indexed text. One row per
 /// normalized path, as in `incremental_index`.
 fn files_match(conn: &Connection, repo_path: &Path) -> Result<bool> {
     let mut by_path: HashMap<String, SourceRow> = HashMap::new();

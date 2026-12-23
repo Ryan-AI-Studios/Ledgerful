@@ -129,7 +129,7 @@ impl Fixture {
     }
 
     fn decide(&self) -> Result<StepStats, String> {
-        decide(self.conn(), flags(), Some(PROGRAM))
+        decide(self.conn(), self.repo.path(), flags(), Some(PROGRAM))
     }
 
     fn has_record(&self) -> bool {
@@ -191,7 +191,7 @@ fn each_option_that_asks_for_the_steps_makes_them_run() {
         },
     ];
     for case in cases {
-        let found = decide(fixture.conn(), case, Some(PROGRAM));
+        let found = decide(fixture.conn(), fixture.repo.path(), case, Some(PROGRAM));
         assert!(
             found.is_err_and(|reason| reason.contains("options")),
             "{case:?}"
@@ -202,7 +202,7 @@ fn each_option_that_asks_for_the_steps_makes_them_run() {
 #[test]
 fn an_unknown_program_stores_and_skips_nothing() {
     let fixture = Fixture::recorded();
-    let found = decide(fixture.conn(), flags(), None);
+    let found = decide(fixture.conn(), fixture.repo.path(), flags(), None);
     assert!(found.is_err_and(|reason| reason.contains("cannot be identified")));
     let pending = begin(fixture.conn(), flags(), None).expect("begin");
     assert!(pending.is_none());
@@ -212,7 +212,12 @@ fn an_unknown_program_stores_and_skips_nothing() {
 #[test]
 fn another_program_build_makes_the_steps_run() {
     let fixture = Fixture::recorded();
-    let found = decide(fixture.conn(), flags(), Some("1.0.0 abc 10 21"));
+    let found = decide(
+        fixture.conn(),
+        fixture.repo.path(),
+        flags(),
+        Some("1.0.0 abc 10 21"),
+    );
     assert!(found.is_err_and(|reason| reason.contains("inputs")));
 }
 
@@ -358,6 +363,15 @@ fn a_file_without_the_indexed_text_is_not_recorded() {
     fs::remove_file(fixture.repo.path().join("src/a.rs")).expect("remove");
     assert!(!fixture.record(), "unreadable file");
     assert!(!fixture.has_record());
+}
+
+#[test]
+fn a_file_changed_without_a_changed_row_makes_the_steps_run() {
+    let fixture = Fixture::recorded();
+    // Same size: with its old time the index does not see it.
+    fs::write(fixture.repo.path().join("src/a.rs"), "pub fn b() {}\n").expect("write");
+    let reason = fixture.decide().expect_err("skipped");
+    assert!(reason.contains("differs from its indexed text"), "{reason}");
 }
 
 #[test]
