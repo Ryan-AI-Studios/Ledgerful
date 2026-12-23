@@ -482,7 +482,7 @@ pub(super) fn handle_verify_plan(_params: Value) -> Value {
     let config = crate::config::load_config(&layout).unwrap_or_default();
     let rules = crate::policy::load::load_rules(&layout).unwrap_or_default();
 
-    let out = match run_ledgerful_tool(["scan", "--impact", "--json"]) {
+    let out = match run_ledgerful_tool(["scan", "--impact", "--json", "--no-save"]) {
         Ok(o) => o,
         Err(e) => return error_response(&e),
     };
