@@ -51,3 +51,34 @@ fn open_waits_for_a_short_lock() {
     CozoStorage::new_read_only(&path).expect("the store is free within the wait");
     release.join().expect("holder");
 }
+
+/// Another process that writes keeps writers out, but not a command that opens
+/// the store for writing and has nothing to create.
+#[test]
+fn a_writable_open_does_not_wait_for_a_writer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = store(dir.path());
+    let writer = rusqlite::Connection::open(&path).expect("second connection");
+    writer.execute_batch("BEGIN IMMEDIATE").expect("write lock");
+    let storage = CozoStorage::new(&path).expect("open beside a writer");
+    let relations = storage.get_relations().expect("read beside a writer");
+    assert!(relations.iter().any(|name| name == "node"), "{relations:?}");
+
+    let put =
+        "?[id, label, category, risk_score, metadata] <- [['a', 'a', 'File', 0.0, null]] :put node";
+    let start = Instant::now();
+    let error = match storage.run_script(put) {
+        Ok(_) => panic!("the other connection holds the write lock"),
+        Err(error) => format!("{error:?}"),
+    };
+    assert!(error.contains("locked"), "{error}");
+    assert!(
+        start.elapsed() >= Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
+    drop(writer);
+    storage
+        .run_script(put)
+        .expect("write after the lock is gone");
+}

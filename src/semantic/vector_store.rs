@@ -835,6 +835,31 @@ mod tests {
     }
 
     /// DoD-2: index_chunks rejects all-zero embeddings independently of the embedder.
+    /// 0741: the store waits five seconds for a lock; writing vectors must not
+    /// repeat that wait.
+    #[test]
+    fn index_chunks_in_a_locked_store_fails_after_one_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ledger.cozo");
+        let storage = CozoStorage::new(&path).expect("create the store");
+        let store = VectorStore::new_without_hnsw(&storage, 3).expect("store");
+        let write = || store.index_chunks(vec![test_chunk("a_fn")], vec![vec![1.0_f32, 0.0, 0.0]]);
+        let writer = rusqlite::Connection::open(&path).expect("second connection");
+        writer.execute_batch("BEGIN IMMEDIATE").expect("write lock");
+        let start = std::time::Instant::now();
+        let error = format!("{:?}", write().expect_err("the store is locked"));
+        // Four stacked waits would take 20 seconds.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(error.contains("locked"), "{error}");
+        drop(writer);
+        write().expect("write after the lock is gone");
+        assert_eq!(store.get_vector_count().expect("count"), 1);
+    }
+
     #[test]
     fn index_chunks_rejects_all_zero_embeddings() {
         let storage = CozoStorage::new_in_memory().expect("in-memory cozo");
