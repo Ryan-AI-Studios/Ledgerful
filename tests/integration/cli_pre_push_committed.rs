@@ -259,6 +259,10 @@ fn cli_pre_push_committed_checks_the_pushed_commits__slow() {
         "{output}"
     );
     assert!(output.contains(NOTHING_UNCOMMITTED), "{output}");
+    assert!(
+        output.contains("If something new was pushed, it was not checked, see above."),
+        "{output}"
+    );
     assert_eq!(fixture.pytest_runs(), 1, "{output}");
 
     // A second push: only what the remote does not have, here a document.
@@ -294,13 +298,19 @@ fn cli_pre_push_committed_checks_the_pushed_commits__slow() {
     );
     assert_eq!(fixture.pytest_runs(), 3, "{output}");
 
-    // A tag and a deletion push no work to check.
+    // A tag is named as not checked; a deletion pushes no work.
     fixture.git(&["tag", "v1"]);
-    for args in [["origin", "v1"], ["origin", ":fresh"]] {
+    for (args, tag) in [(["origin", "v1"], true), (["origin", ":fresh"], false)] {
         let output = fixture.push_ok(&args);
         assert!(output.contains(UNCOMMITTED_ONLY), "{args:?}: {output}");
         assert!(output.contains(NOTHING_UNCOMMITTED), "{args:?}: {output}");
         assert!(!output.contains("Compared with"), "{args:?}: {output}");
+        for text in [
+            "Not checked: refs/tags/v1 is a tag.",
+            "Not everything that is pushed was checked",
+        ] {
+            assert_eq!(output.contains(text), tag, "{args:?}: {output}");
+        }
     }
 
     // Another branch than the one checked out is named and not checked.

@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### A Rust or unplanned quick check with no step no longer reads as passed (0721)
 
-In quiet mode, `ledgerful verify --scope fast` on a Rust project, or a project without a planner, that planned no step ended with `Verification passed`. It now ends with a `No checks ran:` line, and the saved run carries `noChecks`, so `review`, `ledger audit` and the health and history endpoints do not count it as a pass. Exit codes, `ok`, `--json` output of the run and `schemaVersion` are unchanged.
+In quiet mode, `ledgerful verify --scope fast` on a Rust project with no readable root `Cargo.toml`, or a project without a planner, that planned no step ended with `Verification passed`. It now ends with a `No checks ran:` line, and the saved run carries `noChecks`, so `review`, `ledger audit` and the health and history endpoints do not count it as a pass, and `ledger status --global` reports `NO_CHECKS`. The policy rule `verification_must_pass` and the ledger detail run list still treat it as a pass. Exit codes, `ok`, `--json` output of the run and `schemaVersion` are unchanged.
 
 ### Pre-push hook template v3 (0721)
 

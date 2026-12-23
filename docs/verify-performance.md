@@ -35,10 +35,10 @@ This starts real test runs on a push. Hooks installed by an older version need `
 
 - The base of a pushed branch is the commit the remote has, when this repository has it. For a new branch, or a remote commit that was never fetched, it is the default branch of the remote (`<remote>/HEAD`, else `main`, else `master`). Several branches get one run from their common base.
 - The run is then the same as `--base-ref <base>`: it covers the files on disk, including uncommitted changes, and the saved run names the base.
-- Deleted refs and tags are skipped. A pushed commit that is not the one checked out is not checked, and the output names it.
+- Deleted refs are skipped. A tag is not checked, and the output names it, unless it points straight at the commit of a compared branch. A pushed commit that is not the one checked out is not checked, and the output names it.
 - When nothing can be compared (no ref lines, because nothing new is pushed or another hook read them, a line that cannot be understood, no default branch, only deletions or tags), the output says so and the check runs on uncommitted changes, as without the setting.
 - When the quick check cannot check the change, or the base cannot be compared, the output says that nothing was verified and names `ledgerful verify --scope full`. The push continues unless `gate.mode` is `enforce`. A check that runs and fails blocks the push in both modes.
-- A passing run that left a pushed branch out, or could not use the ref lines, ends with `[Ledgerful] Not everything that is pushed was checked, see above.` An empty list of ref lines, deletions and tags do not add the line.
+- A passing run that left a pushed branch out, or could not use the ref lines, ends with `[Ledgerful] Not everything that is pushed was checked, see above.` With no ref lines at all it ends with `[Ledgerful] If something new was pushed, it was not checked, see above.` Deletions add no line.
 - With `[[verify.steps]]` the configured steps run as before.
 
 ### What `--scope fast` actually runs (when ScopedOk)

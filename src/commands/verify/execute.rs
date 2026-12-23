@@ -1325,8 +1325,8 @@ fn execute_verify_inner(
 
     if report.overall_pass {
         // 0721: last, so that the result above does not read as the whole push.
-        if pushed_work.unchecked {
-            println!("{}", pre_push::UNCHECKED_LINE);
+        if let Some(line) = pushed_work.last_line {
+            println!("{line}");
         }
         Ok(())
     } else {

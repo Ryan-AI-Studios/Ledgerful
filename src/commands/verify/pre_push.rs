@@ -16,8 +16,10 @@ const FALLBACK: &str = "Running the check of uncommitted changes only.";
 const NO_REF_LINES: &str =
     "Git passed no ref lines: nothing new is pushed, or another hook has read them.";
 /// The last line of a passing run that left pushed work out.
-pub(super) const UNCHECKED_LINE: &str =
-    "[Ledgerful] Not everything that is pushed was checked, see above.";
+const UNCHECKED_LINE: &str = "[Ledgerful] Not everything that is pushed was checked, see above.";
+/// Without ref lines it is not known whether anything new was pushed.
+const MAYBE_UNCHECKED_LINE: &str =
+    "[Ledgerful] If something new was pushed, it was not checked, see above.";
 
 /// A commit to compare with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,8 +34,8 @@ pub(super) struct Base {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PushedWork {
     pub(super) bases: Vec<Base>,
-    /// Something pushed may not be part of the check.
-    pub(super) unchecked: bool,
+    /// What a passing run ends with when pushed work may not be checked.
+    pub(super) last_line: Option<&'static str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,17 +72,21 @@ pub(super) fn bases_for_push(repo_root: &Path, remote: &str) -> PushedWork {
     pushed_work(read)
 }
 
-/// No ref lines at all can mean that nothing new is pushed, so that alone does
-/// not count as unchecked.
+/// No ref lines can mean that nothing new is pushed or that another hook read
+/// them, so that case has its own wording.
 fn pushed_work(read: Result<Choice, &'static str>) -> PushedWork {
     match read {
         Ok(choice) => PushedWork {
-            unchecked: !choice.notes.is_empty(),
+            last_line: (!choice.notes.is_empty()).then_some(UNCHECKED_LINE),
             bases: choice.bases,
         },
         Err(why) => PushedWork {
             bases: Vec::new(),
-            unchecked: why != NO_REF_LINES,
+            last_line: Some(if why == NO_REF_LINES {
+                MAYBE_UNCHECKED_LINE
+            } else {
+                UNCHECKED_LINE
+            }),
         },
     }
 }
@@ -222,9 +228,14 @@ fn choose(
     default_branch: Option<&Base>,
 ) -> Choice {
     let mut choice = Choice::default();
+    let mut tags = Vec::new();
     for line in lines {
-        // A deletion pushes no work, and tags are not checked.
-        if is_zero(line.local_oid) || line.remote_ref.starts_with("refs/tags/") {
+        // A deletion pushes no work.
+        if is_zero(line.local_oid) {
+            continue;
+        }
+        if line.remote_ref.starts_with("refs/tags/") {
+            tags.push(line);
             continue;
         }
         if line.local_oid != head {
@@ -251,6 +262,16 @@ fn choose(
         };
         if !choice.bases.contains(&base) {
             choice.bases.push(base);
+        }
+    }
+    // A tag is covered only when it names the commit of a compared branch. An
+    // annotated tag has its own object name, so it is always named.
+    let compared = !choice.bases.is_empty();
+    for tag in tags {
+        if !(compared && tag.local_oid == head) {
+            choice
+                .notes
+                .push(format!("Not checked: {} is a tag.", tag.remote_ref));
         }
     }
     choice
@@ -332,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn deletions_and_tags_are_skipped_and_another_commit_is_named() {
+    fn deletions_are_skipped_and_a_tag_and_another_commit_are_named() {
         let input = format!(
             "(delete) {ZERO} refs/heads/gone {OLD}\n\
              refs/tags/v1 {HEAD} refs/tags/v1 {ZERO}\n\
@@ -340,11 +361,27 @@ mod tests {
         );
         let choice = chosen(&input, Some(&main_branch()));
         assert!(choice.bases.is_empty());
-        assert_eq!(choice.notes.len(), 1, "{:?}", choice.notes);
+        assert_eq!(choice.notes.len(), 2, "{:?}", choice.notes);
         assert!(
             choice.notes[0].contains("refs/heads/other"),
             "{:?}",
             choice.notes
+        );
+        assert_eq!(choice.notes[1], "Not checked: refs/tags/v1 is a tag.");
+
+        // Covered by a compared branch, whatever the order of the lines.
+        let covered = format!(
+            "refs/tags/v1 {HEAD} refs/tags/v1 {ZERO}\n\
+             refs/heads/a {HEAD} refs/heads/a {OLD}\n"
+        );
+        assert!(chosen(&covered, None).notes.is_empty());
+        let elsewhere = format!(
+            "refs/heads/a {HEAD} refs/heads/a {OLD}\n\
+             refs/tags/v2 {OTHER} refs/tags/v2 {ZERO}\n"
+        );
+        assert_eq!(
+            chosen(&elsewhere, None).notes,
+            ["Not checked: refs/tags/v2 is a tag."]
         );
     }
 
@@ -367,14 +404,16 @@ mod tests {
                 notes: notes.iter().map(|note| note.to_string()).collect(),
             })
         };
-        assert!(!pushed_work(choice(&[])).unchecked);
+        assert_eq!(pushed_work(choice(&[])).last_line, None);
         // One branch compared and another not.
         let mixed = pushed_work(choice(&["Not checked: refs/heads/b"]));
-        assert!(mixed.unchecked);
+        assert_eq!(mixed.last_line, Some(UNCHECKED_LINE));
         assert_eq!(mixed.bases, [main_branch()]);
-        // Deletions and tags only: no base and no note.
-        assert!(!pushed_work(Ok(Choice::default())).unchecked);
-        assert!(pushed_work(Err("A ref line from Git could not be understood.")).unchecked);
-        assert!(!pushed_work(parse("").map(|_| Choice::default())).unchecked);
+        // Deletions only: no base and no note.
+        assert_eq!(pushed_work(Ok(Choice::default())).last_line, None);
+        let bad = pushed_work(Err("A ref line from Git could not be understood."));
+        assert_eq!(bad.last_line, Some(UNCHECKED_LINE));
+        let empty = pushed_work(parse("").map(|_| Choice::default()));
+        assert_eq!(empty.last_line, Some(MAYBE_UNCHECKED_LINE));
     }
 }
