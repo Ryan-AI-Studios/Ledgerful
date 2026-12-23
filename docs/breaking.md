@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### The full check takes path rules from the work tree (0734)
 
-`ledgerful verify --scope full` took the changed files for `[[overrides]]` in `rules.toml` from the saved impact report only. It now reads them from the work tree, as the quick check does, so it can plan other commands than before, including with no saved report. A saved report of the same change (same files, same `HEAD`) is still used with its predictions. Otherwise predictions are computed from the live change, which holds no symbols. A clean tree plans as before.
+`ledgerful verify --scope full` took the changed files for `[[overrides]]` in `rules.toml` from the saved impact report only. It now reads them from the work tree, as the quick check does, so it can plan other commands than before, including with no saved report. A saved report of the same change (same files, same `HEAD`) is still used with its predictions. Otherwise predictions are computed from the live change, which holds no symbols. A clean tree plans as before, from the saved report if there is one. `verify --health` looks for the programs of the path rules that match the change in the work tree; it reads no saved report and does not say when the change cannot be read.
 
 When the changed files cannot be listed (for example outside a Git repository) and `rules.toml` has `[[overrides]]`, no path rule of an old report is applied. The plan says so in `fallbackReason`, so `selectionEvidence.basis` reads `fallback-full`. The same applies to the `--scope fast --allow-full-fallback` plan in that case.
 
