@@ -40,6 +40,7 @@ pub(super) struct IntentArgs<'a> {
     pub staged_files: &'a [String],
     pub raw_commit_msg: &'a str,
     pub snapshot_id: Option<i64>,
+    pub merge_parents: Option<&'a [String]>,
 }
 
 pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
@@ -52,6 +53,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
         staged_files,
         raw_commit_msg,
         snapshot_id,
+        merge_parents,
     } = args;
 
     // 4. Check adaptive bypass
@@ -76,6 +78,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
                     raw_commit_msg,
                     why: "Adaptive trivial bypass under enforce (acknowledged non-coverage)",
                     snapshot_id,
+                    merge_parents,
                 })?;
                 return Ok(IntentOutcome::Done);
             }
@@ -166,13 +169,21 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
     }
 
     // 6. Check if we can commit silently (confidence >= 0.85)
-    let tui_allowed = config.intent.tui_enabled && is_terminal && !env_no_tui;
+    //    A merge that Git commits itself asks nothing: leaving the prompt would
+    //    stop the merge.
+    let tui_allowed =
+        config.intent.tui_enabled && is_terminal && !env_no_tui && merge_parents.is_none();
 
     if confidence >= 0.85 || !tui_allowed {
         if confidence >= 0.85 {
             tracing::info!(target: "cli_summary", "[Ledgerful] High-confidence intent drafted silently.");
         } else {
-            tracing::info!(target: "cli_summary", "[Ledgerful] Non-interactive shell detected; committing silently.");
+            let why = if merge_parents.is_some() {
+                "Automatic merge"
+            } else {
+                "Non-interactive shell detected"
+            };
+            tracing::info!(target: "cli_summary", "[Ledgerful] {why}; committing silently.");
         }
 
         // Update commit message file if LLM refined it.
@@ -205,6 +216,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
             related: drafted_related,
             raw_commit_msg: &final_commit_msg,
             snapshot_id,
+            merge_parents,
             skipped: false,
         })?;
 
@@ -244,6 +256,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
                     raw_commit_msg,
                     why: "TUI Skip under enforce (acknowledged non-coverage / non-material)",
                     snapshot_id,
+                    merge_parents,
                 })?;
                 return Ok(IntentOutcome::Done);
             }
@@ -277,6 +290,7 @@ pub(super) fn capture_intent(args: IntentArgs<'_>) -> Result<IntentOutcome> {
             related: final_state.related.clone(),
             raw_commit_msg: &updated_msg,
             snapshot_id,
+            merge_parents,
             skipped: false,
         })?;
 

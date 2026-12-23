@@ -715,6 +715,7 @@ mod tests {
             observed: None,
             promote_failed: None,
             promote_error: None,
+            merge_parents: None,
         };
         let sidecar_path = root
             .join(".ledgerful")
