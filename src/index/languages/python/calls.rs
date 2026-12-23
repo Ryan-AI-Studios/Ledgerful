@@ -60,6 +60,7 @@ fn collect_py_call_edges(
                             resolution_status,
                             confidence,
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -81,6 +82,7 @@ fn collect_py_call_edges(
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::MethodCall.default_confidence(),
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -101,6 +103,7 @@ fn collect_py_call_edges(
                             resolution_status: ResolutionStatus::Unresolved,
                             confidence: CallKind::Dynamic.default_confidence(),
                             evidence,
+                            self_type: None,
                         });
                     }
                 }
@@ -246,6 +249,8 @@ def caller():
             caller_module_path: None,
             caller_bindings: &bindings,
             module_path_by_file: &modules,
+            rust_method_call: None,
+            rust_files: &std::collections::HashSet::new(),
         });
         assert_eq!(r.status, ResolutionStatus::Unresolved);
         assert_eq!(r.callee_symbol_id, None);

@@ -1287,6 +1287,7 @@ mod tests {
                 resolution_status: ResolutionStatus::Resolved,
                 confidence: 1.0,
                 evidence: "test".to_string(),
+                self_type: None,
             }],
         };
 
@@ -1333,6 +1334,7 @@ mod tests {
                     resolution_status: ResolutionStatus::Resolved,
                     confidence: 1.0,
                     evidence: "test".to_string(),
+                    self_type: None,
                 },
                 CallEdge {
                     caller_name: "create_user".to_string(),
@@ -1343,6 +1345,7 @@ mod tests {
                     resolution_status: ResolutionStatus::Resolved,
                     confidence: 1.0,
                     evidence: "test".to_string(),
+                    self_type: None,
                 },
             ],
         };
@@ -1390,6 +1393,7 @@ mod tests {
                     resolution_status: ResolutionStatus::Resolved,
                     confidence: 1.0,
                     evidence: "test".to_string(),
+                    self_type: None,
                 },
                 CallEdge {
                     caller_name: "serve".to_string(),
@@ -1400,6 +1404,7 @@ mod tests {
                     resolution_status: ResolutionStatus::Resolved,
                     confidence: 1.0,
                     evidence: "test".to_string(),
+                    self_type: None,
                 },
             ],
         };

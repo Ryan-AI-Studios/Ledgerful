@@ -127,6 +127,7 @@ impl CoverageProvider {
                     resolution_status: ResolutionStatus::Resolved,
                     confidence: 1.0,
                     evidence: "".to_string(),
+                    self_type: None,
                 })
             })
             .into_diagnostic()?
