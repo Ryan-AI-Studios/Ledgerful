@@ -174,7 +174,8 @@ fn unresolved(original: &str) -> ResolveResult {
 /// 2. **Module/import arm (0092)** — ahead of QN: resolve `crate`/`self`/`super`
 ///    rooted paths and first-segment-local callees only when an enumerable
 ///    binding proves locality (`use` or `mod`). Wildcards prove nothing.
-///    Name-only matching without a binding does **not** resolve (DoD-4).
+///    Name-only matching without a binding does **not** resolve (DoD-4). For a
+///    local Rust `use`, see `resolve_through_use` (0731).
 /// 3. If the name contains `.` or is an exact QN key: try qualified exact match
 ///    among callable kinds. 1 → Resolved, >1 → Ambiguous, 0 → **Unresolved**
 ///    when multi-segment (no bare-segment fallthrough — DoD-9 / codex P1-1).
@@ -321,13 +322,61 @@ fn resolve_via_module_bindings(
         return Some(resolve_in_module(input, original, &base, &remaining));
     }
 
-    // Local `use` — source_path is the imported path (e.g. crate::util::fs).
+    // `use` is written for Rust only; the other languages keep the lookup below.
+    if binding.binding_kind == "use" {
+        let source = &binding.source_path;
+        return Some(resolve_through_use(input, original, source, &remaining));
+    }
+
+    // Local import — source_path is the imported path (e.g. crate::util::fs).
     // Calling `fs::write` means module source_path + write.
     let source = binding.source_path.replace('.', "::");
     // If the use binds a single item that is itself the function, multi-seg
     // calls still treat source as module prefix.
     let base = source;
     Some(resolve_in_module(input, original, &base, &remaining))
+}
+
+/// A local `use path::Name` may name a module or a type, and `path` may only
+/// re-export the type. `Name.method` is looked up in the module `path::Name`,
+/// then as a type of the module `path`, then by the qualified name alone. The
+/// first step that finds a candidate decides.
+fn resolve_through_use(
+    input: &ResolveInput<'_>,
+    original: &str,
+    source_path: &str,
+    remaining: &[String],
+) -> ResolveResult {
+    let mut path: Vec<&str> = source_path.split("::").collect();
+    // `use path::{self}` binds the last segment of `path`.
+    if path.len() > 1 && path.last() == Some(&"self") {
+        path.pop();
+    }
+
+    // Also reads `self::` and `super::` from the module of the calling file.
+    if let Some((base, mut lookup)) = expand_rooted_callee(&path, input.caller_module_path) {
+        lookup.extend_from_slice(remaining);
+        let found = resolve_in_module(input, original, &base, &lookup);
+        if found.status != ResolutionStatus::Unresolved {
+            return found;
+        }
+    }
+
+    // A re-export hides the declaring module, so only the type's name is left.
+    let (Some(name), [method]) = (path.last(), remaining) else {
+        return unresolved(original);
+    };
+    let qualified = input
+        .candidates_by_qualified
+        .get(&format!("{name}.{method}"))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let matches = callable_only(qualified);
+    match matches.len() {
+        0 => unresolved(original),
+        1 => resolved(matches[0]),
+        _ => ambiguous(original),
+    }
 }
 
 fn resolve_in_caller_file(input: &ResolveInput<'_>, original: &str, bare: &str) -> ResolveResult {
@@ -399,6 +448,7 @@ fn resolve_in_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::bindings::{FileBinding, bindings_to_map, rust_use_is_local};
 
     fn cand(id: i64, file_id: i64, name: &str, qn: &str, kind: &str) -> ResolveCandidate {
         ResolveCandidate {
@@ -1216,5 +1266,189 @@ mod tests {
             let b = run_with_ctx(callee, file, &by_bare, &by_qn, mp, binds, &modules);
             assert_eq!(a, b, "full vs incremental diverge for {callee}");
         }
+    }
+
+    // --- 0731: calls through an imported type ---
+
+    /// `Type.method` called from `crate::caller::here`, where `bound` is bound
+    /// by a `use` of `source`. `types` are (module, type) pairs that declare
+    /// `run`; the ids are their positions, starting at 1.
+    fn run_imported(
+        callee: &str,
+        bound: &str,
+        source: &str,
+        types: &[(&str, &str)],
+    ) -> ResolveResult {
+        let mut candidates = Vec::new();
+        let mut modules = HashMap::new();
+        for (id, (module, type_name)) in (1i64..).zip(types) {
+            candidates.push(cand(
+                id,
+                id * 10,
+                "run",
+                &format!("{type_name}.run"),
+                "Method",
+            ));
+            modules.insert(id * 10, module.to_string());
+        }
+        let (by_bare, by_qn) = maps(candidates);
+        let bindings = bindings_to_map(&[FileBinding {
+            bound_name: bound.to_string(),
+            source_path: source.to_string(),
+            binding_kind: "use".to_string(),
+            is_enumerable: true,
+            is_local: rust_use_is_local(source),
+        }]);
+        run_with_ctx(
+            callee,
+            99,
+            &by_bare,
+            &by_qn,
+            Some("crate::caller::here"),
+            &bindings,
+            &modules,
+        )
+    }
+
+    #[test]
+    fn imported_type_resolves_in_its_module() {
+        let r = run_imported(
+            "Widget::run",
+            "Widget",
+            "crate::a::Widget",
+            &[("crate::b", "Widget"), ("crate::a", "Widget")],
+        );
+        assert_eq!(r.status, ResolutionStatus::Resolved);
+        assert_eq!(r.callee_symbol_id, Some(2));
+    }
+
+    #[test]
+    fn imported_type_resolves_through_a_re_export() {
+        let r = run_imported(
+            "Widget::run",
+            "Widget",
+            "crate::shapes::Widget",
+            &[("crate::shapes::widget", "Widget")],
+        );
+        assert_eq!(r.status, ResolutionStatus::Resolved);
+        assert_eq!(r.callee_symbol_id, Some(1));
+    }
+
+    #[test]
+    fn two_types_behind_a_re_export_are_ambiguous() {
+        let r = run_imported(
+            "Widget::run",
+            "Widget",
+            "crate::shapes::Widget",
+            &[("crate::a", "Widget"), ("crate::b", "Widget")],
+        );
+        assert_eq!(r.status, ResolutionStatus::Ambiguous);
+        assert_eq!(r.callee_symbol_id, None);
+    }
+
+    #[test]
+    fn imported_type_path_reads_super_and_self() {
+        for (source, module) in [
+            ("super::contained::Widget", "crate::caller::contained"),
+            ("self::inner::Widget", "crate::caller::here::inner"),
+        ] {
+            let r = run_imported(
+                "Widget::run",
+                "Widget",
+                source,
+                &[("crate::other", "Widget"), (module, "Widget")],
+            );
+            assert_eq!(r.status, ResolutionStatus::Resolved, "{source}");
+            assert_eq!(r.callee_symbol_id, Some(2), "{source}");
+        }
+    }
+
+    #[test]
+    fn alias_looks_up_the_imported_name() {
+        let r = run_imported(
+            "Gadget::run",
+            "Gadget",
+            "crate::a::Widget",
+            &[("crate::a", "Widget"), ("crate::b", "Gadget")],
+        );
+        assert_eq!(r.status, ResolutionStatus::Resolved);
+        assert_eq!(r.callee_symbol_id, Some(1));
+    }
+
+    #[test]
+    fn external_import_never_binds_to_a_local_type() {
+        let r = run_imported(
+            "File::run",
+            "File",
+            "std::fs::File",
+            &[("crate::a", "File")],
+        );
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+        assert_eq!(r.callee_symbol_id, None);
+    }
+
+    #[test]
+    fn unknown_method_of_an_imported_type_is_unresolved() {
+        let r = run_imported(
+            "Widget::stop",
+            "Widget",
+            "crate::a::Widget",
+            &[("crate::a", "Widget")],
+        );
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+        assert_eq!(r.unresolved_callee.as_deref(), Some("Widget::stop"));
+    }
+
+    #[test]
+    fn imported_module_still_resolves_its_free_function() {
+        let (by_bare, by_qn) = maps(vec![cand(1, 20, "write", "write", "Function")]);
+        let modules = HashMap::from([(20, "crate::util::fs".to_string())]);
+        // A grouped `{self}` import stores the path with `::self`.
+        for source in ["crate::util::fs", "crate::util::fs::self"] {
+            let bindings = bindings_to_map(&[FileBinding {
+                bound_name: "fs".to_string(),
+                source_path: source.to_string(),
+                binding_kind: "use".to_string(),
+                is_enumerable: true,
+                is_local: true,
+            }]);
+            let r = run_with_ctx(
+                "fs::write",
+                10,
+                &by_bare,
+                &by_qn,
+                Some("crate::main"),
+                &bindings,
+                &modules,
+            );
+            assert_eq!(r.callee_symbol_id, Some(1), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_name_imported_from_two_places_does_not_widen_the_lookup() {
+        let (by_bare, by_qn) = maps(vec![cand(1, 20, "open", "File.open", "Method")]);
+        let modules = HashMap::from([(20, "crate::io::real".to_string())]);
+        // Different scopes of one file; the bindings do not say which is which.
+        let bindings =
+            bindings_to_map(
+                &["std::fs::File", "crate::mock::File"].map(|source| FileBinding {
+                    bound_name: "File".to_string(),
+                    source_path: source.to_string(),
+                    binding_kind: "use".to_string(),
+                    is_enumerable: true,
+                    is_local: rust_use_is_local(source),
+                }),
+            );
+        let r = run_with_ctx(
+            "File::open",
+            10,
+            &by_bare,
+            &by_qn,
+            Some("crate::main"),
+            &bindings,
+            &modules,
+        );
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
     }
 }

@@ -45,6 +45,21 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
      (`use foo::*`) are stored as non-enumerable and never prove locality.
    - Name-only matching of a path segment against a global module-name set
      (without a binding) is forbidden.
+   - **Rust `use path::Name` of a local path (0731)**, also with `as Alias`. A
+     leading `self` or `super` is read from the module of the calling file.
+     `Alias::method` is then looked up in this order, always with the imported
+     `Name`, and the first step that finds a candidate decides:
+     1. `method` in the module `path::Name`;
+     2. `Name.method` in the module `path`;
+     3. `Name.method` anywhere in the index: one callable is `RESOLVED`, several
+        are `AMBIGUOUS`. `pub use` is not followed; this step finds a
+        re-exported type only because its name is unique, so it can pick a
+        same-named type that the import does not mean.
+
+     A name that two `use` declarations of one file bind to different paths gets
+     the first step only. `super` inside an inline module is read from the
+     file's module. An import of the package by its own name
+     (`my_crate::Type`) counts as external and stays `UNRESOLVED`.
 3. **Qualified match** (when the name contains `.` or is an exact QN key): among callable kinds only.
    - 1 match → `RESOLVED`
    - \>1 → `AMBIGUOUS`
@@ -299,7 +314,7 @@ counts-only by design** (token budget). Full edges:
 
 The following remain out of reach of a name+path heuristic:
 
-- Re-exports (`pub use`)
+- Re-exports (`pub use`) are not followed (see the imported-type lookup above)
 - Glob imports (`use foo::*`, `from x import *`) — recorded non-enumerable; never prove locality
 - Conditional compilation (`#[cfg(...)]`)
 - Macro-generated symbols

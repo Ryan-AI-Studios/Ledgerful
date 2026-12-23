@@ -949,6 +949,92 @@ fn main() {
     );
 }
 
+/// 0731: a call through an imported (re-exported) type gives the same edge
+/// after a commit of the caller, after `watch` indexes it and after a full index.
+#[test]
+fn imported_type_call_has_the_same_edge_on_every_index_path() {
+    use crate::config::model::Config;
+    use crate::index::incremental::IncrementalSyncEngine;
+    use crate::index::orchestrator::ProjectIndexer;
+    use crate::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
+    use camino::Utf8PathBuf;
+    use std::fs;
+
+    fn dump(indexer: &ProjectIndexer) -> Vec<(String, Option<String>, String)> {
+        let mut stmt = indexer
+            .storage()
+            .get_connection()
+            .prepare(
+                "SELECT caller.qualified_name, callee.qualified_name, se.resolution_status \
+                 FROM structural_edges se \
+                 JOIN project_symbols caller ON se.caller_symbol_id = caller.id \
+                 LEFT JOIN project_symbols callee ON se.callee_symbol_id = callee.id \
+                 ORDER BY 1, 2, 3",
+            )
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    let repo = tempfile::tempdir().expect("repo");
+    let state = tempfile::tempdir().expect("state");
+    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
+    fs::create_dir_all(repo.path().join("src/shapes")).unwrap();
+    for (path, content) in [
+        ("src/lib.rs", "mod caller;\nmod shapes;\n"),
+        (
+            "src/shapes/mod.rs",
+            "mod widget;\npub use widget::Widget;\n",
+        ),
+        (
+            "src/shapes/widget.rs",
+            "pub struct Widget;\nimpl Widget {\n    pub fn build() {}\n}\n",
+        ),
+        (
+            "src/caller.rs",
+            "use crate::shapes::Widget;\npub fn make() {\n    Widget::build();\n}\n",
+        ),
+    ] {
+        fs::write(repo.path().join(path), content).unwrap();
+    }
+    let storage = StorageManager::init(&state.path().join("ledger.db")).expect("storage");
+    let mut indexer = ProjectIndexer::new(storage, root.clone(), Config::default());
+    indexer.full_index().expect("full index");
+    indexer.build_call_graph().expect("build");
+
+    fs::write(
+        repo.path().join("src/caller.rs"),
+        "use crate::shapes::Widget;\npub fn make() {\n    let _edited = 1;\n    Widget::build();\n}\n",
+    )
+    .unwrap();
+    indexer.incremental_index().expect("incremental index");
+    indexer.build_call_graph().expect("build after the commit");
+    let after_commit = dump(&indexer);
+    assert!(
+        after_commit.contains(&(
+            "make".to_string(),
+            Some("Widget.build".to_string()),
+            "RESOLVED".to_string()
+        )),
+        "{after_commit:?}"
+    );
+
+    indexer.full_index().expect("second full index");
+    indexer.build_call_graph().expect("second build");
+    assert_eq!(dump(&indexer), after_commit);
+
+    let mut engine = IncrementalSyncEngine::new(indexer, root.clone());
+    engine
+        .process_batch(&WatchBatch::new(vec![WatchEvent {
+            path: root.join("src/caller.rs"),
+            kind: WatchEventKind::Modify,
+        }]))
+        .expect("watch");
+    assert_eq!(dump(&engine.indexer), after_commit);
+}
+
 /// 0189 B2: native wipe must keep SCIP evidence rows.
 #[test]
 fn build_wipes_native_edges_and_keeps_scip() {

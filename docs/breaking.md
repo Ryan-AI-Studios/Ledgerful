@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Calls through an imported Rust type are resolved (0731)
+
+A call such as `Type::method()` on a type imported with a local `use` was stored as `UNRESOLVED`. It is now `RESOLVED` or `AMBIGUOUS` when the index holds matching methods, so callers, affected flows, coupling, centrality and dead-code results can change. A call graph built by an older release reads as `incomplete` until it is built again: run `ledgerful index --incremental`; the post-commit hook also does so when the build fits its time budget. Until then `dead-code --prune` is refused. No migration and no `schemaVersion` change.
+
 ### Settings, data models, error handling and routes stay in the index after a commit (0724)
 
 The commit hook, `--auto-index`, the repair of the quick check and `watch` deleted the environment variable references, data models and logging, error handling and telemetry patterns of each file they indexed again. They are now written again. `riskLevel` and `riskReasons` after a commit include them, so a level that read `low` can now read `medium` or higher. API routes are written again too, also the handler of a route whose file did not change. A run that indexes more than 100 files or 2 MiB of files again (deleted files do not count) writes none of these rows and says that they can be missing; run `ledgerful index --incremental` after such a commit.
