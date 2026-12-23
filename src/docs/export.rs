@@ -185,17 +185,25 @@ fn from_product_code(edges: &Edges) -> impl Iterator<Item = (&(String, String), 
     edges.iter().filter(|((from, _), _)| !is_test_path(from))
 }
 
+/// `text` in a table cell, so that Markdown shows it as it is. A `_` between
+/// two letters or digits means nothing there and stays readable; the ones of
+/// `__init__` would turn into bold text.
 fn cell(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut before = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let in_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
         match c {
             '\n' | '\r' => escaped.push(' '),
-            '|' | '`' | '\\' | '<' => {
+            '_' if in_word(before) && in_word(chars.peek().copied()) => escaped.push(c),
+            '|' | '`' | '\\' | '<' | '_' | '*' | '~' | '[' | '&' => {
                 escaped.push('\\');
                 escaped.push(c);
             }
             _ => escaped.push(c),
         }
+        before = Some(c);
     }
     escaped
 }

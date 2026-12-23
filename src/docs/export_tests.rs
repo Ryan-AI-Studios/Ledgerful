@@ -178,6 +178,13 @@ fn a_job_waits_only_for_a_job_of_its_own_workflow() {
 #[test]
 fn cells_and_labels_are_escaped() {
     assert_eq!(cell("a|b`c\nd<e>"), "a\\|b\\`c d\\<e>");
+    assert_eq!(cell("src/snake_case_name.rs"), "src/snake_case_name.rs");
+    assert_eq!(cell("pkg/__init__.py"), "pkg/\\_\\_init\\_\\_.py");
+    assert_eq!(cell("_private"), "\\_private");
+    assert_eq!(
+        cell("app/[slug](x)/*~&amp;"),
+        "app/\\[slug](x)/\\*\\~\\&amp;"
+    );
     assert_eq!(label("a\"#`b\n"), "a#quot;#35;#96;b ");
 }
 

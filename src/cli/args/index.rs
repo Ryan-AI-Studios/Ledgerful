@@ -32,7 +32,7 @@ pub struct IndexArgs {
     pub export_docs: bool,
     /// With --export-docs, write only these documents (comma-separated):
     /// module_map, module_summary, dependency_graph, symbol_index, ci_pipeline_map
-    #[arg(long)]
+    #[arg(long, requires = "export_docs")]
     pub doc_type: Option<String>,
     /// Check index freshness
     #[arg(long)]
