@@ -131,7 +131,7 @@ ledgerful scan --pr main...HEAD --format text
 
 | Field | Type | Description |
 |---|---|---|
-| `status` | string | `available` \| `empty_map` \| `missing_table` \| `no_change_seeds` \| `unavailable`. Never bare `"empty"`. |
+| `status` | string | `available` \| `empty_map` \| `missing_table` \| `no_change_seeds` \| `unavailable` \| `incomplete` (route rows can be missing; run `ledgerful index --incremental`). Never bare `"empty"`. |
 | `flowCount` / `flowTotal` | integer | Matched routes after / before the library cap (**20**). |
 | `flowCapped` | boolean | `true` when `flows` list was truncated. |
 | `flows` | array | Capped entries: `method`, `pathPattern`, optional `handlerSymbolName` / `handlerFile`, `framework`, `matchKind`, optional `routeConfidence` / `confidenceClass` / `evidence`. |

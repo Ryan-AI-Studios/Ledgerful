@@ -187,8 +187,13 @@ pub fn execute_config_diff(json: bool, show_internal: bool) -> Result<()> {
         &real_unused
     };
 
+    let note = crate::index::derived_rows::note(
+        conn,
+        &[crate::index::derived_rows::DerivedTable::EnvReferences],
+    );
+
     if json {
-        let res = if show_internal {
+        let mut res = if show_internal {
             serde_json::json!({
                 "missing_declarations": missing_declarations,
                 "missing_declarations_test_or_example_only": test_only_declarations,
@@ -202,6 +207,9 @@ pub fn execute_config_diff(json: bool, show_internal: bool) -> Result<()> {
                 "unused_declarations": real_unused,
             })
         };
+        if let Some(note) = &note {
+            crate::output::empty::attach_index_note(&mut res, note);
+        }
         println!("{}", serde_json::to_string_pretty(&res).into_diagnostic()?);
     } else {
         println!(
@@ -270,6 +278,9 @@ pub fn execute_config_diff(json: bool, show_internal: bool) -> Result<()> {
                     var.if_supports_color(Stream::Stdout, |s| s.dimmed())
                 );
             }
+        }
+        if let Some(note) = &note {
+            println!("\n{note}");
         }
     }
 

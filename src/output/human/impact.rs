@@ -130,6 +130,9 @@ pub fn print_impact_summary_with_full(packet: &ImpactPacket, full: bool) {
                 String::new()
             }
         );
+        if flows.status == AffectedFlowsStatus::Incomplete {
+            println!("  Routes may be missing; `ledgerful index --incremental` rebuilds them");
+        }
         if flows.status == AffectedFlowsStatus::Available && flows.flow_count == 0 {
             println!("  No registered HTTP flows touched by this change set");
         } else {

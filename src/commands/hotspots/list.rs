@@ -261,6 +261,12 @@ pub(super) fn execute_hotspots_list(
         ..Default::default()
     };
 
+    // stderr, so that `--json` output stays one document.
+    if args.centrality
+        && let Some(note) = crate::index::centrality::stale_note(storage.get_connection())
+    {
+        eprintln!("{note}");
+    }
     let calculated = calculate_hotspots_detailed(storage, &history_provider, &query)?;
     let hotspots = calculated.hotspots;
     let completeness = list_completeness_after_walk(

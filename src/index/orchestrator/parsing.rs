@@ -16,6 +16,8 @@ pub struct IndexedFileWithEdges {
     pub project_symbols: Vec<ProjectSymbol>,
     pub calls: Vec<CallEdge>,
     pub bindings: Vec<FileBinding>,
+    /// The text the calls came from; `None` when the file did not parse.
+    pub content: Option<String>,
 }
 
 pub fn index_file(
@@ -84,6 +86,7 @@ pub fn index_file_with_edges(
             project_symbols,
             calls: Vec::new(),
             bindings,
+            content: None,
         });
     }
 
@@ -96,6 +99,7 @@ pub fn index_file_with_edges(
                 project_symbols,
                 calls: Vec::new(),
                 bindings,
+                content: None,
             });
         }
     };
@@ -138,5 +142,6 @@ pub fn index_file_with_edges(
         project_symbols,
         calls,
         bindings,
+        content: Some(content),
     })
 }

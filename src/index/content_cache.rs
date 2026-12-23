@@ -7,26 +7,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Load source for `file_path`: cache hit uses the stored `Arc<str>` (no disk
-/// read); miss falls back to `std::fs::read_to_string`.
-pub(crate) fn load_source_content(
-    cache: Option<&HashMap<String, Arc<str>>>,
-    file_path: &str,
-    repo_path: &Path,
-) -> std::io::Result<Arc<str>> {
-    let key = file_path.replace('\\', "/");
-    if let Some(cache) = cache
-        && let Some(content) = cache.get(&key)
-    {
-        return Ok(Arc::clone(content));
-    }
-    std::fs::read_to_string(repo_path.join(&key)).map(Arc::from)
-}
-
-/// [`load_source_content`] with the indexer's decoder on a miss, so that a file
-/// the indexer read (UTF-16, a byte order mark) is read here too. Cached text is
-/// used only when it is what the index holds: another process may have indexed a
-/// newer version since.
+/// Load source for `file_path` with the indexer's decoder on a miss, so that a
+/// file the indexer read (UTF-16, a byte order mark) is read here too. Cached
+/// text is used only when it is what the index holds: another process may have
+/// indexed a newer version since.
 pub(crate) fn load_indexed_source(
     cache: Option<&HashMap<String, Arc<str>>>,
     file_path: &str,
@@ -42,6 +26,43 @@ pub(crate) fn load_indexed_source(
         return Ok(Arc::clone(content));
     }
     crate::util::fs::read_to_string_with_encoding(&repo_path.join(&key)).map(Arc::from)
+}
+
+/// Source text for rows that must match the indexed symbols.
+pub(crate) enum CheckedSource {
+    /// The text that the index holds.
+    Text(Arc<str>),
+    /// The file changed or went away since it was indexed, or the index never
+    /// read it. Another index run sets this right.
+    Changed,
+    /// The file cannot be read. A fresh index has no rows for it either.
+    Unreadable(std::io::Error),
+}
+
+/// [`load_indexed_source`] that also compares a text from disk with
+/// `indexed_hash`. The call graph and the test links keep the unchecked read:
+/// for them a file edited since the index must not count as unreadable.
+pub(crate) fn load_checked_source(
+    cache: Option<&HashMap<String, Arc<str>>>,
+    file_path: &str,
+    indexed_hash: Option<&str>,
+    repo_path: &Path,
+) -> CheckedSource {
+    let matches = |text: &str| {
+        indexed_hash.is_some_and(|hash| hash == blake3::hash(text.as_bytes()).to_hex().as_str())
+    };
+    let key = file_path.replace('\\', "/");
+    if let Some(content) = cache.and_then(|cache| cache.get(&key))
+        && matches(content)
+    {
+        return CheckedSource::Text(Arc::clone(content));
+    }
+    match crate::util::fs::read_to_string_with_encoding(&repo_path.join(&key)) {
+        Ok(content) if matches(&content) => CheckedSource::Text(Arc::from(content)),
+        Ok(_) => CheckedSource::Changed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CheckedSource::Changed,
+        Err(e) => CheckedSource::Unreadable(e),
+    }
 }
 
 #[cfg(test)]

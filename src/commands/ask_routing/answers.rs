@@ -133,7 +133,10 @@ pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<
                 Ok(None)
             } else {
                 results.sort();
-                Ok(Some(format!("API Routes:\n{}", results.join("\n"))))
+                Ok(Some(with_route_note(
+                    conn,
+                    format!("API Routes:\n{}", results.join("\n")),
+                )))
             }
         }
         ExactIntent::RouteOwner(route) => {
@@ -175,10 +178,9 @@ pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<
                 Ok(None)
             } else {
                 results.sort();
-                Ok(Some(format!(
-                    "Handlers for route `{}`:\n{}",
-                    route,
-                    results.join("\n")
+                Ok(Some(with_route_note(
+                    conn,
+                    format!("Handlers for route `{}`:\n{}", route, results.join("\n")),
                 )))
             }
         }
@@ -498,5 +500,15 @@ pub fn build_command_discovery_answer(
                 top.join("\n")
             ))
         }
+    }
+}
+
+fn with_route_note(conn: &rusqlite::Connection, answer: String) -> String {
+    match crate::index::derived_rows::note(
+        conn,
+        &[crate::index::derived_rows::DerivedTable::ApiRoutes],
+    ) {
+        Some(note) => format!("{answer}\n{note}"),
+        None => answer,
     }
 }

@@ -337,6 +337,7 @@ fn classify_check_surfaces(indexer: &ProjectIndexer, files_stale: usize) -> Vec<
             indexer.storage(),
             indexer.storage().root().as_std_path(),
         ),
+        derived: crate::index::derived_rows::missing_names(conn),
         permission_denied: false,
     })
 }
@@ -529,6 +530,7 @@ mod tests {
                 rows_missing: false,
             },
             embeddings: EmbeddingsProbe::NotConfigured,
+            derived: Vec::new(),
             permission_denied: false,
         })
     }
@@ -575,6 +577,7 @@ mod tests {
                 rows_missing: false,
             },
             embeddings: EmbeddingsProbe::NotConfigured,
+            derived: Vec::new(),
             permission_denied: false,
         })
     }
@@ -663,6 +666,7 @@ mod tests {
                 orphaned_vector_file_count: 1,
                 drifted_hash_count: 0,
             },
+            derived: Vec::new(),
             permission_denied: false,
         });
         let embeddings = surfaces
@@ -705,6 +709,7 @@ mod tests {
                 orphaned_vector_file_count: 0,
                 drifted_hash_count: 1,
             },
+            derived: Vec::new(),
             permission_denied: false,
         });
         let embeddings = surfaces
@@ -761,6 +766,7 @@ mod tests {
                 rows_missing: false,
             },
             embeddings: EmbeddingsProbe::NotConfigured,
+            derived: Vec::new(),
             permission_denied: false,
         });
         let dto = index_check_json(&status, surfaces.clone());

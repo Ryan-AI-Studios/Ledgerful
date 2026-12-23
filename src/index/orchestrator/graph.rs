@@ -94,6 +94,7 @@ pub fn run_graph_analysis(
     }
 
     if policy == SqliteExtractPolicy::Run {
+        indexer.skip_derived_rows();
         indexer.incremental_index()?;
         indexer.index_docs()?;
         indexer.index_topology()?;

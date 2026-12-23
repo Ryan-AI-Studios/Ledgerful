@@ -1,5 +1,6 @@
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{info, warn};
@@ -17,7 +18,6 @@ pub struct CentralityComputer<'a> {
 
 const MAX_DEPTH: usize = 20;
 const MAX_REACHABLE_PER_ENTRY: usize = 50_000;
-const BATCH_SIZE: usize = 500;
 
 impl<'a> CentralityComputer<'a> {
     pub fn new(storage: &'a StorageManager) -> Self {
@@ -26,6 +26,10 @@ impl<'a> CentralityComputer<'a> {
 
     pub fn compute(&self) -> Result<CentralityStats> {
         let conn = self.storage.get_connection();
+
+        // Before the first input: an index change from here on makes the
+        // scores old.
+        let generation = crate::index::call_graph::call_graph_generation(conn)?;
 
         // 1. Load resolved edges: caller_symbol_id -> [callee_symbol_ids]
         let mut edge_stmt = conn
@@ -45,6 +49,7 @@ impl<'a> CentralityComputer<'a> {
 
         if edge_rows.is_empty() {
             info!("No resolved structural edges; skipping centrality computation.");
+            forget_scores(conn, generation.as_deref())?;
             return Ok(CentralityStats {
                 entry_points_count: 0,
                 symbols_computed: 0,
@@ -74,6 +79,7 @@ impl<'a> CentralityComputer<'a> {
 
         if entry_points.is_empty() {
             info!("No entry point symbols found; skipping centrality computation.");
+            forget_scores(conn, generation.as_deref())?;
             return Ok(CentralityStats {
                 entry_points_count: 0,
                 symbols_computed: 0,
@@ -181,19 +187,11 @@ impl<'a> CentralityComputer<'a> {
 
         let symbol_to_file: HashMap<i64, i64> = symbol_file_rows.into_iter().collect();
 
-        // Clear existing centrality data
-        let conn = self.storage.get_connection();
-        let tx = conn.unchecked_transaction().into_diagnostic()?;
-        tx.execute("DELETE FROM symbol_centrality", [])
-            .into_diagnostic()?;
-        tx.commit().into_diagnostic()?;
-
         // Union of keys from reachable_counts and pagerank_scores
         let mut all_sym_ids: HashSet<i64> = reachable_counts.keys().copied().collect();
         all_sym_ids.extend(pagerank_scores.keys().copied());
 
-        // Batch insert centrality rows
-        let now = chrono::Utc::now().to_rfc3339();
+        // The new rows
         let entries: Vec<(i64, i64, usize, f64)> = all_sym_ids
             .iter()
             .filter(|sym_id| symbol_to_file.contains_key(sym_id))
@@ -208,25 +206,7 @@ impl<'a> CentralityComputer<'a> {
         let max_reachable = entries.iter().map(|(_, _, c, _)| *c).max().unwrap_or(0);
         let symbols_computed = entries.len();
 
-        for chunk in entries.chunks(BATCH_SIZE) {
-            let conn = self.storage.get_connection();
-            let tx = conn.unchecked_transaction().into_diagnostic()?;
-            for (symbol_id, file_id, count, pagerank) in chunk {
-                tx.execute(
-                    "INSERT INTO symbol_centrality (symbol_id, file_id, entrypoints_reachable, betweenness, last_computed_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![
-                        symbol_id,
-                        file_id,
-                        *count as i64,
-                        *pagerank,
-                        now,
-                    ],
-                )
-                .into_diagnostic()?;
-            }
-            tx.commit().into_diagnostic()?;
-        }
+        write_scores(conn, generation.as_deref(), &entries)?;
 
         info!(
             "Centrality computation complete: {} entry points, {} symbols computed, max reachable = {}",
@@ -241,6 +221,116 @@ impl<'a> CentralityComputer<'a> {
             max_reachable,
         })
     }
+}
+
+const STATE_KEY: &str = "symbol_centrality_state";
+
+/// Replace all scores in one transaction. `generation` is the call graph
+/// generation read before the first input. When the index changed since, the
+/// scores are written as stale.
+fn write_scores(
+    conn: &Connection,
+    generation: Option<&str>,
+    entries: &[(i64, i64, usize, f64)],
+) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).into_diagnostic()?;
+    let unchanged = crate::index::call_graph::call_graph_generation(&tx)?.as_deref() == generation;
+    tx.execute("DELETE FROM symbol_centrality", [])
+        .into_diagnostic()?;
+    {
+        // A symbol that was deleted since would fail its foreign key.
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO symbol_centrality (symbol_id, file_id, entrypoints_reachable, betweenness, last_computed_at) \
+                 SELECT ?1, ?2, ?3, ?4, ?5 \
+                 WHERE EXISTS(SELECT 1 FROM project_symbols WHERE id = ?1 AND file_id = ?2)",
+            )
+            .into_diagnostic()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        for (symbol_id, file_id, count, pagerank) in entries {
+            insert
+                .execute(rusqlite::params![
+                    symbol_id,
+                    file_id,
+                    *count as i64,
+                    *pagerank,
+                    now,
+                ])
+                .into_diagnostic()?;
+        }
+    }
+    set_state(&tx, if unchanged { "built" } else { "stale" })?;
+    tx.commit().into_diagnostic()
+}
+
+/// There is nothing to compute: remove the old scores and their state, as if
+/// they were never computed. When the index changed since `generation`, that
+/// answer is old, so what is there stays and is stale.
+fn forget_scores(conn: &Connection, generation: Option<&str>) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).into_diagnostic()?;
+    if crate::index::call_graph::call_graph_generation(&tx)?.as_deref() == generation {
+        tx.execute("DELETE FROM symbol_centrality", [])
+            .into_diagnostic()?;
+        tx.execute(
+            "DELETE FROM main.index_metadata WHERE key = ?1",
+            [STATE_KEY],
+        )
+        .into_diagnostic()?;
+    } else {
+        mark_stale(&tx)?;
+    }
+    tx.commit().into_diagnostic()
+}
+
+/// Whether centrality was computed here. An older release stored rows only.
+pub(crate) fn has_scores(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM index_metadata WHERE key = ?1) \
+         OR EXISTS(SELECT 1 FROM symbol_centrality)",
+        [STATE_KEY],
+        |row| row.get(0),
+    )
+    .into_diagnostic()
+}
+
+pub(crate) fn set_stale(conn: &Connection) -> Result<()> {
+    set_state(conn, "stale")
+}
+
+fn set_state(conn: &Connection, state: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO main.index_metadata (key, value) VALUES (?1, ?2)",
+        [STATE_KEY, state],
+    )
+    .into_diagnostic()?;
+    Ok(())
+}
+
+/// The index changes after centrality was computed. Call it inside the
+/// transaction that changes symbols, before it deletes rows. Never computed
+/// stays never computed.
+pub(crate) fn mark_stale(conn: &Connection) -> Result<()> {
+    if has_scores(conn)? {
+        set_stale(conn)?;
+    }
+    Ok(())
+}
+
+/// The line for a reader of centrality scores, when they are stale. Rows
+/// without a state are from an older release and count as stale.
+pub(crate) fn stale_note(conn: &Connection) -> Option<&'static str> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM index_metadata WHERE key = ?1 AND value = 'stale') \
+         OR (NOT EXISTS(SELECT 1 FROM index_metadata WHERE key = ?1) \
+             AND EXISTS(SELECT 1 FROM symbol_centrality))",
+        [STATE_KEY],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+    .then_some(
+        "Centrality was computed before the last index change and can lack symbols. \
+         `ledgerful index --analyze-graph` computes it again.",
+    )
 }
 
 pub fn enrich_hotspots_with_centrality(
@@ -289,7 +379,6 @@ pub fn enrich_hotspots_with_centrality(
 mod tests {
     use super::*;
     use crate::state::migrations::get_migrations;
-    use rusqlite::Connection;
 
     fn in_memory_storage() -> StorageManager {
         let conn = Connection::open_in_memory().unwrap();
@@ -331,6 +420,101 @@ mod tests {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             (caller, caller_file, callee, callee_file, "DIRECT", "RESOLVED", 1.0_f64),
         ).unwrap();
+    }
+
+    /// `main` calls `a`: one row after `compute`.
+    fn computed() -> StorageManager {
+        let storage = in_memory_storage();
+        let conn = storage.get_connection();
+        let file_id = insert_file(conn, "src/lib.rs");
+        let ep_id = insert_symbol(conn, file_id, "main", "ENTRYPOINT");
+        let a_id = insert_symbol(conn, file_id, "a", "INTERNAL");
+        insert_edge(conn, ep_id, a_id, file_id, file_id);
+        CentralityComputer::new(&storage).compute().unwrap();
+        storage
+    }
+
+    fn state_and_rows(conn: &Connection) -> (Option<String>, i64) {
+        let state = conn
+            .query_row(
+                "SELECT (SELECT value FROM index_metadata WHERE key = ?1)",
+                [STATE_KEY],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let rows = conn
+            .query_row("SELECT COUNT(*) FROM symbol_centrality", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        (state, rows)
+    }
+
+    #[test]
+    fn scores_of_an_index_that_changed_are_stale() {
+        let storage = computed();
+        let conn = storage.get_connection();
+        let entry: (i64, i64) = conn
+            .query_row(
+                "SELECT symbol_id, file_id FROM symbol_centrality",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        // A first computation: no state yet, so `invalidate` has nothing to mark.
+        conn.execute("DELETE FROM symbol_centrality", []).unwrap();
+        conn.execute("DELETE FROM index_metadata WHERE key = ?1", [STATE_KEY])
+            .unwrap();
+        let old = crate::index::call_graph::call_graph_generation(conn).unwrap();
+        crate::index::call_graph::invalidate_call_graph(conn).unwrap();
+
+        let entries = [(entry.0, entry.1, 1, 0.0), (-1, entry.1, 1, 0.0)];
+        write_scores(conn, old.as_deref(), &entries).unwrap();
+        assert_eq!(state_and_rows(conn), (Some("stale".to_string()), 1));
+        assert!(stale_note(conn).is_some());
+
+        // Nothing to compute, but the answer is old.
+        forget_scores(conn, old.as_deref()).unwrap();
+        assert_eq!(state_and_rows(conn), (Some("stale".to_string()), 1));
+    }
+
+    #[test]
+    fn a_build_with_nothing_to_compute_forgets_the_old_scores() {
+        for change in [
+            "DELETE FROM structural_edges",
+            "UPDATE project_symbols SET entrypoint_kind = 'INTERNAL'",
+        ] {
+            let storage = computed();
+            let conn = storage.get_connection();
+            assert_eq!(state_and_rows(conn), (Some("built".to_string()), 1));
+            set_stale(conn).unwrap();
+            conn.execute(change, []).unwrap();
+
+            CentralityComputer::new(&storage).compute().unwrap();
+
+            assert_eq!(state_and_rows(conn), (None, 0), "{change}");
+            assert!(stale_note(conn).is_none(), "{change}");
+        }
+    }
+
+    #[test]
+    fn rows_of_an_older_release_are_stale() {
+        for set_based in [true, false] {
+            let storage = computed();
+            let conn = storage.get_connection();
+            conn.execute("DELETE FROM index_metadata WHERE key = ?1", [STATE_KEY])
+                .unwrap();
+            assert!(stale_note(conn).is_some());
+
+            // The commit deletes every row; the note has to stay.
+            if set_based {
+                crate::index::rows::delete_files_index_rows_on(conn, &["src/lib.rs"]).unwrap();
+            } else {
+                crate::index::rows::delete_file_index_dependents(conn, "src/lib.rs").unwrap();
+            }
+            assert_eq!(state_and_rows(conn), (Some("stale".to_string()), 0));
+            assert!(stale_note(conn).is_some());
+        }
     }
 
     #[test]

@@ -1,12 +1,13 @@
-use crate::index::content_cache::load_source_content;
+use crate::index::content_cache::{CheckedSource, load_checked_source};
+use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::languages;
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum LogLevel {
@@ -65,6 +66,12 @@ pub struct ObservabilityStats {
     pub error_handling_patterns: usize,
     pub telemetry_patterns: usize,
     pub files_processed: usize,
+    /// Files that gave no rows: changed since indexing, unreadable or not parsed.
+    #[serde(default)]
+    pub files_skipped: usize,
+    /// The table stays as it was because it could not be replaced.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 pub struct ObservabilityExtractor<'a> {
@@ -72,8 +79,6 @@ pub struct ObservabilityExtractor<'a> {
     repo_path: PathBuf,
     content_cache: Option<&'a HashMap<String, Arc<str>>>,
 }
-
-const OBSERVABILITY_BATCH_SIZE: usize = 500;
 
 impl<'a> ObservabilityExtractor<'a> {
     pub fn new(storage: &'a StorageManager, repo_path: PathBuf) -> Self {
@@ -92,19 +97,24 @@ impl<'a> ObservabilityExtractor<'a> {
     pub fn extract(&self) -> Result<ObservabilityStats> {
         let conn = self.storage.get_connection();
 
+        // Before the first input: see `derived_rows::replace_table`.
+        let generation = crate::index::call_graph::call_graph_generation(conn)?;
+
         // 1. Query project_files for all indexed source files
         let mut file_stmt = conn
             .prepare(
-                "SELECT id, file_path, language FROM project_files WHERE parse_status != 'DELETED'",
+                "SELECT id, file_path, language, content_hash FROM project_files \
+                 WHERE parse_status != 'DELETED'",
             )
             .into_diagnostic()?;
 
-        let file_rows: Vec<(i64, String, Option<String>)> = file_stmt
+        let file_rows: Vec<(i64, String, Option<String>, Option<String>)> = file_stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .into_diagnostic()?
@@ -113,158 +123,99 @@ impl<'a> ObservabilityExtractor<'a> {
 
         drop(file_stmt);
 
-        // 2. Iterate over source files, extract logging, error handling, and telemetry patterns
-        let mut total_patterns = 0usize;
-        let mut error_handling_patterns = 0usize;
-        let mut telemetry_patterns = 0usize;
+        // 2. Extract from every source file before the first write
         let mut files_processed = 0usize;
-        let mut pattern_batch: Vec<ObservabilityRow> = Vec::new();
+        let mut files_skipped = 0usize;
+        // A skipped file that a later run can read: the table cannot be replaced.
+        let mut incomplete = false;
+        let mut rows: Vec<(i64, Vec<ObservedPattern>)> = Vec::new();
 
-        for (file_id, file_path, language) in &file_rows {
+        for (file_id, file_path, language, content_hash) in &file_rows {
             // Skip non-source language files
-            if !matches!(
-                language.as_deref(),
-                Some("Rust")
-                    | Some("TypeScript")
-                    | Some("JavaScript")
-                    | Some("Python")
-                    | Some("Go")
-            ) {
+            if !derived_rows::has_extractors(language.as_deref()) {
                 continue;
             }
 
-            let content = match load_source_content(self.content_cache, file_path, &self.repo_path)
-            {
-                Ok(c) => c,
-                Err(_) => continue,
+            let content = match load_checked_source(
+                self.content_cache,
+                file_path,
+                content_hash.as_deref(),
+                &self.repo_path,
+            ) {
+                CheckedSource::Text(content) => content,
+                CheckedSource::Changed => {
+                    files_skipped += 1;
+                    incomplete = true;
+                    warn!(
+                        path = %file_path,
+                        "skipping observability extract: file changed since it was indexed"
+                    );
+                    continue;
+                }
+                CheckedSource::Unreadable(e) => {
+                    files_skipped += 1;
+                    warn!(
+                        path = %file_path,
+                        error = %e,
+                        "skipping observability extract: file unreadable"
+                    );
+                    continue;
+                }
             };
 
-            let path = PathBuf::from(file_path);
-
-            // Extract logging patterns
-            let log_patterns = match languages::extract_logging_patterns(&path, content.as_ref()) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            // Extract error handling patterns
-            let eh_patterns =
-                languages::extract_error_handling(&path, content.as_ref()).unwrap_or_default();
-
-            // Cap at 1000 total patterns per file (LOG + ERROR_HANDLE combined)
-            let log_cap = log_patterns.len().min(1000);
-            let eh_cap = eh_patterns.len().min(1000usize.saturating_sub(log_cap));
-
-            // Delete existing LOG patterns for this file before inserting
-            {
-                let conn = self.storage.get_connection();
-                conn.execute(
-                    "DELETE FROM observability_patterns WHERE file_id = ?1 AND pattern_kind = 'LOG'",
-                    [file_id],
-                )
-                .into_diagnostic()?;
-            }
-
-            // Delete existing ERROR_HANDLE patterns for this file before inserting
-            {
-                let conn = self.storage.get_connection();
-                conn.execute(
-                    "DELETE FROM observability_patterns WHERE file_id = ?1 AND pattern_kind = 'ERROR_HANDLE'",
-                    [file_id],
-                )
-                .into_diagnostic()?;
-            }
-
-            for pattern in log_patterns.into_iter().take(log_cap) {
-                pattern_batch.push(ObservabilityRow {
-                    file_id: *file_id,
-                    line_start: pattern.line_start,
-                    level: pattern.level.as_ref().map(|l| l.as_str().to_string()),
-                    framework: pattern.framework.clone(),
-                    confidence: pattern.confidence,
-                    evidence: Some(pattern.evidence.clone()),
-                    in_test: pattern.in_test,
-                    pattern_kind: "LOG".to_string(),
-                });
-
-                // Batch inserts
-                if pattern_batch.len() >= OBSERVABILITY_BATCH_SIZE {
-                    total_patterns += pattern_batch.len();
-                    self.insert_pattern_batch(&pattern_batch)?;
-                    pattern_batch.clear();
+            match file_patterns(Path::new(file_path), content.as_ref()) {
+                Ok(patterns) => {
+                    rows.push((*file_id, patterns));
+                    files_processed += 1;
+                }
+                Err(e) => {
+                    files_skipped += 1;
+                    incomplete = true;
+                    warn!(
+                        path = %file_path,
+                        error = %e,
+                        "skipping observability extract: parse failed"
+                    );
                 }
             }
-
-            for pattern in eh_patterns.into_iter().take(eh_cap) {
-                pattern_batch.push(ObservabilityRow {
-                    file_id: *file_id,
-                    line_start: pattern.line_start,
-                    level: pattern.level.as_ref().map(|l| l.as_str().to_string()),
-                    framework: pattern.framework.clone(),
-                    confidence: pattern.confidence,
-                    evidence: Some(pattern.evidence.clone()),
-                    in_test: pattern.in_test,
-                    pattern_kind: "ERROR_HANDLE".to_string(),
-                });
-
-                // Batch inserts
-                if pattern_batch.len() >= OBSERVABILITY_BATCH_SIZE {
-                    total_patterns += pattern_batch.len();
-                    self.insert_pattern_batch(&pattern_batch)?;
-                    pattern_batch.clear();
-                }
-            }
-
-            error_handling_patterns += eh_cap;
-
-            // Extract telemetry patterns
-            let tel_patterns =
-                languages::extract_telemetry_patterns(&path, content.as_ref()).unwrap_or_default();
-
-            // Cap telemetry at remaining budget (up to 1000 total per file)
-            let tel_cap = tel_patterns
-                .len()
-                .min(1000usize.saturating_sub(log_cap).saturating_sub(eh_cap));
-
-            // Delete existing TRACE patterns for this file before inserting
-            {
-                let conn = self.storage.get_connection();
-                conn.execute(
-                    "DELETE FROM observability_patterns WHERE file_id = ?1 AND pattern_kind = 'TRACE'",
-                    [file_id],
-                )
-                .into_diagnostic()?;
-            }
-
-            for pattern in tel_patterns.into_iter().take(tel_cap) {
-                pattern_batch.push(ObservabilityRow {
-                    file_id: *file_id,
-                    line_start: pattern.line_start,
-                    level: pattern.level.as_ref().map(|l| l.as_str().to_string()),
-                    framework: pattern.framework.clone(),
-                    confidence: pattern.confidence,
-                    evidence: Some(pattern.evidence.clone()),
-                    in_test: pattern.in_test,
-                    pattern_kind: "TRACE".to_string(),
-                });
-
-                // Batch inserts
-                if pattern_batch.len() >= OBSERVABILITY_BATCH_SIZE {
-                    total_patterns += pattern_batch.len();
-                    self.insert_pattern_batch(&pattern_batch)?;
-                    pattern_batch.clear();
-                }
-            }
-
-            telemetry_patterns += tel_cap;
-            files_processed += 1;
         }
 
-        // Flush remaining patterns
-        if !pattern_batch.is_empty() {
-            total_patterns += pattern_batch.len();
-            self.insert_pattern_batch(&pattern_batch)?;
-        }
+        let replaced = if incomplete {
+            derived_rows::set_missing(conn, DerivedTable::Observability)?;
+            false
+        } else {
+            derived_rows::replace_table(
+                conn,
+                DerivedTable::Observability,
+                generation.as_deref(),
+                |tx| {
+                    let now = chrono::Utc::now().to_rfc3339();
+                    for (file_id, patterns) in &rows {
+                        insert_patterns(tx, *file_id, patterns, &now)?;
+                    }
+                    Ok(())
+                },
+            )?
+        };
+
+        let count = |kind: &str| {
+            rows.iter()
+                .flat_map(|(_, patterns)| patterns)
+                .filter(|pattern| pattern.kind == kind)
+                .count()
+        };
+        let total_patterns = if replaced {
+            rows.iter().map(|(_, patterns)| patterns.len()).sum()
+        } else {
+            let existing: i64 = conn
+                .query_row("SELECT COUNT(*) FROM observability_patterns", [], |row| {
+                    row.get(0)
+                })
+                .into_diagnostic()?;
+            existing as usize
+        };
+        let error_handling_patterns = count("ERROR_HANDLE");
+        let telemetry_patterns = count("TRACE");
 
         info!(
             "Observability extraction complete: {} patterns ({} error handling, {} telemetry) from {} files",
@@ -276,48 +227,99 @@ impl<'a> ObservabilityExtractor<'a> {
             error_handling_patterns,
             telemetry_patterns,
             files_processed,
+            files_skipped,
+            partial: !replaced,
         })
-    }
-
-    fn insert_pattern_batch(&self, patterns: &[ObservabilityRow]) -> Result<()> {
-        let conn = self.storage.get_connection();
-        let tx = conn.unchecked_transaction().into_diagnostic()?;
-        let now = chrono::Utc::now().to_rfc3339();
-
-        for pattern in patterns {
-            tx.execute(
-                "INSERT INTO observability_patterns \
-                 (file_id, line_start, pattern_kind, level, framework, confidence, evidence, in_test, last_indexed_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                rusqlite::params![
-                    pattern.file_id,
-                    pattern.line_start,
-                    pattern.pattern_kind,
-                    pattern.level,
-                    pattern.framework,
-                    pattern.confidence,
-                    pattern.evidence,
-                    pattern.in_test as i32,
-                    now,
-                ],
-            )
-            .into_diagnostic()?;
-        }
-
-        tx.commit().into_diagnostic()?;
-        Ok(())
     }
 }
 
-struct ObservabilityRow {
-    file_id: i64,
+/// One row of `observability_patterns` for one file.
+#[derive(Debug, Clone)]
+pub(crate) struct ObservedPattern {
+    kind: &'static str,
     line_start: i32,
-    level: Option<String>,
+    level: Option<&'static str>,
     framework: String,
     confidence: f64,
-    evidence: Option<String>,
+    evidence: String,
     in_test: bool,
-    pattern_kind: String,
+}
+
+/// The patterns of one file, at most 1000: logging first, then error handling,
+/// then telemetry. Fails when the logging patterns cannot be read.
+pub(crate) fn file_patterns(path: &Path, content: &str) -> Result<Vec<ObservedPattern>> {
+    let mut found: Vec<ObservedPattern> = languages::extract_logging_patterns(path, content)?
+        .into_iter()
+        .map(|p| ObservedPattern {
+            kind: "LOG",
+            line_start: p.line_start,
+            level: p.level.as_ref().map(LogLevel::as_str),
+            framework: p.framework,
+            confidence: p.confidence,
+            evidence: p.evidence,
+            in_test: p.in_test,
+        })
+        .collect();
+    found.extend(
+        languages::extract_error_handling(path, content)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| ObservedPattern {
+                kind: "ERROR_HANDLE",
+                line_start: p.line_start,
+                level: p.level.as_ref().map(LogLevel::as_str),
+                framework: p.framework,
+                confidence: p.confidence,
+                evidence: p.evidence,
+                in_test: p.in_test,
+            }),
+    );
+    found.extend(
+        languages::extract_telemetry_patterns(path, content)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| ObservedPattern {
+                kind: "TRACE",
+                line_start: p.line_start,
+                level: p.level.as_ref().map(LogLevel::as_str),
+                framework: p.framework,
+                confidence: p.confidence,
+                evidence: p.evidence,
+                in_test: p.in_test,
+            }),
+    );
+    found.truncate(1000);
+    Ok(found)
+}
+
+pub(crate) fn insert_patterns(
+    conn: &rusqlite::Connection,
+    file_id: i64,
+    patterns: &[ObservedPattern],
+    now: &str,
+) -> Result<()> {
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO observability_patterns \
+             (file_id, line_start, pattern_kind, level, framework, confidence, evidence, in_test, last_indexed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .into_diagnostic()?;
+    for pattern in patterns {
+        stmt.execute(rusqlite::params![
+            file_id,
+            pattern.line_start,
+            pattern.kind,
+            pattern.level,
+            pattern.framework,
+            pattern.confidence,
+            pattern.evidence,
+            pattern.in_test as i32,
+            now,
+        ])
+        .into_diagnostic()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -349,6 +351,8 @@ mod tests {
             error_handling_patterns: 15,
             telemetry_patterns: 8,
             files_processed: 10,
+            files_skipped: 0,
+            partial: false,
         };
         let json = serde_json::to_string(&stats).unwrap();
         assert!(json.contains("total_patterns"));

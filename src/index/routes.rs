@@ -1,4 +1,5 @@
-use crate::index::content_cache::load_source_content;
+use crate::index::content_cache::{CheckedSource, load_checked_source};
+use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::languages;
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
@@ -72,23 +73,26 @@ impl<'a> RouteExtractor<'a> {
 
     pub fn extract(&self) -> Result<RouteStats> {
         let conn = self.storage.get_connection();
+        // Before the first input: see `derived_rows::replace_table`.
+        let generation = crate::index::call_graph::call_graph_generation(conn)?;
 
         // 1. Query all project_files, in normalized path order (0619: row
         //    ids are not a semantic order).
         let mut file_stmt = conn
             .prepare(
-                r"SELECT id, file_path, language FROM project_files
+                r"SELECT id, file_path, language, content_hash FROM project_files
                   WHERE parse_status != 'DELETED'
                   ORDER BY replace(file_path, '\', '/'), id",
             )
             .into_diagnostic()?;
 
-        let file_rows: Vec<(i64, String, Option<String>)> = file_stmt
+        let file_rows: Vec<(i64, String, Option<String>, Option<String>)> = file_stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .into_diagnostic()?
@@ -133,15 +137,19 @@ impl<'a> RouteExtractor<'a> {
         // Full extract always rebuilds `api_routes` (clear-before-insert). Empty
         // symbols still DELETE so re-extract does not leave stale stacked rows.
         if symbol_rows.is_empty() {
-            conn.execute("DELETE FROM api_routes", [])
-                .into_diagnostic()?;
-            info!("No project symbols indexed; cleared api_routes and skipping route extraction.");
+            let replaced = derived_rows::replace_table(
+                conn,
+                DerivedTable::ApiRoutes,
+                generation.as_deref(),
+                |_| Ok(()),
+            )?;
+            info!("No project symbols indexed; skipping route extraction.");
             return Ok(RouteStats {
                 total_routes: 0,
                 frameworks_detected: Vec::new(),
                 files_processed: 0,
                 files_skipped: 0,
-                partial: false,
+                partial: !replaced,
             });
         }
 
@@ -152,20 +160,7 @@ impl<'a> RouteExtractor<'a> {
         let mut symbol_name_to_ids: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
 
         for (sym_id, file_id, name, kind, is_public) in &symbol_rows {
-            let symbol = Symbol {
-                name: name.clone(),
-                kind: parse_symbol_kind(kind),
-                is_public: *is_public,
-                cognitive_complexity: None,
-                cyclomatic_complexity: None,
-                line_start: None,
-                line_end: None,
-                qualified_name: None,
-                byte_start: None,
-                byte_end: None,
-                entrypoint_kind: None,
-                metadata: std::collections::BTreeMap::new(),
-            };
+            let symbol = derived_rows::lean_symbol(name, parse_symbol_kind(kind), *is_public);
 
             symbols_by_file.entry(*file_id).or_default().push(symbol);
             symbol_name_to_ids
@@ -177,26 +172,34 @@ impl<'a> RouteExtractor<'a> {
         // 4. Walk source files and accumulate routes (no DB writes yet).
         let mut files_processed = 0usize;
         let mut files_skipped = 0usize;
+        // A skipped file that a later run can read: the table cannot be replaced.
+        let mut incomplete = false;
         let mut frameworks: HashSet<String> = HashSet::new();
         let mut all_routes: Vec<RouteRow> = Vec::new();
 
-        for (file_id, file_path, language) in &file_rows {
+        for (file_id, file_path, language, content_hash) in &file_rows {
             // Skip non-source language files
-            if !matches!(
-                language.as_deref(),
-                Some("Rust")
-                    | Some("TypeScript")
-                    | Some("JavaScript")
-                    | Some("Python")
-                    | Some("Go")
-            ) {
+            if !derived_rows::has_extractors(language.as_deref()) {
                 continue;
             }
 
-            let content = match load_source_content(self.content_cache, file_path, &self.repo_path)
-            {
-                Ok(c) => c,
-                Err(e) => {
+            let content = match load_checked_source(
+                self.content_cache,
+                file_path,
+                content_hash.as_deref(),
+                &self.repo_path,
+            ) {
+                CheckedSource::Text(content) => content,
+                CheckedSource::Changed => {
+                    files_skipped += 1;
+                    incomplete = true;
+                    warn!(
+                        path = %file_path,
+                        "skipping route extract: file changed since it was indexed"
+                    );
+                    continue;
+                }
+                CheckedSource::Unreadable(e) => {
                     files_skipped += 1;
                     warn!(
                         path = %file_path,
@@ -215,6 +218,7 @@ impl<'a> RouteExtractor<'a> {
                     Ok(r) => r,
                     Err(e) => {
                         files_skipped += 1;
+                        incomplete = true;
                         warn!(
                             path = %file_path,
                             error = %e,
@@ -269,8 +273,27 @@ impl<'a> RouteExtractor<'a> {
         frameworks_detected.sort();
 
         // Fail-safe inventory: a partial walk must not DELETE good rows.
+        // 5. Atomic rebuild: one transaction DELETE + batched inserts. A crash
+        //    mid-tx rolls back to the pre-extract state.
+        let total_routes = all_routes.len();
+        let replaced = if incomplete {
+            derived_rows::set_missing(conn, DerivedTable::ApiRoutes)?;
+            false
+        } else {
+            derived_rows::replace_table(
+                conn,
+                DerivedTable::ApiRoutes,
+                generation.as_deref(),
+                |tx| {
+                    for chunk in all_routes.chunks(ROUTE_BATCH_SIZE) {
+                        Self::insert_route_batch(tx, chunk)?;
+                    }
+                    Ok(())
+                },
+            )?
+        };
         // Leave `api_routes` untouched and report existing count + skip honesty.
-        if files_skipped > 0 {
+        if !replaced {
             let existing_count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM api_routes", [], |row| row.get(0))
                 .into_diagnostic()?;
@@ -289,20 +312,6 @@ impl<'a> RouteExtractor<'a> {
             });
         }
 
-        // 5. Atomic rebuild: one outer transaction DELETE + batched inserts.
-        //    Crash during the file walk leaves the previous table intact; crash
-        //    mid-tx rolls back to the pre-extract state. Only when every source
-        //    file was readable and parseable.
-        let total_routes = all_routes.len();
-        {
-            let tx = conn.unchecked_transaction().into_diagnostic()?;
-            tx.execute("DELETE FROM api_routes", []).into_diagnostic()?;
-            for chunk in all_routes.chunks(ROUTE_BATCH_SIZE) {
-                Self::insert_route_batch(&tx, chunk)?;
-            }
-            tx.commit().into_diagnostic()?;
-        }
-
         info!(
             "Route extraction complete: {} routes from {} files, frameworks: {:?}",
             total_routes, files_processed, frameworks_detected
@@ -312,7 +321,7 @@ impl<'a> RouteExtractor<'a> {
             total_routes,
             frameworks_detected,
             files_processed,
-            files_skipped: 0,
+            files_skipped,
             partial: false,
         })
     }
@@ -395,7 +404,7 @@ struct RouteRow {
 }
 
 /// Helper: parse a symbol_kind string from the DB into a SymbolKind enum.
-fn parse_symbol_kind(kind: &str) -> SymbolKind {
+pub(crate) fn parse_symbol_kind(kind: &str) -> SymbolKind {
     match kind {
         "Function" => SymbolKind::Function,
         "Method" => SymbolKind::Method,
@@ -758,7 +767,7 @@ fn app() -> Router {
         conn.execute(
             "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            ("src/routes.rs", "Rust", "hash_e2e_route", 200, "2026-05-01T00:00:00Z"),
+            ("src/routes.rs", "Rust", blake3::hash(routes_content.as_bytes()).to_hex().to_string(), 200, "2026-05-01T00:00:00Z"),
         ).unwrap();
         let file_id = conn.last_insert_rowid();
 
@@ -850,11 +859,11 @@ fn app() -> Router {
             symbols.reverse();
         }
         let mut ids = HashMap::new();
-        for (path, _, _) in &files {
+        for (path, content, _) in &files {
             conn.execute(
                 "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
-                 VALUES (?1, 'Rust', 'h', 1, 'now')",
-                [path],
+                 VALUES (?1, 'Rust', ?2, 1, 'now')",
+                rusqlite::params![path, blake3::hash(content.as_bytes()).to_hex().to_string()],
             )
             .unwrap();
             ids.insert(*path, conn.last_insert_rowid());
@@ -946,7 +955,7 @@ fn app() -> Router {
         conn.execute(
             "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            ("src/routes.rs", "Rust", "hash_dedupe", 200, "2026-05-01T00:00:00Z"),
+            ("src/routes.rs", "Rust", blake3::hash(routes_content.as_bytes()).to_hex().to_string(), 200, "2026-05-01T00:00:00Z"),
         )
         .unwrap();
         let file_id = conn.last_insert_rowid();

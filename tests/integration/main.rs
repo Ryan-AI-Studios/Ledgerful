@@ -38,6 +38,7 @@ mod cli_default_template_ignore_floor;
 mod cli_dependencies;
 mod cli_deploy_impact_populated;
 mod cli_deploy_manifests;
+mod cli_derived_rows;
 mod cli_doctor;
 mod cli_doctor_hook_refresh;
 mod cli_dogfood_0186;

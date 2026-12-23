@@ -351,6 +351,16 @@ fn try_early_ask_routes(
                 // 0142: SymbolDefinition → secondary FTS + honest local miss
                 // (no LLM invent of "no codebase" while search can answer).
                 // CallersOf / CalleesOf / ListRoutes / RouteOwner keep fall-through.
+                if matches!(
+                    intent,
+                    crate::commands::ask_routing::ExactIntent::ListRoutes
+                        | crate::commands::ask_routing::ExactIntent::RouteOwner(_)
+                ) && let Some(note) = crate::index::derived_rows::note(
+                    storage.get_connection(),
+                    &[crate::index::derived_rows::DerivedTable::ApiRoutes],
+                ) {
+                    eprintln!("{note}");
+                }
                 let explanation = match intent {
                     crate::commands::ask_routing::ExactIntent::SymbolDefinition(ref t) => {
                         let hits = crate::commands::ask_routing::search_symbol_secondary(layout, t);

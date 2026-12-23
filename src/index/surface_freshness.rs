@@ -154,6 +154,8 @@ pub struct ClassifySurfaceFreshness<'a> {
     pub mapping: SurfaceTableProbe,
     pub routes: SurfaceTableProbe,
     pub embeddings: EmbeddingsProbe,
+    /// Derived tables that can lack rows ([`crate::index::derived_rows`]).
+    pub derived: Vec<&'static str>,
     pub permission_denied: bool,
 }
 
@@ -180,6 +182,18 @@ pub fn classify_surface_freshness(input: ClassifySurfaceFreshness<'_>) -> Vec<Su
         input.permission_denied,
     ));
     rows.push(embeddings_row(input.embeddings, input.permission_denied));
+    // Only when something is missing.
+    if !input.derived.is_empty() {
+        rows.push(SurfaceFreshness {
+            id: "derived".into(),
+            status: SurfaceFreshnessStatus::Stale,
+            source: SurfaceFreshnessSource::IndexHead,
+            reason: format!("rows can be missing in {}", input.derived.join(", ")),
+            refresh: refresh_cmd(REFRESH_INDEX_INCREMENTAL, false, input.permission_denied),
+            indexed_head: None,
+            compared_head: None,
+        });
+    }
     rows
 }
 
@@ -580,6 +594,7 @@ mod tests {
                 rows_missing: false,
             },
             embeddings: EmbeddingsProbe::NotConfigured,
+            derived: Vec::new(),
             permission_denied: false,
         }
     }
