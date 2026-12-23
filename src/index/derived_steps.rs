@@ -119,17 +119,17 @@ pub(crate) fn current_program() -> Option<String> {
 }
 
 /// The stored numbers when the steps can be skipped, else the reason to run.
+/// Call it after `incremental_index`, which compares the text of every source
+/// file with its row.
 pub(crate) fn decide(
     conn: &Connection,
-    repo_path: &Path,
     flags: RunFlags,
     program: Option<&str>,
 ) -> Result<StepStats, String> {
     let answer = if !flags.may_skip() {
         Err("the options of this run ask for them".to_string())
     } else if let Some(program) = program {
-        check(conn, repo_path, program)
-            .unwrap_or_else(|e| Err(format!("the index state cannot be read: {e}")))
+        check(conn, program).unwrap_or_else(|e| Err(format!("the index state cannot be read: {e}")))
     } else {
         Err("this build cannot be identified".to_string())
     };
@@ -139,7 +139,7 @@ pub(crate) fn decide(
     answer
 }
 
-fn check(conn: &Connection, repo_path: &Path, program: &str) -> Result<Result<StepStats, String>> {
+fn check(conn: &Connection, program: &str) -> Result<Result<StepStats, String>> {
     let stored: Option<String> = conn
         .query_row(
             "SELECT value FROM index_metadata WHERE key = ?1",
@@ -167,12 +167,6 @@ fn check(conn: &Connection, repo_path: &Path, program: &str) -> Result<Result<St
         if !derived_rows::is_current(conn, table)? {
             return Ok(Err(format!("{} is marked or not tracked", table.name())));
         }
-    }
-    // A file that kept its size and time was not indexed again.
-    if !files_match(conn, repo_path)? {
-        return Ok(Err(
-            "a source file differs from its indexed text".to_string()
-        ));
     }
     Ok(Ok(record.stats))
 }
