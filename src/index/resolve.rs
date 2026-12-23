@@ -78,11 +78,11 @@ pub fn rust_method_call<'a>(
     caller_file_id: i64,
     rust_files: &HashSet<i64>,
 ) -> Option<RustMethodCall<'a>> {
-    (call.call_kind == CallKind::MethodCall && rust_files.contains(&caller_file_id)).then(|| {
+    (call.call_kind == CallKind::MethodCall && rust_files.contains(&caller_file_id)).then_some(
         RustMethodCall {
             self_type: call.self_type.as_deref(),
-        }
-    })
+        },
+    )
 }
 
 /// Outcome of [`resolve_callee`].
