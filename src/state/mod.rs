@@ -75,5 +75,10 @@ pub enum StateError {
         code(state::schema_too_new),
         help("Update this Ledgerful, or run the newer one. The database is unchanged.")
     )]
-    SchemaTooNew { found: usize, supported: usize },
+    SchemaTooNew {
+        found: usize,
+        supported: usize,
+        #[source]
+        source: rusqlite_migration::Error,
+    },
 }

@@ -152,6 +152,5 @@ fn a_database_of_a_newer_release_is_named_and_left_alone() {
     assert!(!ok);
     assert!(stderr.contains("newer Ledgerful"), "{stderr}");
     assert!(stderr.contains(&newer.to_string()), "{stderr}");
-    assert!(!stderr.contains("migration number"), "{stderr}");
     assert_eq!(version(&db), newer);
 }

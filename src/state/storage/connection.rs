@@ -138,14 +138,23 @@ impl StorageManager {
             .into_diagnostic()?
             .try_into()
             .unwrap_or(0);
-        let supported = crate::state::migrations::get_migrations_count();
-        if found > supported {
-            return Err(crate::state::StateError::SchemaTooNew { found, supported }.into());
-        }
         crate::state::migration_prompt::check_and_prompt_migration(&conn, db_existed_before_open)?;
 
-        let migrations = get_migrations();
-        migrations.to_latest(&mut conn).into_diagnostic()?;
+        let supported = crate::state::migrations::get_migrations_count();
+        get_migrations()
+            .to_latest(&mut conn)
+            .map_err(|source| -> miette::Report {
+                if found > supported {
+                    crate::state::StateError::SchemaTooNew {
+                        found,
+                        supported,
+                        source,
+                    }
+                    .into()
+                } else {
+                    miette::Report::from_err(source)
+                }
+            })?;
 
         let cozo_path = db_path
             .parent()
