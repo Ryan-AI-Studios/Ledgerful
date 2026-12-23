@@ -1,6 +1,8 @@
 //! Server binding and startup helpers.
 
-use crate::commands::web::server::sse::{DETECTOR_TICK, spawn_change_detector};
+use crate::commands::web::server::sse::{
+    DETECTOR_TICK, open_owner_connection, spawn_change_detector_with,
+};
 use crate::commands::web::state::AppState;
 use miette::{IntoDiagnostic, Result, miette};
 use std::net::SocketAddr;
@@ -73,8 +75,15 @@ pub async fn serve_listener(
     state: Arc<AppState>,
     external_shutdown: Option<oneshot::Receiver<()>>,
 ) -> Result<()> {
+    // The passive evidence reader refuses without a live SQLite owner, and the
+    // detector's connection is that owner, so open it before any request is
+    // served. Early requests wait in the listener's backlog, for no longer than
+    // SQLite's busy timeout allows each step.
+    let db_path = state.layout.state_subdir().join("ledger.db");
+    let owner = open_owner_connection(db_path.as_std_path());
     // Detector is owned by the server lifetime; cancelled via shutdown watch.
-    let _detector = spawn_change_detector(
+    let _detector = spawn_change_detector_with(
+        owner,
         state.layout.clone(),
         state.event_tx.clone(),
         state.shutdown_rx(),
@@ -127,6 +136,7 @@ pub(crate) fn open_ledger_connection(path: &Path) -> Result<rusqlite::Connection
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::layout::Layout;
     use axum::Router;
     use axum::extract::ConnectInfo;
     use axum::http::{Request, StatusCode};
@@ -149,6 +159,32 @@ mod tests {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
         Ok(next.run(request).await)
+    }
+
+    /// 0729: the first poll of the serve future leaves the ledger held open,
+    /// before a request can be served and before the detector task has run.
+    #[tokio::test]
+    async fn serve_listener_opens_the_ledger_before_it_serves() {
+        use futures_util::FutureExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(camino::Utf8Path::from_path(dir.path()).unwrap());
+        std::fs::create_dir_all(layout.state_subdir()).unwrap();
+        let db = layout.state_subdir().join("ledger.db");
+        let companions = ["ledger.db-wal", "ledger.db-shm"].map(|n| layout.state_subdir().join(n));
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(x INTEGER);")
+            .unwrap();
+        assert!(companions.iter().all(|path| !path.exists()));
+
+        let state = Arc::new(AppState::new(layout, "token".to_string(), None, None, None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let serve = serve_listener(listener, Router::new(), state, None);
+        tokio::pin!(serve);
+        assert!((&mut serve).now_or_never().is_none());
+
+        assert!(companions.iter().all(|path| path.exists()));
     }
 
     #[tokio::test]
