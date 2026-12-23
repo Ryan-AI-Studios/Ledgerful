@@ -3,6 +3,9 @@
 //! The receiver of `x.name()` is unknown. When `name` is here, the call may as
 //! well be the one of `std`, so it is not bound to a local method that happens
 //! to share the name.
+//!
+//! The address lookup method of `std::net` is left out: the network pin (0614)
+//! allows its name only in the modules that open connections.
 
 /// Sorted by bytes for [`is_std_method`].
 const STD_METHODS: &[&str] = &[
@@ -631,7 +634,6 @@ const STD_METHODS: &[&str] = &[
     "to_owned",
     "to_path_buf",
     "to_radians",
-    "to_socket_addrs",
     "to_str",
     "to_string",
     "to_string_lossy",
