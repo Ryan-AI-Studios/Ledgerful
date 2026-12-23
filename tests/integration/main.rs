@@ -94,6 +94,7 @@ mod cli_verify_embedded;
 mod cli_verify_embedded_qualification;
 mod cli_verify_explain_test_mapping;
 mod cli_verify_fast_non_code;
+mod cli_verify_path_rules;
 mod cli_verify_rules;
 mod cli_verify_stacks;
 mod cli_viz;
