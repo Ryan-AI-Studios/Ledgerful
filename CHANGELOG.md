@@ -22,6 +22,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A path rule that matches only a file *predicted* to be affected no longer replaces the automatic checks where `verify` builds the full plan; its commands are added to them.
+- The first change-evidence request after `ledgerful web start` could be refused with 503 `scope-unavailable`, because the daemon served requests before it had opened its database. It now opens it first. When the isolated reader on Linux knows why it refused, `causeCode` is now `companion-missing`, `no-live-owner` or `changed-during-read` instead of `guard-unavailable`.
 - `verify` predictions no longer take the callers and tests of every symbol that shares a name with a changed one (`new`, `text`). In a full plan, predictions decide which path rules add their commands, so a shared name no longer brings the commands of an unrelated file. Calls that are known only by name count only when the name cannot mean an unchanged symbol.
 - `change-context`, `scan --impact`, `review` and affected flows no longer start from a symbol of an unchanged file that has the same qualified name (`DirGuard.new`) as a changed one. Files that must be checked, callers, test gaps and routes of the wrong symbol are gone.
 - A merge commit from `git merge` or `git pull` now finishes its ledger entry and is indexed; before, the entry stayed pending and blocked the next push under `enforce`. Such a merge no longer takes over an open transaction. Existing projects run `ledgerful doctor --apply-hook-refresh` to add the `post-merge` hook.
