@@ -934,7 +934,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 [[package]]
 name = "cozo"
 version = "0.8.2"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=e975ec11cc3dd054665f3a3cb070c0352a218b88#e975ec11cc3dd054665f3a3cb070c0352a218b88"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=ce7d27698d46b2b38a5bcb7e43a5f78c365406ca#ce7d27698d46b2b38a5bcb7e43a5f78c365406ca"
 dependencies = [
  "aho-corasick",
  "approx",
@@ -1697,7 +1697,7 @@ checksum = "dd2e7510819d6fbf51a5545c8f922716ecfb14df168a3242f7d33e0239efe6a1"
 [[package]]
 name = "fast2s"
 version = "0.3.1"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=e975ec11cc3dd054665f3a3cb070c0352a218b88#e975ec11cc3dd054665f3a3cb070c0352a218b88"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=ce7d27698d46b2b38a5bcb7e43a5f78c365406ca#ce7d27698d46b2b38a5bcb7e43a5f78c365406ca"
 dependencies = [
  "hashbrown 0.14.5",
  "postcard",
@@ -2220,7 +2220,7 @@ dependencies = [
  "gix-chunk",
  "gix-error",
  "gix-hash",
- "memmap2 0.9.11",
+ "memmap2",
  "nonempty",
 ]
 
@@ -2491,7 +2491,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "itoa",
  "libc",
- "memmap2 0.9.11",
+ "memmap2",
  "rustix",
  "smallvec",
 ]
@@ -2624,7 +2624,7 @@ dependencies = [
  "gix-trace",
  "gix-utils",
  "gix-zlib",
- "memmap2 0.9.11",
+ "memmap2",
  "parking_lot 0.12.5",
  "tempfile",
 ]
@@ -2648,7 +2648,7 @@ dependencies = [
  "gix-trace",
  "gix-utils",
  "gix-zlib",
- "memmap2 0.9.11",
+ "memmap2",
  "smallvec",
  "uluru",
 ]
@@ -2764,7 +2764,7 @@ dependencies = [
  "gix-tempfile",
  "gix-utils",
  "gix-validate",
- "memmap2 0.9.11",
+ "memmap2",
 ]
 
 [[package]]
@@ -3070,7 +3070,7 @@ dependencies = [
 [[package]]
 name = "graph"
 version = "0.3.1"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=e975ec11cc3dd054665f3a3cb070c0352a218b88#e975ec11cc3dd054665f3a3cb070c0352a218b88"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=ce7d27698d46b2b38a5bcb7e43a5f78c365406ca#ce7d27698d46b2b38a5bcb7e43a5f78c365406ca"
 dependencies = [
  "ahash",
  "atomic_float",
@@ -3084,7 +3084,7 @@ dependencies = [
 [[package]]
 name = "graph_builder"
 version = "0.4.1"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=e975ec11cc3dd054665f3a3cb070c0352a218b88#e975ec11cc3dd054665f3a3cb070c0352a218b88"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=ce7d27698d46b2b38a5bcb7e43a5f78c365406ca#ce7d27698d46b2b38a5bcb7e43a5f78c365406ca"
 dependencies = [
  "atoi",
  "atomic",
@@ -3094,7 +3094,7 @@ dependencies = [
  "fast-float2",
  "linereader",
  "log",
- "memmap2 0.5.10",
+ "memmap2",
  "num",
  "num-format",
  "num_cpus",
@@ -4409,15 +4409,6 @@ name = "memchr"
 version = "2.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b947ae49db0d222b1dbc6b113ce7248a3fc3a6ca21b696717bfc000ba4484d8"
-
-[[package]]
-name = "memmap2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83faa42c0a078c393f6b29d5db232d8be22776a891f8f56e5284faee4a20b327"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "memmap2"
@@ -7053,7 +7044,7 @@ checksum = "b7401a30af6cb5818bb64852270bb722533397edcfc7344954a38f420819ece2"
 [[package]]
 name = "swapvec"
 version = "0.3.0"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=e975ec11cc3dd054665f3a3cb070c0352a218b88#e975ec11cc3dd054665f3a3cb070c0352a218b88"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=ce7d27698d46b2b38a5bcb7e43a5f78c365406ca#ce7d27698d46b2b38a5bcb7e43a5f78c365406ca"
 dependencies = [
  "lz4_flex 0.12.2",
  "miniz_oxide 0.8.9",
@@ -7179,7 +7170,7 @@ dependencies = [
  "lru",
  "lz4_flex 0.14.0",
  "measure_time",
- "memmap2 0.9.11",
+ "memmap2",
  "once_cell",
  "oneshot",
  "rayon",

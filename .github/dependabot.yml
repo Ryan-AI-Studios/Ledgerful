@@ -22,8 +22,6 @@ updates:
           - patch
     # Exact pins must not be rewritten. Keep both intentional `=` pins.
     ignore:
-      - dependency-name: "rayon"
-        # cozo-redux allows rayon below 1.12 only; raise it together with its pin
       - dependency-name: "fs4"
         # Exact pin =0.13.1 — do not rewrite
       - dependency-name: "url"
