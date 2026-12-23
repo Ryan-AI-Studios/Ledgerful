@@ -275,8 +275,10 @@ impl<'c> SeedLookup<'c> {
     /// Without such a row, both
     /// - `file_path` + `symbol_name`, and
     /// - `qualified_name` in another changed file: a moved symbol, or a renamed
-    ///   file that is indexed only at its old place. A symbol that has no
-    ///   qualified name (a free Rust function) is not found there.
+    ///   file that is indexed only at its old place.
+    ///
+    /// A symbol without a qualified name, such as a free function, is indexed
+    /// under its bare name.
     ///
     /// A row in an unchanged file is never a seed, even with the same
     /// `qualified_name`: methods and test helpers of many files share one.
@@ -294,13 +296,11 @@ impl<'c> SeedLookup<'c> {
                 qualified_name: row.get(3)?,
             })
         };
-        let mut same_name: Vec<Seed> = match qualified_name.filter(|qn| !qn.is_empty()) {
-            Some(qn) => self
-                .by_qualified_name
-                .query_map([qn], to_seed)?
-                .collect::<rusqlite::Result<_>>()?,
-            None => Vec::new(),
-        };
+        let qualified_name = qualified_name.filter(|qn| !qn.is_empty()).unwrap_or(name);
+        let mut same_name: Vec<Seed> = self
+            .by_qualified_name
+            .query_map([qualified_name], to_seed)?
+            .collect::<rusqlite::Result<_>>()?;
         if same_name.iter().any(|seed| seed.file_path == file_path) {
             same_name.retain(|seed| seed.file_path == file_path);
             return Ok(same_name);
@@ -1185,6 +1185,19 @@ mod tests {
         let seeds = resolve_seeds(&packet, &conn).unwrap();
         assert_eq!(seeds.len(), 1, "{seeds:?}");
         assert_eq!(seeds[0].symbol_id, moved);
+
+        // A free function has no qualified name in the packet.
+        let free = insert_symbol(&conn, old_f, "text", "text");
+        insert_symbol(&conn, other_f, "text", "text");
+        packet.changes.push(packet.changes[0].clone());
+        if let Some(symbols) = packet.changes[1].symbols.as_mut() {
+            symbols[0].name = "text".into();
+            symbols[0].qualified_name = None;
+        }
+        let seeds = resolve_seeds(&packet, &conn).unwrap();
+        let ids: Vec<i64> = seeds.iter().map(|seed| seed.symbol_id).collect();
+        assert_eq!(ids, [moved, free]);
+        packet.changes.truncate(1);
 
         // Another `run` at the new place does not hide the moved one.
         let new_f = insert_file(&conn, "src/new.rs");
