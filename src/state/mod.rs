@@ -67,4 +67,13 @@ pub enum StateError {
         help("Run 'ledgerful update --migrate' to upgrade the database schema.")
     )]
     SchemaMismatch,
+
+    #[error(
+        "This project's database was upgraded by a newer Ledgerful (schema version {found}; this one supports {supported})."
+    )]
+    #[diagnostic(
+        code(state::schema_too_new),
+        help("Update this Ledgerful, or run the newer one. The database is unchanged.")
+    )]
+    SchemaTooNew { found: usize, supported: usize },
 }

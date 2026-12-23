@@ -133,6 +133,15 @@ impl StorageManager {
         )
         .into_diagnostic()?;
 
+        let found: usize = conn
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .into_diagnostic()?
+            .try_into()
+            .unwrap_or(0);
+        let supported = crate::state::migrations::get_migrations_count();
+        if found > supported {
+            return Err(crate::state::StateError::SchemaTooNew { found, supported }.into());
+        }
         crate::state::migration_prompt::check_and_prompt_migration(&conn, db_existed_before_open)?;
 
         let migrations = get_migrations();
@@ -155,6 +164,40 @@ impl StorageManager {
             is_read_only: false,
             root_path,
         })
+    }
+
+    /// Upgrade the database of an older release before a command reads it, with
+    /// the same question or notice as a write open (0748). Only a declined
+    /// question is an error: where the database cannot be written, it stays as
+    /// it is and the command that needs it says so.
+    pub fn upgrade_older_database(layout: &Layout) -> Result<()> {
+        let db_path = layout.state_subdir().join("ledger.db");
+        let db_path = db_path.as_std_path();
+        let is_older = db_path.exists()
+            && Self::open_sqlite_read_only(db_path, 5000)
+                .into_diagnostic()
+                .and_then(|conn| crate::state::migration_prompt::pending_migration(&conn))
+                .is_ok_and(|pending| pending.is_some());
+        if !is_older {
+            return Ok(());
+        }
+        let Ok(mut conn) = Connection::open(db_path) else {
+            return Ok(());
+        };
+        let notice = crate::state::migration_prompt::ask_or_note_migration(&conn)?;
+        let upgraded = conn
+            .execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+            .into_diagnostic()
+            .and_then(|()| get_migrations().to_latest(&mut conn).into_diagnostic());
+        match upgraded {
+            Ok(()) => {
+                if let Some(notice) = notice {
+                    eprintln!("{notice}");
+                }
+            }
+            Err(error) => debug!("The older database was not upgraded: {error:#}"),
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Utf8Path {

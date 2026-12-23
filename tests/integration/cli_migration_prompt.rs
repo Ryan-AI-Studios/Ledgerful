@@ -52,3 +52,106 @@ fn test_cli_migration_prompt_non_interactive() {
         "Stderr should not contain interactive prompt"
     );
 }
+
+/// A repository whose database has schema version 10.
+fn older_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempdir().unwrap();
+    setup_git_repo(tmp.path());
+    let state = tmp.path().join(".ledgerful/state");
+    std::fs::create_dir_all(&state).unwrap();
+    let db = state.join("ledger.db");
+    let mut conn = Connection::open(&db).unwrap();
+    Migrations::new(ledgerful::state::migrations::m1_to_m10::m1_to_m10())
+        .to_latest(&mut conn)
+        .unwrap();
+    (tmp, db)
+}
+
+fn version(db: &std::path::Path) -> usize {
+    Connection::open(db)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+fn run(root: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
+        .args(args)
+        .env("NON_INTERACTIVE", "1")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// 0748: a command that only reads used to refuse the older database and
+/// upgrade it all the same, so that it worked the second time.
+#[rstest::rstest]
+#[case(&["ledger", "status", "--compact", "--exit-code", "--verify-signatures"])]
+#[case(&["symbols", "--json"])]
+#[case(&["hotspots", "--json"])]
+fn a_reading_command_upgrades_an_older_database_and_answers(#[case] args: &[&str]) {
+    let (tmp, db) = older_repo();
+    let current = ledgerful::state::migrations::get_migrations_count();
+
+    // An empty index may be an error of its own; an old schema may not.
+    let (first, stderr) = run(tmp.path(), args);
+    assert!(first || args[0] != "ledger", "{stderr}");
+    assert!(!stderr.contains("Schema mismatch"), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches(&format!("auto-migrated from v10 to v{current}"))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(version(&db), current);
+
+    let (second, stderr) = run(tmp.path(), args);
+    assert_eq!(second, first, "{stderr}");
+    assert!(!stderr.contains("auto-migrated"), "{stderr}");
+}
+
+/// 0748: the recorder of command times must not upgrade what a command leaves
+/// alone. `--global` never touches the database of the current repository.
+#[test]
+fn a_command_that_leaves_the_database_alone_does_not_upgrade_it() {
+    let (tmp, db) = older_repo();
+    let (_, stderr) = run(tmp.path(), &["timings", "--global", "--json"]);
+    assert_eq!(version(&db), 10, "{stderr}");
+}
+
+#[test]
+fn a_database_of_a_newer_release_is_named_and_left_alone() {
+    let (tmp, db) = older_repo();
+    let (ok, stderr) = run(tmp.path(), &["ledger", "status", "--compact"]);
+    assert!(ok, "{stderr}");
+    let newer = version(&db) + 1;
+    Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", newer as i64)
+        .unwrap();
+
+    let (ok, stderr) = run(
+        tmp.path(),
+        &[
+            "ledger",
+            "start",
+            "a.rs",
+            "--category",
+            "CHORE",
+            "--message",
+            "x",
+        ],
+    );
+    assert!(!ok);
+    assert!(stderr.contains("newer Ledgerful"), "{stderr}");
+    assert!(stderr.contains(&newer.to_string()), "{stderr}");
+    assert!(!stderr.contains("migration number"), "{stderr}");
+    assert_eq!(version(&db), newer);
+}

@@ -174,10 +174,10 @@ pub fn run_with(cli: Cli) -> Result<()> {
     } else if env::var(crate::commands::helpers::LEDGERFUL_STATE_DIR_ENV).is_ok() {
         // Override present: fail closed on relative/empty/invalid values.
         let layout = crate::commands::helpers::get_layout()?;
-        load_startup_config(&layout)?
+        prepare_state(&layout, &cli.command)?
     } else {
         match crate::commands::helpers::get_layout() {
-            Ok(layout) => load_startup_config(&layout)?,
+            Ok(layout) => prepare_state(&layout, &cli.command)?,
             Err(e) => {
                 tracing::debug!("Skipping per-repo startup config (no resolvable worktree): {e}");
                 Default::default()
@@ -304,8 +304,8 @@ pub fn run_with(cli: Cli) -> Result<()> {
             timeout,
             include_mentions,
         ),
-        Commands::Index(args) => dispatch_index(args).or_else(handle_schema_error),
-        Commands::Search(args) => dispatch_search(current_dir, args).or_else(handle_schema_error),
+        Commands::Index(args) => dispatch_index(args),
+        Commands::Search(args) => dispatch_search(current_dir, args),
         Commands::Hotspots { args } => crate::commands::hotspots::execute_hotspots(args),
         Commands::Endpoints(args) => crate::commands::endpoints::execute_endpoints(args),
         Commands::Symbols(args) => crate::commands::symbols::execute_symbols(args),
@@ -367,7 +367,6 @@ pub fn run_with(cli: Cli) -> Result<()> {
                 no_kg_fallback,
                 auto_scan,
             })
-            .or_else(handle_schema_error)
         }
         Commands::Intent { command } => dispatch_intent(command),
         Commands::Reset(ResetArgs {
@@ -709,6 +708,19 @@ const CONFIG_LOAD_FALLBACK_WARN: &str = "Configuration load failed. Using defaul
 const GLOBAL_CONFIG_LOAD_FALLBACK_WARN: &str =
     "Global rollup configuration load failed. Using default configuration.";
 
+/// The startup of an ordinary command: its configuration, and a database that
+/// this version can read. `update` decides about the upgrade itself.
+fn prepare_state(
+    layout: &crate::state::layout::Layout,
+    command: &Commands,
+) -> Result<crate::config::model::Config> {
+    let config = load_startup_config(layout)?;
+    if !matches!(command, Commands::Update(_)) {
+        crate::state::storage::StorageManager::upgrade_older_database(layout)?;
+    }
+    Ok(config)
+}
+
 pub(super) fn load_startup_config(
     layout: &crate::state::layout::Layout,
 ) -> Result<crate::config::model::Config> {
@@ -770,27 +782,6 @@ pub(super) fn load_user_config() -> Result<crate::config::model::Config> {
             Ok(Default::default())
         }
     }
-}
-
-fn handle_schema_error(err: miette::Error) -> Result<()> {
-    let is_schema_mismatch = if let Some(state_err) = err.downcast_ref::<crate::state::StateError>()
-    {
-        matches!(state_err, crate::state::StateError::SchemaMismatch)
-    } else {
-        false
-    };
-
-    if is_schema_mismatch && crate::util::term::is_interactive() {
-        use inquire::Confirm;
-        if let Ok(true) = Confirm::new("Schema mismatch detected. Run 'update --migrate' now?")
-            .with_default(true)
-            .prompt()
-        {
-            crate::commands::update::execute_update(true, false, true, false, false, false, false)?;
-            return Ok(());
-        }
-    }
-    Err(err)
 }
 
 #[cfg(test)]
