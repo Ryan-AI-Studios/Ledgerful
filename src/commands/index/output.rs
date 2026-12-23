@@ -19,6 +19,8 @@ pub(crate) struct IndexOutputStats {
     pub(crate) cent_stats: crate::index::centrality::CentralityStats,
     pub(crate) contracts_summary: Option<crate::contracts::index::ContractsIndexSummary>,
     pub(crate) analyze_graph: bool,
+    /// 0733: steps that were skipped; their numbers are those of the last run.
+    pub(crate) up_to_date_steps: &'static [&'static str],
     /// SCIP augment result (DoD-14: always present when set — never omit for "found nothing").
     pub(crate) scip: Option<crate::scip::ScipIndexJson>,
 }
@@ -118,6 +120,10 @@ pub(crate) fn print_json_output(output: &IndexOutputStats) -> Result<()> {
     let scip_obj = serde_json::to_value(&scip_payload).into_diagnostic()?;
     if let Some(map) = merged.as_object_mut() {
         map.insert("scip".to_string(), scip_obj);
+        map.insert(
+            "up_to_date_steps".to_string(),
+            serde_json::to_value(output.up_to_date_steps).into_diagnostic()?,
+        );
     }
     println!(
         "{}",
@@ -143,6 +149,12 @@ pub(crate) fn print_human_output(output: &IndexOutputStats) {
         );
     }
     println!("  Duration:        {}ms", output.stats.duration_ms);
+    if !output.up_to_date_steps.is_empty() {
+        println!(
+            "  Up to date, not built again: entry points, call graph, routes, data models, \
+             observability"
+        );
+    }
     println!();
     println!("Documentation:");
     println!("  Docs indexed:    {}", output.doc_stats.docs_indexed);
