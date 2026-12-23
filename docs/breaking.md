@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A predicted rule match adds to the full plan (0730)
+
+When a `[[overrides]]` rule in `rules.toml` matched only a file that was predicted to be affected, a full plan held that rule's commands in place of the automatic checks (whitespace, format, lint, the `ci` tests, tests of other languages). It now holds both, so such a run can take longer, and a check that was left out before can fail. A full plan is built by `ledgerful verify --scope full`, and in the quick check for shared infrastructure files and with `--allow-full-fallback`. Global commands and rules that match a changed file replace the automatic checks as before.
+
 ### The full check takes path rules from the work tree (0734)
 
 `ledgerful verify --scope full` took the changed files for `[[overrides]]` in `rules.toml` from the saved impact report only. It now reads them from the work tree, as the quick check does, so it can plan other commands than before, including with no saved report. A saved report of the same change (same files, same `HEAD`) is still used with its predictions. Otherwise predictions are computed from the live change, which holds no symbols. On a clean tree a saved report counts only when it was made at the commit that is checked out, for example by `ledgerful scan --impact --base-ref main`; after a new commit the plan is the one without path rules, and a warning says that the report was not used. The MCP preview `verify_plan` makes a new scan of the work tree, as before: it knows no report of a branch, and its scan replaces the saved report. `verify --health` looks for the programs of the same path rules; it does not say when the change cannot be read.
