@@ -139,6 +139,7 @@ fn collect_py_routes(
                         schema_refs: None,
                         owning_service: None,
                         consumers: None,
+                        arguments: Vec::new(),
                     });
                 }
             }
@@ -168,6 +169,7 @@ fn collect_py_routes(
                     schema_refs: None,
                     owning_service: None,
                     consumers: None,
+                    arguments: Vec::new(),
                 });
             }
         }

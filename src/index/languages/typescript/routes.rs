@@ -116,6 +116,12 @@ fn collect_ts_routes(
                                 schema_refs: None,
                                 owning_service: None,
                                 consumers: None,
+                                arguments: args[1..]
+                                    .iter()
+                                    .filter(|n| n.kind() != "comment")
+                                    .filter_map(|n| n.utf8_text(content.as_bytes()).ok())
+                                    .map(str::to_string)
+                                    .collect(),
                             });
                         }
                     }

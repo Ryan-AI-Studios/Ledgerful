@@ -19,6 +19,34 @@ pub struct ChangeBasis {
     /// The entries of `env_var_deps` whose file is proven not to have referred to
     /// the variable before. Another changed file may have.
     pub new_env_vars: BTreeSet<EnvVarDep>,
+    /// The routes and data models that changed, keyed by `ChangedFile::path`.
+    /// A file without an entry was not compared: all of them count.
+    pub surfaces: Option<BTreeMap<PathBuf, SurfaceChanges>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SurfaceChanges {
+    /// `None` when the routes could not be compared.
+    pub routes: Option<Vec<RouteChange>>,
+    /// `None` when the data models could not be compared.
+    pub models: Option<Vec<ModelChange>>,
+}
+
+/// A route that is new, different or removed, or whose handler changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteChange {
+    pub method: String,
+    pub path_pattern: String,
+    pub removed: bool,
+}
+
+/// A data model that is new, different or removed, or whose declaration changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChange {
+    pub name: String,
+    /// As `DataModel::model_kind`.
+    pub kind: String,
+    pub removed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

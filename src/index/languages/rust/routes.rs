@@ -461,6 +461,7 @@ fn extract_axum_route(
                             schema_refs: schemas,
                             owning_service: None,
                             consumers: None,
+                            arguments: vec![text.to_string()],
                         },
                         builder: builder.clone(),
                     });
@@ -563,6 +564,7 @@ fn extract_decorator_route(
                     schema_refs: schemas,
                     owning_service: None,
                     consumers: None,
+                    arguments: Vec::new(),
                 },
                 builder: enclosing_let_ident(*fn_node, content),
             });

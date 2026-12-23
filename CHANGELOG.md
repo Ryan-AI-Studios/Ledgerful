@@ -21,6 +21,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A route or data model of a changed file is a risk reason only when the change adds, edits or removes it, or edits its handler or declaration. Before, each one that the index held for the file counted, so a small edit in a file with many routes read as high risk. Removed ones are now named as removed. Where the previous version cannot be compared, all still count. See `docs/breaking.md`.
 - `verify` predictions no longer take the callers and tests of every symbol that shares a name with a changed one (`new`, `text`). In a full plan, predictions decide which path rules add their commands, so a shared name no longer brings the commands of an unrelated file. Calls that are known only by name count only when the name cannot mean an unchanged symbol.
 - `change-context`, `scan --impact`, `review` and affected flows no longer start from a symbol of an unchanged file that has the same qualified name (`DirGuard.new`) as a changed one. Files that must be checked, callers, test gaps and routes of the wrong symbol are gone.
 - A merge commit from `git merge` or `git pull` now finishes its ledger entry and is indexed; before, the entry stayed pending and blocked the next push under `enforce`. Such a merge no longer takes over an open transaction. Existing projects run `ledgerful doctor --apply-hook-refresh` to add the `post-merge` hook.

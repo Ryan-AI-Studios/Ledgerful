@@ -208,6 +208,11 @@ fn extract_nethttp_route(
         schema_refs: None,
         owning_service: None,
         consumers: None,
+        arguments: arg_nodes
+            .iter()
+            .skip(1)
+            .map(|n| node_text(*n, content))
+            .collect(),
     })
 }
 
@@ -279,6 +284,11 @@ fn extract_gin_route(
         schema_refs: None,
         owning_service: None,
         consumers: None,
+        arguments: arg_nodes
+            .iter()
+            .skip(1)
+            .map(|n| node_text(*n, content))
+            .collect(),
     })
 }
 

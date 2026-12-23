@@ -2220,6 +2220,33 @@ Signature deltas and runtime usage deltas compare with the same version.
 
 `schemaVersion` is unchanged; only values differ.
 
+### Changed routes and data models (0732)
+
+A route or data model of a changed file is a reason only when the change touches
+it. The extractors of the index run on the previous and the current text of the
+file (Rust, TypeScript `.ts` and `.tsx`, Python and Go).
+
+- `Public API route change: {method} {path}` means the route is new or
+  different, or a function that its handler name points to is not proven
+  unchanged: one in the same file, else one of that name in another changed
+  file. `Public API removal: {method} {path}` means the previous version had it
+  and the current one does not. A changed method or path gives both lines.
+- `Data model changed: {name} ({kind})` means the model is new or different, or
+  its struct, enum, class, interface or type declaration is not proven
+  unchanged. `Data model removed: {name} ({kind})` means it is gone.
+- Moved but equal code is no change. Equal routes count by number. Each line has
+  the same risk weight as before, also a removal.
+- Every route and model of the indexed file is still a reason, as before, when
+  the previous version is unknown, either version has syntax errors (also JSX
+  that the extractor grammar cannot read), the language has no comparison, or
+  the run is prospective.
+- Not seen: a handler in an unchanged or unparsed file, code that an inline or
+  named handler calls, a middleware that wraps the handler by a call in Python or
+  Rust, and, for a model that is read by a row mapper, an edit of the mapper
+  that changes no declaration.
+- `apiRoutes` and `dataModels` of a changed file still list what the index holds
+  for the file, changed or not.
+
 ### Path mode (code vs governance) — 0173 / 0202
 
 Default **`pathMode=code`**: process/governance temporal couplings (conductor /

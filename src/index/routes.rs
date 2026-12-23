@@ -34,6 +34,10 @@ pub struct ExtractedRoute {
     pub owning_service: Option<String>,
     #[serde(default)]
     pub consumers: Option<Vec<String>>,
+    /// What is registered for the path, as written, so that a change of inline
+    /// code or middleware shows (0732). Not stored.
+    #[serde(skip)]
+    pub arguments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -507,6 +511,7 @@ mod tests {
             schema_refs: None,
             owning_service: None,
             consumers: None,
+            arguments: Vec::new(),
         };
         let r2 = r1.clone();
         assert_eq!(r1, r2);

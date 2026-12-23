@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Only changed routes and data models are risk reasons (0732)
+
+Every route and data model that the index held for a changed file was a reason with a risk weight, changed or not. Now only those that the change adds, edits or removes are, so `riskLevel` and `riskReasons` can be lower than before (High starts above 50, Medium above 20). A removed route reads `Public API removal: {method} {path}` and a removed model `Data model removed: {name} ({kind})`, each with the usual weight, so a change that removes or renames one can read higher than before. A new file, or a new route that is not indexed yet, is now named from its text. `apiRoutes` and `dataModels` are unchanged. A library caller that builds `ChangeBasis` by literal must add `surfaces`, and one that builds `ExtractedRoute` must add `arguments`. `schemaVersion` is unchanged.
+
 ### Settings, data models, error handling and routes stay in the index after a commit (0724)
 
 The commit hook, `--auto-index`, the repair of the quick check and `watch` deleted the environment variable references, data models and logging, error handling and telemetry patterns of each file they indexed again. They are now written again. `riskLevel` and `riskReasons` after a commit include them, so a level that read `low` can now read `medium` or higher. API routes are written again too, also the handler of a route whose file did not change. A run that indexes more than 100 files or 2 MiB of files again (deleted files do not count) writes none of these rows and says that they can be missing; run `ledgerful index --incremental` after such a commit.
