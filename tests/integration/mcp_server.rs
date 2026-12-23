@@ -3163,16 +3163,21 @@ to = "ui"
         #[test]
         #[allow(non_snake_case)]
         fn verify_plan_preview_leaves_the_saved_reports__slow() {
-            let tmp = repaired_fixture();
-            let mut session = spawn_session(tmp.path());
+            // Not the temp directory itself: a scan also looks at sibling folders.
+            let tmp = tempdir().expect("tempdir");
+            let root = nested_repo_root(tmp.path());
+            setup_git_repo(&root);
+            std::fs::write(root.join("first.rs"), "pub fn first() {}\n").expect("first.rs");
+            git_add_and_commit(&root, "fixture: plan preview");
+            let mut session = spawn_session(&root);
             session.initialize();
             assert_structured_success(&session.call_tool("scan", json!({})));
-            let reports = tmp.path().join(".ledgerful").join("reports");
+            let reports = root.join(".ledgerful").join("reports");
             let read = |name: &str| std::fs::read(reports.join(name)).expect("saved report");
             let saved = || (read("latest-impact.json"), read("latest-scan.json"));
             let before = saved();
 
-            std::fs::write(tmp.path().join("later.rs"), "pub fn later() {}\n").expect("change");
+            std::fs::write(root.join("later.rs"), "pub fn later() {}\n").expect("change");
             let plan = assert_structured_success(&session.call_tool("verify_plan", json!({})));
             assert!(plan["steps"].is_array(), "{plan}");
             assert!(saved() == before, "the preview replaced a saved report");
