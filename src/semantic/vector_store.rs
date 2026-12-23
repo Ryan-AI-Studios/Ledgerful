@@ -71,6 +71,13 @@ impl HnswRefreshPlan {
     }
 }
 
+/// `cozo_meta` key that names how the vector index was built.
+const INDEX_BUILD_KEY: &str = "snippet_index_build";
+/// Raise this when an existing vector index has to be built again. `2`: an
+/// index changed row by row before cozo-redux `c762e717` keeps wrong link
+/// counts (0743).
+const INDEX_BUILD: &str = "2";
+
 impl<'a> VectorStore<'a> {
     pub fn new(storage: &'a CozoStorage, dim: usize, skip_hnsw: bool) -> Result<Self> {
         Self::new_with_hnsw_threshold(
@@ -150,10 +157,6 @@ impl<'a> VectorStore<'a> {
 
             if !self.skip_hnsw {
                 self.rebuild_hnsw_index()?;
-                // --- Track 54-1: FTS Index for Snippets ---
-                self.storage.run_script(
-                    "::fts create snippet_embedding:fts_idx {extractor: name, tokenizer: Simple}",
-                )?;
             }
         } else {
             // Verify existing dimension
@@ -188,14 +191,54 @@ impl<'a> VectorStore<'a> {
                 return self.setup_schema_inner(true);
             }
 
-            if !self.skip_hnsw {
-                let indices = self.storage.get_indices("snippet_embedding")?;
-                if !indices.contains(&"snippet_idx".to_string()) {
-                    self.rebuild_hnsw_index()?;
-                }
+            if self.storage.is_read_only() {
+                return Ok(());
+            }
+            let indices = self.storage.get_indices("snippet_embedding")?;
+            // 0743: no query reads this text index; it only costs time.
+            if indices.iter().any(|name| name == "fts_idx")
+                && let Err(e) = self
+                    .storage
+                    .run_script("::fts drop snippet_embedding:fts_idx")
+            {
+                warn!("Failed to drop the unused snippet text index: {e}");
+            }
+            if !self.skip_hnsw
+                && (!indices.iter().any(|name| name == "snippet_idx")
+                    || (relations.iter().any(|name| name == "cozo_meta")
+                        && !self.index_build_is_current()?))
+            {
+                self.rebuild_hnsw_index()?;
             }
         }
         Ok(())
+    }
+
+    fn index_build_is_current(&self) -> Result<bool> {
+        let res = self.storage.run_script(&format!(
+            "?[value] := *cozo_meta{{key: '{INDEX_BUILD_KEY}', value}}"
+        ))?;
+        Ok(matches!(
+            res.rows.first().and_then(|row| row.first()),
+            Some(DataValue::Str(value)) if value.as_str() == INDEX_BUILD
+        ))
+    }
+
+    /// Without the mark the next writer builds the index again, so a failure
+    /// here is no error. A store without `cozo_meta` is left as it is: opening
+    /// it reads the missing relation as an old schema.
+    fn mark_index_build(&self) {
+        let marked = self.storage.get_relations().and_then(|relations| {
+            if relations.iter().any(|name| name == "cozo_meta") {
+                self.storage.run_script(&format!(
+                    "?[key, value] <- [['{INDEX_BUILD_KEY}', '{INDEX_BUILD}']] :put cozo_meta"
+                ))?;
+            }
+            Ok(())
+        });
+        if let Err(e) = marked {
+            warn!("Failed to record the vector index build: {e}");
+        }
     }
 
     /// Count embedding **rows** in `snippet_embedding`.
@@ -393,6 +436,7 @@ impl<'a> VectorStore<'a> {
 
         // The store waits for a lock itself.
         self.storage.run_script(&hnsw_script)?;
+        self.mark_index_build();
 
         debug!("HNSW index built successfully");
         Ok(())
@@ -857,6 +901,52 @@ mod tests {
         drop(writer);
         write().expect("write after the lock is gone");
         assert_eq!(store.get_vector_count().expect("count"), 1);
+    }
+
+    /// 0743: a store of an older release gets its vector index built again,
+    /// once, and loses the text index that no query reads.
+    #[test]
+    fn an_older_store_gets_its_vector_index_built_again_once() {
+        let storage = CozoStorage::new_in_memory().expect("store");
+        let run = |script: &str| storage.run_script(script).expect(script);
+        // An index of another shape shows whether it was built again.
+        let plant = || {
+            run("::hnsw drop snippet_embedding:snippet_idx");
+            run(
+                "::hnsw create snippet_embedding:snippet_idx {dim:3,dtype:F32,fields:[embedding],distance:L2,m:7,ef_construction:100}",
+            );
+            format!("{:?}", run("::indices snippet_embedding").rows)
+        };
+        let indices = || format!("{:?}", run("::indices snippet_embedding").rows);
+
+        let store = VectorStore::new(&storage, 3, false).expect("new store");
+        let fresh = indices();
+        assert!(!fresh.contains("fts_idx"), "{fresh}");
+        store
+            .index_chunks(vec![test_chunk("a_fn")], vec![vec![1.0_f32, 0.0, 0.0]])
+            .expect("write");
+
+        // A store that carries the mark keeps its index.
+        let planted = plant();
+        assert_ne!(planted, fresh);
+        VectorStore::new(&storage, 3, false).expect("open a marked store");
+        assert_eq!(indices(), planted);
+
+        run("?[key] <- [['snippet_index_build']] :rm cozo_meta {key}");
+        run("::fts create snippet_embedding:fts_idx {extractor: name, tokenizer: Simple}");
+        assert_ne!(indices(), planted);
+        // With the vector index switched off, only the text index goes.
+        VectorStore::new(&storage, 3, true).expect("open without the vector index");
+        assert_eq!(indices(), planted);
+
+        VectorStore::new(&storage, 3, false).expect("open an older store");
+        assert_eq!(indices(), fresh);
+        let hits = store.query(vec![1.0, 0.0, 0.0], 1).expect("query");
+        assert_eq!(hits.len(), 1);
+
+        let planted = plant();
+        VectorStore::new(&storage, 3, false).expect("open again");
+        assert_eq!(indices(), planted);
     }
 
     /// DoD-2: index_chunks rejects all-zero embeddings independently of the embedder.
