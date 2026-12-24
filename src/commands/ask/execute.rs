@@ -551,9 +551,20 @@ fn validate_backend_configured(
 
             // With a backup, a missing key is a reason to ask it.
             if !has_gemini_key && crate::local_model::egress::machine_backup().is_none() {
-                return Err(miette::miette!(
-                    "Gemini backend selected but GEMINI_API_KEY is not configured. Use --backend local or set the API key."
-                ));
+                // Without a choice Gemini is only the last resort.
+                return Err(if crate::local_model::egress::machine_answers().is_some() {
+                    miette::miette!(
+                        "This machine is set to Gemini, but GEMINI_API_KEY is not set. Set it, or choose another model with `ledgerful config models`."
+                    )
+                } else if crate::local_model::CloudPolicy::from_env().is_forbidden() {
+                    miette::miette!(
+                        "No model is set up to answer. Choose one with `ledgerful config models`."
+                    )
+                } else {
+                    miette::miette!(
+                        "No model is set up to answer. Choose one with `ledgerful config models`, or set GEMINI_API_KEY."
+                    )
+                });
             }
         }
         Backend::Local | Backend::OllamaCloud | Backend::OpenRouter => {
@@ -588,9 +599,16 @@ fn validate_backend_configured(
                     return Err(miette::miette!(
                         "Gemini API key missing and no local model is configured. Please configure either Gemini or a local model (Ollama/llama.cpp)."
                     ));
+                } else if let Some(AnswersMode::Cloud { provider, .. }) =
+                    crate::local_model::egress::machine_answers()
+                {
+                    return Err(miette::miette!(
+                        "This machine is set to {} for answers, but its key or settings are missing. Set them, or choose another model with `ledgerful config models`.",
+                        provider.display_name()
+                    ));
                 } else {
                     return Err(miette::miette!(
-                        "Local model backend selected but not configured. Use --backend gemini or configure a local model."
+                        "No local model is set up. Name one with `ledgerful config models --answers local --url \"<address>\"`."
                     ));
                 }
             }

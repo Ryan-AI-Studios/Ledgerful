@@ -4,7 +4,21 @@ use super::local_model::LocalModelConfig;
 /// The completion and embedding URLs that the `init` template of earlier
 /// releases wrote. A project line equal to one of them was not chosen by the
 /// user, so anything the user did choose wins over it.
-const LEGACY_TEMPLATE_URLS: [&str; 2] = ["http://127.0.0.1:8081", "http://127.0.0.1:8083"];
+pub(crate) const LEGACY_TEMPLATE_URLS: [&str; 2] =
+    ["http://127.0.0.1:8081", "http://127.0.0.1:8083"];
+
+/// The keys of `config` that hold what that template wrote under the same key.
+pub(crate) fn old_template_lines(config: &LocalModelConfig) -> Vec<&'static str> {
+    let [completion, embedding] = LEGACY_TEMPLATE_URLS;
+    let mut keys = Vec::new();
+    if config.base_url == completion {
+        keys.push("local_model.base_url");
+    }
+    if config.embedding_url.as_deref() == Some(embedding) {
+        keys.push("local_model.embedding_url");
+    }
+    keys
+}
 
 pub(crate) fn resolve_bridge_config(config: &BridgeConfig) -> BridgeConfig {
     resolve_bridge_config_with(config, &|name| std::env::var(name).ok())

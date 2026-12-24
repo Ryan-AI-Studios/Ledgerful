@@ -319,7 +319,12 @@ impl<'a> VectorStore<'a> {
         Ok(())
     }
 
-    pub fn index_chunks(&self, chunks: Vec<AstChunk>, embeddings: Vec<Vec<f32>>) -> Result<()> {
+    /// The `$data` rows for `chunks`, or the reason why one must not be stored.
+    fn snippet_rows(
+        &self,
+        chunks: Vec<AstChunk>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<Vec<DataValue>> {
         if chunks.len() != embeddings.len() {
             return Err(miette!("Mismatch between chunks and embeddings length"));
         }
@@ -345,25 +350,6 @@ impl<'a> VectorStore<'a> {
                         .unwrap_or("<unknown>")
                 ));
             }
-        }
-
-        use cozo::ScriptMutability;
-        use std::collections::BTreeMap;
-
-        let refresh_plan = HnswRefreshPlan::for_batch_with_threshold(
-            chunks.len(),
-            self.skip_hnsw,
-            self.hnsw_rebuild_threshold,
-        );
-        let mut rebuild_after_put = refresh_plan.rebuild_after_put;
-        if refresh_plan.drop_before_put {
-            debug!(
-                "Large semantic batch detected ({} chunks). Temporarily dropping HNSW index for stable ingestion.",
-                chunks.len()
-            );
-            let _ = self
-                .storage
-                .run_script("::hnsw drop snippet_embedding:snippet_idx");
         }
 
         let mut data_rows = Vec::new();
@@ -393,6 +379,111 @@ impl<'a> VectorStore<'a> {
             data_rows.push(DataValue::List(Box::new(row)));
         }
 
+        Ok(data_rows)
+    }
+
+    /// Whether a write of `new_rows` snippets drops the vector index first and
+    /// builds it once afterwards.
+    pub(crate) fn rebuilds_index_for(&self, new_rows: usize) -> bool {
+        HnswRefreshPlan::for_batch_with_threshold(
+            new_rows,
+            self.skip_hnsw,
+            self.hnsw_rebuild_threshold,
+        )
+        .rebuild_after_put
+    }
+
+    /// Until [`Self::rebuild_hnsw_index`], queries compare with every vector.
+    pub(crate) fn drop_hnsw_index(&self) {
+        // Fails only when there is no index.
+        let _ = self
+            .storage
+            .run_script("::hnsw drop snippet_embedding:snippet_idx");
+    }
+
+    /// Replace the snippets of `files` (key, content hash) by `chunks` and record
+    /// the hashes. Returns `true` when a damaged vector index had to be dropped.
+    ///
+    /// One transaction, so that a run that stops at any moment leaves each file
+    /// either as it was or complete with its hash.
+    pub(crate) fn replace_files(
+        &self,
+        files: &[(String, String)],
+        chunks: Vec<AstChunk>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<bool> {
+        use std::collections::BTreeMap;
+
+        let data_rows = self.snippet_rows(chunks, embeddings)?;
+        let paths: Vec<DataValue> = files
+            .iter()
+            .map(|(key, _)| DataValue::from(vec![DataValue::from(key.as_str())]))
+            .collect();
+        let hashes: Vec<DataValue> = files
+            .iter()
+            .map(|(key, hash)| {
+                DataValue::from(vec![
+                    DataValue::from(key.as_str()),
+                    DataValue::from(hash.as_str()),
+                ])
+            })
+            .collect();
+
+        let mut scripts = vec![(
+            "paths[file_path] <- $paths\n\
+             ?[file_path, name, line_offset] := paths[file_path], *snippet_embedding{file_path, name, line_offset}\n\
+             :rm snippet_embedding {file_path, name, line_offset}",
+            BTreeMap::from([("paths".to_string(), DataValue::from(paths))]),
+        )];
+        if !data_rows.is_empty() {
+            scripts.push((
+                "?[file_path, name, line_offset, embedding] <- $data :put snippet_embedding",
+                BTreeMap::from([("data".to_string(), DataValue::from(data_rows))]),
+            ));
+        }
+        scripts.push((
+            "?[file_path, content_hash] <- $data :put semantic_file_hash",
+            BTreeMap::from([("data".to_string(), DataValue::from(hashes))]),
+        ));
+
+        let mut attempts = 0;
+        loop {
+            match self.storage.run_atomically(scripts.clone()) {
+                Ok(()) => return Ok(attempts > 0),
+                Err(e) if attempts < 3 && is_damaged_index(&e) => {
+                    attempts += 1;
+                    warn!(
+                        "HNSW storage issue detected ({e}). Attempting self-healing (attempt {attempts}/3)..."
+                    );
+                    self.drop_hnsw_index();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn index_chunks(&self, chunks: Vec<AstChunk>, embeddings: Vec<Vec<f32>>) -> Result<()> {
+        use cozo::ScriptMutability;
+        use std::collections::BTreeMap;
+
+        let batch_len = chunks.len();
+        let data_rows = self.snippet_rows(chunks, embeddings)?;
+
+        let refresh_plan = HnswRefreshPlan::for_batch_with_threshold(
+            batch_len,
+            self.skip_hnsw,
+            self.hnsw_rebuild_threshold,
+        );
+        let mut rebuild_after_put = refresh_plan.rebuild_after_put;
+        if refresh_plan.drop_before_put {
+            debug!(
+                "Large semantic batch detected ({batch_len} chunks). Temporarily dropping HNSW index for stable ingestion."
+            );
+            let _ = self
+                .storage
+                .run_script("::hnsw drop snippet_embedding:snippet_idx");
+        }
+
         if data_rows.is_empty() {
             return Ok(());
         }
@@ -412,11 +503,7 @@ impl<'a> VectorStore<'a> {
                 ScriptMutability::Mutable,
             ) {
                 Ok(_) => break,
-                Err(e)
-                    if attempts < max_attempts
-                        && (e.to_string().contains("Invalid neighbor degree")
-                            || e.to_string().contains("corruption")) =>
-                {
+                Err(e) if attempts < max_attempts && is_damaged_index(&e) => {
                     attempts += 1;
                     warn!(
                         "HNSW storage issue detected ({}). Attempting self-healing (attempt {}/{})...",
@@ -739,6 +826,12 @@ fn truncate_hits(mut hits: Vec<SemanticHit>, k: usize) -> Vec<SemanticHit> {
     hits
 }
 
+/// The write errors that a drop of the vector index can cure.
+fn is_damaged_index(error: &miette::Report) -> bool {
+    let message = error.to_string();
+    message.contains("Invalid neighbor degree") || message.contains("corruption")
+}
+
 /// True when every element is exactly `0.0` (all-zero / zero-length check
 /// for DoD-2 / DoD-7). Does **not** use a norm threshold (spec §6).
 fn is_all_zero(vector: &[f32]) -> bool {
@@ -971,6 +1064,47 @@ mod tests {
         let planted = plant();
         store.refresh_older_indexes().expect("second time");
         assert_eq!(indices(), planted);
+    }
+
+    /// 0758: a write that fails half way leaves the old snippets and no hash.
+    #[test]
+    fn replace_files_takes_effect_as_a_whole_or_not_at_all() {
+        let storage = CozoStorage::new_in_memory().expect("store");
+        let store = VectorStore::new_without_hnsw(&storage, 3).expect("store");
+        store
+            .index_chunks(vec![test_chunk("old_fn")], vec![vec![1.0_f32, 0.0, 0.0]])
+            .expect("write");
+        let files = [("t.rs".to_string(), "hash".to_string())];
+        let replace = || {
+            store.replace_files(
+                &files,
+                vec![test_chunk("new_fn")],
+                vec![vec![0.0_f32, 1.0, 0.0]],
+            )
+        };
+        let names = || {
+            let rows = storage
+                .run_script("?[name] := *snippet_embedding{name}")
+                .expect("names")
+                .rows;
+            format!("{rows:?}")
+        };
+
+        // Without the hash relation the last statement fails.
+        replace().expect_err("no hash relation");
+        assert!(names().contains("old_fn"), "{}", names());
+        assert!(!names().contains("new_fn"), "{}", names());
+
+        storage
+            .run_script(":create semantic_file_hash {file_path => content_hash: String}")
+            .expect("hash relation");
+        assert!(!replace().expect("replace"));
+        assert!(names().contains("new_fn"), "{}", names());
+        assert!(!names().contains("old_fn"), "{}", names());
+        let hashes = storage
+            .run_script("?[file_path] := *semantic_file_hash{file_path}")
+            .expect("hashes");
+        assert_eq!(hashes.rows.len(), 1);
     }
 
     /// DoD-2: index_chunks rejects all-zero embeddings independently of the embedder.

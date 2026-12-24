@@ -84,6 +84,20 @@ pub(crate) fn publish_loaded(
     }
 }
 
+/// For callers that go on after [`load_config`] failed: the defaults, with the
+/// environment and this machine's model choice, which a broken project file must
+/// not drop. Callers never log that error: it can quote the file.
+pub(crate) fn config_of_machine_alone(layout: &Layout) -> Config {
+    // Numbered before the file is read and published like any other load.
+    let seq = crate::local_model::egress::begin_host_config_load();
+    let machine = machine::read_machine(layout);
+    let loaded = finalize_loaded(Config::default(), Vec::new(), &machine.models)
+        .map(|loaded| (loaded, machine.models.host_urls()));
+    publish_loaded(seq, machine.models.answers_mode(), loaded)
+        .map(|(config, _)| config)
+        .unwrap_or_default()
+}
+
 /// A loaded config with its unknown keys, plus the host-controlled model URLs.
 pub(crate) type LoadedWithHostUrls = ((Config, Vec<String>), Vec<String>);
 
@@ -126,7 +140,9 @@ pub(crate) fn load_config_and_host_urls(
         return Ok((loaded, host_urls));
     };
 
-    let (config, unknown) = parse_project_toml(&content)?;
+    let (config, unknown) = miette::WrapErr::wrap_err_with(parse_project_toml(&content), || {
+        format!("Cannot read the project config {path}: fix or delete that file")
+    })?;
     Ok((
         finalize_loaded(config, unknown, &machine.models)?,
         machine.models.host_urls(),
@@ -557,6 +573,23 @@ pub fn doctor_config_findings(layout: &Layout) -> Vec<crate::doctor::finding::Do
         return findings;
     }
 
+    // The file as written: the loaded config has the environment in it.
+    let old_lines = fs::read_to_string(&path)
+        .ok()
+        .and_then(|content| parse_project_toml(&content).ok())
+        .map(|(config, _)| crate::config::model::old_template_lines(&config.local_model))
+        .unwrap_or_default();
+    if !old_lines.is_empty() {
+        findings.push(DoctorFinding::info(
+            "model-template-lines",
+            DoctorCategory::Optional,
+            format!(
+                "The project config has {} as an earlier `ledgerful init` wrote it, so it does not count as your choice. Choose the model servers of this computer with `ledgerful config models`, which wins over it.",
+                old_lines.join(" and ")
+            ),
+        ));
+    }
+
     match load_config_with_unknown_keys(layout) {
         Ok((_cfg, unknown)) if unknown.is_empty() => {}
         Ok((_cfg, unknown)) => {
@@ -779,6 +812,26 @@ x = 1
             "expected one legacy-config: {findings:?}"
         );
         findings[0].message.clone()
+    }
+
+    #[test]
+    fn doctor_names_only_the_lines_an_earlier_init_wrote() {
+        let [completion, embedding] = crate::config::model::LEGACY_TEMPLATE_URLS;
+        let (_tmp, layout) = project_layout(Some(&format!(
+            "[local_model]\nbase_url = \"{completion}\"\nembedding_url = \"{embedding}\"\n"
+        )));
+        let message = legacy_message(&layout);
+        assert!(
+            message.contains("local_model.base_url and local_model.embedding_url"),
+            "{message}"
+        );
+        assert!(!message.contains(completion), "{message}");
+
+        // The template never wrote these: they are the user's own.
+        let (_tmp, layout) = project_layout(Some(&format!(
+            "[local_model]\nbase_url = \"{embedding}\"\ngeneration_url = \"{completion}\"\n"
+        )));
+        assert!(doctor_config_findings(&layout).is_empty());
     }
 
     #[test]

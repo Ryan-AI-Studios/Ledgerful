@@ -69,7 +69,8 @@ pub fn execute_config_models(args: ModelsArgs) -> Result<()> {
     let both = args.answers.is_some() && args.embeddings.is_some();
     let mut models = match current.problem {
         // A broken file may be replaced whole, never half.
-        Some(problem) if current.refused || !both => {
+        Some(problem) if current.refused => return Err(miette::miette!("{problem}.")),
+        Some(problem) if !both => {
             return Err(miette::miette!(
                 "{problem}. Fix or delete it, or set --answers and --embeddings together."
             ));

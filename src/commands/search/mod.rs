@@ -248,6 +248,7 @@ pub fn execute_search(args: SearchArgs) -> Result<()> {
             });
             (question, ready)
         };
+        let mut foreign_hits = 0;
         let (mut results, query_succeeded, semantic_readiness) = match semantic_ready {
             Ok((semantic_engine, readiness)) => {
                 emit_readiness(&mut collector, &args, &readiness);
@@ -263,6 +264,7 @@ pub fn execute_search(args: SearchArgs) -> Result<()> {
                 match query_result {
                     Ok((r, filtered_foreign)) => {
                         if filtered_foreign > 0 {
+                            foreign_hits = filtered_foreign;
                             collector.set_filtered_foreign_count(filtered_foreign);
                             debug!(
                                 "Semantic query filtered {filtered_foreign} foreign path hit(s) outside work root"
@@ -430,7 +432,11 @@ pub fn execute_search(args: SearchArgs) -> Result<()> {
             println!(
                 "{} ⚠️ {}",
                 "WARN".if_supports_color(Stream::Stdout, |s| s.style(Style::new().yellow().bold())),
-                crate::semantic::semantic_empty_result_message(readiness)
+                if foreign_hits > 0 {
+                    crate::semantic::semantic_foreign_index_message().to_string()
+                } else {
+                    crate::semantic::semantic_empty_result_message(readiness)
+                }
             );
         }
     }

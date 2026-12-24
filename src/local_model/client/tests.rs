@@ -3398,3 +3398,47 @@ fn a_cloud_default_without_a_key_asks_the_local_backup() {
     assert_eq!(answer.as_deref(), Ok("here"));
     assert_eq!(requests.calls(), 1);
 }
+
+/// `[AskMeta] provider=` is taken from the answer, also without a local model.
+#[test]
+#[serial_test::serial(env)]
+fn an_answer_names_the_provider_that_gave_it() {
+    use crate::config::model::Provider;
+    let _iso = isolate_cloud_env();
+    let server = MockServer::start();
+    let _requests = answering(&server, 200, "fine");
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &server.base_url());
+    for (local, expected) in [
+        (String::new(), Provider::OpenRouter),
+        (server.base_url(), Provider::Local),
+    ] {
+        let answer = complete_with_hard_deadline(
+            &test_config(&local),
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(5),
+        )
+        .expect("answer");
+        assert_eq!(answer.provider, expected);
+    }
+}
+
+#[test]
+fn advice_names_what_decides_the_local_address() {
+    use super::complete::address_setting;
+    let used = "http://127.0.0.1:9";
+    let command = "ledgerful config models --answers local --url";
+    let only = |wanted: &'static str, value: &'static str| {
+        move |name: &str| (name == wanted).then(|| value.to_string())
+    };
+    assert!(address_setting(used, &|_| None).contains(command));
+    assert!(address_setting(used, &|_| Some(" ".to_string())).contains(command));
+    let general = only("LEDGERFUL_LOCAL_MODEL_URL", "http://127.0.0.1:9/");
+    assert!(address_setting(used, &general).contains("LEDGERFUL_LOCAL_MODEL_URL"));
+    let side = only("LEDGERFUL_LOCAL_GENERATION_URL", "http://127.0.0.1:9");
+    assert!(address_setting(used, &side).contains("LEDGERFUL_LOCAL_GENERATION_URL"));
+    // A project line for answers wins over the general variable.
+    let other = only("LEDGERFUL_LOCAL_MODEL_URL", "http://127.0.0.1:10");
+    assert_eq!(address_setting(used, &other), "the project config");
+}

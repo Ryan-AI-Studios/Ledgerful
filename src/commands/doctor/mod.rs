@@ -193,7 +193,7 @@ pub fn execute_doctor(opts: DoctorRunOpts) -> Result<()> {
         Ok(c) => c,
         Err(_) => {
             tracing::debug!("doctor config load failed (continuing with defaults)");
-            crate::config::model::Config::default()
+            crate::config::load::config_of_machine_alone(&layout)
         }
     };
     let mut model_config = config.local_model.clone();
@@ -206,7 +206,9 @@ pub fn execute_doctor(opts: DoctorRunOpts) -> Result<()> {
 
     let model_cfg_embed = model_config.clone();
     let local_model_for_embed = config.local_model.clone();
-    let generation_configured = !config.local_model.generation_model.is_empty();
+    // A server without a model name counts when `ask` would use it.
+    let generation_configured = !config.local_model.generation_model.is_empty()
+        || crate::commands::ask::asks_local_server(&config);
     let generation_endpoint = config
         .local_model
         .generation_url

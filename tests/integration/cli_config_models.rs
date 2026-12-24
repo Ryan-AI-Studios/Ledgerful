@@ -199,9 +199,10 @@ fn config_home_inside_the_repository_is_refused() {
     };
     let out = write(&inside);
     assert!(!out.status.success(), "{}", combined(&out));
-    assert!(!inside.join("machine.toml").exists());
+    assert!(!inside.exists(), "a refused write leaves no folder behind");
 
     // Planted by the repository: refused, so both sides are off.
+    std::fs::create_dir_all(&inside).expect("repository folder");
     std::fs::write(
         inside.join("machine.toml"),
         "[answers]\nuse = \"local\"\nurl = \"http://127.0.0.1:9000\"\n",
@@ -348,4 +349,106 @@ fn config_models_backup_is_set_shown_and_dropped_when_it_no_longer_fits() {
     assert!(models(&["--backup", "none"]).status.success());
     assert!(view()["answers"]["backup"].is_null());
     assert_eq!(view()["answers"]["use"], "cloud");
+}
+
+/// 0757: a server without a model name is one that `ask` uses, so `doctor`
+/// names it, also when a broken project config leaves the environment alone.
+#[test]
+fn doctor_names_a_server_without_a_model_name() {
+    let project = "[local_model]\ntimeout_secs = 3\n";
+    let fx = fixture("");
+    let config = fx.root.join(".ledgerful/config.toml");
+    std::fs::write(&config, project).expect("write config");
+    let none = combined(&run(&fx, &["doctor"]));
+    assert!(
+        none.contains("Completion Model:    Not configured"),
+        "{none}"
+    );
+
+    for text in [project, "not = [ toml"] {
+        std::fs::write(&config, text).expect("write config");
+        let out = ledgerful(&fx)
+            .arg("doctor")
+            .env("LEDGERFUL_LOCAL_MODEL_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("spawn doctor");
+        let shown = combined(&out);
+        let line = shown
+            .lines()
+            .find(|line| line.starts_with("Completion Model:"))
+            .unwrap_or_default();
+        assert!(!line.contains("Not configured"), "{text}: {shown}");
+    }
+
+    // With a provider list `ask` uses the local server before any cloud entry.
+    std::fs::write(
+        &config,
+        "[local_model]\nbase_url = \"http://127.0.0.1:9\"\n\n[[ask.providers.priority]]\nbackend = \"gemini\"\n",
+    )
+    .expect("write config");
+    let out = ledgerful(&fx)
+        .arg("doctor")
+        .env("GEMINI_API_KEY", "test-key-not-real")
+        .output()
+        .expect("spawn doctor");
+    let shown = combined(&out);
+    assert!(
+        !shown.contains("Completion Model:    Not configured"),
+        "{shown}"
+    );
+
+    // With only a Gemini key `ask` does not use that server.
+    let probe = ConnProbe::start();
+    std::fs::write(
+        &config,
+        format!("[local_model]\nbase_url = \"{}\"\n", probe.url()),
+    )
+    .expect("write config");
+    let out = ledgerful(&fx)
+        .arg("doctor")
+        .env("GEMINI_API_KEY", "test-key-not-real")
+        .env("LEDGERFUL_LOCAL_EMBEDDING_URL", "http://127.0.0.1:9")
+        .output()
+        .expect("spawn doctor");
+    let shown = combined(&out);
+    assert!(
+        shown.contains("Completion Model:    Not configured"),
+        "{shown}"
+    );
+}
+
+/// 0757: without any model, the advice is not another `--backend` that fails.
+#[test]
+fn ask_without_a_model_names_the_command_that_sets_one() {
+    let fx = fixture("");
+    build_lexical_index(&fx);
+    let local: &[&str] = &["ask", "--backend", "local", "--", QUESTION];
+    for args in [&["ask", "--", QUESTION][..], local] {
+        let shown = combined(&run(&fx, args));
+        assert!(
+            shown.contains("ledgerful config models"),
+            "{args:?}: {shown}"
+        );
+        assert!(!shown.contains("--backend gemini"), "{args:?}: {shown}");
+        assert!(!shown.contains("--backend local"), "{args:?}: {shown}");
+    }
+
+    // A machine set to a cloud provider lacks its key, not a local model.
+    let out = run(
+        &fx,
+        &[
+            "config",
+            "models",
+            "--answers",
+            "cloud",
+            "--provider",
+            "openrouter",
+        ],
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let shown = combined(&run(&fx, &["ask", "--", QUESTION]));
+    assert!(
+        shown.contains("This machine is set to OpenRouter"),
+        "{shown}"
+    );
 }

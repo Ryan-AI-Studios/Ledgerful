@@ -451,6 +451,47 @@ impl CozoStorage {
         })
     }
 
+    /// Run `scripts` in one write transaction: all of them take effect or none.
+    pub(crate) fn run_atomically(
+        &self,
+        scripts: Vec<(&str, std::collections::BTreeMap<String, DataValue>)>,
+    ) -> Result<()> {
+        let WriteTxWorker {
+            sender,
+            receiver,
+            worker,
+        } = self.begin_write_tx()?;
+        let mut outcome: Result<()> = Ok(());
+        for (script, params) in scripts {
+            // A transaction that could not start has left its error and gone,
+            // so the reply is read also when the send fails.
+            let _ = sender.send(TransactionPayload::Query((script.to_string(), params)));
+            outcome = match receiver.recv() {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(miette::miette!("CozoDB script error: {e:?}")),
+                Err(e) => Err(miette::miette!("CozoDB write transaction ended: {e}")),
+            };
+            if outcome.is_err() {
+                break;
+            }
+        }
+        if outcome.is_ok() {
+            let _ = sender.send(TransactionPayload::Commit);
+            outcome = match receiver.recv() {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(miette::miette!("CozoDB commit failed: {e:?}")),
+                Err(e) => Err(miette::miette!("CozoDB write transaction ended: {e}")),
+            };
+        } else {
+            let _ = sender.send(TransactionPayload::Abort);
+        }
+        drop(sender);
+        if worker.join().is_err() {
+            return Err(miette::miette!("CozoDB write transaction worker panicked"));
+        }
+        outcome
+    }
+
     fn require_writable(&self) -> Result<()> {
         if self.is_read_only {
             return Err(miette::miette!(
