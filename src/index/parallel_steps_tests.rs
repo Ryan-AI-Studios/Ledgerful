@@ -184,7 +184,6 @@ fn rows(indexer: &ProjectIndexer, table: &str) -> Vec<Vec<String>> {
         .expect("prepare");
     let columns: Vec<usize> = statement
         .column_names()
-        .iter()
         .enumerate()
         .filter(|(_, name)| !name.ends_with("_at"))
         .map(|(index, _)| index)
