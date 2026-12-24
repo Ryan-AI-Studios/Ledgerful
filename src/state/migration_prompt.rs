@@ -133,6 +133,20 @@ pub(crate) fn check_and_prompt_migration(
     )
 }
 
+/// As [`check_and_prompt_migration`] for an existing database, but the notice is
+/// returned, so that the caller prints it once the upgrade has succeeded.
+pub(crate) fn ask_or_note_migration(conn: &Connection) -> miette::Result<Option<String>> {
+    let mut notice = None;
+    check_and_prompt_migration_with(
+        conn,
+        true,
+        crate::util::term::is_interactive(),
+        &mut std::io::stdin().lock(),
+        |text| notice = Some(text.to_string()),
+    )?;
+    Ok(notice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

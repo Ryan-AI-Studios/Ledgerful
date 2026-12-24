@@ -26,6 +26,10 @@ A value in `.ledgerful/config.toml` used to win over `LEDGERFUL_LOCAL_MODEL_URL`
 
 `ledgerful config models` writes `machine.toml` in the user config directory. It stands above project values, for existing projects too; without the file nothing changes, except that a change from a local model to a cloud provider is now named on stderr. See [installation](installation.md#models-on-this-machine). With a choice made, `local_model.base_url` is empty in the effective config and the address is in `generation_url` or `embedding_url`. An unusable or empty file turns both sides off, and a choice on either side means that no rerank model is used. A library caller that matches on `ForbiddenCause` or `RowOrigin` has a new `Machine` variant to handle.
 
+### Exported documents that no longer exist (0738)
+
+`ledgerful index --export-docs` no longer writes `adr_staleness`, `call_graph_detail`, `change_hotspots`, `coverage_gaps`, `data_flow_diagram`, `dependency_health`, `federation_summary`, `observability_signals`, `semantic_neighbors`, `service_boundary`, `symbol_table` or `token_provenance`: they were empty, held one sentence or listed internal ids. `--export-docs --doc-type` now refuses these and other unknown names, and `--doc-type` alone, which did nothing, is an error. Files that an older release wrote stay in `.ledgerful/docs`; delete them if you do not want them. The Rust items `ledgerful::docs::generator`, `docs::templates` and `docs::types` are replaced by `ledgerful::docs::export`.
+
 ### Exact semantic search and one index rebuild (0743)
 
 `ledger.cozo` keeps its format, and an older Ledgerful can still open it. The first `ledgerful index --semantic` builds the vector index of an existing store again, once, because row changes by older versions left wrong link counts in it, and removes the text index `snippet_embedding:fts_idx`, which no query read. Embeddings are kept. Results can change, because a query now compares with every vector in stores of up to about 50,000 snippets, where the index used to miss some near ones.
