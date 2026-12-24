@@ -114,6 +114,9 @@ fn no_answer_reason(error: &str) -> Option<String> {
     if starts("Gemini request failed after") || starts("Gemini HTTP error: ") {
         return Some("it is not reachable".to_string());
     }
+    if let Some(rest) = error.strip_prefix("Reply carried error ") {
+        return status_reason(leading_code(rest)?);
+    }
     if let Some(rest) = error.strip_prefix("Gemini API error ") {
         let code = leading_code(rest)?;
         // Gemini refuses a wrong key with 400.
@@ -173,6 +176,7 @@ mod tests {
             "Failed to parse completion response: eof",
             "Failed to parse Ollama native response: timed out reading response",
             "Failed to parse Gemini response: eof",
+            "Reply carried error 502: provider failed",
             "Gemini API error 403: denied",
             "Gemini API error 400: API key not valid. Please pass a valid API key.",
             "Gemini HTTP error: refused",
@@ -186,6 +190,7 @@ mod tests {
             "Local model server returned empty content (reasoning only: 3 chars)",
             "Local model server redirect refused",
             "No completion choices returned",
+            "Reply carried error 400: error 502: in the message",
             "Unexpected completion response: invalid type: sequence, expected a string",
             "Unexpected Ollama native response: missing field `message`",
             "cloud_policy_forbidden: the key is sent only to its own origin",

@@ -3218,6 +3218,7 @@ fn a_null_or_unexpected_answer_leaves_the_backup_alone() {
         serde_json::json!({ "choices": [{ "message": { "content": null }, "finish_reason": "length" }] }),
         serde_json::json!({ "choices": [{ "message": { "content": ["a", "b"] } }] }),
         serde_json::json!({ "error": "not today" }),
+        serde_json::json!({ "error": { "code": 400, "message": "too long" } }),
     ] {
         let local = MockServer::start();
         let local_requests = local.mock(|when, then| {
@@ -3348,6 +3349,37 @@ fn a_slow_or_unreadable_default_leaves_the_backup_its_time() {
         assert_eq!(local_requests.calls(), 1, "slow: {slow}");
         assert_eq!(cloud_requests.calls(), 1, "slow: {slow}");
     }
+}
+
+/// OpenRouter reports a failed provider with HTTP 200 and an error object.
+#[test]
+#[serial_test::serial(env)]
+fn an_error_inside_a_200_reply_asks_the_backup() {
+    let _iso = isolate_cloud_env();
+    let local = MockServer::start();
+    let local_requests = answering(&local, 200, "here");
+    let cloud = MockServer::start();
+    let cloud_requests = cloud.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path("/v1/chat/completions");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .json_body(serde_json::json!({
+                "error": { "code": 502, "message": "provider failed" }
+            }));
+    });
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+    let _machine = Machine::set(cloud_then_local());
+    let answer = complete_with_hard_deadline(
+        &test_config(&local.base_url()),
+        &test_messages(),
+        &CompletionOptions::default(),
+        Some(5),
+    )
+    .map(|answer| answer.text);
+    assert_eq!(answer.as_deref(), Ok("here"));
+    assert_eq!((local_requests.calls(), cloud_requests.calls()), (1, 1));
 }
 
 #[test]

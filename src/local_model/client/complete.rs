@@ -1210,6 +1210,16 @@ fn read_reply<T: serde::de::DeserializeOwned>(
     let value: serde_json::Value = response
         .into_json()
         .map_err(|e| format!("Failed to parse {what}: {e}"))?;
+    // OpenRouter reports a provider's failure as HTTP 200 with `error` and no
+    // answer. Its code counts like an HTTP status.
+    if value.get("choices").is_none()
+        && value.get("message").is_none()
+        && let Some(code) = value["error"]["code"].as_u64()
+    {
+        let message = value["error"]["message"].as_str().unwrap_or("no message");
+        let message: String = message.chars().take(200).collect();
+        return Err(format!("Reply carried error {code}: {message}"));
+    }
     serde_json::from_value(value).map_err(|e| format!("Unexpected {what}: {e}"))
 }
 
