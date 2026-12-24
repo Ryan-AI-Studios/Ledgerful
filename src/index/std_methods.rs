@@ -1,4 +1,5 @@
-//! Method names of the Rust standard library (0739).
+//! Method names of the Rust standard library (0739), and a few that many other
+//! crates use (0762).
 //!
 //! The receiver of `x.name()` is unknown. When `name` is here, the call may as
 //! well be the one of `std`, so it is not bound to a local method that happens

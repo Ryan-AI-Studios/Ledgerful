@@ -71,7 +71,9 @@ In doubt the candidate stays. The module tree comes from the `mod` lines,
 `#[path]` included, up to a crate root of Cargo's layout. A file that no such
 line leads to (a module declared inside a macro or an inline module, an
 `include!`d file, a crate root that `Cargo.toml` puts elsewhere) is exempt from
-the visibility filter, as caller and as target. The number of arguments is not
+the visibility filter, as caller and as target. So is every file with the name
+of a module that is declared inside an inline module or under a conditional
+`#[path]`, and what is below it. The number of arguments is not
 checked for a function with a `cfg` on a parameter or with an attribute that is
 not known to leave the parameters alone. Neither filter applies when two
 declarations that share one index row, such as `cfg` twins, differ.
