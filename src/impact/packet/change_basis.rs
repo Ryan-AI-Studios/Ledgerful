@@ -66,6 +66,9 @@ pub struct SymbolComparison {
     pub missing: Vec<Symbol>,
     /// Both versions were read without syntax errors, so `missing` are removals.
     pub removal_proven: bool,
+    /// Functions and methods, private ones too, that are proven removed and did
+    /// not move to another changed file.
+    pub removed_callables: Vec<Symbol>,
     /// Code outside all symbols and what stands in front of them differs.
     pub outside_changed: bool,
     /// A symbol that gets no reason of its own was edited, added or removed.

@@ -1,0 +1,783 @@
+//! Calls that still name a function that the change removed (0767).
+//!
+//! An index from before the edit still has the function and the calls bound to
+//! it. A newer one has only the calls, with the name as written, so such a call
+//! counts only when what was written says which function it means.
+
+use crate::impact::enrichment::blast::{RawEdge, normalize_path};
+use crate::impact::enrichment::previous_version::disk_holds;
+use crate::impact::packet::{ChangedFile, ImpactPacket, primary_changes};
+use crate::index::languages;
+use crate::index::resolve::{
+    Family, FileBindings, ImportIndex, PathTarget, file_family, normalize_callee_name,
+};
+use crate::index::rows::load_all_file_bindings;
+use crate::index::std_methods::is_std_method;
+use crate::index::symbols::SymbolKind;
+use crate::util::fs::read_to_string_with_encoding;
+use miette::{IntoDiagnostic, Result};
+use rusqlite::{Connection, Row};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+/// Put in front of the evidence of a call whose target is gone.
+pub(crate) const REMOVED_EVIDENCE: &str = "target_removed:";
+
+/// The removed functions of one change and the calls that still name them.
+#[derive(Debug, Default)]
+pub(crate) struct RemovedCallers {
+    /// One id below zero for each removed function: no index row has one.
+    pub(super) ids: BTreeSet<i64>,
+    /// The files that lost them.
+    pub(super) files: BTreeSet<String>,
+    pub(super) edges: Vec<RawEdge>,
+}
+
+/// A removed function.
+struct Target {
+    /// Where the previous version was, and where the file is now.
+    path: String,
+    new_path: String,
+    name: String,
+    qualified: Option<String>,
+    method: bool,
+    family: Option<Family>,
+    /// The ids of both paths, as the imports know them.
+    files: Vec<i64>,
+}
+
+impl Target {
+    fn id(index: usize) -> i64 {
+        -1 - index as i64
+    }
+
+    fn qualified_or_name(&self) -> &str {
+        self.qualified.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The type of a method, without what is in front of it.
+    fn owner(&self) -> Option<&str> {
+        let (owner, _) = self.qualified.as_deref()?.rsplit_once('.')?;
+        owner.rsplit('.').next()
+    }
+}
+
+/// One stored call with its caller.
+struct Call {
+    caller_id: i64,
+    caller_name: String,
+    caller_qualified: String,
+    file_id: i64,
+    file: String,
+    written: String,
+    kind: String,
+    status: String,
+    evidence: String,
+    confidence: f64,
+}
+
+const SELECT_CALLS: &str = "SELECT se.caller_symbol_id, ps.symbol_name, ps.qualified_name,
+        se.caller_file_id, pf.file_path, IFNULL(se.unresolved_callee, ''), se.call_kind,
+        se.resolution_status, IFNULL(se.evidence, ''), se.confidence
+    FROM structural_edges se
+    JOIN project_symbols ps ON se.caller_symbol_id = ps.id
+    JOIN project_files pf ON se.caller_file_id = pf.id";
+
+fn to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
+    Ok(Call {
+        caller_id: row.get(0)?,
+        caller_name: row.get(1)?,
+        caller_qualified: row.get(2)?,
+        file_id: row.get(3)?,
+        file: normalize_path(&row.get::<_, String>(4)?),
+        written: row.get(5)?,
+        kind: row.get(6)?,
+        status: row.get(7)?,
+        evidence: row.get(8)?,
+        confidence: row.get(9)?,
+    })
+}
+
+/// The calls that still name a function that the change removed. The previous
+/// versions must be loaded.
+pub(crate) fn find(
+    conn: &Connection,
+    project_root: &Path,
+    packet: &ImpactPacket,
+) -> Result<RemovedCallers> {
+    let mut targets = removed_functions(packet);
+    if targets.is_empty() {
+        return Ok(RemovedCallers::default());
+    }
+
+    let mut paths: HashMap<i64, String> = conn
+        .prepare("SELECT id, file_path FROM project_files")
+        .into_diagnostic()?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                normalize_path(&row.get::<_, String>(1)?),
+            ))
+        })
+        .into_diagnostic()?
+        .collect::<rusqlite::Result<_>>()
+        .into_diagnostic()?;
+    let mut ids: HashMap<String, i64> = paths.iter().map(|(id, p)| (p.clone(), *id)).collect();
+    // A newer index does not list a deleted file; imports still name it.
+    let mut unlisted = 0;
+    for target in &mut targets {
+        let id = *ids.entry(target.path.clone()).or_insert_with(|| {
+            unlisted -= 1;
+            paths.insert(unlisted, target.path.clone());
+            unlisted
+        });
+        target.files = std::iter::once(id)
+            .chain(ids.get(&target.new_path).copied().filter(|new| *new != id))
+            .collect();
+    }
+
+    // The rows of the removed functions that an older index still has.
+    let mut gone: BTreeMap<i64, usize> = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT ps.id FROM project_symbols ps
+                 JOIN project_files pf ON ps.file_id = pf.id
+                 WHERE pf.file_path = ?1 AND ps.symbol_name = ?2 AND ps.qualified_name = ?3",
+            )
+            .into_diagnostic()?;
+        for (index, target) in targets.iter().enumerate() {
+            for path in [&target.path, &target.new_path] {
+                let rows = stmt
+                    .query_map(
+                        [path.as_str(), &target.name, target.qualified_or_name()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .into_diagnostic()?;
+                for row in rows {
+                    gone.insert(row.into_diagnostic()?, index);
+                }
+            }
+        }
+    }
+
+    let finder = Finder {
+        imports: ImportIndex::new(
+            project_root,
+            paths.iter().map(|(id, path)| (*id, path.as_str())),
+        ),
+        bindings: load_all_file_bindings(conn)?,
+        unique_names: unheld(conn, packet, &gone, &targets, "symbol_name")?,
+        unique_qualified: unheld(conn, packet, &gone, &targets, "qualified_name")?,
+        by_name: by_name(&targets),
+        targets: &targets,
+    };
+    let mut current = CurrentSources::new(project_root, packet);
+
+    // Callers that the change removed itself.
+    let deleted: HashSet<String> = primary_changes(&packet.changes)
+        .iter()
+        .filter(|c| c.status == "Deleted")
+        .map(|c| normalize_path(&c.path.to_string_lossy()))
+        .collect();
+    let removed: HashSet<(&str, &str)> = targets
+        .iter()
+        .flat_map(|t| [&t.path, &t.new_path].map(|path| (path.as_str(), t.qualified_or_name())))
+        .collect();
+    let remains = |call: &Call| {
+        let qualified = if call.caller_qualified.is_empty() {
+            &call.caller_name
+        } else {
+            &call.caller_qualified
+        };
+        !deleted.contains(&call.file)
+            && !removed.contains(&(call.file.as_str(), qualified.as_str()))
+    };
+
+    let mut edges = Vec::new();
+    let mut add = |call: Call, index: usize| {
+        let Some(target) = targets.get(index) else {
+            return;
+        };
+        if !current.may_call(&call, &finder.written_as(call.file_id, &target.name)) {
+            return;
+        }
+        edges.push(RawEdge {
+            caller_id: call.caller_id,
+            caller_name: call.caller_name,
+            caller_file: call.file,
+            callee_id: Target::id(index),
+            callee_name: target.name.clone(),
+            callee_file: target.path.clone(),
+            resolution_status: if call.status == "RESOLVED" {
+                "UNRESOLVED".to_string()
+            } else {
+                call.status
+            },
+            evidence: format!("{REMOVED_EVIDENCE}{}", call.evidence),
+            confidence: Some(call.confidence),
+        });
+    };
+
+    let mut bound = conn
+        .prepare(&format!("{SELECT_CALLS} WHERE se.callee_symbol_id = ?1"))
+        .into_diagnostic()?;
+    for (&symbol_id, &index) in &gone {
+        for call in bound.query_map([symbol_id], to_call).into_diagnostic()? {
+            let call = call.into_diagnostic()?;
+            if remains(&call) {
+                add(call, index);
+            }
+        }
+    }
+
+    // One read of the calls without a target; a `DYNAMIC` one is a value.
+    let mut unbound = conn
+        .prepare(&format!(
+            "{SELECT_CALLS}
+             WHERE se.callee_symbol_id IS NULL AND se.unresolved_callee IS NOT NULL
+               AND se.call_kind <> 'DYNAMIC'
+             ORDER BY se.id"
+        ))
+        .into_diagnostic()?;
+    for call in unbound.query_map([], to_call).into_diagnostic()? {
+        let call = call.into_diagnostic()?;
+        if let Some(index) = finder.target_of(&call)
+            && remains(&call)
+        {
+            add(call, index);
+        }
+    }
+
+    Ok(RemovedCallers {
+        ids: (0..targets.len()).map(Target::id).collect(),
+        files: targets.iter().map(|t| t.new_path.clone()).collect(),
+        edges,
+    })
+}
+
+fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {
+    let mut targets = BTreeMap::new();
+    for change in primary_changes(&packet.changes) {
+        let Some(comparison) = packet.symbol_comparison(change) else {
+            continue;
+        };
+        let new_path = normalize_path(&change.path.to_string_lossy());
+        let path = change.old_path.as_ref().map_or_else(
+            || new_path.clone(),
+            |old| normalize_path(&old.to_string_lossy()),
+        );
+        for sym in &comparison.removed_callables {
+            let qualified = sym.qualified_name.clone().filter(|qn| *qn != sym.name);
+            let method = sym.kind == SymbolKind::Method
+                || qualified.as_ref().is_some_and(|qn| qn.contains('.'));
+            targets.insert(
+                (path.clone(), qualified.clone(), sym.name.clone()),
+                Target {
+                    family: file_family(&path),
+                    path: path.clone(),
+                    new_path: new_path.clone(),
+                    name: sym.name.clone(),
+                    qualified,
+                    method,
+                    files: Vec::new(),
+                },
+            );
+        }
+    }
+    targets.into_values().collect()
+}
+
+/// The names (or qualified names) of removed functions that no other symbol of
+/// the project has, in the index or in a changed file.
+fn unheld(
+    conn: &Connection,
+    packet: &ImpactPacket,
+    gone: &BTreeMap<i64, usize>,
+    targets: &[Target],
+    column: &str,
+) -> Result<HashSet<String>> {
+    let by_name = column == "symbol_name";
+    let current: HashSet<&str> = packet
+        .changes
+        .iter()
+        .filter_map(|c| c.symbols.as_ref())
+        .flatten()
+        .filter_map(|s| {
+            if by_name {
+                Some(s.name.as_str())
+            } else {
+                s.qualified_name.as_deref()
+            }
+        })
+        .collect();
+    let wanted: BTreeSet<&str> = targets
+        .iter()
+        .map(|t| {
+            if by_name {
+                t.name.as_str()
+            } else {
+                t.qualified_or_name()
+            }
+        })
+        .collect();
+
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT id FROM project_symbols WHERE {column} = ?1"
+        ))
+        .into_diagnostic()?;
+    let mut free = HashSet::new();
+    for name in wanted {
+        if current.contains(name) {
+            continue;
+        }
+        let holders = stmt
+            .query_map([name], |row| row.get::<_, i64>(0))
+            .into_diagnostic()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .into_diagnostic()?;
+        if holders.iter().all(|id| gone.contains_key(id)) {
+            free.insert(name.to_string());
+        }
+    }
+    Ok(free)
+}
+
+/// The current text of the changed files, to drop a caller that an older index
+/// still has and that no longer makes the call.
+struct CurrentSources<'a> {
+    project_root: &'a Path,
+    head: Option<&'a str>,
+    /// Opened for a range run only.
+    repo: Option<gix::Repository>,
+    changes: Vec<&'a ChangedFile>,
+    /// By the path of the caller; `None` when the file cannot tell.
+    read: HashMap<String, Option<(&'a ChangedFile, String)>>,
+}
+
+impl<'a> CurrentSources<'a> {
+    fn new(project_root: &'a Path, packet: &'a ImpactPacket) -> Self {
+        let head = packet.change_basis.head_commit.as_deref();
+        Self {
+            project_root,
+            head,
+            repo: head.and_then(|_| crate::git::repo::open_repo(project_root).ok()),
+            changes: primary_changes(&packet.changes),
+            read: HashMap::new(),
+        }
+    }
+
+    /// False only when the file of the caller is part of the change and shows
+    /// that the caller is gone or has none of `names` any more.
+    fn may_call(&mut self, call: &Call, names: &[&str]) -> bool {
+        if !self.read.contains_key(&call.file) {
+            let source = self.source(&call.file);
+            self.read.insert(call.file.clone(), source);
+        }
+        let Some(Some((change, text))) = self.read.get(&call.file) else {
+            return true;
+        };
+        // Any symbol of the name: the index ties a call to its caller by name.
+        change
+            .symbols
+            .iter()
+            .flatten()
+            .filter(|s| {
+                s.qualified_name.as_ref().unwrap_or(&s.name) == &call.caller_qualified
+                    || (s.name == call.caller_name
+                        && matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+            })
+            .any(|s| {
+                let span = s.byte_start.zip(s.byte_end).and_then(|(start, end)| {
+                    text.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+                });
+                span.is_none_or(|span| names.iter().any(|name| has_word(span, name)))
+            })
+    }
+
+    /// The changed file at `path`, or renamed from it, when what is on disk is
+    /// the new side of the change and can be read without syntax errors.
+    fn source(&self, path: &str) -> Option<(&'a ChangedFile, String)> {
+        let is = |other: &Path| normalize_path(&other.to_string_lossy()) == path;
+        let change = self
+            .changes
+            .iter()
+            .find(|c| is(&c.path))
+            .or_else(|| {
+                self.changes
+                    .iter()
+                    .find(|c| c.old_path.as_deref().is_some_and(is))
+            })
+            .copied()?;
+        change.symbols.as_ref()?;
+        if let Some(head) = self.head
+            && !disk_holds(self.repo.as_ref()?, head, self.project_root, &change.path)
+        {
+            return None;
+        }
+        // Same read as `analyze_file`, so the byte offsets fit.
+        let text = read_to_string_with_encoding(&self.project_root.join(&change.path)).ok()?;
+        let facts = languages::syntax_facts(&change.path, &text)?;
+        (!facts.has_errors).then_some((change, text))
+    }
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(word).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(part)
+            && !text[at + word.len()..].chars().next().is_some_and(part)
+    })
+}
+
+/// The positions of the targets of each name.
+fn by_name(targets: &[Target]) -> HashMap<&str, Vec<usize>> {
+    let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, target) in targets.iter().enumerate() {
+        names.entry(target.name.as_str()).or_default().push(index);
+    }
+    names
+}
+
+/// Says which removed function a call without a target means.
+struct Finder<'a> {
+    targets: &'a [Target],
+    by_name: HashMap<&'a str, Vec<usize>>,
+    imports: ImportIndex,
+    bindings: FileBindings,
+    unique_names: HashSet<String>,
+    unique_qualified: HashSet<String>,
+}
+
+impl Finder<'_> {
+    /// The name of a removed function, and what the file imports it as.
+    fn written_as<'s>(&'s self, file_id: i64, name: &'s str) -> Vec<&'s str> {
+        let aliases = self.bindings.get(&file_id).into_iter().flatten();
+        std::iter::once(name)
+            .chain(
+                aliases
+                    .filter(|(_, b)| b.source_path.rsplit([':', '.', '#']).next() == Some(name))
+                    .map(|(alias, _)| alias.as_str()),
+            )
+            .collect()
+    }
+
+    /// `None` when the call names no removed function, or more than one.
+    fn target_of(&self, call: &Call) -> Option<usize> {
+        let family = file_family(&call.file)?;
+        let written = normalize_callee_name(&call.written);
+        let segments: Vec<&str> = written.split('.').collect();
+        let mut found = match segments.split_last()? {
+            (name, []) => self.plain(call, family, name),
+            (name, qualifier) => self.qualified(call, family, qualifier, name),
+        };
+        found.sort_unstable();
+        found.dedup();
+        match found.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
+    /// The removed functions of this name and language that `keep` accepts.
+    fn named(&self, family: Family, name: &str, keep: impl Fn(&Target) -> bool) -> Vec<usize> {
+        self.by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&index| {
+                self.targets
+                    .get(index)
+                    .is_some_and(|t| t.family == Some(family) && keep(t))
+            })
+            .collect()
+    }
+
+    /// The removed free functions `name` of one of `files`.
+    fn in_files(&self, family: Family, name: &str, files: &[i64]) -> Vec<usize> {
+        self.named(family, name, |t| {
+            !t.method && t.files.iter().any(|id| files.contains(id)) && !self.still_imports(t)
+        })
+    }
+
+    /// The file imports the name now, so a call through it still works.
+    fn still_imports(&self, target: &Target) -> bool {
+        target.files.iter().any(|id| {
+            self.bindings
+                .get(id)
+                .and_then(|b| b.get(&target.name))
+                .is_some_and(|b| {
+                    matches!(b.binding_kind.as_str(), "use" | "import" | "from_import")
+                })
+        })
+    }
+
+    /// `name(..)`, or a Rust, Go or C++ method call, which has no receiver.
+    fn plain(&self, call: &Call, family: Family, name: &str) -> Vec<usize> {
+        let file_bindings = self.bindings.get(&call.file_id);
+        // An import says which function the name means, also under an alias.
+        if let Some(binding) = file_bindings.and_then(|b| b.get(name)) {
+            let source = binding.source_path.as_str();
+            match (family, binding.binding_kind.as_str()) {
+                (Family::Rust, "use") => {
+                    return match self.imports.rust_path(call.file_id, source, &self.bindings) {
+                        PathTarget::Files { name, files } => self.in_files(family, &name, &files),
+                        PathTarget::Unknown | PathTarget::External => Vec::new(),
+                    };
+                }
+                (Family::Script, "import") => {
+                    return source
+                        .split_once('#')
+                        .map_or_else(Vec::new, |(module, name)| {
+                            let files = self.imports.script_files(call.file_id, module);
+                            self.in_files(family, name, &files)
+                        });
+                }
+                (Family::Python, "from_import") => {
+                    return source
+                        .rsplit_once('.')
+                        .map_or_else(Vec::new, |(module, name)| {
+                            let files = self.imports.python_files(call.file_id, module);
+                            self.in_files(family, name, &files)
+                        });
+                }
+                _ => {}
+            }
+        }
+
+        if !self.unique_names.contains(name) || is_std_method(name) {
+            return Vec::new();
+        }
+        let method_call = call.kind == "METHOD_CALL";
+        let glob = file_bindings.is_some_and(|b| b.contains_key("*"));
+        self.named(family, name, |t| match family {
+            Family::Rust if method_call => t.method,
+            // Without an import a plain call stays in its file.
+            Family::Rust => !t.method && (glob || t.files.contains(&call.file_id)),
+            Family::Script | Family::Python => !t.method && !method_call,
+            Family::Go => t.method == method_call,
+            Family::C => t.method || !method_call,
+            Family::Java => true,
+        })
+    }
+
+    /// `a.b.name(..)`, `a::b::name(..)` or `receiver.name(..)`.
+    fn qualified(&self, call: &Call, family: Family, qualifier: &[&str], name: &str) -> Vec<usize> {
+        // Most calls name no removed function.
+        if !self.by_name.contains_key(name) {
+            return Vec::new();
+        }
+        let Some(&first) = qualifier.first() else {
+            return Vec::new();
+        };
+
+        // The type of the caller itself. Rust `self.` is a module.
+        let own_type = match family {
+            Family::Rust => first == "Self",
+            _ => matches!(first, "self" | "this" | "cls"),
+        };
+        if own_type && qualifier.len() == 1 {
+            let Some((owner, _)) = call.caller_qualified.rsplit_once('.') else {
+                return Vec::new();
+            };
+            let wanted = format!("{owner}.{name}");
+            return self.named(family, name, |t| {
+                t.qualified.as_deref() == Some(wanted.as_str()) && t.files.contains(&call.file_id)
+            });
+        }
+
+        let binding = self.bindings.get(&call.file_id).and_then(|b| b.get(first));
+        let mut outside = false;
+        let files = match family {
+            Family::Rust => match self.rust_target(call.file_id, qualifier, name) {
+                PathTarget::Files { files, .. } => files,
+                PathTarget::External => return Vec::new(),
+                PathTarget::Unknown => Vec::new(),
+            },
+            Family::Script => match binding {
+                Some(b) if b.binding_kind.starts_with("import") => {
+                    let module = b.source_path.split('#').next().unwrap_or_default();
+                    let files = self.imports.script_files(call.file_id, module);
+                    outside = files.is_empty();
+                    // Only `import * as ns` makes `ns.name` a function of the file.
+                    if b.binding_kind == "import_namespace" && qualifier.len() == 1 {
+                        files
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            },
+            Family::Python => self.python_module(call.file_id, qualifier),
+            Family::Go | Family::C | Family::Java => Vec::new(),
+        };
+        let mut found = self.in_files(family, name, &files);
+
+        // A Go package is named after its folder.
+        if family == Family::Go
+            && let [package] = qualifier
+            && self.unique_names.contains(name)
+        {
+            found.extend(self.named(family, name, |t| {
+                !t.method && t.path.rsplit('/').nth(1) == Some(*package)
+            }));
+        }
+
+        // The type of a method, unless it is one of a package.
+        if !outside {
+            found.extend(self.named(family, name, |t| {
+                t.method
+                    && t.owner().is_some()
+                    && t.owner() == qualifier.last().copied()
+                    && self.unique_qualified.contains(t.qualified_or_name())
+            }));
+        }
+
+        // Any other receiver: only the name is known.
+        let receiver = matches!(family, Family::Script | Family::Python | Family::Java);
+        if found.is_empty()
+            && receiver
+            && binding.is_none()
+            && self.unique_names.contains(name)
+            && !is_std_method(name)
+        {
+            found = self.named(family, name, |t| t.method);
+        }
+        found
+    }
+
+    /// The Rust path `qualifier::name`, read through the `use` of its first part.
+    fn rust_target(&self, file_id: i64, qualifier: &[&str], name: &str) -> PathTarget {
+        let Some(&first) = qualifier.first() else {
+            return PathTarget::Unknown;
+        };
+        let binding = self.bindings.get(&file_id).and_then(|b| b.get(first));
+        let mut parts = qualifier.to_vec();
+        parts.push(name);
+        if let Some(binding) = binding
+            && binding.binding_kind == "use"
+            && let Some(start) = parts.first_mut()
+        {
+            *start = binding.source_path.trim_end_matches("::self");
+        }
+        let path = parts.join("::");
+        match self.imports.rust_path(file_id, &path, &self.bindings) {
+            // A child module of this file.
+            PathTarget::Unknown
+                if binding.is_none() && !matches!(first, "crate" | "self" | "super") =>
+            {
+                self.imports
+                    .rust_path(file_id, &format!("self::{path}"), &self.bindings)
+            }
+            other => other,
+        }
+    }
+
+    /// The files of the module that `qualifier` names in a Python file.
+    fn python_module(&self, file_id: i64, qualifier: &[&str]) -> Vec<i64> {
+        let Some(bindings) = self.bindings.get(&file_id) else {
+            return Vec::new();
+        };
+        // `import a.b` binds `b` and is written `a.b.name`.
+        let written = qualifier.join(".");
+        if bindings
+            .values()
+            .any(|b| b.binding_kind == "import" && b.source_path == written)
+        {
+            return self.imports.python_files(file_id, &written);
+        }
+        let Some((first, rest)) = qualifier.split_first() else {
+            return Vec::new();
+        };
+        let Some(binding) = bindings.get(*first) else {
+            return Vec::new();
+        };
+        if !matches!(binding.binding_kind.as_str(), "import" | "from_import") {
+            return Vec::new();
+        }
+        // `from . import a` is stored as `..a`.
+        let mut module = match binding.source_path.rsplit_once('.') {
+            Some((dots, name)) if !dots.is_empty() && dots.chars().all(|c| c == '.') => {
+                format!("{dots}{name}")
+            }
+            _ => binding.source_path.clone(),
+        };
+        for part in rest {
+            module.push('.');
+            module.push_str(part);
+        }
+        self.imports.python_files(file_id, &module)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(name: &str, qualified: Option<&str>) -> Target {
+        Target {
+            path: "src/a.rs".to_string(),
+            new_path: "src/a.rs".to_string(),
+            name: name.to_string(),
+            qualified: qualified.map(str::to_string),
+            method: qualified.is_some(),
+            family: Some(Family::Rust),
+            files: vec![1],
+        }
+    }
+
+    fn call(file_id: i64, written: &str, kind: &str) -> Call {
+        Call {
+            caller_id: 7,
+            caller_name: "run".to_string(),
+            caller_qualified: "T.run".to_string(),
+            file_id,
+            file: "src/user.rs".to_string(),
+            written: written.to_string(),
+            kind: kind.to_string(),
+            status: "UNRESOLVED".to_string(),
+            evidence: String::new(),
+            confidence: 1.0,
+        }
+    }
+
+    fn finder<'a>(targets: &'a [Target], unique: &[&str]) -> Finder<'a> {
+        let unique: HashSet<String> = unique.iter().map(|name| (*name).to_string()).collect();
+        Finder {
+            targets,
+            by_name: by_name(targets),
+            imports: ImportIndex::default(),
+            bindings: FileBindings::default(),
+            unique_names: unique.clone(),
+            unique_qualified: unique,
+        }
+    }
+
+    #[test]
+    fn a_bare_call_needs_a_name_of_its_own_that_std_does_not_have() {
+        let targets = [target("helper", None), target("len", Some("T.len"))];
+        let unique = finder(&targets, &["helper", "len"]);
+        assert_eq!(unique.target_of(&call(1, "helper", "DIRECT")), Some(0));
+        // Another file cannot reach it without an import.
+        assert_eq!(unique.target_of(&call(2, "helper", "DIRECT")), None);
+        assert_eq!(unique.target_of(&call(1, "helper", "METHOD_CALL")), None);
+        assert_eq!(unique.target_of(&call(2, "len", "METHOD_CALL")), None);
+        let namesake = finder(&targets, &[]);
+        assert_eq!(namesake.target_of(&call(1, "helper", "DIRECT")), None);
+    }
+
+    #[test]
+    fn a_method_is_named_by_its_type() {
+        let targets = [target("stop", Some("T.stop"))];
+        let unique = finder(&targets, &["T.stop"]);
+        for written in ["T::stop", "crate::a::T::stop", "Self::stop"] {
+            let found = unique.target_of(&call(1, written, "DIRECT"));
+            assert_eq!(found, Some(0), "{written}");
+        }
+        assert_eq!(unique.target_of(&call(2, "Other::stop", "DIRECT")), None);
+        let namesake = finder(&targets, &[]);
+        assert_eq!(namesake.target_of(&call(2, "T::stop", "DIRECT")), None);
+    }
+}

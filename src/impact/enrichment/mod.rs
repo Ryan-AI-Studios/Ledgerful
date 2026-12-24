@@ -23,6 +23,7 @@ pub mod kg_provider;
 pub mod knowledge;
 pub mod observability;
 pub(crate) mod previous_version;
+pub(crate) mod removed_callers;
 pub mod runtime_usage;
 pub mod services;
 pub mod signature_delta;

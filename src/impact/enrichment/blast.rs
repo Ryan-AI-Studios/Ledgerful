@@ -8,6 +8,7 @@
 use crate::impact::enrichment::edge_confidence::{
     EdgeConfidenceSummary, confidence_class, is_high_confidence as edge_is_high_confidence,
 };
+use crate::impact::enrichment::removed_callers::{REMOVED_EVIDENCE, RemovedCallers};
 use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
     SymbolChange, TestCoverage,
@@ -375,16 +376,16 @@ pub fn resolve_seeds(packet: &ImpactPacket, conn: &Connection) -> Result<Vec<See
 
 /// Raw edge row before collapse / punchlist assembly.
 #[derive(Debug, Clone)]
-struct RawEdge {
-    caller_id: i64,
-    caller_name: String,
-    caller_file: String,
-    callee_id: i64,
-    callee_name: String,
-    callee_file: String,
-    resolution_status: String,
-    evidence: String,
-    confidence: Option<f64>,
+pub(super) struct RawEdge {
+    pub(super) caller_id: i64,
+    pub(super) caller_name: String,
+    pub(super) caller_file: String,
+    pub(super) callee_id: i64,
+    pub(super) callee_name: String,
+    pub(super) callee_file: String,
+    pub(super) resolution_status: String,
+    pub(super) evidence: String,
+    pub(super) confidence: Option<f64>,
 }
 
 fn query_callers_of(
@@ -515,6 +516,29 @@ pub fn compute_blast(
     caps: BlastCaps,
     augment: &BlastAugment,
 ) -> Result<BlastRadius> {
+    let none = RemovedCallers::default();
+    compute_blast_with_removed(
+        conn,
+        seeds,
+        &none,
+        depth_requested,
+        depth_max,
+        caps,
+        augment,
+    )
+}
+
+/// [`compute_blast`], with the calls that still name a removed function. They
+/// count as callers of an edited symbol.
+pub(crate) fn compute_blast_with_removed(
+    conn: &Connection,
+    seeds: &[Seed],
+    removed: &RemovedCallers,
+    depth_requested: u32,
+    depth_max: u32,
+    caps: BlastCaps,
+    augment: &BlastAugment,
+) -> Result<BlastRadius> {
     let mut honesty_notes: Vec<String> = Vec::new();
 
     let ceiling = depth_max.clamp(1, BLAST_ABSOLUTE_CEILING);
@@ -537,7 +561,7 @@ pub fn compute_blast(
         priority_files: BTreeSet::new(),
     };
 
-    if seeds.is_empty() {
+    if seeds.is_empty() && removed.ids.is_empty() {
         result.honesty_notes.push(NO_SEED_NOTE.to_string());
         result.honesty_notes.extend(honesty_notes);
         result.honesty_notes.sort_unstable();
@@ -555,16 +579,24 @@ pub fn compute_blast(
         .iter()
         .filter(|s| !s.is_unchanged())
         .map(|s| s.symbol_id)
+        .chain(removed.ids.iter().copied())
         .collect();
-    let mut hop1_raw = collapse_pairs(query_callers_of(conn, &seed_ids, false)?);
+    let mut found = query_callers_of(conn, &seed_ids, false)?;
+    found.extend(removed.edges.iter().cloned());
+    let mut hop1_raw = collapse_pairs(found);
     // A reader has the changed files open already.
-    let changed_files: BTreeSet<&str> = seeds.iter().map(|s| s.file_path.as_str()).collect();
+    let changed_files: BTreeSet<&str> = seeds
+        .iter()
+        .map(|s| s.file_path.as_str())
+        .chain(removed.files.iter().map(String::as_str))
+        .collect();
+    let compared = !removed.ids.is_empty() || seeds.iter().any(|s| s.change.is_some());
     let edited_callers = put_first(&mut hop1_raw, &edited_ids, &changed_files);
 
     // What a cap leaves of the callers of edited symbols.
     let shown_edges = caps.fanout_per_hop.min(total_budget);
     let mut of_edited = String::new();
-    if hop1_raw.len() > shown_edges && seeds.iter().any(|s| s.change.is_some()) {
+    if hop1_raw.len() > shown_edges && compared {
         let shown: BTreeSet<i64> = hop1_raw
             .iter()
             .take(shown_edges)
@@ -586,7 +618,7 @@ pub fn compute_blast(
         1,
         &of_edited,
     );
-    if seeds.iter().any(|s| s.change.is_some()) {
+    if compared {
         result.priority_files = hop1_capped
             .iter()
             .filter(|raw| edited_ids.contains(&raw.callee_id))
@@ -690,12 +722,25 @@ pub fn compute_blast(
         if !seed_names.contains(e.from_symbol.as_str()) {
             symbols.insert(e.from_symbol.clone());
         }
+        // A removed function is nothing to touch.
+        if e.evidence.starts_with(REMOVED_EVIDENCE) {
+            continue;
+        }
         if !seed_files.contains(e.to_file.as_str()) {
             files.insert(e.to_file.clone());
         }
         if !seed_names.contains(e.to_symbol.as_str()) {
             symbols.insert(e.to_symbol.clone());
         }
+    }
+
+    if all_edges
+        .iter()
+        .any(|e| e.evidence.starts_with(REMOVED_EVIDENCE))
+    {
+        honesty_notes.push(format!(
+            "Calls that still name a removed function are listed as not resolved; their evidence starts with `{REMOVED_EVIDENCE}`"
+        ));
     }
 
     all_edges.sort_unstable();

@@ -2208,6 +2208,13 @@ Signature deltas and runtime usage deltas compare with the same version.
   symbol that stops being public is `modified`. Removal is claimed only when both
   versions were read without syntax errors; otherwise the reason says
   `in a changed file`.
+- A deleted file gives the same reason for each public function and method it
+  had, unless another changed file gained it.
+- A call that still names a removed function, private ones too, is a hop-1
+  `blastRadius` edge. It is never `RESOLVED`, its `evidence` starts with
+  `target_removed:`, and `honestyNotes` says so. The removed function and its
+  file are not added to `mustTouchSymbols` or `mustTouchFiles`. See
+  [Call-Resolution](Call-Resolution.md).
 - `Entry point ...` and `Handler ...` reasons occur only for a symbol that
   carries that mark. Change runs read symbols from the source, which sets none.
 - When the previous version cannot be read or parsed, the reason is
@@ -2219,9 +2226,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   known to have changed. An empty list does not mean that nothing changed: code
   outside symbols has no name there and shows as the file reason.
 - Not seen: comments that act (`//go:build`, `# type:`), the order of lines
-  outside symbols, and indentation outside symbols except in Python. A deleted
-  file and a file in a language without symbols get no reason from this
-  comparison. A staged edit that the work tree undoes reads as unchanged. An
+  outside symbols, and indentation outside symbols except in Python. Other
+  symbols of a deleted file and a file in a language without symbols get no
+  reason from this comparison. A staged edit that the work tree undoes reads as unchanged. An
   inline comment that is added or removed where there was no space can read as a
   change.
 - `New environment variable dependency: {name}` means the previous version of a

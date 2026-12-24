@@ -7,11 +7,12 @@ use crate::impact::packet::{
     SymbolComparison, primary_changes, symbol_id, symbol_match_key,
 };
 use crate::index::languages;
-use crate::index::symbols::Symbol;
+use crate::index::resolve::{Family, file_family};
+use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::{decode_bytes_with_encoding, read_to_string_with_encoding};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Fill `packet.change_basis.files`. Does nothing when already filled.
 pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
@@ -61,8 +62,9 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
             PreviousContent::Absent => Some(""),
             PreviousContent::Unknown => None,
         };
+        let deleted = change.status == "Deleted";
         if let Some(text) = previous_text
-            && (change.symbols.is_some() || unreadable_now)
+            && (change.symbols.is_some() || unreadable_now || deleted)
         {
             let parsed = languages::parse_symbols(old_path, text).ok().flatten();
             if comparable && let Some(symbols) = &parsed {
@@ -75,6 +77,7 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
                         symbols,
                         current,
                     ),
+                    None if deleted => all_removed(symbols),
                     None => nothing_to_compare(symbols),
                 };
             }
@@ -93,12 +96,71 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
         );
     }
 
+    forget_moved(packet, &mut files);
     packet.change_basis.files = Some(files);
+}
+
+/// The file is gone, and everything it had with it.
+fn all_removed(previous: &[Symbol]) -> SymbolComparison {
+    let callables: Vec<Symbol> = previous
+        .iter()
+        .filter(|s| is_callable(s))
+        .cloned()
+        .collect();
+    SymbolComparison {
+        missing: callables
+            .iter()
+            .filter(|s| is_surface(s))
+            .cloned()
+            .collect(),
+        removal_proven: true,
+        removed_callables: callables,
+        ..SymbolComparison::default()
+    }
+}
+
+/// A function that a changed file gained is not removed from where it was.
+fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>) {
+    let mut gained = HashSet::new();
+    for change in primary_changes(&packet.changes) {
+        let comparison = files.get(&change.path).map(|basis| &basis.comparison);
+        for sym in change.symbols.iter().flatten().filter(|s| is_callable(s)) {
+            let known = comparison.and_then(|c| c.symbol_changes.get(&symbol_id(sym)));
+            // Without a comparison it may be new here.
+            if change.status == "Added" || matches!(known, None | Some(SymbolChange::Added)) {
+                gained.insert((language(&change.path), symbol_match_key(sym)));
+            }
+        }
+    }
+    for change in primary_changes(&packet.changes) {
+        let Some(basis) = files.get_mut(&change.path) else {
+            continue;
+        };
+        let family = language(&change.path);
+        let stays = |sym: &Symbol| !gained.contains(&(family, symbol_match_key(sym)));
+        basis.comparison.removed_callables.retain(stays);
+        if change.status == "Deleted" {
+            basis.comparison.missing.retain(stays);
+        }
+    }
+}
+
+fn language(path: &Path) -> Option<Family> {
+    file_family(&path.to_string_lossy())
+}
+
+fn is_callable(sym: &Symbol) -> bool {
+    matches!(sym.kind, SymbolKind::Function | SymbolKind::Method)
 }
 
 /// Whether the file on disk is the one of `commit`, or is missing in both.
 /// Line endings are not compared: a checkout may write CRLF.
-fn disk_holds(repo: &gix::Repository, commit: &str, project_root: &Path, path: &Path) -> bool {
+pub(super) fn disk_holds(
+    repo: &gix::Repository,
+    commit: &str,
+    project_root: &Path,
+    path: &Path,
+) -> bool {
     let committed = read_blob_at(repo, Some(commit), path);
     match (committed, std::fs::read(project_root.join(path))) {
         (Some(committed), Ok(disk)) => committed
@@ -163,6 +225,9 @@ fn compare_with_worktree(
             .retain(|_, c| *c != SymbolChange::Added);
     }
     result.removal_proven = !after.has_errors && !before.has_errors;
+    if !result.removal_proven {
+        result.removed_callables.clear();
+    }
     result
 }
 
@@ -447,6 +512,20 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         })
         .cloned()
         .collect();
+    let current: HashSet<String> = new.symbols.iter().map(symbol_match_key).collect();
+    result.removed_callables = old
+        .symbols
+        .iter()
+        .filter(|sym| {
+            let key = symbol_match_key(sym);
+            is_callable(sym)
+                && !current.contains(&key)
+                && unused
+                    .get(&key)
+                    .is_some_and(|left| left.iter().any(|(_, old)| std::ptr::eq(*old, *sym)))
+        })
+        .cloned()
+        .collect();
     result
 }
 
@@ -569,6 +648,41 @@ mod tests {
         let impact = score(&loaded(dir.path(), "new.rs", "Renamed", Some("lib.rs")));
         assert_eq!(impact.reasons, vec!["Public symbol modified: beta"]);
         assert_eq!(impact.weight, 30);
+    }
+
+    fn removed(packet: &ImpactPacket, path: &str) -> Vec<String> {
+        let files = packet.change_basis.files.as_ref().unwrap();
+        let callables = &files[Path::new(path)].comparison.removed_callables;
+        callables.iter().map(|s| s.name.clone()).collect()
+    }
+
+    #[test]
+    fn removed_functions_are_private_ones_too_and_deleted_files_count() {
+        let dir = repo_with(BASE);
+        fs::write(
+            dir.path().join("lib.rs"),
+            "pub fn alpha() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        let packet = loaded(dir.path(), "lib.rs", "Modified", None);
+        assert_eq!(removed(&packet, "lib.rs"), ["beta", "gamma", "helper"]);
+
+        let mut packet = packet_for(dir.path(), "lib.rs", "Deleted", None);
+        packet.changes[0].symbols = None;
+        fs::remove_file(dir.path().join("lib.rs")).unwrap();
+        load(dir.path(), &mut packet);
+        assert_eq!(
+            removed(&packet, "lib.rs"),
+            ["alpha", "beta", "gamma", "helper"]
+        );
+        assert_eq!(
+            score(&packet).reasons,
+            [
+                "Public symbol removed: alpha",
+                "Public symbol removed: beta",
+                "Public symbol removed: gamma",
+            ]
+        );
     }
 
     #[test]

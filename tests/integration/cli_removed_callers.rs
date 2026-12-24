@@ -1,0 +1,232 @@
+//! 0767: calls that still name a removed function are listed, whether the index
+//! is from before or after the edit.
+
+use crate::common::{
+    git_add_and_commit, git_cmd, nested_repo_root, run_cli_isolated, setup_git_repo,
+};
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use tempfile::tempdir;
+
+const MANIFEST: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+const BEFORE: &[(&str, &str)] = &[
+    ("Cargo.toml", MANIFEST),
+    (
+        "src/lib.rs",
+        "pub mod a;\npub mod b;\npub mod gone_file;\npub mod twin;\npub mod user;\n",
+    ),
+    (
+        "src/a.rs",
+        "pub struct Bag;\n\nimpl Bag {\n    pub fn len(&self) -> usize {\n        0\n    }\n}\n\n\
+         pub fn helper() {}\n\npub fn stays() {}\n\npub fn travels() -> u8 {\n    1\n}\n\n\
+         fn lost() {}\n\nfn drops() {\n    lost();\n}\n",
+    ),
+    ("src/b.rs", "pub fn kept_b() {}\n"),
+    ("src/gone_file.rs", "pub fn whole() {}\n"),
+    (
+        "src/twin.rs",
+        "pub fn helper() {}\n\npub fn own() {\n    helper();\n}\n",
+    ),
+    (
+        "src/user.rs",
+        "pub fn run() {\n    crate::a::helper();\n    crate::a::stays();\n}\n\n\
+         pub fn go() {\n    crate::gone_file::whole();\n}\n\n\
+         pub fn measure(items: &[u8]) -> usize {\n    items.len()\n}\n\n\
+         pub fn trip() {\n    crate::a::travels();\n}\n\n\
+         pub fn other() {\n    crate::b::kept_b();\n}\n",
+    ),
+    (
+        "app/a.py",
+        "def helper():\n    pass\n\n\ndef stays():\n    pass\n",
+    ),
+    (
+        "app/user.py",
+        "from app.a import helper\n\n\ndef py_run():\n    helper()\n",
+    ),
+    (
+        "web/a.ts",
+        "export function helper() {}\n\nexport function stays() {}\n",
+    ),
+    (
+        "web/user.ts",
+        "import { helper } from './a';\n\nexport function tsRun() {\n  helper();\n}\n",
+    ),
+];
+
+/// `helper`, `Bag.len`, `lost` and its caller go, `travels` moves, `b.rs` is
+/// renamed and `gone_file.rs` is deleted.
+fn edit(root: &Path) {
+    write(
+        root,
+        "src/lib.rs",
+        "pub mod a;\npub mod c;\npub mod far;\npub mod twin;\npub mod user;\n",
+    );
+    write(root, "src/a.rs", "pub struct Bag;\n\npub fn stays() {}\n");
+    write(root, "src/far.rs", "pub fn travels() -> u8 {\n    1\n}\n");
+    git_cmd(root, &["mv", "src/b.rs", "src/c.rs"]);
+    fs::remove_file(root.join("src/gone_file.rs")).unwrap();
+    write(root, "app/a.py", "def stays():\n    pass\n");
+    write(root, "web/a.ts", "export function stays() {}\n");
+    // So that the new file counts and the rename is seen.
+    git_cmd(root, &["add", "-A", "--", "src", "app", "web"]);
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn start(root: &Path) {
+    setup_git_repo(root);
+    // The synthetic home of the child processes lives inside the repository.
+    write(root, ".git/info/exclude", "home/\n");
+    for (path, content) in BEFORE {
+        write(root, path, content);
+    }
+    git_add_and_commit(root, "first");
+}
+
+fn ledgerful(root: &Path, args: &[&str]) -> String {
+    let (stdout, stderr, code) = run_cli_isolated(root, args);
+    assert_eq!(code, 0, "{args:?}: stdout={stdout} stderr={stderr}");
+    stdout
+}
+
+fn json(root: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(ledgerful(root, args).trim()).unwrap()
+}
+
+/// `caller -> removed function`, sorted.
+fn removed_calls(packet: &Value) -> Vec<String> {
+    let mut calls: Vec<String> = packet["blastRadius"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| {
+            edge["evidence"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("target_removed:"))
+        })
+        .map(|edge| {
+            assert_ne!(edge["resolutionStatus"], "RESOLVED", "{edge}");
+            assert_eq!(edge["hop"], 1, "{edge}");
+            format!(
+                "{} -> {}",
+                edge["fromSymbol"].as_str().unwrap(),
+                edge["toSymbol"].as_str().unwrap()
+            )
+        })
+        .collect();
+    calls.sort();
+    calls
+}
+
+const EXPECTED: [&str; 4] = [
+    "go -> whole",
+    "py_run -> helper",
+    "run -> helper",
+    "tsRun -> helper",
+];
+
+fn check_scan(root: &Path) {
+    let packet = json(root, &["scan", "--impact", "--json"]);
+    assert_eq!(removed_calls(&packet), EXPECTED, "{packet}");
+    let files = packet["blastRadius"]["mustTouchFiles"].to_string();
+    for file in ["src/user.rs", "app/user.py", "web/user.ts"] {
+        assert!(files.contains(file), "{file}: {packet}");
+    }
+    assert!(!files.contains("src/gone_file.rs"), "{packet}");
+    let reasons = packet["riskReasons"].to_string();
+    assert!(reasons.contains("Public symbol removed: whole"), "{packet}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn callers_of_removed_functions_with_an_old_and_a_new_index__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    start(root);
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+    edit(root);
+
+    check_scan(root);
+    ledgerful(root, &["index", "--incremental"]);
+    check_scan(root);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn change_context_lists_callers_of_committed_removals__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    start(root);
+    edit(root);
+    git_add_and_commit(root, "remove");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+
+    let context = json(root, &["change-context", "--json", "--base-ref", "HEAD~1"]);
+    let sample = context["agentSummary"]["mustTouchSample"].to_string();
+    for file in ["src/user.rs", "app/user.py", "web/user.ts"] {
+        assert!(sample.contains(file), "{file}: {context}");
+    }
+    let notes = context["blast"]["honestyNotes"].to_string();
+    assert!(notes.contains("removed function"), "{context}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn an_updated_caller_is_not_listed_with_an_old_index__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n");
+    write(root, "Cargo.toml", MANIFEST);
+    write(
+        root,
+        "src/lib.rs",
+        "pub mod a;\npub mod b;\npub mod user;\n",
+    );
+    write(
+        root,
+        "src/a.rs",
+        "pub fn helper() {}\n\npub fn stays() {}\n",
+    );
+    write(
+        root,
+        "src/user.rs",
+        "pub fn forgot() {\n    crate::a::helper();\n}\n\n\
+         pub fn updated() {\n    crate::a::helper();\n}\n",
+    );
+    write(
+        root,
+        "src/b.rs",
+        "use crate::a::helper as old;\n\npub fn elsewhere() {\n    old();\n}\n",
+    );
+    git_add_and_commit(root, "first");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+
+    write(root, "src/a.rs", "pub fn stays() {}\n");
+    write(
+        root,
+        "src/user.rs",
+        "pub fn forgot() {\n    crate::a::helper();\n}\n\n\
+         pub fn updated() {\n    crate::a::stays();\n}\n",
+    );
+    write(
+        root,
+        "src/b.rs",
+        "pub fn elsewhere() {\n    crate::a::stays();\n}\n",
+    );
+
+    let packet = json(root, &["scan", "--impact", "--json"]);
+    assert_eq!(removed_calls(&packet), ["forgot -> helper"], "{packet}");
+}

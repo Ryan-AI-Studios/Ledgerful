@@ -368,8 +368,31 @@ edges). `change-context` also lists the files with such a hop-1 call first in
 `agentSummary.mustTouchSample` and in the `blast` entries of `readSet`.
 `mustTouchFiles`, `mustTouchSymbols` and `edges` stay sorted as before.
 
-Removed functions and deleted files have no changed symbols, so their remaining
-callers are not listed.
+**Calls of removed functions.** When a changed file lost a function or method
+(both versions read without syntax errors), or was deleted, the calls that still
+name it are hop-1 edges and count as callers of edited symbols. A function that
+a changed file gained is taken as moved, not removed. Such an edge is never
+`RESOLVED`: a call that an older index had bound shows `UNRESOLVED`, and every
+one has `evidence` starting with `target_removed:`.
+
+An index from before the edit has these calls bound to the function. A newer one
+has only the name as written, so a call is listed only when:
+
+- its path or import names the file of a removed function (Rust `use` and paths,
+  relative TypeScript imports, Python `import` and `from` imports, Go
+  `package.Name` where the package is named after the folder), or names the type
+  of a removed method that no other symbol has; or
+- it is a bare or method call, no other symbol of the project has the name, and
+  the name is not a known standard library method. A plain Rust call must also be
+  in the same file or in a file with a glob import.
+
+A caller in a changed file is left out when it is gone or its text no longer
+has the name (or its import alias); a name that only a comment still has keeps
+it listed.
+
+So some are left out: Rust `self.name(..)` when another type has the name, a type
+imported under another name, TypeScript path aliases and default imports, and
+calls through a re-export or a value.
 
 `structural_couplings` is **derived** from blast hop-1. Depth-1 + confidence
 filters are a portable floor, not a complete or compiler-proven call graph.
