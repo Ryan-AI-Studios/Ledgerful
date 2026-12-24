@@ -178,7 +178,8 @@ impl CouplingProvider {
                 }
 
                 // Derive structural_couplings from hop-1 (single writer — DoD-10)
-                packet.set_structural_couplings(derive_structural_couplings(&blast));
+                packet
+                    .set_structural_couplings(derive_structural_couplings(&blast, &seeds, packet));
 
                 // Emit blast whenever there is content or honesty (never hide unbound/thin).
                 if !blast.is_empty_for_serde() {
