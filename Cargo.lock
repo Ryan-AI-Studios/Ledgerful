@@ -933,8 +933,8 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cozo"
-version = "0.8.2"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=c762e7177435836f9f3fdc6f71694e5d7c5896c6#c762e7177435836f9f3fdc6f71694e5d7c5896c6"
+version = "0.9.1"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=de174e6e2f990816f272c63b53c9a7a89fc8c244#de174e6e2f990816f272c63b53c9a7a89fc8c244"
 dependencies = [
  "aho-corasick",
  "approx",
@@ -1697,7 +1697,7 @@ checksum = "dd2e7510819d6fbf51a5545c8f922716ecfb14df168a3242f7d33e0239efe6a1"
 [[package]]
 name = "fast2s"
 version = "0.3.1"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=c762e7177435836f9f3fdc6f71694e5d7c5896c6#c762e7177435836f9f3fdc6f71694e5d7c5896c6"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=de174e6e2f990816f272c63b53c9a7a89fc8c244#de174e6e2f990816f272c63b53c9a7a89fc8c244"
 dependencies = [
  "hashbrown 0.14.5",
  "postcard",
@@ -3070,7 +3070,7 @@ dependencies = [
 [[package]]
 name = "graph"
 version = "0.3.1"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=c762e7177435836f9f3fdc6f71694e5d7c5896c6#c762e7177435836f9f3fdc6f71694e5d7c5896c6"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=de174e6e2f990816f272c63b53c9a7a89fc8c244#de174e6e2f990816f272c63b53c9a7a89fc8c244"
 dependencies = [
  "ahash",
  "atomic_float",
@@ -3084,7 +3084,7 @@ dependencies = [
 [[package]]
 name = "graph_builder"
 version = "0.4.1"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=c762e7177435836f9f3fdc6f71694e5d7c5896c6#c762e7177435836f9f3fdc6f71694e5d7c5896c6"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=de174e6e2f990816f272c63b53c9a7a89fc8c244#de174e6e2f990816f272c63b53c9a7a89fc8c244"
 dependencies = [
  "atoi",
  "atomic",
@@ -7044,7 +7044,7 @@ checksum = "b7401a30af6cb5818bb64852270bb722533397edcfc7344954a38f420819ece2"
 [[package]]
 name = "swapvec"
 version = "0.3.0"
-source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=c762e7177435836f9f3fdc6f71694e5d7c5896c6#c762e7177435836f9f3fdc6f71694e5d7c5896c6"
+source = "git+https://github.com/Ryan-AI-Studios/cozo-redux?rev=de174e6e2f990816f272c63b53c9a7a89fc8c244#de174e6e2f990816f272c63b53c9a7a89fc8c244"
 dependencies = [
  "lz4_flex 0.12.2",
  "miniz_oxide 0.8.9",
