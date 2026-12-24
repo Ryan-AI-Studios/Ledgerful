@@ -7,7 +7,7 @@ use crate::impact::enrichment::blast::{
     resolve_seeds, unwired_honesty_notes,
 };
 use crate::impact::enrichment::test_gaps::{TestGapsOpts, populate_test_coverage_and_gaps};
-use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
+use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
 use crate::impact::packet::ImpactPacket;
 use crate::impact::temporal::{GixHistoryProvider, TemporalEngine};
 use crate::index::call_graph::{CallGraphState, call_graph_state};
@@ -59,6 +59,8 @@ impl CouplingProvider {
         augment: &BlastAugment,
     ) -> Result<()> {
         let conn = context.storage.get_connection();
+        // The seeds say which symbols were edited.
+        previous_version::load(&context.project_root, packet);
         let seeds = resolve_seeds(packet, conn)?;
 
         // DoD-5: test_coverage / testHints are independent of structural_edges.

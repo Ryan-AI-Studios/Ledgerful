@@ -1156,6 +1156,7 @@ fn change_context_docs_only_test_coverage_is_no_source_seeds() {
     assert!(!mixed.unmapped.iter().any(|u| u.file.contains("README")));
 
     let seed_docs = crate::impact::enrichment::blast::Seed {
+        change: None,
         symbol_id: 99,
         name: "readme".into(),
         file_path: "README.md".into(),

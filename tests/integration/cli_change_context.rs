@@ -1,6 +1,8 @@
 //! Track 0114: `ledgerful change-context` CLI integration.
 
-use crate::common::{DirGuard, git_add_and_commit, run_cli_isolated, setup_git_repo};
+use crate::common::{
+    DirGuard, git_add_and_commit, nested_repo_root, run_cli_isolated, setup_git_repo,
+};
 use ledgerful::config::model::Config;
 use ledgerful::ledger::{Category, TransactionManager, TransactionRequest};
 use ledgerful::state::layout::Layout;
@@ -550,5 +552,83 @@ fn change_context_suggests_the_changed_test_file_first() {
     assert!(
         summary.contains("doctor health report missing"),
         "{summary}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn change_context_lists_callers_of_the_edit_first__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    setup_git_repo(root);
+    // The synthetic home of the child processes lives inside the repository.
+    fs::write(root.join(".git/info/exclude"), "home/\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let util = "pub fn edited() -> u32 {\n    1\n}\n\npub fn kept() -> u32 {\n    2\n}\n";
+    for (path, content) in [
+        ("src/lib.rs", "mod a_kept;\nmod util;\nmod z_edited;\n"),
+        ("src/util.rs", util),
+        (
+            "src/a_kept.rs",
+            "pub fn first() {\n    crate::util::kept();\n}\n",
+        ),
+        (
+            "src/z_edited.rs",
+            "pub fn last() {\n    crate::util::edited();\n}\n",
+        ),
+    ] {
+        fs::write(root.join(path), content).unwrap();
+    }
+    git_add_and_commit(root, "first");
+    fs::write(root.join("src/util.rs"), util.replace("    1", "    3")).unwrap();
+    git_add_and_commit(root, "edit one function");
+
+    let _guard = DirGuard::new(root);
+    let ledgerful = |args: &[&str]| {
+        let (stdout, stderr, code) = run_cli_isolated(root, args);
+        assert_eq!(code, 0, "{args:?}: stdout={stdout} stderr={stderr}");
+        stdout
+    };
+    ledgerful(&["init"]);
+    ledgerful(&["index"]);
+    let change_context = || -> serde_json::Value {
+        let stdout = ledgerful(&["change-context", "--json", "--base-ref", "HEAD~1"]);
+        serde_json::from_str(stdout.trim()).unwrap()
+    };
+
+    let json = change_context();
+    assert_eq!(
+        json["agentSummary"]["mustTouchSample"],
+        serde_json::json!(["src/z_edited.rs", "src/a_kept.rs"]),
+        "{json}"
+    );
+    let blast_files: Vec<&str> = json["readSet"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["reason"] == "blast")
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(blast_files, ["src/z_edited.rs", "src/a_kept.rs"], "{json}");
+
+    let config_path = root.join(".ledgerful").join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    let capped = config.replacen("[impact]", "[impact]\nblast_fanout_per_hop = 1", 1);
+    assert_ne!(capped, config, "no [impact] table: {config}");
+    fs::write(&config_path, capped).unwrap();
+
+    let json = change_context();
+    assert_eq!(
+        json["agentSummary"]["mustTouchSample"],
+        serde_json::json!(["src/z_edited.rs"]),
+        "{json}"
+    );
+    assert!(
+        json["blast"]["honestyNotes"].to_string().contains(
+            "Hop 1 fan-out capped at 1 (had 2 edges after pair collapse); \
+             1 of 1 callers of edited or uncompared symbols shown"
+        ),
+        "{json}"
     );
 }

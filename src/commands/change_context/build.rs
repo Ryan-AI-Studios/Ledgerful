@@ -477,18 +477,11 @@ pub(crate) fn build_agent_summary(
 
     let top_symbols = top_symbols(impact);
 
-    let mut must_touch_sample: Vec<String> = impact
+    let mut must_touch_sample = impact
         .blast_radius
         .as_ref()
-        .map(|b| {
-            b.must_touch_files
-                .iter()
-                .map(|p| p.replace('\\', "/"))
-                .collect()
-        })
+        .map(|b| b.read_order())
         .unwrap_or_default();
-    must_touch_sample.sort();
-    must_touch_sample.dedup();
     must_touch_sample.truncate(5);
 
     let mut suggested_tests_sample: Vec<String> = Vec::new();
@@ -585,14 +578,7 @@ pub(crate) fn build_read_set(
 
     // Priority 2: blast must-touch files
     if let Some(ref blast) = impact.blast_radius {
-        let mut blast_files: Vec<String> = blast
-            .must_touch_files
-            .iter()
-            .map(|p| normalize_path_str(p))
-            .collect();
-        blast_files.sort();
-        blast_files.dedup();
-        for path in blast_files {
+        for path in blast.read_order() {
             if seen.insert(path.clone()) {
                 candidates.push(ReadSetEntry {
                     path,
