@@ -279,7 +279,8 @@ pub(crate) async fn status_handler(
 fn compute_status(layout: &Layout) -> Result<StatusResponse> {
     let pending_transactions = count_pending_transactions(layout)?;
     let unaudited_drift = count_unaudited_transactions(layout)?;
-    let config = crate::config::load::load_config_or_machine(layout);
+    let config = load_ledger_config(layout)
+        .unwrap_or_else(|_| crate::config::load::config_of_machine_alone(layout));
 
     let index_ready = layout
         .search_index_dir()

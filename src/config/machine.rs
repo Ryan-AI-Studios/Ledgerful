@@ -775,7 +775,7 @@ mod tests {
             error.to_string().contains(layout.config_file().as_str()),
             "{error}"
         );
-        let config = crate::config::load::load_config_or_machine(&layout);
+        let config = crate::config::load::config_of_machine_alone(&layout);
         assert_eq!(config.local_model.generation_url.as_deref(), Some(url));
         assert!(
             crate::local_model::egress::host_named_origins()

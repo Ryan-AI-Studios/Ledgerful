@@ -84,24 +84,21 @@ pub(crate) fn publish_loaded(
     }
 }
 
-/// For callers that go on without a project file that cannot be loaded: the
-/// defaults, with this machine's model choice and its addresses, which the
-/// broken file must not drop.
-pub(crate) fn load_config_or_machine(layout: &Layout) -> Config {
-    load_config(layout).unwrap_or_else(|error| {
-        tracing::debug!("project config not loaded: {error:?}");
-        // Numbered before the file is read and published like any other load.
-        let seq = crate::local_model::egress::begin_host_config_load();
-        let machine = machine::read_machine(layout);
-        if machine.models == MachineModels::default() {
-            return Config::default();
-        }
-        let loaded = finalize_loaded(Config::default(), Vec::new(), &machine.models)
-            .map(|loaded| (loaded, machine.models.host_urls()));
-        publish_loaded(seq, machine.models.answers_mode(), loaded)
-            .map(|(config, _)| config)
-            .unwrap_or_default()
-    })
+/// For callers that go on after [`load_config`] failed: the defaults, with this
+/// machine's model choice and its addresses, which a broken project file must
+/// not drop. Callers never log that error: it can quote the file.
+pub(crate) fn config_of_machine_alone(layout: &Layout) -> Config {
+    // Numbered before the file is read and published like any other load.
+    let seq = crate::local_model::egress::begin_host_config_load();
+    let machine = machine::read_machine(layout);
+    if machine.models == MachineModels::default() {
+        return Config::default();
+    }
+    let loaded = finalize_loaded(Config::default(), Vec::new(), &machine.models)
+        .map(|loaded| (loaded, machine.models.host_urls()));
+    publish_loaded(seq, machine.models.answers_mode(), loaded)
+        .map(|(config, _)| config)
+        .unwrap_or_default()
 }
 
 /// A loaded config with its unknown keys, plus the host-controlled model URLs.
