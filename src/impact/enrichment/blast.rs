@@ -484,6 +484,8 @@ fn collapse_pairs(edges: Vec<RawEdge>) -> Vec<RawEdge> {
             .then_with(|| a.caller_name.cmp(&b.caller_name))
             .then_with(|| a.callee_file.cmp(&b.callee_file))
             .then_with(|| a.callee_name.cmp(&b.callee_name))
+            // Twins of one name: a cap must always cut the same one.
+            .then_with(|| (a.caller_id, a.callee_id).cmp(&(b.caller_id, b.callee_id)))
     });
     collapsed
 }

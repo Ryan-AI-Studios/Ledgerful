@@ -358,11 +358,13 @@ order is by caller path and name. The caps cut from the end, so a caller of an
 unchanged symbol is dropped before a caller of an edited one, and is still listed
 when there is room. At hop 2 and beyond, callers reached through an edited symbol
 come first. Every symbol of a deleted file counts as edited. Without a comparison
-(`--paths`, no previous version, parse errors) the order is by path.
+(`--paths`, no previous version, parse errors) the order is by path. An edit
+outside every symbol, such as a `use` line, does not mark the symbols of its file
+as edited.
 
-When a cap cuts hop 1, its honesty note ends with
+When a cap cuts hop 1, the first honesty note about it ends with
 `; N of M callers of edited or uncompared symbols shown` (M counts callers, not
-edges). `change-context` also lists the files with such a call first in
+edges). `change-context` also lists the files with such a hop-1 call first in
 `agentSummary.mustTouchSample` and in the `blast` entries of `readSet`.
 `mustTouchFiles`, `mustTouchSymbols` and `edges` stay sorted as before.
 
