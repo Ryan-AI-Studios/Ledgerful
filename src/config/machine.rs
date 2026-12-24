@@ -295,6 +295,10 @@ pub fn read_machine(layout: &Layout) -> MachineFile {
     let Ok(models) = toml::from_str::<MachineModels>(&content) else {
         return MachineFile::broken(&path, "is not valid", false);
     };
+    // A crash can leave an empty file: it must not lift a choice made before.
+    if models == MachineModels::default() {
+        return MachineFile::broken(&path, "is empty", false);
+    }
     match models.validate() {
         Ok(()) => MachineFile {
             models,
@@ -552,6 +556,13 @@ mod tests {
         let file = read_machine(&layout);
         assert!(file.problem.is_some());
         assert_eq!(file.models, MachineModels::all_off());
+
+        for damaged in ["", "\n# nothing\n", "\0\0\0\0", "[answers]\n"] {
+            std::fs::write(home.path().join(MACHINE_FILE), damaged).expect("damage");
+            let file = read_machine(&layout);
+            assert!(file.problem.is_some(), "{damaged:?}");
+            assert_eq!(file.models, MachineModels::all_off(), "{damaged:?}");
+        }
 
         std::fs::write(home.path().join(MACHINE_FILE), "[answers]\nuse = \"off\"\n")
             .expect("write machine file");

@@ -74,6 +74,15 @@ pub fn execute_config_models(args: ModelsArgs) -> Result<()> {
 
     let path = write_machine(&layout, &models).map_err(|e| miette::miette!("{e}"))?;
     if args.json {
+        for side in [&mut models.answers, &mut models.embeddings]
+            .into_iter()
+            .flatten()
+        {
+            side.url = side
+                .url
+                .take()
+                .map(|url| redact_url_query(&strip_url_userinfo(&url)));
+        }
         print_json(&models)?;
     } else {
         println!("Saved {}.", path.display());

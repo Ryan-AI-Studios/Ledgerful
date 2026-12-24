@@ -399,12 +399,16 @@ model = "my-model"
 - `off` and `local` also forbid cloud answers. A cloud `--backend` on the `ask`
   command line lifts that for one command. `LEDGERFUL_NO_NETWORK` and
   `LEDGERFUL_CLOUD_POLICY=forbidden` stay above it.
-- `cloud` uses the one provider named; the others are not tried. `gemini`,
-  `openrouter` and `ollama_cloud` are accepted.
+- `cloud` uses the one provider named; the others are not tried, unless the
+  `ask` command line names one with `--backend`. `gemini`, `openrouter` and
+  `ollama_cloud` are accepted.
+- `local` means the address you give. If that is another computer, code is sent
+  there.
 - The model URL and model name variables fill values inside a mode, above the
   file. No variable changes the mode.
-- With answers chosen, a project's `[ask.providers]` list is not used.
-- A file that is invalid, unreadable, a link or inside a repository turns both
+- With answers chosen, a project's `[ask.providers]` list is not used. With
+  either side chosen, no rerank model is used.
+- A file that is empty, invalid, unreadable, a link or inside a repository turns both
   sides off; `ledgerful config verify` and `ledgerful doctor` say so.
 - `watch`, the daemon, MCP and the web server take a change after a restart.
 
