@@ -70,7 +70,7 @@ fn symbol_identity__one_name_in_two_files__stays_two_nodes__slow() {
         ("lib.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n"),
         ("a.rs", "pub fn load() {}\npub fn run_a() { load(); }\n"),
         ("b.rs", "pub fn load() {}\npub fn run_b() { load(); }\n"),
-        ("c.rs", "use crate::a::load;\npub fn run_c() { load(); }\n"),
+        ("c.rs", "pub fn run_c() { crate::a::load(); }\n"),
         ("d.rs", "pub fn run_d(x: Unknown) { x.load(); }\n"),
     ];
     for (name, text) in files {
