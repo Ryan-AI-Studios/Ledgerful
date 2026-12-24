@@ -214,10 +214,10 @@ pub(crate) fn execute_legacy_complete(inputs: LegacyCompleteInputs<'_>) -> Resul
                 complete_override,
             ) {
                 Ok(response) => {
-                    let heading = if chosen.is_some() {
-                        "Response:"
-                    } else {
+                    let heading = if response.provider == Provider::Local {
                         "Local Model Response:"
+                    } else {
+                        "Response:"
                     };
                     println!(
                         "\n{}",
@@ -230,7 +230,7 @@ pub(crate) fn execute_legacy_complete(inputs: LegacyCompleteInputs<'_>) -> Resul
                         format_ask_meta_line(
                             &evidence,
                             gather_ms,
-                            chosen.map_or(ask_backend_token(resolved_backend), ask_provider_token),
+                            ask_provider_token(response.provider),
                             crate::local_model::client::is_length_stop(
                                 response.stop_reason.as_deref()
                             ),

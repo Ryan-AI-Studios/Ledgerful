@@ -274,6 +274,26 @@ pub fn resolve_provider_entries(
     Ok(entries)
 }
 
+/// Whether a plain `ask` can send its question to the configured local server,
+/// decided by the functions that `ask` itself uses.
+pub(crate) fn asks_local_server(config: &Config) -> bool {
+    if crate::local_model::client::configured_local_url(&config.local_model).is_empty() {
+        return false;
+    }
+    if crate::local_model::egress::has_backup() {
+        // The machine names a local server as default or as backup.
+        return true;
+    }
+    if config.ask.providers.priority.is_empty() {
+        return resolve_backend(config, None) == Backend::Local;
+    }
+    resolve_provider_entries(config, None).is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry.backend == crate::config::model::Provider::Local)
+    })
+}
+
 pub fn resolve_backend(config: &Config, explicit: Option<Backend>) -> Backend {
     resolve_backend_with(config, explicit, &|name| env::var(name).ok(), &|name| {
         crate::config::model::dotenv_key(name)
