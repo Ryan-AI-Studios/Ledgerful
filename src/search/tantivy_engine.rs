@@ -2,7 +2,7 @@ use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::{EmptyQuery, Query, QueryParser, QueryParserError};
+use tantivy::query::{Query, QueryParser, QueryParserError};
 use tantivy::schema::*;
 use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{
@@ -333,12 +333,18 @@ impl TantivySearchEngine {
 
         // 2. Standard BM25 Ranking
         let query_parser = QueryParser::for_index(&self.index, vec![content_field, path_field]);
+        // `(` or `*` alone would be read as "everything".
+        if !query_str.trim().is_empty() && !query_str.chars().any(char::is_alphanumeric) {
+            return Err(miette::miette!(
+                "The query has no word to search for: {query_str}"
+            ));
+        }
         let query_text = without_apostrophes(query_str);
         let bm25_query = match query_parser.parse_query(&query_text) {
             Ok(query) => query,
             Err(e) => {
                 tracing::debug!("Query is not valid query syntax, reading it tolerantly: {e}");
-                self.parse_tolerantly(&query_parser, &query_text)
+                self.parse_tolerantly(&query_parser, &query_text, e)?
             }
         };
 
@@ -404,28 +410,26 @@ impl TantivySearchEngine {
         Ok(results)
     }
 
-    /// Best-effort reading of text that is not valid query syntax. It never
-    /// turns a query of exclusions only into "everything else".
-    fn parse_tolerantly(&self, parser: &QueryParser, query_str: &str) -> Box<dyn Query> {
-        let text = tolerant_query_text(query_str, |name| self.schema.get_field(name).is_ok());
-        let excludes_only = |errors: &[QueryParserError]| {
-            errors
-                .iter()
-                .any(|e| matches!(e, QueryParserError::AllButQueryForbidden))
-        };
-        let (query, errors) = parser.parse_query_lenient(&text);
-        if !excludes_only(&errors) {
-            return query;
+    /// Best-effort reading of text that is not valid query syntax. A query of
+    /// exclusions only stays an error: it must not find what it excludes, nor
+    /// everything else.
+    fn parse_tolerantly(
+        &self,
+        parser: &QueryParser,
+        query_str: &str,
+        strict_error: QueryParserError,
+    ) -> Result<Box<dyn Query>> {
+        if matches!(strict_error, QueryParserError::AllButQueryForbidden) {
+            return Err(strict_error).into_diagnostic();
         }
-        let words: Vec<&str> = text
-            .split_whitespace()
-            .map(|word| word.trim_start_matches('-'))
-            .collect();
-        let (query, errors) = parser.parse_query_lenient(&words.join(" "));
-        if excludes_only(&errors) {
-            Box::new(EmptyQuery)
-        } else {
-            query
+        let text = tolerant_query_text(query_str, |name| self.schema.get_field(name).is_ok());
+        let (query, errors) = parser.parse_query_lenient(&text);
+        match errors
+            .into_iter()
+            .find(|e| matches!(e, QueryParserError::AllButQueryForbidden))
+        {
+            Some(e) => Err(e).into_diagnostic(),
+            None => Ok(query),
         }
     }
 
@@ -965,6 +969,8 @@ fn tolerant_query_text(query: &str, is_field: impl Fn(&str) -> bool) -> String {
         .split_whitespace()
         .filter(|word| *word != "*")
         .map(|word| {
+            // `--no-verify` is the name of a flag, not an exclusion.
+            let word = word.strip_prefix("--").unwrap_or(word);
             let starts_syntax = word
                 .trim_start_matches(['+', '-'])
                 .starts_with(['/', '<', '>']);
@@ -1570,8 +1576,13 @@ mod tests {
                 "query: {query:?}"
             );
         }
-        // Exclusions only must not turn into "everything else".
-        assert!(paths("NOT zebra)").is_empty());
+        assert!(paths("the --zebra flag").contains(&"src/zebra.rs".to_string()));
+        assert!(paths("--zebra").contains(&"src/zebra.rs".to_string()));
+        // Exclusions only find neither what they exclude nor everything else,
+        // and signs alone do not find everything.
+        for query in ["-zebra", "NOT zebra", "NOT zebra)", "(", "*", "' \""] {
+            assert!(engine.search(query, 10).is_err(), "query: {query:?}");
+        }
         // The words between two apostrophes are not a phrase.
         assert!(
             paths("the user's zebra or the owner's horse").contains(&"src/zebra.rs".to_string())

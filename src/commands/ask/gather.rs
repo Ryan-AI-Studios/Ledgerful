@@ -784,7 +784,7 @@ fn tantivy_fallback_chunks_with(
         let hits = match engine.search(&q, limit.saturating_mul(2).max(1)) {
             Ok(hits) => hits,
             Err(e) => {
-                tracing::warn!("BM25 context search failed: {e}");
+                tracing::debug!("BM25 context search skipped a query: {e}");
                 continue;
             }
         };
