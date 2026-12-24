@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn test_redact_gemini_key() {
-        let mut val = json!({"gemini_api_key": "AIzaSyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q"});
+        let mut val = json!({"gemini_api_key": "not-a-real-key"});
         redact_config_value(&mut val);
         assert_eq!(val["gemini_api_key"], "[REDACTED]");
     }
