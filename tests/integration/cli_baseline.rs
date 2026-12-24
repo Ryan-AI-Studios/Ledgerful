@@ -23,7 +23,10 @@ fn indexed_repo() -> (tempfile::TempDir, PathBuf) {
     let dir = tmp.path().join("repo");
     std::fs::create_dir_all(&dir).expect("repo dir");
     setup_git_repo(&dir);
-    write(&dir.join("src/a.rs"), "pub fn caller() { helper(); }\n");
+    write(
+        &dir.join("src/a.rs"),
+        "use crate::b::helper;\npub fn caller() { helper(); }\n",
+    );
     write(&dir.join("src/b.rs"), "pub fn helper() {}\n");
     git_add_and_commit(&dir, "init");
 
@@ -99,7 +102,10 @@ fn baseline_compare_added_edge_is_present__slow() {
     let (_tmp, dir) = indexed_repo();
     create(&dir, "base1");
 
-    write(&dir.join("src/c.rs"), "pub fn caller2() { helper(); }\n");
+    write(
+        &dir.join("src/c.rs"),
+        "use crate::b::helper;\npub fn caller2() { helper(); }\n",
+    );
     git_add_and_commit(&dir, "add c");
     let (_out, err, code) = run_cli_isolated(&dir, &["index"]);
     assert_eq!(code, 0, "{err}");
@@ -140,7 +146,7 @@ fn baseline_compare_worsened_weight_is_present__slow() {
 
     write(
         &dir.join("src/a.rs"),
-        "pub fn caller() { helper(); }\npub fn caller3() { helper(); }\n",
+        "use crate::b::helper;\npub fn caller() { helper(); }\npub fn caller3() { helper(); }\n",
     );
     git_add_and_commit(&dir, "second caller");
     let (_out, err, code) = run_cli_isolated(&dir, &["index"]);
@@ -209,7 +215,7 @@ fn baseline_compare_unresolved_growth_is_unknown__slow() {
 
     write(
         &dir.join("src/a.rs"),
-        "pub fn caller() { helper(); }\npub fn broken() { missing_thing(); }\n",
+        "use crate::b::helper;\npub fn caller() { helper(); }\npub fn broken() { missing_thing(); }\n",
     );
     git_add_and_commit(&dir, "add unresolved call");
     let (_out, err, code) = run_cli_isolated(&dir, &["index"]);
@@ -315,7 +321,7 @@ fn baseline_create_on_incomplete_index_is_refused__slow() {
 
     write(
         &dir.join("src/a.rs"),
-        "pub fn caller() { helper(); }\n// drifted\n",
+        "use crate::b::helper;\npub fn caller() { helper(); }\n// drifted\n",
     );
 
     let (_out, err, code) = run_cli_isolated(&dir, &["baseline", "create", "drifted", "--json"]);
