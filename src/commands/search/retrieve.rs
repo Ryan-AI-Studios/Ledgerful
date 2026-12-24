@@ -975,7 +975,7 @@ mod regex_cli_truncated_tests {
             (r"#\[test\] fn", true),
             ("fn (get|set)_name here", true),
             ("use std::.* here", true),
-            ("struct .* {", true),
+            (r"struct .* \{", true),
         ];
         for (query, expected) in cases {
             assert_eq!(is_regex_likely(query), expected, "query: {query:?}");
