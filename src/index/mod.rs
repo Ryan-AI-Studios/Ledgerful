@@ -29,6 +29,7 @@ pub mod module_path;
 pub mod normalize;
 pub mod observability;
 pub mod orchestrator;
+mod parallel_steps;
 pub(crate) mod query_cache;
 #[cfg(test)]
 mod recovery_boundary;

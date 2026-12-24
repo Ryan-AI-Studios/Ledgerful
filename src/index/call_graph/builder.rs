@@ -1,6 +1,8 @@
+use crate::index::bindings::BindingInfo;
 use crate::index::content_cache::load_indexed_source;
 use crate::index::languages;
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
+use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     ResolveCandidate, ResolveInput, build_resolve_maps, is_callable_kind, resolve_callee,
     resolve_candidate_from_row, rust_file_ids, rust_method_call,
@@ -9,8 +11,8 @@ use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::TransactionBehavior;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{info, warn};
@@ -18,6 +20,152 @@ use tracing::{info, warn};
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges};
 use super::state;
 use super::types::{CallGraphStats, ResolutionStatus};
+
+/// The columns of a `project_symbols` row that the edges of its file need.
+struct FileSymbolRow {
+    id: i64,
+    name: String,
+    kind: String,
+    is_public: bool,
+    qualified_name: String,
+}
+
+/// What the calls of one file are resolved against, loaded before the files.
+struct CallContext {
+    symbols_by_file: HashMap<i64, Vec<FileSymbolRow>>,
+    /// symbol_id -> is_public (edge-cap priority)
+    symbol_id_to_public: HashMap<i64, bool>,
+    candidates_by_bare: HashMap<String, Vec<ResolveCandidate>>,
+    candidates_by_qn: HashMap<String, Vec<ResolveCandidate>>,
+    module_path_by_file: HashMap<i64, String>,
+    bindings_by_file: HashMap<i64, HashMap<String, BindingInfo>>,
+    rust_files: HashSet<i64>,
+}
+
+/// What one file gave.
+enum FileCalls {
+    Unreadable(std::io::Error),
+    /// Read, but there is nothing to attach a call to.
+    NoSymbols,
+    Failed(miette::Report),
+    Edges(Vec<EdgeRow>),
+}
+
+impl CallContext {
+    /// The edges of one file, those over the cap marked.
+    fn file_edges(&self, file_id: i64, file_path: &str, content: &str) -> Result<Vec<EdgeRow>> {
+        let path = Path::new(file_path);
+        let file_symbols = self
+            .symbols_by_file
+            .get(&file_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        // Build Symbol structs for the language extractors (pass through real QN)
+        let sym_vec: Vec<Symbol> = file_symbols
+            .iter()
+            .map(|row| {
+                let qualified_name =
+                    if row.qualified_name.is_empty() || row.qualified_name == row.name {
+                        None
+                    } else {
+                        Some(row.qualified_name.clone())
+                    };
+                Symbol {
+                    name: row.name.clone(),
+                    kind: parse_symbol_kind(&row.kind),
+                    is_public: row.is_public,
+                    cognitive_complexity: None,
+                    cyclomatic_complexity: None,
+                    line_start: None,
+                    line_end: None,
+                    qualified_name,
+                    byte_start: None,
+                    byte_end: None,
+                    entrypoint_kind: None,
+                    metadata: std::collections::BTreeMap::new(),
+                }
+            })
+            .collect();
+
+        let calls = languages::extract_calls(path, content, &sym_vec)?;
+
+        let lookup_rows: Vec<CallerLookupRow> = file_symbols
+            .iter()
+            .map(|row| CallerLookupRow {
+                id: row.id,
+                symbol_name: row.name.clone(),
+                qualified_name: row.qualified_name.clone(),
+                symbol_kind: row.kind.clone(),
+            })
+            .collect();
+
+        // Collect edges with their public-ness for sorting/capping
+        let mut file_edges: Vec<EdgeRow> = Vec::new();
+
+        for call_edge in &calls {
+            let Some(caller_symbol_id) = lookup_caller_id(&call_edge.caller_name, &lookup_rows)
+            else {
+                continue;
+            };
+            let caller_is_public = self
+                .symbol_id_to_public
+                .get(&caller_symbol_id)
+                .copied()
+                .unwrap_or(false);
+
+            let empty_bindings = HashMap::new();
+            let caller_bindings = self
+                .bindings_by_file
+                .get(&file_id)
+                .unwrap_or(&empty_bindings);
+            let caller_module = self.module_path_by_file.get(&file_id);
+            let resolved = resolve_callee(ResolveInput {
+                callee_name: &call_edge.callee_name,
+                caller_file_id: file_id,
+                candidates_by_bare_name: &self.candidates_by_bare,
+                candidates_by_qualified: &self.candidates_by_qn,
+                caller_module_path: caller_module.map(String::as_str),
+                caller_bindings,
+                module_path_by_file: &self.module_path_by_file,
+                rust_method_call: rust_method_call(call_edge, file_id, &self.rust_files),
+                rust_files: &self.rust_files,
+            });
+
+            let callee_is_public = resolved
+                .callee_symbol_id
+                .and_then(|cid| self.symbol_id_to_public.get(&cid).copied())
+                .unwrap_or(false);
+
+            let confidence = call_edge.call_kind.default_confidence();
+
+            file_edges.push(EdgeRow {
+                caller_symbol_id,
+                caller_file_id: file_id,
+                callee_symbol_id: resolved.callee_symbol_id,
+                callee_file_id: resolved.callee_file_id,
+                unresolved_callee: resolved.unresolved_callee,
+                call_kind: call_edge.call_kind.as_str().to_string(),
+                resolution_status: resolved.status.as_str().to_string(),
+                confidence,
+                evidence: call_edge.evidence.clone(),
+                // Used for sorting/cap prioritization:
+                public_priority: caller_is_public || callee_is_public,
+            });
+        }
+
+        // 5. Edge cap: if > 50,000 edges per file, sort by public priority first
+        if file_edges.len() > EDGE_CAP_PER_FILE {
+            // Sort: public-caller or public-callee first (true > false)
+            file_edges.sort_by_key(|b| std::cmp::Reverse(b.public_priority));
+            // Keep all edges but mark overflow as CAPPED
+            for edge in file_edges.iter_mut().skip(EDGE_CAP_PER_FILE) {
+                edge.resolution_status = ResolutionStatus::Capped.as_str().to_string();
+            }
+        }
+        Ok(file_edges)
+    }
+}
 
 /// One `project_symbols` row used to attach a caller. Query order is preserved
 /// so an undotted name still last-wins.
@@ -192,13 +340,6 @@ impl<'a> CallGraphBuilder<'a> {
 
         // 3. Build lookup maps
         // symbols_by_file: file_id -> per-file symbol rows for extractors / callers
-        struct FileSymbolRow {
-            id: i64,
-            name: String,
-            kind: String,
-            is_public: bool,
-            qualified_name: String,
-        }
         let mut symbols_by_file: HashMap<i64, Vec<FileSymbolRow>> = HashMap::new();
         let mut resolve_candidates: Vec<ResolveCandidate> = Vec::new();
         // symbol_id -> is_public (edge-cap priority)
@@ -253,164 +394,84 @@ impl<'a> CallGraphBuilder<'a> {
         let mut files_skipped = 0usize;
         let mut edges: Vec<EdgeRow> = Vec::new();
 
-        for (file_id, file_path, parse_status, content_hash) in &file_rows {
-            let content = match load_indexed_source(
-                content_cache,
-                file_path,
-                content_hash.as_deref(),
-                &self.repo_path,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    if parse_status.as_deref() != Some("DELETED")
-                        && is_supported_code_source_path(&file_path.replace('\\', "/"))
-                    {
-                        warn!("Call graph: cannot read {file_path}: {e}");
-                        uncovered_code_file = true;
-                    }
-                    if has_symbols {
-                        files_skipped += 1;
-                    }
-                    continue;
-                }
-            };
-            if !has_symbols {
-                continue;
-            }
+        let context = CallContext {
+            symbols_by_file,
+            symbol_id_to_public,
+            candidates_by_bare,
+            candidates_by_qn,
+            module_path_by_file,
+            bindings_by_file,
+            rust_files,
+        };
+        let repo_path = self.repo_path.as_path();
 
-            let path = PathBuf::from(file_path);
-            let file_symbols = symbols_by_file
-                .get(file_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-
-            // Build Symbol structs for the language extractors (pass through real QN)
-            let sym_vec: Vec<Symbol> = file_symbols
-                .iter()
-                .map(|row| {
-                    let qualified_name =
-                        if row.qualified_name.is_empty() || row.qualified_name == row.name {
-                            None
-                        } else {
-                            Some(row.qualified_name.clone())
-                        };
-                    Symbol {
-                        name: row.name.clone(),
-                        kind: parse_symbol_kind(&row.kind),
-                        is_public: row.is_public,
-                        cognitive_complexity: None,
-                        cyclomatic_complexity: None,
-                        line_start: None,
-                        line_end: None,
-                        qualified_name,
-                        byte_start: None,
-                        byte_end: None,
-                        entrypoint_kind: None,
-                        metadata: std::collections::BTreeMap::new(),
-                    }
-                })
-                .collect();
-
-            let calls = match languages::extract_calls(&path, content.as_ref(), &sym_vec) {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!("Call graph: cannot read the calls of {file_path}: {e}");
-                    uncovered_code_file = true;
-                    files_skipped += 1;
-                    continue;
-                }
-            };
-
-            files_processed += 1;
-
-            let lookup_rows: Vec<CallerLookupRow> = file_symbols
-                .iter()
-                .map(|row| CallerLookupRow {
-                    id: row.id,
-                    symbol_name: row.name.clone(),
-                    qualified_name: row.qualified_name.clone(),
-                    symbol_kind: row.kind.clone(),
-                })
-                .collect();
-
-            // Collect edges with their public-ness for sorting/capping
-            let mut file_edges: Vec<EdgeRow> = Vec::new();
-
-            for call_edge in &calls {
-                let Some(caller_symbol_id) = lookup_caller_id(&call_edge.caller_name, &lookup_rows)
-                else {
-                    continue;
-                };
-                let caller_is_public = symbol_id_to_public
-                    .get(&caller_symbol_id)
-                    .copied()
-                    .unwrap_or(false);
-
-                let empty_bindings = std::collections::HashMap::new();
-                let caller_bindings = bindings_by_file.get(file_id).unwrap_or(&empty_bindings);
-                let caller_module = module_path_by_file.get(file_id);
-                let resolved = resolve_callee(ResolveInput {
-                    callee_name: &call_edge.callee_name,
-                    caller_file_id: *file_id,
-                    candidates_by_bare_name: &candidates_by_bare,
-                    candidates_by_qualified: &candidates_by_qn,
-                    caller_module_path: caller_module.map(String::as_str),
-                    caller_bindings,
-                    module_path_by_file: &module_path_by_file,
-                    rust_method_call: rust_method_call(call_edge, *file_id, &rust_files),
-                    rust_files: &rust_files,
-                });
-
-                let callee_is_public = resolved
-                    .callee_symbol_id
-                    .and_then(|cid| symbol_id_to_public.get(&cid).copied())
-                    .unwrap_or(false);
-
-                let confidence = call_edge.call_kind.default_confidence();
-
-                file_edges.push(EdgeRow {
-                    caller_symbol_id,
-                    caller_file_id: *file_id,
-                    callee_symbol_id: resolved.callee_symbol_id,
-                    callee_file_id: resolved.callee_file_id,
-                    unresolved_callee: resolved.unresolved_callee,
-                    call_kind: call_edge.call_kind.as_str().to_string(),
-                    resolution_status: resolved.status.as_str().to_string(),
-                    confidence,
-                    evidence: call_edge.evidence.clone(),
-                    // Used for sorting/cap prioritization:
-                    public_priority: caller_is_public || callee_is_public,
-                });
-            }
-
-            // 5. Edge cap: if > 50,000 edges per file, sort by public priority first
-            if file_edges.len() > EDGE_CAP_PER_FILE {
-                // Sort: public-caller or public-callee first (true > false)
-                file_edges.sort_by_key(|b| std::cmp::Reverse(b.public_priority));
-                let capped_count = file_edges.len() - EDGE_CAP_PER_FILE;
-                for edge in file_edges.iter_mut().skip(EDGE_CAP_PER_FILE) {
-                    edge.resolution_status = ResolutionStatus::Capped.as_str().to_string();
-                }
-                warn!(
-                    "WARNING: File {} produced {} edges, capping at {} ({} capped)",
+        map_in_order(
+            &file_rows,
+            |(file_id, file_path, _, content_hash)| {
+                let content = match load_indexed_source(
+                    content_cache,
                     file_path,
-                    file_edges.len(),
-                    EDGE_CAP_PER_FILE,
-                    capped_count
-                );
-                // Keep all edges but mark overflow as CAPPED
-            }
-
-            for edge in &file_edges {
-                match edge.resolution_status.as_str() {
-                    "RESOLVED" => resolved_edges += 1,
-                    "UNRESOLVED" | "CAPPED" => unresolved_edges += 1,
-                    "AMBIGUOUS" => ambiguous_edges += 1,
-                    _ => {}
+                    content_hash.as_deref(),
+                    repo_path,
+                ) {
+                    Ok(content) => content,
+                    Err(e) => return FileCalls::Unreadable(e),
+                };
+                if !has_symbols {
+                    return FileCalls::NoSymbols;
                 }
-            }
-            edges.extend(file_edges);
-        }
+                match context.file_edges(*file_id, file_path, content.as_ref()) {
+                    Ok(file_edges) => FileCalls::Edges(file_edges),
+                    Err(e) => FileCalls::Failed(e),
+                }
+            },
+            |(_, file_path, parse_status, _), outcome| {
+                let file_edges = match outcome {
+                    FileCalls::Edges(file_edges) => file_edges,
+                    FileCalls::NoSymbols => return Ok(()),
+                    FileCalls::Unreadable(e) => {
+                        if parse_status.as_deref() != Some("DELETED")
+                            && is_supported_code_source_path(&file_path.replace('\\', "/"))
+                        {
+                            warn!("Call graph: cannot read {file_path}: {e}");
+                            uncovered_code_file = true;
+                        }
+                        if has_symbols {
+                            files_skipped += 1;
+                        }
+                        return Ok(());
+                    }
+                    FileCalls::Failed(e) => {
+                        warn!("Call graph: cannot read the calls of {file_path}: {e}");
+                        uncovered_code_file = true;
+                        files_skipped += 1;
+                        return Ok(());
+                    }
+                };
+                files_processed += 1;
+
+                if file_edges.len() > EDGE_CAP_PER_FILE {
+                    warn!(
+                        "WARNING: File {} produced {} edges, capping at {} ({} capped)",
+                        file_path,
+                        file_edges.len(),
+                        EDGE_CAP_PER_FILE,
+                        file_edges.len() - EDGE_CAP_PER_FILE
+                    );
+                }
+
+                for edge in &file_edges {
+                    match edge.resolution_status.as_str() {
+                        "RESOLVED" => resolved_edges += 1,
+                        "UNRESOLVED" | "CAPPED" => unresolved_edges += 1,
+                        "AMBIGUOUS" => ambiguous_edges += 1,
+                        _ => {}
+                    }
+                }
+                edges.extend(file_edges);
+                Ok(())
+            },
+        )?;
         let total_edges = edges.len();
 
         #[cfg(test)]
