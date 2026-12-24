@@ -427,7 +427,8 @@ through a re-export or a value, a removed overload or `cfg` twin whose name is
 still there, a caller that was renamed or moved while the index is from before
 the edit, and calls outside any function.
 
-`structural_couplings` is **derived** from blast hop-1. Depth-1 + confidence
+`structural_couplings` is **derived** from blast hop-1: only calls whose callee was
+edited, added or removed, or could not be compared (0768). Depth-1 + confidence
 filters are a portable floor, not a complete or compiler-proven call graph.
 Read `blastRadius.mustTouchFiles` / edges before edits; use `--json` for the
 full edge list.

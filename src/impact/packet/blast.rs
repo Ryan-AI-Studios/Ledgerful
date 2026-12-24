@@ -30,6 +30,10 @@ pub struct BlastEdge {
     /// after deserialize to recompute from status+evidence.
     #[serde(default)]
     pub confidence_class: ConfidenceClass,
+    /// Index row of `to_symbol`. Two symbols of a file can have one name. Lives
+    /// for one run only.
+    #[serde(skip)]
+    pub callee_id: Option<i64>,
 }
 
 impl BlastEdge {

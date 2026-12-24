@@ -230,6 +230,7 @@ fn compare_with_worktree(
             .retain(|_, c| *c != SymbolChange::Added);
     }
     result.removal_proven = !after.has_errors && !before.has_errors;
+    result.production_unchanged = result.removal_proven && old.production() == new.production();
     if !result.removal_proven {
         result.removed_callables.clear();
     }
@@ -245,6 +246,7 @@ struct Version<'a> {
     /// [`Version::outside`], so no code is left out of both.
     spans: Vec<Option<Range<usize>>>,
     strings: &'a [Range<usize>],
+    tests: &'a [Range<usize>],
     python: bool,
 }
 
@@ -272,6 +274,7 @@ impl<'a> Version<'a> {
             symbols,
             spans,
             strings: &facts.strings,
+            tests: &facts.tests,
             python,
         }
     }
@@ -300,7 +303,20 @@ impl<'a> Version<'a> {
     /// The sorted lines that no symbol span holds, so that moved code compares
     /// as equal.
     fn outside(&self) -> Vec<String> {
-        let mut spans: Vec<&Range<usize>> = self.spans.iter().flatten().collect();
+        let mut lines = self.lines_around(self.spans.iter().flatten().collect(), false);
+        lines.sort_unstable();
+        lines
+    }
+
+    /// The lines of the file, in order and as written, without the items and
+    /// statements that have a `#[cfg(test)]`.
+    fn production(&self) -> Vec<String> {
+        self.lines_around(self.tests.iter().collect(), true)
+    }
+
+    /// The lines that none of `spans` holds. With `exact`, indentation counts, and
+    /// so does a line of only `;` or `,`, which can be what a symbol left behind.
+    fn lines_around(&self, mut spans: Vec<&Range<usize>>, exact: bool) -> Vec<String> {
         spans.sort_by_key(|span| span.start);
 
         let mut gaps = Vec::new();
@@ -313,29 +329,24 @@ impl<'a> Version<'a> {
         }
         gaps.push(at..self.code.len());
 
-        let mut lines: Vec<String> = gaps
-            .into_iter()
+        gaps.into_iter()
             .flat_map(|gap| self.code_lines(gap))
             .filter_map(|(in_string, line)| {
                 if in_string {
                     return Some(line);
                 }
                 // Indentation is code in Python.
-                let line = if self.python {
+                let line = if exact || self.python {
                     line
                 } else {
                     line.trim_start().to_string()
                 };
-                // A lone terminator stays behind when the value before it is a
-                // symbol.
                 let code = !line
                     .chars()
-                    .all(|c| c.is_whitespace() || c == ';' || c == ',');
+                    .all(|c| c.is_whitespace() || (!exact && (c == ';' || c == ',')));
                 code.then_some(line)
             })
-            .collect();
-        lines.sort_unstable();
-        lines
+            .collect()
     }
 
     /// The lines of `range` that count, each with whether it starts inside a
@@ -624,6 +635,147 @@ mod tests {
         fs::write(dir.path().join("tests").join("t.rs"), &edited).unwrap();
         let test_file = score(&loaded(dir.path(), "tests/t.rs", "Renamed", Some("lib.rs")));
         assert_eq!((test_file.weight, test_file.reasons), (0, Vec::new()));
+    }
+
+    #[test]
+    fn an_edit_of_inline_tests_is_no_risk() {
+        let tests = "\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    pub struct Case(u32);\n\n    #[test]\n    fn adds() {\n        assert_eq!(alpha(), 1);\n    }\n}\n";
+        let base = format!("{BASE}{tests}");
+        let reasons = |content: &str| {
+            let dir = repo_with(&base);
+            fs::write(dir.path().join("lib.rs"), content).unwrap();
+            let mut packet = loaded(dir.path(), "lib.rs", "Modified", None);
+            let storage =
+                StorageManager::init_from_conn(rusqlite::Connection::open_in_memory().unwrap());
+            let config = Config::default();
+            let context = EnrichmentContext {
+                storage: &storage,
+                config: &config,
+                file_id_map: HashMap::new(),
+                project_root: dir.path().to_path_buf(),
+                warnings: Default::default(),
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+                skip_git_history_enrichment: false,
+                history_budget: None,
+                overall_deadline: None,
+            };
+            SignatureDeltaProvider
+                .enrich(&context, &mut packet)
+                .unwrap();
+            score(&packet).reasons
+        };
+
+        let body = base.replace("alpha(), 1", "alpha() + 0, 1");
+        assert_eq!(reasons(&body), Vec::<String>::new());
+        let public_item = base.replace("Case(u32)", "Case(u64)");
+        assert_eq!(reasons(&public_item), Vec::<String>::new());
+        let signature = base.replace("fn adds()", "fn adds(n: u32)");
+        assert_eq!(reasons(&signature), Vec::<String>::new());
+        let import = base.replace("use super::*;", "use super::{alpha, beta};");
+        assert_eq!(reasons(&import), Vec::<String>::new());
+        assert_eq!(reasons(BASE), Vec::<String>::new());
+        let comment = body.replace("pub fn beta", "/// Two.\npub fn beta");
+        assert_eq!(reasons(&comment), Vec::<String>::new());
+
+        // Production code beside it counts as before.
+        assert_eq!(
+            reasons(&body.replace("    2\n", "    20\n")),
+            vec!["Public symbol modified: beta"]
+        );
+        assert_eq!(
+            reasons(&body.replace("    4\n", "    40\n")),
+            vec!["Private code changed: lib.rs"]
+        );
+        // A function that only tests can see from now on is gone for the others.
+        assert_eq!(
+            reasons(&base.replace("pub fn beta", "#[cfg(test)]\npub fn beta")),
+            vec!["Public symbol modified: beta"]
+        );
+        // `any` also builds without tests, and broken code proves nothing.
+        let any = base.replace("cfg(test)", "cfg(any(test, unix))");
+        assert!(!reasons(&any).is_empty());
+        assert!(!reasons(&body.replace("4\n}", "4\n")).is_empty());
+    }
+
+    #[test]
+    fn test_only_imports_constants_and_statements_are_no_risk() {
+        let base = format!(
+            "#[cfg(test)]\nuse std::path::Path;\n{BASE}\n#[cfg(test)]\nstatic SEEN: u32 = 1;\n\npub fn delta() {{\n    #[cfg(test)]\n    alpha();\n    beta();\n}}\n"
+        );
+        let reasons = |content: &str| {
+            let dir = repo_with(&base);
+            fs::write(dir.path().join("lib.rs"), content).unwrap();
+            score(&loaded(dir.path(), "lib.rs", "Modified", None)).reasons
+        };
+        for (from, to) in [
+            ("path::Path;", "path::PathBuf;"),
+            ("#[cfg(test)]\nuse std::path::Path;\n", ""),
+            ("SEEN: u32 = 1", "SEEN: u32 = 2"),
+            ("    #[cfg(test)]\n    alpha();\n", ""),
+        ] {
+            let edited = base.replace(from, to);
+            assert_ne!(edited, base);
+            assert_eq!(reasons(&edited), Vec::<String>::new(), "{from}");
+        }
+
+        // The attribute itself decides what is production code.
+        assert_eq!(
+            reasons(&base.replace("    #[cfg(test)]\n    alpha", "    alpha")),
+            vec!["Public symbol modified: delta"]
+        );
+        assert_eq!(
+            reasons(&base.replace("#[cfg(test)]\nstatic", "static")),
+            vec!["Code outside known symbols changed: lib.rs"]
+        );
+        assert_eq!(
+            reasons(&base.replace(
+                "cfg(test)]\nstatic SEEN: u32 = 1",
+                "cfg(unix)]\nstatic SEEN: u32 = 1"
+            )),
+            vec!["Code outside known symbols changed: lib.rs"]
+        );
+    }
+
+    #[test]
+    fn production_code_beside_a_test_attribute_counts() {
+        let base = "pub fn delta(prod: &mut u32) {\n    #[cfg(test)]\n    thread_local! { static A: u32 = 1; }\n    *prod = 1;\n    #[cfg(test)]\n    {\n        seen();\n    }\n}\n\npub trait Epsilon {\n    fn f(#[cfg(test)] _: u8, prod: u8);\n}\n\npub struct Zeta {\n    #[cfg(test)]\n    pub seen: u32,\n    pub prod: u32,\n}\n";
+        let reasons = |from: &str, to: &str| {
+            let dir = repo_with(base);
+            let edited = base.replace(from, to);
+            assert_ne!(edited, base);
+            fs::write(dir.path().join("lib.rs"), edited).unwrap();
+            score(&loaded(dir.path(), "lib.rs", "Modified", None)).reasons
+        };
+        for (from, to) in [
+            ("*prod = 1", "*prod = 2"),
+            ("prod: u8", "prod: u16"),
+            ("pub prod: u32", "pub prod: u64"),
+        ] {
+            assert_ne!(reasons(from, to), Vec::<String>::new(), "{from}");
+        }
+        assert_eq!(reasons("seen();", "saw();"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_lone_terminator_is_production_code() {
+        let base = "pub fn run() -> i32 {\n    one()\n    ;\n    -2\n}\n";
+        let dir = repo_with(base);
+        fs::write(dir.path().join("lib.rs"), base.replace("    ;\n", "")).unwrap();
+        let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
+        assert_eq!(impact.reasons, vec!["Public symbol modified: run"]);
+    }
+
+    #[test]
+    fn the_order_of_production_lines_counts_beside_test_edits() {
+        let base =
+            "pub fn run() {\n    one();\n    two();\n}\n\n#[cfg(test)]\nfn case() {\n    1;\n}\n";
+        let dir = repo_with(base);
+        let edited = base
+            .replace("one();\n    two();", "two();\n    one();")
+            .replace("1;", "2;");
+        fs::write(dir.path().join("lib.rs"), edited).unwrap();
+        let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
+        assert_eq!(impact.reasons, vec!["Public symbol modified: run"]);
     }
 
     #[test]
