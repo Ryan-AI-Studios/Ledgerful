@@ -3423,3 +3423,18 @@ fn an_answer_names_the_provider_that_gave_it() {
         assert_eq!(answer.provider, expected);
     }
 }
+
+#[test]
+fn advice_names_what_decides_the_local_address() {
+    use super::complete::address_setting;
+    assert!(address_setting(&|_| None).contains("ledgerful config models --answers local --url"));
+    let general =
+        |name: &str| (name == "LEDGERFUL_LOCAL_MODEL_URL").then(|| "http://x".to_string());
+    assert!(address_setting(&general).contains("LEDGERFUL_LOCAL_MODEL_URL"));
+    // The variable of the answer side wins; a blank one does not count.
+    assert!(
+        address_setting(&|_| Some("http://x".to_string()))
+            .contains("LEDGERFUL_LOCAL_GENERATION_URL")
+    );
+    assert!(address_setting(&|_| Some(" ".to_string())).contains("ledgerful config models"));
+}

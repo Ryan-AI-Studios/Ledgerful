@@ -206,7 +206,9 @@ pub fn execute_doctor(opts: DoctorRunOpts) -> Result<()> {
 
     let model_cfg_embed = model_config.clone();
     let local_model_for_embed = config.local_model.clone();
-    let generation_configured = !config.local_model.generation_model.is_empty();
+    // A server without a model name is asked too, so it counts.
+    let generation_configured = !config.local_model.generation_model.is_empty()
+        || !crate::local_model::client::configured_local_url(&config.local_model).is_empty();
     let generation_endpoint = config
         .local_model
         .generation_url

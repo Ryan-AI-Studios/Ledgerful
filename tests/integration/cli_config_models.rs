@@ -350,3 +350,50 @@ fn config_models_backup_is_set_shown_and_dropped_when_it_no_longer_fits() {
     assert!(view()["answers"]["backup"].is_null());
     assert_eq!(view()["answers"]["use"], "cloud");
 }
+
+/// 0757: a server without a model name is one that `ask` uses, so `doctor`
+/// names it, also when a broken project config leaves the environment alone.
+#[test]
+fn doctor_names_a_server_without_a_model_name() {
+    let project = "[local_model]\ntimeout_secs = 3\n";
+    let fx = fixture("");
+    let config = fx.root.join(".ledgerful/config.toml");
+    std::fs::write(&config, project).expect("write config");
+    let none = combined(&run(&fx, &["doctor"]));
+    assert!(
+        none.contains("Completion Model:    Not configured"),
+        "{none}"
+    );
+
+    for text in [project, "not = [ toml"] {
+        std::fs::write(&config, text).expect("write config");
+        let out = ledgerful(&fx)
+            .arg("doctor")
+            .env("LEDGERFUL_LOCAL_MODEL_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("spawn doctor");
+        let shown = combined(&out);
+        let line = shown
+            .lines()
+            .find(|line| line.starts_with("Completion Model:"))
+            .unwrap_or_default();
+        assert!(!line.contains("Not configured"), "{text}: {shown}");
+    }
+}
+
+/// 0757: without any model, the advice is not another `--backend` that fails.
+#[test]
+fn ask_without_a_model_names_the_command_that_sets_one() {
+    let fx = fixture("");
+    build_lexical_index(&fx);
+    let local: &[&str] = &["ask", "--backend", "local", "--", QUESTION];
+    for args in [&["ask", "--", QUESTION][..], local] {
+        let shown = combined(&run(&fx, args));
+        assert!(
+            shown.contains("ledgerful config models"),
+            "{args:?}: {shown}"
+        );
+        assert!(!shown.contains("--backend gemini"), "{args:?}: {shown}");
+        assert!(!shown.contains("--backend local"), "{args:?}: {shown}");
+    }
+}

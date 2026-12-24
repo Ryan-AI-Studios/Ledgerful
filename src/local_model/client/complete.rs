@@ -569,6 +569,21 @@ fn complete_with_options(
 pub(super) const NO_MODEL_CONFIGURED: &str =
     "Local model server is not configured. Choose what answers: ledgerful config models";
 
+/// What to change for another local address: the variable that wins over the
+/// machine file when one is set, else the command that writes that file.
+pub(super) fn address_setting(env: &dyn Fn(&str) -> Option<String>) -> String {
+    [
+        "LEDGERFUL_LOCAL_GENERATION_URL",
+        "LEDGERFUL_LOCAL_MODEL_URL",
+    ]
+    .into_iter()
+    .find(|name| env(name).is_some_and(|value| !value.trim().is_empty()))
+    .map_or_else(
+        || "`ledgerful config models --answers local --url \"<address>\"`".to_string(),
+        |name| format!("the environment variable {name}"),
+    )
+}
+
 /// The request to the local server. Every failure ends here.
 fn complete_local(
     config: &LocalModelConfig,
@@ -608,7 +623,8 @@ fn complete_local(
             )));
         }
         return Err(format!(
-            "{unreachable}. Start the server there, or change its address: ledgerful config models --answers local --url \"<address>\""
+            "{unreachable}. Start the server there, or change its address: {}.",
+            address_setting(&|name| std::env::var(name).ok())
         ));
     }
 

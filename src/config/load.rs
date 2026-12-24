@@ -84,16 +84,13 @@ pub(crate) fn publish_loaded(
     }
 }
 
-/// For callers that go on after [`load_config`] failed: the defaults, with this
-/// machine's model choice and its addresses, which a broken project file must
+/// For callers that go on after [`load_config`] failed: the defaults, with the
+/// environment and this machine's model choice, which a broken project file must
 /// not drop. Callers never log that error: it can quote the file.
 pub(crate) fn config_of_machine_alone(layout: &Layout) -> Config {
     // Numbered before the file is read and published like any other load.
     let seq = crate::local_model::egress::begin_host_config_load();
     let machine = machine::read_machine(layout);
-    if machine.models == MachineModels::default() {
-        return Config::default();
-    }
     let loaded = finalize_loaded(Config::default(), Vec::new(), &machine.models)
         .map(|loaded| (loaded, machine.models.host_urls()));
     publish_loaded(seq, machine.models.answers_mode(), loaded)
