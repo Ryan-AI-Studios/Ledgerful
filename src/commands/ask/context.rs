@@ -226,10 +226,9 @@ pub(crate) fn gather_semantic_chunks(
     query_string: &str,
     limit: usize,
     config: &LocalModelConfig,
-    is_global: bool,
+    question: &mut Option<crate::semantic::EmbeddedQuestion>,
     include_kg_neighborhood: bool,
 ) -> SemanticGather {
-    let _ = is_global;
     let Some(cozo) = storage.cozo() else {
         return SemanticGather::Skipped {
             reason: "CozoDB storage not available".to_string(),
@@ -242,7 +241,17 @@ pub(crate) fn gather_semantic_chunks(
         };
     }
 
-    let resolved = crate::semantic::resolve_query_dimensions(config, cozo);
+    // Without an index there is nothing to compare the question with.
+    if matches!(cozo.snippet_embedding_dim(), Ok(None)) {
+        return SemanticGather::Skipped {
+            reason: "semantic index not present".to_string(),
+        };
+    }
+
+    // 0746: the embedded question also answers whether the server is ready.
+    let question = question
+        .get_or_insert_with(|| crate::semantic::EmbeddedQuestion::ask(config, query_string));
+    let resolved = crate::semantic::resolve_question_dimensions(config, cozo, question);
     if let Some(gate) = ask_resolution_gate(&resolved) {
         return gate;
     }
@@ -251,12 +260,6 @@ pub(crate) fn gather_semantic_chunks(
             reason: "embedding dimension unset and no stored snippet_embedding".to_string(),
         };
     };
-    if matches!(cozo.snippet_embedding_dim(), Ok(None)) {
-        return SemanticGather::Skipped {
-            reason: "semantic index not present".to_string(),
-        };
-    }
-
     let vector_store =
         match crate::semantic::vector_store::VectorStore::new(cozo, dim, config.disable_hnsw) {
             Ok(vs) => vs,
@@ -267,9 +270,7 @@ pub(crate) fn gather_semantic_chunks(
             }
         };
 
-    let query_vector = match crate::semantic::embedder::SemanticEmbedder::new(config.clone())
-        .embed(query_string)
-    {
+    let query_vector = match question.vector.clone() {
         Ok(v) => v,
         Err(e) => {
             return SemanticGather::Failed {
@@ -496,7 +497,7 @@ mod tests {
             "configuration provenance",
             3,
             &config,
-            true,
+            &mut None,
             true,
         );
         match outcome {
@@ -561,7 +562,7 @@ mod tests {
             "how does indexing work",
             5,
             &config,
-            true,
+            &mut None,
             true,
         );
         match outcome {
