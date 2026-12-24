@@ -2275,8 +2275,11 @@ dependencies with the previous version of the file.
   `Dependency changed: {name} {old} → {new}` or `Dependency removed: {name}`.
   `Dependency settings changed: {name}` means that features, `default-features`,
   `optional`, `package`, the source or another setting differs while the shown
-  requirement does not. A dependency that moves between sections is one reason,
-  such as `Dependency changed: {name}: development → normal`.
+  requirement does not. A dependency that moves between normal, build and
+  development is one reason, such as
+  `Dependency changed: {name}: development → normal`. A move within one of these,
+  such as from `dependencies` to `optionalDependencies` or to a target table, is a
+  setting.
 - The requirement is the version, `git ..` with its `rev`, `tag` or `branch` (a
   commit id as 12 characters), both when both are written, or else `path ..`,
   `workspace` or `*` (none is written). At most 200 characters of each part are
@@ -2292,9 +2295,9 @@ dependencies with the previous version of the file.
   same file shows that version and is named for its own section, also when the
   table entry comes or goes with it. When the table is in another file, the
   requirement reads `workspace`.
-- One more declaration of a used dependency, such as for another target, is
+- One more declaration of the same kind, such as for another target, is
   `Dependency added` when its requirement is new and a setting when it is not. One
-  fewer is a setting, since the dependency is still used.
+  fewer of the same kind is a setting, since the dependency is still used.
 - An entry of `dev-dependencies` or `devDependencies` starts with
   `Development dependency`, one of `build-dependencies` with `Build dependency`.
   A new or removed name is one reason, named for its strongest section.
@@ -2305,7 +2308,7 @@ dependencies with the previous version of the file.
   `.. and {n} more dependency changes`. The packet sorts `riskReasons`, so their
   order there is alphabetical.
 - Each normal or build dependency that is added, changed, removed or moved adds
-  15, at most 30 in total, after the path weight. Development dependencies,
+  15 (moved: between the kinds above), at most 30 in total, after the path weight. Development dependencies,
   settings and new or deleted manifests add none.
 - Nothing is claimed when the previous version is unknown or a side does not
   parse, for lock files, or on prospective runs.

@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### Changed manifests name their dependencies (0769)
 
-For a changed `Cargo.toml` or `package.json`, `riskReasons` now names each declared dependency that is added, changed or removed, and says when a manifest is new or deleted. Before, such a change could read `Minimal changes detected`. Added, changed and removed normal and build dependencies now add weight (15 each, times the path weight, at most 30 in total), so `riskLevel` can be higher than an older release gave for the same change. No `schemaVersion` change.
+For a changed `Cargo.toml` or `package.json`, `riskReasons` now names each declared dependency that is added, changed or removed, and says when a manifest is new or deleted. Before, such a change could read `Minimal changes detected`. Added, changed, removed and moved normal and build dependencies now add weight (15 each, times the path weight, at most 30 in total), so `riskLevel` can be higher than an older release gave for the same change. No `schemaVersion` change.
 
 ### Only edited functions are coupling reasons (0768)
 
