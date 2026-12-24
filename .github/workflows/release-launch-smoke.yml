@@ -197,9 +197,9 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
         with:
-          # Same version as in scripts/binstall-launch-smoke.ps1; this action
-          # revision fixes the download checksums.
-          tool: cargo-binstall@1.30.0
+          # This action revision fixes the tool version and download checksums.
+          # scripts/binstall-launch-smoke.ps1 expects that version: change both.
+          tool: cargo-binstall
       - name: Resolve release and fetch published archive and checksum
         id: release
         shell: pwsh
