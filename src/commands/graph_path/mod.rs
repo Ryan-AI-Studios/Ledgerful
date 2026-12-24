@@ -40,9 +40,14 @@ pub fn execute_graph_path(from: String, to: String, relation: Option<String>) ->
         find(&to)?
     };
     let (from, to) = (source_id, target_id);
+    // Every answer of a graph that must be refreshed says so, "none" too.
+    let write_notice = || match cozo.graph_refresh_notice() {
+        Some(notice) => write_stderr(&format!("{notice}\n")),
+        None => Ok(()),
+    };
     if from == to {
         write_stderr(&header(&from, &to, true, Some(0)))?;
-        return Ok(());
+        return write_notice();
     }
 
     let script = bfs_script(&from, &to, relation.as_deref());
@@ -50,7 +55,7 @@ pub fn execute_graph_path(from: String, to: String, relation: Option<String>) ->
     let path = parse_path(&rows)?;
     let Some(nodes) = path else {
         write_stderr(&header(&from, &to, false, None))?;
-        return Ok(());
+        return write_notice();
     };
     if nodes.len() < 2 {
         miette::bail!("graph path: shortest path was shorter than one hop");
@@ -73,10 +78,7 @@ pub fn execute_graph_path(from: String, to: String, relation: Option<String>) ->
 
     write_stderr(&header(&from, &to, true, Some(nodes.len() - 1)))?;
     write_stdout(&lines.concat())?;
-    if let Some(notice) = cozo.graph_refresh_notice() {
-        write_stderr(&format!("{notice}\n"))?;
-    }
-    Ok(())
+    write_notice()
 }
 
 struct HopEdge {

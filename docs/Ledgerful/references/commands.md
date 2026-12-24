@@ -66,7 +66,7 @@ Isolated no-write preview (human path + block id; `--json` is `kind: hookRefresh
 
 ## `ledgerful index --analyze-graph`
 
-A graph build replaces the symbol and test nodes and their call and test edges, so a removed or renamed symbol is gone after it, and any edge into it with it. Other records are only added or updated: the node of a deleted file can stay. Ledger, `--semantic`, document, contract and package records are kept. While a build is unfinished, or the store has the symbol ids of an older release, `graph path`, `graph export`, `viz`, `ledger graph` and the dashboard graph say that the graph must be refreshed with `ledgerful index --incremental --analyze-graph`.
+A graph build replaces the symbol and test nodes and their call and test edges, so a removed or renamed symbol is gone after it, and any edge into it with it. Other records are only added or updated: the node of a deleted file can stay. Ledger, `--semantic`, document, contract and package records are kept. While a build is unfinished, or the store has the symbol ids of an older release, `graph path`, `graph export`, `viz`, `ledger graph` and the `notice` of `/api/knowledge-graph` say that the graph must be refreshed with `ledgerful index --incremental --analyze-graph`.
 
 ## `ledgerful index --repair-metadata --dry-run --json`
 

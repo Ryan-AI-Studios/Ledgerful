@@ -106,6 +106,10 @@ fn symbol_identity__one_name_in_two_files__stays_two_nodes__slow() {
     let cozo = indexer.cozo().unwrap();
     build_native_graph(indexer.storage(), cozo, "full", &Config::default()).expect("graph");
     assert_eq!(calls(cozo), all);
+    let test_nodes = cozo
+        .run_script("?[id] := *node{id, category: 'test'}")
+        .unwrap();
+    assert!(test_nodes.rows.is_empty(), "{:?}", test_nodes.rows);
 
     // `watch` on one file keeps the other file's edges and the callers of its own.
     let mut engine = IncrementalSyncEngine::new(indexer, root.clone());
@@ -185,7 +189,20 @@ fn symbol_identity__old_or_unfinished_store__asks_for_a_refresh__slow() {
     build_native_graph(&storage, cozo, "full", &Config::default()).expect("graph");
     assert_eq!(cozo.graph_refresh_notice(), None);
 
+    // An unfinished build: "no path" and "no hops" say that they may be wrong.
     cozo.run_script("?[key, value] <- [['graph_build', 'building']] :put cozo_meta")
         .unwrap();
     assert!(cozo.graph_refresh_notice().is_some());
+    cozo.run_script(
+        "?[id, label, category, risk_score, metadata] <- \
+         [['x', 'x', 'file', 0.0, {}], ['y', 'y', 'file', 0.0, {}]] :put node",
+    )
+    .unwrap();
+    storage.shutdown().expect("shutdown");
+    for to in ["x", "y"] {
+        let (out, err, ok) = run(&root, &["graph", "path", "--from", "x", "--to", to]);
+        assert!(ok, "{err}");
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains(GRAPH_REFRESH_COMMAND), "{to}: {err}");
+    }
 }

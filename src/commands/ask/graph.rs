@@ -27,9 +27,8 @@ pub(crate) struct KgHit {
 
 /// Direct callers and callees of the hits, or `None` when there are none.
 ///
-/// Reads SQLite, not the Cozo graph: a Cozo symbol node is keyed by qualified
-/// name alone, so equal names in two files are one node, and its edges include
-/// unresolved calls. Only links resolved to a definite symbol are listed.
+/// Reads SQLite, which every `index` updates; the Cozo graph is only built with
+/// `--analyze-graph`. Only links resolved to a definite symbol are listed.
 pub(crate) fn fetch_kg_neighborhood(
     conn: &Connection,
     hits: &[KgHit],

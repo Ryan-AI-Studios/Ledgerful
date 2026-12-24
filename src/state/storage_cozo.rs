@@ -22,7 +22,7 @@ pub const GRAPH_REFRESH_COMMAND: &str = "ledgerful index --incremental --analyze
 
 // `cozo_meta`, not the schema version: an older release must still open the store.
 const BUILD_UNFINISHED: &str =
-    "?[value] := *cozo_meta{key: \"graph_build\", value}, value == \"building\"";
+    "?[value] := *cozo_meta{key: \"graph_build\", value}, value != \"complete\"";
 // A symbol or test node without `qualified_name` has the id of an older release.
 const OLD_SYMBOL_IDS: &str = "?[id] := *node{id, metadata}, id >= \"urn:ledgerful:symbol:\", \
      id < \"urn:ledgerful:symbol;\", is_null(maybe_get(metadata, \"qualified_name\"))\n\
@@ -495,9 +495,21 @@ impl CozoStorage {
         Ok(())
     }
 
-    /// `building` until every phase of a graph build has written its rows.
-    pub(crate) fn set_graph_build_state(&self, state: &str) -> Result<()> {
-        let script = format!("?[key, value] <- [[\"graph_build\", \"{state}\"]] :put cozo_meta");
+    /// Mark the graph as unfinished; the answer is the name of this build.
+    pub(crate) fn start_graph_build(&self) -> Result<String> {
+        let build = format!("building {}", uuid::Uuid::new_v4());
+        let script = format!("?[key, value] <- [[\"graph_build\", \"{build}\"]] :put cozo_meta");
+        self.run_script(&script)?;
+        Ok(build)
+    }
+
+    /// Mark the graph as complete, unless another build has started since: that
+    /// one has removed rows of this one and is not done.
+    pub(crate) fn finish_graph_build(&self, build: &str) -> Result<()> {
+        let script = format!(
+            "?[key, value] := *cozo_meta{{key, value: current}}, key == \"graph_build\", \
+             current == \"{build}\", value = \"complete\" :put cozo_meta"
+        );
         self.run_script(&script)?;
         Ok(())
     }
@@ -690,6 +702,17 @@ impl CozoStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_graph_is_complete_only_when_the_last_started_build_is() {
+        let storage = CozoStorage::new_in_memory().unwrap();
+        let first = storage.start_graph_build().unwrap();
+        let second = storage.start_graph_build().unwrap();
+        storage.finish_graph_build(&first).unwrap();
+        assert!(storage.graph_refresh_notice().is_some());
+        storage.finish_graph_build(&second).unwrap();
+        assert_eq!(storage.graph_refresh_notice(), None);
+    }
 
     #[test]
     fn test_remove_snippets_for_files() {

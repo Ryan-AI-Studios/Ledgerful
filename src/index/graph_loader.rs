@@ -160,7 +160,7 @@ pub fn build_native_graph(
     drop_node_text_index(cozo);
     // Readers ask for a refresh until the last phase has written, so a build
     // that stops half way does not count as a graph.
-    cozo.set_graph_build_state("building")?;
+    let build = cozo.start_graph_build()?;
     remove_symbol_rows(cozo, provenance_id)?;
 
     let files_indexed = phase_files(&mut ctx)?;
@@ -175,7 +175,7 @@ pub fn build_native_graph(
     phase_observability(&mut ctx)?;
     phase_security(&mut ctx)?;
     cozo.run_script(REMOVE_EDGES_WITHOUT_SYMBOL)?;
-    cozo.set_graph_build_state("complete")?;
+    cozo.finish_graph_build(&build)?;
 
     info!(
         "Native graph built: {} files, {} symbols, {} edges, {} endpoints, {} ADRs, {} packages, {} tests, {} deploy nodes, \
@@ -645,7 +645,8 @@ fn phase_dependencies(ctx: &mut GraphLoadContext) -> Result<()> {
                     Err(count) => {
                         tracing::warn!(
                             "Decision record {adr_id} is not linked to '{entity}': \
-                             {count} symbols have that name, and it must be exactly one"
+                             {count} symbols have that name, and it must be exactly one. \
+                             Name it as urn:ledgerful:symbol:<file>::<name>"
                         );
                         continue;
                     }

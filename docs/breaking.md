@@ -26,7 +26,7 @@ Ids were `urn:ledgerful:symbol:<qualified name>` and `urn:ledgerful:test:<qualif
 ledgerful index --incremental --analyze-graph
 ```
 
-Until then `graph path`, `graph export`, `viz`, `ledger graph` and the dashboard graph say that the graph must be refreshed. An older release can still open the store, but if it writes to it, the newer release asks for a refresh again.
+Until then `graph path`, `graph export`, `viz`, `ledger graph` and the `notice` of `/api/knowledge-graph` say that the graph must be refreshed. An older release can still open the store, but if it writes to it, the newer release asks for a refresh again.
 
 - A script that holds an old id can pass it to `graph path`, `graph export --entity` or `viz --entity`: it counts as its name. If several symbols have the name, the command lists them.
 - Read a node's `file_path` and `qualified_name` metadata instead of taking its id apart.
