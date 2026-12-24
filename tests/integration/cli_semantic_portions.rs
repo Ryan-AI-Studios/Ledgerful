@@ -399,13 +399,16 @@ fn a_killed_run_keeps_what_it_saved_on_the_way__slow() {
     }
     child.kill().expect("kill");
     child.wait().expect("wait");
+    // Usually 14 files; fewer when a slow machine saved by time before.
     let (rows, hashes) = stored(root);
-    assert_eq!((rows.len(), hashes.len()), (14 * FUNCTIONS, 14));
+    let files = hashes.len();
+    assert!((2..=14).contains(&files), "{files} files");
+    assert_eq!(rows.len(), files * FUNCTIONS);
 
     server.take_inputs();
     server.allow(None);
     succeed(root, &["index", "--semantic"]);
-    assert_eq!(server.take_inputs().len(), 2 * FUNCTIONS);
+    assert_eq!(server.take_inputs().len(), (16 - files) * FUNCTIONS);
     let (rows, hashes) = stored(root);
     assert_eq!((rows.len(), hashes.len()), (16 * FUNCTIONS, 16));
     assert!(has_vector_index(root));

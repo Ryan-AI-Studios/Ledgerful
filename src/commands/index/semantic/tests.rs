@@ -35,7 +35,7 @@ fn vector_for(chunk: &AstChunk) -> Vec<f32> {
 }
 
 #[test]
-fn embed_portions_keeps_the_order_and_the_limit_of_requests() {
+fn embed_portions_pairs_vectors_and_keeps_the_limit_of_requests() {
     let portions = [
         portion_of("a", 20),
         portion_of("empty", 0),
@@ -43,6 +43,7 @@ fn embed_portions_keeps_the_order_and_the_limit_of_requests() {
         portion_of("c", 40),
     ];
     let (active, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let answered = AtomicUsize::new(0);
     let mut taken = Vec::new();
 
     let failure = embed_portions(
@@ -51,9 +52,15 @@ fn embed_portions_keeps_the_order_and_the_limit_of_requests() {
         |chunks| {
             assert!(chunks.len() <= SEMANTIC_EMBEDDING_BATCH_SIZE);
             most.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-            // The first request is the slowest, so the others overtake it.
-            let slow = chunks[0].name == "a0";
-            std::thread::sleep(std::time::Duration::from_millis(if slow { 100 } else { 5 }));
+            // The first request ends after the 8 others.
+            let started = std::time::Instant::now();
+            while chunks[0].name == "a0"
+                && answered.load(Ordering::SeqCst) < 8
+                && started.elapsed().as_secs() < 20
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            answered.fetch_add(1, Ordering::SeqCst);
             active.fetch_sub(1, Ordering::SeqCst);
             Ok(chunks.iter().map(vector_for).collect())
         },
@@ -66,8 +73,36 @@ fn embed_portions_keeps_the_order_and_the_limit_of_requests() {
     );
 
     assert_eq!(failure, None);
-    assert_eq!(taken, ["a", "empty", "b", "c"]);
+    // `a` waited for its slow request and did not hold the others back.
+    assert_eq!(taken.first().map(String::as_str), Some("empty"));
+    assert_eq!(taken.last().map(String::as_str), Some("a"));
+    assert_eq!(taken.len(), 4);
     assert!((2..=3).contains(&most.load(Ordering::SeqCst)));
+}
+
+#[test]
+fn embed_portions_asks_for_more_while_a_portion_is_taken() {
+    let portions = [portion_of("a", 8), portion_of("b", 8), portion_of("c", 8)];
+    let requests = AtomicUsize::new(0);
+    let failure = embed_portions(
+        &portions,
+        1,
+        |chunks| {
+            requests.fetch_add(1, Ordering::SeqCst);
+            Ok(chunks.iter().map(vector_for).collect())
+        },
+        |_, _| {
+            let started = std::time::Instant::now();
+            while requests.load(Ordering::SeqCst) < 3 {
+                if started.elapsed().as_secs() > 20 {
+                    return Err("the requests wait for the save".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(failure, None);
 }
 
 #[test]

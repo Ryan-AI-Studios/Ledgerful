@@ -141,9 +141,9 @@ pub(crate) fn semantic_portions(files: Vec<SemanticFile>, target: usize) -> Vec<
 }
 
 /// Embed all portions with `workers` requests at a time. `take` gets each complete
-/// portion with its vectors, in order, on the calling thread; the requests of the
-/// next portions go on meanwhile. Returns the first failure: one of `embed` ends
-/// the requests, one of `take` also ends the taking.
+/// portion with its vectors on the calling thread as soon as its last request is
+/// answered, so in no fixed order; other requests go on meanwhile. Returns the
+/// first failure: one of `embed` ends the requests, one of `take` also the taking.
 pub(crate) fn embed_portions(
     portions: &[SemanticPortion],
     workers: usize,
@@ -164,17 +164,13 @@ pub(crate) fn embed_portions(
         .iter()
         .map(|p| vec![None; p.chunks.len().div_ceil(SEMANTIC_EMBEDDING_BATCH_SIZE)])
         .collect();
-    let mut next_portion = 0;
-    let mut take_complete = |vectors: &mut Vec<Vec<Option<Vec<Vec<f32>>>>>| {
-        while let Some(batches) = vectors.get_mut(next_portion) {
-            if batches.iter().any(Option::is_none) {
-                break;
-            }
-            let complete = std::mem::take(batches).into_iter().flatten().flatten();
-            take(&portions[next_portion], complete.collect())?;
-            next_portion += 1;
+    // Takes the portion if none of its requests is missing.
+    let mut take_complete = |portion: usize, batches: &mut Vec<Option<Vec<Vec<f32>>>>| {
+        if batches.iter().any(Option::is_none) {
+            return Ok(());
         }
-        Ok::<(), String>(())
+        let complete = std::mem::take(batches).into_iter().flatten().flatten();
+        take(&portions[portion], complete.collect())
     };
 
     let next_job = AtomicUsize::new(0);
@@ -203,20 +199,28 @@ pub(crate) fn embed_portions(
         }
         drop(sender);
 
-        // Files without snippets are complete from the start.
         let mut failure = None;
-        if let Err(e) = take_complete(&mut vectors) {
-            stopped.store(true, Ordering::Relaxed);
-            return Some(e);
+        // Files without snippets are complete from the start.
+        for (portion, batches) in vectors.iter_mut().enumerate() {
+            if batches.is_empty()
+                && let Err(e) = take_complete(portion, batches)
+            {
+                stopped.store(true, Ordering::Relaxed);
+                return Some(e);
+            }
         }
         for (portion, batch, result) in receiver {
-            match result {
-                Ok(embedded) => vectors[portion][batch] = Some(embedded),
+            let taken = match result {
+                Ok(embedded) => {
+                    vectors[portion][batch] = Some(embedded);
+                    take_complete(portion, &mut vectors[portion])
+                }
                 Err(e) => {
                     failure.get_or_insert(e);
+                    Ok(())
                 }
-            }
-            if let Err(e) = take_complete(&mut vectors) {
+            };
+            if let Err(e) = taken {
                 stopped.store(true, Ordering::Relaxed);
                 failure.get_or_insert(e);
                 break;
@@ -272,7 +276,12 @@ pub(crate) fn embed_and_save_portions(
         }
         let healed = semantic
             .replace_files(&ready.files, ready.chunks, embeddings)
-            .map_err(|e| format!("Saving the embeddings failed: {e}"))?;
+            .map_err(|e| {
+                let message = format!("Saving the embeddings failed: {e}");
+                // Also when a failure of the model server came first.
+                warn!("{message}");
+                message
+            })?;
         if healed {
             rebuild = semantic.rebuilds_index_for(usize::MAX);
             dropped = rebuild;
@@ -318,7 +327,6 @@ pub(crate) fn embed_and_save_portions(
     if !ready.files.is_empty()
         && let Err(e) = save(ready, ready_embeddings)
     {
-        warn!("{e}");
         failure.get_or_insert(e);
     }
     embed_progress.finish();

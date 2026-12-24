@@ -410,7 +410,9 @@ pub(crate) fn execute_semantic_index(
 
     // ── Phase 4: Embed and save in portions (0758) ─────────────────────────
     let portions = semantic_portions(successful_files, SEMANTIC_PORTION_CHUNKS);
-    let hnsw_rebuilt = embed_and_save_portions(&semantic, embed_cap, &portions, json)?;
+    // The parse limit counts here too: `[local_model].concurrency` is for both.
+    let workers = embed_cap.min(parse_threads);
+    let hnsw_rebuilt = embed_and_save_portions(&semantic, workers, &portions, json)?;
     semantic.clear_full_run()?;
 
     if let Some(line) = chunk_failure_progress_line(&dropped) {
