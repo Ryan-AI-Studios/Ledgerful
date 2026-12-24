@@ -556,6 +556,10 @@ fn validate_backend_configured(
                     miette::miette!(
                         "This machine is set to Gemini, but GEMINI_API_KEY is not set. Set it, or choose another model with `ledgerful config models`."
                     )
+                } else if crate::local_model::CloudPolicy::from_env().is_forbidden() {
+                    miette::miette!(
+                        "No model is set up to answer. Choose one with `ledgerful config models`."
+                    )
                 } else {
                     miette::miette!(
                         "No model is set up to answer. Choose one with `ledgerful config models`, or set GEMINI_API_KEY."
@@ -594,6 +598,13 @@ fn validate_backend_configured(
                 if let Some(Backend::Gemini) = backend {
                     return Err(miette::miette!(
                         "Gemini API key missing and no local model is configured. Please configure either Gemini or a local model (Ollama/llama.cpp)."
+                    ));
+                } else if let Some(AnswersMode::Cloud { provider, .. }) =
+                    crate::local_model::egress::machine_answers()
+                {
+                    return Err(miette::miette!(
+                        "This machine is set to {} for answers, but its key or settings are missing. Set them, or choose another model with `ledgerful config models`.",
+                        provider.display_name()
                     ));
                 } else {
                     return Err(miette::miette!(

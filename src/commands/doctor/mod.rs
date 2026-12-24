@@ -206,9 +206,17 @@ pub fn execute_doctor(opts: DoctorRunOpts) -> Result<()> {
 
     let model_cfg_embed = model_config.clone();
     let local_model_for_embed = config.local_model.clone();
-    // A server without a model name is asked too, so it counts.
+    // A server without a model name counts when `ask` would use it.
+    let listed = &config.ask.providers.priority;
+    let local_can_answer = listed.is_empty()
+        || listed
+            .iter()
+            .any(|entry| entry.backend == crate::config::model::Provider::Local);
     let generation_configured = !config.local_model.generation_model.is_empty()
-        || !crate::local_model::client::configured_local_url(&config.local_model).is_empty();
+        || (!crate::local_model::client::configured_local_url(&config.local_model).is_empty()
+            && local_can_answer
+            && crate::commands::ask::resolve_backend(&config, None)
+                == crate::commands::ask::Backend::Local);
     let generation_endpoint = config
         .local_model
         .generation_url

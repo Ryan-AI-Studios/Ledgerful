@@ -379,6 +379,25 @@ fn doctor_names_a_server_without_a_model_name() {
             .unwrap_or_default();
         assert!(!line.contains("Not configured"), "{text}: {shown}");
     }
+
+    // With a Gemini key `ask` does not use that server, so nothing contacts it.
+    let probe = ConnProbe::start();
+    std::fs::write(
+        &config,
+        format!("[local_model]\nbase_url = \"{}\"\n", probe.url()),
+    )
+    .expect("write config");
+    let out = ledgerful(&fx)
+        .arg("doctor")
+        .env("GEMINI_API_KEY", "test-key-not-real")
+        .env("LEDGERFUL_LOCAL_EMBEDDING_URL", "http://127.0.0.1:9")
+        .output()
+        .expect("spawn doctor");
+    let shown = combined(&out);
+    assert!(
+        shown.contains("Completion Model:    Not configured"),
+        "{shown}"
+    );
 }
 
 /// 0757: without any model, the advice is not another `--backend` that fails.
@@ -396,4 +415,23 @@ fn ask_without_a_model_names_the_command_that_sets_one() {
         assert!(!shown.contains("--backend gemini"), "{args:?}: {shown}");
         assert!(!shown.contains("--backend local"), "{args:?}: {shown}");
     }
+
+    // A machine set to a cloud provider lacks its key, not a local model.
+    let out = run(
+        &fx,
+        &[
+            "config",
+            "models",
+            "--answers",
+            "cloud",
+            "--provider",
+            "openrouter",
+        ],
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let shown = combined(&run(&fx, &["ask", "--", QUESTION]));
+    assert!(
+        shown.contains("This machine is set to OpenRouter"),
+        "{shown}"
+    );
 }

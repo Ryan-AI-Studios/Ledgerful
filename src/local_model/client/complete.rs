@@ -569,19 +569,27 @@ fn complete_with_options(
 pub(super) const NO_MODEL_CONFIGURED: &str =
     "Local model server is not configured. Choose what answers: ledgerful config models";
 
-/// What to change for another local address: the variable that wins over the
-/// machine file when one is set, else the command that writes that file.
-pub(super) fn address_setting(env: &dyn Fn(&str) -> Option<String>) -> String {
-    [
+/// What to change for another address than `used`: the variable that holds it,
+/// the project config when a variable is set but did not decide, else the
+/// command that names the server of this machine.
+pub(super) fn address_setting(used: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let same =
+        |value: &str| value.trim().trim_end_matches('/') == used.trim().trim_end_matches('/');
+    let set: Vec<(&str, String)> = [
         "LEDGERFUL_LOCAL_GENERATION_URL",
         "LEDGERFUL_LOCAL_MODEL_URL",
     ]
     .into_iter()
-    .find(|name| env(name).is_some_and(|value| !value.trim().is_empty()))
-    .map_or_else(
-        || "`ledgerful config models --answers local --url \"<address>\"`".to_string(),
-        |name| format!("the environment variable {name}"),
-    )
+    .filter_map(|name| env(name).map(|value| (name, value)))
+    .filter(|(_, value)| !value.trim().is_empty())
+    .collect();
+    if let Some((name, _)) = set.iter().find(|(_, value)| same(value)) {
+        format!("the environment variable {name}")
+    } else if set.is_empty() {
+        "`ledgerful config models --answers local --url \"<address>\"`".to_string()
+    } else {
+        "the project config".to_string()
+    }
 }
 
 /// The request to the local server. Every failure ends here.
@@ -624,7 +632,7 @@ fn complete_local(
         }
         return Err(format!(
             "{unreachable}. Start the server there, or change its address: {}.",
-            address_setting(&|name| std::env::var(name).ok())
+            address_setting(local_base_url, &|name| std::env::var(name).ok())
         ));
     }
 
