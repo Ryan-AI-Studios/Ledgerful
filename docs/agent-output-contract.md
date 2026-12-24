@@ -2263,7 +2263,8 @@ dependencies with the previous version of the file.
   `optional`, `package`, the source or another setting differs while the shown
   requirement does not. A dependency that moves between sections is one reason,
   such as `Dependency changed: {name}: development → normal`.
-- The requirement is the version, or `git ..`, `path ..` or `workspace`, or `*`
+- The requirement is the version, or `git ..` with its `rev` (12 characters),
+  `tag` or `branch`, or `path ..`, or `workspace`, or `*`
   when none is written. The user part
   and the query values of a URL are not shown.
 - An entry of `dev-dependencies` or `devDependencies` starts with

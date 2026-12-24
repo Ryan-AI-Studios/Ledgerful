@@ -7,6 +7,7 @@ use crate::impact::packet::{
     ManifestDifference, PreviousContent, primary_changes,
 };
 use crate::util::fs::read_to_string_with_encoding;
+use crate::util::text::truncate_chars;
 use crate::util::url_text::{redact_url_query, strip_url_userinfo};
 use miette::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -237,7 +238,15 @@ fn cargo_requirement(detail: &toml::Table) -> String {
     if let Some(version) = text("version") {
         version.to_string()
     } else if let Some(url) = text("git") {
-        format!("git {}", shown(url))
+        let mut requirement = format!("git {}", shown(url));
+        for key in ["rev", "tag", "branch"] {
+            if let Some(name) = text(key) {
+                // Enough of a commit id to tell two apart.
+                let length = if key == "rev" { 12 } else { usize::MAX };
+                requirement.push_str(&format!(" {key} {}", truncate_chars(name, length)));
+            }
+        }
+        requirement
     } else if let Some(path) = text("path") {
         format!("path {path}")
     } else if detail.get("workspace").and_then(toml::Value::as_bool) == Some(true) {

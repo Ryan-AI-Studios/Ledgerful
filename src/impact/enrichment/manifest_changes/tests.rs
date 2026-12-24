@@ -129,6 +129,22 @@ fn cargo_settings_are_a_change() {
 }
 
 #[test]
+fn another_git_commit_tag_or_branch_is_shown() {
+    let at = |reference: &str| {
+        format!("[dependencies]\na = {{ git = \"https://example.com/a\", {reference} }}\n")
+    };
+    let old = at("rev = \"0123456789abcdef\"");
+    let impact = score(&[modified("Cargo.toml", &old, &at("tag = \"v2\""))]);
+    assert_eq!(
+        impact.reasons,
+        [
+            "Dependency changed: a git https://example.com/a rev 0123456789ab → git https://example.com/a tag v2"
+        ]
+    );
+    assert_eq!(impact.weight, 12);
+}
+
+#[test]
 fn npm_sections_are_normal_or_development() {
     let after = r#"{"dependencies":{"a":"1"},"optionalDependencies":{"b":"2"},
         "peerDependencies":{"c":"3"},"devDependencies":{"d":"4"}}"#;
