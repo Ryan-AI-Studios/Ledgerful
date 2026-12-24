@@ -93,9 +93,12 @@ fn answer(mut stream: TcpStream, served: &Mutex<Served>) {
         .map(|input| input.as_str().expect("text").to_string())
         .collect();
 
+    // Each run first asks for the width with this one text; it is not counted.
+    let width_check = inputs == ["ping"];
     let refused = {
         let mut served = served.lock().expect("lock");
         match served.allow {
+            _ if width_check => false,
             Some(0) => true,
             allow => {
                 served.allow = allow.map(|n| n - 1);
