@@ -1,6 +1,6 @@
-use crate::index::content_cache::{CheckedSource, load_checked_source};
 use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::languages;
+use crate::index::parallel_steps::{FileOutcome, extract_checked, map_in_order};
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
@@ -108,7 +108,7 @@ impl<'a> ObservabilityExtractor<'a> {
             )
             .into_diagnostic()?;
 
-        let file_rows: Vec<(i64, String, Option<String>, Option<String>)> = file_stmt
+        let mut file_rows: Vec<(i64, String, Option<String>, Option<String>)> = file_stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -130,55 +130,56 @@ impl<'a> ObservabilityExtractor<'a> {
         let mut incomplete = false;
         let mut rows: Vec<(i64, Vec<ObservedPattern>)> = Vec::new();
 
-        for (file_id, file_path, language, content_hash) in &file_rows {
-            // Skip non-source language files
-            if !derived_rows::has_extractors(language.as_deref()) {
-                continue;
-            }
-
-            let content = match load_checked_source(
-                self.content_cache,
-                file_path,
-                content_hash.as_deref(),
-                &self.repo_path,
-            ) {
-                CheckedSource::Text(content) => content,
-                CheckedSource::Changed => {
-                    files_skipped += 1;
-                    incomplete = true;
-                    warn!(
-                        path = %file_path,
-                        "skipping observability extract: file changed since it was indexed"
-                    );
-                    continue;
+        // Skip non-source language files
+        file_rows.retain(|(_, _, language, _)| derived_rows::has_extractors(language.as_deref()));
+        let content_cache = self.content_cache;
+        let repo_path = self.repo_path.as_path();
+        map_in_order(
+            &file_rows,
+            |(_, file_path, _, content_hash)| {
+                extract_checked(
+                    content_cache,
+                    file_path,
+                    content_hash.as_deref(),
+                    repo_path,
+                    file_patterns,
+                )
+            },
+            |(file_id, file_path, _, _), outcome| {
+                match outcome {
+                    FileOutcome::Extracted(patterns) => {
+                        rows.push((*file_id, patterns));
+                        files_processed += 1;
+                    }
+                    FileOutcome::Changed => {
+                        files_skipped += 1;
+                        incomplete = true;
+                        warn!(
+                            path = %file_path,
+                            "skipping observability extract: file changed since it was indexed"
+                        );
+                    }
+                    FileOutcome::Unreadable(e) => {
+                        files_skipped += 1;
+                        warn!(
+                            path = %file_path,
+                            error = %e,
+                            "skipping observability extract: file unreadable"
+                        );
+                    }
+                    FileOutcome::Failed(e) => {
+                        files_skipped += 1;
+                        incomplete = true;
+                        warn!(
+                            path = %file_path,
+                            error = %e,
+                            "skipping observability extract: parse failed"
+                        );
+                    }
                 }
-                CheckedSource::Unreadable(e) => {
-                    files_skipped += 1;
-                    warn!(
-                        path = %file_path,
-                        error = %e,
-                        "skipping observability extract: file unreadable"
-                    );
-                    continue;
-                }
-            };
-
-            match file_patterns(Path::new(file_path), content.as_ref()) {
-                Ok(patterns) => {
-                    rows.push((*file_id, patterns));
-                    files_processed += 1;
-                }
-                Err(e) => {
-                    files_skipped += 1;
-                    incomplete = true;
-                    warn!(
-                        path = %file_path,
-                        error = %e,
-                        "skipping observability extract: parse failed"
-                    );
-                }
-            }
-        }
+                Ok(())
+            },
+        )?;
 
         let replaced = if incomplete {
             derived_rows::set_missing(conn, DerivedTable::Observability)?;
@@ -248,7 +249,18 @@ pub(crate) struct ObservedPattern {
 /// The patterns of one file, at most 1000: logging first, then error handling,
 /// then telemetry. Fails when the logging patterns cannot be read.
 pub(crate) fn file_patterns(path: &Path, content: &str) -> Result<Vec<ObservedPattern>> {
-    let mut found: Vec<ObservedPattern> = languages::extract_logging_patterns(path, content)?
+    // The Rust extractor reads all three lists in one parse: ask it once.
+    let (logging, errors, telemetry) = if path.extension().is_some_and(|e| e == "rs") {
+        let found = languages::rust::observability::extract_observability(content)?;
+        (found.logging, found.errors, found.telemetry)
+    } else {
+        (
+            languages::extract_logging_patterns(path, content)?,
+            languages::extract_error_handling(path, content).unwrap_or_default(),
+            languages::extract_telemetry_patterns(path, content).unwrap_or_default(),
+        )
+    };
+    let mut found: Vec<ObservedPattern> = logging
         .into_iter()
         .map(|p| ObservedPattern {
             kind: "LOG",
@@ -260,34 +272,24 @@ pub(crate) fn file_patterns(path: &Path, content: &str) -> Result<Vec<ObservedPa
             in_test: p.in_test,
         })
         .collect();
-    found.extend(
-        languages::extract_error_handling(path, content)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| ObservedPattern {
-                kind: "ERROR_HANDLE",
-                line_start: p.line_start,
-                level: p.level.as_ref().map(LogLevel::as_str),
-                framework: p.framework,
-                confidence: p.confidence,
-                evidence: p.evidence,
-                in_test: p.in_test,
-            }),
-    );
-    found.extend(
-        languages::extract_telemetry_patterns(path, content)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| ObservedPattern {
-                kind: "TRACE",
-                line_start: p.line_start,
-                level: p.level.as_ref().map(LogLevel::as_str),
-                framework: p.framework,
-                confidence: p.confidence,
-                evidence: p.evidence,
-                in_test: p.in_test,
-            }),
-    );
+    found.extend(errors.into_iter().map(|p| ObservedPattern {
+        kind: "ERROR_HANDLE",
+        line_start: p.line_start,
+        level: p.level.as_ref().map(LogLevel::as_str),
+        framework: p.framework,
+        confidence: p.confidence,
+        evidence: p.evidence,
+        in_test: p.in_test,
+    }));
+    found.extend(telemetry.into_iter().map(|p| ObservedPattern {
+        kind: "TRACE",
+        line_start: p.line_start,
+        level: p.level.as_ref().map(LogLevel::as_str),
+        framework: p.framework,
+        confidence: p.confidence,
+        evidence: p.evidence,
+        in_test: p.in_test,
+    }));
     found.truncate(1000);
     Ok(found)
 }

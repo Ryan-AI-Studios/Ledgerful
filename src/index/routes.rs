@@ -1,6 +1,6 @@
-use crate::index::content_cache::{CheckedSource, load_checked_source};
 use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::languages;
+use crate::index::parallel_steps::{FileOutcome, extract_checked, map_in_order};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
@@ -96,7 +96,7 @@ impl<'a> RouteExtractor<'a> {
             )
             .into_diagnostic()?;
 
-        let file_rows: Vec<(i64, String, Option<String>, Option<String>)> = file_stmt
+        let mut file_rows: Vec<(i64, String, Option<String>, Option<String>)> = file_stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -171,46 +171,50 @@ impl<'a> RouteExtractor<'a> {
         let mut frameworks: HashSet<String> = HashSet::new();
         let mut all_routes: Vec<RouteRow> = Vec::new();
 
-        for (file_id, file_path, language, content_hash) in &file_rows {
-            // Skip non-source language files
-            if !derived_rows::has_extractors(language.as_deref()) {
-                continue;
-            }
-
-            let content = match load_checked_source(
-                self.content_cache,
-                file_path,
-                content_hash.as_deref(),
-                &self.repo_path,
-            ) {
-                CheckedSource::Text(content) => content,
-                CheckedSource::Changed => {
-                    files_skipped += 1;
-                    incomplete = true;
-                    warn!(
-                        path = %file_path,
-                        "skipping route extract: file changed since it was indexed"
-                    );
-                    continue;
-                }
-                CheckedSource::Unreadable(e) => {
-                    files_skipped += 1;
-                    warn!(
-                        path = %file_path,
-                        error = %e,
-                        "skipping route extract: file unreadable"
-                    );
-                    continue;
-                }
-            };
-
-            let path = PathBuf::from(file_path);
-            let file_symbols = file_symbols_slice(&symbols_by_file, *file_id);
-
-            let extracted_routes =
-                match languages::extract_routes(&path, content.as_ref(), file_symbols) {
-                    Ok(r) => r,
-                    Err(e) => {
+        // Skip non-source language files
+        file_rows.retain(|(_, _, language, _)| derived_rows::has_extractors(language.as_deref()));
+        let content_cache = self.content_cache;
+        let repo_path = self.repo_path.as_path();
+        map_in_order(
+            &file_rows,
+            |(file_id, file_path, _, content_hash)| {
+                extract_checked(
+                    content_cache,
+                    file_path,
+                    content_hash.as_deref(),
+                    repo_path,
+                    |path, content| {
+                        let file_symbols = file_symbols_slice(&symbols_by_file, *file_id);
+                        languages::extract_routes(path, content, file_symbols)
+                    },
+                )
+            },
+            |(file_id, file_path, _, _), outcome| {
+                match outcome {
+                    FileOutcome::Extracted(extracted_routes) => {
+                        files_processed += 1;
+                        for route in &extracted_routes {
+                            frameworks.insert(route.framework.clone());
+                            all_routes.push(route_row(conn, *file_id, route)?);
+                        }
+                    }
+                    FileOutcome::Changed => {
+                        files_skipped += 1;
+                        incomplete = true;
+                        warn!(
+                            path = %file_path,
+                            "skipping route extract: file changed since it was indexed"
+                        );
+                    }
+                    FileOutcome::Unreadable(e) => {
+                        files_skipped += 1;
+                        warn!(
+                            path = %file_path,
+                            error = %e,
+                            "skipping route extract: file unreadable"
+                        );
+                    }
+                    FileOutcome::Failed(e) => {
                         files_skipped += 1;
                         incomplete = true;
                         warn!(
@@ -218,18 +222,11 @@ impl<'a> RouteExtractor<'a> {
                             error = %e,
                             "skipping route extract: parse failed"
                         );
-                        continue;
                     }
-                };
-
-            files_processed += 1;
-
-            for route in &extracted_routes {
-                frameworks.insert(route.framework.clone());
-
-                all_routes.push(route_row(conn, *file_id, route)?);
-            }
-        }
+                }
+                Ok(())
+            },
+        )?;
 
         let mut frameworks_detected: Vec<String> = frameworks.into_iter().collect();
         frameworks_detected.sort();

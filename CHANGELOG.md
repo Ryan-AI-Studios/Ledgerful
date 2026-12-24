@@ -25,6 +25,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Semantic search now finds the nearest snippets exactly in stores of up to about 50,000 snippets; before, the approximate index missed some of them. Building that index takes seconds instead of minutes. The first `ledgerful index --semantic` after the update builds it again once. A text index on snippets that no query read is removed. See `docs/breaking.md`.
 - The graph store moves to `cozo-redux` 0.8.2 (`c762e717`). While another process writes to `ledger.cozo`, each write waits up to five seconds before it reports `database is locked`, and the index for semantic search builds faster. Two processes that create the graph at the same moment can no longer mix its rows. The outdated packages `fxhash`, `bincode`, `atomic-polyfill` and `chrono-tz` are gone, and so is an old `memmap2` with a known memory safety flaw (RUSTSEC-2026-0186). Seven exceptions of the security check that are no longer needed are removed. See `docs/breaking.md`.
 - Indexing, the commit hooks and search chunking now compile each tree-sitter query once per process instead of once per file. Results are the same.
+- `ledgerful index` builds the call graph, routes, data models and observability patterns on up to four processor cores, and reads each Rust file once instead of three times for the observability patterns, so a run after a source change is faster. Results are the same.
 
 ### Fixed
 

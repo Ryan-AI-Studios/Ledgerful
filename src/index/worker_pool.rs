@@ -266,7 +266,6 @@ impl WorkerPool {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolved_threads(&self) -> usize {
         self.num_threads
     }
