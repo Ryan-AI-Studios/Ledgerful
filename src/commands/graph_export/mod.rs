@@ -1,5 +1,6 @@
 //! `ledgerful graph export` — Cozo node/edge interchange (GraphML / Cypher).
 
+mod entity;
 mod escape;
 mod load;
 mod render;
@@ -10,6 +11,7 @@ use render::{ExportGraph, render};
 use std::io::Write;
 use std::path::Path;
 
+pub(crate) use entity::{not_in_graph, resolve_entity};
 pub(crate) use load::escape_script_literal;
 pub use render::ExportFormat as GraphExportFormat;
 
@@ -49,6 +51,9 @@ pub fn execute_graph_export(
         write_stdout(&rendered.body)?;
     }
     write_stderr(&report)?;
+    if let Some(notice) = cozo.graph_refresh_notice() {
+        write_stderr(&format!("{notice}\n"))?;
+    }
     Ok(())
 }
 

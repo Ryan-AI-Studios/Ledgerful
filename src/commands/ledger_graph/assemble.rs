@@ -85,6 +85,10 @@ pub(super) fn assemble_ledger_graph(
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
 
+    if let Some(notice) = cozo.graph_refresh_notice() {
+        eprintln!("{notice}");
+    }
+
     // 1. Gather Token Provenance (Exact Symbols & Files)
     let token_prov = db
         .get_token_provenance_for_tx(full_id)
@@ -116,7 +120,7 @@ pub(super) fn assemble_ledger_graph(
             &prov.symbol_name,
             &prov.symbol_type,
         )? {
-            crate::platform::urn::build_urn(NodeKind::Symbol, &qn)
+            crate::platform::urn::symbol_urn(NodeKind::Symbol, &prov.entity_normalized, &qn)
         } else {
             format!(
                 "urn:ledgerful:symbol:historical:{}::{}",

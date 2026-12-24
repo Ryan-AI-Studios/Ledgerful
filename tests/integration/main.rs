@@ -178,6 +178,7 @@ mod scip_integration;
 mod search_correctness;
 mod search_definition_witness;
 mod semantic_search;
+mod symbol_identity;
 mod tantivy_hardening;
 mod temporal_coupling;
 mod test_mapping_graph;

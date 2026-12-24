@@ -197,12 +197,10 @@ pub fn execute_dead_code_with_prompt(
     config.dead_code.enabled = true;
     config.dead_code.confidence_threshold = threshold;
 
-    let cozo = storage.cozo();
     let repo_path = layout.root.as_std_path();
 
-    let mut scorer =
-        ConfidenceScorer::new(cozo, &storage, &config.dead_code, repo_path, include_traits)
-            .with_path_include(include_tests, include_vendor);
+    let mut scorer = ConfidenceScorer::new(&storage, &config.dead_code, repo_path, include_traits)
+        .with_path_include(include_tests, include_vendor);
 
     // R1: `dead-code --explain <file>` short-circuits the full-repo scan and
     // only scores symbols for the requested file. Path normalization and

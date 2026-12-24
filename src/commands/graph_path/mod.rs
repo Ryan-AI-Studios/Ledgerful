@@ -3,7 +3,7 @@
 use cozo::{DataValue, NamedRows, Num};
 use miette::{IntoDiagnostic, Result, miette};
 
-use crate::commands::graph_export::escape_script_literal;
+use crate::commands::graph_export::{escape_script_literal, not_in_graph, resolve_entity};
 use crate::state::storage::StorageManager;
 use crate::state::storage_cozo::CozoStorage;
 
@@ -30,15 +30,24 @@ pub fn execute_graph_path(from: String, to: String, relation: Option<String>) ->
         .cozo()
         .ok_or_else(|| miette!("CozoDB not initialized. Run 'index' first."))?;
 
-    if !node_exists(cozo, &from)? {
-        miette::bail!("entity not in graph: {from}");
-    }
+    let find = |name: &str| -> Result<String> {
+        resolve_entity(cozo, name)?.ok_or_else(|| miette!("{}", not_in_graph(cozo, name)))
+    };
+    let source_id = find(&from)?;
+    let target_id = if from == to {
+        source_id.clone()
+    } else {
+        find(&to)?
+    };
+    let (from, to) = (source_id, target_id);
+    // Every answer of a graph that must be refreshed says so, "none" too.
+    let write_notice = || match cozo.graph_refresh_notice() {
+        Some(notice) => write_stderr(&format!("{notice}\n")),
+        None => Ok(()),
+    };
     if from == to {
         write_stderr(&header(&from, &to, true, Some(0)))?;
-        return Ok(());
-    }
-    if !node_exists(cozo, &to)? {
-        miette::bail!("entity not in graph: {to}");
+        return write_notice();
     }
 
     let script = bfs_script(&from, &to, relation.as_deref());
@@ -46,7 +55,7 @@ pub fn execute_graph_path(from: String, to: String, relation: Option<String>) ->
     let path = parse_path(&rows)?;
     let Some(nodes) = path else {
         write_stderr(&header(&from, &to, false, None))?;
-        return Ok(());
+        return write_notice();
     };
     if nodes.len() < 2 {
         miette::bail!("graph path: shortest path was shorter than one hop");
@@ -69,7 +78,7 @@ pub fn execute_graph_path(from: String, to: String, relation: Option<String>) ->
 
     write_stderr(&header(&from, &to, true, Some(nodes.len() - 1)))?;
     write_stdout(&lines.concat())?;
-    Ok(())
+    write_notice()
 }
 
 struct HopEdge {
@@ -109,15 +118,6 @@ fn format_line(hop: usize, source: &str, target: &str, edge: &HopEdge) -> String
         edge.confidence_text,
         escape_tsv_field(&edge.provenance_id),
     )
-}
-
-fn node_exists(cozo: &CozoStorage, id: &str) -> Result<bool> {
-    let escaped = escape_script_literal(id);
-    // `{id: 'literal'}` binds the column to a constant, so a head named `id` is unbound.
-    // The stored-key form used by graph export keeps the head variable bound.
-    let script = format!("?[id] := *node{{id}}, id == '{escaped}'\n");
-    let rows = cozo.run_script(&script)?;
-    Ok(!rows.rows.is_empty())
 }
 
 fn bfs_script(from: &str, to: &str, relation: Option<&str>) -> String {

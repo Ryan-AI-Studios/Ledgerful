@@ -17,6 +17,19 @@ pub(crate) struct WriteTxWorker {
 
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
 
+/// The command that rebuilds the code graph.
+pub const GRAPH_REFRESH_COMMAND: &str = "ledgerful index --incremental --analyze-graph";
+
+// `cozo_meta`, not the schema version: an older release must still open the store.
+const BUILD_UNFINISHED: &str =
+    "?[value] := *cozo_meta{key: \"graph_build\", value}, value != \"complete\"";
+// A symbol or test node without `qualified_name` has the id of an older release.
+const OLD_SYMBOL_IDS: &str = "?[id] := *node{id, metadata}, id >= \"urn:ledgerful:symbol:\", \
+     id < \"urn:ledgerful:symbol;\", is_null(maybe_get(metadata, \"qualified_name\"))\n\
+     ?[id] := *node{id, metadata}, id >= \"urn:ledgerful:test:\", \
+     id < \"urn:ledgerful:test;\", is_null(maybe_get(metadata, \"qualified_name\"))\n\
+     :limit 1";
+
 /// Parse Cozo `::columns` type text like `<F32; 768>` or `<F32;0>`.
 pub(crate) fn parse_f32_vec_dim(typ: &str) -> Option<usize> {
     let t = typ.trim();
@@ -523,6 +536,73 @@ impl CozoStorage {
         Ok(())
     }
 
+    /// Mark the graph as unfinished; the answer is the name of this build.
+    pub(crate) fn start_graph_build(&self) -> Result<String> {
+        let build = format!("building {}", uuid::Uuid::new_v4());
+        let script = format!("?[key, value] <- [[\"graph_build\", \"{build}\"]] :put cozo_meta");
+        self.run_script(&script)?;
+        Ok(build)
+    }
+
+    /// Mark the graph as complete, unless another build has started since: that
+    /// one has removed rows of this one and is not done.
+    pub(crate) fn finish_graph_build(&self, build: &str) -> Result<()> {
+        let script = format!(
+            "?[key, value] := *cozo_meta{{key, value: current}}, key == \"graph_build\", \
+             current == \"{build}\", value = \"complete\" :put cozo_meta"
+        );
+        self.run_script(&script)?;
+        Ok(())
+    }
+
+    /// Why the symbols of the stored graph cannot be trusted, and the command
+    /// that repairs it. `None` for a store that can be read as it is.
+    pub fn graph_refresh_notice(&self) -> Option<String> {
+        let found = |script: &str| {
+            match self.run_script_with_params(
+                script,
+                Default::default(),
+                ScriptMutability::Immutable,
+            ) {
+                Ok(res) => !res.rows.is_empty(),
+                // A store without these tables has no graph; any other failure
+                // meets the reader too, who reports it.
+                Err(e) => {
+                    tracing::debug!("state of the code graph is unknown: {e}");
+                    false
+                }
+            }
+        };
+        let reason = if found(BUILD_UNFINISHED) {
+            "its last build did not finish, or is still running"
+        } else if found(OLD_SYMBOL_IDS) {
+            "it has symbol ids of an older release"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "The code graph must be refreshed: {reason}. Run `{GRAPH_REFRESH_COMMAND}`."
+        ))
+    }
+
+    /// Remove every edge into one of `target_ids`, in one pass over the edges.
+    pub fn remove_edges_for_target(&self, target_ids: &[String]) -> Result<()> {
+        self.require_writable()?;
+        if target_ids.is_empty() {
+            return Ok(());
+        }
+        let rows = target_ids
+            .iter()
+            .map(|id| DataValue::List(Box::new(vec![DataValue::Str(id.as_str().into())])))
+            .collect();
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("batch".to_string(), DataValue::List(Box::new(rows)));
+        // `edge` first: it has no index on `target`, so it must be read once.
+        let script = "gone[target] <- $batch\n?[source, target, relation] := *edge{source, target, relation}, gone[target]\n:rm edge {source, target, relation}";
+        self.run_script_with_params(script, params, ScriptMutability::Mutable)?;
+        Ok(())
+    }
+
     pub fn remove_edges_for_source(&self, source_ids: &[String]) -> Result<()> {
         self.require_writable()?;
         if source_ids.is_empty() {
@@ -663,6 +743,17 @@ impl CozoStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_graph_is_complete_only_when_the_last_started_build_is() {
+        let storage = CozoStorage::new_in_memory().unwrap();
+        let first = storage.start_graph_build().unwrap();
+        let second = storage.start_graph_build().unwrap();
+        storage.finish_graph_build(&first).unwrap();
+        assert!(storage.graph_refresh_notice().is_some());
+        storage.finish_graph_build(&second).unwrap();
+        assert_eq!(storage.graph_refresh_notice(), None);
+    }
 
     #[test]
     fn test_remove_snippets_for_files() {

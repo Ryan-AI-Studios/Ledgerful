@@ -2519,6 +2519,13 @@
               "$ref": "#/components/schemas/KgNode"
             }
           },
+          "notice": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set when the stored graph must be refreshed; names the command."
+          },
           "truncated": {
             "type": "boolean"
           }
