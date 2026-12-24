@@ -17,14 +17,12 @@ const KG_LINK_CAP: usize = 50;
 /// Most question words the label lookup compares.
 const KG_WORD_CAP: usize = 32;
 
-/// A retrieved definition. The name alone does not identify it.
+/// A retrieved name and its file. The name alone does not identify it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KgHit {
     /// Path relative to the work root, with forward slashes.
     pub path: String,
     pub name: String,
-    /// First line of the definition, when the preview found it.
-    pub line: Option<usize>,
 }
 
 /// Direct callers and callees of the hits, or `None` when there are none.
@@ -90,11 +88,12 @@ pub(crate) fn fetch_kg_neighborhood(
     Ok(Some(context))
 }
 
-/// Symbol ids of one hit. Several definitions of the name in the file are told
-/// apart by the line; when the line picks none of them, the hit is left out.
+/// Symbol ids of one hit. A file can define a name more than once (`A.save` and
+/// `B.save`), and neither the semantic store nor the preview line says which one
+/// the hit is, so all of them count: every link names its own definition.
 fn hit_symbols(conn: &Connection, hit: &KgHit) -> rusqlite::Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(
-        r"SELECT ps.id, ps.line_start, ps.line_end
+        r"SELECT ps.id
           FROM project_symbols ps
           JOIN project_files pf ON pf.id = ps.file_id
           WHERE replace(pf.file_path, '\', '/') = ?1
@@ -102,29 +101,8 @@ fn hit_symbols(conn: &Connection, hit: &KgHit) -> rusqlite::Result<Vec<i64>> {
             AND pf.parse_status != 'DELETED'
           ORDER BY ps.line_start, ps.byte_start, ps.qualified_name, ps.symbol_kind, ps.id",
     )?;
-    let rows = stmt
-        .query_map(rusqlite::params![hit.path, hit.name], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let line = hit.line.and_then(|line| i64::try_from(line).ok());
-    Ok(match line {
-        Some(line) if rows.len() > 1 => rows
-            .iter()
-            .filter(|(_, start, end)| {
-                start.is_some_and(|start| start <= line) && end.is_some_and(|end| line <= end)
-            })
-            .max_by_key(|(_, start, _)| *start)
-            .map(|(id, _, _)| *id)
-            .into_iter()
-            .collect(),
-        _ => rows.iter().map(|(id, _, _)| *id).collect(),
-    })
+    let rows = stmt.query_map(rusqlite::params![hit.path, hit.name], |row| row.get(0))?;
+    rows.collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -182,20 +160,23 @@ fn symbol_links(conn: &Connection, id: i64, side: Side) -> rusqlite::Result<Vec<
 
 /// A name from the repository must not start a line of its own.
 fn one_line(value: &str) -> String {
-    value.chars().filter(|c| !c.is_control()).collect()
+    value
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .collect()
 }
 
-/// Content words and identifiers of the question, lower case.
+/// Identifiers, then content words of the question, lower case. The cap cuts
+/// the last words of a very long question, never an identifier before them.
 fn label_words(query: &str) -> Vec<String> {
-    let mut words: Vec<String> = content_words(query)
+    let mut seen: HashSet<String> = HashSet::new();
+    extract_identifier_candidates(query)
         .into_iter()
-        .chain(extract_identifier_candidates(query))
+        .chain(content_words(query))
         .map(|word| word.to_lowercase())
-        .collect();
-    words.sort();
-    words.dedup();
-    words.truncate(KG_WORD_CAP);
-    words
+        .filter(|word| seen.insert(word.clone()))
+        .take(KG_WORD_CAP)
+        .collect()
 }
 
 /// Graph nodes whose label holds words of the question, for a question that
@@ -301,11 +282,10 @@ mod tests {
         .expect("edge");
     }
 
-    fn hit(path: &str, name: &str, line: usize) -> KgHit {
+    fn hit(path: &str, name: &str) -> KgHit {
         KgHit {
             path: path.to_string(),
             name: name.to_string(),
-            line: Some(line),
         }
     }
 
@@ -333,7 +313,7 @@ mod tests {
         edge(&conn, new_a, Some(caller_b), "AMBIGUOUS");
 
         assert_eq!(
-            neighborhood(&conn, &[hit("src/a.rs", "new", 1)]),
+            neighborhood(&conn, &[hit("src/a.rs", "new")]),
             "Knowledge Graph Relationships:\n\
              - src/a.rs: uses_a calls src/a.rs: new\n\
              - src/a.rs: new calls src/b.rs: helper\n"
@@ -341,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn neighborhood__equal_names_in_one_file__the_line_picks() {
+    fn neighborhood__equal_names_in_one_file__each_link_names_its_own() {
         let conn = graph_db();
         let a = file(&conn, "src/a.rs");
         let foo = symbol(&conn, a, "Foo.new", 1);
@@ -351,10 +331,13 @@ mod tests {
         edge(&conn, foo, Some(one), "RESOLVED");
         edge(&conn, bar, Some(two), "RESOLVED");
 
-        let context = neighborhood(&conn, &[hit("src/a.rs", "new", 20)]);
-        assert!(context.contains("Bar.new calls src/a.rs: two"), "{context}");
-        assert!(!context.contains("Foo.new"), "{context}");
-        let none = fetch_kg_neighborhood(&conn, &[hit("src/a.rs", "new", 100)]).expect("query");
+        assert_eq!(
+            neighborhood(&conn, &[hit("src/a.rs", "new")]),
+            "Knowledge Graph Relationships:\n\
+             - src/a.rs: Foo.new calls src/a.rs: one\n\
+             - src/a.rs: Bar.new calls src/a.rs: two\n"
+        );
+        let none = fetch_kg_neighborhood(&conn, &[hit("src/a.rs", "absent")]).expect("query");
         assert_eq!(none, None);
     }
 
@@ -373,7 +356,7 @@ mod tests {
         let last = symbol(&conn, a, "zz_last", 2000);
         edge(&conn, quiet, Some(last), "RESOLVED");
 
-        let hits = [hit("src/a.rs", "busy", 1), hit("src/a.rs", "quiet", 10)];
+        let hits = [hit("src/a.rs", "busy"), hit("src/a.rs", "quiet")];
         let context = neighborhood(&conn, &hits);
         let links: Vec<&str> = context.lines().filter(|l| l.starts_with("- ")).collect();
         assert_eq!(links.len(), KG_LINK_CAP);
@@ -391,7 +374,7 @@ mod tests {
             .expect("drop");
         let a = file(&conn, "src/a.rs");
         symbol(&conn, a, "new", 1);
-        assert!(fetch_kg_neighborhood(&conn, &[hit("src/a.rs", "new", 1)]).is_err());
+        assert!(fetch_kg_neighborhood(&conn, &[hit("src/a.rs", "new")]).is_err());
     }
 
     fn label_store() -> CozoStorage {
@@ -439,6 +422,14 @@ mod tests {
             fetch_kg_bm25(&cozo, "zzzz-absent-label", 10).expect("query"),
             None
         );
+    }
+
+    #[test]
+    fn label_words__long_question__identifiers_stay() {
+        let filler: Vec<String> = (0..40).map(|i| format!("aword{i:02}")).collect();
+        let words = label_words(&format!("{} in SpecialNodeLabel", filler.join(" ")));
+        assert_eq!(words.len(), KG_WORD_CAP);
+        assert!(words.contains(&"specialnodelabel".to_string()), "{words:?}");
     }
 
     #[test]
