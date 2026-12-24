@@ -57,6 +57,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             call_kind,
                             evidence,
                             self_type: None,
+                            args: argument_count(node),
                         });
                     }
                 }
@@ -76,6 +77,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             confidence: CallKind::MethodCall.default_confidence(),
                             evidence,
                             self_type: self_receiver_type(callee, content),
+                            args: argument_count(node),
                         });
                     }
                 }
@@ -99,6 +101,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             confidence: CallKind::Direct.default_confidence(),
                             evidence,
                             self_type: self_path_type(callee, content),
+                            args: argument_count(node),
                         });
                     }
                 }
@@ -119,6 +122,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             confidence: CallKind::Dynamic.default_confidence(),
                             evidence,
                             self_type: None,
+                            args: None,
                         });
                     }
                 }
@@ -130,6 +134,25 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
     for child in node.children(&mut cursor) {
         collect_call_edges(path, child, content, edges);
     }
+}
+
+/// The number of arguments of a call as written; `None` when a `cfg` or a
+/// syntax error makes it unsure.
+fn argument_count(call: Node) -> Option<usize> {
+    let list = call.child_by_field_name("arguments")?;
+    if list.has_error() {
+        return None;
+    }
+    let mut cursor = list.walk();
+    let mut count = 0;
+    for child in list.named_children(&mut cursor) {
+        match child.kind() {
+            "line_comment" | "block_comment" => {}
+            "attribute_item" => return None,
+            _ => count += 1,
+        }
+    }
+    Some(count)
 }
 
 /// Whether a parameter or a local variable of this name is in scope at `call`.
@@ -454,6 +477,39 @@ impl<T> Holder<T> {
         );
     }
 
+    #[test]
+    fn arguments_are_counted_without_comments_and_trailing_commas() {
+        let content = r#"
+fn run() {
+    x.zero();
+    x.one(|a, b| a + b);
+    one(
+        vec![1, 2], // first, only
+    );
+    T::two(x, (1, 2));
+    x.three::<u8, u16>(a, /* b, */ c, f(d, e));
+    x.unsure(a, #[cfg(unix)] b);
+}
+"#;
+        let edges = extract_calls(Path::new("test.rs"), content, &[]).unwrap();
+        let counts: Vec<(&str, Option<usize>)> = edges
+            .iter()
+            .map(|e| (e.callee_name.as_str(), e.args))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                ("zero", Some(0)),
+                ("one", Some(1)),
+                ("one", Some(1)),
+                ("T.two", Some(2)),
+                ("three", Some(3)),
+                ("f", Some(2)),
+                ("unsure", None),
+            ]
+        );
+    }
+
     /// R1-07: extract Foo::new + resolve against Foo.new / Bar.new → Foo only.
     #[test]
     fn e2e_extract_foo_new_resolves_to_foo_only() {
@@ -502,6 +558,7 @@ fn caller() {
             rust_method_call: None,
             files: &std::collections::HashMap::new(),
             imports: None,
+            reach: None,
         });
         assert_eq!(r.status, ResolutionStatus::Resolved);
         assert_eq!(r.callee_symbol_id, Some(1));

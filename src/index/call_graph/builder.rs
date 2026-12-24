@@ -4,9 +4,9 @@ use crate::index::languages;
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
-    FileFacts, ImportIndex, Imports, ResolveCandidate, ResolveInput, build_resolve_maps,
-    file_facts, is_callable_kind, resolve_callee, resolve_candidate_from_row, rust_method_call,
-    unlinked_call,
+    FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, RustFacts,
+    build_resolve_maps, file_facts, is_callable_kind, resolve_callee, resolve_candidate_from_row,
+    rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
@@ -42,6 +42,7 @@ struct CallContext {
     bindings_by_file: HashMap<i64, HashMap<String, BindingInfo>>,
     files: FileFacts,
     imports: ImportIndex,
+    rust_facts: RustFacts,
 }
 
 /// What one file gave.
@@ -136,6 +137,7 @@ impl CallContext {
                     index: &self.imports,
                     bindings: &self.bindings_by_file,
                 }),
+                reach: Some(Reach::of(&self.rust_facts, call_edge)),
             };
             let resolved = if call_edge.call_kind == CallKind::Dynamic {
                 unlinked_call(&call_edge.callee_name)
@@ -306,12 +308,14 @@ impl<'a> CallGraphBuilder<'a> {
         // are not deleted: there is nothing to rebuild from.
         let mut stmt = conn
             .prepare(
-                "SELECT id, file_id, symbol_name, symbol_kind, is_public, qualified_name \
+                "SELECT id, file_id, symbol_name, symbol_kind, is_public, qualified_name, \
+                        metadata \
                  FROM project_symbols",
             )
             .into_diagnostic()?;
 
-        let symbol_rows: Vec<(i64, i64, String, String, bool, String)> = stmt
+        #[allow(clippy::type_complexity)]
+        let symbol_rows: Vec<(i64, i64, String, String, bool, String, Option<String>)> = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -320,6 +324,7 @@ impl<'a> CallGraphBuilder<'a> {
                     row.get::<_, String>(3)?,
                     row.get::<_, i32>(4)? != 0,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             })
             .into_diagnostic()?
@@ -356,7 +361,7 @@ impl<'a> CallGraphBuilder<'a> {
         // symbol_id -> is_public (edge-cap priority)
         let mut symbol_id_to_public: HashMap<i64, bool> = HashMap::new();
 
-        for (sym_id, file_id, name, kind, is_public, qn) in &symbol_rows {
+        for (sym_id, file_id, name, kind, is_public, qn, _) in &symbol_rows {
             symbols_by_file
                 .entry(*file_id)
                 .or_default()
@@ -398,6 +403,13 @@ impl<'a> CallGraphBuilder<'a> {
             file_paths.iter().map(|(id, path)| (*id, path.as_str())),
         );
 
+        let rust_facts = RustFacts::new(
+            &imports,
+            symbol_rows
+                .iter()
+                .map(|row| (row.0, row.1, row.2.as_str(), row.6.as_deref())),
+        );
+
         let has_symbols = !symbol_rows.is_empty();
         let mut uncovered_code_file = false;
 
@@ -419,6 +431,7 @@ impl<'a> CallGraphBuilder<'a> {
             bindings_by_file,
             files,
             imports,
+            rust_facts,
         };
         let repo_path = self.repo_path.as_path();
 

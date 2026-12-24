@@ -62,6 +62,7 @@ fn collect_go_call_edges(
                             confidence: CallKind::Direct.default_confidence(),
                             evidence: format!("call_expr:{name}()"),
                             self_type: None,
+                            args: None,
                         });
                     }
                 }
@@ -96,6 +97,7 @@ fn collect_go_call_edges(
                             },
                             evidence: format!("method_call:{full}"),
                             self_type: None,
+                            args: None,
                         });
                     }
                 }
@@ -112,6 +114,7 @@ fn collect_go_call_edges(
                             confidence: CallKind::Dynamic.default_confidence(),
                             evidence: format!("dynamic:{text}"),
                             self_type: None,
+                            args: None,
                         });
                     }
                 }

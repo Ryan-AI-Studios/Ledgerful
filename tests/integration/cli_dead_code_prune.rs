@@ -149,7 +149,7 @@ fn seed_dead_code_fixture(root: &Path, _symbol_count: usize) {
 
     // Hand-seeded edges stand for a finished build.
     conn.execute(
-        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '6')",
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '7')",
         [],
     )
     .unwrap();
@@ -318,7 +318,7 @@ fn seed_dead_symbols_in_lib(root: &Path, symbols: &[(&str, i64, i64)]) {
 
     // Hand-seeded edges stand for a finished build.
     conn.execute(
-        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '6')",
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '7')",
         [],
     )
     .unwrap();

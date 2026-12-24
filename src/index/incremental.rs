@@ -6,8 +6,9 @@ use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
-    FileFacts, ImportIndex, Imports, ResolveCandidate, ResolveInput, build_resolve_maps,
-    file_facts, resolve_callee, resolve_candidate_from_row, rust_method_call, unlinked_call,
+    FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, RustFacts,
+    build_resolve_maps, file_facts, resolve_callee, resolve_candidate_from_row, rust_method_call,
+    unlinked_call,
 };
 use crate::index::rows::{
     FileIdAllocator, delete_file_index_dependents, get_file_id_by_path, insert_symbol_row,
@@ -37,6 +38,7 @@ struct SymbolMaps {
     bindings_by_file: HashMap<i64, HashMap<String, crate::index::bindings::BindingInfo>>,
     files: FileFacts,
     imports: ImportIndex,
+    rust_facts: RustFacts,
 }
 
 pub struct IncrementalSyncEngine {
@@ -473,6 +475,7 @@ impl IncrementalSyncEngine {
                         index: &symbol_maps.imports,
                         bindings: &symbol_maps.bindings_by_file,
                     }),
+                    reach: Some(Reach::of(&symbol_maps.rust_facts, call)),
                 };
                 let resolved = if call.call_kind == CallKind::Dynamic {
                     unlinked_call(&call.callee_name)
@@ -609,7 +612,7 @@ impl IncrementalSyncEngine {
     fn build_symbol_maps(conn: &Connection, repo_path: &std::path::Path) -> Result<SymbolMaps> {
         let mut stmt = conn
             .prepare(
-                "SELECT id, file_id, symbol_name, qualified_name, symbol_kind \
+                "SELECT id, file_id, symbol_name, qualified_name, symbol_kind, metadata \
                  FROM project_symbols",
             )
             .into_diagnostic()?;
@@ -621,6 +624,7 @@ impl IncrementalSyncEngine {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .into_diagnostic()?;
@@ -628,8 +632,13 @@ impl IncrementalSyncEngine {
         let mut candidates = Vec::new();
         let mut symbols: Vec<(i64, i64, String)> = Vec::new();
 
+        let mut declared: Vec<(i64, i64, String, String)> = Vec::new();
+
         for row in rows {
-            let (sym_id, fid, name, qualified, kind) = row.into_diagnostic()?;
+            let (sym_id, fid, name, qualified, kind, metadata) = row.into_diagnostic()?;
+            if let Some(metadata) = metadata {
+                declared.push((sym_id, fid, name.clone(), metadata));
+            }
             symbols.push((sym_id, fid, qualified.clone()));
             candidates.push(resolve_candidate_from_row(
                 sym_id, fid, name, qualified, kind,
@@ -677,6 +686,13 @@ impl IncrementalSyncEngine {
             file_paths.iter().map(|(id, path)| (*id, path.as_str())),
         );
 
+        let rust_facts = RustFacts::new(
+            &imports,
+            declared.iter().map(|(id, fid, name, metadata)| {
+                (*id, *fid, name.as_str(), Some(metadata.as_str()))
+            }),
+        );
+
         Ok(SymbolMaps {
             by_bare,
             by_qualified,
@@ -685,6 +701,7 @@ impl IncrementalSyncEngine {
             bindings_by_file,
             files,
             imports,
+            rust_facts,
         })
     }
 

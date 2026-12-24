@@ -58,6 +58,7 @@ fn collect_ts_call_edges(
                             call_kind,
                             evidence,
                             self_type: None,
+                            args: None,
                         });
                     }
                 }
@@ -79,6 +80,7 @@ fn collect_ts_call_edges(
                             confidence: CallKind::MethodCall.default_confidence(),
                             evidence,
                             self_type: None,
+                            args: None,
                         });
                     }
                 }
@@ -100,6 +102,7 @@ fn collect_ts_call_edges(
                             confidence: CallKind::Dynamic.default_confidence(),
                             evidence,
                             self_type: None,
+                            args: None,
                         });
                     }
                 }
@@ -123,6 +126,7 @@ fn collect_ts_call_edges(
                     confidence: CallKind::MethodCall.default_confidence(),
                     evidence,
                     self_type: None,
+                    args: None,
                 });
             }
         }

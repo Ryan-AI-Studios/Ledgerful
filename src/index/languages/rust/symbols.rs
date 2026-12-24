@@ -1,3 +1,4 @@
+use super::call_facts;
 use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
@@ -211,6 +212,8 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
             let line_start = Some((node.start_position().row + 1) as i32);
             let line_end = Some((node.end_position().row + 1) as i32);
 
+            call_facts::record(node, content, &mut metadata);
+
             // Populate signature metadata for free functions and trait method decls.
             if matches!(node.kind(), "function_item" | "function_signature_item")
                 && !name.is_empty()
@@ -265,6 +268,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         }
     }
 
+    call_facts::merge(&mut symbols);
     Ok(Some(symbols))
 }
 
