@@ -406,8 +406,9 @@ written, so a call is listed only when:
 A caller in a changed file is left out when it is gone or its text no longer
 has the name (or its import alias) and, for a method call written with its
 type, the type. A name that only a comment still has keeps it listed. A call
-written with a path or an import is left out when the file it names now passes
-names on (`pub use ..::*`, `export .. from`, a Python star import). A bound
+written with a path or an import is left out when the file it names now imports
+the name or passes on names of another file (`pub use ..::*`, `export .. from`, a
+Python star import); a star is not checked for the name. A bound
 Rust method call is left out when its chain starts at an outside crate other
 than the standard library.
 
