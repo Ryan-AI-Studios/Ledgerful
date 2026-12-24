@@ -1502,6 +1502,7 @@ fn change_hints_greenfield_on_pure_add_fixture() {
         &ChangeHintsOpts {
             project_root: None,
             mapped_hint_paths: mapped_paths_from_impact(&impact),
+            ..Default::default()
         },
     );
     assert_eq!(hints.kind, ChangeHintsKind::Greenfield);
@@ -2244,5 +2245,55 @@ fn top_symbols_lists_changed_symbols_before_their_container() {
     assert_eq!(
         known.top_symbols,
         vec!["zulu", "hidden", "Container", "gone"]
+    );
+}
+
+#[test]
+fn summary_names_a_missing_stale_or_unreadable_health_report() {
+    let impact = base_packet(vec![make_changed("src/a.rs")]);
+    let ledger = LedgerSection {
+        pending_count: 0,
+        active_tx: vec![],
+    };
+    for (status, expected) in [
+        ("missing", "doctor health report missing"),
+        ("stale", "doctor health report stale"),
+        ("error", "doctor health report unreadable"),
+        ("ok", "doctor.readyForPublish=false"),
+    ] {
+        let doctor = DoctorSection {
+            status: status.into(),
+            ready_for_publish: false,
+            block: 0,
+            warn: 0,
+            info: 0,
+            top_findings: vec![],
+        };
+        let summary = compose_summary("ready", true, &impact, &ledger, &doctor, None);
+        assert!(summary.contains(expected), "{status}: {summary}");
+        assert_eq!(
+            summary.contains("readyForPublish"),
+            status == "ok",
+            "{summary}"
+        );
+    }
+}
+
+#[test]
+fn suggested_tests_sample_keeps_the_order_of_suggested_tests() {
+    use crate::impact::enrichment::change_hints::{ChangeHintsOpts, compute_change_hints};
+
+    let impact = base_packet(vec![make_changed("src/a.rs"), make_added("src/z_tests.rs")]);
+    let hints = compute_change_hints(
+        &impact.changes,
+        &ChangeHintsOpts {
+            mapped_hint_paths: vec!["tests/b.rs::t".into(), "tests/a.rs::t".into()],
+            ..Default::default()
+        },
+    );
+    let summary = build_agent_summary(&impact, Some(&hints), "low");
+    assert_eq!(
+        summary.suggested_tests_sample,
+        ["src/z_tests.rs", "tests/a.rs", "tests/b.rs"]
     );
 }

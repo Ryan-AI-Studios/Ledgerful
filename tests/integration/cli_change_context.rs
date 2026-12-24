@@ -455,3 +455,100 @@ fn change_context_empty_omits_change_hints() {
         "empty tree must omit changeHints: {json}"
     );
 }
+
+/// 0755: a new test file comes before more than ten mapped files, although its
+/// path sorts last; then the file that covers the most of the change.
+#[test]
+fn change_context_suggests_the_changed_test_file_first() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn one() -> u32 {\n    1\n}\n\npub fn two() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
+    git_add_and_commit(root, "init");
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn one() -> u32 {\n    10\n}\n\npub fn two() -> u32 {\n    20\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/zz_new.rs"), "#[test]\nfn added() {}\n").unwrap();
+
+    let layout = Layout::new(root.to_string_lossy().as_ref());
+    layout.ensure_state_dir().unwrap();
+    let storage =
+        StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path()).unwrap();
+    {
+        let conn = storage.get_connection();
+        let symbol = |path: &str, name: &str| -> (i64, i64) {
+            conn.execute(
+                "INSERT OR IGNORE INTO project_files
+                 (file_path, language, content_hash, file_size, last_indexed_at)
+                 VALUES (?1, 'Rust', 'h', 1, '2026-01-01T00:00:00Z')",
+                [path],
+            )
+            .unwrap();
+            let file: i64 = conn
+                .query_row(
+                    "SELECT id FROM project_files WHERE file_path = ?1",
+                    [path],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO project_symbols
+                 (file_id, qualified_name, symbol_name, symbol_kind, last_indexed_at)
+                 VALUES (?1, ?2, ?2, 'Function', '2026-01-01T00:00:00Z')",
+                rusqlite::params![file, name],
+            )
+            .unwrap();
+            (conn.last_insert_rowid(), file)
+        };
+        let link = |test: (i64, i64), tested: (i64, i64)| {
+            conn.execute(
+                "INSERT INTO test_mapping
+                 (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id,
+                  mapping_kind, last_indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, 'IMPORT', '2026-01-01T00:00:00Z')",
+                rusqlite::params![test.0, test.1, tested.0, tested.1],
+            )
+            .unwrap();
+        };
+        let one = symbol("src/lib.rs", "one");
+        let two = symbol("src/lib.rs", "two");
+        for i in 0..11 {
+            let test = symbol(&format!("tests/t{i:02}.rs"), "check");
+            link(test, one);
+            if i == 10 {
+                link(test, two);
+            }
+        }
+    }
+    storage.shutdown().unwrap();
+
+    let _guard = DirGuard::new(root);
+    let (stdout, stderr, code) = run_cli_isolated(root, &["change-context", "--json"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let suggested = json["changeHints"]["suggestedTests"]
+        .as_array()
+        .expect("suggestedTests");
+    assert_eq!(suggested.len(), 10, "{json}");
+    assert_eq!(suggested[0]["path"], "tests/zz_new.rs", "{json}");
+    assert_eq!(suggested[0]["kind"], "changed_test", "{json}");
+    assert_eq!(suggested[1]["path"], "tests/t10.rs", "{json}");
+    assert_eq!(suggested[2]["path"], "tests/t00.rs", "{json}");
+    assert_eq!(
+        json["agentSummary"]["suggestedTestsSample"],
+        serde_json::json!(["tests/zz_new.rs", "tests/t10.rs", "tests/t00.rs"])
+    );
+    let summary = json["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("doctor health report missing"),
+        "{summary}"
+    );
+}
