@@ -379,8 +379,9 @@ moved there. Then only a call whose path or import still names the old file is
 listed this way. Calls that the index has bound, to the old place before the edit
 or through an import after it, are listed as ordinary callers of the new one.
 
-An index from before the edit has these calls bound to the function. A newer one
-has only the name as written, so a call is listed only when:
+An index from before the edit still has the row of the function and the calls it
+could bind to it; only those are listed. A newer one has only the name as
+written, so a call is listed only when:
 
 - its path or import names the file of a removed function (Rust `use` and paths,
   relative TypeScript imports, Python `import` and `from` imports, Go
@@ -389,11 +390,12 @@ has only the name as written, so a call is listed only when:
 - it is a bare or method call, no other symbol of the project has the name, and
   the name is not a known standard library method. A plain Rust, Python,
   TypeScript or JavaScript call must also be in the same file or in a file with a
-  star import.
+  star import. A Rust method chain that starts at another type, as in
+  `Other::new().name()`, or at a path of another crate is not matched.
 
 A caller in a changed file is left out when it is gone or its text no longer
-has the name (or its import alias); a name that only a comment still has keeps
-it listed.
+has the name (or its import alias) and, for a method call written with its type,
+the type. A name that only a comment still has keeps it listed.
 
 So some are left out: Rust `self.name(..)` when another type has the name, a type
 imported under another name, TypeScript path aliases and default imports, calls

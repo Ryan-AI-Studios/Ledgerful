@@ -44,6 +44,8 @@ struct Target {
     /// Another changed file gained one like it: only a call whose path or
     /// import names the old file counts.
     moved: bool,
+    /// The index still has its row, so the calls that mean it are bound to it.
+    held: bool,
     family: Option<Family>,
     /// The ids of both paths, as the imports know them.
     files: Vec<i64>,
@@ -146,14 +148,11 @@ pub(crate) fn find(
             .prepare(
                 "SELECT ps.id FROM project_symbols ps
                  JOIN project_files pf ON ps.file_id = pf.id
-                 WHERE pf.file_path = ?1 AND ps.symbol_name = ?2 AND ps.qualified_name = ?3",
+                 WHERE pf.file_path = ?1 AND ps.symbol_name = ?2 AND ps.qualified_name = ?3
+                   AND ps.symbol_kind IN ('Function', 'Method')",
             )
             .into_diagnostic()?;
-        for (index, target) in targets.iter().enumerate() {
-            // The seed of the new function finds the calls an index has bound.
-            if target.moved {
-                continue;
-            }
+        for (index, target) in targets.iter_mut().enumerate() {
             for path in [&target.path, &target.new_path] {
                 let rows = stmt
                     .query_map(
@@ -162,24 +161,16 @@ pub(crate) fn find(
                     )
                     .into_diagnostic()?;
                 for row in rows {
-                    gone.insert(row.into_diagnostic()?, index);
+                    let row = row.into_diagnostic()?;
+                    target.held = true;
+                    // The seed of the new function finds the calls of a moved one.
+                    if !target.moved {
+                        gone.insert(row, index);
+                    }
                 }
             }
         }
     }
-
-    let finder = Finder {
-        imports: ImportIndex::new(
-            project_root,
-            paths.iter().map(|(id, path)| (*id, path.as_str())),
-        ),
-        bindings: load_all_file_bindings(conn)?,
-        unique_names: unheld(conn, packet, &gone, &targets, "symbol_name")?,
-        unique_qualified: unheld(conn, packet, &gone, &targets, "qualified_name")?,
-        by_name: by_name(&targets),
-        targets: &targets,
-    };
-    let mut current = CurrentSources::new(project_root, packet);
 
     // Callers that the change removed itself.
     let deleted: HashSet<String> = primary_changes(&packet.changes)
@@ -201,31 +192,7 @@ pub(crate) fn find(
             && !removed.contains(&(call.file.as_str(), qualified.as_str()))
     };
 
-    let mut edges = Vec::new();
-    let mut add = |call: Call, index: usize| {
-        let Some(target) = targets.get(index) else {
-            return;
-        };
-        if !current.may_call(&call, &finder.written_as(call.file_id, &target.name)) {
-            return;
-        }
-        edges.push(RawEdge {
-            caller_id: call.caller_id,
-            caller_name: call.caller_name,
-            caller_file: call.file,
-            callee_id: Target::id(index),
-            callee_name: target.name.clone(),
-            callee_file: target.path.clone(),
-            resolution_status: if call.status == "RESOLVED" {
-                "UNRESOLVED".to_string()
-            } else {
-                call.status
-            },
-            evidence: format!("{REMOVED_EVIDENCE}{}", call.evidence),
-            confidence: Some(call.confidence),
-        });
-    };
-
+    let mut listed: Vec<(Call, usize)> = Vec::new();
     let mut bound = conn
         .prepare(&format!("{SELECT_CALLS} WHERE se.callee_symbol_id = ?1"))
         .into_diagnostic()?;
@@ -233,26 +200,75 @@ pub(crate) fn find(
         for call in bound.query_map([symbol_id], to_call).into_diagnostic()? {
             let call = call.into_diagnostic()?;
             if remains(&call) {
-                add(call, index);
+                listed.push((call, index));
             }
         }
     }
 
-    // One read of the calls without a target; a `DYNAMIC` one is a value.
-    let mut unbound = conn
-        .prepare(&format!(
-            "{SELECT_CALLS}
-             WHERE se.callee_symbol_id IS NULL AND se.unresolved_callee IS NOT NULL
-               AND se.call_kind <> 'DYNAMIC'
-             ORDER BY se.id"
-        ))
-        .into_diagnostic()?;
-    for call in unbound.query_map([], to_call).into_diagnostic()? {
-        let call = call.into_diagnostic()?;
-        if let Some(index) = finder.target_of(&call)
-            && remains(&call)
-        {
-            add(call, index);
+    // Only a function without a row is looked for among the other calls.
+    let mut bindings = None;
+    if targets.iter().any(|t| !t.held) {
+        let finder = Finder {
+            imports: ImportIndex::new(
+                project_root,
+                paths.iter().map(|(id, path)| (*id, path.as_str())),
+            ),
+            bindings: load_all_file_bindings(conn)?,
+            unique_names: unheld(conn, packet, &gone, &targets, "symbol_name")?,
+            unique_qualified: unheld(conn, packet, &gone, &targets, "qualified_name")?,
+            by_name: by_name(&targets),
+            targets: &targets,
+        };
+        // One read of the calls without a target; a `DYNAMIC` one is a value.
+        let mut unbound = conn
+            .prepare(&format!(
+                "{SELECT_CALLS}
+                 WHERE se.callee_symbol_id IS NULL AND se.unresolved_callee IS NOT NULL
+                   AND se.call_kind <> 'DYNAMIC'
+                 ORDER BY se.id"
+            ))
+            .into_diagnostic()?;
+        for call in unbound.query_map([], to_call).into_diagnostic()? {
+            let call = call.into_diagnostic()?;
+            if let Some(index) = finder.target_of(&call)
+                && remains(&call)
+            {
+                listed.push((call, index));
+            }
+        }
+        bindings = Some(finder.bindings);
+    }
+
+    let mut edges = Vec::new();
+    if !listed.is_empty() {
+        let bindings = match bindings {
+            Some(loaded) => loaded,
+            None => load_all_file_bindings(conn)?,
+        };
+        let mut current = CurrentSources::new(project_root, packet);
+        for (call, index) in listed {
+            let Some(target) = targets.get(index) else {
+                continue;
+            };
+            let names = written_as(&bindings, call.file_id, &target.name);
+            if !current.may_call(&call, &names, written_owner(&call, target)) {
+                continue;
+            }
+            edges.push(RawEdge {
+                caller_id: call.caller_id,
+                caller_name: call.caller_name,
+                caller_file: call.file,
+                callee_id: Target::id(index),
+                callee_name: target.name.clone(),
+                callee_file: target.path.clone(),
+                resolution_status: if call.status == "RESOLVED" {
+                    "UNRESOLVED".to_string()
+                } else {
+                    call.status
+                },
+                evidence: format!("{REMOVED_EVIDENCE}{}", call.evidence),
+                confidence: Some(call.confidence),
+            });
         }
     }
 
@@ -294,6 +310,7 @@ fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {
                     qualified,
                     method,
                     moved,
+                    held: false,
                     files: Vec::new(),
                 },
             );
@@ -383,8 +400,8 @@ impl<'a> CurrentSources<'a> {
     }
 
     /// False only when the file of the caller is part of the change and shows
-    /// that the caller is gone or has none of `names` any more.
-    fn may_call(&mut self, call: &Call, names: &[&str]) -> bool {
+    /// that the caller is gone or no longer has the call.
+    fn may_call(&mut self, call: &Call, names: &[&str], owner: Option<&str>) -> bool {
         if !self.read.contains_key(&call.file) {
             let source = self.source(&call.file);
             self.read.insert(call.file.clone(), source);
@@ -406,7 +423,7 @@ impl<'a> CurrentSources<'a> {
                 let span = s.byte_start.zip(s.byte_end).and_then(|(start, end)| {
                     text.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
                 });
-                span.is_none_or(|span| names.iter().any(|name| has_word(span, name)))
+                span.is_none_or(|span| span_holds(span, names, owner))
             })
     }
 
@@ -454,6 +471,70 @@ fn by_name(targets: &[Target]) -> HashMap<&str, Vec<usize>> {
     names
 }
 
+/// The name of a removed function, and what the file imports it as.
+fn written_as<'a>(bindings: &'a FileBindings, file_id: i64, name: &'a str) -> Vec<&'a str> {
+    let aliases = bindings.get(&file_id).into_iter().flatten();
+    std::iter::once(name)
+        .chain(
+            aliases
+                .filter(|(_, b)| b.source_path.rsplit([':', '.', '#']).next() == Some(name))
+                .map(|(alias, _)| alias.as_str()),
+        )
+        .collect()
+}
+
+/// The type of a removed method, when the call was written with it.
+fn written_owner<'t>(call: &Call, target: &'t Target) -> Option<&'t str> {
+    let owner = target.owner()?;
+    let written = normalize_callee_name(&call.written);
+    // A bound call has no written name; its evidence has.
+    let named = written.rsplit('.').nth(1) == Some(owner)
+        || call.evidence.split_once(':').is_some_and(|(_, text)| {
+            has_word(
+                &normalize_callee_name(text),
+                &format!("{owner}.{}", target.name),
+            )
+        });
+    named.then_some(owner)
+}
+
+/// Whether the text of a caller still has the call.
+fn span_holds(span: &str, names: &[&str], owner: Option<&str>) -> bool {
+    names.iter().any(|name| has_word(span, name)) && owner.is_none_or(|owner| has_word(span, owner))
+}
+
+/// The path that a Rust method chain starts with, as `a::T::new` of
+/// `a::T::new().x()`; empty when it starts with a value.
+fn chain_start(evidence: &str) -> Vec<String> {
+    let Some((head, _)) = evidence
+        .strip_prefix("method_call:")
+        .and_then(|text| text.split_once('('))
+    else {
+        return Vec::new();
+    };
+    let mut depth = 0usize;
+    let mut plain = String::new();
+    for c in head.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            c if depth == 0 && !c.is_whitespace() => plain.push(c),
+            _ => {}
+        }
+    }
+    let parts: Vec<String> = plain
+        .split("::")
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    // A receiver that is a value leaves a `.` in a part.
+    let path = parts.len() >= 2
+        && parts
+            .iter()
+            .all(|part| part.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    if path { parts } else { Vec::new() }
+}
+
 /// Says which removed function a call without a target means.
 struct Finder<'a> {
     targets: &'a [Target],
@@ -465,18 +546,6 @@ struct Finder<'a> {
 }
 
 impl Finder<'_> {
-    /// The name of a removed function, and what the file imports it as.
-    fn written_as<'s>(&'s self, file_id: i64, name: &'s str) -> Vec<&'s str> {
-        let aliases = self.bindings.get(&file_id).into_iter().flatten();
-        std::iter::once(name)
-            .chain(
-                aliases
-                    .filter(|(_, b)| b.source_path.rsplit([':', '.', '#']).next() == Some(name))
-                    .map(|(alias, _)| alias.as_str()),
-            )
-            .collect()
-    }
-
     /// `None` when the call names no removed function, or more than one.
     fn target_of(&self, call: &Call) -> Option<usize> {
         let family = file_family(&call.file)?;
@@ -510,7 +579,7 @@ impl Finder<'_> {
             .filter(|&index| {
                 self.targets
                     .get(index)
-                    .is_some_and(|t| t.family == Some(family) && keep(t))
+                    .is_some_and(|t| t.family == Some(family) && !t.held && keep(t))
             })
             .collect()
     }
@@ -572,8 +641,38 @@ impl Finder<'_> {
         }
         let method_call = call.kind == "METHOD_CALL";
         let glob = file_bindings.is_some_and(|b| b.contains_key("*"));
+
+        // A chain that starts at a path says which type it goes on with.
+        let start = if family == Family::Rust && method_call {
+            chain_start(&call.evidence)
+        } else {
+            Vec::new()
+        };
+        let mut owner = None;
+        if let Some((last, qualifier)) = start.split_last() {
+            let qualifier: Vec<&str> = qualifier.iter().map(String::as_str).collect();
+            if matches!(
+                self.rust_target(call.file_id, &qualifier, last),
+                PathTarget::External
+            ) {
+                return Vec::new();
+            }
+            owner = qualifier
+                .last()
+                .copied()
+                .filter(|part| part.starts_with(char::is_uppercase));
+            if owner == Some("Self") {
+                owner = call
+                    .caller_qualified
+                    .rsplit_once('.')
+                    .and_then(|(own, _)| own.rsplit('.').next());
+            }
+        }
+
         self.named(family, name, |t| match family {
-            Family::Rust if method_call => t.method,
+            Family::Rust if method_call => {
+                t.method && owner.is_none_or(|owner| t.owner() == Some(owner))
+            }
             // Without an import a plain call stays in its file.
             Family::Rust => !t.method && (glob || t.files.contains(&call.file_id)),
             // As in Rust: a parameter or a local can have the name.
@@ -747,6 +846,7 @@ mod tests {
             qualified: qualified.map(str::to_string),
             method: qualified.is_some(),
             moved: false,
+            held: false,
             family: Some(Family::Rust),
             files: vec![1],
         }
@@ -818,6 +918,44 @@ mod tests {
                 .insert(2, HashMap::from([("*".to_string(), star)]));
             assert_eq!(unique.target_of(&call_in(2)), Some(0), "{file}");
         }
+    }
+
+    #[test]
+    fn a_method_chain_that_starts_at_another_type_or_crate_is_not_matched() {
+        let targets = [target("settle", Some("T.settle"))];
+        let unique = finder(&targets, &["settle"]);
+        let chain = |text: &str| {
+            unique.target_of(&Call {
+                evidence: format!("method_call:{text}"),
+                ..call(2, "settle", "METHOD_CALL")
+            })
+        };
+        assert_eq!(chain("x.settle()"), Some(0));
+        assert_eq!(chain("T::new()\n    .settle(1)"), Some(0));
+        assert_eq!(chain("OpenHow::new()\n    .flags(1)\n    .settle(2)"), None);
+        assert_eq!(chain("Other::<u8>::new().settle()"), None);
+        assert_eq!(chain("std::env::var(\"a\").settle()"), None);
+    }
+
+    #[test]
+    fn a_call_written_with_its_type_needs_the_type_in_the_caller() {
+        let method = target("new", Some("EmbedSemaphore.new"));
+        let bound = Call {
+            evidence: "call_expr:EmbedSemaphore::new".to_string(),
+            ..call(1, "", "DIRECT")
+        };
+        let owner = written_owner(&bound, &method);
+        assert_eq!(owner, Some("EmbedSemaphore"));
+        assert_eq!(
+            written_owner(&call(1, "EmbedSemaphore::new", "DIRECT"), &method),
+            owner
+        );
+        assert_eq!(
+            written_owner(&call(1, "Self::new", "DIRECT"), &method),
+            None
+        );
+        assert!(span_holds("EmbedSemaphore::new(1)", &["new"], owner));
+        assert!(!span_holds("Vec::new()", &["new"], owner));
     }
 
     #[test]

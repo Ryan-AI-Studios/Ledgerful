@@ -298,3 +298,35 @@ fn the_old_path_of_a_moved_function_or_namesake_is_listed__slow() {
         "{packet}"
     );
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn an_older_index_lists_only_the_calls_it_bound_to_the_method__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n");
+    write(root, "Cargo.toml", MANIFEST);
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(
+        root,
+        "src/a.rs",
+        "pub struct T;\n\nimpl T {\n    pub fn settle(&self, _a: u8, _b: u8) {}\n}\n",
+    );
+    // One argument: not a call of `T::settle`, so the index leaves it unbound.
+    write(
+        root,
+        "src/b.rs",
+        "pub fn real(t: &crate::a::T) {\n    t.settle(1, 2);\n}\n\n\
+         pub fn foreign(o: outside::Thing) {\n    o.settle(1);\n}\n",
+    );
+    git_add_and_commit(root, "first");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+
+    write(root, "src/a.rs", "pub struct T;\n");
+
+    let packet = json(root, &["scan", "--impact", "--json"]);
+    assert_eq!(removed_calls(&packet), ["real -> settle"], "{packet}");
+}
