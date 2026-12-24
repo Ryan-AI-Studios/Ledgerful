@@ -548,6 +548,11 @@ fn validate_backend_configured(
                         )
                     ));
                 }
+                if let Some(missing) =
+                    crate::local_model::client::named_cloud_without_key(&config.local_model)
+                {
+                    return Err(miette::miette!("{missing}"));
+                }
                 if let Some(Backend::Gemini) = backend {
                     return Err(miette::miette!(
                         "Gemini API key missing and no local model is configured. Please configure either Gemini or a local model (Ollama/llama.cpp)."

@@ -85,9 +85,34 @@ pub fn is_configured(config: &LocalModelConfig) -> bool {
     !config.base_url.is_empty() || config.generation_url.is_some() || has_cloud_fallback(config)
 }
 
-/// The configured local answer server, empty when none.
+/// The configured local answer server, empty when none. A blank
+/// `generation_url` does not hide `base_url`.
 pub(crate) fn configured_local_url(config: &LocalModelConfig) -> &str {
-    config.generation_url.as_deref().unwrap_or(&config.base_url)
+    config
+        .generation_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(config.base_url.trim())
+}
+
+/// The cloud provider named with `--backend`, when it has no usable key or
+/// settings. Nothing else may answer in its place.
+pub(crate) fn named_cloud_without_key(config: &LocalModelConfig) -> Option<&'static str> {
+    let (provider, missing) = match egress::explicit_cloud()? {
+        named @ Provider::OpenRouter => (
+            named,
+            "OpenRouter was named with --backend, but OPENROUTER_API_KEY is not set. Set it, or leave out --backend.",
+        ),
+        named @ Provider::OllamaCloud => (
+            named,
+            "Ollama Cloud was named with --backend, but its key, URL or model is not set (OLLAMA_CLOUD_API_KEY, OLLAMA_CLOUD_URL, OLLAMA_CLOUD_MODEL). Set them, or leave out --backend.",
+        ),
+        Provider::Gemini | Provider::Local => return None,
+    };
+    let usable = resolve_cloud_arm_with(provider, config, &CredentialResolver::from_process())
+        .is_configured();
+    (!usable).then_some(missing)
 }
 
 /// Whether a person chose the cloud: this machine's answers are `cloud`, or the
@@ -387,6 +412,12 @@ fn complete_with_options(
     // so omitted CLI does not hang multi-minute on dead cloud keys (M2 / B3b).
     let local_timeout = timeout_secs_override.unwrap_or(config.timeout_secs);
     let cloud_timeout = timeout_secs_override.unwrap_or(DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS);
+
+    if !policy.is_forbidden()
+        && let Some(missing) = named_cloud_without_key(config)
+    {
+        return Err(missing.to_string());
+    }
 
     // A person's cloud choice skips any local URL.
     let local_base_url = local_url_to_ask(config);

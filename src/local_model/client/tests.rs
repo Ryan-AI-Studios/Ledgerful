@@ -2054,6 +2054,36 @@ fn a_chosen_cloud_is_reached_without_asking_the_local_server() {
     assert_eq!(local_requests.calls(), 0);
 }
 
+/// A named provider without a key is an error: neither the local model nor
+/// another provider answers in its place.
+#[test]
+#[serial_test::serial(env)]
+fn a_named_cloud_without_a_key_asks_nobody() {
+    use crate::config::model::Provider;
+    use crate::local_model::egress;
+
+    let _iso = isolate_cloud_env();
+    let other = MockServer::start();
+    let requests = other.mock(|when, then| {
+        when.any_request();
+        then.status(500);
+    });
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &other.base_url());
+    let _explicit = egress::allow_explicit_cloud(Provider::OllamaCloud);
+    for local in [other.base_url(), String::new()] {
+        let error = complete(
+            &test_config(&local),
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(5),
+        )
+        .expect_err("no key for the named provider");
+        assert!(error.contains("OLLAMA_CLOUD_API_KEY"), "{error}");
+    }
+    assert_eq!(requests.calls(), 0);
+}
+
 // --- 0534 ReviewPatch egress sanitize (cloud arms) ---
 
 const REVIEW_PATCH_AWS_SECRET: &str = "AKIAIOSFODNN7EXAMPLE";

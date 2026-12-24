@@ -38,7 +38,7 @@ For one question, name it instead: `ledgerful ask --backend open-router "..."` (
 
 Also changed:
 
-- A cloud `--backend` goes to the named provider at once. Before, a local server that answered was used for `ollama-cloud` and `open-router`.
+- A cloud `--backend` goes to the named provider at once, and to no other. Before, a local server that answered was used for `ollama-cloud` and `open-router`, and without one Ollama Cloud was tried first. Without a key for `ollama-cloud` or `open-router` the command now stops and says so.
 - With a local model configured, the cloud entries of an `[ask.providers]` list are not used unless `--backend` names one, and then only that one. A repository can carry this list, so it is not your choice.
 - The interactive "Try with Gemini instead?" question now defaults to no.
 - Without a local model, configured cloud providers work as before.

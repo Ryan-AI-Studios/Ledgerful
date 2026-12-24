@@ -218,17 +218,19 @@ pub fn resolve_provider_entries(
 
     // 0747: with a local model, the list is not a person's choice of the cloud
     // (a repository can carry it). Only the machine setting or a cloud
-    // --backend is, and then only the named provider is used.
+    // --backend is. A named cloud provider is always the only one used.
     let has_local = !crate::local_model::client::configured_local_url(&config.local_model)
         .is_empty()
         || entries.iter().any(|e| {
-            e.backend == Provider::Local && e.base_url.as_deref().is_some_and(|u| !u.is_empty())
+            e.backend == Provider::Local
+                && e.base_url.as_deref().is_some_and(|u| !u.trim().is_empty())
         });
     let machine_cloud = matches!(
         crate::local_model::egress::machine_answers(),
         Some(AnswersMode::Cloud { .. })
     );
-    if has_local && !machine_cloud {
+    let names_cloud = explicit.is_some_and(|backend| backend != Backend::Local);
+    if names_cloud || (has_local && !machine_cloud) {
         let named = match explicit {
             Some(Backend::Gemini) => Provider::Gemini,
             Some(Backend::OllamaCloud) => Provider::OllamaCloud,
@@ -772,6 +774,10 @@ mod tests {
             listed(&config, Some(Backend::OpenRouter)),
             vec![Provider::OpenRouter]
         );
+
+        // A blank address in the list does not hide the local model.
+        config.ask.providers.priority[1].base_url = Some(" ".to_string());
+        assert_eq!(listed(&config, None), vec![Provider::Local]);
     }
 
     #[test]

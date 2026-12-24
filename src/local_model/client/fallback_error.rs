@@ -121,7 +121,10 @@ pub fn is_multi_cause_fallback_error(err: &str) -> bool {
 /// Collapse a multi-cause full report to a single line for degrade / next-provider /
 /// miette paths (M6 / M7). Non-multi-cause strings pass through (newlines collapsed
 /// only when present so single-line templates stay safe).
+///
+/// The explanation of [`CLOUD_NOT_USED`] is left out: callers print it once.
 pub fn compact_completion_error(err: &str) -> String {
+    let err = failure_text(err).trim_end();
     if is_multi_cause_fallback_error(err) {
         if !err.contains('\n') {
             return err.to_string();

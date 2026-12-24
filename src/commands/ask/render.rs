@@ -51,7 +51,7 @@ pub(crate) fn execute_ask_with_providers(
                 if let Some(ref model) = entry.model {
                     provider_config.generation_model = model.clone();
                 }
-                if let Some(ref base_url) = entry.base_url {
+                if let Some(base_url) = entry.base_url.as_ref().filter(|u| !u.trim().is_empty()) {
                     // For OllamaCloud, override ollama_cloud_url; for Local, override base_url
                     match entry.backend {
                         Provider::OllamaCloud => {
@@ -169,10 +169,12 @@ pub(crate) fn execute_ask_with_providers(
                                 .if_supports_color(Stream::Stderr, |s| s.yellow())
                             );
                             tracing::warn!("{provider_name} failed: {compact}");
+                            explain_cloud(&provider_config, config);
                             continue;
                         }
                         // Content-quality may still continue to next provider after red print.
                         eprintln!("{}", compact.if_supports_color(Stream::Stderr, |s| s.red()));
+                        explain_cloud(&provider_config, config);
                         continue;
                     }
                 }
@@ -398,12 +400,7 @@ pub(crate) fn degrade_to_context(
         degrade_warning(base_url, err).if_supports_color(Stream::Stderr, |s| s.yellow())
     );
     tracing::warn!("Local completion degraded to context render: {err}");
-    if let Some(hint) = crate::local_model::client::allow_cloud_hint(
-        &config.local_model,
-        config.gemini.api_key.is_some(),
-    ) {
-        eprintln!("{hint}");
-    }
+    explain_cloud(&config.local_model, config);
 
     if should_prompt_for_cloud(config, crate::util::term::is_interactive()) {
         use inquire::Confirm;
@@ -519,6 +516,14 @@ pub(crate) fn degrade_warning(base_url: &str, err: &str) -> String {
         )
     } else {
         degrade_warning_unreachable(base_url)
+    }
+}
+
+/// After a failed local model: how to allow the cloud, on stderr.
+fn explain_cloud(local: &crate::config::model::LocalModelConfig, config: &Config) {
+    let gemini_key = config.gemini.api_key.is_some();
+    if let Some(hint) = crate::local_model::client::allow_cloud_hint(local, gemini_key) {
+        eprintln!("{hint}");
     }
 }
 
@@ -1024,6 +1029,35 @@ mod origin_d1_tests {
                 "{warning}"
             );
         }
+    }
+
+    /// 0747: a blank address in a project's list neither replaces the local
+    /// model nor opens the way to a cloud provider.
+    #[test]
+    #[serial_test::serial(env)]
+    fn blank_local_entry_address_stays_local() {
+        let _iso = isolate();
+        let cloud = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new().openrouter(&format!("{}/api/v1", cloud.url()));
+        let _key = TempEnv::set("OPENROUTER_API_KEY", "sk-or-test-not-real");
+        let local = ConnProbe::serve_model();
+        let mut config = Config::default();
+        config.local_model.base_url = local.url();
+        config.local_model.generation_url = Some(String::new());
+        config.local_model.generation_model = "test-model".to_string();
+        config.local_model.timeout_secs = 5;
+        config.ask.providers.priority = vec![ProviderEntry {
+            backend: Provider::Local,
+            model: None,
+            timeout_secs: Some(5),
+            api_key_env: None,
+            base_url: Some(String::new()),
+        }];
+        let entries =
+            crate::commands::ask::resolve_provider_entries(&config, None).expect("entries");
+        run_entries(&config, &entries);
+        assert_eq!(cloud.accepts(), 0, "the cloud was asked");
+        assert!(local.accepts() >= 1, "the local model was not asked");
     }
 
     /// R2-P2 (RED): `ask --backend local` with a priority list that has no
