@@ -51,7 +51,7 @@ pub(crate) fn execute_ask_with_providers(
                 if let Some(ref model) = entry.model {
                     provider_config.generation_model = model.clone();
                 }
-                if let Some(ref base_url) = entry.base_url {
+                if let Some(base_url) = entry.base_url.as_ref().filter(|u| !u.trim().is_empty()) {
                     // For OllamaCloud, override ollama_cloud_url; for Local, override base_url
                     match entry.backend {
                         Provider::OllamaCloud => {
@@ -154,6 +154,14 @@ pub(crate) fn execute_ask_with_providers(
                         );
                     }
                     Err(e) => {
+                        if !crate::local_model::cloud_policy::CloudPolicy::from_env().is_forbidden()
+                            && let Some(missing) =
+                                crate::local_model::client::named_cloud_without_key(
+                                    &provider_config,
+                                )
+                        {
+                            return Err(miette::miette!("{missing}"));
+                        }
                         let err_str =
                             crate::commands::ask::sanitize_error_for_logging(&e.to_string());
                         // M6: compact single-line for next-provider / degrade templates
@@ -169,10 +177,12 @@ pub(crate) fn execute_ask_with_providers(
                                 .if_supports_color(Stream::Stderr, |s| s.yellow())
                             );
                             tracing::warn!("{provider_name} failed: {compact}");
+                            explain_cloud(&provider_config, config);
                             continue;
                         }
                         // Content-quality may still continue to next provider after red print.
                         eprintln!("{}", compact.if_supports_color(Stream::Stderr, |s| s.red()));
+                        explain_cloud(&provider_config, config);
                         continue;
                     }
                 }
@@ -231,7 +241,12 @@ pub(crate) fn execute_ask_with_providers(
         "All providers exhausted. Degrading to context-only output."
             .if_supports_color(Stream::Stderr, |s| s.yellow())
     );
-    render_retrieved_context(relevant_chunks);
+    let cause = if crate::local_model::client::chosen_cloud().is_some() {
+        DegradeCause::CloudUnavailable
+    } else {
+        DegradeCause::LocalUnavailable
+    };
+    render_retrieved_context_for(relevant_chunks, cause);
     Ok(())
 }
 
@@ -304,6 +319,11 @@ fn run_gemini_synthesis_with(
     // 0073: hard-block direct Gemini under CloudPolicy::Forbidden.
     if let Err(e) =
         crate::local_model::cloud_policy::deny_if_forbidden("run_gemini_synthesis blocked")
+            .and_then(|()| {
+                crate::local_model::cloud_policy::deny_if_not_pinned(
+                    crate::config::model::Provider::Gemini,
+                )
+            })
     {
         return Err(miette::miette!("{e}"));
     }
@@ -371,12 +391,11 @@ fn run_gemini_synthesis_with(
 /// context directly. Returns `Ok(())` so `ask` never hard-fails on a
 /// transport-level local-model outage.
 ///
+/// Nothing goes to the cloud from here unless the person answers yes (0747).
 /// The interactive Gemini prompt only fires when a Gemini key is configured
-/// directly in `config.toml` (`config.gemini.api_key`). The env-key path
-/// (`GEMINI_API_KEY`) is already attempted inside `complete()`'s cloud fallback
-/// chain, so re-prompting for it would just retry a known failure. The prompt
-/// is also gated on `util::term::is_interactive()` so it never blocks in
-/// non-interactive/CI sessions.
+/// directly in `config.toml` (`config.gemini.api_key`), and is gated on
+/// `util::term::is_interactive()` so it never blocks in non-interactive/CI
+/// sessions.
 pub(crate) fn degrade_to_context(
     config: &Config,
     relevant_chunks: &[pruner::RankedChunk],
@@ -394,6 +413,7 @@ pub(crate) fn degrade_to_context(
         degrade_warning(base_url, err).if_supports_color(Stream::Stderr, |s| s.yellow())
     );
     tracing::warn!("Local completion degraded to context render: {err}");
+    explain_cloud(&config.local_model, config);
 
     if should_prompt_for_cloud(config, crate::util::term::is_interactive()) {
         use inquire::Confirm;
@@ -402,7 +422,7 @@ pub(crate) fn degrade_to_context(
         } else {
             "Local model unavailable. Try with Gemini instead? (Requires GEMINI_API_KEY)"
         };
-        if let Ok(true) = Confirm::new(prompt).with_default(true).prompt() {
+        if let Ok(true) = Confirm::new(prompt).with_default(false).prompt() {
             return gemini_synthesis();
         }
     }
@@ -424,7 +444,12 @@ pub(crate) fn degrade_to_context(
 /// tests can inject a deterministic value without mutating process env or
 /// depending on whether stdin is a tty.
 pub(crate) fn should_prompt_for_cloud(config: &Config, interactive: bool) -> bool {
-    if crate::local_model::CloudPolicy::from_env().is_forbidden() {
+    if crate::local_model::CloudPolicy::from_env().is_forbidden()
+        || crate::local_model::cloud_policy::deny_if_not_pinned(
+            crate::config::model::Provider::Gemini,
+        )
+        .is_err()
+    {
         return false;
     }
     interactive && config.gemini.api_key.is_some()
@@ -444,6 +469,10 @@ pub(crate) enum DegradeCause {
     LocalUnavailable,
     /// `LEDGERFUL_NO_NETWORK` disabled model network access (0614 D2).
     NoNetwork,
+    /// This machine's answers are off (`machine.toml`).
+    MachineOff,
+    /// The chosen cloud provider did not answer.
+    CloudUnavailable,
 }
 
 /// Context-only render with the header for `cause`, on stdout (so MCP
@@ -473,6 +502,12 @@ pub(crate) fn degrade_context_header_for(cause: DegradeCause) -> String {
             "Retrieved context (synthesis skipped: {}):",
             crate::local_model::MODEL_NETWORK_DISABLED_MSG
         ),
+        DegradeCause::MachineOff => {
+            "Retrieved context (synthesis skipped: answers are off on this machine):".to_string()
+        }
+        DegradeCause::CloudUnavailable => {
+            "Retrieved context (synthesis skipped: the cloud provider did not answer):".to_string()
+        }
     }
 }
 
@@ -502,9 +537,17 @@ pub(crate) fn degrade_warning(base_url: &str, err: &str) -> String {
     }
 }
 
+/// After a failed local model: how to allow the cloud, on stderr.
+fn explain_cloud(local: &crate::config::model::LocalModelConfig, config: &Config) {
+    let gemini_key = config.gemini.api_key.is_some();
+    if let Some(hint) = crate::local_model::client::allow_cloud_hint(local, gemini_key) {
+        eprintln!("{hint}");
+    }
+}
+
 /// True when `err` indicates a hard deadline / read timeout (not TCP refused).
 pub(crate) fn is_timeout_error(err: &str) -> bool {
-    let lower = err.to_lowercase();
+    let lower = crate::local_model::client::failure_text(err).to_lowercase();
     // Prefer specific timeout markers over generic "unreachable".
     if lower.contains("unreachable") && !lower.contains("timed out") && !lower.contains("timeout") {
         return false;
@@ -561,7 +604,7 @@ pub(crate) fn is_degradable_error(err: &str) -> bool {
     if err.contains(crate::local_model::CLOUD_POLICY_FORBIDDEN_CODE) {
         return false;
     }
-    let lower = err.to_lowercase();
+    let lower = crate::local_model::client::failure_text(err).to_lowercase();
 
     // Content-quality (0159 tokens / 0160 primary) — never degradable, even when
     // the same multi-cause string also mentions unreachable/timeout.
@@ -613,6 +656,15 @@ pub(crate) fn is_degradable_error(err: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::model::Config;
+
+    /// 0747: the explanation after a local failure does not change its class.
+    #[test]
+    fn cloud_explanation_does_not_change_classification() {
+        let explained = "Local model server returned 500: boom\nNothing was sent to a cloud provider \
+             for the local model server at http://127.0.0.1:50312, which failed.";
+        assert!(!is_degradable_error(explained));
+        assert!(!is_timeout_error(explained));
+    }
 
     #[test]
     fn degradable_error_classification_transport() {
@@ -995,6 +1047,35 @@ mod origin_d1_tests {
                 "{warning}"
             );
         }
+    }
+
+    /// 0747: a blank address in a project's list neither replaces the local
+    /// model nor opens the way to a cloud provider.
+    #[test]
+    #[serial_test::serial(env)]
+    fn blank_local_entry_address_stays_local() {
+        let _iso = isolate();
+        let cloud = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new().openrouter(&format!("{}/api/v1", cloud.url()));
+        let _key = TempEnv::set("OPENROUTER_API_KEY", "sk-or-test-not-real");
+        let local = ConnProbe::serve_model();
+        let mut config = Config::default();
+        config.local_model.base_url = local.url();
+        config.local_model.generation_url = Some(String::new());
+        config.local_model.generation_model = "test-model".to_string();
+        config.local_model.timeout_secs = 5;
+        config.ask.providers.priority = vec![ProviderEntry {
+            backend: Provider::Local,
+            model: None,
+            timeout_secs: Some(5),
+            api_key_env: None,
+            base_url: Some(String::new()),
+        }];
+        let entries =
+            crate::commands::ask::resolve_provider_entries(&config, None).expect("entries");
+        run_entries(&config, &entries);
+        assert_eq!(cloud.accepts(), 0, "the cloud was asked");
+        assert!(local.accepts() >= 1, "the local model was not asked");
     }
 
     /// R2-P2 (RED): `ask --backend local` with a priority list that has no

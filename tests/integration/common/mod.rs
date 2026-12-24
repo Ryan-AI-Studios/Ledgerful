@@ -145,6 +145,8 @@ pub const ISOLATED_REMOVED_ENV: &[&str] = &[
 /// Isolate a child `ledgerful` command from the host template and provider keys
 /// (0554 DoD-isolation). Homes point at `home`, the default template points at
 /// a missing file inside it, and the [`ISOLATED_REMOVED_ENV`] census is removed.
+/// The user config directory is set to `home/.ledgerful` (`USERPROFILE` does
+/// not redirect it on Windows), so no child reads the real `machine.toml`.
 /// Callers keep their own explicit `LEDGERFUL_DEFAULT_CONFIG` by setting it
 /// after this.
 #[allow(dead_code)]
@@ -156,6 +158,7 @@ pub fn isolate_cli_env(cmd: &mut std::process::Command, home: &Path) {
         "LEDGERFUL_DEFAULT_CONFIG",
         home.join("missing-template.toml"),
     );
+    cmd.env("LEDGERFUL_CONFIG_HOME", home.join(".ledgerful"));
 }
 
 /// Create (if needed) and return `dir/home`, the synthetic home for children
@@ -209,6 +212,13 @@ pub fn run_cli_isolated_env(
 pub fn run_cli_env(dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> (String, String, i32) {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ledgerful"));
     cmd.args(args).current_dir(dir);
+    // An empty user config directory: never the real `machine.toml`.
+    if std::env::var_os("LEDGERFUL_CONFIG_HOME").is_none() {
+        cmd.env(
+            "LEDGERFUL_CONFIG_HOME",
+            std::env::temp_dir().join(format!("ledgerful-test-config-{}", std::process::id())),
+        );
+    }
     for (k, v) in extra {
         cmd.env(k, v);
     }

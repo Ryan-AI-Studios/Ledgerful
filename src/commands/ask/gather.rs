@@ -781,8 +781,12 @@ fn tantivy_fallback_chunks_with(
     let mut merged: std::collections::BTreeMap<String, RankedChunk> =
         std::collections::BTreeMap::new();
     for q in queries {
-        let Ok(hits) = engine.search(&q, limit.saturating_mul(2).max(1)) else {
-            continue;
+        let hits = match engine.search(&q, limit.saturating_mul(2).max(1)) {
+            Ok(hits) => hits,
+            Err(e) => {
+                tracing::debug!("BM25 context search skipped a query: {e}");
+                continue;
+            }
         };
         for hit in hits {
             let path = normalize_search_path(&hit.path);

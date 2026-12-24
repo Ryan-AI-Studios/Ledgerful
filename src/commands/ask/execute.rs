@@ -7,7 +7,8 @@ use crate::commands::ask::{
     Backend, build_ask_user_prompt, resolve_backend, resolve_provider_entries,
 };
 use crate::commands::helpers::{get_layout, load_ledger_config};
-use crate::config::model::Config;
+use crate::config::machine::AnswersMode;
+use crate::config::model::{Config, Provider};
 use crate::gemini::modes::GeminiMode;
 use crate::index::warn_if_stale;
 use crate::observability::stage::stage_span;
@@ -60,6 +61,56 @@ fn offline_ask_decision(
     Ok(())
 }
 
+/// A cloud `--backend` on the command line, when it can be used, stands above
+/// this machine's answers choice for this one command.
+fn explicit_cloud_backend(
+    backend: Option<Backend>,
+    config: &Config,
+) -> Option<crate::local_model::egress::ExplicitCloud> {
+    let provider = match backend? {
+        Backend::Local => return None,
+        Backend::Gemini => {
+            crate::config::model::credentials::gemini_api_key(config.gemini.api_key.as_deref())?;
+            Provider::Gemini
+        }
+        Backend::OllamaCloud => Provider::OllamaCloud,
+        Backend::OpenRouter => Provider::OpenRouter,
+    };
+    Some(crate::local_model::egress::allow_explicit_cloud(provider))
+}
+
+/// With a backup on this machine, `--backend` still means one model: the
+/// named local model may be either part, and nothing else is asked. A usable
+/// cloud name is handled by [`explicit_cloud_backend`].
+fn one_backend_only(
+    backend: Option<Backend>,
+) -> Option<crate::local_model::egress::AnswersOverride> {
+    use crate::local_model::egress;
+    let backend = backend?;
+    let backup = egress::machine_backup()?;
+    let default = egress::machine_answers()?;
+    let only = if backend == Backend::Local && backup == AnswersMode::Local {
+        backup
+    } else {
+        default
+    };
+    Some(egress::override_answers(only))
+}
+
+/// `ask` on a machine with answers off: the retrieved context, no model call.
+fn machine_off_decision(relevant_chunks: &[crate::local_model::pruner::RankedChunk]) -> Result<()> {
+    if relevant_chunks.is_empty() {
+        return Err(miette::miette!(
+            "Answers are off on this machine and nothing was retrieved. See `ledgerful config models`."
+        ));
+    }
+    crate::commands::ask::render::render_retrieved_context_for(
+        relevant_chunks,
+        crate::commands::ask::render::DegradeCause::MachineOff,
+    );
+    Ok(())
+}
+
 /// Entry point for the `ledgerful ask` CLI subcommand.
 ///
 /// `timeout_secs` is the optional CLI `--timeout` override (U22 / 0158).
@@ -82,6 +133,8 @@ pub fn execute_ask(opts: ExecuteAskOpts) -> Result<()> {
 
     let layout = get_layout()?;
     let config = load_ledger_config(&layout)?;
+    let _explicit_cloud = explicit_cloud_backend(backend, &config);
+    let _one_backend = one_backend_only(backend);
 
     layout.ensure_state_dir()?;
     let storage = StorageManager::init_with_layout(&layout)?;
@@ -134,6 +187,9 @@ pub fn execute_ask(opts: ExecuteAskOpts) -> Result<()> {
     // resolution, validation or provider chain.
     if let Err(refusal) = crate::local_model::egress::check_offline() {
         return offline_ask_decision(backend, &gathered.relevant_chunks, refusal);
+    }
+    if crate::local_model::egress::machine_answers() == Some(AnswersMode::Off) {
+        return machine_off_decision(&gathered.relevant_chunks);
     }
 
     let resolved_backend = resolve_backend(&config, backend);
@@ -232,6 +288,7 @@ pub fn execute_ask(opts: ExecuteAskOpts) -> Result<()> {
             resolved_backend,
             timeout_kind,
             effective_timeout,
+            cli_timeout: timeout_secs,
             complete_override,
             gemini_timeout,
             base_system_prompt: &base_system_prompt,
@@ -476,13 +533,24 @@ fn validate_backend_configured(
     backend: Option<Backend>,
     resolved_backend: Backend,
 ) -> Result<()> {
+    if backend == Some(Backend::Local)
+        && matches!(
+            crate::local_model::egress::machine_answers(),
+            Some(AnswersMode::Cloud { .. })
+        )
+    {
+        return Err(miette::miette!(
+            "This machine is set to cloud answers and names no local model. See `ledgerful config models`."
+        ));
+    }
     match resolved_backend {
         Backend::Gemini => {
             let has_gemini_key =
                 crate::config::model::credentials::gemini_api_key(config.gemini.api_key.as_deref())
                     .is_some();
 
-            if !has_gemini_key {
+            // With a backup, a missing key is a reason to ask it.
+            if !has_gemini_key && crate::local_model::egress::machine_backup().is_none() {
                 return Err(miette::miette!(
                     "Gemini backend selected but GEMINI_API_KEY is not configured. Use --backend local or set the API key."
                 ));
@@ -501,6 +569,21 @@ fn validate_backend_configured(
                         )
                     ));
                 }
+                // The entry of a provider list can bring its own address and key.
+                let named = match backend {
+                    Some(Backend::OllamaCloud) => Some(Provider::OllamaCloud),
+                    Some(Backend::OpenRouter) => Some(Provider::OpenRouter),
+                    _ => None,
+                };
+                let listed = &config.ask.providers.priority;
+                if named.is_some_and(|named| listed.iter().any(|e| e.backend == named)) {
+                    return Ok(());
+                }
+                if let Some(missing) =
+                    crate::local_model::client::named_cloud_without_key(&config.local_model)
+                {
+                    return Err(miette::miette!("{missing}"));
+                }
                 if let Some(Backend::Gemini) = backend {
                     return Err(miette::miette!(
                         "Gemini API key missing and no local model is configured. Please configure either Gemini or a local model (Ollama/llama.cpp)."
@@ -513,6 +596,15 @@ fn validate_backend_configured(
             }
 
             if let Some(Backend::Gemini) = backend {
+                // Another provider must not answer in Gemini's place.
+                if config.ask.providers.priority.is_empty()
+                    && crate::local_model::client::configured_local_url(&config.local_model)
+                        .is_empty()
+                {
+                    return Err(miette::miette!(
+                        "Gemini API key missing and no local model is configured. Set GEMINI_API_KEY, or name another --backend."
+                    ));
+                }
                 eprintln!(
                     "{}",
                     "Gemini API key missing — falling back to local model."

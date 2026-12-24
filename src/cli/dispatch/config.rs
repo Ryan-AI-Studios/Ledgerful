@@ -8,6 +8,31 @@ pub(super) fn dispatch_config(command: ConfigCommands, global_verbose: bool) -> 
             section,
             verbose,
         } => crate::commands::config::execute_config_verify(json, section.as_deref(), verbose),
+        ConfigCommands::Models {
+            answers,
+            embeddings,
+            url,
+            model,
+            provider,
+            dimensions,
+            backup,
+            backup_url,
+            backup_model,
+            backup_provider,
+            json,
+        } => crate::commands::config::execute_config_models(crate::commands::config::ModelsArgs {
+            answers,
+            embeddings,
+            url,
+            model,
+            provider,
+            dimensions,
+            backup,
+            backup_url,
+            backup_model,
+            backup_provider,
+            json,
+        }),
         ConfigCommands::View { json, section, key } => {
             crate::commands::config::execute_config_view(json, section, key)
         }

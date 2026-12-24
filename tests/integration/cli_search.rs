@@ -1078,3 +1078,46 @@ fn search_long_lines_cli_formats_and_limits() {
         "bridge preview byte budget: {payload}"
     );
 }
+
+/// 0749: a question and an apostrophe are ordinary text, not a pattern or a
+/// syntax error.
+#[test]
+fn search_json_answers_an_ordinary_question() {
+    use crate::common::{git_add_and_commit, nested_repo_root};
+
+    let tmp = tempdir().unwrap();
+    let root_owned = nested_repo_root(tmp.path());
+    let root = root_owned.as_path();
+    setup_git_repo(root);
+    let _guard = DirGuard::new(root);
+
+    fs::write(
+        root.join("settings.rs"),
+        "// passwords are masked before settings are shown\n// a file's text encoding\n",
+    )
+    .unwrap();
+    git_add_and_commit(root, "settings.rs");
+
+    let (out, err, code) = run_cli(root, &["init"]);
+    assert_eq!(code, 0, "init; stderr={err}; stdout={out}");
+    let (out, err, code) = run_cli(root, &["search", "passwords", "--index", "--json"]);
+    assert_eq!(code, 0, "search --index; stderr={err}; stdout={out}");
+
+    for query in [
+        "Where are passwords masked before settings are shown?",
+        "a file's text encoding",
+    ] {
+        let (stdout, stderr, code) = run_cli(root, &["search", query, "--json"]);
+        assert_eq!(code, 0, "{query}; stderr={stderr}; stdout={stdout}");
+        let env: serde_json::Value = serde_json::from_str(stdout.trim()).expect("envelope parse");
+        assert_eq!(env["mode"], "bm25", "{query}: {stdout}");
+        assert!(
+            env["results"]
+                .as_array()
+                .expect("results")
+                .iter()
+                .any(|hit| hit["kind"] == "bm25_match" && hit["path"] == "settings.rs"),
+            "{query}: {stdout}"
+        );
+    }
+}

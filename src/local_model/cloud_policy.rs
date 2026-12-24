@@ -12,7 +12,7 @@
 //! |---|---|
 //! | MCP tool spawn (all tools) | Forbidden unless host opt-in |
 //! | MCP `ask` child | Forbidden (inherits marker) |
-//! | CLI `ask --backend local` | Allowed-with-fallback (document) |
+//! | CLI `ask --backend local` | Local only; a failure never goes to the cloud (0747) |
 //! | CLI `ask --backend gemini` / openrouter / ollama_cloud | Allowed |
 //! | CLI `ask` default (no backend) | unchanged legacy |
 //! | Semantic extract (`--fast`) | Forbidden when env marker set |
@@ -30,6 +30,9 @@
 //! `crate::local_model::egress::authorize` before DNS or TCP — including
 //! endpoints labelled local. Required calls fail with
 //! [`model_network_disabled_error`].
+
+use crate::config::machine::AnswersMode;
+use crate::config::model::Provider;
 
 /// Structured error code substring used in error messages and MCP clients.
 pub const CLOUD_POLICY_FORBIDDEN_CODE: &str = "cloud_policy_forbidden";
@@ -54,6 +57,9 @@ pub enum ForbiddenCause {
     NoNetwork,
     /// `LEDGERFUL_CLOUD_POLICY=forbidden` (MCP child marker).
     PolicyEnv,
+    /// This machine's answers are `off` or `local` (`machine.toml`). Only a
+    /// cloud `--backend` on the command line lifts it.
+    Machine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,7 +99,11 @@ impl CloudPolicy {
             Ok(v) if v.trim().eq_ignore_ascii_case(CLOUD_POLICY_FORBIDDEN_VALUE) => {
                 Some(ForbiddenCause::PolicyEnv)
             }
-            _ => None,
+            _ => matches!(
+                crate::local_model::egress::machine_answers(),
+                Some(AnswersMode::Off | AnswersMode::Local)
+            )
+            .then_some(ForbiddenCause::Machine),
         }
     }
 
@@ -157,14 +167,42 @@ pub fn model_network_disabled_error() -> String {
 /// [`model_network_disabled_error`] (the context is dropped: no opt-in clears
 /// the offline flag).
 pub fn cloud_policy_forbidden_error(context: &str) -> String {
-    if CloudPolicy::forbidden_cause() == Some(ForbiddenCause::NoNetwork) {
-        return model_network_disabled_error();
+    match CloudPolicy::forbidden_cause() {
+        Some(ForbiddenCause::NoNetwork) => return model_network_disabled_error(),
+        Some(ForbiddenCause::Machine) => {
+            let backup = match crate::local_model::egress::machine_answers() {
+                Some(AnswersMode::Local) => {
+                    " To allow it as a backup: `ledgerful config models --backup cloud --backup-provider <name>`."
+                }
+                _ => "",
+            };
+            return format!(
+                "{CLOUD_POLICY_FORBIDDEN_CODE}: {context}. \
+                 This machine's model settings do not allow cloud answers. \
+                 See `ledgerful config models`, or name a cloud --backend for one command.{backup}"
+            );
+        }
+        Some(ForbiddenCause::PolicyEnv) | None => {}
     }
     format!(
         "{CLOUD_POLICY_FORBIDDEN_CODE}: {context}. \
          Cloud egress is blocked by {CLOUD_POLICY_ENV}={CLOUD_POLICY_FORBIDDEN_VALUE}. \
          Host opt-in: set {MCP_ALLOW_CLOUD_EGRESS_ENV}=1 (MCP parent only; repo config/.env cannot clear Forbidden)."
     )
+}
+
+/// Return an error when this machine's cloud answers go to another provider.
+pub(crate) fn deny_if_not_pinned(provider: Provider) -> Result<(), String> {
+    match crate::local_model::egress::machine_answers() {
+        Some(AnswersMode::Cloud {
+            provider: pinned, ..
+        }) if pinned != provider => Err(format!(
+            "{CLOUD_POLICY_FORBIDDEN_CODE}: this machine's cloud answers go to {} only. \
+             See `ledgerful config models`, or name a cloud --backend for one command.",
+            pinned.display_name()
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Return an error if policy is Forbidden (for direct cloud entrypoints).
@@ -312,6 +350,35 @@ mod tests {
             cloud_policy_forbidden_error("local model unreachable; cloud fallback denied"),
             NO_NETWORK_FORBIDDEN
         );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn machine_local_or_off_forbids_until_a_cloud_backend_is_named() {
+        use crate::local_model::egress;
+        let _flag = TempEnv::remove(crate::util::network::NO_NETWORK_ENV);
+        let _policy = TempEnv::remove(CLOUD_POLICY_ENV);
+        for mode in [AnswersMode::Off, AnswersMode::Local] {
+            egress::publish_host_config(
+                egress::begin_host_config_load(),
+                std::iter::empty(),
+                Some(mode),
+            );
+            assert_eq!(
+                CloudPolicy::forbidden_cause(),
+                Some(ForbiddenCause::Machine)
+            );
+            assert!(cloud_policy_forbidden_error("ctx").contains("ledgerful config models"));
+            let _explicit = egress::allow_explicit_cloud(Provider::Gemini);
+            assert_eq!(CloudPolicy::forbidden_cause(), None);
+        }
+        let _policy = TempEnv::set(CLOUD_POLICY_ENV, CLOUD_POLICY_FORBIDDEN_VALUE);
+        let _explicit = egress::allow_explicit_cloud(Provider::Gemini);
+        assert_eq!(
+            CloudPolicy::forbidden_cause(),
+            Some(ForbiddenCause::PolicyEnv)
+        );
+        egress::clear_host_config_origins();
     }
 
     #[test]

@@ -37,6 +37,31 @@ pub(crate) fn chain_checkpoint_practice_finding(
     ))
 }
 
+/// 0751: with a default and a backup, a cloud part without a key is reported
+/// before it is needed.
+fn backup_key_finding(config: &crate::config::model::Config) -> Option<DoctorFinding> {
+    use crate::config::machine::AnswersMode;
+    let backup = crate::local_model::egress::machine_backup()?;
+    let default = crate::local_model::egress::machine_answers()?;
+    [("default", default), ("backup", backup)]
+        .into_iter()
+        .find_map(|(part, mode)| match mode {
+            AnswersMode::Cloud { provider, .. }
+                if crate::local_model::client::cloud_key_missing(provider, config) =>
+            {
+                Some(DoctorFinding::warn(
+                    "answers-cloud-key-missing",
+                    DoctorCategory::Optional,
+                    format!(
+                        "The {part} answer model, {}, has no usable key or settings on this machine. See `ledgerful config models`.",
+                        provider.display_name()
+                    ),
+                ))
+            }
+            _ => None,
+        })
+}
+
 /// 0110: light team-sync honesty findings.
 ///
 /// Only emit when `[sync].enabled = true` and init/target are incomplete.
@@ -158,6 +183,8 @@ pub(crate) fn collect_optional_findings(
     if let Some(f) = sccache_hint_finding() {
         findings.push(f);
     }
+
+    findings.extend(backup_key_finding(config));
 
     // 0119: operator chain-head retention hygiene (info/optional only).
     if let Some(f) = chain_checkpoint_practice_finding(storage.get_connection()) {

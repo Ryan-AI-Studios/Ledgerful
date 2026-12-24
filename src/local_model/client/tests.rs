@@ -203,6 +203,9 @@ fn complete_cloud_fallback_uses_short_budget_when_override_none() {
     let mut config = test_config(&refused_local_url()); // local unreachable
     config.timeout_secs = 300;
 
+    let _explicit = crate::local_model::egress::allow_explicit_cloud(
+        crate::config::model::Provider::OpenRouter,
+    );
     let start = Instant::now();
     let result = complete(
         &config,
@@ -583,7 +586,7 @@ fn complete_timeout_override_none_falls_back_to_config() {
 
 #[test]
 #[serial_test::serial(env)]
-fn complete_falls_back_to_ollama_cloud_with_auth() {
+fn complete_ollama_cloud_only_on_an_explicit_choice_with_auth() {
     // Clear Forbidden policy so Ollama Cloud fallback is allowed.
     let _iso = isolate_cloud_env();
     let server = MockServer::start();
@@ -617,6 +620,23 @@ fn complete_falls_back_to_ollama_cloud_with_auth() {
         ..test_config("")
     };
 
+    let refused = complete(
+        &config,
+        &test_messages(),
+        &CompletionOptions::default(),
+        None,
+    )
+    .expect_err("a failed local model must not reach the cloud");
+    assert!(
+        refused.contains("--answers cloud --provider ollama_cloud"),
+        "{refused}"
+    );
+    assert!(refused.contains("ask --backend ollama-cloud"), "{refused}");
+    assert_eq!(mock.calls(), 0);
+
+    let _explicit = crate::local_model::egress::allow_explicit_cloud(
+        crate::config::model::Provider::OllamaCloud,
+    );
     let result = complete(
         &config,
         &test_messages(),
@@ -656,7 +676,7 @@ fn complete_strips_ollama_run_prefix_from_cloud_model() {
     let _oc_origin =
         crate::test_support::provider_origins::register_ollama_cloud_builtin(&server.base_url());
     let config = LocalModelConfig {
-        base_url: refused_local_url(),
+        base_url: String::new(),
         ollama_cloud_url: Some(server.base_url()),
         ollama_cloud_api_key: Some("test-token".to_string()),
         ollama_cloud_model: Some("ollama run minimax-m3:cloud".to_string()),
@@ -1541,7 +1561,7 @@ fn openrouter_sanitize_redacts_api_key_shaped_strings() {
     }
 
     let config = LocalModelConfig {
-        base_url: "http://127.0.0.1:1".to_string(),
+        base_url: String::new(),
         generation_model: "test".to_string(),
         timeout_secs: 10,
         ..LocalModelConfig::default()
@@ -1568,13 +1588,14 @@ fn openrouter_sanitize_redacts_api_key_shaped_strings() {
 
 // --- 0160 multi-cause cloud fallback honesty ---
 
-/// DoD-1: local unreachable + OC thinking-only → multi-cause with local + reasoning only + remediation.
+/// 0747: local unreachable stops there; the thinking-only Ollama Cloud arm is
+/// never asked and no cascade report appears.
 #[test]
 #[serial_test::serial(env)]
-fn multi_cause_local_unreachable_plus_oc_reasoning_only() {
+fn local_unreachable_never_reaches_a_cloud_arm() {
     let _iso = isolate_cloud_env();
     let server = MockServer::start();
-    server.mock(|when, then| {
+    let cloud = server.mock(|when, then| {
         when.method(httpmock::Method::POST).path("/api/chat");
         then.status(200)
             .header("Content-Type", "application/json")
@@ -1607,30 +1628,14 @@ fn multi_cause_local_unreachable_plus_oc_reasoning_only() {
         &CompletionOptions::default(),
         Some(5),
     )
-    .expect_err("expected multi-cause exhaust");
+    .expect_err("a failed local model is final");
+    assert_eq!(cloud.calls(), 0, "cloud contacted: {err}");
+    assert!(err.contains("unreachable"), "local cause named: {err}");
     assert!(
-        err.contains("Cloud fallback exhausted"),
-        "M2 greppable exhausted: {err}"
+        err.contains(super::fallback_error::CLOUD_NOT_USED),
+        "explanation: {err}"
     );
-    assert!(
-        err.to_lowercase().contains("unreachable") || err.to_lowercase().contains("not reachable"),
-        "local cause retained: {err}"
-    );
-    assert!(
-        err.contains("reasoning only"),
-        "0159 greppable reasoning only: {err}"
-    );
-    assert!(
-        err.contains("Next:")
-            || err.contains("LEDGERFUL_CLOUD_POLICY")
-            || err.to_lowercase().contains("gemini")
-            || err.to_lowercase().contains("timeout"),
-        "actionable remediation: {err}"
-    );
-    assert!(
-        err.contains("Primary: content-quality") || err.contains("content-quality"),
-        "primary CQ: {err}"
-    );
+    assert!(!err.contains("Cloud fallback exhausted"), "{err}");
 }
 
 /// DoD-3 / M1: cloud-only OC reasoning-only — no false local claim.
@@ -1688,6 +1693,7 @@ fn multi_cause_cloud_only_reasoning_only_no_false_local() {
 }
 
 /// M4: hard-deadline sizing includes cloud arms; cascade report not erased.
+/// 0747: with a local server to ask, no cloud arm is counted.
 #[test]
 #[serial_test::serial(env)]
 fn hard_deadline_sizing_and_multi_cause_not_opaque_only() {
@@ -1715,7 +1721,7 @@ fn hard_deadline_sizing_and_multi_cause_not_opaque_only() {
     let _oc_origin =
         crate::test_support::provider_origins::register_ollama_cloud_builtin(&server.base_url());
     let config = LocalModelConfig {
-        base_url: "http://127.0.0.1:1".to_string(),
+        base_url: String::new(),
         generation_model: "test-model".to_string(),
         timeout_secs: 30,
         ollama_cloud_url: Some(server.base_url()),
@@ -1723,6 +1729,13 @@ fn hard_deadline_sizing_and_multi_cause_not_opaque_only() {
         ollama_cloud_model: Some("test-model".to_string()),
         ..LocalModelConfig::default()
     };
+
+    let mut with_local = config.clone();
+    with_local.base_url = "http://127.0.0.1:1".to_string();
+    assert_eq!(
+        hard_deadline_secs(&with_local, Some(3)),
+        3 + HARD_DEADLINE_BUFFER_SECS
+    );
 
     // Explicit short CLI timeout: primary=3, cloud=3, arms=1 → deadline = 3+3+5 = 11.
     let override_secs = Some(3u64);
@@ -1770,7 +1783,7 @@ fn hard_deadline_message_mentions_cascade_when_cloud_possible() {
     let dir = tempfile::tempdir().expect("hermetic cwd");
     let _cwd = crate::tests::DirGuard::new(dir.path());
     let config = LocalModelConfig {
-        base_url: "http://127.0.0.1:1".to_string(),
+        base_url: String::new(),
         ollama_cloud_url: Some("https://example.invalid".to_string()),
         ollama_cloud_api_key: Some("k".to_string()),
         ollama_cloud_model: Some("m".to_string()),
@@ -1837,7 +1850,7 @@ fn content_quality_short_circuits_further_cloud_arms() {
     let _oc_origin =
         crate::test_support::provider_origins::register_ollama_cloud_builtin(&oc.base_url());
     let config = LocalModelConfig {
-        base_url: "http://127.0.0.1:1".to_string(),
+        base_url: String::new(),
         generation_model: "test-model".to_string(),
         timeout_secs: 10,
         ollama_cloud_url: Some(oc.base_url()),
@@ -1893,6 +1906,182 @@ fn hard_deadline_forbidden_policy_does_not_expand_for_creds() {
         10 + HARD_DEADLINE_BUFFER_SECS,
         "must not expand for cloud arms when policy forbids cascade"
     );
+}
+
+// --- 0747: a failed local model never reaches the cloud ---
+
+/// Run every completion entry point against `local_url` with OpenRouter
+/// configured, and return the explanations. The cloud must see nothing.
+fn failures_that_stay_local(local_url: &str) -> Vec<String> {
+    let cloud = MockServer::start();
+    let requests = cloud.mock(|when, then| {
+        when.any_request();
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .json_body(serde_json::json!({
+                "choices": [{ "message": { "content": "from the cloud" } }]
+            }));
+    });
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+    let mut config = test_config(local_url);
+    config.timeout_secs = 5;
+    let options = CompletionOptions::default();
+    assert!(has_cloud_fallback(&config), "fixture: cloud configured");
+    assert_eq!(
+        hard_deadline_secs(&config, Some(5)),
+        5 + HARD_DEADLINE_BUFFER_SECS
+    );
+
+    let errors = vec![
+        complete(&config, &test_messages(), &options, Some(5)).expect_err("complete"),
+        complete_with_hard_deadline(&config, &test_messages(), &options, Some(5))
+            .expect_err("hard deadline"),
+        complete_with_first_byte_timeout(&config, &test_messages(), &options, Some(5), Some(5))
+            .expect_err("first byte"),
+    ];
+    assert_eq!(requests.calls(), 0, "cloud contacted: {errors:?}");
+    let origin = crate::local_model::egress::shown_origin(local_url);
+    for error in &errors {
+        assert!(error.contains(&origin), "local server named: {error}");
+        assert!(
+            error.contains(super::fallback_error::CLOUD_NOT_USED),
+            "{error}"
+        );
+        assert!(
+            error.contains("ledgerful config models --answers cloud --provider openrouter"),
+            "{error}"
+        );
+        assert!(
+            error.contains("ledgerful ask --backend open-router"),
+            "{error}"
+        );
+    }
+    errors
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn refused_connection_sends_nothing_to_the_cloud() {
+    let _iso = isolate_cloud_env();
+    let errors = failures_that_stay_local(&refused_local_url());
+    for error in &errors {
+        assert!(error.contains("unreachable"), "{error}");
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn local_http_500_sends_nothing_to_the_cloud() {
+    let _iso = isolate_cloud_env();
+    let local = MockServer::start();
+    let requests = local.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path("/v1/chat/completions");
+        then.status(500).body("boom");
+    });
+    let errors = failures_that_stay_local(&local.base_url());
+    assert_eq!(requests.calls(), 3);
+    for error in &errors {
+        assert!(error.contains("returned 500"), "{error}");
+        assert_eq!(
+            super::fallback_error::classify_error(error),
+            super::fallback_error::ErrorClass::Other,
+            "{error}"
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn refused_local_origin_sends_nothing_to_the_cloud() {
+    let _iso = isolate_cloud_env();
+    failures_that_stay_local("http://192.0.2.10:9000");
+}
+
+/// A cloud `--backend` and a machine set to cloud still reach the cloud, and
+/// neither asks the local server.
+#[test]
+#[serial_test::serial(env)]
+fn a_chosen_cloud_is_reached_without_asking_the_local_server() {
+    use crate::config::model::Provider;
+    use crate::local_model::egress;
+
+    let _iso = isolate_cloud_env();
+    let local = MockServer::start();
+    let local_requests = local.mock(|when, then| {
+        when.any_request();
+        then.status(500);
+    });
+    let cloud = MockServer::start();
+    let requests = cloud.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path("/v1/chat/completions");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .json_body(serde_json::json!({
+                "choices": [{ "message": { "content": "from the cloud" } }]
+            }));
+    });
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+    let config = test_config(&local.base_url());
+    let run = || {
+        complete(
+            &config,
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(5),
+        )
+    };
+
+    {
+        let _explicit = egress::allow_explicit_cloud(Provider::OpenRouter);
+        assert_eq!(run().as_deref(), Ok("from the cloud"));
+    }
+    egress::publish_host_config(
+        egress::begin_host_config_load(),
+        std::iter::empty(),
+        Some(crate::config::machine::AnswersMode::Cloud {
+            provider: Provider::OpenRouter,
+            model: None,
+        }),
+    );
+    let chosen = run();
+    egress::clear_host_config_origins();
+    assert_eq!(chosen.as_deref(), Ok("from the cloud"));
+    assert_eq!(requests.calls(), 2);
+    assert_eq!(local_requests.calls(), 0);
+}
+
+/// A named provider without a key is an error: neither the local model nor
+/// another provider answers in its place.
+#[test]
+#[serial_test::serial(env)]
+fn a_named_cloud_without_a_key_asks_nobody() {
+    use crate::config::model::Provider;
+    use crate::local_model::egress;
+
+    let _iso = isolate_cloud_env();
+    let other = MockServer::start();
+    let requests = other.mock(|when, then| {
+        when.any_request();
+        then.status(500);
+    });
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &other.base_url());
+    let _explicit = egress::allow_explicit_cloud(Provider::OllamaCloud);
+    for local in [other.base_url(), String::new()] {
+        let error = complete(
+            &test_config(&local),
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(5),
+        )
+        .expect_err("no key for the named provider");
+        assert!(error.contains("OLLAMA_CLOUD_API_KEY"), "{error}");
+    }
+    assert_eq!(requests.calls(), 0);
 }
 
 // --- 0534 ReviewPatch egress sanitize (cloud arms) ---
@@ -1965,7 +2154,7 @@ fn review_patch_egress_ollama_cloud_redacts_diff_secrets() {
     let _oc_origin =
         crate::test_support::provider_origins::register_ollama_cloud_builtin(&native_url);
     let config = LocalModelConfig {
-        base_url: "http://127.0.0.1:1".to_string(),
+        base_url: String::new(),
         generation_url: None,
         generation_model: "test".to_string(),
         timeout_secs: 10,
@@ -2030,7 +2219,7 @@ fn review_patch_egress_openrouter_redacts_diff_secrets() {
     );
     let _url = TempEnv::set("OPENROUTER_BASE_URL", &server.base_url());
     let config = LocalModelConfig {
-        base_url: "http://127.0.0.1:1".to_string(),
+        base_url: String::new(),
         generation_model: "test".to_string(),
         timeout_secs: 10,
         ..LocalModelConfig::default()
@@ -2914,3 +3103,298 @@ pub fn later() {
 /// 0614 PR-3 (D1): origin binding, dotenv scope and redirects.
 #[path = "origin_tests.rs"]
 mod origin_d1;
+
+// --- 0751 default and backup ---
+
+/// Publishes a machine answers choice and forgets it on drop.
+struct Machine;
+
+impl Machine {
+    fn set(mode: crate::config::machine::AnswersMode) -> Self {
+        use crate::local_model::egress;
+        egress::publish_host_config(
+            egress::begin_host_config_load(),
+            std::iter::empty(),
+            Some(mode),
+        );
+        Self
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        crate::local_model::egress::clear_host_config_origins();
+    }
+}
+
+fn local_then_cloud() -> crate::config::machine::AnswersMode {
+    crate::config::machine::AnswersMode::LocalThenCloud {
+        provider: crate::config::model::Provider::OpenRouter,
+        model: None,
+    }
+}
+
+fn cloud_then_local() -> crate::config::machine::AnswersMode {
+    crate::config::machine::AnswersMode::CloudThenLocal {
+        provider: crate::config::model::Provider::OpenRouter,
+        model: None,
+    }
+}
+
+fn answering<'a>(server: &'a MockServer, status: u16, content: &str) -> httpmock::Mock<'a> {
+    server.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path("/v1/chat/completions");
+        then.status(status)
+            .header("Content-Type", "application/json")
+            .json_body(serde_json::json!({
+                "choices": [{ "message": { "content": content } }]
+            }));
+    })
+}
+
+/// The answer, and how often the local and the cloud server were asked.
+fn run_with_backup(
+    mode: crate::config::machine::AnswersMode,
+    local_status: u16,
+    local_content: &str,
+    cloud_status: u16,
+    cloud_content: &str,
+) -> (Result<String, String>, usize, usize) {
+    let local = MockServer::start();
+    let local_requests = answering(&local, local_status, local_content);
+    let cloud = MockServer::start();
+    let cloud_requests = answering(&cloud, cloud_status, cloud_content);
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+    let _machine = Machine::set(mode);
+    // The hard deadline runs the request on another thread.
+    let result = complete_with_hard_deadline(
+        &test_config(&local.base_url()),
+        &test_messages(),
+        &CompletionOptions::default(),
+        Some(5),
+    )
+    .map(|answer| answer.text);
+    (result, local_requests.calls(), cloud_requests.calls())
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn a_default_that_does_not_answer_asks_the_backup_once() {
+    let _iso = isolate_cloud_env();
+    for status in [401, 500] {
+        let (answer, local, cloud) =
+            run_with_backup(local_then_cloud(), status, "", 200, "from the cloud");
+        assert_eq!(answer.as_deref(), Ok("from the cloud"), "{status}");
+        assert_eq!((local, cloud), (1, 1), "{status}");
+
+        let (answer, local, cloud) =
+            run_with_backup(cloud_then_local(), 200, "from here", status, "");
+        assert_eq!(answer.as_deref(), Ok("from here"), "{status}");
+        assert_eq!((local, cloud), (1, 1), "{status}");
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn an_answer_or_a_wrong_request_leaves_the_backup_alone() {
+    let _iso = isolate_cloud_env();
+    for (status, content) in [(200, "fine"), (200, ""), (400, ""), (404, "")] {
+        let (_, local, cloud) = run_with_backup(local_then_cloud(), status, content, 200, "backup");
+        assert_eq!((local, cloud), (1, 0), "{status} {content:?}");
+        let (_, local, cloud) = run_with_backup(cloud_then_local(), 200, "backup", status, content);
+        assert_eq!((local, cloud), (0, 1), "{status} {content:?}");
+    }
+}
+
+/// `"content": null` and a reply of another shape are answers: the question
+/// stays where it was asked.
+#[test]
+#[serial_test::serial(env)]
+fn a_null_or_unexpected_answer_leaves_the_backup_alone() {
+    let _iso = isolate_cloud_env();
+    for body in [
+        serde_json::json!({ "choices": [{ "message": { "content": null }, "finish_reason": "length" }] }),
+        serde_json::json!({ "choices": [{ "message": { "content": ["a", "b"] } }] }),
+        serde_json::json!({ "error": "not today" }),
+        serde_json::json!({ "error": { "code": 400, "message": "too long" } }),
+    ] {
+        let local = MockServer::start();
+        let local_requests = local.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/v1/chat/completions");
+            then.status(200)
+                .header("Content-Type", "application/json")
+                .json_body(body.clone());
+        });
+        let cloud = MockServer::start();
+        let cloud_requests = answering(&cloud, 200, "from the cloud");
+        let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+        let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+        let _machine = Machine::set(local_then_cloud());
+        let answer = complete_with_hard_deadline(
+            &test_config(&local.base_url()),
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(5),
+        );
+        assert!(answer.is_err(), "{body}");
+        assert_eq!(
+            (local_requests.calls(), cloud_requests.calls()),
+            (1, 0),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn a_forbidden_cloud_policy_asks_only_the_local_part() {
+    let _iso = isolate_cloud_env();
+    let _policy = TempEnv::set(
+        crate::local_model::cloud_policy::CLOUD_POLICY_ENV,
+        "forbidden",
+    );
+    let (answer, local, cloud) = run_with_backup(local_then_cloud(), 500, "", 200, "cloud");
+    assert!(answer.is_err());
+    assert_eq!((local, cloud), (1, 0));
+    let (answer, local, cloud) = run_with_backup(cloud_then_local(), 200, "here", 200, "cloud");
+    assert_eq!(answer.as_deref(), Ok("here"));
+    assert_eq!((local, cloud), (1, 0));
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn no_network_and_a_named_backend_never_switch() {
+    let _iso = isolate_cloud_env();
+    {
+        let _flag = TempEnv::set(crate::util::network::NO_NETWORK_ENV, "1");
+        for mode in [local_then_cloud(), cloud_then_local()] {
+            let (answer, local, cloud) = run_with_backup(mode, 200, "a", 200, "b");
+            assert!(answer.is_err());
+            assert_eq!((local, cloud), (0, 0));
+        }
+    }
+    // `--backend open-router`: that provider, and nothing after it.
+    let _explicit = crate::local_model::egress::allow_explicit_cloud(
+        crate::config::model::Provider::OpenRouter,
+    );
+    for mode in [local_then_cloud(), cloud_then_local()] {
+        let (answer, local, cloud) = run_with_backup(mode, 200, "a", 500, "");
+        assert!(answer.is_err());
+        assert_eq!((local, cloud), (0, 1));
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn both_failing_names_both_reasons_the_default_first() {
+    let _iso = isolate_cloud_env();
+    for (mode, first, second) in [
+        (local_then_cloud(), "returned 500", "returned 401"),
+        (cloud_then_local(), "returned 401", "returned 500"),
+    ] {
+        let (answer, local, cloud) = run_with_backup(mode, 500, "", 401, "");
+        let error = answer.expect_err("both fail");
+        assert!(error.starts_with(super::backup::BOTH_FAILED), "{error}");
+        let first = error.find(first).expect("default reason");
+        let second = error.find(second).expect("backup reason");
+        assert!(first < second, "{error}");
+        assert_eq!((local, cloud), (1, 1));
+    }
+}
+
+/// A default that uses up its time leaves the backup its own; a reply that is
+/// not readable is no answer.
+#[test]
+#[serial_test::serial(env)]
+fn a_slow_or_unreadable_default_leaves_the_backup_its_time() {
+    let _iso = isolate_cloud_env();
+    for slow in [true, false] {
+        let local = MockServer::start();
+        let local_requests = local.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/v1/chat/completions");
+            if slow {
+                then.status(200)
+                    .delay(std::time::Duration::from_secs(10))
+                    .body("{}");
+            } else {
+                then.status(200).body("{\"choices\": [");
+            }
+        });
+        let cloud = MockServer::start();
+        let cloud_requests = cloud.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/v1/chat/completions");
+            then.status(200)
+                .delay(std::time::Duration::from_millis(2600))
+                .header("Content-Type", "application/json")
+                .json_body(serde_json::json!({
+                    "choices": [{ "message": { "content": "from the cloud" } }]
+                }));
+        });
+        let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+        let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+        let _machine = Machine::set(local_then_cloud());
+        let answer = complete_with_hard_deadline(
+            &test_config(&local.base_url()),
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(5),
+        )
+        .map(|answer| answer.text);
+        assert_eq!(answer.as_deref(), Ok("from the cloud"), "slow: {slow}");
+        assert_eq!(local_requests.calls(), 1, "slow: {slow}");
+        assert_eq!(cloud_requests.calls(), 1, "slow: {slow}");
+    }
+}
+
+/// OpenRouter reports a failed provider with HTTP 200 and an error object.
+#[test]
+#[serial_test::serial(env)]
+fn an_error_inside_a_200_reply_asks_the_backup() {
+    let _iso = isolate_cloud_env();
+    let local = MockServer::start();
+    let local_requests = answering(&local, 200, "here");
+    let cloud = MockServer::start();
+    let cloud_requests = cloud.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path("/v1/chat/completions");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .json_body(serde_json::json!({
+                "error": { "code": 502, "message": "provider failed" }
+            }));
+    });
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+    let _machine = Machine::set(cloud_then_local());
+    let answer = complete_with_hard_deadline(
+        &test_config(&local.base_url()),
+        &test_messages(),
+        &CompletionOptions::default(),
+        Some(5),
+    )
+    .map(|answer| answer.text);
+    assert_eq!(answer.as_deref(), Ok("here"));
+    assert_eq!((local_requests.calls(), cloud_requests.calls()), (1, 1));
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn a_cloud_default_without_a_key_asks_the_local_backup() {
+    let _iso = isolate_cloud_env();
+    let local = MockServer::start();
+    let requests = answering(&local, 200, "here");
+    let _machine = Machine::set(cloud_then_local());
+    let answer = complete(
+        &test_config(&local.base_url()),
+        &test_messages(),
+        &CompletionOptions::default(),
+        Some(5),
+    );
+    assert_eq!(answer.as_deref(), Ok("here"));
+    assert_eq!(requests.calls(), 1);
+}

@@ -3,6 +3,7 @@ pub mod defaults;
 pub mod error;
 pub(crate) mod floor;
 pub mod load;
+pub mod machine;
 pub mod model;
 pub mod plaintext_secret;
 pub(crate) mod policy_file;

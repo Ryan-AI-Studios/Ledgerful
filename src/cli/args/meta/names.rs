@@ -143,6 +143,7 @@ impl Commands {
                 ConfigCommands::Diff { .. } => "config_diff",
                 ConfigCommands::Set { .. } => "config_set",
                 ConfigCommands::Unset { .. } => "config_unset",
+                ConfigCommands::Models { .. } => "config_models",
             },
             Commands::DeadCode(DeadCodeArgs { .. }) => "dead_code",
             Commands::Viz(VizArgs { .. }) => "viz",

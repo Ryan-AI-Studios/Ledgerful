@@ -28,9 +28,19 @@ impl ErrorClass {
     }
 }
 
+/// First words of the explanation that follows a local failure (0747).
+pub(crate) const CLOUD_NOT_USED: &str = "Nothing was sent to a cloud provider";
+
+/// `err` without that explanation: classification looks at the failure only,
+/// so a port number in the explanation cannot change it.
+pub(crate) fn failure_text(err: &str) -> &str {
+    err.split_once(CLOUD_NOT_USED)
+        .map_or(err, |(failure, _)| failure)
+}
+
 /// Classify a single attempt error string (local or cloud).
 pub fn classify_error(err: &str) -> ErrorClass {
-    let lower = err.to_lowercase();
+    let lower = failure_text(err).to_lowercase();
 
     // Content quality (0159 greppable tokens) — check before other classes.
     if lower.contains("reasoning only")
@@ -111,7 +121,10 @@ pub fn is_multi_cause_fallback_error(err: &str) -> bool {
 /// Collapse a multi-cause full report to a single line for degrade / next-provider /
 /// miette paths (M6 / M7). Non-multi-cause strings pass through (newlines collapsed
 /// only when present so single-line templates stay safe).
+///
+/// The explanation of [`CLOUD_NOT_USED`] is left out: callers print it once.
 pub fn compact_completion_error(err: &str) -> String {
+    let err = failure_text(err).trim_end();
     if is_multi_cause_fallback_error(err) {
         if !err.contains('\n') {
             return err.to_string();

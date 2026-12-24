@@ -350,6 +350,147 @@ If an AI agent is asked to use Ledgerful in a repository, it should:
    ledgerful verify
    ```
 
+## Models on this machine
+
+A new project names no model server. One file per machine,
+`machine.toml` in the user config directory (`~/.ledgerful`, or
+`LEDGERFUL_CONFIG_HOME`), says for every project on the machine whether models
+are used, apart for answers (`ask`) and for embeddings (semantic search). Write
+it with `ledgerful config models`; without options that command shows the choice
+in effect.
+
+No model:
+
+```bash
+ledgerful config models --answers off --embeddings off
+```
+
+A local server (use your own address and model name):
+
+```bash
+ledgerful config models --answers local --url http://127.0.0.1:9000 --model my-model
+ledgerful config models --embeddings local --url http://127.0.0.1:9000 --model my-model
+```
+
+Cloud answers (the key stays in the environment or in `.env`; cloud embeddings
+are not implemented):
+
+```bash
+ledgerful config models --answers cloud --provider openrouter
+```
+
+The file the second example writes:
+
+```toml
+[answers]
+use = "local"            # off | local | cloud
+url = "http://127.0.0.1:9000"
+model = "my-model"
+
+[embeddings]
+use = "local"            # off | local
+url = "http://127.0.0.1:9000"
+model = "my-model"
+```
+
+- A side without a section is left to the project config and the environment.
+- `off`: that side has no model URL and no model name, whatever the environment
+  or a project names.
+- `off` and `local` also forbid cloud answers, apart from a cloud backup you
+  set (below). A cloud `--backend` on the `ask`
+  command line lifts that for one command. `LEDGERFUL_NO_NETWORK` and
+  `LEDGERFUL_CLOUD_POLICY=forbidden` stay above it.
+- `cloud` uses the one provider named; the others are not tried, unless the
+  `ask` command line names one with `--backend`. `gemini`, `openrouter` and
+  `ollama_cloud` are accepted.
+- `local` means the address you give. If that is another computer, code is sent
+  there.
+- The model URL and model name variables fill values inside a mode, above the
+  file. No variable changes the mode.
+- With answers chosen, a project's `[ask.providers]` list is not used. With
+  either side chosen, no rerank model is used.
+- A file that is empty, invalid, unreadable, a link or inside a repository turns both
+  sides off; `ledgerful config verify` and `ledgerful doctor` say so.
+- `watch`, the daemon, MCP and the web server take a change after a restart.
+
+### A default and a backup
+
+Answers can have a second model, the other kind of the first: local with a cloud
+backup, or cloud with a local backup. Choosing a backup is your permission to
+use it.
+
+Local first, then the cloud:
+
+```bash
+ledgerful config models --answers local --url http://127.0.0.1:9000 --model my-model --backup cloud --backup-provider openrouter
+```
+
+The cloud first, then your own server:
+
+```bash
+ledgerful config models --answers cloud --provider openrouter --backup local --backup-url http://127.0.0.1:9000 --backup-model my-model
+```
+
+The second writes:
+
+```toml
+[answers]
+use = "cloud"
+provider = "openrouter"
+
+[answers.backup]
+use = "local"
+url = "http://127.0.0.1:9000"
+model = "my-model"
+```
+
+- The backup is asked only when the default did not answer: it is not reachable,
+  timed out, broke off its reply or sent one that is not JSON, replied HTTP 408,
+  409, 429 or 5xx, has a missing or refused key, or has no credit (401, 402,
+  403). An error object with one of these codes counts as well when the reply
+  itself is HTTP 200. An answer, however poor or odd, any other error and an
+  address refused by the origin rules do not switch.
+- A line on stderr names the reason and the backup before it is asked, and the
+  `ask` trailer names the model that answered.
+- The backup has its own time limit.
+- `--backend` means that one model and no other. `LEDGERFUL_NO_NETWORK` stops
+  both. Where the cloud is forbidden (`LEDGERFUL_CLOUD_POLICY=forbidden`, as for
+  MCP), only the local part is asked.
+- If both fail, the error gives both reasons, and `ask` shows the retrieved
+  context.
+- `--backup none` removes it. Changing `--answers` removes a backup that no
+  longer fits.
+- Embeddings have no backup: vectors made by two models cannot be compared, and
+  cloud embeddings do not exist.
+- A local backup is not used to draft commit messages.
+- `ledgerful config verify` and `ledgerful doctor` report a cloud part without a
+  key. An older Ledgerful refuses a file with a backup and turns both sides off.
+
+Order for a model value: command line, environment, machine file, project
+config. A new project config names no server.
+
+Without the file, a local model that does not answer, fails or is refused stops
+the request: nothing is sent to a cloud provider. When a cloud provider is
+configured, the error names the two ways to allow it:
+
+```bash
+ledgerful config models --answers cloud --provider openrouter   # this computer
+ledgerful ask --backend open-router "your question"             # one question
+```
+
+It also names the command that keeps the local model first and allows the cloud
+as a backup (see "A default and a backup").
+
+A cloud `--backend` goes straight to the named provider and does not ask the
+local server first. A key in the environment or a config file is not a choice,
+and neither is a project's `[ask.providers]` list: with a local model
+configured, its cloud entries are not used. Without a local model, a configured
+cloud provider answers as before.
+
+One thing comes before any failure: for `ask` without `--backend`, a Gemini key
+is used ahead of a local model unless the project sets `prefer_local = true`.
+Choose `off` or `local` if nothing should go to a cloud provider on its own.
+
 ## Default Init Template
 
 The installers seed a user-level default config template at:
@@ -425,7 +566,7 @@ not follow redirects to another origin.
 
 Set `LEDGERFUL_NO_NETWORK=1` (or `true`, any case) in the process environment
 to turn off all model network access. Ledgerful then makes no DNS lookup,
-connection or request to any model endpoint: no cloud completion fallback
+connection or request to any model endpoint: no cloud completion
 (Ollama Cloud, OpenRouter, Gemini), no direct Gemini call, no embedding,
 rerank or completion request, and no model reachability or `/health` probe.
 This includes endpoints configured as local, such as `http://127.0.0.1:8081`,
