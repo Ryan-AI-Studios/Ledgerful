@@ -1988,28 +1988,31 @@ fn host_config_failed_validation_authorizes_nothing() {
     );
 }
 
-/// R3 (RED): a refused local origin does not abort the cascade; the
-/// approved cloud arm runs and the refused listener sees no connection.
+/// 0747: a refused local origin stops the request; the approved cloud arm
+/// runs only when a person chose it. The refused listener sees no connection.
 #[test]
 #[serial_test::serial(env)]
-fn refused_local_origin_continues_to_approved_cloud_arm() {
+fn refused_local_origin_reaches_cloud_only_by_choice() {
     let _iso = isolate_cloud_env();
     let cloud = ConnProbe::serve_model();
     let _origins = loopback_builtins(&cloud).with_test_resolver("model.test");
     let refused = ConnProbe::serve_model();
     let _key = TempEnv::set("OPENROUTER_API_KEY", DUMMY_OPENROUTER_KEY);
     let config = model_config(&format!("http://model.test:{}", refused.port()));
+    let stopped = run_complete(&config);
+    assert!(stopped.is_err(), "refused local must stop: {stopped:?}");
+    assert_eq!(cloud.accepts(), 0, "cloud contacted: {stopped:?}");
+    let _explicit = crate::local_model::egress::allow_explicit_cloud(
+        crate::config::model::Provider::OpenRouter,
+    );
     let result = run_complete(&config);
     assert_eq!(
         refused.accepts(),
         0,
         "refused local origin contacted: {result:?}"
     );
-    assert!(
-        cloud.accepts() >= 1,
-        "approved fallback not tried: {result:?}"
-    );
-    assert!(result.is_ok(), "approved fallback must succeed: {result:?}");
+    assert!(cloud.accepts() >= 1, "chosen cloud not tried: {result:?}");
+    assert!(result.is_ok(), "chosen cloud must succeed: {result:?}");
 
     // Still stops under the forbidden cloud policy and under LEDGERFUL_NO_NETWORK.
     let before = cloud.accepts();

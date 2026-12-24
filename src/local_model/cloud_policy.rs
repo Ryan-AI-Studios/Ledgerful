@@ -12,7 +12,7 @@
 //! |---|---|
 //! | MCP tool spawn (all tools) | Forbidden unless host opt-in |
 //! | MCP `ask` child | Forbidden (inherits marker) |
-//! | CLI `ask --backend local` | Allowed-with-fallback (document) |
+//! | CLI `ask --backend local` | Local only; a failure never goes to the cloud (0747) |
 //! | CLI `ask --backend gemini` / openrouter / ollama_cloud | Allowed |
 //! | CLI `ask` default (no backend) | unchanged legacy |
 //! | Semantic extract (`--fast`) | Forbidden when env marker set |

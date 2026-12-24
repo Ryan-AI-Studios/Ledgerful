@@ -415,12 +415,24 @@ model = "my-model"
 Order for a model value: command line, environment, machine file, project
 config. A new project config names no server.
 
-Without the file, a local model that fails or cannot be reached is still
-replaced by a configured cloud provider for `ask`; stderr names the provider
-before the request is sent.
-A Gemini key also comes before a local model, unless the project sets
-`prefer_local = true`. Choose `off` or `local` if nothing should go to a cloud
-provider on its own.
+Without the file, a local model that does not answer, fails or is refused stops
+the request: nothing is sent to a cloud provider. When a cloud provider is
+configured, the error names the two ways to allow it:
+
+```bash
+ledgerful config models --answers cloud --provider openrouter   # this computer
+ledgerful ask --backend open-router "your question"             # one question
+```
+
+A cloud `--backend` goes straight to the named provider and does not ask the
+local server first. A key in the environment or a config file is not a choice,
+and neither is a project's `[ask.providers]` list: with a local model
+configured, its cloud entries are not used. Without a local model, a configured
+cloud provider answers as before.
+
+One thing comes before any failure: for `ask` without `--backend`, a Gemini key
+is used ahead of a local model unless the project sets `prefer_local = true`.
+Choose `off` or `local` if nothing should go to a cloud provider on its own.
 
 ## Default Init Template
 
@@ -497,7 +509,7 @@ not follow redirects to another origin.
 
 Set `LEDGERFUL_NO_NETWORK=1` (or `true`, any case) in the process environment
 to turn off all model network access. Ledgerful then makes no DNS lookup,
-connection or request to any model endpoint: no cloud completion fallback
+connection or request to any model endpoint: no cloud completion
 (Ollama Cloud, OpenRouter, Gemini), no direct Gemini call, no embedding,
 rerank or completion request, and no model reachability or `/health` probe.
 This includes endpoints configured as local, such as `http://127.0.0.1:8081`,

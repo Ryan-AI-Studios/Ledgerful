@@ -233,30 +233,43 @@ fn linked_machine_file_is_refused() {
     );
 }
 
-/// Without a machine file the change to a cloud provider stays, and stderr
-/// names the provider.
-#[test]
-fn cloud_fallback_is_named_on_stderr_only() {
+/// `ask` with a failed local model and a configured cloud provider.
+fn ask_with_dead_local(extra: &[&str]) -> (Output, usize) {
     let local = ConnProbe::start();
     let cloud = ConnProbe::serve_model();
     let fx = fixture(&local.url());
     build_lexical_index(&fx);
 
     let out = ledgerful(&fx)
-        .args(["ask", "--", QUESTION])
+        .arg("ask")
+        .args(extra)
+        .args(["--", QUESTION])
         .env("OPENROUTER_BASE_URL", cloud.url())
         .env("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "test-key-not-real")
         .output()
         .expect("spawn ask");
+    let accepts = cloud.accepts();
+    (out, accepts)
+}
+
+/// Without a machine file a failed local model stops there and says how to
+/// allow the cloud.
+#[test]
+fn failed_local_model_sends_nothing_to_the_cloud() {
+    let (out, accepts) = ask_with_dead_local(&[]);
     let all = combined(&out);
-    assert!(cloud.accepts() >= 1, "{all}");
-    let notice = "sending this request to the cloud: OpenRouter fallback";
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains(notice),
-        "{all}"
-    );
-    assert!(
-        !String::from_utf8_lossy(&out.stdout).contains(notice),
-        "{all}"
-    );
+    assert_eq!(accepts, 0, "{all}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for command in [
+        "ledgerful config models --answers cloud --provider openrouter",
+        "ledgerful ask --backend open-router",
+    ] {
+        assert!(stderr.contains(command), "{all}");
+    }
+}
+
+#[test]
+fn cloud_backend_on_the_command_line_reaches_the_cloud() {
+    let (out, accepts) = ask_with_dead_local(&["--backend", "open-router"]);
+    assert!(accepts >= 1, "{}", combined(&out));
 }

@@ -85,6 +85,86 @@ pub fn is_configured(config: &LocalModelConfig) -> bool {
     !config.base_url.is_empty() || config.generation_url.is_some() || has_cloud_fallback(config)
 }
 
+/// The configured local answer server, empty when none.
+pub(crate) fn configured_local_url(config: &LocalModelConfig) -> &str {
+    config.generation_url.as_deref().unwrap_or(&config.base_url)
+}
+
+/// Whether a person chose the cloud: this machine's answers are `cloud`, or the
+/// command line named a cloud `--backend` whose provider is configured. A key
+/// or a project file is not a choice (track 0747).
+fn cloud_chosen(config: &LocalModelConfig) -> bool {
+    if matches!(egress::machine_answers(), Some(AnswersMode::Cloud { .. })) {
+        return true;
+    }
+    !CloudPolicy::from_env().is_forbidden()
+        && egress::explicit_cloud().is_some_and(|provider| {
+            resolve_cloud_arm_with(provider, config, &CredentialResolver::from_process())
+                .is_configured()
+        })
+}
+
+/// The local server this request goes to, empty when it goes to the cloud.
+fn local_url_to_ask(config: &LocalModelConfig) -> &str {
+    if cloud_chosen(config) {
+        ""
+    } else {
+        configured_local_url(config)
+    }
+}
+
+/// Whether a request can reach a cloud provider at all: only without a local
+/// server to ask. A local model that fails is never replaced by the cloud.
+fn cloud_in_reach(config: &LocalModelConfig) -> bool {
+    local_url_to_ask(config).is_empty() && has_cloud_fallback(config)
+}
+
+/// How a person can allow the cloud after the local model failed. `None` when
+/// no cloud provider is usable or the policy forbids it. `gemini_key_in_config`
+/// is for `ask`, which also takes a Gemini key from the config.
+///
+/// The text starts with [`fallback_error::CLOUD_NOT_USED`] and must stay free
+/// of the words that error classification matches on.
+pub(crate) fn allow_cloud_hint(
+    config: &LocalModelConfig,
+    gemini_key_in_config: bool,
+) -> Option<String> {
+    let url = local_url_to_ask(config);
+    if url.is_empty() || CloudPolicy::from_env().is_forbidden() {
+        return None;
+    }
+    let resolver = CredentialResolver::from_process();
+    let (provider, backend) = [
+        (Provider::OllamaCloud, "ollama_cloud", "ollama-cloud"),
+        (Provider::OpenRouter, "openrouter", "open-router"),
+        (Provider::Gemini, "gemini", "gemini"),
+    ]
+    .into_iter()
+    .find(|(provider, _, _)| {
+        (*provider == Provider::Gemini && gemini_key_in_config)
+            || matches!(
+                resolve_cloud_arm_with(*provider, config, &resolver),
+                CloudArm::Ready(_)
+            )
+    })
+    .map(|(_, provider, backend)| (provider, backend))?;
+    Some(format!(
+        "{} for the local model server at {}, which failed: only a person may choose the cloud.\n\
+         Allow it for this computer: ledgerful config models --answers cloud --provider {provider}\n\
+         Allow it for one question: ledgerful ask --backend {backend} \"<question>\"",
+        fallback_error::CLOUD_NOT_USED,
+        egress::shown_origin(url)
+    ))
+}
+
+/// A local failure, with the way to allow the cloud when one is configured.
+fn explain_local_failure(config: &LocalModelConfig, error: String) -> String {
+    match allow_cloud_hint(config, false) {
+        Some(hint) => format!("{error}\n{hint}"),
+        None => error,
+    }
+}
+
 /// Count configured cloud fallback arms (ready or refused by the origin gate;
 /// ignores policy). A refused arm is reported when the cascade reaches it.
 /// Used for hard-deadline sizing (0160 M4).
@@ -103,12 +183,12 @@ pub fn configured_cloud_arm_count(config: &LocalModelConfig) -> u64 {
 /// Outer hard-deadline seconds for [`complete_with_hard_deadline`].
 ///
 /// **Formula (0160 M4):**
-/// - When cloud fallback is **actually available** ([`has_cloud_fallback`] — credentials
+/// - When a cloud provider is in reach (no local server to ask, credentials
 ///   **and** policy allows; not mere credentials under `LEDGERFUL_CLOUD_POLICY=forbidden`):
 ///   `primary_timeout + (configured_cloud_arm_count * cloud_timeout) + HARD_DEADLINE_BUFFER_SECS`
-///   so a full local+cloud cascade can finish under normal budgets and emit a multi-cause
+///   so a full cloud cascade can finish under normal budgets and emit a multi-cause
 ///   report instead of opaque hard-timeout-only mid-cascade.
-/// - No cloud fallback possible (no credentials or Forbidden):
+/// - Otherwise (a local server, no credentials or Forbidden):
 ///   `primary_timeout + HARD_DEADLINE_BUFFER_SECS` (legacy local-only).
 ///
 /// `primary_timeout` / `cloud_timeout` match [`complete`]: `Some(n)` applies to all arms;
@@ -117,7 +197,7 @@ pub fn hard_deadline_secs(config: &LocalModelConfig, timeout_secs: Option<u64>) 
     let primary_timeout = timeout_secs.unwrap_or(config.timeout_secs);
     let cloud_timeout = timeout_secs.unwrap_or(DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS);
     // Must match complete_with_options cloud_ok path (policy-aware), not credentials alone.
-    if has_cloud_fallback(config) {
+    if cloud_in_reach(config) {
         let arms = configured_cloud_arm_count(config);
         primary_timeout
             .saturating_add(arms.saturating_mul(cloud_timeout))
@@ -308,14 +388,8 @@ fn complete_with_options(
     let local_timeout = timeout_secs_override.unwrap_or(config.timeout_secs);
     let cloud_timeout = timeout_secs_override.unwrap_or(DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS);
 
-    // A machine set to cloud answers (or a cloud --backend over its choice)
-    // skips any local URL.
-    let cloud_only = matches!(egress::machine_answers(), Some(AnswersMode::Cloud { .. }));
-    let local_base_url = if cloud_only {
-        ""
-    } else {
-        config.generation_url.as_deref().unwrap_or(&config.base_url)
-    };
+    // A person's cloud choice skips any local URL.
+    let local_base_url = local_url_to_ask(config);
 
     if local_base_url.is_empty() && !cloud_ok {
         if policy.is_forbidden() {
@@ -323,93 +397,20 @@ fn complete_with_options(
                 "no local model configured and cloud fallback denied",
             ));
         }
-        return Err(
-            "Local model server is not configured. Start llama-server, configure Ollama Cloud, OpenRouter, or Gemini fallback."
-                .to_string(),
-        );
+        return Err(NO_MODEL_CONFIGURED.to_string());
     }
 
-    // 0160: retain local failure when cloud cascade runs (multi-cause report).
-    let mut local_error: Option<String> = None;
-
+    // 0747: with a local server to ask, this is the only request. Its failure
+    // never continues to the cloud arms below.
     if !local_base_url.is_empty() {
-        // Local TCP precheck: min(30, effective). Delayed-accept cold routers
-        // survive; connection refused on loopback stays OS-immediate (B2b/D5).
-        let precheck = Duration::from_secs(local_tcp_budget_secs(local_timeout));
-        // 0614: a refused local origin is never contacted, but it does not
-        // abort the cascade: the refusal is reported and approved cloud arms
-        // still run (the offline flag returned above; a forbidden policy or no
-        // cloud arm returns the refusal).
-        let local_target =
-            match egress::authorize(&ModelTarget::model(local_base_url, "Local model server")) {
-                Ok(target) => Some(target),
-                Err(refusal) => {
-                    let text = refusal.to_string();
-                    if !cloud_ok || policy.is_forbidden() {
-                        return Err(text);
-                    }
-                    tracing::debug!(
-                        "Local model server refused by the origin gate; trying cloud fallback"
-                    );
-                    local_error = Some(text);
-                    None
-                }
-            };
-        if let Some(local_target) = local_target {
-            if local_target.probe(precheck) {
-                let endpoint = CompletionEndpoint::local(
-                    "Local model server",
-                    local_base_url,
-                    &config.generation_model,
-                );
-                match complete_with_endpoint(
-                    &endpoint,
-                    local_timeout,
-                    messages,
-                    options,
-                    first_byte_secs,
-                    true, // is_local — explicit param, never label match (D7/L3)
-                ) {
-                    Ok(response) => return Ok(response),
-                    Err(error) if cloud_ok => {
-                        tracing::debug!("Local completion failed ({error}); trying cloud fallback");
-                        local_error = Some(error);
-                    }
-                    Err(error) => {
-                        if policy.is_forbidden() && has_cloud_fallback_credentials(config) {
-                            return Err(cloud_policy_forbidden_error(&format!(
-                                "local completion failed ({error}); cloud fallback denied"
-                            )));
-                        }
-                        return Err(error);
-                    }
-                }
-            } else if !cloud_ok {
-                // A machine set to local, with no cloud key, has nothing denied.
-                if policy.is_forbidden()
-                    && (CloudPolicy::forbidden_cause() != Some(ForbiddenCause::Machine)
-                        || has_cloud_fallback_credentials(config))
-                {
-                    return Err(cloud_policy_forbidden_error(&format!(
-                        "local model at {} unreachable; cloud fallback denied",
-                        egress::shown_origin(local_base_url)
-                    )));
-                }
-                return Err(format!(
-                    "Local model server at {} is unreachable. Start llama-server, OpenRouter, or Gemini.",
-                    egress::shown_origin(local_base_url)
-                ));
-            } else {
-                tracing::debug!(
-                    "Local model server at {} is unreachable; trying cloud fallback",
-                    egress::shown_origin(local_base_url)
-                );
-                local_error = Some(format!(
-                    "Local model server at {} is unreachable",
-                    egress::shown_origin(local_base_url)
-                ));
-            }
-        }
+        return complete_local(
+            config,
+            local_base_url,
+            local_timeout,
+            messages,
+            options,
+            first_byte_secs,
+        );
     }
 
     // Defense in depth: never enter cloud arms under Forbidden.
@@ -439,9 +440,6 @@ fn complete_with_options(
                 cloud_attempts.push((label.to_string(), reason));
             }
             CloudArm::Ready(resolved) => {
-                if local_error.is_some() {
-                    notice_cloud_switch(label);
-                }
                 let endpoint = CompletionEndpoint {
                     label,
                     base_url: &resolved.url,
@@ -468,10 +466,7 @@ fn complete_with_options(
                         // (do not charge later providers for the same unusable pattern).
                         // Transport failures still cascade.
                         if is_cq {
-                            return Err(format_full_report(
-                                local_error.as_deref(),
-                                &cloud_attempts,
-                            ));
+                            return Err(format_full_report(None, &cloud_attempts));
                         }
                     }
                 }
@@ -487,9 +482,6 @@ fn complete_with_options(
             timeout_secs: Some(cloud_timeout),
             ..Default::default()
         };
-        if local_error.is_some() {
-            notice_cloud_switch("Gemini fallback");
-        }
         // Messages already sanitized above — pass through once (no double-mangle).
         match gemini_complete_unsanitized(&default_gemini, &sanitized_messages, options) {
             Ok(text) => {
@@ -508,27 +500,76 @@ fn complete_with_options(
 
     if !cloud_attempts.is_empty() {
         // M2: multi-cause report always contains greppable `Cloud fallback exhausted`.
-        Err(format_full_report(local_error.as_deref(), &cloud_attempts))
+        Err(format_full_report(None, &cloud_attempts))
     } else {
-        Err(format!(
-            "Local model server at {} is unreachable. Start llama-server, configure OpenRouter or Gemini fallback.",
-            egress::shown_origin(local_base_url)
-        ))
+        Err(NO_MODEL_CONFIGURED.to_string())
     }
 }
 
-/// Say on stderr, once per provider and process, that a request meant for the
-/// local model goes to a cloud provider. Not said when the machine chose.
-fn notice_cloud_switch(provider: &'static str) {
-    static SAID: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
-    if egress::machine_answers().is_some() {
-        return;
+const NO_MODEL_CONFIGURED: &str = "Local model server is not configured. Start llama-server, configure Ollama Cloud, OpenRouter, or Gemini fallback.";
+
+/// The request to the local server. Every failure ends here.
+fn complete_local(
+    config: &LocalModelConfig,
+    local_base_url: &str,
+    local_timeout: u64,
+    messages: &[ChatMessage],
+    options: &CompletionOptions,
+    first_byte_secs: Option<u64>,
+) -> Result<CompletionText, String> {
+    let policy = CloudPolicy::from_env();
+    // Local TCP precheck: min(30, effective). Delayed-accept cold routers
+    // survive; connection refused on loopback stays OS-immediate (B2b/D5).
+    let precheck = Duration::from_secs(local_tcp_budget_secs(local_timeout));
+    // 0614: a refused local origin is never contacted.
+    let local_target = egress::authorize(&ModelTarget::model(local_base_url, "Local model server"))
+        .map_err(|refusal| explain_local_failure(config, refusal.to_string()))?;
+
+    if !local_target.probe(precheck) {
+        let unreachable = format!(
+            "Local model server at {} is unreachable",
+            egress::shown_origin(local_base_url)
+        );
+        if has_cloud_fallback(config) {
+            return Err(explain_local_failure(config, unreachable));
+        }
+        // A machine set to local, with no cloud key, has nothing denied.
+        if policy.is_forbidden()
+            && (CloudPolicy::forbidden_cause() != Some(ForbiddenCause::Machine)
+                || has_cloud_fallback_credentials(config))
+        {
+            return Err(cloud_policy_forbidden_error(&format!(
+                "local model at {} unreachable; cloud fallback denied",
+                egress::shown_origin(local_base_url)
+            )));
+        }
+        return Err(format!(
+            "{unreachable}. Start llama-server, OpenRouter, or Gemini."
+        ));
     }
-    let mut said = SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !said.contains(&provider) {
-        said.push(provider);
-        eprintln!("Local model not used; sending this request to the cloud: {provider}.");
-    }
+
+    let endpoint = CompletionEndpoint::local(
+        "Local model server",
+        local_base_url,
+        &config.generation_model,
+    );
+    complete_with_endpoint(
+        &endpoint,
+        local_timeout,
+        messages,
+        options,
+        first_byte_secs,
+        true, // is_local: explicit param, never label match (D7/L3)
+    )
+    .map_err(|error| {
+        if policy.is_forbidden() && has_cloud_fallback_credentials(config) {
+            cloud_policy_forbidden_error(&format!(
+                "local completion failed ({error}); cloud fallback denied"
+            ))
+        } else {
+            explain_local_failure(config, error)
+        }
+    })
 }
 
 /// Why a loopback-only draft was not produced (0614 D3). `Display` is the
@@ -836,16 +877,16 @@ pub fn is_first_byte_timeout_error(err: &str) -> bool {
 /// giving a more specific error.
 ///
 /// **Deadline formula** (see [`hard_deadline_secs`]):
-/// - Cloud credentials present:
+/// - Cloud in reach (no local server to ask):
 ///   `primary + (configured_cloud_arm_count * cloud_timeout) + HARD_DEADLINE_BUFFER_SECS`
-/// - No cloud credentials: `primary + HARD_DEADLINE_BUFFER_SECS`
+/// - Otherwise: `primary + HARD_DEADLINE_BUFFER_SECS`
 ///
-/// Sizing lets a normal local+cloud cascade finish and return a multi-cause
+/// Sizing lets a normal cloud cascade finish and return a multi-cause
 /// report instead of discarding in-flight work as opaque hard-timeout-only.
 ///
 /// `timeout_secs` semantics match [`complete`]: `Some(n)` is an explicit
 /// budget for all arms; `None` uses config for Local and
-/// [`DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS`] for cloud fallback (M2).
+/// [`DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS`] for cloud arms (M2).
 ///
 /// Known limitation: if ureq hangs at the DNS resolution level, the spawned
 /// thread cannot be forcefully killed in Rust. The thread leaks until the
@@ -862,7 +903,7 @@ pub fn complete_with_hard_deadline(
     let deadline_secs = hard_deadline_secs(config, timeout_secs);
     let deadline = Duration::from_secs(deadline_secs);
     // Policy-aware: Forbidden + credentials must not claim an unfinished cascade.
-    let cloud_possible = has_cloud_fallback(config);
+    let cloud_possible = cloud_in_reach(config);
 
     let (tx, rx) = std::sync::mpsc::channel();
     let config_clone = config.clone();
@@ -886,24 +927,17 @@ pub fn complete_with_hard_deadline(
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             if cloud_possible {
                 // M4: multi-cause-aware hard-timeout — never sole opaque hard-timeout
-                // when a cascade was possible. Word local attempt only when local
-                // was configured (M1: cloud-only must not claim a local try).
-                let local_configured =
-                    !config.base_url.is_empty() || config.generation_url.is_some();
-                let cascade_clause = if local_configured {
-                    "local attempt + cloud cascade unfinished"
-                } else {
-                    "cloud cascade unfinished (no local attempt configured)"
-                };
+                // when a cascade was possible. No local attempt is part of it.
                 Err(format!(
                     "Hard timeout: request did not complete within {deadline_secs}s \
-({cascade_clause}; primary budget {primary_timeout}s). \
-Raise `--timeout` / `local_model.timeout_secs`, warm the model, or disable cloud fallback \
-(clear ollama_cloud_* / OPENROUTER_API_KEY / GEMINI_API_KEY; or LEDGERFUL_CLOUD_POLICY=forbidden)."
+(cloud cascade unfinished; primary budget {primary_timeout}s). \
+Raise `--timeout`, or disable cloud answers \
+(`ledgerful config models`, or LEDGERFUL_CLOUD_POLICY=forbidden)."
                 ))
             } else {
-                Err(format!(
-                    "Hard timeout: request did not complete within {primary_timeout}s"
+                Err(explain_local_failure(
+                    config,
+                    format!("Hard timeout: request did not complete within {primary_timeout}s"),
                 ))
             }
         }

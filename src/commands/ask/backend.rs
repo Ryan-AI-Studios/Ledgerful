@@ -216,6 +216,37 @@ pub fn resolve_provider_entries(
         }
     }
 
+    // 0747: with a local model, the list is not a person's choice of the cloud
+    // (a repository can carry it). Only the machine setting or a cloud
+    // --backend is, and then only the named provider is used.
+    let has_local = !crate::local_model::client::configured_local_url(&config.local_model)
+        .is_empty()
+        || entries.iter().any(|e| {
+            e.backend == Provider::Local && e.base_url.as_deref().is_some_and(|u| !u.is_empty())
+        });
+    let machine_cloud = matches!(
+        crate::local_model::egress::machine_answers(),
+        Some(AnswersMode::Cloud { .. })
+    );
+    if has_local && !machine_cloud {
+        let named = match explicit {
+            Some(Backend::Gemini) => Provider::Gemini,
+            Some(Backend::OllamaCloud) => Provider::OllamaCloud,
+            Some(Backend::OpenRouter) => Provider::OpenRouter,
+            Some(Backend::Local) | None => Provider::Local,
+        };
+        entries.retain(|e| e.backend == named);
+        if entries.is_empty() {
+            entries.push(ProviderEntry {
+                backend: Provider::Local,
+                model: Some(config.local_model.generation_model.clone()),
+                timeout_secs: Some(config.local_model.timeout_secs),
+                api_key_env: None,
+                base_url: None, // 0614: rendering keeps the effective local endpoint
+            });
+        }
+    }
+
     // 0073: under CloudPolicy::Forbidden the resolved list is pure Local-only
     // (truncate priority cloud tail + ignore LEDGERFUL_ASK_PROVIDER_* cloud slots).
     if crate::local_model::CloudPolicy::from_env().is_forbidden() {
@@ -707,6 +738,40 @@ mod tests {
             resolve_provider_entries(&config_gemini_only, Some(Backend::Local)).unwrap();
         assert_eq!(local_entries[0].backend, Provider::Local);
         assert_eq!(local_entries[0].timeout_secs, Some(300));
+    }
+
+    /// 0747: with a local model, a project's list does not send to the cloud.
+    #[test]
+    #[serial_test::serial(env)]
+    fn resolve_provider_entries_local_model_drops_listed_cloud_providers() {
+        use crate::config::model::{Provider, ProviderEntry};
+
+        clear_provider_env();
+        let entry = |backend| ProviderEntry {
+            backend,
+            model: None,
+            timeout_secs: None,
+            api_key_env: None,
+            base_url: None,
+        };
+        let mut config = Config::default();
+        config.ask.providers.priority = vec![
+            entry(Provider::Gemini),
+            entry(Provider::Local),
+            entry(Provider::OpenRouter),
+        ];
+        let listed = |config: &Config, explicit| {
+            resolve_provider_priority(config, explicit).expect("entries")
+        };
+
+        assert_eq!(listed(&config, None).len(), 3, "no local model: unchanged");
+
+        config.local_model.base_url = "http://127.0.0.1:9000".to_string();
+        assert_eq!(listed(&config, None), vec![Provider::Local]);
+        assert_eq!(
+            listed(&config, Some(Backend::OpenRouter)),
+            vec![Provider::OpenRouter]
+        );
     }
 
     #[test]

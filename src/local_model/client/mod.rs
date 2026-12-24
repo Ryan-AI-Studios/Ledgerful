@@ -10,7 +10,6 @@ mod types;
 mod util;
 
 pub use cloud::has_ollama_cloud_fallback;
-pub(crate) use complete::ping_completions_detailed;
 pub use complete::{
     CompletionText, DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS, DraftSkip, HARD_DEADLINE_BUFFER_SECS,
     LOCAL_TCP_PRECHECK_CAP_SECS, LoopbackTarget, complete, complete_loopback_only,
@@ -19,6 +18,8 @@ pub use complete::{
     is_first_byte_timeout_error, is_length_stop, loopback_draft_preflight, openrouter_default_base,
     ping_completions, verified_loopback_target,
 };
+pub(crate) use complete::{allow_cloud_hint, configured_local_url, ping_completions_detailed};
+pub(crate) use fallback_error::failure_text;
 pub use fallback_error::{
     compact_completion_error, format_compact_report, format_full_report,
     is_multi_cause_fallback_error, local_cause_is_timeout, sanitize_cause,

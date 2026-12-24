@@ -79,7 +79,8 @@ stale_threshold_days = 3
 # Cold on-demand model loads often need well more than 15s; set lower for
 # snappy fail, or raise --timeout per request.
 # timeout_secs = 300
-# Optional fallback for Ollama Cloud completions.
+# Optional Ollama Cloud completions. They never replace a local model that
+# fails: choose the cloud with `ledgerful config models` or `ask --backend`.
 # Prefer OLLAMA_CLOUD_* environment variables or local .env for secrets.
 # Native:   ollama_cloud_url = "https://ollama.com/api"  (POST /api/chat)
 # OpenAI:   ollama_cloud_url = "https://ollama.com"      (POST /v1/chat/completions)

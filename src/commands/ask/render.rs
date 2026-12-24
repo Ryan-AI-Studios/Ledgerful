@@ -376,12 +376,11 @@ fn run_gemini_synthesis_with(
 /// context directly. Returns `Ok(())` so `ask` never hard-fails on a
 /// transport-level local-model outage.
 ///
+/// Nothing goes to the cloud from here unless the person answers yes (0747).
 /// The interactive Gemini prompt only fires when a Gemini key is configured
-/// directly in `config.toml` (`config.gemini.api_key`). The env-key path
-/// (`GEMINI_API_KEY`) is already attempted inside `complete()`'s cloud fallback
-/// chain, so re-prompting for it would just retry a known failure. The prompt
-/// is also gated on `util::term::is_interactive()` so it never blocks in
-/// non-interactive/CI sessions.
+/// directly in `config.toml` (`config.gemini.api_key`), and is gated on
+/// `util::term::is_interactive()` so it never blocks in non-interactive/CI
+/// sessions.
 pub(crate) fn degrade_to_context(
     config: &Config,
     relevant_chunks: &[pruner::RankedChunk],
@@ -399,6 +398,12 @@ pub(crate) fn degrade_to_context(
         degrade_warning(base_url, err).if_supports_color(Stream::Stderr, |s| s.yellow())
     );
     tracing::warn!("Local completion degraded to context render: {err}");
+    if let Some(hint) = crate::local_model::client::allow_cloud_hint(
+        &config.local_model,
+        config.gemini.api_key.is_some(),
+    ) {
+        eprintln!("{hint}");
+    }
 
     if should_prompt_for_cloud(config, crate::util::term::is_interactive()) {
         use inquire::Confirm;
@@ -407,7 +412,7 @@ pub(crate) fn degrade_to_context(
         } else {
             "Local model unavailable. Try with Gemini instead? (Requires GEMINI_API_KEY)"
         };
-        if let Ok(true) = Confirm::new(prompt).with_default(true).prompt() {
+        if let Ok(true) = Confirm::new(prompt).with_default(false).prompt() {
             return gemini_synthesis();
         }
     }
@@ -519,7 +524,7 @@ pub(crate) fn degrade_warning(base_url: &str, err: &str) -> String {
 
 /// True when `err` indicates a hard deadline / read timeout (not TCP refused).
 pub(crate) fn is_timeout_error(err: &str) -> bool {
-    let lower = err.to_lowercase();
+    let lower = crate::local_model::client::failure_text(err).to_lowercase();
     // Prefer specific timeout markers over generic "unreachable".
     if lower.contains("unreachable") && !lower.contains("timed out") && !lower.contains("timeout") {
         return false;
@@ -576,7 +581,7 @@ pub(crate) fn is_degradable_error(err: &str) -> bool {
     if err.contains(crate::local_model::CLOUD_POLICY_FORBIDDEN_CODE) {
         return false;
     }
-    let lower = err.to_lowercase();
+    let lower = crate::local_model::client::failure_text(err).to_lowercase();
 
     // Content-quality (0159 tokens / 0160 primary) — never degradable, even when
     // the same multi-cause string also mentions unreachable/timeout.
@@ -628,6 +633,15 @@ pub(crate) fn is_degradable_error(err: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::model::Config;
+
+    /// 0747: the explanation after a local failure does not change its class.
+    #[test]
+    fn cloud_explanation_does_not_change_classification() {
+        let explained = "Local model server returned 500: boom\nNothing was sent to a cloud provider \
+             for the local model server at http://127.0.0.1:50312, which failed.";
+        assert!(!is_degradable_error(explained));
+        assert!(!is_timeout_error(explained));
+    }
 
     #[test]
     fn degradable_error_classification_transport() {

@@ -241,6 +241,13 @@ pub(crate) fn allow_explicit_cloud(provider: Provider) -> ExplicitCloud {
     ExplicitCloud(current.replace(provider))
 }
 
+/// The cloud provider the command line named, if any.
+pub(crate) fn explicit_cloud() -> Option<Provider> {
+    *EXPLICIT_CLOUD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// What this machine allows for answers, `None` without a machine choice.
 /// An explicit cloud backend replaces the choice; without one it changes
 /// nothing.

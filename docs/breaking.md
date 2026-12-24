@@ -24,7 +24,24 @@ A value in `.ledgerful/config.toml` used to win over `LEDGERFUL_LOCAL_MODEL_URL`
 
 `init` no longer writes model server addresses, so a new project has none until you choose one. The two addresses that earlier templates wrote still work, but count as not chosen: a machine choice and `LEDGERFUL_LOCAL_MODEL_URL` win over them.
 
-`ledgerful config models` writes `machine.toml` in the user config directory. It stands above project values, for existing projects too; without the file nothing changes, except that a change from a local model to a cloud provider is now named on stderr. See [installation](installation.md#models-on-this-machine). With a choice made, `local_model.base_url` is empty in the effective config and the address is in `generation_url` or `embedding_url`. An unusable or empty file turns both sides off, and a choice on either side means that no rerank model is used. A library caller that matches on `ForbiddenCause` or `RowOrigin` has a new `Machine` variant to handle.
+`ledgerful config models` writes `machine.toml` in the user config directory. It stands above project values, for existing projects too. See [installation](installation.md#models-on-this-machine). With a choice made, `local_model.base_url` is empty in the effective config and the address is in `generation_url` or `embedding_url`. An unusable or empty file turns both sides off, and a choice on either side means that no rerank model is used. A library caller that matches on `ForbiddenCause` or `RowOrigin` has a new `Machine` variant to handle.
+
+### A failed local model no longer goes to the cloud (0747)
+
+Before, when a local model was configured and did not answer, failed or was refused, Ledgerful sent the request to a configured cloud provider. Now it stops, says what failed and sends nothing. `ask` still shows the retrieved context where it did without a cloud provider, and exit codes are those of a failed local model. If you rely on the switch, choose the cloud once for the computer, with your provider (`openrouter`, `ollama_cloud` or `gemini`):
+
+```bash
+ledgerful config models --answers cloud --provider openrouter
+```
+
+For one question, name it instead: `ledgerful ask --backend open-router "..."` (or `ollama-cloud`, `gemini`).
+
+Also changed:
+
+- A cloud `--backend` goes to the named provider at once. Before, a local server that answered was used for `ollama-cloud` and `open-router`.
+- With a local model configured, the cloud entries of an `[ask.providers]` list are not used unless `--backend` names one, and then only that one. A repository can carry this list, so it is not your choice.
+- The interactive "Try with Gemini instead?" question now defaults to no.
+- Without a local model, configured cloud providers work as before.
 
 ### Exported documents that no longer exist (0738)
 
