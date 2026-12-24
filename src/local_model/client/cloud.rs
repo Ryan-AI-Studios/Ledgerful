@@ -76,12 +76,9 @@ pub(crate) fn resolve_cloud_arm_with(
             }
             model
         }
-        // Without a machine choice, a cloud --backend that stands in for a
-        // local server reaches the named provider only (0747).
+        // A cloud --backend reaches the named provider only (0747).
         _ => {
-            if egress::explicit_cloud().is_some_and(|named| named != provider)
-                && !super::complete::configured_local_url(config).is_empty()
-            {
+            if egress::explicit_cloud().is_some_and(|named| named != provider) {
                 return CloudArm::Absent;
             }
             None

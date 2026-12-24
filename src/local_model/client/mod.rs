@@ -22,7 +22,10 @@ pub use complete::{
     is_first_byte_timeout_error, is_length_stop, loopback_draft_preflight, openrouter_default_base,
     ping_completions, verified_loopback_target,
 };
-pub(crate) use complete::{allow_cloud_hint, configured_local_url, ping_completions_detailed};
+pub(crate) use complete::{
+    allow_cloud_hint, chosen_cloud, configured_local_url, named_cloud_without_key,
+    ping_completions_detailed,
+};
 pub(crate) use fallback_error::failure_text;
 pub use fallback_error::{
     compact_completion_error, format_compact_report, format_full_report,

@@ -271,7 +271,10 @@ fn failed_local_model_sends_nothing_to_the_cloud() {
 #[test]
 fn cloud_backend_on_the_command_line_reaches_the_cloud() {
     let (out, accepts) = ask_with_dead_local(&["--backend", "open-router"]);
-    assert!(accepts >= 1, "{}", combined(&out));
+    let all = combined(&out);
+    assert!(accepts >= 1, "{all}");
+    assert!(all.contains("provider=openrouter"), "{all}");
+    assert!(!all.contains("Local Model Response"), "{all}");
 }
 
 /// 0751: one command sets, shows and removes the backup.

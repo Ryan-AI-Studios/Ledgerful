@@ -569,6 +569,21 @@ fn validate_backend_configured(
                         )
                     ));
                 }
+                // The entry of a provider list can bring its own address and key.
+                let named = match backend {
+                    Some(Backend::OllamaCloud) => Some(Provider::OllamaCloud),
+                    Some(Backend::OpenRouter) => Some(Provider::OpenRouter),
+                    _ => None,
+                };
+                let listed = &config.ask.providers.priority;
+                if named.is_some_and(|named| listed.iter().any(|e| e.backend == named)) {
+                    return Ok(());
+                }
+                if let Some(missing) =
+                    crate::local_model::client::named_cloud_without_key(&config.local_model)
+                {
+                    return Err(miette::miette!("{missing}"));
+                }
                 if let Some(Backend::Gemini) = backend {
                     return Err(miette::miette!(
                         "Gemini API key missing and no local model is configured. Please configure either Gemini or a local model (Ollama/llama.cpp)."
@@ -581,6 +596,15 @@ fn validate_backend_configured(
             }
 
             if let Some(Backend::Gemini) = backend {
+                // Another provider must not answer in Gemini's place.
+                if config.ask.providers.priority.is_empty()
+                    && crate::local_model::client::configured_local_url(&config.local_model)
+                        .is_empty()
+                {
+                    return Err(miette::miette!(
+                        "Gemini API key missing and no local model is configured. Set GEMINI_API_KEY, or name another --backend."
+                    ));
+                }
                 eprintln!(
                     "{}",
                     "Gemini API key missing — falling back to local model."
