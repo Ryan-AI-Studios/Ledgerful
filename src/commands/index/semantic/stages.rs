@@ -1,15 +1,16 @@
-use crate::config::model::Config;
 use crate::semantic::SemanticDiscovery;
+use crate::semantic::chunker::AstChunk;
 use crate::semantic::concurrency::EmbedSemaphore;
 use indicatif::ProgressBar;
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{info, warn};
 
 use super::progress::{
-    NonTtyPhaseProgress, emit_semantic_progress, hide_semantic_progress_bars, semantic_bar_style,
+    NonTtyPhaseProgress, embedding_done_progress_line, emit_semantic_progress,
+    hide_semantic_progress_bars, semantic_bar_style,
 };
 
 pub(crate) type ParsedSemanticFile = (PathBuf, String, Vec<crate::semantic::chunker::AstChunk>);
@@ -113,22 +114,101 @@ pub(crate) fn parse_semantic_files(
     parsed_files_res
 }
 
-pub(crate) fn embed_semantic_chunks(
+/// A portion is closed at the first file that brings it to this many snippets.
+/// An interruption loses at most one portion of embedding work (about 70 s at
+/// 7 snippets a second); at the end of each portion some requests run alone.
+pub(crate) const SEMANTIC_PORTION_CHUNKS: usize = 512;
+
+/// A parsed file that is ready to be embedded.
+pub(crate) struct SemanticFile {
+    pub(crate) key: String,
+    pub(crate) hash: String,
+    pub(crate) chunks: Vec<AstChunk>,
+}
+
+/// Whole files that are embedded and then saved in one transaction.
+#[derive(Default)]
+pub(crate) struct SemanticPortion {
+    /// `(path key, content hash)`
+    pub(crate) files: Vec<(String, String)>,
+    pub(crate) chunks: Vec<AstChunk>,
+}
+
+/// Cut `files` into portions of at least `target` snippets. A file is never
+/// split, so a larger file makes a larger portion.
+pub(crate) fn semantic_portions(files: Vec<SemanticFile>, target: usize) -> Vec<SemanticPortion> {
+    let mut portions = Vec::new();
+    let mut portion = SemanticPortion::default();
+    for file in files {
+        portion.files.push((file.key, file.hash));
+        portion.chunks.extend(file.chunks);
+        if portion.chunks.len() >= target {
+            portions.push(std::mem::take(&mut portion));
+        }
+    }
+    if !portion.files.is_empty() {
+        portions.push(portion);
+    }
+    portions
+}
+
+/// What the embedding of all portions shares.
+struct EmbedRun<'a, 'db> {
+    pool: &'a rayon::ThreadPool,
+    semantic: &'a SemanticDiscovery<'db>,
+    semaphore: Arc<EmbedSemaphore>,
+    bar: ProgressBar,
+    counter: Arc<AtomicUsize>,
+}
+
+impl EmbedRun<'_, '_> {
+    fn embed(&self, chunks: &[AstChunk]) -> Result<Vec<Vec<f32>>, SemanticEmbedError> {
+        let chunk_batches = semantic_embedding_batches(chunks, SEMANTIC_EMBEDDING_BATCH_SIZE);
+        // The rayon closure must not capture `self`: it holds the store.
+        let embedder = &self.semantic.embedder;
+        let (semaphore, bar, counter) = (&self.semaphore, &self.bar, &self.counter);
+        let batches: Result<Vec<Vec<Vec<f32>>>, SemanticEmbedError> = self.pool.install(|| {
+            chunk_batches
+                .into_par_iter()
+                .map(|batch| {
+                    let _permit = semaphore.acquire();
+                    let texts: Vec<String> = batch.iter().map(|c| c.to_embedding_text()).collect();
+                    let text_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
+                    let embedder_res = embedder
+                        .embed_batch(&text_refs)
+                        .map_err(|e| SemanticEmbedError::Batch(e.to_string()));
+                    let n = batch.len();
+                    bar.inc(n as u64);
+                    counter.fetch_add(n, Ordering::Relaxed);
+                    embedder_res
+                })
+                .collect()
+        });
+        Ok(batches?.into_iter().flatten().collect())
+    }
+}
+
+/// Embed and save portion by portion. Returns whether the vector index was built
+/// again. On an error the portions saved before it stay, and the message says so.
+pub(crate) fn embed_and_save_portions(
     pool: &rayon::ThreadPool,
     semantic: &SemanticDiscovery,
     embed_semaphore: Arc<EmbedSemaphore>,
-    flat_chunks: &[crate::semantic::chunker::AstChunk],
+    portions: Vec<SemanticPortion>,
     json: bool,
-) -> Result<Vec<Vec<Vec<f32>>>, SemanticEmbedError> {
-    let chunks_to_embed = flat_chunks.len();
-    emit_semantic_progress(
-        json,
-        &format!("Semantic index: embedding 0/{chunks_to_embed} chunks…"),
-    );
+) -> miette::Result<bool> {
+    let total_files: usize = portions.iter().map(|p| p.files.len()).sum();
+    let chunks_to_embed: usize = portions.iter().map(|p| p.chunks.len()).sum();
+    if chunks_to_embed > 0 {
+        emit_semantic_progress(
+            json,
+            &format!("Semantic index: embedding 0/{chunks_to_embed} chunks…"),
+        );
+    }
 
     let hide_bars = hide_semantic_progress_bars(json, crate::util::term::is_interactive());
-    let pb_embed = ProgressBar::new(flat_chunks.len() as u64);
-    if hide_bars {
+    let pb_embed = ProgressBar::new(chunks_to_embed as u64);
+    if hide_bars || chunks_to_embed == 0 {
         pb_embed.set_draw_target(indicatif::ProgressDrawTarget::hidden());
     }
     pb_embed.set_style(
@@ -137,84 +217,77 @@ pub(crate) fn embed_semantic_chunks(
         )
         .progress_chars("█▓░"),
     );
-    if !hide_bars {
+    if !hide_bars && chunks_to_embed > 0 {
         pb_embed.enable_steady_tick(std::time::Duration::from_millis(80));
     }
-
-    let chunk_batches: Vec<Vec<crate::semantic::chunker::AstChunk>> =
-        semantic_embedding_batches(flat_chunks, SEMANTIC_EMBEDDING_BATCH_SIZE);
-
-    let pb_embed_ref = pb_embed.clone();
-    let embed_sem_ref = embed_semaphore.clone();
     let embed_progress = NonTtyPhaseProgress::start("embedding", chunks_to_embed, "chunks", json);
-    let embed_counter = Arc::clone(&embed_progress.counter);
+    let run = EmbedRun {
+        pool,
+        semantic,
+        semaphore: embed_semaphore,
+        bar: pb_embed.clone(),
+        counter: Arc::clone(&embed_progress.counter),
+    };
 
-    let embedding_results: Result<Vec<Vec<Vec<f32>>>, SemanticEmbedError> = pool.install(|| {
-        chunk_batches
-            .into_par_iter()
-            .map(|batch| {
-                let _permit = embed_sem_ref.acquire();
-                let texts: Vec<String> = batch.iter().map(|c| c.to_embedding_text()).collect();
-                let text_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-                let embedder_res = semantic
-                    .embedder
-                    .embed_batch(&text_refs)
-                    .map_err(|e| SemanticEmbedError::Batch(e.to_string()));
-                let n = batch.len();
-                pb_embed_ref.inc(n as u64);
-                embed_counter.fetch_add(n, Ordering::Relaxed);
-                embedder_res
-            })
-            .collect()
-    });
-
-    embed_progress.finish();
-    pb_embed.finish_and_clear();
-    embedding_results
-}
-
-pub(crate) fn persist_semantic_chunks(
-    semantic: &SemanticDiscovery,
-    config: &Config,
-    successful_files: &[(String, String)],
-    flat_chunks: Vec<crate::semantic::chunker::AstChunk>,
-    all_embeddings: Vec<Vec<f32>>,
-    json: bool,
-) -> miette::Result<bool> {
-    if !successful_files.is_empty() {
-        info!("Pruning stale semantic database rows...");
-        for (path_key, _) in successful_files {
-            if let Err(e) = semantic.remove_file_snippets(path_key) {
-                warn!("Failed to prune stale snippets for {path_key}: {e}");
+    // A large run builds the index once at the end. It is dropped only when
+    // there is something to write, and every later open builds a missing one.
+    let mut rebuild = semantic.rebuilds_index_for(chunks_to_embed);
+    let mut dropped = false;
+    let mut saved_files = 0;
+    let mut failure = None;
+    for portion in portions {
+        let embeddings = match run.embed(&portion.chunks) {
+            Ok(embeddings) => embeddings,
+            Err(e) => {
+                failure = Some(format!("Embedding generation failed: {e}"));
+                break;
+            }
+        };
+        if rebuild && !dropped {
+            semantic.drop_vector_index();
+            dropped = true;
+        }
+        match semantic.replace_files(&portion.files, portion.chunks, embeddings) {
+            Ok(healed) => {
+                if healed {
+                    rebuild = semantic.rebuilds_index_for(usize::MAX);
+                    dropped = rebuild;
+                }
+                saved_files += portion.files.len();
+            }
+            Err(e) => {
+                failure = Some(format!("Saving the embeddings failed: {e}"));
+                break;
             }
         }
     }
+    embed_progress.finish();
+    pb_embed.finish_and_clear();
 
-    let mut hnsw_rebuilt = false;
-    if !flat_chunks.is_empty() {
-        let threshold = config.semantic.hnsw_rebuild_threshold();
-        let skip_hnsw = config.local_model.disable_hnsw;
-        let will_rebuild = !skip_hnsw && flat_chunks.len() >= threshold;
-        // C7: announce total store size (after prune + new), not batch-only.
-        let count_after_prune = semantic.get_vector_count().unwrap_or(0);
-        let total_after = count_after_prune.saturating_add(flat_chunks.len());
-        if will_rebuild {
-            emit_semantic_progress(
-                json,
-                &format!(
-                    "Semantic index: rebuilding HNSW (~{total_after} total snippets; batch {} new)…",
-                    flat_chunks.len()
-                ),
-            );
-            hnsw_rebuilt = true;
-        } else {
-            emit_semantic_progress(
-                json,
-                &format!("Semantic index: ingesting {} snippets…", flat_chunks.len()),
-            );
+    if let Some(failure) = failure {
+        // Soft C: never emit "embedding done" on failure.
+        if dropped && let Err(e) = semantic.build_vector_index() {
+            warn!("Failed to build the vector index again; the next run does it: {e}");
         }
+        return Err(miette::miette!(
+            "{failure}\n{saved_files} of {total_files} files are saved. Run the same command again to continue."
+        ));
+    }
 
-        let hide_bars = hide_semantic_progress_bars(json, crate::util::term::is_interactive());
+    if chunks_to_embed == 0 {
+        return Ok(false);
+    }
+    if let Some(line) = embedding_done_progress_line(chunks_to_embed, true) {
+        emit_semantic_progress(json, &line);
+    }
+    if rebuild {
+        let total = semantic.get_vector_count().unwrap_or(0);
+        emit_semantic_progress(
+            json,
+            &format!(
+                "Semantic index: rebuilding HNSW (~{total} total snippets; batch {chunks_to_embed} new)…"
+            ),
+        );
         let spinner = ProgressBar::new_spinner();
         if hide_bars {
             spinner.set_draw_target(indicatif::ProgressDrawTarget::hidden());
@@ -228,19 +301,13 @@ pub(crate) fn persist_semantic_chunks(
         if !hide_bars {
             spinner.enable_steady_tick(std::time::Duration::from_millis(100));
         }
-
-        info!(
-            "Ingesting {} snippets into vector store...",
-            flat_chunks.len()
-        );
-        let chunk_count = flat_chunks.len();
-        semantic.index_chunks_batched(flat_chunks, all_embeddings)?;
+        info!("Building the vector index over {total} snippets...");
+        semantic.build_vector_index()?;
         spinner.finish_and_clear();
-        emit_semantic_progress(
-            json,
-            &format!("Semantic index: ingest done ({chunk_count} snippets)…"),
-        );
     }
-
-    Ok(hnsw_rebuilt)
+    emit_semantic_progress(
+        json,
+        &format!("Semantic index: ingest done ({chunks_to_embed} snippets)…"),
+    );
+    Ok(rebuild)
 }

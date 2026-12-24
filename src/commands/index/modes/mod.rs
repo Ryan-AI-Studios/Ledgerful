@@ -74,6 +74,12 @@ pub fn execute_index(args: IndexArgs) -> Result<()> {
         Vec::new()
     };
 
+    // A `.ledgerful` without `state/` (a copied config, a cleaned folder) is
+    // completed here; SQLite cannot create the folder of its file.
+    if layout.state_dir.exists() {
+        layout.ensure_state_tree()?;
+    }
+
     let db_path = layout.state_subdir().join("ledger.db");
     let storage = StorageManager::init_with_layout(&layout)?;
     let repo_path = layout.root.clone();

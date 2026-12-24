@@ -44,6 +44,42 @@ fn semantic_embedding_batches_preserve_order() {
     );
 }
 
+/// 0758: portions hold whole files, also a file larger than a portion.
+#[test]
+fn semantic_portions_never_split_a_file() {
+    let file = |key: &str, count: usize| SemanticFile {
+        key: key.to_string(),
+        hash: format!("hash-{key}"),
+        chunks: (0..count).map(|i| chunk(&format!("{key}_{i}"))).collect(),
+    };
+    let portions = semantic_portions(
+        vec![
+            file("a", 3),
+            file("big", 9),
+            file("none", 0),
+            file("b", 4),
+            file("c", 1),
+        ],
+        4,
+    );
+    let shape: Vec<(Vec<&str>, usize)> = portions
+        .iter()
+        .map(|p| {
+            let keys = p.files.iter().map(|(key, _)| key.as_str()).collect();
+            (keys, p.chunks.len())
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (vec!["a", "big"], 12),
+            (vec!["none", "b"], 4),
+            (vec!["c"], 1),
+        ]
+    );
+    assert!(semantic_portions(Vec::new(), 4).is_empty());
+}
+
 // ── 0167 non-TTY progress step (0161-A) ─────────────────────────────────
 // Poller only starts when total > 1 (caller gate in NonTtyPhaseProgress::start).
 
