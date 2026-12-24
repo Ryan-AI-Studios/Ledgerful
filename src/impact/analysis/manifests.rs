@@ -6,6 +6,7 @@ use crate::impact::packet::{
     DependencyChange, DependencyEdit, DependencyKind, ImpactPacket, ManifestDifference, RiskImpact,
 };
 use crate::policy::rules::Rules;
+use crate::util::text::truncate_chars;
 use miette::Result;
 use std::path::Path;
 
@@ -14,6 +15,8 @@ const DEPENDENCY_WEIGHT: f64 = 15.0;
 const MAX_WEIGHT: u32 = 30;
 /// Of dependencies, and as many of new or deleted manifests.
 const MAX_REASONS: usize = 10;
+/// The longest part of a name that a reason shows.
+const MAX_NAME: usize = 200;
 
 pub struct ManifestImpactProvider;
 
@@ -104,7 +107,7 @@ fn reason(change: &DependencyChange) -> String {
         DependencyKind::Build => "Build dependency",
         DependencyKind::Development => "Development dependency",
     };
-    let name = &change.name;
+    let name = truncate_chars(&change.name, MAX_NAME);
     match &change.edit {
         DependencyEdit::Added { requirement } => format!("{label} added: {name} {requirement}"),
         DependencyEdit::Changed { old, new } => format!("{label} changed: {name} {old} → {new}"),

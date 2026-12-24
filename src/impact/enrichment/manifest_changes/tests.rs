@@ -332,32 +332,61 @@ fn url_credentials_are_not_shown() {
 #[test]
 fn odd_urls_show_no_secret() {
     for (written, seen) in [
-        ("https://u:pa/ss@example.com/a", "https://example.com/a"),
-        ("https://u:pa#ss@example.com/a", "https://example.com/a"),
-        ("https://u:pa?ss@example.com/a", "https://example.com/a"),
+        ("https://u:p@example.com/a", "https://example.com/a"),
+        ("https://u:pa/ss@example.com/a", "https://..@example.com/a"),
+        ("https://u:pa#ss@example.com/a", "https://..@example.com/a"),
+        ("https://u:pa?ss@example.com/a", "https://..@example.com/a"),
+        ("https://u:12/ss@example.com/a", "https://..@example.com/a"),
+        ("https://u:/ss@example.com/a", "https://..@example.com/a"),
+        ("https://u:p@ss/w@example.com/a", "https://..@example.com/a"),
+        ("https://u:p/@example.com/a", "https://..@example.com/a"),
         (
             "git+https://example.com/a#token=x",
             "git+https://example.com/a#redacted",
         ),
+        (
+            "git+https://example.com/a#main&t=x",
+            "git+https://example.com/a#redacted",
+        ),
+        ("me/a#token=x", "me/a#redacted"),
         // These are ordinary and stay.
         (
             "git+https://example.com/a#semver:>=1.2",
             "git+https://example.com/a#semver:>=1.2",
         ),
         (
+            "https://example.com/a.git#commit=ab12",
+            "https://example.com/a.git#commit=ab12",
+        ),
+        (
             "git+ssh://git@example.com:me/a.git#v1",
             "git+ssh://example.com:me/a.git#v1",
         ),
         (
-            "https://example.com:8080/@me/a.tgz",
-            "https://example.com:8080/@me/a.tgz",
+            "git+ssh://git@example.com/a#pkg@1.0",
+            "git+ssh://example.com/a#pkg@1.0",
+        ),
+        (
+            "https://example.com/@me/a@1.2.tgz",
+            "https://example.com/@me/a@1.2.tgz",
         ),
         ("npm:@me/a@^1", "npm:@me/a@^1"),
+        (">=1.2 <2", ">=1.2 <2"),
         ("me/a#main", "me/a#main"),
     ] {
         assert_eq!(shown(written), seen, "{written}");
     }
     assert_eq!(shown(&"x".repeat(5000)).len(), 200);
+}
+
+#[test]
+fn a_rev_that_is_a_reference_is_shown_whole() {
+    let current =
+        "[dependencies]\na = { git = \"https://example.com/a\", rev = \"refs/pull/493/head\" }\n";
+    assert_eq!(
+        cargo("", current),
+        ["Dependency added: a git https://example.com/a rev refs/pull/493/head"]
+    );
 }
 
 #[test]
@@ -389,6 +418,19 @@ fn a_dependency_through_the_workspace_table_is_named_for_its_use() {
         cargo("", &with("dev-dependencies")),
         ["Development dependency added: a 1.2"]
     );
+    // Already in the table, now also used.
+    assert_eq!(
+        cargo(table, &with("dependencies")),
+        ["Dependency added: a 1.2"]
+    );
+    // Any member can use the table, so its version counts as normal.
+    assert_eq!(
+        cargo(
+            &with("dev-dependencies"),
+            &with("dev-dependencies").replace("1.2", "1.3")
+        ),
+        ["Dependency changed: a 1.2 → 1.3"]
+    );
     assert_eq!(
         cargo(&with("dev-dependencies"), ""),
         ["Development dependency removed: a"]
@@ -400,6 +442,11 @@ fn a_byte_order_mark_and_line_ends_are_no_change() {
     let base = "[dependencies]\nserde = \"1\"\n";
     let windows = format!("\u{feff}{}", base.replace('\n', "\r\n"));
     assert_eq!(cargo(base, &windows), Vec::<String>::new());
+    // The text is read, not refused.
+    assert_eq!(
+        cargo(base, &windows.replace('1', "2")),
+        ["Dependency changed: serde 1 → 2"]
+    );
 }
 
 #[test]

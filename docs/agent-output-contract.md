@@ -2263,10 +2263,15 @@ dependencies with the previous version of the file.
   `optional`, `package`, the source or another setting differs while the shown
   requirement does not. A dependency that moves between sections is one reason,
   such as `Dependency changed: {name}: development → normal`.
-- The requirement is the version, `git ..` with its `rev` (12 characters), `tag`
-  or `branch`, both when both are written, or else `path ..`, `workspace` or `*`
-  (none is written). At most 200 characters of each part are shown. Of a URL the
-  user part, the query values and a `#key=value` are not shown.
+- The requirement is the version, `git ..` with its `rev`, `tag` or `branch` (a
+  commit id as 12 characters), both when both are written, or else `path ..`,
+  `workspace` or `*` (none is written). At most 200 characters of each part are
+  shown. Of a URL the user part and the query values are not shown, nor is a
+  `#key=value` that names no commit, tag or branch. When a password with a bare
+  `/`, `?`, `#` or `@` can stand in front of the last `@`, `..` stands for all of it.
+- An entry of `workspace.dependencies` counts as a normal dependency, since any
+  member can use it. A dependency that takes its version from the table in the
+  same file shows that version when it is added.
 - An entry of `dev-dependencies` or `devDependencies` starts with
   `Development dependency`, one of `build-dependencies` with `Build dependency`.
   A new or removed name is one reason, named for its strongest section.

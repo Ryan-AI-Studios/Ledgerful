@@ -246,8 +246,10 @@ fn cargo_requirement(detail: &toml::Table) -> String {
         parts.push(format!("git {}", shown(url)));
         for key in ["rev", "tag", "branch"] {
             if let Some(name) = text(key) {
-                // Enough of a commit id to tell two apart.
-                let length = if key == "rev" { 12 } else { MAX_SHOWN };
+                // Enough of a commit id to tell two apart. A rev can also be a
+                // reference such as `refs/pull/1/head`.
+                let is_commit = key == "rev" && name.chars().all(|c| c.is_ascii_hexdigit());
+                let length = if is_commit { 12 } else { MAX_SHOWN };
                 parts.push(format!("{key} {}", truncate_chars(name, length)));
             }
         }
@@ -266,43 +268,50 @@ fn cargo_requirement(detail: &toml::Table) -> String {
 }
 
 /// What a reason shows of a requirement: no user part and no query values of a
-/// URL, and no endless text. What follows `#` stays when it names a tag or commit.
+/// URL, and no endless text.
 fn shown(written: &str) -> String {
     let url = without_user(written);
     let (url, fragment) = match url.find('#') {
-        Some(at) if url.contains("://") => url.split_at(at),
-        _ => (url.as_str(), ""),
+        Some(at) => url.split_at(at),
+        None => (url.as_str(), ""),
     };
     let url = if url.contains("://") {
         redact_url_query(url)
     } else {
         url.to_string()
     };
-    let key = fragment.split_once('=').map_or("", |(key, _)| key);
-    let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '#' | '_' | '-');
-    let fragment = if !key.is_empty() && key.chars().all(is_key) {
-        "#redacted"
-    } else {
+    let fragment = if names_a_version(fragment) {
         fragment
+    } else {
+        "#redacted"
     };
     truncate_chars(&format!("{url}{fragment}"), MAX_SHOWN)
 }
 
-/// `strip_url_userinfo`, also for a password with a bare `/`, `?` or `#`: what
-/// stands before it then reads as a host with a port that is no number.
+/// Whether what follows `#` is a plain name or a known way to name a commit. Any
+/// other `key=value` can be a secret.
+fn names_a_version(fragment: &str) -> bool {
+    let known = ["#commit=", "#tag=", "#branch=", "#head="]
+        .iter()
+        .any(|key| fragment.starts_with(key));
+    !fragment.contains('=')
+        || fragment.starts_with("#semver:")
+        || (known && !fragment.contains('&'))
+}
+
+/// `strip_url_userinfo`, and `..` for all before the last `@` when a password with
+/// a bare `/`, `?`, `#` or `@` can stand there. This also hides the host of a few
+/// harmless URLs with a port and an `@` in the path.
 fn without_user(written: &str) -> String {
     let stripped = strip_url_userinfo(written);
     let Some((scheme, rest)) = stripped.split_once("://") else {
         return stripped;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // `git+ssh://git@host:owner/repo` lost its user part above.
-    let broken = stripped == written
-        && host
-            .rsplit_once(':')
-            .is_some_and(|(_, port)| port.chars().any(|c| !c.is_ascii_digit()));
+    // `git@` is the usual user of ssh and holds no secret.
+    let had_user = stripped != written && !written.contains("://git@");
     match rest.rsplit_once('@') {
-        Some((_, host)) if broken => format!("{scheme}://{host}"),
+        Some((_, tail)) if had_user || host.contains(':') => format!("{scheme}://..@{tail}"),
         _ => stripped,
     }
 }
@@ -354,11 +363,7 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
     // declared.
     if old.is_empty() {
         if let Some(first) = strongest(new) {
-            // The workspace table of the same file says which version.
-            let declared = new
-                .iter()
-                .find(|d| d.place == WORKSPACE && first.requirement == INHERITED);
-            let requirement = declared.unwrap_or(first).requirement.clone();
+            let requirement = version_of(new, first);
             found.insert((first.kind, DependencyEdit::Added { requirement }));
         }
         return found;
@@ -408,7 +413,7 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
             DependencyEdit::Settings
         } else {
             DependencyEdit::Added {
-                requirement: added.requirement.clone(),
+                requirement: version_of(new, &added),
             }
         };
         found.insert((added.kind, edit));
@@ -422,6 +427,16 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
         .collect();
     found.retain(|(kind, edit)| *edit != DependencyEdit::Settings || !told.contains(kind));
     found
+}
+
+/// The requirement of `declaration`, which the workspace table of the same file
+/// can give.
+fn version_of(side: &[Declaration], declaration: &Declaration) -> String {
+    side.iter()
+        .find(|d| d.place == WORKSPACE && declaration.requirement == INHERITED)
+        .unwrap_or(declaration)
+        .requirement
+        .clone()
 }
 
 /// The declaration that names the use: one of the workspace only when no other
