@@ -10,13 +10,59 @@ use camino::Utf8Path;
 use miette::Result;
 use owo_colors::{OwoColorize, Stream, Style};
 
+/// Whether a query without `--regex` is read as a pattern.
+///
+/// A single word with a metacharacter is a pattern. In a query of several words,
+/// sentence punctuation (see `without_prose_punctuation`) does not count.
+/// Text that does not compile as a regex is never a pattern.
 pub fn is_regex_likely(query: &str) -> bool {
-    query.chars().any(|c| {
+    let has_meta = if query.split_whitespace().nth(1).is_some() {
+        has_regex_meta(&without_prose_punctuation(query))
+    } else {
+        has_regex_meta(query)
+    };
+    has_meta && regex::Regex::new(query).is_ok()
+}
+
+fn has_regex_meta(text: &str) -> bool {
+    text.chars().any(|c| {
         matches!(
             c,
             '^' | '$' | '.' | '*' | '+' | '?' | '[' | ']' | '(' | ')' | '|'
         )
     })
+}
+
+/// Drop the characters a sentence uses: a `.` or `?` that ends a word, the dot
+/// inside or in front of a name (`main.rs`, `.env`), and unescaped parentheses
+/// that carry no `*` or `+` quantifier.
+fn without_prose_punctuation(query: &str) -> String {
+    let chars: Vec<char> = query.chars().collect();
+    let mut kept = String::with_capacity(query.len());
+    let mut after_prose_mark = false;
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+        let next = chars.get(i + 1).copied();
+        let ends_word = (after_prose_mark
+            || prev.is_some_and(|p| {
+                p.is_alphanumeric() || matches!(p, '_' | ')' | ']' | '}' | '>' | '"' | '\'' | '`')
+            }))
+            && next.is_none_or(|n| {
+                n.is_whitespace()
+                    || matches!(n, '.' | '?' | '!' | ',' | ';' | ':' | ')' | '"' | '\'')
+            });
+        let in_name = c == '.'
+            && next.is_some_and(char::is_alphanumeric)
+            && prev.is_none_or(|p| p.is_alphanumeric() || p == '_' || p.is_whitespace());
+        let plain_paren =
+            prev != Some('\\') && (c == '(' || (c == ')' && !matches!(next, Some('*' | '+'))));
+        let prose_mark = matches!(c, '.' | '?') && ends_word;
+        after_prose_mark = prose_mark;
+        if !(prose_mark || in_name || plain_paren) {
+            kept.push(c);
+        }
+    }
+    kept
 }
 
 /// Explicit `--regex` truncation: result over-limit, or the candidate cap
@@ -852,7 +898,51 @@ fn handle_fuzzy_fallback(
 
 #[cfg(test)]
 mod regex_cli_truncated_tests {
-    use super::regex_cli_marks_truncated;
+    use super::{is_regex_likely, regex_cli_marks_truncated};
+
+    #[test]
+    fn is_regex_likely_separates_sentences_from_patterns() {
+        let cases = [
+            // Several words: sentence punctuation is not a pattern.
+            ("Where are passwords masked before they are shown?", false),
+            ("First, mask it. Then show it.", false),
+            ("wait... why is it slow??", false),
+            ("what does main.rs do", false),
+            ("where is .env loaded", false),
+            ("where is foo() called?", false),
+            ("where is foo() called", false),
+            ("where is the key (if any) stored?", false),
+            ("what reads `config.toml`?", false),
+            ("a file's encoding", false),
+            ("\"text encoding\"", false),
+            ("path:src foo", false),
+            // Text that is not a valid regex.
+            ("foo(", false),
+            ("where is new( defined", false),
+            // Single words are read as before.
+            ("main.rs", true),
+            ("foo()", true),
+            ("colou?r", true),
+            ("foo|bar", true),
+            ("^use ", true),
+            ("std::fs", false),
+            // Patterns of several words.
+            ("fn .*regex", true),
+            ("^use std", true),
+            ("TODO|FIXME here", true),
+            ("impl .+ for", true),
+            ("colou?r name", true),
+            (r"pub fn foo\(", true),
+            (r"fn main\(\) here", true),
+            (r"version 1\.2", true),
+            ("(ab )+ done", true),
+            ("let [a-z]+ =", true),
+            ("end of line;$", true),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(is_regex_likely(query), expected, "query: {query:?}");
+        }
+    }
 
     #[test]
     fn regex_cli_marks_truncated_four_corners() {
