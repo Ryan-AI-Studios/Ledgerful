@@ -6,14 +6,17 @@ use crate::config::model::Config;
 use crate::git::RepoSnapshot;
 use crate::git::repo::{get_head_info, merge_base_with_head, open_repo};
 use crate::impact::budget::is_overall_stop;
+use crate::impact::enrichment::blast::SeedLookup;
+use crate::impact::enrichment::change_hints::LinkCount;
 use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
 use crate::impact::packet::{ImpactPacket, RiskLevel, SymbolChange, primary_changes};
-use crate::index::symbols::Symbol;
+use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use chrono::{DateTime, Duration, Utc};
 use miette::Result;
-use std::collections::BTreeSet;
+use rusqlite::Connection;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 /// Build a change-context packet for the current layout/storage/config.
@@ -93,7 +96,11 @@ pub fn build_change_context(
     };
 
     let change_hints = if has_file_changes {
-        Some(compute_change_hints_for_impact(&impact, project_root))
+        Some(compute_change_hints_for_impact(
+            &impact,
+            project_root,
+            storage.get_connection(),
+        ))
     } else {
         None
     };
@@ -490,8 +497,7 @@ pub(crate) fn build_agent_summary(
             suggested_tests_sample.push(t.path.replace('\\', "/"));
         }
     }
-    suggested_tests_sample.sort();
-    suggested_tests_sample.dedup();
+    // The paths are unique and in the order of `suggestedTests`.
     suggested_tests_sample.truncate(3);
 
     let demoted = impact.demoted_temporal_count;
@@ -747,11 +753,15 @@ pub(crate) fn compose_summary(
         }
         "ready" => {
             let risk = risk_level_str(impact.risk_level);
+            // Without a current report, `false` would read as a failed check.
+            let health = match doctor_report_gap(&doctor.status) {
+                Some(gap) => format!("doctor health report {gap}"),
+                None => format!("doctor.readyForPublish={}", doctor.ready_for_publish),
+            };
             let mut s = format!(
-                "{} changed file(s), risk={}, doctor.readyForPublish={}, ledger.pending={}.",
+                "{} changed file(s), risk={}, {health}, ledger.pending={}.",
                 impact.changes.len(),
                 risk,
-                doctor.ready_for_publish,
                 ledger.pending_count
             );
             if let Some(hints) = change_hints
@@ -781,6 +791,16 @@ pub(crate) fn compose_summary(
             s
         }
         other => other.to_string(),
+    }
+}
+
+/// Why there is no current health report, or `None` when there is one.
+pub(crate) fn doctor_report_gap(status: &str) -> Option<&'static str> {
+    match status {
+        "missing" => Some("missing"),
+        "stale" => Some("stale"),
+        "error" => Some("unreadable"),
+        _ => None,
     }
 }
 
@@ -853,14 +873,153 @@ pub(crate) fn mapped_paths_from_impact(impact: &ImpactPacket) -> Vec<String> {
     paths
 }
 
+/// How much of the change each mapped test file covers, from one read of the
+/// links to the changed files.
+fn mapped_coverage(
+    conn: &Connection,
+    impact: &ImpactPacket,
+) -> rusqlite::Result<BTreeMap<String, LinkCount>> {
+    #[derive(Default)]
+    struct Links {
+        changed: BTreeSet<i64>,
+        other: BTreeSet<i64>,
+        symbol_files: BTreeSet<String>,
+        whole_files: BTreeSet<String>,
+    }
+
+    let mut lookup = SeedLookup::new(conn, &impact.changes)?;
+    // True when the symbol's lines changed, or when that is not known.
+    let mut symbols: HashMap<i64, bool> = HashMap::new();
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for change in &impact.changes {
+        let path = normalize_path(&change.path);
+        paths.insert(path.clone());
+        if let Some(old) = &change.old_path {
+            paths.insert(normalize_path(old));
+        }
+        for symbol in change.symbols.iter().flatten() {
+            let edited = impact.symbol_change(change, symbol) != Some(SymbolChange::Unchanged);
+            for seed in lookup.rows(&path, &symbol.name, symbol.qualified_name.as_deref())? {
+                *symbols.entry(seed.symbol_id).or_default() |= edited;
+            }
+        }
+    }
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let placeholders = vec!["?"; paths.len()].join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT pf_test.file_path, tm.tested_symbol_id, pf_tested.file_path
+         FROM test_mapping tm
+         JOIN project_files pf_test ON tm.test_file_id = pf_test.id
+         JOIN project_files pf_tested ON tm.tested_file_id = pf_tested.id
+         WHERE pf_tested.file_path IN ({placeholders})"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+
+    let mut by_test: BTreeMap<String, Links> = BTreeMap::new();
+    for row in rows {
+        let (test_file, symbol_id, tested_file) = row?;
+        let test_file = normalize_path_str(&test_file);
+        match symbol_id {
+            None => {
+                let links = by_test.entry(test_file).or_default();
+                links.whole_files.insert(tested_file);
+            }
+            Some(id) => {
+                // A symbol that is not part of the change counts for nothing.
+                let Some(&edited) = symbols.get(&id) else {
+                    continue;
+                };
+                let links = by_test.entry(test_file).or_default();
+                links.symbol_files.insert(tested_file);
+                if edited {
+                    links.changed.insert(id);
+                } else {
+                    links.other.insert(id);
+                }
+            }
+        }
+    }
+
+    Ok(by_test
+        .into_iter()
+        .map(|(test_file, links)| {
+            let whole_only = links.whole_files.difference(&links.symbol_files).count();
+            let count = LinkCount {
+                changed: links.changed.len() + whole_only,
+                other: links.other.len(),
+            };
+            (test_file, count)
+        })
+        .collect())
+}
+
+/// Changed files whose changed symbols are all tests or parts of a test module.
+fn test_only_files(impact: &ImpactPacket) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    for change in primary_changes(&impact.changes) {
+        // Code outside the symbols, or a removed item, is not known to be a test.
+        if change.status != "Added"
+            && impact
+                .symbol_comparison(change)
+                .is_some_and(|c| c.outside_changed || !c.missing.is_empty())
+        {
+            continue;
+        }
+        let Some(symbols) = change.symbols.as_ref() else {
+            continue;
+        };
+        let test_modules: Vec<&Symbol> = symbols
+            .iter()
+            .filter(|s| {
+                s.kind == SymbolKind::Module
+                    && s.metadata.get("cfg").is_some_and(|c| c == "#[cfg(test)]")
+            })
+            .collect();
+        let is_test = |s: &Symbol| {
+            s.metadata.get("test").is_some_and(|t| t == "true")
+                || test_modules.iter().any(|&module| encloses(module, s))
+        };
+        // A module changes with every symbol in it.
+        let mut edited = symbols
+            .iter()
+            .filter(|s| {
+                s.kind != SymbolKind::Module
+                    && matches!(
+                        impact.symbol_change(change, s),
+                        Some(SymbolChange::Modified | SymbolChange::Added)
+                    )
+            })
+            .peekable();
+        if edited.peek().is_some() && edited.all(is_test) {
+            files.insert(normalize_path(&change.path));
+        }
+    }
+    files
+}
+
 pub(crate) fn compute_change_hints_for_impact(
     impact: &ImpactPacket,
     project_root: &Path,
+    conn: &Connection,
 ) -> crate::impact::enrichment::change_hints::ChangeHintsReport {
     use crate::impact::enrichment::change_hints::{ChangeHintsOpts, compute_change_hints};
     let opts = ChangeHintsOpts {
         project_root: Some(project_root.to_path_buf()),
         mapped_hint_paths: mapped_paths_from_impact(impact),
+        mapped_coverage: mapped_coverage(conn, impact).unwrap_or_else(|e| {
+            tracing::warn!("Failed to count the links to tests: {e}");
+            BTreeMap::new()
+        }),
+        test_only_files: test_only_files(impact),
     };
     compute_change_hints(&impact.changes, &opts)
 }

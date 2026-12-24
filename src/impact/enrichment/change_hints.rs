@@ -7,7 +7,8 @@
 use crate::impact::packet::ChangedFile;
 use crate::index::test_mapping::is_test_path;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Cap on `newPackagePrefixes`.
@@ -58,6 +59,8 @@ impl ChangeHintsKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum SuggestedTestKind {
+    /// A test file that the change itself adds or edits.
+    ChangedTest,
     Mapped,
     Convention,
     Adjacent,
@@ -66,6 +69,7 @@ pub enum SuggestedTestKind {
 impl SuggestedTestKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ChangedTest => "changed_test",
             Self::Mapped => "mapped",
             Self::Convention => "convention",
             Self::Adjacent => "adjacent",
@@ -103,6 +107,19 @@ pub struct ChangeHintsOpts {
     pub project_root: Option<PathBuf>,
     /// Mapped covering-test paths (already stripped to path, no `::symbol`).
     pub mapped_hint_paths: Vec<String>,
+    /// How much of the change each mapped test file covers, by path.
+    pub mapped_coverage: BTreeMap<String, LinkCount>,
+    /// Changed files outside the test paths whose changed symbols are all tests.
+    pub test_only_files: BTreeSet<String>,
+}
+
+/// What one test file covers of a change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinkCount {
+    /// Changed symbols, and changed files linked only as a whole.
+    pub changed: usize,
+    /// Symbols of changed files whose own lines did not change.
+    pub other: usize,
 }
 
 /// Greppable honesty notes (stable strings for agents/tests).
@@ -344,6 +361,79 @@ fn strip_hint_to_path(hint: &str) -> String {
     normalize_path(path)
 }
 
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// The test files that the change adds or edits, then the mapped files, each
+/// group in its final order.
+fn ranked_tests(
+    changes: &[ChangedFile],
+    opts: &ChangeHintsOpts,
+) -> Vec<(String, SuggestedTestKind, String)> {
+    let present: BTreeSet<String> = changes
+        .iter()
+        .filter(|c| c.status != "Deleted")
+        .map(path_str)
+        .collect();
+    // Deleted files and old names of renamed files are not there to run.
+    let gone: BTreeSet<String> = changes
+        .iter()
+        .filter_map(|c| match c.status.as_str() {
+            "Deleted" => Some(path_str(c)),
+            "Renamed" => c
+                .old_path
+                .as_ref()
+                .map(|p| normalize_path(&p.to_string_lossy())),
+            _ => None,
+        })
+        .filter(|p| !present.contains(p))
+        .collect();
+    let changed_paths: Vec<String> = changes.iter().map(path_str).collect();
+    let changed_dirs: BTreeSet<&str> = changed_paths.iter().map(|p| parent_dir(p)).collect();
+    let count = |path: &str| opts.mapped_coverage.get(path).copied().unwrap_or_default();
+
+    let changed_tests: BTreeSet<&String> = present
+        .iter()
+        .filter(|p| (is_source_like(p) && is_test_path(p)) || opts.test_only_files.contains(*p))
+        .collect();
+    let mut mapped: BTreeSet<String> = opts
+        .mapped_hint_paths
+        .iter()
+        .map(|h| strip_hint_to_path(h))
+        .filter(|p| !p.is_empty())
+        .collect();
+    mapped.extend(opts.mapped_coverage.keys().cloned());
+    mapped.retain(|p| !gone.contains(p) && !changed_tests.contains(p));
+
+    let mut first: Vec<&String> = changed_tests.into_iter().collect();
+    first.sort_by_key(|p| (Reverse(count(p)), *p));
+    let mut mapped: Vec<String> = mapped.into_iter().collect();
+    mapped.sort_by_cached_key(|p| {
+        let outside = !changed_dirs.contains(parent_dir(p));
+        (Reverse(count(p)), outside, p.clone())
+    });
+
+    let changed_entries = first.into_iter().map(|path| {
+        (
+            path.clone(),
+            SuggestedTestKind::ChangedTest,
+            "tests added or edited by this change".to_string(),
+        )
+    });
+    let mapped_entries = mapped.into_iter().map(|path| {
+        let LinkCount { changed, other } = count(&path);
+        let mut reason = "mapped via test_mapping / blast test_hints".to_string();
+        if changed + other > 0 {
+            reason.push_str(&format!(
+                "; covers {changed} changed symbol(s) or file(s), {other} other symbol(s)"
+            ));
+        }
+        (path, SuggestedTestKind::Mapped, reason)
+    });
+    changed_entries.chain(mapped_entries).collect()
+}
+
 /// Compute greenfield / new-surface hints for a change set.
 pub fn compute_change_hints(changes: &[ChangedFile], opts: &ChangeHintsOpts) -> ChangeHintsReport {
     let pure_adds: Vec<&ChangedFile> = changes.iter().filter(|c| is_pure_add(c)).collect();
@@ -429,31 +519,21 @@ pub fn compute_change_hints(changes: &[ChangedFile], opts: &ChangeHintsOpts) -> 
         ChangeHintsKind::None
     };
 
-    // --- suggestedTests 3-pass ladder (dedupe by path; first wins) ---
+    // --- suggestedTests ladder (dedupe by path; first wins) ---
     let mut seen_paths: HashSet<String> = HashSet::new();
     let mut suggested: Vec<SuggestedTest> = Vec::new();
 
-    // Pass 1: mapped
-    let mut mapped_sorted: Vec<String> = opts
-        .mapped_hint_paths
-        .iter()
-        .map(|h| strip_hint_to_path(h))
-        .filter(|p| !p.is_empty())
-        .collect();
-    mapped_sorted.sort();
-    mapped_sorted.dedup();
-    for path in mapped_sorted {
+    // Pass 1: test files of the change itself, then mapped files by what they
+    // cover of it. The cap applies after the order.
+    for (path, kind, reason) in ranked_tests(changes, opts) {
         if suggested.len() >= SUGGESTED_TESTS_CAP {
             break;
         }
         if seen_paths.insert(path.clone()) {
-            suggested.push(SuggestedTest {
-                path,
-                kind: SuggestedTestKind::Mapped,
-                reason: "mapped via test_mapping / blast test_hints".to_string(),
-            });
+            suggested.push(SuggestedTest { path, kind, reason });
         }
     }
+    let ranked_len = suggested.len();
 
     // Pass 2: convention (pure-Added source, skip tests)
     let root = opts.project_root.as_deref();
@@ -511,11 +591,8 @@ pub fn compute_change_hints(changes: &[ChangedFile], opts: &ChangeHintsOpts) -> 
         }
     }
 
-    // Sort by path then kind (stable final order)
-    suggested.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.kind.cmp(&b.kind)));
-    if suggested.len() > SUGGESTED_TESTS_CAP {
-        suggested.truncate(SUGGESTED_TESTS_CAP);
-    }
+    // Convention and adjacent follow, by path then kind.
+    suggested[ranked_len..].sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.kind.cmp(&b.kind)));
 
     // Honesty notes
     let mut notes: Vec<String> = Vec::new();
@@ -745,6 +822,7 @@ mod tests {
         let opts = ChangeHintsOpts {
             project_root: None,
             mapped_hint_paths: vec!["tests/newpkg/mod.rs::test_mod".to_string()],
+            ..Default::default()
         };
         let report = compute_change_hints(&files, &opts);
         let path = "tests/newpkg/mod.rs";
@@ -767,7 +845,7 @@ mod tests {
         let files = vec![added("src/foo/bar.rs")];
         let opts = ChangeHintsOpts {
             project_root: Some(root.to_path_buf()),
-            mapped_hint_paths: Vec::new(),
+            ..Default::default()
         };
         let report = compute_change_hints(&files, &opts);
         let exists = report
@@ -928,6 +1006,101 @@ mod tests {
         let files = vec![added("src/newpkg/foo_test.rs")];
         let report = compute_change_hints(&files, &ChangeHintsOpts::default());
         assert!(report.surface_tags.contains(&"new_test".to_string()));
+    }
+
+    fn links(entries: &[(&str, usize, usize)]) -> BTreeMap<String, LinkCount> {
+        entries
+            .iter()
+            .map(|&(path, changed, other)| (path.to_string(), LinkCount { changed, other }))
+            .collect()
+    }
+
+    fn paths(report: &ChangeHintsReport) -> Vec<&str> {
+        report
+            .suggested_tests
+            .iter()
+            .map(|t| t.path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn changed_test_file_comes_first_and_survives_the_cap() {
+        let files = vec![modified("src/a.rs"), added("src/z/zz_tests.rs")];
+        let opts = ChangeHintsOpts {
+            mapped_hint_paths: (0..12).map(|i| format!("tests/t{i:02}.rs::t")).collect(),
+            ..Default::default()
+        };
+        let report = compute_change_hints(&files, &opts);
+        assert_eq!(report.suggested_tests.len(), SUGGESTED_TESTS_CAP);
+        assert_eq!(report.suggested_tests[0].path, "src/z/zz_tests.rs");
+        assert_eq!(
+            report.suggested_tests[0].kind,
+            SuggestedTestKind::ChangedTest
+        );
+        assert_eq!(report.suggested_tests[1].path, "tests/t00.rs");
+    }
+
+    #[test]
+    fn mapped_order_is_changed_then_other_then_folder_then_path() {
+        let files = vec![modified("src/m/a.rs")];
+        let opts = ChangeHintsOpts {
+            mapped_coverage: links(&[
+                ("tests/a.rs", 1, 0),
+                ("tests/b.rs", 1, 0),
+                ("tests/c.rs", 1, 5),
+                ("tests/d.rs", 2, 0),
+                ("tests/e.rs", 0, 9),
+                ("src/m/near.rs", 1, 0),
+            ]),
+            ..Default::default()
+        };
+        let report = compute_change_hints(&files, &opts);
+        assert_eq!(
+            paths(&report),
+            [
+                "tests/d.rs",
+                "tests/c.rs",
+                "src/m/near.rs",
+                "tests/a.rs",
+                "tests/b.rs",
+                "tests/e.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn deleted_tests_are_not_suggested() {
+        let files = vec![
+            changed("tests/old.rs", "Deleted", None),
+            changed("tests/new.rs", "Renamed", Some("tests/before.rs")),
+        ];
+        let opts = ChangeHintsOpts {
+            mapped_coverage: links(&[("tests/old.rs", 1, 0), ("tests/before.rs", 1, 0)]),
+            ..Default::default()
+        };
+        let report = compute_change_hints(&files, &opts);
+        assert_eq!(paths(&report), ["tests/new.rs"]);
+    }
+
+    #[test]
+    fn product_file_is_a_changed_test_only_when_its_changed_symbols_are_tests() {
+        let files = vec![modified("src/a.rs")];
+        let mut opts = ChangeHintsOpts {
+            mapped_coverage: links(&[("src/a.rs", 1, 0)]),
+            ..Default::default()
+        };
+        let report = compute_change_hints(&files, &opts);
+        assert_eq!(report.suggested_tests[0].kind, SuggestedTestKind::Mapped);
+
+        opts.test_only_files.insert("src/a.rs".to_string());
+        let report = compute_change_hints(&files, &opts);
+        assert_eq!(paths(&report), ["src/a.rs"]);
+        assert_eq!(
+            report.suggested_tests[0].kind,
+            SuggestedTestKind::ChangedTest
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["suggestedTests"][0]["kind"], "changed_test");
     }
 
     #[test]
