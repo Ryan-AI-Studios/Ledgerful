@@ -162,6 +162,9 @@ impl ImpactOrchestrator {
             crate::impact::enrichment::data_models::DataModelProvider,
         ));
         orch.register_enrichment_provider(Box::new(
+            crate::impact::enrichment::manifest_changes::ManifestChangeProvider,
+        ));
+        orch.register_enrichment_provider(Box::new(
             crate::impact::enrichment::contracts::ContractProvider,
         ));
         orch.register_enrichment_provider(Box::new(

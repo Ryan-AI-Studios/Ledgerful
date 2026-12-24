@@ -2210,8 +2210,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   `#[cfg(test)]` (modules, functions, imports, constants, `let`, calls) is the
   same as before, in the same order, the file gives none of these reasons and no
   `Signature changed`. Everything else counts as production code: fields,
-  variants, match arms and arguments with that attribute, a statement that holds
-  a `{` unless it is a block or a macro call, and `#[cfg(any(test, ..))]`.
+  variants, match arms and arguments (other than a macro call) with that attribute,
+  a statement other than `let` that holds a `{` unless it is a block or a macro
+  call, and `#[cfg(any(test, ..))]`.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was
   edited, added or removed, or could not be compared, and not when only the
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of
@@ -2262,6 +2263,56 @@ Signature deltas and runtime usage deltas compare with the same version.
 - The editor note `Public symbol in a changed file` is given for the public
   symbols that a risk reason names. A saved report without risk reasons keeps
   the note for every public symbol.
+
+`schemaVersion` is unchanged; only values differ.
+
+### Changed dependencies (0769)
+
+For a changed `Cargo.toml` or `package.json`, `riskReasons` compare the declared
+dependencies with the previous version of the file.
+
+- One reason for each difference: `Dependency added: {name} {requirement}`,
+  `Dependency changed: {name} {old} → {new}` or `Dependency removed: {name}`.
+  `Dependency settings changed: {name}` means that features, `default-features`,
+  `optional`, `package`, the source or another setting differs while the shown
+  requirement does not. A dependency that moves between normal, build and
+  development is one reason, such as
+  `Dependency changed: {name}: development → normal`. A move within one of these,
+  such as from `dependencies` to `optionalDependencies` or to a target table, is a
+  setting when the requirement stays the same and `Dependency changed: {name}
+  {old} → {new}` when it does not.
+- The requirement is the version, `git ..` with its `rev`, `tag` or `branch` (a
+  commit id as 12 characters), both when both are written, or else `path ..`,
+  `workspace` or `*` (none is written). At most 200 characters of each part are
+  shown.
+- A URL is shown without its user, and its query as `?redacted`. What follows `#` is
+  shown when it is a plain name, `semver:` with a range, or names a `commit`,
+  `tag`, `branch` or `head`, otherwise as `#redacted`. A `rev`, `tag` or `branch`
+  that is no plain name reads `redacted`. A URL, long or short, in which a secret
+  can be taken for another part reads `a URL that is not shown`. When only hidden
+  parts differ, the reason is `Dependency settings changed`.
+- An entry of `workspace.dependencies` counts as a normal dependency, since any
+  member can use it. A dependency that takes its version from the table in the
+  same file shows that version and is named for its own section, also when the
+  table entry comes or goes with it. When the table is in another file, the
+  requirement reads `workspace`.
+- One more declaration of the same kind, such as for another target, is
+  `Dependency added` when its requirement is new and a setting when it is not. One
+  fewer of the same kind is a setting, since the dependency is still used.
+- An entry of `dev-dependencies` or `devDependencies` starts with
+  `Development dependency`, one of `build-dependencies` with `Build dependency`.
+  A new or removed name is one reason, named for its strongest section.
+- When several manifests changed, each of these reasons ends with ` ({path})`.
+- A new manifest gives only `New package manifest: {path}`, a deleted one only
+  `Package manifest deleted: {path}`. After 10 of these the rest is counted.
+- At most 10 dependency reasons are listed, normal ones kept first, and then
+  `.. and {n} more dependency changes`. The packet sorts `riskReasons`, so their
+  order there is alphabetical.
+- Each normal or build dependency that is added, changed, removed or moved adds
+  15, at most 30 in total, after the path weight. Development dependencies,
+  settings and new or deleted manifests add none.
+- Nothing is claimed when the previous version is unknown or a side does not
+  parse, for lock files, or on prospective runs.
 
 `schemaVersion` is unchanged; only values differ.
 

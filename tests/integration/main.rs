@@ -38,6 +38,7 @@ mod cli_dead_code;
 mod cli_dead_code_prune;
 mod cli_default_template_ignore_floor;
 mod cli_dependencies;
+mod cli_dependency_changes;
 mod cli_deploy_impact_populated;
 mod cli_deploy_manifests;
 mod cli_derived_rows;

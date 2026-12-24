@@ -21,6 +21,7 @@ pub mod hotspots;
 pub mod infrastructure;
 pub mod kg_provider;
 pub mod knowledge;
+pub(crate) mod manifest_changes;
 pub mod observability;
 pub(crate) mod previous_version;
 pub(crate) mod removed_callers;
