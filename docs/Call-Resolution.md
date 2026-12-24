@@ -352,14 +352,13 @@ additive **`blastRadius`** (call-graph punchlist). This is **not** deploy
 
 **Which callers come first.** A changed file also holds functions that were not
 edited. When the run compared the file with its previous version, the calls to
-edited, added or uncompared symbols come first at hop 1, then the other calls of
-those same callers, then the callers of unchanged symbols. Inside each group,
-callers in files outside the change come before callers in the changed files, and
-the order is by caller path and name. The caps cut from the end, so a caller of an
+edited, added or uncompared symbols come first at hop 1, then the calls to
+unchanged symbols. Inside each group, callers in files outside the change come
+before callers in the changed files, and the order is by caller path and name. The caps cut from the end, so a caller of an
 unchanged symbol is dropped before a caller of an edited one, and is still listed
 when there is room. At hop 2 and beyond, callers reached through an edited symbol
-come first. Every symbol of a deleted file counts as edited. Without a comparison
-(`--paths`, no previous version, parse errors) all callers are one group. An edit
+come first. Without a comparison (`--paths`, no previous version) all callers are
+one group, again with callers outside the change first. An edit
 outside every symbol, such as a `use` line, does not mark the symbols of its file
 as edited.
 
@@ -369,8 +368,8 @@ edges). `change-context` also lists the files with such a hop-1 call first in
 `agentSummary.mustTouchSample` and in the `blast` entries of `readSet`.
 `mustTouchFiles`, `mustTouchSymbols` and `edges` stay sorted as before.
 
-A removed function is not a changed symbol, so its remaining callers are not
-listed for it.
+Removed functions and deleted files have no changed symbols, so their remaining
+callers are not listed.
 
 `structural_couplings` is **derived** from blast hop-1. Depth-1 + confidence
 filters are a portable floor, not a complete or compiler-proven call graph.

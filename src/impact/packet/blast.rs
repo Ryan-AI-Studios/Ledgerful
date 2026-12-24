@@ -85,8 +85,8 @@ pub struct BlastRadius {
     /// serialized (may be all zeros). JSON key: `confidenceSummary`.
     #[serde(default)]
     pub confidence_summary: EdgeConfidenceSummary,
-    /// Files with a call to an edited or uncompared symbol, set when another
-    /// symbol of the change is unchanged. Lives for one run only.
+    /// Files with a call to an edited or uncompared symbol; empty when nothing was
+    /// compared. Lives for one run only.
     #[serde(skip)]
     pub priority_files: BTreeSet<String>,
 }

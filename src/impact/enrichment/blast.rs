@@ -340,10 +340,7 @@ pub fn resolve_seeds(packet: &ImpactPacket, conn: &Connection) -> Result<Vec<See
             let rows = lookup
                 .rows(&file_path, &symbol.name, symbol.qualified_name.as_deref())
                 .into_diagnostic()?;
-            // Nothing of a deleted file is unchanged.
-            let state = packet
-                .symbol_change(change, symbol)
-                .filter(|_| change.status != "Deleted");
+            let state = packet.symbol_change(change, symbol);
             for row in rows {
                 match seeds.entry(row.symbol_id) {
                     btree_map::Entry::Vacant(slot) => {
@@ -589,7 +586,7 @@ pub fn compute_blast(
         1,
         &of_edited,
     );
-    if edited_ids.len() < seeds.len() {
+    if seeds.iter().any(|s| s.change.is_some()) {
         result.priority_files = hop1_capped
             .iter()
             .filter(|raw| edited_ids.contains(&raw.callee_id))
@@ -712,9 +709,9 @@ pub fn compute_blast(
     Ok(result)
 }
 
-/// Move the calls to a symbol of `first` to the front, then the other calls of
-/// those callers, and return the callers. In each group callers outside
-/// `changed_files` lead; the order is kept otherwise.
+/// Move the calls to a symbol of `first` to the front and return their callers.
+/// In each group callers outside `changed_files` lead; the order is kept
+/// otherwise.
 fn put_first(
     edges: &mut [RawEdge],
     first: &BTreeSet<i64>,
@@ -728,7 +725,6 @@ fn put_first(
     edges.sort_by_key(|edge| {
         (
             !first.contains(&edge.callee_id),
-            !callers.contains(&edge.caller_id),
             changed_files.contains(edge.caller_file.as_str()),
         )
     });
@@ -1576,11 +1572,11 @@ mod tests {
                 .ends_with("; 1 of 2 callers of edited or uncompared symbols shown")
         );
 
-        // The other call of an edited symbol's caller is next.
+        // Another call of `z` adds no file to read, so it takes no place early.
         let three = blast_of(&conn, &packet, 1, 3);
         assert_eq!(
             calls_at(&three, 1),
-            [("y", "odd"), ("z", "edited"), ("z", "kept")]
+            [("a", "kept"), ("y", "odd"), ("z", "edited")]
         );
 
         // Nothing that fits is dropped, and the files are read in the same order.
@@ -1594,6 +1590,13 @@ mod tests {
             all.must_touch_files,
             ["src/a.rs", "src/m.rs", "src/y.rs", "src/z.rs"]
         );
+    }
+
+    #[test]
+    fn blast_files_of_direct_callers_lead_when_every_symbol_is_edited() {
+        let conn = graph(&["edited"], &[("z", "edited"), ("a", "z")]);
+        let blast = blast_of(&conn, &compared_packet(&COMPARED[..1]), 2, 50);
+        assert_eq!(blast.read_order(), ["src/z.rs", "src/a.rs"]);
     }
 
     #[test]
