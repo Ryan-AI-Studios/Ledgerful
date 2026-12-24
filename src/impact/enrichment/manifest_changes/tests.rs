@@ -341,6 +341,12 @@ fn odd_urls_show_no_secret() {
         "https://u:secret/@example.com/a",
         "https://us/er:secret@example.com/a",
         "https://us#x:secret@example.com/a",
+        "https://us#secret@example.com/a",
+        "https://secret#@example.com/a",
+        "https://us.er#secret@example.com/a",
+        "https://secret/x@example.com/a",
+        "github:secret@me/a",
+        "//u:secret@example.com/a",
         "https://example.com:8443/a.tgz?user=me@example.com&token=secret",
         "https://u:p@example.com/a.tgz?email=me@example.com&token=secret",
         "https://example.com/a;token=secret",
@@ -396,6 +402,7 @@ fn odd_urls_show_no_secret() {
         "workspace:*",
         "file:../a",
         "me/a#main",
+        "github:me/a#main",
     ] {
         assert_eq!(shown(plain), plain);
     }
@@ -456,8 +463,23 @@ fn a_dependency_through_the_workspace_table_is_named_for_its_use() {
         ["Dependency changed: a 2 → 1.2"]
     );
     let own = own.replace("dependencies", "dev-dependencies");
-    let impact = score(&[modified("Cargo.toml", &own, &with("dev-dependencies"))]);
-    assert_eq!(impact.weight, 0, "{:?}", impact.reasons);
+    assert_eq!(
+        cargo(&own, &with("dev-dependencies")),
+        ["Development dependency settings changed: a"]
+    );
+    assert_eq!(
+        cargo(&own, &with("dev-dependencies").replace("1.2", "2")),
+        ["Development dependency changed: a 1.2 → 2"]
+    );
+    assert_eq!(
+        cargo(&with("dev-dependencies"), &own),
+        ["Development dependency settings changed: a"]
+    );
+    let own = "[dependencies]\na = \"1.2\"\n";
+    assert_eq!(
+        cargo(own, &with("dev-dependencies")),
+        ["Dependency changed: a: normal → development"]
+    );
     // Already in the table, now also used.
     assert_eq!(
         cargo(table, &with("dependencies")),

@@ -2285,7 +2285,9 @@ dependencies with the previous version of the file.
   parts differ, the reason is `Dependency settings changed`.
 - An entry of `workspace.dependencies` counts as a normal dependency, since any
   member can use it. A dependency that takes its version from the table in the
-  same file shows that version.
+  same file shows that version, and a table entry that comes or goes with such a
+  dependency is no reason of its own. When the table is in another file, the
+  requirement reads `workspace`.
 - An entry of `dev-dependencies` or `devDependencies` starts with
   `Development dependency`, one of `build-dependencies` with `Build dependency`.
   A new or removed name is one reason, named for its strongest section.

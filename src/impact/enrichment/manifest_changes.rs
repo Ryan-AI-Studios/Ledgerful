@@ -281,6 +281,7 @@ fn shown(written: &str) -> String {
             Some(url) if scheme.chars().all(is_scheme_char) => format!("{scheme}://{url}"),
             _ => return HIDDEN_URL.to_string(),
         },
+        None if hides_a_user(text) => return HIDDEN_URL.to_string(),
         None => without_query(text),
     };
     let fragment = if names_a_version(fragment) {
@@ -298,6 +299,14 @@ fn is_scheme_char(c: char) -> bool {
 /// A character that a host, a path or the name of a branch is made of.
 fn is_plain_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | '+' | '%' | '/' | '@')
+}
+
+/// Whether a user can stand in a short form of a URL, such as `github:user@me/a`.
+fn hides_a_user(text: &str) -> bool {
+    ["//", "github:", "gitlab:", "bitbucket:", "gist:"]
+        .iter()
+        .any(|start| text.starts_with(start))
+        && text.contains('@')
 }
 
 fn without_query(text: &str) -> String {
@@ -318,10 +327,12 @@ fn plain_url(rest: &str) -> Option<String> {
         Some((user, host)) => (Some(user), host),
         None => (None, authority),
     };
-    // Behind a port or a user with a password, a later `@` can be the real one.
+    // A later `@` can be the real one, unless this is a full host with a path and
+    // without a port or a user with a password.
     let holds_no_secret = user.is_none_or(|user| user == "git");
     let (name, port) = host.split_once(':').unwrap_or((host, ""));
-    if tail.contains('@') && (!holds_no_secret || host.contains(':')) {
+    let is_full_host = name.contains('.') && !host.contains(':') && tail.starts_with('/');
+    if tail.contains('@') && !(holds_no_secret && is_full_host) {
         return None;
     }
     // `git@host:owner/repo` has a path in the place of the port.
@@ -422,6 +433,10 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
     let mut after = new.to_vec();
     // What is the same on both sides is no change.
     pair(&mut before, &mut after, |a, b| a == b);
+    // An entry that comes or goes with the dependency it serves is no partner
+    // for another one.
+    before.retain(|gone| !(serves(old, gone) && !in_workspace(new)));
+    after.retain(|added| !(serves(new, added) && !in_workspace(old)));
     let mut pairs = pair(&mut before, &mut after, |a, b| {
         a.kind == b.kind && a.place == b.place
     });
@@ -447,7 +462,7 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
     }
     // One more or one fewer table for a use that was there is a setting.
     for gone in before {
-        let edit = if used(new, &gone) || serves(old, &gone) {
+        let edit = if used(new, &gone) {
             DependencyEdit::Settings
         } else {
             DependencyEdit::Removed
@@ -455,7 +470,7 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
         found.insert((gone.kind, edit));
     }
     for added in after {
-        let edit = if used(old, &added) || serves(new, &added) {
+        let edit = if used(old, &added) {
             DependencyEdit::Settings
         } else {
             DependencyEdit::Added {
@@ -508,7 +523,12 @@ fn pair(
     pairs
 }
 
+fn in_workspace(side: &[Declaration]) -> bool {
+    side.iter().any(|d| d.place == WORKSPACE)
+}
+
 /// Whether `declaration` is the workspace entry of a dependency of the same file.
+/// The reason of that dependency says what changed.
 fn serves(side: &[Declaration], declaration: &Declaration) -> bool {
     declaration.place == WORKSPACE && side.iter().any(|d| d.requirement == INHERITED)
 }
