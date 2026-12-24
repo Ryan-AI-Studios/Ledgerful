@@ -7,6 +7,8 @@ pub use builder::CallGraphBuilder;
 pub(crate) use builder::{CallerLookupRow, lookup_caller_id};
 #[cfg(test)]
 pub(crate) use builder::{before_write_lock, parse_symbol_kind};
+#[cfg(test)]
+pub(crate) use state::set_built;
 pub use state::{CallGraphState, call_graph_state};
 pub(crate) use state::{
     build_ms, claim_post_commit_rebuild, generation as call_graph_generation,

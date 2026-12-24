@@ -981,10 +981,10 @@ bound and not tamper-evident. Names match `^[a-z0-9][a-z0-9._-]{0,63}$`;
 re-creating a name exits 1 with `BASELINE_EXISTS`, and an unknown name exits 1
 with `BASELINE_NOT_FOUND` (an error, not an incomparable result).
 
-A database migrated before `m57` makes the read commands fail with the existing
-schema error. On an older database, the first `baseline create --json` migrates
-it and writes the standard `[INFO] ... auto-migrated` notice to stderr while
-stdout carries the JSON envelope on success. The four commands reject a
+On an older database, the first ordinary command, reading ones included, migrates
+it, writes the standard `[INFO] ... auto-migrated` notice to stderr and then
+answers; stdout carries only the JSON envelope. In a terminal it asks first, and
+a "no" ends the command. The four commands reject a
 newer database with `BASELINE_SCHEMA_TOO_NEW` and the found and supported
 versions. Malformed fields in stored list/show rows yield `BASELINE_CORRUPT`
 with the row name.

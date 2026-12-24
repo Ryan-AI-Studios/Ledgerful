@@ -320,18 +320,9 @@ pub(crate) fn gather_semantic_chunks(
             if preview.content.is_empty() {
                 continue;
             }
-            // A later part of a long definition previews past its first line:
-            // the graph lookup needs the line the definition starts on.
-            let line = if offset == 0 || !include_kg_neighborhood {
-                preview.line
-            } else {
-                crate::commands::search::preview_semantic_hit(work_root, &file_path, &name, 0, 1)
-                    .line
-            };
             let hit = KgHit {
                 path: preview.path.clone(),
                 name: preview.name.clone(),
-                line,
             };
             if !hits.contains(&hit) {
                 hits.push(hit);
