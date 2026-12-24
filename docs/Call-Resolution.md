@@ -80,6 +80,12 @@ declarations that share one index row, such as `cfg` twins, differ.
 an older release wrote. `watch` alone does not, and keeps the candidates of the
 files that it has not read again.
 
+`watch` also keeps the calls into a file that it reads again from the files that
+it does not. Such a call keeps its status and evidence when the file still has a
+symbol of the same qualified name, name and kind, with the same visibility and
+number of parameters. Otherwise it is `UNRESOLVED` under the bare name until the
+next `index`; `watch` does not resolve it again.
+
 When one candidate is left, it is `RESOLVED`. That claims only that the others
 were not possible, not that this one is the target: the name can still be a
 closure, a macro or a symbol outside the index.

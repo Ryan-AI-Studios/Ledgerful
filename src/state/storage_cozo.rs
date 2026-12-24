@@ -585,6 +585,34 @@ impl CozoStorage {
         ))
     }
 
+    /// Remove the `relation` edges of these `(source, target)` pairs.
+    pub(crate) fn remove_edges(
+        &self,
+        pairs: &[(String, String)],
+        relation: EdgeKind,
+    ) -> Result<()> {
+        self.require_writable()?;
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let relation = relation.to_string();
+        let rows = pairs
+            .iter()
+            .map(|(source, target)| {
+                DataValue::List(Box::new(vec![
+                    DataValue::Str(source.as_str().into()),
+                    DataValue::Str(target.as_str().into()),
+                    DataValue::Str(relation.as_str().into()),
+                ]))
+            })
+            .collect();
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("batch".to_string(), DataValue::List(Box::new(rows)));
+        let script = "?[source, target, relation] <- $batch\n:rm edge {source, target, relation}";
+        self.run_script_with_params(script, params, ScriptMutability::Mutable)?;
+        Ok(())
+    }
+
     /// Remove every edge into one of `target_ids`, in one pass over the edges.
     pub fn remove_edges_for_target(&self, target_ids: &[String]) -> Result<()> {
         self.require_writable()?;

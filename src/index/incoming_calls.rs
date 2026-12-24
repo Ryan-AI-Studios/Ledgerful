@@ -1,0 +1,204 @@
+//! The calls into the files of a `watch` batch from files outside it (0763).
+//!
+//! Their callers are not read again, so the batch lets go of the callee before
+//! it deletes the rows of its files, and links the call again afterwards.
+
+use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE};
+use crate::index::rows::find_file_id_by_exact_path;
+use crate::platform::urn::symbol_urn;
+use crate::state::graph_kinds::NodeKind;
+use miette::{IntoDiagnostic, Result};
+use rusqlite::{Connection, OptionalExtension};
+use std::collections::{BTreeSet, HashSet};
+
+/// What a call is matched against besides the name (0762).
+#[derive(PartialEq, Eq)]
+struct CallFacts {
+    scope: Option<String>,
+    params: Option<String>,
+}
+
+impl CallFacts {
+    /// Whether a call that matched `self` still matches `new`. A row that an
+    /// older release wrote has no facts and proves no change.
+    fn still_match(&self, new: &Self) -> bool {
+        self == new || (self.scope.is_none() && self.params.is_none())
+    }
+}
+
+fn call_facts(metadata: Option<&str>) -> CallFacts {
+    let value: Option<serde_json::Value> =
+        metadata.and_then(|text| serde_json::from_str(text).ok());
+    let fact = |key: &str| {
+        value
+            .as_ref()
+            .and_then(|value| value.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    CallFacts {
+        scope: fact(META_CALL_SCOPE),
+        params: fact(META_CALL_PARAMS),
+    }
+}
+
+pub(crate) struct IncomingCall {
+    edge_id: i64,
+    callee_file_id: i64,
+    qualified_name: String,
+    symbol_name: String,
+    symbol_kind: String,
+    facts: CallFacts,
+    /// The graph store node of the caller.
+    source: String,
+    /// The graph store node of the callee.
+    target: String,
+}
+
+/// Call it before the rows of `paths` are deleted: the calls keep their row,
+/// without a callee until [`relink`].
+pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCall>> {
+    let mut batch = BTreeSet::new();
+    for path in paths {
+        if let Some(id) = find_file_id_by_exact_path(conn, path)? {
+            batch.insert(id);
+        }
+    }
+
+    // `CROSS JOIN` keeps the order: the edge index starts with the callee symbol.
+    let mut read = conn
+        .prepare(
+            "SELECT e.id, e.caller_file_id, cf.file_path, cs.qualified_name, f.file_path, \
+                    s.qualified_name, s.symbol_name, s.symbol_kind, s.metadata \
+             FROM project_symbols s \
+             CROSS JOIN structural_edges e ON e.callee_symbol_id = s.id \
+             JOIN project_symbols cs ON cs.id = e.caller_symbol_id \
+             JOIN project_files cf ON cf.id = e.caller_file_id \
+             JOIN project_files f ON f.id = s.file_id \
+             WHERE s.file_id = ?1 \
+             ORDER BY e.id",
+        )
+        .into_diagnostic()?;
+    let mut calls = Vec::new();
+    for &file_id in &batch {
+        let mut rows = read.query([file_id]).into_diagnostic()?;
+        while let Some(row) = rows.next().into_diagnostic()? {
+            // A caller in the batch is resolved again from its new text.
+            let caller_file_id: i64 = row.get(1).into_diagnostic()?;
+            if batch.contains(&caller_file_id) {
+                continue;
+            }
+            let caller_path: String = row.get(2).into_diagnostic()?;
+            let caller_name: String = row.get(3).into_diagnostic()?;
+            let callee_path: String = row.get(4).into_diagnostic()?;
+            let qualified_name: String = row.get(5).into_diagnostic()?;
+            let metadata: Option<String> = row.get(8).into_diagnostic()?;
+            calls.push(IncomingCall {
+                edge_id: row.get(0).into_diagnostic()?,
+                callee_file_id: file_id,
+                source: symbol_urn(NodeKind::Symbol, &caller_path, &caller_name),
+                target: symbol_urn(NodeKind::Symbol, &callee_path, &qualified_name),
+                qualified_name,
+                symbol_name: row.get(6).into_diagnostic()?,
+                symbol_kind: row.get(7).into_diagnostic()?,
+                facts: call_facts(metadata.as_deref()),
+            });
+        }
+    }
+
+    let mut update = conn
+        .prepare(
+            "UPDATE structural_edges SET callee_symbol_id = NULL, callee_file_id = NULL \
+             WHERE id = ?1",
+        )
+        .into_diagnostic()?;
+    for call in &calls {
+        update.execute([call.edge_id]).into_diagnostic()?;
+    }
+    Ok(calls)
+}
+
+/// Call it after the new symbols of the batch are in. A call gets its callee
+/// back when the file still has it as it was; otherwise it is unresolved, by
+/// name. Returns the `(source, target)` links that the graph store must drop.
+pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(String, String)>> {
+    let mut find = conn
+        .prepare(
+            "SELECT id, metadata FROM project_symbols \
+             WHERE file_id = ?1 AND qualified_name = ?2 AND symbol_kind = ?3 \
+             AND symbol_name = ?4",
+        )
+        .into_diagnostic()?;
+    let mut link = conn
+        .prepare(
+            "UPDATE structural_edges SET callee_symbol_id = ?2, callee_file_id = ?3 \
+             WHERE id = ?1",
+        )
+        .into_diagnostic()?;
+    // A graph build keeps `scip:` rows, so an unresolved one would stay for good.
+    let mut unlink = conn
+        .prepare(
+            "UPDATE structural_edges SET unresolved_callee = ?2, resolution_status = 'UNRESOLVED', \
+             evidence = CASE WHEN evidence LIKE 'scip:%' THEN 'watch:unlinked' ELSE evidence END \
+             WHERE id = ?1",
+        )
+        .into_diagnostic()?;
+
+    let mut linked = HashSet::new();
+    let mut unlinked = Vec::new();
+    for call in calls {
+        let found: Option<(i64, Option<String>)> = find
+            .query_row(
+                rusqlite::params![
+                    call.callee_file_id,
+                    call.qualified_name,
+                    call.symbol_kind,
+                    call.symbol_name
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .into_diagnostic()?;
+        match found.filter(|(_, metadata)| call.facts.still_match(&call_facts(metadata.as_deref())))
+        {
+            Some((symbol_id, _)) => {
+                link.execute(rusqlite::params![
+                    call.edge_id,
+                    symbol_id,
+                    call.callee_file_id
+                ])
+                .into_diagnostic()?;
+                linked.insert((call.source.as_str(), call.target.as_str()));
+            }
+            None => {
+                unlink
+                    .execute(rusqlite::params![call.edge_id, call.symbol_name])
+                    .into_diagnostic()?;
+                unlinked.push((call.source.as_str(), call.target.as_str()));
+            }
+        }
+    }
+    // Symbols of one qualified name and different kinds share a node.
+    Ok(unlinked
+        .into_iter()
+        .filter(|pair| !linked.contains(pair))
+        .map(|(source, target)| (source.to_string(), target.to_string()))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_fact_ends_the_match_and_a_missing_one_does_not() {
+        let open = call_facts(Some(r#"{"callParams":"1"}"#));
+        let private = call_facts(Some(r#"{"callParams":"1","callScope":"private"}"#));
+        let two = call_facts(Some(r#"{"callParams":"2"}"#));
+        assert!(open.still_match(&call_facts(Some(r#"{"callParams":"1"}"#))));
+        assert!(!open.still_match(&private));
+        assert!(!open.still_match(&two));
+        assert!(!private.still_match(&open));
+        assert!(call_facts(None).still_match(&private));
+    }
+}
