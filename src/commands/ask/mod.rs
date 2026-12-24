@@ -2,6 +2,7 @@ pub(crate) mod backend;
 pub(crate) mod context;
 pub(crate) mod execute;
 pub(crate) mod gather;
+pub(crate) mod graph;
 pub(crate) mod legacy_complete;
 pub(crate) mod mix;
 pub(crate) mod render;
@@ -50,7 +51,8 @@ pub(crate) fn finish_printed_ask(stop_reason: Option<&str>) -> miette::Result<()
 }
 
 // Re-expose private implementation helpers to the submodules that need them.
-pub(crate) use context::{fetch_kg_bm25, fetch_kg_neighborhood, gather_semantic_chunks};
+pub(crate) use context::gather_semantic_chunks;
+pub(crate) use graph::fetch_kg_bm25;
 pub(crate) use render::{degrade_to_context, execute_ask_with_providers, run_gemini_synthesis};
 
 #[cfg(test)]

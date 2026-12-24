@@ -91,6 +91,8 @@ pub fn build_native_graph(
         deploy_manifests: Vec::new(),
     };
 
+    drop_node_text_index(cozo);
+
     let files_indexed = phase_files(&mut ctx)?;
     let symbols_indexed = phase_symbols(&mut ctx)?;
     phase_call_edges(&mut ctx)?;
@@ -151,6 +153,23 @@ pub fn build_native_graph(
         files_indexed,
         symbols_indexed,
     })
+}
+
+/// No query reads the label text index that older releases created, and every
+/// node write pays for it (0744). Only a graph build drops it, never `ask`.
+fn drop_node_text_index(cozo: &CozoStorage) {
+    if cozo.is_read_only() {
+        return;
+    }
+    let dropped = cozo.get_indices("node").and_then(|indices| {
+        if indices.iter().any(|name| name == "fts_idx") {
+            cozo.run_script("::fts drop node:fts_idx")?;
+        }
+        Ok(())
+    });
+    if let Err(e) = dropped {
+        tracing::warn!("Failed to drop the unused node text index: {e}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1927,5 +1946,24 @@ mod tests {
         assert_eq!(read(), (1, false), "not UTF-8");
         std::fs::write(dir.join("b.cedar"), GOOD).expect("b");
         assert_eq!(read(), (2, true));
+    }
+}
+
+#[cfg(test)]
+mod node_text_index_tests {
+    use super::*;
+
+    #[test]
+    fn a_graph_build_drops_the_older_node_text_index_once() {
+        let cozo = CozoStorage::new_in_memory().expect("store");
+        let indices = || format!("{:?}", cozo.get_indices("node").expect("indices"));
+        assert!(!indices().contains("fts_idx"), "{}", indices());
+        cozo.run_script("::fts create node:fts_idx {extractor: label, tokenizer: Simple}")
+            .expect("older index");
+        assert!(indices().contains("fts_idx"), "{}", indices());
+        drop_node_text_index(&cozo);
+        assert!(!indices().contains("fts_idx"), "{}", indices());
+        drop_node_text_index(&cozo);
+        assert!(!indices().contains("fts_idx"), "{}", indices());
     }
 }

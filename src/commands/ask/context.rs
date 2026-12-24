@@ -1,3 +1,4 @@
+use crate::commands::ask::graph::{KgHit, fetch_kg_neighborhood};
 use crate::config::model::LocalModelConfig;
 use crate::gemini::modes::GeminiMode;
 use crate::impact::packet::ImpactPacket;
@@ -188,6 +189,8 @@ pub(crate) enum SemanticGather {
     Chunks {
         chunks: Vec<pruner::RankedChunk>,
         read_failed: usize,
+        /// The call graph query failed: the chunks say nothing about links.
+        kg_failed: bool,
     },
     /// Semantic path not usable (no Cozo, backend not configured, etc.).
     Skipped { reason: String },
@@ -297,13 +300,12 @@ pub(crate) fn gather_semantic_chunks(
     };
 
     let mut relevant_chunks = Vec::new();
-    let mut semantic_symbols = std::collections::HashSet::new();
+    let mut hits: Vec<KgHit> = Vec::new();
 
     let mut read_failed = 0;
     for (file_path, name, offset, dist) in results {
         let score = 1.0 - (dist / 2.0);
         if score >= config.chunk_min_similarity {
-            semantic_symbols.insert(name.clone());
             let preview = crate::commands::search::preview_semantic_hit(
                 work_root,
                 &file_path,
@@ -318,6 +320,13 @@ pub(crate) fn gather_semantic_chunks(
             if preview.content.is_empty() {
                 continue;
             }
+            let hit = KgHit {
+                path: preview.path.clone(),
+                name: preview.name.clone(),
+            };
+            if !hits.contains(&hit) {
+                hits.push(hit);
+            }
             relevant_chunks.push(pruner::RankedChunk {
                 source: format!("{}::{}", preview.path, preview.name),
                 content: preview.content,
@@ -326,100 +335,26 @@ pub(crate) fn gather_semantic_chunks(
         }
     }
 
-    if include_kg_neighborhood
-        && !semantic_symbols.is_empty()
-        && let Some(kg_ctx) =
-            fetch_kg_neighborhood(cozo, semantic_symbols.iter().map(|s| s.as_str()))
-    {
-        relevant_chunks.push(pruner::RankedChunk {
-            source: "Knowledge Graph".to_string(),
-            content: kg_ctx,
-            score: 1.0,
-        });
+    let mut kg_failed = false;
+    if include_kg_neighborhood {
+        match fetch_kg_neighborhood(storage.get_connection(), &hits) {
+            Ok(Some(content)) => relevant_chunks.push(pruner::RankedChunk {
+                source: "Knowledge Graph".to_string(),
+                content,
+                score: 1.0,
+            }),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("Call graph lookup failed: {e}");
+                kg_failed = true;
+            }
+        }
     }
 
     SemanticGather::Chunks {
         chunks: relevant_chunks,
         read_failed,
-    }
-}
-
-/// CR7: Run the KG neighborhood edge query for a set of symbol names and return a
-/// formatted context string, or `None` if no relevant edges are found.
-pub(crate) fn fetch_kg_neighborhood(
-    cozo: &crate::state::storage_cozo::CozoStorage,
-    symbols: impl Iterator<Item = impl AsRef<str>>,
-) -> Option<String> {
-    let symbols_array = symbols
-        .map(|s| format!("'{}'", escape_cozo_string(s.as_ref())))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if symbols_array.is_empty() {
-        return None;
-    }
-    let script = format!(
-        r#"
-        ?[caller, callee, relation] := *edge{{source: caller, target: callee, relation: relation}},
-                                       caller in [{symbols_array}] or callee in [{symbols_array}]
-        :limit 50
-    "#
-    );
-    let res = cozo.run_script(&script).ok()?;
-    let mut kg_context = String::from("Knowledge Graph Relationships:\n");
-    for row in res.rows {
-        if let (
-            Some(cozo::DataValue::Str(caller)),
-            Some(cozo::DataValue::Str(callee)),
-            Some(cozo::DataValue::Str(rel)),
-        ) = (row.first(), row.get(1), row.get(2))
-        {
-            kg_context.push_str(&format!("- {} {} {}\n", caller, rel, callee));
-        }
-    }
-    if kg_context.len() > 30 {
-        Some(kg_context)
-    } else {
-        None
-    }
-}
-
-/// CRX1: Perform BM25 text search on KG nodes when semantic index is absent.
-pub(crate) fn fetch_kg_bm25(
-    cozo: &crate::state::storage_cozo::CozoStorage,
-    query: &str,
-    limit: usize,
-) -> Option<String> {
-    let escaped_query = escape_cozo_string(query);
-    let script = format!(
-        r#"
-        ?[id, label, category] := *node{{id, label, category}},
-          label ~ '(?i).*{}.*'
-        :limit {limit}
-    "#,
-        escaped_query
-    );
-
-    let res = cozo.run_script(&script).ok()?;
-    if res.rows.is_empty() {
-        return None;
-    }
-
-    let mut kg_context = String::from("Knowledge Graph (Text Search) Matches:\n");
-    for row in res.rows {
-        if let (
-            Some(cozo::DataValue::Str(id)),
-            Some(cozo::DataValue::Str(label)),
-            Some(cozo::DataValue::Str(category)),
-        ) = (row.first(), row.get(1), row.get(2))
-        {
-            kg_context.push_str(&format!("- [{}] {} ({})\n", category, label, id));
-        }
-    }
-
-    if kg_context.len() > 40 {
-        Some(kg_context)
-    } else {
-        None
+        kg_failed,
     }
 }
 
@@ -431,22 +366,6 @@ mod tests {
     use crate::impact::packet::ImpactPacket;
     use crate::state::layout::Layout;
     use crate::state::storage::StorageManager;
-
-    /// `None` from this function is one gather reason: a script error
-    /// (`run_script().ok()`), zero rows, or a formatted context of 40
-    /// characters or fewer. The header alone is under that floor.
-    #[test]
-    #[allow(non_snake_case)]
-    fn fetch_kg_bm25__zero_rows__returns_none() {
-        let header = "Knowledge Graph (Text Search) Matches:\n";
-        assert!(
-            header.len() <= 40,
-            "header-only BM25 context stays at or under 40 characters, len={}",
-            header.len()
-        );
-        let cozo = crate::state::storage_cozo::CozoStorage::new_in_memory().expect("cozo");
-        assert!(fetch_kg_bm25(&cozo, "zzzz-absent-label", 5).is_none());
-    }
 
     /// 0152: relative semantic keys must open via work_root join, not CWD.
     #[test]
