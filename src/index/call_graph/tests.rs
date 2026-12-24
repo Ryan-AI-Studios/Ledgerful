@@ -1174,6 +1174,134 @@ pub fn outside(value: Option<u8>, page: Page) {
     assert_eq!(dump(&engine.indexer), full);
 }
 
+/// 0753: no link that the language does not allow, the same on the full build
+/// and after `watch` indexed the callers.
+#[test]
+fn impossible_links_are_left_out_on_every_index_path() {
+    use crate::config::model::Config;
+    use crate::index::incremental::IncrementalSyncEngine;
+    use crate::index::orchestrator::ProjectIndexer;
+    use crate::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
+    use camino::Utf8PathBuf;
+    use std::fs;
+
+    fn dump(indexer: &ProjectIndexer) -> Vec<(String, String, String)> {
+        let mut stmt = indexer
+            .storage()
+            .get_connection()
+            .prepare(
+                "SELECT caller.qualified_name, \
+                        COALESCE(callee.qualified_name, se.unresolved_callee, ''), \
+                        se.resolution_status \
+                 FROM structural_edges se \
+                 JOIN project_symbols caller ON se.caller_symbol_id = caller.id \
+                 LEFT JOIN project_symbols callee ON se.callee_symbol_id = callee.id \
+                 ORDER BY 1, 2, 3",
+            )
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    let callers = [
+        (
+            "src/caller.rs",
+            r#"use crate::support::imported;
+pub fn product(agent: Agent) {
+    agent.route();
+    handler();
+    mutate();
+    imported();
+    local();
+    only();
+    paint();
+    spawn_native();
+    TempEnv::set();
+    Lang::handler();
+}
+fn local() {}
+"#,
+        ),
+        (
+            "tests/suite.rs",
+            "fn suite(router: Router) {\n    router.route();\n    mutate();\n}\n",
+        ),
+        ("native/io.c", "void shut(void) {\n    exit(1);\n}\n"),
+        ("tools/run.py", "def run():\n    paint()\n"),
+    ];
+    let others = [
+        (
+            "src/lib.rs",
+            "mod caller;\nmod support;\n#[cfg(test)]\n#[path = \"../tests/common/guard.rs\"]\nmod guard;\n",
+        ),
+        (
+            "src/support.rs",
+            "pub fn imported() {}\npub fn only() {}\npub struct Lang;\nimpl Lang {\n    pub fn handler() {}\n}\npub struct Log;\nimpl Log {\n    pub fn exit(&self) {}\n}\n",
+        ),
+        (
+            "tests/common/guard.rs",
+            "pub struct TempEnv;\nimpl TempEnv {\n    pub fn set() {}\n}\n",
+        ),
+        (
+            "tests/helpers.rs",
+            "pub struct Router;\nimpl Router {\n    pub fn route(&self) {}\n}\npub fn mutate() {}\npub fn only() {}\n",
+        ),
+        ("web/view.js", "function paint() {}\n"),
+        (
+            "native/spawn.c",
+            "int spawn_native(void) {\n    return 0;\n}\n",
+        ),
+    ];
+    let repo = tempfile::tempdir().expect("repo");
+    let state = tempfile::tempdir().expect("state");
+    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
+    for (path, content) in callers.iter().chain(others.iter()) {
+        let file = repo.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+    }
+    let storage = StorageManager::init(&state.path().join("ledger.db")).expect("storage");
+    let mut indexer = ProjectIndexer::new(storage, root.clone(), Config::default());
+    indexer.full_index().expect("full index");
+    indexer.build_call_graph().expect("build");
+    let full = dump(&indexer);
+
+    for (caller, callee, status) in [
+        ("product", "route", "UNRESOLVED"),
+        ("product", "handler", "UNRESOLVED"),
+        ("product", "mutate", "UNRESOLVED"),
+        ("product", "imported", "RESOLVED"),
+        ("product", "local", "RESOLVED"),
+        ("product", "only", "RESOLVED"),
+        ("product", "paint", "UNRESOLVED"),
+        ("product", "spawn_native", "AMBIGUOUS"),
+        ("product", "TempEnv.set", "RESOLVED"),
+        ("product", "Lang.handler", "RESOLVED"),
+        ("suite", "Router.route", "RESOLVED"),
+        ("suite", "mutate", "RESOLVED"),
+        ("shut", "exit", "AMBIGUOUS"),
+        ("run", "paint", "UNRESOLVED"),
+    ] {
+        let edge = (caller.to_string(), callee.to_string(), status.to_string());
+        assert!(full.contains(&edge), "missing {edge:?} in {full:?}");
+    }
+
+    let mut engine = IncrementalSyncEngine::new(indexer, root.clone());
+    let events = callers
+        .iter()
+        .map(|(path, _)| WatchEvent {
+            path: root.join(path),
+            kind: WatchEventKind::Modify,
+        })
+        .collect();
+    engine
+        .process_batch(&WatchBatch::new(events))
+        .expect("watch");
+    assert_eq!(dump(&engine.indexer), full);
+}
+
 /// 0740: `Self::name` and calls with type arguments are bound, the same on the
 /// full build and after `watch` indexed the caller.
 #[test]

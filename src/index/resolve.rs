@@ -49,8 +49,9 @@ pub struct ResolveInput<'a> {
     /// Set for a Rust `x.name(..)` or `Self::name(..)` call, from
     /// [`rust_method_call`].
     pub rust_method_call: Option<RustMethodCall<'a>>,
-    /// The indexed Rust files, from [`rust_file_ids`].
-    pub rust_files: &'a HashSet<i64>,
+    /// What each indexed file is, from [`file_facts`]. A file that is not
+    /// here has no known language and is in no test folder.
+    pub files: &'a FileFacts,
 }
 
 /// A call written `receiver.name(..)` or `Self::name(..)` in a Rust file.
@@ -61,28 +62,102 @@ pub struct RustMethodCall<'a> {
     pub self_type: Option<&'a str>,
 }
 
-/// The files of `(file_id, file_path)` pairs that are Rust.
-pub fn rust_file_ids<'a>(files: impl IntoIterator<Item = (i64, &'a str)>) -> HashSet<i64> {
-    files
+/// The language of a file, as far as a call is concerned: JavaScript and
+/// TypeScript are one, and so are C and C++.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Rust,
+    Script,
+    C,
+    Python,
+    Go,
+    Java,
+}
+
+/// `None` for a file of a language whose calls are not indexed.
+pub fn file_family(path: &str) -> Option<Family> {
+    let extension = std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "rs" => Some(Family::Rust),
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Some(Family::Script),
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "h++" => Some(Family::C),
+        "py" | "pyi" => Some(Family::Python),
+        "go" => Some(Family::Go),
+        "java" => Some(Family::Java),
+        _ => None,
+    }
+}
+
+/// What the resolver knows of one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFact {
+    pub family: Option<Family>,
+    /// In a `tests`, `benches` or `examples` folder of a crate or of the
+    /// repository.
+    pub test_program: bool,
+}
+
+/// file_id → [`FileFact`].
+pub type FileFacts = HashMap<i64, FileFact>;
+
+/// The facts of `(file_id, file_path)` pairs. Pass every indexed file: a folder
+/// is the root of a crate when some file is in a `src` folder below it.
+pub fn file_facts<'a>(files: impl IntoIterator<Item = (i64, &'a str)>) -> FileFacts {
+    let files: Vec<(i64, String)> = files
         .into_iter()
-        .filter(|(_, path)| {
-            std::path::Path::new(path)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+        .map(|(id, path)| (id, path.replace('\\', "/")))
+        .collect();
+    let mut crate_roots: HashSet<String> = HashSet::new();
+    for (_, path) in &files {
+        let parts: Vec<&str> = path.split('/').collect();
+        for (i, part) in parts.iter().enumerate().take(parts.len().saturating_sub(1)) {
+            if *part == "src" {
+                crate_roots.insert(parts[..i].join("/"));
+            }
+        }
+    }
+    files
+        .iter()
+        .map(|(id, path)| {
+            let fact = FileFact {
+                family: file_family(path),
+                test_program: in_test_folder(path, &crate_roots),
+            };
+            (*id, fact)
         })
-        .map(|(id, _)| id)
         .collect()
+}
+
+/// A test folder lies beside a `src` folder or at the root, never inside `src`.
+fn in_test_folder(path: &str, crate_roots: &HashSet<String>) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let folders = &parts[..parts.len().saturating_sub(1)];
+    for (i, folder) in folders.iter().enumerate() {
+        if *folder == "src" {
+            return false;
+        }
+        if matches!(*folder, "tests" | "benches" | "examples")
+            && (i == 0 || crate_roots.contains(&folders[..i].join("/")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// `Some` when the Rust method rules apply to `call`.
 pub fn rust_method_call<'a>(
     call: &'a CallEdge,
     caller_file_id: i64,
-    rust_files: &HashSet<i64>,
+    files: &FileFacts,
 ) -> Option<RustMethodCall<'a>> {
     // A `Self::name` call is `DIRECT` and is known by its `self_type`.
     let applies = call.call_kind == CallKind::MethodCall || call.self_type.is_some();
-    (applies && rust_files.contains(&caller_file_id)).then_some(RustMethodCall {
+    let rust = files.get(&caller_file_id).and_then(|f| f.family) == Some(Family::Rust);
+    (applies && rust).then_some(RustMethodCall {
         self_type: call.self_type.as_deref(),
     })
 }
@@ -177,11 +252,62 @@ pub fn build_resolve_maps(
     (by_bare, by_qn)
 }
 
-fn callable_only(candidates: &[ResolveCandidate]) -> Vec<&ResolveCandidate> {
-    candidates
-        .iter()
-        .filter(|c| is_callable_kind(&c.symbol_kind))
-        .collect()
+impl ResolveInput<'_> {
+    fn family(&self, file_id: i64) -> Option<Family> {
+        self.files.get(&file_id).and_then(|f| f.family)
+    }
+
+    fn test_program(&self, file_id: i64) -> bool {
+        self.files.get(&file_id).is_some_and(|f| f.test_program)
+    }
+
+    /// The families of the caller and of `c`, when both are known and differ.
+    fn other_language(&self, c: &ResolveCandidate) -> Option<(Family, Family)> {
+        let caller = self.family(self.caller_file_id)?;
+        let callee = self.family(c.file_id)?;
+        (caller != callee).then_some((caller, callee))
+    }
+
+    /// The candidates that can be a call target: callables of the caller's
+    /// language.
+    fn callable<'c>(&self, candidates: &'c [ResolveCandidate]) -> Vec<&'c ResolveCandidate> {
+        candidates
+            .iter()
+            .filter(|c| is_callable_kind(&c.symbol_kind) && self.other_language(c).is_none())
+            .collect()
+    }
+
+    /// A test, bench or example program is not part of the other code.
+    fn reaches(&self, c: &ResolveCandidate) -> bool {
+        !self.test_program(c.file_id) || self.test_program(self.caller_file_id)
+    }
+
+    /// A plain Rust call `name(..)` never calls a method. Unless a binding of
+    /// the file names it, it does not reach into a test program either.
+    fn retain_plain_targets(&self, name: &str, matches: &mut Vec<&ResolveCandidate>) {
+        if self.family(self.caller_file_id) != Some(Family::Rust) {
+            return;
+        }
+        let bound = self.caller_bindings.contains_key(name);
+        matches.retain(|c| !c.qualified_name.contains('.') && (bound || self.reaches(c)));
+    }
+
+    /// Whether the callee can be a foreign function: a callable of its name is
+    /// in another language, and one of the two is C or C++.
+    fn may_be_foreign_call(&self) -> bool {
+        let name = normalize_callee_name(self.callee_name);
+        let candidates = if name.contains('.') {
+            self.candidates_by_qualified.get(&name)
+        } else {
+            self.candidates_by_bare_name.get(&name)
+        };
+        candidates.into_iter().flatten().any(|c| {
+            is_callable_kind(&c.symbol_kind)
+                && self
+                    .other_language(c)
+                    .is_some_and(|(a, b)| a == Family::C || b == Family::C)
+        })
+    }
 }
 
 fn resolved(c: &ResolveCandidate) -> ResolveResult {
@@ -228,6 +354,9 @@ fn unresolved(original: &str) -> ResolveResult {
 /// 4. Bare single-segment path (callable kinds only): 0 Unresolved, 1 Resolved,
 ///    >1 with exactly one same-file → that one, else Ambiguous.
 ///
+/// A candidate of another language is never one. When that leaves a call
+/// without any, and it can be a foreign function call, it is `AMBIGUOUS`.
+///
 /// Multi-segment names that miss QN (`json.loads`, `axios.get`, `s.process`)
 /// stay **Unresolved**. That is intentional: bare-segment fallthrough would
 /// fabricate edges to same-file Methods named `loads`/`get`/`process`.
@@ -242,12 +371,21 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
         return resolve_rust_method(&input, original, call);
     }
 
+    let result = resolve_named(&input, original);
+    if result.status == ResolutionStatus::Unresolved && input.may_be_foreign_call() {
+        ambiguous(original)
+    } else {
+        result
+    }
+}
+
+/// Every call that is not a Rust method call.
+fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     let normalized = normalize_callee_name(original);
     let multi_segment = normalized.contains('.');
 
     // --- 0092 Part 1: module + binding arm (ahead of QN) ---
-    if multi_segment
-        && let Some(result) = resolve_via_module_bindings(&input, original, &normalized)
+    if multi_segment && let Some(result) = resolve_via_module_bindings(input, original, &normalized)
     {
         return result;
     }
@@ -263,7 +401,10 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
             .get(normalized.as_str())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let qn_matches = callable_only(qn_raw);
+        let mut qn_matches = input.callable(qn_raw);
+        if !multi_segment {
+            input.retain_plain_targets(&normalized, &mut qn_matches);
+        }
         match qn_matches.len() {
             1 => return resolved(qn_matches[0]),
             0 if multi_segment => {
@@ -287,7 +428,8 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
         .get(bare)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let matches = callable_only(bare_raw);
+    let mut matches = input.callable(bare_raw);
+    input.retain_plain_targets(bare, &mut matches);
 
     pick_by_name(input.caller_file_id, original, matches)
 }
@@ -332,7 +474,8 @@ fn resolve_rust_method(
             .get(&format!("{type_name}.{}", self_path.unwrap_or(name)))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let mut own = callable_only(qualified)
+        let mut own = input
+            .callable(qualified)
             .into_iter()
             .filter(|c| c.file_id == input.caller_file_id);
         if let (Some(method), None) = (own.next(), own.next()) {
@@ -348,9 +491,14 @@ fn resolve_rust_method(
         .get(name)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let methods: Vec<&ResolveCandidate> = callable_only(bare)
+    let methods: Vec<&ResolveCandidate> = input
+        .callable(bare)
         .into_iter()
-        .filter(|c| c.qualified_name.contains('.') && input.rust_files.contains(&c.file_id))
+        .filter(|c| {
+            c.qualified_name.contains('.')
+                && input.family(c.file_id) == Some(Family::Rust)
+                && input.reaches(c)
+        })
         .collect();
 
     if !is_std_method(name) {
@@ -510,7 +658,7 @@ fn resolve_through_use(
         .get(&format!("{name}.{method}"))
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let matches = callable_only(qualified);
+    let matches = input.callable(qualified);
     // Of two types with this name, the import may mean the one without the
     // method (a derived `default` has no symbol).
     let declared = input
@@ -557,7 +705,8 @@ fn resolve_in_caller_file(input: &ResolveInput<'_>, original: &str, bare: &str) 
         .get(bare)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let matches: Vec<&ResolveCandidate> = callable_only(bare_raw)
+    let matches: Vec<&ResolveCandidate> = input
+        .callable(bare_raw)
         .into_iter()
         .filter(|c| c.file_id == input.caller_file_id)
         .collect();
@@ -582,7 +731,8 @@ fn resolve_in_module(
                 .get(&name)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            callable_only(qn_raw)
+            input
+                .callable(qn_raw)
                 .into_iter()
                 .filter(|c| {
                     input
@@ -597,7 +747,8 @@ fn resolve_in_module(
                 .get(&name)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            callable_only(bare_raw)
+            input
+                .callable(bare_raw)
                 .into_iter()
                 .filter(|c| {
                     input
@@ -666,7 +817,7 @@ mod tests {
             caller_bindings: &bindings,
             module_path_by_file: &modules,
             rust_method_call: None,
-            rust_files: &HashSet::new(),
+            files: &FileFacts::new(),
         })
     }
 
@@ -688,7 +839,7 @@ mod tests {
             caller_bindings: bindings,
             module_path_by_file: modules,
             rust_method_call: None,
-            rust_files: &HashSet::new(),
+            files: &FileFacts::new(),
         })
     }
 
@@ -699,7 +850,7 @@ mod tests {
         candidates: Vec<ResolveCandidate>,
     ) -> ResolveResult {
         let (by_bare, by_qn) = maps(candidates);
-        let rust_files = rust_file_ids([(10, "src/a.rs"), (20, "src/b.RS"), (30, "web/c.js")]);
+        let files = file_facts([(10, "src/a.rs"), (20, "src/b.RS"), (30, "web/c.js")]);
         resolve_callee(ResolveInput {
             callee_name: name,
             caller_file_id: 10,
@@ -709,7 +860,7 @@ mod tests {
             caller_bindings: &empty_bindings(),
             module_path_by_file: &empty_modules(),
             rust_method_call: Some(RustMethodCall { self_type }),
-            rust_files: &rust_files,
+            files: &files,
         })
     }
 
@@ -795,6 +946,127 @@ mod tests {
         let here = cand(3, 10, "state_subdir", "Here.state_subdir", "Function");
         let r = run_method("state_subdir", None, vec![one, two, here]);
         assert_eq!(r.callee_symbol_id, Some(3));
+    }
+
+    #[test]
+    fn test_folders_are_those_of_a_crate_or_the_repository() {
+        let paths = [
+            ("tests/a.rs", true),
+            ("benches/a.rs", true),
+            ("examples/demo/main.rs", true),
+            ("crates\\one\\tests\\a.rs", true),
+            ("crates/one/src/lib.rs", false),
+            ("src/tests/a.rs", false),
+            ("src/examples/a.rs", false),
+            ("docs/examples/a.rs", false),
+            ("src/tests.rs", false),
+        ];
+        let files = file_facts(
+            paths
+                .iter()
+                .enumerate()
+                .map(|(id, (path, _))| (id as i64, *path)),
+        );
+        for (id, (path, expected)) in paths.iter().enumerate() {
+            let found = files.get(&(id as i64)).map(|f| f.test_program);
+            assert_eq!(found, Some(*expected), "{path}");
+        }
+    }
+
+    /// Files by id: 10 and 20 product Rust, 30 JavaScript, 40 a Rust test,
+    /// 50 C, 60 TypeScript, 70 Python.
+    fn run_in_files(
+        callee: &str,
+        caller_file: i64,
+        candidates: Vec<ResolveCandidate>,
+        bound: &[&str],
+    ) -> ResolveResult {
+        let (by_bare, by_qn) = maps(candidates);
+        let files = file_facts([
+            (10, "src/a.rs"),
+            (20, "src/b.rs"),
+            (30, "web/c.js"),
+            (40, "tests/t.rs"),
+            (50, "native/n.c"),
+            (60, "web/d.ts"),
+            (70, "tools/e.py"),
+        ]);
+        let bindings: HashMap<String, BindingInfo> = bound
+            .iter()
+            .map(|name| {
+                let binding = BindingInfo {
+                    source_path: format!("crate::x::{name}"),
+                    binding_kind: "use".to_string(),
+                    is_enumerable: true,
+                    is_local: true,
+                };
+                (name.to_string(), binding)
+            })
+            .collect();
+        resolve_callee(ResolveInput {
+            callee_name: callee,
+            caller_file_id: caller_file,
+            candidates_by_bare_name: &by_bare,
+            candidates_by_qualified: &by_qn,
+            caller_module_path: None,
+            caller_bindings: &bindings,
+            module_path_by_file: &empty_modules(),
+            rust_method_call: None,
+            files: &files,
+        })
+    }
+
+    #[test]
+    fn plain_rust_call_takes_free_functions_only() {
+        let method = cand(1, 10, "handler", "Lang.handler", "Function");
+        let r = run_in_files("handler", 10, vec![method.clone()], &[]);
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+        // What is left alone is the target.
+        let free = cand(2, 20, "handler", "handler", "Function");
+        let r = run_in_files("handler", 10, vec![method.clone(), free], &[]);
+        assert_eq!(r.callee_symbol_id, Some(2));
+        // A path still reaches the method.
+        let r = run_in_files("Lang::handler", 10, vec![method], &[]);
+        assert_eq!(r.callee_symbol_id, Some(1));
+    }
+
+    #[test]
+    fn product_code_does_not_reach_a_test_program_by_name() {
+        let helper = cand(1, 40, "helper", "helper", "Function");
+        let r = run_in_files("helper", 10, vec![helper.clone()], &[]);
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+        // A test calls its own helper, and a `use` names one on purpose.
+        let r = run_in_files("helper", 40, vec![helper.clone()], &[]);
+        assert_eq!(r.callee_symbol_id, Some(1));
+        let r = run_in_files("helper", 10, vec![helper], &["helper"]);
+        assert_eq!(r.callee_symbol_id, Some(1));
+        let set = cand(2, 40, "set", "TempEnv.set", "Function");
+        let r = run_in_files("TempEnv::set", 10, vec![set], &[]);
+        assert_eq!(r.callee_symbol_id, Some(2));
+    }
+
+    #[test]
+    fn a_candidate_of_another_language_is_never_the_target() {
+        let cases = [
+            (70, 30, ResolutionStatus::Unresolved),
+            (10, 30, ResolutionStatus::Unresolved),
+            (10, 50, ResolutionStatus::Ambiguous),
+            (50, 10, ResolutionStatus::Ambiguous),
+            (60, 30, ResolutionStatus::Resolved),
+        ];
+        for (caller, callee_file, status) in cases {
+            let target = cand(1, callee_file, "op", "op", "Function");
+            let r = run_in_files("op", caller, vec![target], &[]);
+            assert_eq!(r.status, status, "{caller} -> {callee_file}");
+        }
+        // An exact qualified name is no exception.
+        let other = cand(1, 30, "run", "Tool.run", "Method");
+        let r = run_in_files("Tool.run", 10, vec![other.clone()], &[]);
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+        // With the other language gone, one candidate is left.
+        let own = cand(2, 20, "run", "Tool.run", "Function");
+        let r = run_in_files("Tool.run", 10, vec![other, own], &[]);
+        assert_eq!(r.callee_symbol_id, Some(2));
     }
 
     #[test]

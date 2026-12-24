@@ -347,7 +347,7 @@ fn caller() {
             caller_bindings: &bindings,
             module_path_by_file: &modules,
             rust_method_call: None,
-            rust_files: &std::collections::HashSet::new(),
+            files: &std::collections::HashMap::new(),
         });
         assert_eq!(r.status, ResolutionStatus::Resolved);
         assert_eq!(r.callee_symbol_id, Some(1));
