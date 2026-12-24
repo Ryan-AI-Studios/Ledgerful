@@ -256,8 +256,9 @@ impl EmbedConnection {
             origin: target.origin().to_string(),
             agent: target.kept_agent(timeouts),
         };
-        // An agent of another thread keeps its place and its connections.
-        if slot.is_none() {
+        // The agent of a repeat stays its own: through the slot another thread
+        // could leave it an open connection.
+        if !new {
             *slot = Some(made.clone());
         }
         Some((made, true))
@@ -344,8 +345,8 @@ fn embed_batch_over(
         let sent = kept
             .agent
             .post(&url)
-            // ureq drops the socket timeouts of a connection it keeps; only a
-            // request deadline puts one back.
+            // ureq drops the socket timeouts of a connection it keeps; a request
+            // deadline puts the one for reading back.
             .timeout(Duration::from_secs(timeout_secs))
             .set("Content-Type", "application/json")
             .send_json_quiet(&body);
@@ -1235,6 +1236,8 @@ mod kept_connection_tests {
         connection.forget(repeat);
         assert_eq!(agent(false), first);
         connection.forget(first);
+        agent(true);
+        assert!(connection.slot().is_none());
         assert_ne!(agent(false), first);
     }
 
