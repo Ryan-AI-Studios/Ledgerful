@@ -1,4 +1,5 @@
 use super::*;
+use crate::index::resolve::{Family, file_family};
 
 impl<'a> ConfidenceScorer<'a> {
     // ------------------------------------------------------------------
@@ -57,7 +58,8 @@ impl<'a> ConfidenceScorer<'a> {
     }
 
     /// A method that an unbound call may reach is unknown, not dead (lock 4,
-    /// 0739), and so is what such a method calls. Query `Err` keeps unreachable
+    /// 0739), and so is what such a method calls. So are the targets of
+    /// [`Self::load_implied_targets`]. Query `Err` keeps unreachable
     /// (do not convert a broken lookup into unknown).
     fn unreachable_or_unknown_call(
         &self,
@@ -78,7 +80,7 @@ impl<'a> ConfidenceScorer<'a> {
         }
     }
 
-    /// True when a method that an unbound call may reach leads to `symbol_id`.
+    /// True when `symbol_id` is in [`Self::load_called_below_unknown`].
     fn is_called_below_unknown(&self, symbol_id: i64) -> Result<bool> {
         if let Some(ids) = self.called_below_unknown.borrow().as_ref() {
             return Ok(ids.contains(&symbol_id));
@@ -89,46 +91,198 @@ impl<'a> ConfidenceScorer<'a> {
         Ok(hit)
     }
 
-    /// Every symbol that is called, directly or not, by a method for which
+    /// The implied targets, and every symbol that is called, directly or not,
+    /// by one of them or by a method for which
     /// [`Self::has_unbound_call_by_name`] holds. One pass over the edges.
     fn load_called_below_unknown(&self) -> Result<HashSet<i64>> {
         self.ensure_unbound_call_names()?;
+        let mut unknown = self.load_implied_targets()?;
+        let mut queue: Vec<i64> = unknown.iter().copied().collect();
         let names = self.unbound_call_names.borrow();
-        let Some(names) = names.as_ref().filter(|names| !names.is_empty()) else {
-            return Ok(HashSet::new());
-        };
-        let conn = self.storage.get_connection();
-        let mut stmt = conn
-            .prepare(
-                "SELECT ps.id, ps.symbol_name FROM project_symbols ps \
-                 JOIN project_files pf ON ps.file_id = pf.id \
-                 WHERE ps.symbol_kind IN ('Function', 'Method') \
-                   AND ((pf.file_path LIKE '%.rs' AND instr(ps.qualified_name, '.') > 0) \
-                     OR instr(ps.metadata, '\"impl_trait\"') > 0)",
-            )
-            .into_diagnostic()?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .into_diagnostic()?;
-        let mut queue = Vec::new();
-        for row in rows {
-            let (id, name) = row.into_diagnostic()?;
-            if names.contains(&name) {
-                queue.push(id);
+        if let Some(names) = names.as_ref().filter(|names| !names.is_empty()) {
+            let conn = self.storage.get_connection();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ps.id, ps.symbol_name FROM project_symbols ps \
+                     JOIN project_files pf ON ps.file_id = pf.id \
+                     WHERE ps.symbol_kind IN ('Function', 'Method') \
+                       AND ((pf.file_path LIKE '%.rs' AND instr(ps.qualified_name, '.') > 0) \
+                         OR instr(ps.metadata, '\"impl_trait\"') > 0)",
+                )
+                .into_diagnostic()?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .into_diagnostic()?;
+            for row in rows {
+                let (id, name) = row.into_diagnostic()?;
+                if names.contains(&name) {
+                    queue.push(id);
+                }
             }
         }
+        if queue.is_empty() {
+            return Ok(unknown);
+        }
         let callees = self.load_callees()?;
-        let mut called = HashSet::new();
         while let Some(id) = queue.pop() {
             for &callee in callees.get(&id).into_iter().flatten() {
-                if called.insert(callee) {
+                if unknown.insert(callee) {
                     queue.push(callee);
                 }
             }
         }
-        Ok(called)
+        Ok(unknown)
+    }
+
+    /// Symbols that can run although no edge says so.
+    fn load_implied_targets(&self) -> Result<HashSet<i64>> {
+        let mut targets = self.load_trait_impl_targets()?;
+        targets.extend(self.load_foreign_targets()?);
+        targets.extend(self.load_plain_call_targets()?);
+        Ok(targets)
+    }
+
+    /// Free Rust functions that an unlinked plain Rust call names. The name is
+    /// mostly a closure, but `include!` or an import that a macro writes can
+    /// make it this function.
+    fn load_plain_call_targets(&self) -> Result<HashSet<i64>> {
+        let conn = self.storage.get_connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT ps.id FROM project_symbols ps \
+                 JOIN project_files pf ON ps.file_id = pf.id \
+                 WHERE ps.symbol_kind = 'Function' AND pf.file_path LIKE '%.rs' \
+                   AND instr(COALESCE(ps.qualified_name, ''), '.') = 0 \
+                   AND ps.symbol_name IN ( \
+                     SELECT e.unresolved_callee FROM structural_edges e \
+                     JOIN project_files cf ON e.caller_file_id = cf.id \
+                     WHERE e.unresolved_callee IS NOT NULL AND e.call_kind = 'DIRECT' \
+                       AND e.resolution_status IN ('AMBIGUOUS', 'UNRESOLVED', 'CAPPED') \
+                       AND cf.file_path LIKE '%.rs')",
+            )
+            .into_diagnostic()?;
+        stmt.query_map([], |row| row.get::<_, i64>(0))
+            .into_diagnostic()?
+            .collect::<Result<HashSet<_>, _>>()
+            .into_diagnostic()
+    }
+
+    /// The implementations of a project trait's method that is called or is an
+    /// entry point, and every `Drop::drop`, which the compiler calls.
+    fn load_trait_impl_targets(&self) -> Result<HashSet<i64>> {
+        let conn = self.storage.get_connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT t.symbol_name, d.symbol_name FROM project_symbols t \
+                 JOIN project_symbols d ON d.file_id = t.file_id \
+                  AND d.qualified_name = t.symbol_name || '.' || d.symbol_name \
+                 WHERE t.symbol_kind = 'Trait' AND d.symbol_kind = 'Method' \
+                   AND (d.entrypoint_kind IN ('ENTRYPOINT', 'HANDLER', 'PUBLIC_API') \
+                     OR EXISTS (SELECT 1 FROM structural_edges e \
+                                WHERE e.callee_symbol_id = d.id))",
+            )
+            .into_diagnostic()?;
+        let called: HashSet<(String, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .into_diagnostic()?
+            .collect::<Result<HashSet<_>, _>>()
+            .into_diagnostic()?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, symbol_name, metadata FROM project_symbols \
+                 WHERE instr(metadata, '\"impl_trait\"') > 0",
+            )
+            .into_diagnostic()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .into_diagnostic()?;
+        let mut targets = HashSet::new();
+        for row in rows {
+            let (id, name, metadata) = row.into_diagnostic()?;
+            let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&metadata) else {
+                continue;
+            };
+            let Some(trait_name) = metadata.get("impl_trait").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let dropped = trait_name == "Drop" && name == "drop";
+            if dropped || called.contains(&(trait_name.to_string(), name)) {
+                targets.insert(id);
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Callables that an `AMBIGUOUS` plain call of another language names,
+    /// where one side is C or C++: it can be a foreign function call.
+    fn load_foreign_targets(&self) -> Result<HashSet<i64>> {
+        let conn = self.storage.get_connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT e.unresolved_callee, pf.file_path FROM structural_edges e \
+                 JOIN project_files pf ON e.caller_file_id = pf.id \
+                 WHERE e.unresolved_callee IS NOT NULL \
+                   AND e.resolution_status = 'AMBIGUOUS' AND e.call_kind = 'DIRECT'",
+            )
+            .into_diagnostic()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .into_diagnostic()?;
+        let mut from_c = HashSet::new();
+        let mut from_others = HashSet::new();
+        for row in rows {
+            let (name, path) = row.into_diagnostic()?;
+            match file_family(&path) {
+                Some(Family::C) => from_c.insert(name),
+                Some(_) => from_others.insert(name),
+                None => false,
+            };
+        }
+        let mut targets = HashSet::new();
+        if from_c.is_empty() && from_others.is_empty() {
+            return Ok(targets);
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT ps.id, ps.symbol_name, pf.file_path FROM project_symbols ps \
+                 JOIN project_files pf ON ps.file_id = pf.id \
+                 WHERE ps.symbol_kind IN ('Function', 'Method')",
+            )
+            .into_diagnostic()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .into_diagnostic()?;
+        for row in rows {
+            let (id, name, path) = row.into_diagnostic()?;
+            let names = match file_family(&path) {
+                Some(Family::C) => &from_others,
+                Some(_) => &from_c,
+                None => continue,
+            };
+            if names.contains(&name) {
+                targets.insert(id);
+            }
+        }
+        Ok(targets)
     }
 
     /// Callee ids by caller id, for every bound edge.

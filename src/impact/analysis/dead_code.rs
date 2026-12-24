@@ -151,8 +151,8 @@ pub struct ConfidenceScorer<'a> {
     /// DYNAMIC edges and unlinked `Self::name` calls. `None` until first lock-4
     /// lookup.
     pub(super) unbound_call_names: std::cell::RefCell<Option<HashSet<String>>>,
-    /// Ids that a method with an unbound call of its name leads to. `None`
-    /// until the first lookup.
+    /// Ids that are unknown although no call names them: see
+    /// `load_called_below_unknown`. `None` until the first lookup.
     pub(super) called_below_unknown: std::cell::RefCell<Option<HashSet<i64>>>,
 }
 
@@ -1871,6 +1871,111 @@ mod tests {
                         .unwrap(),
                     expected,
                     "{name}, precompute {precompute}"
+                );
+            }
+        }
+    }
+
+    /// 0753: what can run without a link to it is unknown, not dead: the
+    /// implementation of a called trait method, `Drop::drop`, a possible
+    /// foreign function, a function that an unlinked plain call names, and what
+    /// these call.
+    #[test]
+    fn implied_targets_and_their_callees_are_unknown() {
+        let (storage, _cozo) = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        seed_rs_edge_and_mapping(conn);
+        let add_file = |path: &str| {
+            conn.execute(
+                "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at) VALUES (?1, 'x', ?1, 80, 'OK', '2026-01-01')",
+                [path],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let rs = add_file("src/lib.rs");
+        let c = add_file("native/io.c");
+        let add = |file: i64, qualified: &str, name: &str, kind: &str, impl_trait: Option<&str>| {
+            let metadata = impl_trait.map(|t| format!(r#"{{"impl_trait":"{t}"}}"#));
+            conn.execute(
+                "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, metadata, last_indexed_at) VALUES (?1, ?2, ?3, ?4, 'INTERNAL', ?5, '2026-01-01')",
+                rusqlite::params![file, qualified, name, kind, metadata],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        add(rs, "Turn", "Turn", "Trait", None);
+        let declared = add(rs, "Turn.g", "g", "Method", None);
+        add(rs, "Turn.h", "h", "Method", None);
+        let dial_g = add(rs, "Dial.g", "g", "Function", Some("Turn"));
+        add(rs, "Dial.h", "h", "Function", Some("Turn"));
+        add(rs, "Dial.drop", "drop", "Function", Some("Drop"));
+        let below = add(rs, "below", "below", "Function", None);
+        add(rs, "exported", "exported", "Function", None);
+        add(rs, "twice", "twice", "Function", None);
+        let c_caller = add(c, "c_caller", "c_caller", "Function", None);
+        let c_callee = add(c, "c_callee", "c_callee", "Function", None);
+        add(c, "native_fn", "native_fn", "Function", None);
+        add(c, "c_orphan", "c_orphan", "Function", None);
+        let (entry, entry_file): (i64, i64) = conn
+            .query_row(
+                "SELECT id, file_id FROM project_symbols WHERE symbol_name = 'entry_main'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        for (caller, caller_file, callee, callee_file) in [
+            (entry, entry_file, declared, rs),
+            (dial_g, rs, below, rs),
+            (c_caller, c, c_callee, c),
+        ] {
+            conn.execute(
+                "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, call_kind, resolution_status) VALUES (?1, ?2, ?3, ?4, 'DIRECT', 'RESOLVED')",
+                [caller, caller_file, callee, callee_file],
+            )
+            .unwrap();
+        }
+        add(rs, "included", "included", "Function", None);
+        add(rs, "Dial.included", "included", "Function", None);
+        add(rs, "orphan", "orphan", "Function", None);
+        // A Rust call of a C name, a C call of a Rust name, two Rust candidates
+        // of one name, and a function that `include!` brings in.
+        for (caller, caller_file, name, status) in [
+            (entry, entry_file, "native_fn", "AMBIGUOUS"),
+            (c_caller, c, "exported", "AMBIGUOUS"),
+            (entry, entry_file, "twice", "AMBIGUOUS"),
+            (entry, entry_file, "included", "UNRESOLVED"),
+        ] {
+            conn.execute(
+                "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, unresolved_callee, call_kind, resolution_status) VALUES (?1, ?2, ?3, 'DIRECT', ?4)",
+                rusqlite::params![caller, caller_file, name, status],
+            )
+            .unwrap();
+        }
+        let config = default_config();
+        for precompute in ["all", "none"] {
+            let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+            if precompute == "all" {
+                scorer.precompute().unwrap();
+            }
+            for (path, qualified, name, expected) in [
+                ("src/lib.rs", "Dial.g", "g", None),
+                ("src/lib.rs", "below", "below", None),
+                ("src/lib.rs", "Dial.h", "h", Some(1.0)),
+                ("src/lib.rs", "Dial.drop", "drop", None),
+                ("src/lib.rs", "exported", "exported", None),
+                ("src/lib.rs", "twice", "twice", None),
+                ("src/lib.rs", "included", "included", None),
+                ("src/lib.rs", "Dial.included", "included", Some(1.0)),
+                ("src/lib.rs", "orphan", "orphan", Some(1.0)),
+                ("native/io.c", "native_fn", "native_fn", None),
+                ("native/io.c", "c_orphan", "c_orphan", Some(1.0)),
+            ] {
+                let symbol = make_symbol(name, Some(qualified), None);
+                assert_eq!(
+                    scorer.reachability_score(&symbol, Path::new(path)).unwrap(),
+                    expected,
+                    "{qualified}, precompute {precompute}"
                 );
             }
         }

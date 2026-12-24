@@ -33,6 +33,31 @@ correctly external by design (see honesty ceiling below).
 
 Used by both `call_graph/` (full index) and `incremental.rs`.
 
+**What is never a candidate (0753).** These limits come before the steps below.
+
+- A symbol of another language, in every step, also for an exact qualified
+  name. JavaScript and TypeScript count as one language, C and C++ as one. A
+  call that then stays without a target is `AMBIGUOUS` when a callable of its
+  name is in another language and one of the two files is C or C++, because it
+  can be a foreign function call. Otherwise it is `UNRESOLVED`. A Rust method
+  call is outside this: a C function was never a candidate for it.
+- A method, for a plain Rust call `name()`. Only free functions remain.
+- A function of another file, for a plain Rust call `name()`, unless a `use` or
+  `mod` of the calling file names it or the file has a glob import. Without one,
+  the name is mostly a closure or a parameter. A function that `include!` or a
+  macro brings into the file is missed; `dead-code` counts it as unknown.
+- A symbol of a Cargo test, bench or example folder, for a Rust method call on
+  an unknown receiver and for a plain Rust call that no `use` or `mod` of the
+  file names, unless the caller is in such a folder too. The folder is
+  `tests`, `benches` or `examples` beside a `src` folder or at the root of the
+  repository, never a folder inside `src`. A crate without a `src` folder, below
+  the root, is not recognised. A call with a path, such as `TempEnv::set()`,
+  follows the steps below unchanged. A glob import does not name the function.
+
+When one candidate is left, it is `RESOLVED`. That claims only that the others
+were not possible, not that this one is the target: the name can still be a
+closure, a macro or a symbol outside the index.
+
 1. **Normalize** the callee for QN lookup: replace `::` with `.` (`Foo::new` → `Foo.new`).
 2. **Module + binding arm (0092, ahead of QN)** for multi-segment names:
    - `crate` / `self` / `super` rooted paths expand via the caller's module path
@@ -92,7 +117,8 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
      not inside a nested `fn`) is `RESOLVED` to `T.name` of the calling file, if
      there is exactly one.
    - Otherwise only methods (`Type.name`) of Rust files are candidates. A free
-     function or a symbol of another language is never one.
+     function, a symbol of another language or, from product code, a method of
+     a test program is never one.
    - A name that is a method of the Rust standard library (a fixed list in
      `src/index/std_methods.rs`) is not bound: `AMBIGUOUS` with a candidate,
      else `UNRESOLVED`.
@@ -398,5 +424,16 @@ The dead-code scorer also reads the names of unlinked method calls and of the
 method (`Type.name`) or a trait-impl method without a known caller has unknown
 reachability when such a call has its name, and so has each callable that such a
 method calls, directly or not. It does not treat those rows as
-resolved callees. `dead-code --prune` offers only symbols that are proven
-unreachable.
+resolved callees.
+
+Some code can run without a link to it (0753). The scorer also counts these,
+and what they call, as unknown: each implementation of a method of a trait that
+the project declares, when the declaration in the trait is called or is an entry
+point (matched by the names of trait and method); each `Drop::drop`, which the
+compiler calls; each free Rust function that an unlinked plain Rust call names;
+and, for an `AMBIGUOUS` plain call from or to C or C++, each function of the
+called name on the other side. A Rust function that `wasm_bindgen`, `napi`,
+`pyfunction`, `pymodule`, `uniffi::export` or `no_mangle` exports is public API,
+because its callers in other languages are not linked. Methods exported through
+an attribute of their `impl` block are not recognised. `dead-code --prune`
+offers only symbols that are proven unreachable.

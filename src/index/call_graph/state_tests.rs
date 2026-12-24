@@ -110,7 +110,7 @@ fn a_graph_of_older_resolution_rules_is_incomplete_until_built_again() {
     let indexer = fixture.built();
     execute(
         &indexer,
-        "UPDATE index_metadata SET value = '3' WHERE key = 'call_graph_built'",
+        "UPDATE index_metadata SET value = '4' WHERE key = 'call_graph_built'",
     );
     assert_eq!(state(&indexer), CallGraphState::Incomplete);
     indexer.build_call_graph().expect("build");

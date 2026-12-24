@@ -127,6 +127,21 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             continue;
         }
 
+        // A caller in another language is not linked (0753), so the export
+        // itself says that the function is used.
+        if attr_map
+            .get(&symbol.name)
+            .is_some_and(|attrs| attrs.iter().any(|a| is_foreign_export_attr(a)))
+        {
+            results.push(SymbolClassification {
+                symbol_name: symbol.name.clone(),
+                kind: EntrypointKind::PublicApi,
+                confidence: 1.0,
+                evidence: "Exported to another language".to_string(),
+            });
+            continue;
+        }
+
         // Check for fn main()
         if symbol.name == "main" && !symbol.is_public {
             results.push(SymbolClassification {
@@ -173,6 +188,16 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
     }
 
     results
+}
+
+/// Attributes that export a Rust function to JavaScript, Python or another
+/// foreign caller.
+fn is_foreign_export_attr(attr: &str) -> bool {
+    attr == "uniffi::export"
+        || matches!(
+            attr.rsplit("::").next(),
+            Some("wasm_bindgen" | "napi" | "pyfunction" | "pymodule" | "no_mangle")
+        )
 }
 
 pub fn is_rust_handler_attr(attr: &str) -> bool {
@@ -288,6 +313,10 @@ pub fn extract_rust_attr_path(attr_text: &str) -> String {
         .trim()
         .trim_start_matches("#[")
         .trim_end_matches(']');
+    // `#[unsafe(no_mangle)]` names the attribute inside.
+    let trimmed = trimmed
+        .strip_prefix("unsafe(")
+        .map_or(trimmed, |inner| inner.trim_end_matches(')'));
 
     // Find the ( and take everything before it
     if let Some(paren_pos) = trimmed.find('(') {
@@ -441,6 +470,56 @@ async fn get_users() -> HttpResponse {
                 .iter()
                 .any(|r| r.kind == EntrypointKind::Handler && r.symbol_name == "get_users")
         );
+    }
+
+    /// 0753: calls from JavaScript or Python are not linked to Rust.
+    #[test]
+    fn functions_exported_to_another_language_are_public_api() {
+        let content = r#"
+#[wasm_bindgen(js_name = drawAll)]
+fn render() {}
+#[pyo3::pyfunction]
+fn score() {}
+#[napi]
+fn hash() {}
+#[uniffi::export]
+fn open() {}
+#[unsafe(no_mangle)]
+fn plain_export() {}
+#[inline]
+fn hidden() {}
+fn main() {}
+"#;
+        let exported = ["render", "score", "hash", "open", "plain_export"];
+        let symbols: Vec<Symbol> = exported
+            .iter()
+            .chain(&["hidden", "main"])
+            .map(|name| Symbol {
+                name: (*name).to_string(),
+                kind: SymbolKind::Function,
+                is_public: false,
+                cognitive_complexity: None,
+                cyclomatic_complexity: None,
+                line_start: None,
+                line_end: None,
+                qualified_name: None,
+                byte_start: None,
+                byte_end: None,
+                entrypoint_kind: None,
+                metadata: BTreeMap::new(),
+            })
+            .collect();
+        let results = detect_rust_entrypoints(content, &symbols);
+        for row in &results {
+            let is_export = exported.contains(&row.symbol_name.as_str());
+            assert_eq!(
+                row.kind == EntrypointKind::PublicApi,
+                is_export,
+                "{}",
+                row.symbol_name
+            );
+        }
+        assert_eq!(results.len(), symbols.len());
     }
 
     #[test]
