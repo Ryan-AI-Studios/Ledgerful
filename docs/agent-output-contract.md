@@ -2279,7 +2279,8 @@ dependencies with the previous version of the file.
   development is one reason, such as
   `Dependency changed: {name}: development → normal`. A move within one of these,
   such as from `dependencies` to `optionalDependencies` or to a target table, is a
-  setting.
+  setting when the requirement stays the same and `Dependency changed: {name}
+  {old} → {new}` when it does not.
 - The requirement is the version, `git ..` with its `rev`, `tag` or `branch` (a
   commit id as 12 characters), both when both are written, or else `path ..`,
   `workspace` or `*` (none is written). At most 200 characters of each part are
@@ -2308,7 +2309,7 @@ dependencies with the previous version of the file.
   `.. and {n} more dependency changes`. The packet sorts `riskReasons`, so their
   order there is alphabetical.
 - Each normal or build dependency that is added, changed, removed or moved adds
-  15 (moved: between the kinds above), at most 30 in total, after the path weight. Development dependencies,
+  15, at most 30 in total, after the path weight. Development dependencies,
   settings and new or deleted manifests add none.
 - Nothing is claimed when the previous version is unknown or a side does not
   parse, for lock files, or on prospective runs.
