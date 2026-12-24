@@ -1778,8 +1778,9 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
         .into_diagnostic()?;
     drop(tm_stmt);
 
-    // A test has one row per symbol it covers but is one node; its last row counts.
-    let mut test_nodes = BTreeMap::new();
+    // A test has one row per symbol it covers but is one node. It keeps the
+    // greatest kind and evidence, as the store does for rows of one id.
+    let mut tests: BTreeMap<String, (&SymbolRef, &str, Option<&str>)> = BTreeMap::new();
     let mut test_edges = Vec::new();
 
     for (test_id, tested_id, confidence, kind, evidence) in &tm_rows {
@@ -1790,20 +1791,15 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
         let test_urn = test.urn(NodeKind::Test);
         let tested_urn = tested.urn(NodeKind::Symbol);
 
-        let node = GraphNode {
-            id: test_urn.clone(),
-            label: test.qualified_name.clone(),
-            category: NodeKind::Test,
-            risk_score: 0.0,
-            metadata: Some(json!({
-                "schema_version": "v1",
-                "file_path": test.file_path.replace('\\', "/"),
-                "qualified_name": test.qualified_name,
-                "mapping_kind": kind,
-                "evidence": evidence
-            })),
-        };
-        test_nodes.insert(test_urn.clone(), node);
+        let found = (test, kind.as_str(), evidence.as_deref());
+        tests
+            .entry(test_urn.clone())
+            .and_modify(|kept| {
+                if (found.1, found.2) > (kept.1, kept.2) {
+                    *kept = found;
+                }
+            })
+            .or_insert(found);
 
         test_edges.push(GraphEdge {
             source: test_urn,
@@ -1814,7 +1810,22 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
         });
     }
 
-    let test_nodes: Vec<GraphNode> = test_nodes.into_values().collect();
+    let test_nodes: Vec<GraphNode> = tests
+        .into_iter()
+        .map(|(id, (test, kind, evidence))| GraphNode {
+            id,
+            label: test.qualified_name.clone(),
+            category: NodeKind::Test,
+            risk_score: 0.0,
+            metadata: Some(json!({
+                "schema_version": "v1",
+                "file_path": test.file_path.replace('\\', "/"),
+                "qualified_name": test.qualified_name,
+                "mapping_kind": kind,
+                "evidence": evidence
+            })),
+        })
+        .collect();
     ctx.cozo.insert_nodes(&test_nodes)?;
     ctx.cozo.insert_edges(&test_edges)?;
 

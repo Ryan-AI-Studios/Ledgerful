@@ -236,7 +236,9 @@ fn symbol_identity__test_of_two_functions__is_one_node__slow() {
         .execute(
             "INSERT INTO test_mapping (test_symbol_id, test_file_id, tested_symbol_id, \
              tested_file_id, mapping_kind, evidence, last_indexed_at) \
-             SELECT t.id, t.file_id, s.id, s.file_id, 'IMPORT', s.symbol_name, 'now' \
+             SELECT t.id, t.file_id, s.id, s.file_id, \
+             CASE s.symbol_name WHEN 'one' THEN 'SAME_FILE' ELSE 'IMPORT' END, \
+             s.symbol_name, 'now' \
              FROM project_symbols t, project_symbols s \
              WHERE t.symbol_name = 'checks' AND s.symbol_name IN ('one', 'two') \
              ORDER BY s.symbol_name",
@@ -250,9 +252,15 @@ fn symbol_identity__test_of_two_functions__is_one_node__slow() {
     assert_eq!(after.edges_added, before.edges_added + 2);
     let cozo = indexer.cozo().unwrap();
     let nodes = cozo
-        .run_script("?[id] := *node{id, category: 'test'}")
+        .run_script(
+            "?[kind, evidence] := *node{category: 'test', metadata}, \
+             kind = get(metadata, 'mapping_kind'), evidence = get(metadata, 'evidence')",
+        )
         .unwrap();
+    // The greatest kind, not the last row.
     assert_eq!(nodes.rows.len(), 1, "{:?}", nodes.rows);
+    assert_eq!(nodes.rows[0][0], cozo::DataValue::from("SAME_FILE"));
+    assert_eq!(nodes.rows[0][1], cozo::DataValue::from("one"));
     let edges = cozo
         .run_script(
             "?[source, target] := *edge{source, target}, *node{id: source, category: 'test'}",
