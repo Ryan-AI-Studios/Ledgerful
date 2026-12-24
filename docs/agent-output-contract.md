@@ -2207,8 +2207,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   `#[cfg(test)]` (modules, functions, imports, constants, `let`, calls) is the
   same as before, in the same order, the file gives none of these reasons and no
   `Signature changed`. Everything else counts as production code: fields,
-  variants, match arms and arguments with that attribute, a statement that holds
-  a `{` unless it is a block or a macro call, and `#[cfg(any(test, ..))]`.
+  variants, match arms and arguments (other than a macro call) with that attribute,
+  a statement other than `let` that holds a `{` unless it is a block or a macro
+  call, and `#[cfg(any(test, ..))]`.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was
   edited, added or removed, or could not be compared, and not when only the
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of
