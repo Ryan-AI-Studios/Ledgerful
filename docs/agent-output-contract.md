@@ -2283,14 +2283,17 @@ dependencies with the previous version of the file.
   shown.
 - A URL is shown without its user, and its query as `?redacted`. What follows `#` is
   shown when it is a plain name, `semver:` with a range, or names a `commit`,
-  `tag`, `branch` or `head`, otherwise as `#redacted`. A URL in which a secret can
-  be taken for a host or a path reads `a URL that is not shown`; when only such
+  `tag`, `branch` or `head`, otherwise as `#redacted`. A `rev`, `tag` or `branch`
+  that is no plain name reads `redacted`. A URL, long or short, in which a secret
+  can be taken for another part reads `a URL that is not shown`. When only hidden
   parts differ, the reason is `Dependency settings changed`.
 - An entry of `workspace.dependencies` counts as a normal dependency, since any
   member can use it. A dependency that takes its version from the table in the
-  same file shows that version, and a table entry that comes or goes with such a
-  dependency is no reason of its own. When the table is in another file, the
+  same file shows that version and is named for its own section, also when the
+  table entry comes or goes with it. When the table is in another file, the
   requirement reads `workspace`.
+- One more declaration of a used dependency, such as for another target, is
+  `Dependency added` when its requirement is new and a setting when it is not.
 - An entry of `dev-dependencies` or `devDependencies` starts with
   `Development dependency`, one of `build-dependencies` with `Build dependency`.
   A new or removed name is one reason, named for its strongest section.

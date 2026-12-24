@@ -347,6 +347,13 @@ fn odd_urls_show_no_secret() {
         "https://secret/x@example.com/a",
         "github:secret@me/a",
         "//u:secret@example.com/a",
+        "github:secret#@me/a",
+        "//u:secret#@example.com/a",
+        "//secret#@example.com/a",
+        "GitHub:secret@me/a",
+        "u:secret@example.com:me/a.git",
+        "git@secret@example.com:me/a.git",
+        "https:/u:secret@example.com/a",
         "https://example.com:8443/a.tgz?user=me@example.com&token=secret",
         "https://u:p@example.com/a.tgz?email=me@example.com&token=secret",
         "https://example.com/a;token=secret",
@@ -403,6 +410,10 @@ fn odd_urls_show_no_secret() {
         "file:../a",
         "me/a#main",
         "github:me/a#main",
+        "github:me/a#pkg@1.0",
+        "me/a#pkg@1.0",
+        "git@example.com:me/a.git#v1",
+        "../@me/a",
     ] {
         assert_eq!(shown(plain), plain);
     }
@@ -417,6 +428,42 @@ fn a_rev_that_is_a_reference_is_shown_whole() {
         cargo("", current),
         ["Dependency added: a git https://example.com/a rev refs/pull/493/head"]
     );
+}
+
+#[test]
+fn a_tag_that_is_no_plain_name_is_not_shown() {
+    let current =
+        "[dependencies]\na = { git = \"https://example.com/a\", tag = \"v1?token=secret\" }\n";
+    assert_eq!(
+        cargo("", current),
+        ["Dependency added: a git https://example.com/a tag redacted"]
+    );
+}
+
+#[test]
+fn a_second_version_for_a_target_is_named() {
+    let unix = "[target.'cfg(unix)'.dependencies]\na = \"1\"\n";
+    let with =
+        |version: &str| format!("{unix}[target.'cfg(windows)'.dependencies]\na = \"{version}\"\n");
+    assert_eq!(cargo(unix, &with("2")), ["Dependency added: a 2"]);
+    assert_eq!(cargo(unix, &with("1")), ["Dependency settings changed: a"]);
+}
+
+#[test]
+fn a_workspace_entry_that_comes_or_goes_beside_its_use_is_a_change() {
+    for section in ["dependencies", "dev-dependencies"] {
+        let alone = format!("[{section}]\na = {{ workspace = true }}\n");
+        let both = format!("{alone}[workspace.dependencies]\na = \"1\"\n");
+        assert_eq!(
+            cargo(&both, &alone),
+            ["Dependency changed: a 1 → workspace"]
+        );
+        assert_eq!(
+            cargo(&alone, &both),
+            ["Dependency changed: a workspace → 1"]
+        );
+        assert_eq!(score(&[modified("Cargo.toml", &both, &alone)]).weight, 12);
+    }
 }
 
 #[test]

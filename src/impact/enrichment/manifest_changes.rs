@@ -252,6 +252,7 @@ fn cargo_requirement(detail: &toml::Table) -> String {
                 // reference such as `refs/pull/1/head`.
                 let is_commit = key == "rev" && name.chars().all(|c| c.is_ascii_hexdigit());
                 let length = if is_commit { 12 } else { MAX_SHOWN };
+                let name = if is_plain(name) { name } else { "redacted" };
                 parts.push(format!("{key} {}", truncate_chars(name, length)));
             }
         }
@@ -281,7 +282,7 @@ fn shown(written: &str) -> String {
             Some(url) if scheme.chars().all(is_scheme_char) => format!("{scheme}://{url}"),
             _ => return HIDDEN_URL.to_string(),
         },
-        None if hides_a_user(text) => return HIDDEN_URL.to_string(),
+        None if can_hold_a_user(written) => return HIDDEN_URL.to_string(),
         None => without_query(text),
     };
     let fragment = if names_a_version(fragment) {
@@ -301,12 +302,40 @@ fn is_plain_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | '+' | '%' | '/' | '@')
 }
 
-/// Whether a user can stand in a short form of a URL, such as `github:user@me/a`.
-fn hides_a_user(text: &str) -> bool {
-    ["//", "github:", "gitlab:", "bitbucket:", "gist:"]
+/// Whether an `@` in text without `://` can end a user or a token. It cannot in
+/// the known forms that hold one, such as `npm:@me/a@^1`, `git@host:me/a` and
+/// `me/a#pkg@1.0`.
+fn can_hold_a_user(written: &str) -> bool {
+    const LOCAL: [&str; 8] = [
+        "npm:",
+        "workspace:",
+        "file:",
+        "link:",
+        "portal:",
+        "patch:",
+        "./",
+        "../",
+    ];
+    if !written.contains('@') || LOCAL.iter().any(|start| written.starts_with(start)) {
+        return false;
+    }
+    let source = written.split('#').next().unwrap_or("");
+    if let Some(remote) = source.strip_prefix("git@") {
+        return !remote
+            .split_once(':')
+            .is_some_and(|(host, path)| host.contains('.') && is_plain(host) && is_plain(path))
+            || remote.contains('@');
+    }
+    let source = ["github:", "gitlab:", "bitbucket:"]
         .iter()
-        .any(|start| text.starts_with(start))
-        && text.contains('@')
+        .find_map(|host| source.strip_prefix(host))
+        .unwrap_or(source);
+    // Only `owner/repo` can have the `@` in what follows `#`.
+    !source
+        .split_once('/')
+        .is_some_and(|(owner, repo)| !owner.is_empty() && !repo.contains('/'))
+        || !is_plain(source)
+        || source.contains('@')
 }
 
 fn without_query(text: &str) -> String {
@@ -433,10 +462,29 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
     let mut after = new.to_vec();
     // What is the same on both sides is no change.
     pair(&mut before, &mut after, |a, b| a == b);
-    // An entry that comes or goes with the dependency it serves is no partner
-    // for another one.
-    before.retain(|gone| !(serves(old, gone) && !in_workspace(new)));
-    after.retain(|added| !(serves(new, added) && !in_workspace(old)));
+    // An entry of the workspace that comes or goes is no partner for another one.
+    // Without the entry the version comes from another file. Otherwise the reason
+    // of the dependency that it serves says what changed.
+    if !in_workspace(new) {
+        before.retain(|gone| {
+            if gone.place == WORKSPACE && inherits(new) {
+                let (old, new) = (gone.requirement.clone(), INHERITED.to_string());
+                found.insert((gone.kind, DependencyEdit::Changed { old, new }));
+                return false;
+            }
+            gone.place != WORKSPACE || !inherits(old)
+        });
+    }
+    if !in_workspace(old) {
+        after.retain(|added| {
+            if added.place == WORKSPACE && inherits(old) {
+                let (old, new) = (INHERITED.to_string(), added.requirement.clone());
+                found.insert((added.kind, DependencyEdit::Changed { old, new }));
+                return false;
+            }
+            added.place != WORKSPACE || !inherits(new)
+        });
+    }
     let mut pairs = pair(&mut before, &mut after, |a, b| {
         a.kind == b.kind && a.place == b.place
     });
@@ -460,7 +508,8 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
         };
         found.insert((is.kind, edit));
     }
-    // One more or one fewer table for a use that was there is a setting.
+    // One more table for a use and a version that were there is a setting, and so is
+    // one fewer.
     for gone in before {
         let edit = if used(new, &gone) {
             DependencyEdit::Settings
@@ -470,12 +519,12 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
         found.insert((gone.kind, edit));
     }
     for added in after {
-        let edit = if used(old, &added) {
+        let requirement = version_of(new, &added);
+        let is_known = old.iter().any(|d| version_of(old, d) == requirement);
+        let edit = if used(old, &added) && is_known {
             DependencyEdit::Settings
         } else {
-            DependencyEdit::Added {
-                requirement: version_of(new, &added),
-            }
+            DependencyEdit::Added { requirement }
         };
         found.insert((added.kind, edit));
     }
@@ -527,10 +576,9 @@ fn in_workspace(side: &[Declaration]) -> bool {
     side.iter().any(|d| d.place == WORKSPACE)
 }
 
-/// Whether `declaration` is the workspace entry of a dependency of the same file.
-/// The reason of that dependency says what changed.
-fn serves(side: &[Declaration], declaration: &Declaration) -> bool {
-    declaration.place == WORKSPACE && side.iter().any(|d| d.requirement == INHERITED)
+/// Whether a use of the dependency takes its version from the workspace.
+fn inherits(side: &[Declaration]) -> bool {
+    side.iter().any(|d| d.requirement == INHERITED)
 }
 
 /// Whether `side` already uses the dependency the way `declaration` does.
