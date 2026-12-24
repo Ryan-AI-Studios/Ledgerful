@@ -637,6 +637,11 @@ fn phase_dependencies(ctx: &mut GraphLoadContext) -> Result<()> {
                 };
                 let entity_urn = match found {
                     Ok(urn) => urn,
+                    // Often a word that names no code at all.
+                    Err(0) => {
+                        tracing::debug!("Decision record {adr_id} names no symbol: '{entity}'");
+                        continue;
+                    }
                     Err(count) => {
                         tracing::warn!(
                             "Decision record {adr_id} is not linked to '{entity}': \

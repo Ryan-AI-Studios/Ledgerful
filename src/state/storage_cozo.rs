@@ -506,8 +506,19 @@ impl CozoStorage {
     /// that repairs it. `None` for a store that can be read as it is.
     pub fn graph_refresh_notice(&self) -> Option<String> {
         let found = |script: &str| {
-            self.run_script_with_params(script, Default::default(), ScriptMutability::Immutable)
-                .is_ok_and(|res| !res.rows.is_empty())
+            match self.run_script_with_params(
+                script,
+                Default::default(),
+                ScriptMutability::Immutable,
+            ) {
+                Ok(res) => !res.rows.is_empty(),
+                // A store without these tables has no graph; any other failure
+                // meets the reader too, who reports it.
+                Err(e) => {
+                    tracing::debug!("state of the code graph is unknown: {e}");
+                    false
+                }
+            }
         };
         let reason = if found(BUILD_UNFINISHED) {
             "its last build did not finish, or is still running"
