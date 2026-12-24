@@ -700,6 +700,29 @@ impl Commands {
                     }
                 }
                 ConfigCommands::Set { .. } | ConfigCommands::Unset { .. } => {}
+                ConfigCommands::Models {
+                    answers,
+                    embeddings,
+                    url,
+                    model,
+                    provider,
+                    dimensions,
+                    json,
+                } => {
+                    for (present, name) in [
+                        (answers.is_some(), "answers"),
+                        (embeddings.is_some(), "embeddings"),
+                        (url.is_some(), "url"),
+                        (model.is_some(), "model"),
+                        (provider.is_some(), "provider"),
+                        (dimensions.is_some(), "dimensions"),
+                        (*json, "json"),
+                    ] {
+                        if present {
+                            f.push(name);
+                        }
+                    }
+                }
             },
             Commands::DeadCode(DeadCodeArgs {
                 threshold,

@@ -1,7 +1,8 @@
 use crate::config::model::GeminiConfig;
+use crate::config::model::Provider;
 use crate::gemini::DEFAULT_GEMINI_TIMEOUT_SECS;
 use crate::local_model::client::types::{ChatMessage, CompletionOptions};
-use crate::local_model::cloud_policy::deny_if_forbidden;
+use crate::local_model::cloud_policy::{deny_if_forbidden, deny_if_not_pinned};
 use crate::local_model::egress::QuietSend;
 use std::time::Duration;
 
@@ -45,6 +46,7 @@ pub fn gemini_complete_unsanitized(
     options: &CompletionOptions,
 ) -> Result<String, String> {
     deny_if_forbidden("direct gemini_complete blocked")?;
+    deny_if_not_pinned(Provider::Gemini)?;
 
     let api_key = crate::config::model::credentials::gemini_api_key(config.api_key.as_deref())
         .ok_or_else(|| {

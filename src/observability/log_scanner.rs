@@ -29,7 +29,7 @@ pub fn scan_logs(
 
     // ── Embedding-based path (primary) ──────────────────────────
     if let (Some(lm), Some(diff)) = (local_model, diff_text)
-        && !lm.base_url.is_empty()
+        && !log_embed_url(lm).is_empty()
         && !lm.embedding_model.is_empty()
     {
         if let Ok(signals) = scan_logs_with_embeddings(config, lm, diff, start, cap) {
@@ -47,6 +47,15 @@ pub fn scan_logs(
     scan_logs_keyword(config, start, cap)
 }
 
+/// `base_url`, or the embedding URL once a machine choice has split it.
+fn log_embed_url(config: &LocalModelConfig) -> &str {
+    if config.base_url.is_empty() {
+        config.embedding_url.as_deref().unwrap_or_default()
+    } else {
+        &config.base_url
+    }
+}
+
 fn scan_logs_with_embeddings(
     config: &ObservabilityConfig,
     local_model: &LocalModelConfig,
@@ -60,7 +69,7 @@ fn scan_logs_with_embeddings(
 
     // 1. Embed diff_text
     let diff_embeddings = crate::embed::client::embed_batch(
-        &local_model.base_url,
+        log_embed_url(local_model),
         &local_model.embedding_model,
         &[diff_text],
         local_model.timeout_secs,
@@ -113,7 +122,7 @@ fn scan_logs_with_embeddings(
         let mut chunk_vectors: Vec<Vec<f32>> = Vec::new();
         for batch in chunk_refs.chunks(crate::embed::client::MAX_BATCH_SIZE) {
             let batch_vecs = crate::embed::client::embed_batch(
-                &local_model.base_url,
+                log_embed_url(local_model),
                 &local_model.embedding_model,
                 batch,
                 local_model.timeout_secs,

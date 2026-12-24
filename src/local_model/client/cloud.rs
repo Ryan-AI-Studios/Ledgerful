@@ -1,3 +1,4 @@
+use crate::config::machine::AnswersMode;
 use crate::config::model::credentials::{CredentialResolver, http_origin};
 use crate::config::model::{LocalModelConfig, Provider};
 use crate::local_model::egress::{self, EgressCredential};
@@ -63,6 +64,26 @@ pub(crate) fn resolve_cloud_arm_with(
     config: &LocalModelConfig,
     resolver: &CredentialResolver,
 ) -> CloudArm {
+    // A machine set to cloud answers uses its one provider; the others are
+    // not tried.
+    let pinned_model = match egress::machine_answers() {
+        Some(AnswersMode::Cloud {
+            provider: pinned,
+            model,
+        }) => {
+            if pinned != provider {
+                return CloudArm::Absent;
+            }
+            model
+        }
+        // A cloud --backend reaches the named provider only (0747).
+        _ => {
+            if egress::explicit_cloud().is_some_and(|named| named != provider) {
+                return CloudArm::Absent;
+            }
+            None
+        }
+    };
     let non_empty = |value: Option<&str>| {
         value
             .map(str::trim)
@@ -94,6 +115,7 @@ pub(crate) fn resolve_cloud_arm_with(
                 .unwrap_or_else(super::complete::openrouter_default_base),
             resolver
                 .process_setting("OPENROUTER_MODEL")
+                .or(pinned_model)
                 .unwrap_or_else(|| "google/gemini-2.5-flash".to_string()),
             resolver
                 .provider_key(Provider::OpenRouter, None)
@@ -188,6 +210,35 @@ mod tests {
     }
 
     use super::normalize_ollama_cloud_model;
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn only_the_pinned_provider_is_considered() {
+        use crate::local_model::egress;
+        let config = crate::config::model::LocalModelConfig {
+            ollama_cloud_url: Some("https://ollama.com/api".to_string()),
+            ollama_cloud_model: Some("my-model".to_string()),
+            ollama_cloud_api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+        let arm = || super::resolve_cloud_arm(super::Provider::OllamaCloud, &config);
+        assert!(arm().is_configured());
+        egress::publish_host_config(
+            egress::begin_host_config_load(),
+            std::iter::empty(),
+            Some(crate::config::machine::AnswersMode::Cloud {
+                provider: super::Provider::Gemini,
+                model: None,
+            }),
+        );
+        assert_eq!(arm(), super::CloudArm::Absent);
+        {
+            let _explicit = egress::allow_explicit_cloud(super::Provider::OllamaCloud);
+            assert!(arm().is_configured());
+        }
+        assert_eq!(arm(), super::CloudArm::Absent);
+        egress::clear_host_config_origins();
+    }
 
     #[test]
     fn normalize_ollama_cloud_model_strips_cli_prefix() {

@@ -100,13 +100,13 @@ fn hook_repo(local_url: &str) -> HookRepo {
     let cloud = CloudProbes::start();
     let config_path = root.join(".ledgerful").join("config.toml");
     let config = std::fs::read_to_string(&config_path).expect("read config");
-    let default_line = "base_url = \"http://127.0.0.1:8081\"";
+    let default_line = "[local_model]\n";
     assert!(
         config.contains(default_line),
-        "init config has no default local base_url line:\n{config}"
+        "init config has no [local_model] section:\n{config}"
     );
     let local_block = format!(
-        "base_url = \"{local_url}\"\ngeneration_model = \"test-model\"\nollama_cloud_url = \"{}\"\nollama_cloud_api_key = \"test-ollama-key-not-real\"\nollama_cloud_model = \"test-cloud-model\"",
+        "[local_model]\nbase_url = \"{local_url}\"\ngeneration_model = \"test-model\"\nollama_cloud_url = \"{}\"\nollama_cloud_api_key = \"test-ollama-key-not-real\"\nollama_cloud_model = \"test-cloud-model\"\n",
         cloud.ollama.url()
     );
     std::fs::write(&config_path, config.replacen(default_line, &local_block, 1))

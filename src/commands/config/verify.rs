@@ -31,6 +31,15 @@ pub fn execute_config_verify(json: bool, section: Option<&str>, verbose: bool) -
         }
     };
 
+    // This machine's model file: an unusable one turns both sides off.
+    if let Some(problem) = crate::config::machine::read_machine(&layout).problem {
+        if !json {
+            println!("  ❌ {problem}");
+        }
+        errors.push(problem);
+        success = false;
+    }
+
     // Verify rules.toml
     match policy_load::load_rules_with_warnings(&layout) {
         Ok((_, warnings)) => {

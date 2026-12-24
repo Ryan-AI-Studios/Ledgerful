@@ -29,6 +29,10 @@ This is a **capability that can be off**:
 | Populate / refresh the index | `ledgerful index --semantic` (**only after** the backend is configured) |
 | Force full rebuild | `ledgerful index --semantic --full` |
 
+`ledgerful config models --embeddings off|local` sets this for every project on
+the machine, above the project keys; see
+[installation](installation.md#models-on-this-machine).
+
 There is **no** `--print-semantic-config` flag. Use `--semantic-dry-run`.
 `--semantic-dry-run` is its own clap flag (not `index --semantic --dry-run`).
 It opens Cozo read-only and does not embed, drop, or recreate the store.

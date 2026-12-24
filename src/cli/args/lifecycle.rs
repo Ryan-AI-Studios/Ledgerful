@@ -166,6 +166,7 @@ Examples:
   ledgerful config verify --verbose            Include default rows
   ledgerful config set coverage.enabled=true   Set a configuration value
   ledgerful config diff                        Show declared vs inferred config
+  ledgerful config models                      Show this machine's model choice
 ")]
 pub enum ConfigCommands {
     /// Verify current configuration and environment health
@@ -183,6 +184,38 @@ Examples:
         /// Include defaults that are normally hidden
         #[arg(long, short)]
         verbose: bool,
+    },
+    /// Show or choose this machine's models: off, local or cloud, apart for
+    /// answers and for embeddings
+    #[command(after_help = "\
+Examples:
+  ledgerful config models
+  ledgerful config models --answers off --embeddings off
+  ledgerful config models --answers local --url http://127.0.0.1:9000 --model my-model
+  ledgerful config models --answers cloud --provider openrouter
+")]
+    Models {
+        /// How `ask` is answered
+        #[arg(long, value_enum)]
+        answers: Option<crate::config::machine::ModelUse>,
+        /// How embeddings are made (cloud is not implemented)
+        #[arg(long, value_enum)]
+        embeddings: Option<crate::config::machine::ModelUse>,
+        /// Server address of a local side
+        #[arg(long)]
+        url: Option<String>,
+        /// Model name
+        #[arg(long)]
+        model: Option<String>,
+        /// Cloud answers provider
+        #[arg(long, value_parser = ["gemini", "openrouter", "ollama_cloud"])]
+        provider: Option<String>,
+        /// Vector size of local embeddings
+        #[arg(long)]
+        dimensions: Option<usize>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// View resolved project configuration
     #[command(visible_alias = "show")]
