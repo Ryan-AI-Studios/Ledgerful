@@ -67,6 +67,13 @@ pub fn execute_index(args: IndexArgs) -> Result<()> {
         );
     }
 
+    // An unknown `--doc-type` name stops the run before it writes anything.
+    let documents = if args.export_docs && !args.check {
+        crate::docs::export::select(args.doc_type.as_deref())?
+    } else {
+        Vec::new()
+    };
+
     let db_path = layout.state_subdir().join("ledger.db");
     let storage = StorageManager::init_with_layout(&layout)?;
     let repo_path = layout.root.clone();
@@ -106,7 +113,14 @@ pub fn execute_index(args: IndexArgs) -> Result<()> {
     let mut indexer = ProjectIndexer::new(storage, repo_path.clone(), config.clone());
 
     // ── Main indexing pipeline (check / incremental / full / graph / export) ─
-    execute_main_mode(&mut indexer, &args, &layout, &config, contracts_db_path)
+    execute_main_mode(
+        &mut indexer,
+        &args,
+        &layout,
+        &config,
+        contracts_db_path,
+        &documents,
+    )
 }
 
 /// Main indexing pipeline: check, incremental/full index, all extraction phases,
@@ -117,6 +131,7 @@ fn execute_main_mode(
     layout: &Layout,
     config: &crate::config::model::Config,
     contracts_db_path: Option<Utf8PathBuf>,
+    documents: &[&str],
 ) -> Result<()> {
     // ── Sub-mode: check ────────────────────────────────────────────────────
     if args.check {
@@ -311,7 +326,7 @@ fn execute_main_mode(
 
     // ── Sub-mode: export-docs ────────────────────────────────────────────
     if args.export_docs && !args.check {
-        execute_export_docs_mode(indexer, layout, args.doc_type.as_deref())?;
+        execute_export_docs_mode(indexer, layout, documents)?;
     }
 
     Ok(())
