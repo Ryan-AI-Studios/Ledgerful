@@ -115,9 +115,15 @@ pub(crate) fn parse_semantic_files(
 }
 
 /// A portion is closed at the first file that brings it to this many snippets.
-/// An interruption loses at most one portion of embedding work (about 70 s at
-/// 7 snippets a second); at the end of each portion some requests run alone.
+/// At the end of each portion some requests run alone.
 pub(crate) const SEMANTIC_PORTION_CHUNKS: usize = 512;
+
+/// Embedded portions are saved together when this much time has passed since the
+/// last save, or at this many snippets. So a kill loses one portion of a slow
+/// model (about 70 s at 7 snippets a second), and a fast one does not wait for
+/// many small transactions.
+const SAVE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+const SAVE_AT_CHUNKS: usize = 4096;
 
 /// A parsed file that is ready to be embedded.
 pub(crate) struct SemanticFile {
@@ -234,32 +240,53 @@ pub(crate) fn embed_and_save_portions(
     let mut rebuild = semantic.rebuilds_index_for(chunks_to_embed);
     let mut dropped = false;
     let mut saved_files = 0;
-    let mut failure = None;
-    for portion in portions {
-        let embeddings = match run.embed(&portion.chunks) {
-            Ok(embeddings) => embeddings,
-            Err(e) => {
-                failure = Some(format!("Embedding generation failed: {e}"));
-                break;
-            }
-        };
+    let mut save = |ready: SemanticPortion, embeddings: Vec<Vec<f32>>| -> Result<(), String> {
         if rebuild && !dropped {
             semantic.drop_vector_index();
             dropped = true;
         }
-        match semantic.replace_files(&portion.files, portion.chunks, embeddings) {
-            Ok(healed) => {
-                if healed {
-                    rebuild = semantic.rebuilds_index_for(usize::MAX);
-                    dropped = rebuild;
-                }
-                saved_files += portion.files.len();
+        let healed = semantic
+            .replace_files(&ready.files, ready.chunks, embeddings)
+            .map_err(|e| format!("Saving the embeddings failed: {e}"))?;
+        if healed {
+            rebuild = semantic.rebuilds_index_for(usize::MAX);
+            dropped = rebuild;
+        }
+        saved_files += ready.files.len();
+        Ok(())
+    };
+    let mut failure = None;
+    let mut ready = SemanticPortion::default();
+    let mut ready_embeddings = Vec::new();
+    let mut last_save = std::time::Instant::now();
+    for portion in portions {
+        match run.embed(&portion.chunks) {
+            Ok(embeddings) => {
+                ready.files.extend(portion.files);
+                ready.chunks.extend(portion.chunks);
+                ready_embeddings.extend(embeddings);
             }
             Err(e) => {
-                failure = Some(format!("Saving the embeddings failed: {e}"));
+                failure = Some(format!("Embedding generation failed: {e}"));
                 break;
             }
         }
+        if ready.chunks.len() >= SAVE_AT_CHUNKS || last_save.elapsed() >= SAVE_AFTER {
+            if let Err(e) = save(
+                std::mem::take(&mut ready),
+                std::mem::take(&mut ready_embeddings),
+            ) {
+                failure = Some(e);
+                break;
+            }
+            last_save = std::time::Instant::now();
+        }
+    }
+    // The rest, also after a failure of the model server.
+    if !ready.files.is_empty()
+        && let Err(e) = save(ready, ready_embeddings)
+    {
+        failure.get_or_insert(e);
     }
     embed_progress.finish();
     pb_embed.finish_and_clear();
@@ -270,7 +297,7 @@ pub(crate) fn embed_and_save_portions(
             warn!("Failed to build the vector index again; the next run does it: {e}");
         }
         return Err(miette::miette!(
-            "{failure}\n{saved_files} of {total_files} files are saved. Run the same command again to continue."
+            "{failure}\n{saved_files} of the {total_files} files of this run are saved. Run the same command again to continue."
         ));
     }
 

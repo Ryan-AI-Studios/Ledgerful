@@ -249,12 +249,23 @@ fn an_interrupted_index_keeps_finished_files__slow() {
     let cut = repo(&server, &files);
     server.allow(Some(PORTION_REQUESTS));
     let message = fail(cut.path(), &["index", "--semantic"]);
-    assert!(message.contains("2 of 4 files are saved"), "{message}");
+    assert!(
+        message.contains("2 of the 4 files of this run are saved"),
+        "{message}"
+    );
     assert!(message.contains("same command"), "{message}");
     let (rows, hashes) = stored(cut.path());
     assert_eq!((rows.len(), hashes.len()), (2 * FUNCTIONS, 2));
     assert!(has_vector_index(cut.path()));
     let mut inputs = server.take_inputs();
+
+    // A second failure counts the files of its own run.
+    server.allow(Some(0));
+    let message = fail(cut.path(), &["index", "--semantic"]);
+    assert!(
+        message.contains("0 of the 2 files of this run are saved"),
+        "{message}"
+    );
 
     server.allow(None);
     succeed(cut.path(), &["index", "--semantic"]);
@@ -279,7 +290,10 @@ fn an_interrupted_full_run_is_continued_by_the_next_one__slow() {
     set_model(cut.path(), &server.url, "model-b");
     server.allow(Some(PORTION_REQUESTS));
     let message = fail(cut.path(), &["index", "--semantic", "--full"]);
-    assert!(message.contains("2 of 4 files are saved"), "{message}");
+    assert!(
+        message.contains("2 of the 4 files of this run are saved"),
+        "{message}"
+    );
     let (rows, hashes) = stored(cut.path());
     assert_eq!(
         rows.len(),
@@ -343,7 +357,10 @@ fn a_file_larger_than_a_portion_is_saved_whole_or_not_at_all__slow() {
 
     server.allow(Some(10));
     let message = fail(root, &["index", "--semantic"]);
-    assert!(message.contains("0 of 1 files are saved"), "{message}");
+    assert!(
+        message.contains("0 of the 1 files of this run are saved"),
+        "{message}"
+    );
     assert_eq!(stored(root), (Vec::new(), Vec::new()));
 
     server.allow(None);

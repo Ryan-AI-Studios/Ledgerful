@@ -103,11 +103,12 @@ bootstrap so the index never silently stays empty.
 - **After the repository is moved or renamed:** run `index --semantic`. It removes
   the keys of the old folder and indexes what is then missing. When every hit of a
   search is such a key, `search --semantic` says so and names this command.
-- **Interrupted runs:** files are embedded and saved in portions of at least 512
-  snippets, whole files only, each portion in one transaction. After an error of the
+- **Interrupted runs:** files are embedded in portions of at least 512
+  snippets, whole files only, and what is ready is saved in one transaction after 10
+  seconds or 4,096 snippets. After an error of the
   model server, Ctrl+C or a kill, the saved files stay, the other files stay as
   they were, and the same command goes on with what is missing. On an error the
-  command exits non-zero and says how many files are saved.
+  command exits non-zero and says how many files of this run are saved.
 - **Interrupted `--full`:** `--full` first forgets all file hashes, so that no file
   counts as done before this run has saved it, also after a change of the model.
   Old vectors stay searchable until their file is replaced. The next `--full` with
