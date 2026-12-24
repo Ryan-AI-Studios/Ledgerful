@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.26] - 2026-12-24
+
 ### Added
 
 - Add `ledgerful config models`, which sets for the whole machine whether answers and embeddings are off, served by a local server, or (answers only) by one cloud provider. The choice is in `machine.toml` in the user config directory and applies to every project. `off` and `local` also forbid cloud answers, except when a cloud `--backend` is named on the command line. An unusable file turns both sides off, and `config verify` and `doctor` report it. Answers can also have a backup of the other kind (`--backup local|cloud|none`, `--backup-url`, `--backup-model`, `--backup-provider`), asked only when the default did not answer; the `ask` trailer then names the model that answered. See `docs/installation.md`.
