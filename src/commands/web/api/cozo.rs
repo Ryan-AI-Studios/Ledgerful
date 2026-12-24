@@ -341,7 +341,7 @@ fn query_ids(cozo: &CozoStorage, script: &str, values: &[String]) -> Result<BTre
 fn fetch_top_risk_nodes(cozo: &CozoStorage, limit: usize) -> Result<(Vec<String>, bool)> {
     // One row more than asked for shows that the limit left nodes out.
     let query = format!(
-        "?[id, risk_score] := *node{{id, risk_score}} \n         :order -risk_score \n         :limit {}",
+        "?[id, risk_score] := *node{{id, risk_score}} \n         :order -risk_score, id \n         :limit {}",
         limit.saturating_add(1)
     );
     let res = cozo.run_script(&query)?;
