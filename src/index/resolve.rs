@@ -13,6 +13,9 @@ use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
 use crate::index::std_methods::is_std_method;
 use std::collections::{HashMap, HashSet};
 
+mod imports;
+pub use imports::{FileBindings, ImportIndex, Imports};
+
 /// Callable kinds accepted as call targets (locked kind-filter decision).
 pub const CALLABLE_KINDS: &[&str] = &["Function", "Method"];
 
@@ -52,6 +55,9 @@ pub struct ResolveInput<'a> {
     /// What each indexed file is, from [`file_facts`]. A file that is not
     /// here has no known language and is in no test folder.
     pub files: &'a FileFacts,
+    /// Where each file stands, so that a plain call follows its import. `None`
+    /// leaves such a call to the lookup by name.
+    pub imports: Option<Imports<'a>>,
 }
 
 /// A call written `receiver.name(..)` or `Self::name(..)` in a Rust file.
@@ -343,12 +349,19 @@ fn unresolved(original: &str) -> ResolveResult {
     }
 }
 
+/// The answer for a `DYNAMIC` call, whose callee is a value or an expression:
+/// it is never linked, and its name is kept.
+pub fn unlinked_call(name: &str) -> ResolveResult {
+    unresolved(name)
+}
+
 /// Resolve a callee name against indexed symbol candidates.
 ///
 /// A Rust method call takes `resolve_rust_method` (0739), and so does
 /// `Self::name` with a known `Self` (0740). Order for all other calls
 /// (Parts A + B + 0092 Part 1):
-/// 1. Normalize `::` → `.`.
+/// 1. Normalize `::` → `.`. A name of one segment that an import of the
+///    caller file binds goes where the import leads (0760, `imports`).
 /// 2. **Module/import arm (0092)** — ahead of QN: resolve `crate`/`self`/`super`
 ///    rooted paths and first-segment-local callees only when an enumerable
 ///    binding proves locality (`use` or `mod`). Wildcards prove nothing.
@@ -389,6 +402,11 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
 fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     let normalized = normalize_callee_name(original);
     let multi_segment = normalized.contains('.');
+
+    // A plain call follows its import (0760).
+    if !multi_segment && let Some(result) = imports::resolve_import(input, original) {
+        return result;
+    }
 
     // --- 0092 Part 1: module + binding arm (ahead of QN) ---
     if multi_segment && let Some(result) = resolve_via_module_bindings(input, original, &normalized)
@@ -824,6 +842,7 @@ mod tests {
             module_path_by_file: &modules,
             rust_method_call: None,
             files: &FileFacts::new(),
+            imports: None,
         })
     }
 
@@ -846,6 +865,7 @@ mod tests {
             module_path_by_file: modules,
             rust_method_call: None,
             files: &FileFacts::new(),
+            imports: None,
         })
     }
 
@@ -867,6 +887,7 @@ mod tests {
             module_path_by_file: &empty_modules(),
             rust_method_call: Some(RustMethodCall { self_type }),
             files: &files,
+            imports: None,
         })
     }
 
@@ -1019,6 +1040,7 @@ mod tests {
             module_path_by_file: &empty_modules(),
             rust_method_call: None,
             files: &files,
+            imports: None,
         })
     }
 

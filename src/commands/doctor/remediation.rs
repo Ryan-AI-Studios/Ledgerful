@@ -285,8 +285,8 @@ pub fn graph_content_stale_index_health_line(n: usize) -> String {
 ///
 /// The repair rebuilds the SQLite index but never writes the Cozo graph. The
 /// marker means "the graph has not been rebuilt from the repaired index since
-/// the repair"; `index --incremental --analyze-graph` rebuilds it (upserts
-/// only: records for removed files are not pruned, pre-existing behaviour).
+/// the repair"; `index --incremental --analyze-graph` rebuilds it (symbols
+/// and tests are replaced; other records of removed files can stay).
 /// The incremental command is prescribed because it is the cheaper rebuild.
 /// Severity Warn / Index — does **not** flip `readyForPublish`.
 pub fn build_graph_refresh_required_finding(repaired_at: &str) -> DoctorFinding {

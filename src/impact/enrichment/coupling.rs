@@ -561,7 +561,7 @@ mod tests {
     /// Hand-seeded edges stand for a finished build.
     fn mark_graph_complete(conn: &Connection) {
         conn.execute(
-            "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '5')",
+            "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '6')",
             [],
         )
         .unwrap();

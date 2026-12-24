@@ -238,6 +238,13 @@ pub fn semantic_query_failure_message(
     }
 }
 
+/// Copy for a query whose every hit lies outside this folder: the repository was
+/// moved or renamed, or the state directory is shared.
+pub fn semantic_foreign_index_message() -> &'static str {
+    "The semantic index names files of another folder (was the repository moved or renamed?). \
+     Run `ledgerful index --semantic` to index this folder. Showing BM25 results."
+}
+
 /// Pure decision for post-query messaging when there are no hits to display.
 ///
 /// - `query_succeeded == true` → successful empty (use empty-result copy)
@@ -594,6 +601,111 @@ impl<'a> SemanticDiscovery<'a> {
         embeddings: Vec<Vec<f32>>,
     ) -> Result<()> {
         self.vector_store.index_chunks(chunks, embeddings)
+    }
+
+    /// See [`VectorStore::rebuilds_index_for`].
+    pub(crate) fn rebuilds_index_for(&self, new_rows: usize) -> bool {
+        self.vector_store.rebuilds_index_for(new_rows)
+    }
+
+    pub(crate) fn drop_vector_index(&self) {
+        self.vector_store.drop_hnsw_index();
+    }
+
+    pub(crate) fn build_vector_index(&self) -> Result<()> {
+        self.vector_store.rebuild_hnsw_index()
+    }
+
+    /// See [`VectorStore::replace_files`].
+    pub(crate) fn replace_files(
+        &self,
+        files: &[(String, String)],
+        chunks: Vec<crate::semantic::chunker::AstChunk>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<bool> {
+        self.vector_store.replace_files(files, chunks, embeddings)
+    }
+
+    // ── 0758: the mark of an unfinished `--full` ────────────────────────────
+
+    /// What an unfinished `--full` must match to be continued. Stored vectors
+    /// name no model, so the mark does.
+    pub(crate) fn full_run_identity(&self) -> String {
+        format!("{}:{}", self.config.dimensions, self.config.embedding_model)
+    }
+
+    fn has_meta(&self) -> Result<bool> {
+        Ok(self
+            .vector_store
+            .storage_ref()
+            .get_relations()?
+            .iter()
+            .any(|name| name == "cozo_meta"))
+    }
+
+    /// The identity of the `--full` that has not finished, if any.
+    pub(crate) fn unfinished_full_run(&self) -> Result<Option<String>> {
+        use cozo::DataValue;
+
+        if !self.has_meta()? {
+            return Ok(None);
+        }
+        let res = self
+            .vector_store
+            .storage_ref()
+            .run_script("?[value] := *cozo_meta{key: 'semantic_full_run', value}")?;
+        Ok(match res.rows.first().and_then(|row| row.first()) {
+            Some(DataValue::Str(value)) => Some(value.to_string()),
+            _ => None,
+        })
+    }
+
+    /// Forget every file hash and set the mark, in one transaction: a mark
+    /// beside old hashes would take old vectors for new ones.
+    pub(crate) fn start_full_run(&self) -> Result<()> {
+        use cozo::DataValue;
+        use std::collections::BTreeMap;
+
+        let mut scripts = vec![(
+            "?[file_path, content_hash] := *semantic_file_hash{file_path, content_hash}\n\
+             :rm semantic_file_hash {file_path, content_hash}",
+            BTreeMap::new(),
+        )];
+        if self.has_meta()? {
+            scripts.push((
+                "?[key, value] <- [['semantic_full_run', $run]] :put cozo_meta",
+                BTreeMap::from([("run".to_string(), DataValue::from(self.full_run_identity()))]),
+            ));
+        }
+        self.vector_store.storage_ref().run_atomically(scripts)
+    }
+
+    pub(crate) fn clear_full_run(&self) -> Result<()> {
+        if self.unfinished_full_run()?.is_some() {
+            self.vector_store
+                .storage_ref()
+                .run_script("?[key] <- [['semantic_full_run']] :rm cozo_meta {key}")?;
+        }
+        Ok(())
+    }
+
+    /// Every stored `(path key, content hash)`.
+    pub(crate) fn stored_file_hashes(&self) -> Result<std::collections::HashMap<String, String>> {
+        use cozo::DataValue;
+
+        let res = self.vector_store.storage_ref().run_script(
+            "?[file_path, content_hash] := *semantic_file_hash{file_path, content_hash}",
+        )?;
+        Ok(res
+            .rows
+            .iter()
+            .filter_map(|row| match (row.first(), row.get(1)) {
+                (Some(DataValue::Str(path)), Some(DataValue::Str(hash))) => {
+                    Some((path.to_string(), hash.to_string()))
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     /// Embed + work-root-scoped query. Returns `(hits, filtered_foreign_count)`.

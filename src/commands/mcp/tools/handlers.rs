@@ -441,7 +441,6 @@ pub(super) fn dead_code_response(
 ) -> miette::Result<Value> {
     use crate::index::call_graph::{CallGraphState, call_graph_state};
     let scorer = crate::impact::analysis::dead_code::ConfidenceScorer::new(
-        storage.cozo(),
         storage,
         &config.dead_code,
         root,

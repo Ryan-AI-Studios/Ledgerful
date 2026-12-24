@@ -1,19 +1,20 @@
 #[cfg(test)]
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
-use crate::index::call_graph::{CallEdge, CallerLookupRow, lookup_caller_id};
+use crate::index::call_graph::{CallEdge, CallKind, CallerLookupRow, lookup_caller_id};
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
-    FileFacts, ResolveCandidate, ResolveInput, build_resolve_maps, file_facts, resolve_callee,
-    resolve_candidate_from_row, rust_method_call,
+    FileFacts, ImportIndex, Imports, ResolveCandidate, ResolveInput, build_resolve_maps,
+    file_facts, resolve_callee, resolve_candidate_from_row, rust_method_call, unlinked_call,
 };
 use crate::index::rows::{
     FileIdAllocator, delete_file_index_dependents, get_file_id_by_path, insert_symbol_row,
     load_all_file_bindings, replace_file_bindings, upsert_file_row_allocated,
 };
 use crate::index::types::{ProjectFile, ProjectSymbol};
+use crate::platform::urn::symbol_urn;
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
 use crate::state::storage_cozo::{GraphEdge, GraphNode};
 use crate::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
@@ -21,20 +22,21 @@ use camino::Utf8PathBuf;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::Connection;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tracing::{debug, warn};
 
 /// Maps used by incremental edge resolution and Cozo URN wiring.
 struct SymbolMaps {
     by_bare: HashMap<String, Vec<ResolveCandidate>>,
     by_qualified: HashMap<String, Vec<ResolveCandidate>>,
-    /// symbol_id → qualified_name (for graph edge URNs)
-    name_to_qualified: HashMap<i64, String>,
+    /// symbol_id → graph node id
+    urn_by_symbol_id: HashMap<i64, String>,
     /// file_id → module path (`crate::…`)
     module_path_by_file: HashMap<i64, String>,
     /// file_id → bound_name → BindingInfo
     bindings_by_file: HashMap<i64, HashMap<String, crate::index::bindings::BindingInfo>>,
     files: FileFacts,
+    imports: ImportIndex,
 }
 
 pub struct IncrementalSyncEngine {
@@ -387,7 +389,7 @@ impl IncrementalSyncEngine {
         derived_rows::restore(&tx, &before, built, names)?;
 
         // Phase 3: Build symbol resolution maps from the current DB state
-        let symbol_maps = Self::build_symbol_maps(&tx)?;
+        let symbol_maps = Self::build_symbol_maps(&tx, self.repo_path.as_std_path())?;
 
         // Phase 4: Resolve calls and insert structural edges, then build GraphEdges
         for item in &parsed {
@@ -445,11 +447,11 @@ impl IncrementalSyncEngine {
                     continue;
                 };
 
-                let caller_qualified = symbol_maps
-                    .name_to_qualified
+                let caller_urn = symbol_maps
+                    .urn_by_symbol_id
                     .get(&caller_symbol_id)
                     .cloned()
-                    .unwrap_or_else(|| call.caller_name.clone());
+                    .unwrap_or_else(|| symbol_urn(NodeKind::Symbol, &relative, &call.caller_name));
 
                 let empty_bindings = HashMap::new();
                 let caller_bindings = symbol_maps
@@ -457,7 +459,7 @@ impl IncrementalSyncEngine {
                     .get(&file_id)
                     .unwrap_or(&empty_bindings);
                 let caller_module = symbol_maps.module_path_by_file.get(&file_id);
-                let resolved = resolve_callee(ResolveInput {
+                let input = ResolveInput {
                     callee_name: &call.callee_name,
                     caller_file_id: file_id,
                     candidates_by_bare_name: &symbol_maps.by_bare,
@@ -467,7 +469,16 @@ impl IncrementalSyncEngine {
                     module_path_by_file: &symbol_maps.module_path_by_file,
                     rust_method_call: rust_method_call(call, file_id, &symbol_maps.files),
                     files: &symbol_maps.files,
-                });
+                    imports: Some(Imports {
+                        index: &symbol_maps.imports,
+                        bindings: &symbol_maps.bindings_by_file,
+                    }),
+                };
+                let resolved = if call.call_kind == CallKind::Dynamic {
+                    unlinked_call(&call.callee_name)
+                } else {
+                    resolve_callee(input)
+                };
                 let resolution_status = resolved.status.as_str();
 
                 tx.execute(
@@ -491,14 +502,11 @@ impl IncrementalSyncEngine {
 
                 if resolution_status == "RESOLVED"
                     && let Some(callee_id) = resolved.callee_symbol_id
-                    && let Some(target) = symbol_maps.name_to_qualified.get(&callee_id)
+                    && let Some(target) = symbol_maps.urn_by_symbol_id.get(&callee_id)
                 {
                     record.new_edges.push(GraphEdge {
-                        source: crate::platform::urn::build_urn(
-                            NodeKind::Symbol,
-                            &caller_qualified,
-                        ),
-                        target: crate::platform::urn::build_urn(NodeKind::Symbol, target),
+                        source: caller_urn.clone(),
+                        target: target.clone(),
                         relation: EdgeKind::Calls,
                         confidence: call.confidence,
                         provenance_id: "incremental_sync".to_string(),
@@ -524,6 +532,8 @@ impl IncrementalSyncEngine {
         let mut edges_to_remove_sources: Vec<String> = Vec::new();
         let mut nodes_to_add: Vec<GraphNode> = Vec::new();
         let mut edges_to_add: Vec<GraphEdge> = Vec::new();
+        let mut gone_symbols: Vec<String> = Vec::new();
+        let mut gone_tests: Vec<String> = Vec::new();
 
         for record in affected {
             // Old nodes: file path + old qualified names (MUST use URNs for deletion)
@@ -531,9 +541,16 @@ impl IncrementalSyncEngine {
                 NodeKind::File,
                 &record.file_path,
             ));
+            let kept: HashSet<&str> = record.new_nodes.iter().map(|n| n.id.as_str()).collect();
             for qn in &record.old_qualified_names {
-                nodes_to_remove.push(crate::platform::urn::build_urn(NodeKind::Symbol, qn));
-                edges_to_remove_sources.push(crate::platform::urn::build_urn(NodeKind::Symbol, qn));
+                let urn = symbol_urn(NodeKind::Symbol, &record.file_path, qn);
+                // Calls from other files stay while their target does.
+                if !kept.contains(urn.as_str()) {
+                    gone_symbols.push(urn.clone());
+                    gone_tests.push(symbol_urn(NodeKind::Test, &record.file_path, qn));
+                }
+                nodes_to_remove.push(urn.clone());
+                edges_to_remove_sources.push(urn);
             }
 
             // New nodes and edges
@@ -548,6 +565,9 @@ impl IncrementalSyncEngine {
 
         cozo.remove_nodes_by_id(&nodes_to_remove)?;
         cozo.remove_edges_for_source(&edges_to_remove_sources)?;
+        cozo.remove_nodes_by_id(&gone_tests)?;
+        cozo.remove_edges_for_source(&gone_tests)?;
+        cozo.remove_edges_for_target(&gone_symbols)?;
 
         // H2: Prune stale snippet embeddings for all affected file paths so the
         // vector store stays consistent after re-indexing.
@@ -586,7 +606,7 @@ impl IncrementalSyncEngine {
         Ok(names)
     }
 
-    fn build_symbol_maps(conn: &Connection) -> Result<SymbolMaps> {
+    fn build_symbol_maps(conn: &Connection, repo_path: &std::path::Path) -> Result<SymbolMaps> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, file_id, symbol_name, qualified_name, symbol_kind \
@@ -606,11 +626,11 @@ impl IncrementalSyncEngine {
             .into_diagnostic()?;
 
         let mut candidates = Vec::new();
-        let mut name_to_qualified: HashMap<i64, String> = HashMap::new();
+        let mut symbols: Vec<(i64, i64, String)> = Vec::new();
 
         for row in rows {
             let (sym_id, fid, name, qualified, kind) = row.into_diagnostic()?;
-            name_to_qualified.insert(sym_id, qualified.clone());
+            symbols.push((sym_id, fid, qualified.clone()));
             candidates.push(resolve_candidate_from_row(
                 sym_id, fid, name, qualified, kind,
             ));
@@ -639,15 +659,32 @@ impl IncrementalSyncEngine {
         drop(file_stmt);
         let files = file_facts(file_paths.iter().map(|(id, path)| (*id, path.as_str())));
 
+        let path_by_file: HashMap<i64, &str> = file_paths
+            .iter()
+            .map(|(id, path)| (*id, path.as_str()))
+            .collect();
+        let urn_by_symbol_id = symbols
+            .iter()
+            .filter_map(|(id, fid, qualified)| {
+                let path = path_by_file.get(fid)?;
+                Some((*id, symbol_urn(NodeKind::Symbol, path, qualified)))
+            })
+            .collect();
+
         let bindings_by_file = load_all_file_bindings(conn)?;
+        let imports = ImportIndex::new(
+            repo_path,
+            file_paths.iter().map(|(id, path)| (*id, path.as_str())),
+        );
 
         Ok(SymbolMaps {
             by_bare,
             by_qualified,
-            name_to_qualified,
+            urn_by_symbol_id,
             module_path_by_file,
             bindings_by_file,
             files,
+            imports,
         })
     }
 
@@ -665,13 +702,12 @@ impl IncrementalSyncEngine {
             metadata: Some(json!({ "language": project_file.language, "schema_version": "v1" })),
         });
         for ps in project_symbols {
-            nodes.push(GraphNode {
-                id: crate::platform::urn::build_urn(NodeKind::Symbol, &ps.qualified_name),
-                label: ps.symbol_name.clone(),
-                category: NodeKind::Symbol,
-                risk_score: 0.0,
-                metadata: Some(json!({ "kind": ps.symbol_kind, "schema_version": "v1" })),
-            });
+            nodes.push(crate::index::graph_loader::symbol_node(
+                file_path,
+                &ps.qualified_name,
+                &ps.symbol_name,
+                &ps.symbol_kind,
+            ));
         }
         nodes
     }
@@ -894,13 +930,13 @@ class B { B() { bOnly(); } void bOnly() {} }
         assert!(
             sources
                 .iter()
-                .any(|source| source == "urn:ledgerful:symbol:com.example.A.<init>"),
+                .any(|source| source == "urn:ledgerful:symbol:src/Pair.java::com.example.A.<init>"),
             "cozo source A.<init>; sources={sources:?}"
         );
         assert!(
             sources
                 .iter()
-                .any(|source| source == "urn:ledgerful:symbol:com.example.B.<init>"),
+                .any(|source| source == "urn:ledgerful:symbol:src/Pair.java::com.example.B.<init>"),
             "cozo source B.<init>; sources={sources:?}"
         );
     }

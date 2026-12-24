@@ -97,6 +97,7 @@ Understand the "blast radius" of any change before it is committed.
 *   **Dependency Visualization**: `viz` command exports interactive HTML dependency maps with risk heatmaps.
 *   **Graph interchange**: `graph export` writes the Cozo knowledge graph as GraphML or Cypher. This is not `ledger graph`.
 *   **Graph path**: `graph path --from ID --to ID` prints the directed fewest-hop chain on stored edges. This is not `ledger graph`.
+*   **Symbol ids**: a symbol's node id is `urn:ledgerful:symbol:<file>::<qualified name>`. `graph path`, `graph export --entity` and `viz --entity` also take a plain name when exactly one symbol has it, and otherwise list the candidates.
 
 ## 3. High-Performance Code Search & Navigation
 

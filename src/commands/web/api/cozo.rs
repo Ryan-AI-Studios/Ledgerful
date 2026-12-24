@@ -110,10 +110,12 @@ pub(crate) fn fetch_knowledge_graph(
         Vec::new()
     };
     let (node_ids, truncated) = select_node_ids(cozo, &changed_files, limit)?;
+    let notice = cozo.graph_refresh_notice();
 
     if node_ids.is_empty() {
         return Ok(KnowledgeGraphResponse {
             truncated,
+            notice,
             ..empty_kg_response()
         });
     }
@@ -127,6 +129,7 @@ pub(crate) fn fetch_knowledge_graph(
         nodes,
         edges,
         truncated,
+        notice,
     })
 }
 
@@ -150,13 +153,10 @@ fn enrich_kg_nodes(layout: &Layout, nodes: &mut [KgNode]) {
                 .map(|s| s.to_string())
         })
         .collect();
-    let symbol_qns: Vec<String> = nodes
+    let symbol_paths: BTreeSet<String> = nodes
         .iter()
-        .filter(|n| n.category == "symbol")
-        .filter_map(|n| {
-            n.id.strip_prefix("urn:ledgerful:symbol:")
-                .map(|s| s.to_string())
-        })
+        .filter_map(symbol_key)
+        .map(|(path, _)| path)
         .collect();
 
     // File nodes: complexity from the hotspots table, file path from the URN.
@@ -169,18 +169,29 @@ fn enrich_kg_nodes(layout: &Layout, nodes: &mut [KgNode]) {
     }
 
     // Symbol nodes: file path and cognitive complexity from project_symbols.
-    if !symbol_qns.is_empty() {
-        let placeholders = symbol_qns.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    for n in nodes.iter_mut() {
+        if let Some((path, _)) = symbol_key(n)
+            && n.file_path.is_empty()
+        {
+            n.file_path = path;
+        }
+    }
+    if !symbol_paths.is_empty() {
+        let placeholders = symbol_paths
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
         let sql = format!(
-            "SELECT ps.qualified_name, pf.file_path, ps.cognitive_complexity \
+            "SELECT pf.file_path, ps.qualified_name, ps.cognitive_complexity \
              FROM project_symbols ps \
              JOIN project_files pf ON ps.file_id = pf.id \
-             WHERE ps.qualified_name IN ({})",
+             WHERE pf.file_path IN ({})",
             placeholders
         );
         let conn = storage.get_connection();
         if let Ok(mut stmt) = conn.prepare(&sql) {
-            let rows = stmt.query_map(rusqlite::params_from_iter(&symbol_qns), |row| {
+            let rows = stmt.query_map(rusqlite::params_from_iter(&symbol_paths), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -188,18 +199,13 @@ fn enrich_kg_nodes(layout: &Layout, nodes: &mut [KgNode]) {
                 ))
             });
             if let Ok(rows) = rows {
-                let mut lookup: HashMap<String, (String, i32)> = HashMap::new();
-                for (qn, file_path, complexity) in rows.flatten() {
-                    lookup.insert(qn, (file_path, complexity));
+                let mut lookup: HashMap<(String, String), i32> = HashMap::new();
+                for (path, qn, complexity) in rows.flatten() {
+                    let highest = lookup.entry((path, qn)).or_insert(complexity);
+                    *highest = complexity.max(*highest);
                 }
                 for n in nodes.iter_mut() {
-                    if n.category == "symbol"
-                        && let Some(qn) = n.id.strip_prefix("urn:ledgerful:symbol:")
-                        && let Some((file_path, complexity)) = lookup.get(qn)
-                    {
-                        if n.file_path.is_empty() {
-                            n.file_path.clone_from(file_path);
-                        }
+                    if let Some(complexity) = symbol_key(n).and_then(|key| lookup.get(&key)) {
                         n.complexity = *complexity;
                     }
                 }
@@ -208,11 +214,27 @@ fn enrich_kg_nodes(layout: &Layout, nodes: &mut [KgNode]) {
     }
 }
 
+/// The file and qualified name of a symbol node, from its metadata.
+fn symbol_key(node: &KgNode) -> Option<(String, String)> {
+    if node.category != "symbol" {
+        return None;
+    }
+    let text = |key: &str| {
+        node.metadata
+            .as_ref()?
+            .get(key)?
+            .as_str()
+            .map(str::to_string)
+    };
+    Some((text("file_path")?, text("qualified_name")?))
+}
+
 fn empty_kg_response() -> KnowledgeGraphResponse {
     KnowledgeGraphResponse {
         nodes: Vec::new(),
         edges: Vec::new(),
         truncated: false,
+        notice: None,
     }
 }
 
@@ -588,6 +610,48 @@ mod tests {
         let (ids, truncated) = select(&cozo, &[], 6);
         assert_eq!(ids.len(), 6);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn knowledge_graph__one_name_in_two_files__each_node_has_its_own_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf-8");
+        let state = root.join(".ledgerful").join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let storage = StorageManager::init(state.join("ledger.db").as_std_path()).expect("storage");
+        let conn = storage.get_connection();
+        for (path, complexity) in [("src/a.rs", 3), ("src/b.rs", 7)] {
+            conn.execute(
+                "INSERT INTO project_files (file_path, language, parse_status, last_indexed_at) \
+                 VALUES (?1, 'Rust', 'OK', '2026-01-01')",
+                [path],
+            )
+            .expect("file");
+            conn.execute(
+                "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, \
+                 cognitive_complexity, last_indexed_at) \
+                 VALUES (?1, 'load', 'load', 'Function', ?2, '2026-01-01')",
+                [conn.last_insert_rowid(), complexity],
+            )
+            .expect("symbol");
+        }
+        let cozo = storage.cozo().expect("cozo");
+        cozo.insert_nodes(&[
+            crate::index::graph_loader::symbol_node("src/a.rs", "load", "load", "Function"),
+            crate::index::graph_loader::symbol_node("src/b.rs", "load", "load", "Function"),
+        ])
+        .expect("nodes");
+        storage.shutdown().expect("shutdown");
+
+        let response =
+            fetch_knowledge_graph(&Layout::new(&root), 10, false).expect("knowledge graph");
+        let found: Vec<(&str, i32)> = response
+            .nodes
+            .iter()
+            .map(|n| (n.file_path.as_str(), n.complexity))
+            .collect();
+        assert_eq!(found, [("src/a.rs", 3), ("src/b.rs", 7)]);
+        assert_eq!(response.notice, None);
     }
 
     #[test]
