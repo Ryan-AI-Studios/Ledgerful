@@ -1408,13 +1408,23 @@ pub(crate) async fn config_handler(
     .await
     .map_err(|e| WebError::Internal(format!("Background task failed: {}", e)))?;
 
-    let llm_backend = if config.local_model.base_url.is_empty() {
+    // A machine choice moves the address to `generation_url`.
+    let local_url = if config.local_model.base_url.is_empty() {
+        config
+            .local_model
+            .generation_url
+            .clone()
+            .unwrap_or_default()
+    } else {
+        config.local_model.base_url.clone()
+    };
+    let llm_backend = if local_url.is_empty() {
         "none".to_string()
     } else {
         // 0614: origin only (no userinfo, path or query).
         format!(
             "local ({})",
-            crate::local_model::egress::shown_origin(&config.local_model.base_url)
+            crate::local_model::egress::shown_origin(&local_url)
         )
     };
 

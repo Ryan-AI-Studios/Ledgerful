@@ -1087,6 +1087,13 @@ pub fn user_config_dir() -> Result<PathBuf> {
     Ok(home.join(".ledgerful"))
 }
 
+/// True when a test pointed the user config directory somewhere else.
+#[cfg(test)]
+pub(crate) fn config_home_is_overridden() -> bool {
+    TEST_CONFIG_HOME.lock().is_ok_and(|guard| guard.is_some())
+        || std::env::var_os("LEDGERFUL_CONFIG_HOME").is_some()
+}
+
 /// Test inject for `user_config_dir()` (no process-env mutation — avoids
 /// `unsafe` `set_var` / Semgrep). Production never calls this; default is None.
 static TEST_CONFIG_HOME: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);

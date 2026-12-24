@@ -304,6 +304,11 @@ fn run_gemini_synthesis_with(
     // 0073: hard-block direct Gemini under CloudPolicy::Forbidden.
     if let Err(e) =
         crate::local_model::cloud_policy::deny_if_forbidden("run_gemini_synthesis blocked")
+            .and_then(|()| {
+                crate::local_model::cloud_policy::deny_if_not_pinned(
+                    crate::config::model::Provider::Gemini,
+                )
+            })
     {
         return Err(miette::miette!("{e}"));
     }
@@ -424,7 +429,12 @@ pub(crate) fn degrade_to_context(
 /// tests can inject a deterministic value without mutating process env or
 /// depending on whether stdin is a tty.
 pub(crate) fn should_prompt_for_cloud(config: &Config, interactive: bool) -> bool {
-    if crate::local_model::CloudPolicy::from_env().is_forbidden() {
+    if crate::local_model::CloudPolicy::from_env().is_forbidden()
+        || crate::local_model::cloud_policy::deny_if_not_pinned(
+            crate::config::model::Provider::Gemini,
+        )
+        .is_err()
+    {
         return false;
     }
     interactive && config.gemini.api_key.is_some()
@@ -444,6 +454,8 @@ pub(crate) enum DegradeCause {
     LocalUnavailable,
     /// `LEDGERFUL_NO_NETWORK` disabled model network access (0614 D2).
     NoNetwork,
+    /// This machine's answers are off (`machine.toml`).
+    MachineOff,
 }
 
 /// Context-only render with the header for `cause`, on stdout (so MCP
@@ -473,6 +485,9 @@ pub(crate) fn degrade_context_header_for(cause: DegradeCause) -> String {
             "Retrieved context (synthesis skipped: {}):",
             crate::local_model::MODEL_NETWORK_DISABLED_MSG
         ),
+        DegradeCause::MachineOff => {
+            "Retrieved context (synthesis skipped: answers are off on this machine):".to_string()
+        }
     }
 }
 

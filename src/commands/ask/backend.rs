@@ -1,5 +1,7 @@
 use crate::commands::ask::Backend;
+use crate::config::machine::AnswersMode;
 use crate::config::model::Config;
+use crate::config::model::Provider;
 use crate::gemini::DEFAULT_GEMINI_TIMEOUT_SECS;
 use std::env;
 
@@ -252,6 +254,16 @@ pub fn resolve_backend_with(
     .is_some();
 
     let has_local = crate::local_model::client::is_configured(&config.local_model);
+
+    // The machine's choice decides before key presence does.
+    match crate::local_model::egress::machine_answers() {
+        Some(AnswersMode::Cloud {
+            provider: Provider::Gemini,
+            ..
+        }) => return Backend::Gemini,
+        Some(_) => return Backend::Local,
+        None => {}
+    }
 
     if let Some(b) = explicit {
         if b == Backend::Gemini && !has_gemini_key {

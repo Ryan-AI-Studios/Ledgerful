@@ -1,4 +1,5 @@
 use crate::commands::ask::{self, Backend};
+use crate::config::machine::{MachineModels, ModelUse};
 use crate::config::model::Config;
 use comfy_table::Table;
 use serde::Serialize;
@@ -47,6 +48,8 @@ pub enum RowOrigin {
     Env,
     Dotenv,
     Default,
+    /// This machine's `machine.toml`.
+    Machine,
 }
 
 /// On-disk TOML key presence + config path for provenance (0323).
@@ -55,6 +58,7 @@ pub struct ProvenanceContext {
     pub keys: std::collections::BTreeSet<String>,
     pub config_location: String,
     raw: Option<toml::Value>,
+    machine: MachineModels,
 }
 
 impl ProvenanceContext {
@@ -76,6 +80,7 @@ impl ProvenanceContext {
             keys,
             config_location,
             raw,
+            machine: crate::config::machine::read_machine(layout).models,
         }
     }
 
@@ -180,6 +185,7 @@ mod redaction_r2_tests {
             keys: super::present_toml_keys(&raw),
             config_location: ".ledgerful/config.toml".to_string(),
             raw: Some(raw),
+            machine: Default::default(),
         };
         let out = super::render_verify_report_with(&config, true, Some("backend"), false, &ctx);
         for (k, v) in saved {
@@ -307,6 +313,7 @@ fn source_cell(row: &ConfigRow) -> String {
                 .unwrap_or("LEDGERFUL_LOCAL_MODEL_URL")
         ),
         Some(RowOrigin::Default) => "default".to_string(),
+        Some(RowOrigin::Machine) => "explicit (machine)".to_string(),
         None => row.source.to_string(),
     }
 }
@@ -406,6 +413,11 @@ pub fn render_verify_report_with(
     let mut reports = Vec::new();
     for section in filtered_sections {
         let mut rows = section.render_rows(config);
+        if section.name() == "Backend" {
+            rows.extend(machine_rows(config, &ctx.machine, &|name| {
+                std::env::var(name).ok()
+            }));
+        }
         for row in &mut rows {
             apply_provenance(row, ctx);
         }
@@ -439,6 +451,89 @@ pub fn render_verify_report_with(
         }
         Ok(table.to_string())
     }
+}
+
+/// The rows of this machine's choice, for both sides: the value in effect and
+/// whether the machine file or an environment variable supplied it.
+fn machine_rows(
+    config: &Config,
+    models: &MachineModels,
+    env_reader: &dyn Fn(&str) -> Option<String>,
+) -> Vec<ConfigRow> {
+    let set = |name: &str| env_reader(name).is_some_and(|v| !v.trim().is_empty());
+    let row = |label: &str, value: String, env_names: &[&str]| {
+        let mut row = ConfigRow::new(label, value, ValueSource::Explicit, None);
+        match env_names.iter().find(|name| set(name)) {
+            Some(name) => {
+                row.origin = Some(RowOrigin::Env);
+                row.location = Some((*name).to_string());
+            }
+            None => {
+                row.origin = Some(RowOrigin::Machine);
+                row.location = Some(crate::config::machine::MACHINE_FILE.to_string());
+            }
+        }
+        row
+    };
+    let model = &config.local_model;
+    let mut rows = Vec::new();
+    if let Some(side) = &models.answers {
+        rows.push(row("answers.use", side.mode.as_str().to_string(), &[]));
+        if side.mode == ModelUse::Local {
+            if let Some(url) = &model.generation_url {
+                rows.push(row(
+                    "answers.url",
+                    url.clone(),
+                    &[
+                        "LEDGERFUL_LOCAL_GENERATION_URL",
+                        "LEDGERFUL_LOCAL_MODEL_URL",
+                    ],
+                ));
+            }
+            if !model.generation_model.is_empty() {
+                rows.push(row(
+                    "answers.model",
+                    model.generation_model.clone(),
+                    &["LEDGERFUL_GENERATION_MODEL"],
+                ));
+            }
+        }
+        if side.mode == ModelUse::Cloud {
+            if let Some(provider) = &side.provider {
+                rows.push(row("answers.provider", provider.clone(), &[]));
+            }
+            if let Some(name) = &side.model {
+                rows.push(row("answers.model", name.clone(), &[]));
+            }
+        }
+    }
+    if let Some(side) = &models.embeddings {
+        rows.push(row("embeddings.use", side.mode.as_str().to_string(), &[]));
+        if side.mode == ModelUse::Local {
+            if let Some(url) = &model.embedding_url {
+                rows.push(row(
+                    "embeddings.url",
+                    url.clone(),
+                    &["LEDGERFUL_LOCAL_EMBEDDING_URL", "LEDGERFUL_LOCAL_MODEL_URL"],
+                ));
+            }
+            if !model.embedding_model.is_empty() {
+                rows.push(row(
+                    "embeddings.model",
+                    model.embedding_model.clone(),
+                    &["LEDGERFUL_EMBEDDING_MODEL"],
+                ));
+            }
+            if model.dimensions != 0 {
+                rows.push(row(
+                    "embeddings.dimensions",
+                    model.dimensions.to_string(),
+                    &["LEDGERFUL_EMBEDDING_DIMENSIONS"],
+                ));
+            }
+        }
+    }
+    rows
 }
 
 pub struct BackendSection;
@@ -488,15 +583,25 @@ impl ConfigSection for BackendSection {
                 ));
             }
             Backend::Local | Backend::OllamaCloud | Backend::OpenRouter => {
+                // A machine choice moves the address to `generation_url`.
+                let address = if config.local_model.base_url.is_empty() {
+                    config
+                        .local_model
+                        .generation_url
+                        .clone()
+                        .unwrap_or_default()
+                } else {
+                    config.local_model.base_url.clone()
+                };
                 let base_url =
                     if crate::local_model::client::has_ollama_cloud_fallback(&config.local_model)
-                        && config.local_model.base_url.is_empty()
+                        && address.is_empty()
                     {
                         "Ollama Cloud fallback".to_string()
-                    } else if config.local_model.base_url.is_empty() {
+                    } else if address.is_empty() {
                         "(not configured)".to_string()
                     } else {
-                        config.local_model.base_url.clone()
+                        address
                     };
 
                 rows.push(ConfigRow::new("type", "Local", ValueSource::Auto, None));
@@ -799,6 +904,7 @@ mod tests {
             keys: present_toml_keys(&raw),
             config_location: location.to_string(),
             raw: Some(raw),
+            machine: Default::default(),
         }
     }
 

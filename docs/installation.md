@@ -350,6 +350,71 @@ If an AI agent is asked to use Ledgerful in a repository, it should:
    ledgerful verify
    ```
 
+## Models on this machine
+
+A new project names no model server. One file per machine,
+`machine.toml` in the user config directory (`~/.ledgerful`, or
+`LEDGERFUL_CONFIG_HOME`), says for every project on the machine whether models
+are used, apart for answers (`ask`) and for embeddings (semantic search). Write
+it with `ledgerful config models`; without options that command shows the choice
+in effect.
+
+No model:
+
+```bash
+ledgerful config models --answers off --embeddings off
+```
+
+A local server (use your own address and model name):
+
+```bash
+ledgerful config models --answers local --url http://127.0.0.1:9000 --model my-model
+ledgerful config models --embeddings local --url http://127.0.0.1:9000 --model my-model
+```
+
+Cloud answers (the key stays in the environment or in `.env`; cloud embeddings
+are not implemented):
+
+```bash
+ledgerful config models --answers cloud --provider openrouter
+```
+
+The file the second example writes:
+
+```toml
+[answers]
+use = "local"            # off | local | cloud
+url = "http://127.0.0.1:9000"
+model = "my-model"
+
+[embeddings]
+use = "local"            # off | local
+url = "http://127.0.0.1:9000"
+model = "my-model"
+```
+
+- A side without a section is left to the project config and the environment.
+- `off`: that side has no model URL and no model name, whatever the environment
+  or a project names.
+- `off` and `local` also forbid cloud answers. A cloud `--backend` on the `ask`
+  command line lifts that for one command. `LEDGERFUL_NO_NETWORK` and
+  `LEDGERFUL_CLOUD_POLICY=forbidden` stay above it.
+- `cloud` uses the one provider named; the others are not tried. `gemini`,
+  `openrouter` and `ollama_cloud` are accepted.
+- The model URL and model name variables fill values inside a mode, above the
+  file. No variable changes the mode.
+- With answers chosen, a project's `[ask.providers]` list is not used.
+- A file that is invalid, unreadable, a link or inside a repository turns both
+  sides off; `ledgerful config verify` and `ledgerful doctor` say so.
+- `watch`, the daemon, MCP and the web server take a change after a restart.
+
+Without the file, a local model that fails or cannot be reached is still
+replaced by a configured cloud provider for `ask`; stderr names the provider
+before the request is sent.
+A Gemini key also comes before a local model, unless the project sets
+`prefer_local = true`. Choose `off` or `local` if nothing should go to a cloud
+provider on its own.
+
 ## Default Init Template
 
 The installers seed a user-level default config template at:

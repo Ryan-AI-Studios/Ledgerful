@@ -161,6 +161,7 @@ impl Commands {
                 ConfigCommands::Diff { json, .. } => *json,
                 ConfigCommands::Set { .. } => false,
                 ConfigCommands::Unset { .. } => false,
+                ConfigCommands::Models { json, .. } => *json,
             },
             Commands::DeadCode(DeadCodeArgs { json, .. }) => *json,
             Commands::Viz(VizArgs { .. }) => false,

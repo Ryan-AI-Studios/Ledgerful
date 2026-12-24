@@ -9,13 +9,14 @@ use super::types::{self, ChatMessage, CompletionOptions, EndpointKind, EndpointT
 use super::util::{
     check_base_url_warnings, completion_target, transport_io_kind, transport_is_timeout,
 };
+use crate::config::machine::AnswersMode;
 use crate::config::model::Provider;
 use crate::config::model::credentials::CredentialResolver;
 use crate::local_model::egress::QuietSend;
 
 use crate::config::model::LocalModelConfig;
 use crate::local_model::cloud_policy::{
-    CloudPolicy, MODEL_NETWORK_DISABLED_MSG, cloud_policy_forbidden_error,
+    CloudPolicy, ForbiddenCause, MODEL_NETWORK_DISABLED_MSG, cloud_policy_forbidden_error,
 };
 use crate::local_model::egress::{self, ModelTarget, ModelTimeouts};
 use std::time::{Duration, Instant};
@@ -307,7 +308,16 @@ fn complete_with_options(
     let local_timeout = timeout_secs_override.unwrap_or(config.timeout_secs);
     let cloud_timeout = timeout_secs_override.unwrap_or(DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS);
 
-    if config.base_url.is_empty() && config.generation_url.is_none() && !cloud_ok {
+    // A machine set to cloud answers (or a cloud --backend over its choice)
+    // skips any local URL.
+    let cloud_only = matches!(egress::machine_answers(), Some(AnswersMode::Cloud { .. }));
+    let local_base_url = if cloud_only {
+        ""
+    } else {
+        config.generation_url.as_deref().unwrap_or(&config.base_url)
+    };
+
+    if local_base_url.is_empty() && !cloud_ok {
         if policy.is_forbidden() {
             return Err(cloud_policy_forbidden_error(
                 "no local model configured and cloud fallback denied",
@@ -319,7 +329,6 @@ fn complete_with_options(
         );
     }
 
-    let local_base_url = config.generation_url.as_deref().unwrap_or(&config.base_url);
     // 0160: retain local failure when cloud cascade runs (multi-cause report).
     let mut local_error: Option<String> = None;
 
@@ -376,7 +385,11 @@ fn complete_with_options(
                     }
                 }
             } else if !cloud_ok {
-                if policy.is_forbidden() {
+                // A machine set to local, with no cloud key, has nothing denied.
+                if policy.is_forbidden()
+                    && (CloudPolicy::forbidden_cause() != Some(ForbiddenCause::Machine)
+                        || has_cloud_fallback_credentials(config))
+                {
                     return Err(cloud_policy_forbidden_error(&format!(
                         "local model at {} unreachable; cloud fallback denied",
                         egress::shown_origin(local_base_url)
@@ -426,6 +439,9 @@ fn complete_with_options(
                 cloud_attempts.push((label.to_string(), reason));
             }
             CloudArm::Ready(resolved) => {
+                if local_error.is_some() {
+                    notice_cloud_switch(label);
+                }
                 let endpoint = CompletionEndpoint {
                     label,
                     base_url: &resolved.url,
@@ -471,6 +487,9 @@ fn complete_with_options(
             timeout_secs: Some(cloud_timeout),
             ..Default::default()
         };
+        if local_error.is_some() {
+            notice_cloud_switch("Gemini fallback");
+        }
         // Messages already sanitized above — pass through once (no double-mangle).
         match gemini_complete_unsanitized(&default_gemini, &sanitized_messages, options) {
             Ok(text) => {
@@ -495,6 +514,20 @@ fn complete_with_options(
             "Local model server at {} is unreachable. Start llama-server, configure OpenRouter or Gemini fallback.",
             egress::shown_origin(local_base_url)
         ))
+    }
+}
+
+/// Say on stderr, once per provider and process, that a request meant for the
+/// local model goes to a cloud provider. Not said when the machine chose.
+fn notice_cloud_switch(provider: &'static str) {
+    static SAID: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+    if egress::machine_answers().is_some() {
+        return;
+    }
+    let mut said = SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !said.contains(&provider) {
+        said.push(provider);
+        eprintln!("Local model not used; sending this request to the cloud: {provider}.");
     }
 }
 

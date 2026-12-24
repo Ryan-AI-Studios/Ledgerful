@@ -2,7 +2,7 @@
 
 Ledgerful is a local-first Rust CLI for deterministic change intelligence, transactional provenance, and codebase governance. It turns repository edits into impact packets, risk summaries, hotspot rankings, and targeted verification plans.
 
-The tool is designed to stay local and explain its work. It does not act as an autonomous coding agent. Optional `ask` can use a Gemini HTTP backend (`GEMINI_API_KEY`) or a local model; Gemini is an optional Ask backend, not the product name.
+The tool is designed to stay local and explain its work. It does not act as an autonomous coding agent. Optional `ask` can use a Gemini HTTP backend (`GEMINI_API_KEY`) or a local model; Gemini is an optional Ask backend, not the product name. `ledgerful config models` sets for the whole machine whether local models, a cloud provider or none are used.
 
 Existing `ledgerful` commands, hooks, and `.ledgerful/` state directories keep working unchanged. New installs also provide `ledgerful` and the short `ldg` alias.
 

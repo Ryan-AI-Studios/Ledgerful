@@ -28,6 +28,7 @@ mod cli_change_context;
 mod cli_change_evidence;
 mod cli_ci;
 mod cli_config;
+mod cli_config_models;
 mod cli_config_set;
 mod cli_configure;
 mod cli_cwd_honesty;

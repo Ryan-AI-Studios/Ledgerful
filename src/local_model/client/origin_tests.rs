@@ -2483,7 +2483,8 @@ impl TemplateLoad {
 
     fn load(&self) -> (crate::config::model::Config, Vec<String>) {
         let ((config, _unknown), host_urls) =
-            crate::config::load::load_config_and_host_urls(&self.layout).expect("load config");
+            crate::config::load::load_config_and_host_urls(&self.layout, &Default::default())
+                .expect("load config");
         (config, host_urls)
     }
 
@@ -2601,7 +2602,8 @@ fn stale_load_finishing_late_never_republishes_origin() {
     // Load A starts and reads the old template (names X), but has not
     // published yet.
     let seq_a = begin_host_config_load();
-    let loaded_a = crate::config::load::load_config_and_host_urls(&layout).expect("load A");
+    let loaded_a = crate::config::load::load_config_and_host_urls(&layout, &Default::default())
+        .expect("load A");
     // Load B starts later, reads the new template (no X) and publishes.
     std::fs::write(
         home.path().join(".ledgerful").join("default-config.toml"),
@@ -2614,8 +2616,8 @@ fn stale_load_finishing_late_never_republishes_origin() {
         "load B dropped X"
     );
     // Load A finishes late.
-    let (config_a, _) =
-        crate::config::load::publish_loaded(seq_a, Ok(loaded_a)).expect("A returns its config");
+    let (config_a, _) = crate::config::load::publish_loaded(seq_a, None, Ok(loaded_a))
+        .expect("A returns its config");
     assert_eq!(config_a.local_model.base_url, url);
     assert!(
         authorize_origin(&url, None, &EgressCredential::None).is_err(),
