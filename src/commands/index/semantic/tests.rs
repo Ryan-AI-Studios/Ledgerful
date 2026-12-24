@@ -43,7 +43,7 @@ fn embed_portions_pairs_vectors_and_keeps_the_limit_of_requests() {
         portion_of("c", 40),
     ];
     let (active, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let answered = AtomicUsize::new(0);
+    let others = AtomicUsize::new(0);
     let mut taken = Vec::new();
 
     let failure = embed_portions(
@@ -52,15 +52,14 @@ fn embed_portions_pairs_vectors_and_keeps_the_limit_of_requests() {
         |chunks| {
             assert!(chunks.len() <= SEMANTIC_EMBEDDING_BATCH_SIZE);
             most.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-            // The first request ends after the 8 others.
+            // The first request ends after the three other portions are taken.
             let started = std::time::Instant::now();
             while chunks[0].name == "a0"
-                && answered.load(Ordering::SeqCst) < 8
+                && others.load(Ordering::SeqCst) < 3
                 && started.elapsed().as_secs() < 20
             {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            answered.fetch_add(1, Ordering::SeqCst);
             active.fetch_sub(1, Ordering::SeqCst);
             Ok(chunks.iter().map(vector_for).collect())
         },
@@ -68,6 +67,7 @@ fn embed_portions_pairs_vectors_and_keeps_the_limit_of_requests() {
             let expected: Vec<Vec<f32>> = portion.chunks.iter().map(vector_for).collect();
             assert_eq!(vectors, expected);
             taken.push(portion.files[0].0.clone());
+            others.fetch_add(1, Ordering::SeqCst);
             Ok(())
         },
     );

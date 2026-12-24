@@ -105,7 +105,7 @@ bootstrap so the index never silently stays empty.
   search is such a key, `search --semantic` says so and names this command.
 - **Interrupted runs:** files are embedded in portions of at least 512
   snippets, whole files only, and what is ready is saved in one transaction after 10
-  seconds or 4,096 snippets. After an error of the
+  seconds or 4,096 snippets, when the next portion is ready. After an error of the
   model server, Ctrl+C or a kill, the saved files stay, the other files stay as
   they were, and the same command goes on with what is missing. On an error the
   command exits non-zero and says how many files of this run are saved.
