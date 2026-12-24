@@ -248,7 +248,7 @@ fn apply_provenance(row: &mut ConfigRow, ctx: &ProvenanceContext) {
     let Some(toml_key) = row.toml_key else {
         return;
     };
-    if toml_key == "local_model.base_url" && !toml_string_nonempty(ctx.raw.as_ref(), toml_key) {
+    if toml_key == "local_model.base_url" {
         if std::env::var("LEDGERFUL_LOCAL_MODEL_URL")
             .ok()
             .is_some_and(|v| !v.trim().is_empty())
@@ -260,10 +260,12 @@ fn apply_provenance(row: &mut ConfigRow, ctx: &ProvenanceContext) {
         }
         // 0614 D1: the repository .env never supplies a URL, so there is no
         // dotenv origin for this row (`RowOrigin::Dotenv` stays in the schema).
-        row.origin = Some(RowOrigin::Default);
-        row.location = None;
-        row.source = ValueSource::Default;
-        return;
+        if !toml_string_nonempty(ctx.raw.as_ref(), toml_key) {
+            row.origin = Some(RowOrigin::Default);
+            row.location = None;
+            row.source = ValueSource::Default;
+            return;
+        }
     }
     if ctx.keys.contains(toml_key) {
         row.origin = Some(RowOrigin::File);
@@ -1060,7 +1062,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial(env)]
-    fn apply_provenance_whitespace_toml_is_file_not_env() {
+    fn apply_provenance_environment_beats_the_file_line() {
         let _env = TempEnv::set("LEDGERFUL_LOCAL_MODEL_URL", "http://env-origin:11434");
         let ctx = ctx_from_toml(
             "[local_model]\nbase_url = \"   \"\n",
@@ -1073,8 +1075,8 @@ mod tests {
             Some("local_model.base_url"),
         );
         apply_provenance(&mut row, &ctx);
-        assert_eq!(row.origin, Some(RowOrigin::File));
-        assert_eq!(row.value, "   ");
+        assert_eq!(row.origin, Some(RowOrigin::Env));
+        assert_eq!(row.location.as_deref(), Some("LEDGERFUL_LOCAL_MODEL_URL"));
         assert_eq!(row.source, ValueSource::Explicit);
     }
 

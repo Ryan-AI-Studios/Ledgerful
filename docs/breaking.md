@@ -18,7 +18,11 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
-### A machine can choose its models (0747)
+### The environment now wins over project model values (0747)
+
+A value in `.ledgerful/config.toml` used to win over `LEDGERFUL_LOCAL_MODEL_URL` and the other model variables, so they had no effect after `init`. Now a model variable that is set wins, key by key: `LEDGERFUL_LOCAL_MODEL_URL`, `LEDGERFUL_LOCAL_EMBEDDING_URL`, `LEDGERFUL_LOCAL_GENERATION_URL`, `LEDGERFUL_EMBEDDING_MODEL`, `LEDGERFUL_GENERATION_MODEL`, `LEDGERFUL_RERANK_MODEL`, `LEDGERFUL_EMBEDDING_DIMENSIONS`, `LEDGERFUL_DISABLE_HNSW`, `LEDGERFUL_LOCAL_CONTEXT_WINDOW`, `OLLAMA_CLOUD_URL` and `OLLAMA_CLOUD_MODEL`. Check for leftover variables. Provider keys are unchanged: a key in the config still comes first.
+
+`init` no longer writes model server addresses, so a new project has none until you choose one. The two addresses that earlier templates wrote still work, but count as not chosen: a machine choice and `LEDGERFUL_LOCAL_MODEL_URL` win over them.
 
 `ledgerful config models` writes `machine.toml` in the user config directory. It stands above project values, for existing projects too; without the file nothing changes, except that a change from a local model to a cloud provider is now named on stderr. See [installation](installation.md#models-on-this-machine). With a choice made, `local_model.base_url` is empty in the effective config and the address is in `generation_url` or `embedding_url`. An unusable file turns both sides off. A library caller that matches on `ForbiddenCause` or `RowOrigin` has a new `Machine` variant to handle.
 

@@ -1,6 +1,11 @@
 use super::bridge::BridgeConfig;
 use super::local_model::LocalModelConfig;
 
+/// The completion and embedding URLs that the `init` template of earlier
+/// releases wrote. A project line equal to one of them was not chosen by the
+/// user, so anything the user did choose wins over it.
+const LEGACY_TEMPLATE_URLS: [&str; 2] = ["http://127.0.0.1:8081", "http://127.0.0.1:8083"];
+
 pub(crate) fn resolve_bridge_config(config: &BridgeConfig) -> BridgeConfig {
     resolve_bridge_config_with(config, &|name| std::env::var(name).ok())
 }
@@ -23,8 +28,9 @@ pub(crate) fn resolve_bridge_config_with(
     resolved
 }
 
-/// Resolve model settings: config, then the process environment. Model URLs
-/// and every non-key setting come from the process environment only; the
+/// Resolve model settings: the process environment, then config, per key
+/// (provider keys: config first). Model URLs and every non-key setting come
+/// from the process environment only; the
 /// repository-root `.env` may supply only the Ollama provider keys (0614 D1,
 /// see [`super::credentials`]). Loading the `.env` here also emits its
 /// refusal / ignored-settings warning once per process.
@@ -45,52 +51,30 @@ pub(crate) fn resolve_local_model_config_with(
 ) -> LocalModelConfig {
     let mut resolved = config.clone();
 
+    let env_value = |env_var: &str| {
+        env_reader(env_var)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+
     let resolve_string = |configured: &str, env_var: &str| -> String {
-        if !configured.is_empty() {
-            return configured.to_string();
-        }
-        if let Some(val) = env_reader(env_var)
-            && !val.trim().is_empty()
-        {
-            return val.trim().to_string();
-        }
-        String::new()
+        env_value(env_var).unwrap_or_else(|| configured.to_string())
     };
 
     let resolve_optional_string = |configured: &Option<String>, env_var: &str| -> Option<String> {
-        if configured
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-        {
-            return configured.clone();
-        }
-        env_reader(env_var)
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| value.trim().to_string())
+        env_value(env_var).or_else(|| configured.clone().filter(|value| !value.trim().is_empty()))
     };
 
     let resolve_usize = |configured: usize, env_var: &str| -> usize {
-        if configured != 0 {
-            return configured;
-        }
-        if let Some(val) = env_reader(env_var)
-            && let Ok(parsed) = val.trim().parse::<usize>()
-        {
-            return parsed;
-        }
-        0
+        env_value(env_var)
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(configured)
     };
 
     let resolve_bool = |configured: bool, env_var: &str| -> bool {
-        if configured {
-            return true;
-        }
-        if let Some(val) = env_reader(env_var)
-            && let Ok(parsed) = val.trim().to_lowercase().parse::<bool>()
-        {
-            return parsed;
-        }
-        false
+        env_value(env_var)
+            .and_then(|value| value.to_lowercase().parse::<bool>().ok())
+            .unwrap_or(configured)
     };
 
     // Provider keys: config, then `key_reader` (process env → root `.env`).
@@ -110,24 +94,27 @@ pub(crate) fn resolve_local_model_config_with(
     };
 
     resolved.base_url = resolve_string(&config.base_url, "LEDGERFUL_LOCAL_MODEL_URL");
-    resolved.embedding_url = Some(resolve_string(
-        config.embedding_url.as_deref().unwrap_or(""),
-        "LEDGERFUL_LOCAL_EMBEDDING_URL",
-    ))
-    .filter(|s| !s.is_empty());
+    // The general URL variable also wins over an old template line of one side.
+    let general = env_value("LEDGERFUL_LOCAL_MODEL_URL").is_some();
+    let side_url = |configured: &Option<String>, env_var: &str| -> Option<String> {
+        env_value(env_var).or_else(|| {
+            configured.clone().filter(|value| {
+                !value.is_empty() && !(general && LEGACY_TEMPLATE_URLS.contains(&value.as_str()))
+            })
+        })
+    };
+    resolved.embedding_url = side_url(&config.embedding_url, "LEDGERFUL_LOCAL_EMBEDDING_URL");
 
+    // Only for an old template line: its embedding server is on the other port.
     if resolved.embedding_url.is_none()
-        && (resolved.base_url == "http://127.0.0.1:8081"
-            || resolved.base_url == "http://localhost:8081")
+        && resolved.base_url == config.base_url
+        && (config.base_url == LEGACY_TEMPLATE_URLS[0]
+            || config.base_url == "http://localhost:8081")
     {
-        resolved.embedding_url = Some("http://127.0.0.1:8083".to_string());
+        resolved.embedding_url = Some(LEGACY_TEMPLATE_URLS[1].to_string());
     }
 
-    resolved.generation_url = Some(resolve_string(
-        config.generation_url.as_deref().unwrap_or(""),
-        "LEDGERFUL_LOCAL_GENERATION_URL",
-    ))
-    .filter(|s| !s.is_empty());
+    resolved.generation_url = side_url(&config.generation_url, "LEDGERFUL_LOCAL_GENERATION_URL");
     resolved.ollama_cloud_url =
         resolve_optional_string(&config.ollama_cloud_url, "OLLAMA_CLOUD_URL");
     // Try OLLAMA_CLOUD_API_KEY first, then OLLAMA_API_KEY as fallback
@@ -253,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_local_model_config_toml_takes_priority() {
+    fn environment_beats_project_values_per_key() {
         let env_values: std::collections::HashMap<&str, &str> = vec![
             ("LEDGERFUL_EMBEDDING_MODEL", "env-model"),
             ("LEDGERFUL_LOCAL_MODEL_URL", "http://env:1234"),
@@ -286,8 +273,85 @@ mod tests {
         };
         let resolved = resolve_local_model_config_with(&raw, &env_reader, &dotenv_reader);
 
-        assert_eq!(resolved.base_url, "http://config:9999");
-        assert_eq!(resolved.embedding_model, "config-model");
+        assert_eq!(resolved.base_url, "http://env:1234");
+        assert_eq!(resolved.embedding_model, "env-model");
+        assert_eq!(resolved.context_window, 38000, "no variable: the project");
+    }
+
+    /// Order: environment, machine, project, old template lines, nothing.
+    #[test]
+    fn value_order_from_environment_to_old_template_lines() {
+        use crate::config::machine::{MachineModels, ModelSide, ModelUse, apply_machine};
+        let no_key = |_: &str| None::<String>;
+        let general = |name: &str| {
+            (name == "LEDGERFUL_LOCAL_MODEL_URL").then(|| "http://127.0.0.1:9002".to_string())
+        };
+        let old = LocalModelConfig {
+            base_url: LEGACY_TEMPLATE_URLS[0].to_string(),
+            embedding_url: Some(LEGACY_TEMPLATE_URLS[1].to_string()),
+            ..Default::default()
+        };
+
+        // Old lines alone keep their effect.
+        let resolved = resolve_local_model_config_with(&old, &no_key, &no_key);
+        assert_eq!(resolved.base_url, LEGACY_TEMPLATE_URLS[0]);
+        assert_eq!(
+            resolved.embedding_url.as_deref(),
+            Some(LEGACY_TEMPLATE_URLS[1])
+        );
+
+        // The general variable wins over both, with no derived port.
+        let resolved = resolve_local_model_config_with(&old, &general, &no_key);
+        assert_eq!(resolved.base_url, "http://127.0.0.1:9002");
+        assert_eq!(resolved.embedding_url, None);
+
+        // A chosen project line of one side stays above the general variable.
+        let chosen = LocalModelConfig {
+            embedding_url: Some("http://127.0.0.1:9001".to_string()),
+            ..Default::default()
+        };
+        let resolved = resolve_local_model_config_with(&chosen, &general, &no_key);
+        assert_eq!(
+            resolved.embedding_url.as_deref(),
+            Some("http://127.0.0.1:9001")
+        );
+
+        // The machine wins over project and old lines, the environment over it.
+        let models = MachineModels {
+            answers: Some(ModelSide {
+                url: Some("http://127.0.0.1:9000".to_string()),
+                ..ModelSide::new(ModelUse::Local)
+            }),
+            embeddings: None,
+        };
+        for (env, expected) in [
+            (
+                &no_key as &dyn Fn(&str) -> Option<String>,
+                "http://127.0.0.1:9000",
+            ),
+            (&general, "http://127.0.0.1:9002"),
+        ] {
+            let mut config = crate::config::model::Config {
+                local_model: resolve_local_model_config_with(&old, env, &no_key),
+                ..Default::default()
+            };
+            apply_machine(&mut config, &models, env);
+            assert_eq!(config.local_model.generation_url.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn old_base_url_line_alone_still_derives_the_embedding_port() {
+        let no = |_: &str| None::<String>;
+        let raw = LocalModelConfig {
+            base_url: LEGACY_TEMPLATE_URLS[0].to_string(),
+            ..Default::default()
+        };
+        let resolved = resolve_local_model_config_with(&raw, &no, &no);
+        assert_eq!(
+            resolved.embedding_url.as_deref(),
+            Some(LEGACY_TEMPLATE_URLS[1])
+        );
     }
 
     #[test]

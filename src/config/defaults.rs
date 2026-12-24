@@ -70,9 +70,11 @@ context_window = 128000
 stale_threshold_days = 3
 
 [local_model]
-# Use 127.0.0.1 — 'localhost' resolves to ::1 (IPv6) on Windows, which breaks IPv4-only servers
-base_url = "http://127.0.0.1:8081"
-embedding_url = "http://127.0.0.1:8083"
+# No model is configured here. Choose one for the whole machine with
+# `ledgerful config models`, or for this project only:
+# base_url = "http://127.0.0.1:9000"
+# embedding_url = "http://127.0.0.1:9000"
+# Use 127.0.0.1: 'localhost' resolves to ::1 (IPv6) on Windows, which breaks IPv4-only servers
 # Default ask budget for Local when CLI --timeout is omitted (default 300).
 # Cold on-demand model loads often need well more than 15s; set lower for
 # snappy fail, or raise --timeout per request.
@@ -265,13 +267,10 @@ mod tests {
     use camino::Utf8Path;
 
     #[test]
-    fn config_template_uses_127() {
+    fn config_template_names_no_model_server() {
         let config: crate::config::model::Config = toml::from_str(DEFAULT_CONFIG).unwrap();
-        assert_eq!(config.local_model.base_url, "http://127.0.0.1:8081");
-        assert_eq!(
-            config.local_model.embedding_url.as_deref(),
-            Some("http://127.0.0.1:8083")
-        );
+        assert_eq!(config.local_model.base_url, "");
+        assert_eq!(config.local_model.embedding_url, None);
         assert_eq!(config.gate.mode, "observe");
         assert_eq!(config.review.overall_budget_secs, 25);
         assert_eq!(config.audit.overall_budget_secs, 25);

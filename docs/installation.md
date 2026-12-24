@@ -408,6 +408,9 @@ model = "my-model"
   sides off; `ledgerful config verify` and `ledgerful doctor` say so.
 - `watch`, the daemon, MCP and the web server take a change after a restart.
 
+Order for a model value: command line, environment, machine file, project
+config. A new project config names no server.
+
 Without the file, a local model that fails or cannot be reached is still
 replaced by a configured cloud provider for `ask`; stderr names the provider
 before the request is sent.
