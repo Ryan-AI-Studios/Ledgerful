@@ -22,6 +22,12 @@ This document tracks dependency and project-level compatibility concerns for the
 
 `ledgerful index --export-docs` no longer writes `adr_staleness`, `call_graph_detail`, `change_hotspots`, `coverage_gaps`, `data_flow_diagram`, `dependency_health`, `federation_summary`, `observability_signals`, `semantic_neighbors`, `service_boundary`, `symbol_table` or `token_provenance`: they were empty, held one sentence or listed internal ids. `--export-docs --doc-type` now refuses these and other unknown names, and `--doc-type` alone, which did nothing, is an error. Files that an older release wrote stay in `.ledgerful/docs`; delete them if you do not want them. The Rust items `ledgerful::docs::generator`, `docs::templates` and `docs::types` are replaced by `ledgerful::docs::export`.
 
+### Exact semantic search and one index rebuild (0743)
+
+`ledger.cozo` keeps its format, and an older Ledgerful can still open it. The first `ledgerful index --semantic` builds the vector index of an existing store again, once, because row changes by older versions left wrong link counts in it, and removes the text index `snippet_embedding:fts_idx`, which no query read. Embeddings are kept. Results can change, because a query now compares with every vector in stores of up to about 50,000 snippets, where the index used to miss some near ones.
+
+The graph file is now read through a memory map. If the disk or a network share that holds `.ledgerful/state` fails during a read, the operating system can end the process instead of reporting an error. On Windows, another program cannot shorten or replace `ledger.cozo` while Ledgerful has it open.
+
 ### `Self::` calls and calls with type arguments are linked (0740)
 
 A Rust call `Self::name()` was never linked. It is now linked to `name` of the same type in the same file, and stays `UNRESOLVED` when there is none. A call with type arguments, such as `x.get::<T>()` or `size_of::<T>()`, was stored as `TRAIT_DISPATCH` under the whole text before `::<`. It is now a `METHOD_CALL` named `get` or a `DIRECT` call named `size_of`, and Rust no longer produces `TRAIT_DISPATCH`. `Type::<T>::new()` is read as `Type::new()`. A method counts as unknown, not dead, when an unlinked `Self::name()`, `Self::Assoc::name()` or `<T as Trait>::name()` call has its name. A call graph built by an older release reads as `incomplete` until it is built again: run `ledgerful index --incremental`. No migration and no `schemaVersion` change.
