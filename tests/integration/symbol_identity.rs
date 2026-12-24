@@ -90,6 +90,23 @@ fn symbol_identity__one_name_in_two_files__stays_two_nodes__slow() {
     // `run_d` has an unresolved call: it adds nothing to either `load`.
     assert_eq!(calls(indexer.cozo().unwrap()), all);
 
+    // A test can be linked to a file only (`a_tests.rs` to `a.rs`): no edge, no error.
+    let linked = indexer
+        .storage()
+        .get_connection()
+        .execute(
+            "INSERT INTO test_mapping \
+             (test_symbol_id, test_file_id, tested_file_id, mapping_kind, last_indexed_at) \
+             SELECT id, file_id, file_id, 'MODULE', 'now' FROM project_symbols \
+             WHERE symbol_name = 'run_a'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(linked, 1);
+    let cozo = indexer.cozo().unwrap();
+    build_native_graph(indexer.storage(), cozo, "full", &Config::default()).expect("graph");
+    assert_eq!(calls(cozo), all);
+
     // `watch` on one file keeps the other file's edges and the callers of its own.
     let mut engine = IncrementalSyncEngine::new(indexer, root.clone());
     let modify = |engine: &mut IncrementalSyncEngine, name: &str, text: &str| {

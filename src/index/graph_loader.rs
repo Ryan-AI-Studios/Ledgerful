@@ -1753,7 +1753,7 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
     let mut tm_stmt = conn
         .prepare(
             "SELECT test_symbol_id, tested_symbol_id, confidence, mapping_kind, evidence \
-             FROM test_mapping",
+             FROM test_mapping WHERE tested_symbol_id IS NOT NULL",
         )
         .into_diagnostic()?;
 
