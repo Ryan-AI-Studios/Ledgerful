@@ -2375,6 +2375,17 @@ fn risk_reasons_of_one_kind_do_not_crowd_out_another() {
 }
 
 #[test]
+fn risk_reasons_that_name_a_file_are_one_kind() {
+    let mut reasons: Vec<String> = (1..=5)
+        .map(|n| format!("Configuration key references changed in src/{n}.rs: 1 added"))
+        .collect();
+    reasons.extend(numbered("Public symbol modified", 1));
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(selected.chosen[1], "Public symbol modified: 01");
+    assert_eq!(selected.omitted, Some(1));
+}
+
+#[test]
 fn risk_reasons_at_standard_detail_keep_twenty() {
     let mut reasons = numbered("High temporal coupling", 15);
     reasons.extend(numbered("Public symbol modified", 10));

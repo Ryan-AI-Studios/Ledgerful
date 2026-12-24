@@ -660,7 +660,7 @@ pub(crate) struct SelectedReasons {
 
 /// All reasons as they are when they fit. Otherwise the kinds take turns,
 /// first those that say what the change did, then the circumstances in the
-/// places that are left. The kind is the text before the first `: `.
+/// places that are left.
 pub(crate) fn select_risk_reasons(
     reasons: &[String],
     detail: ChangeContextDetail,
@@ -675,9 +675,7 @@ pub(crate) fn select_risk_reasons(
     let mut changes: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
     let mut circumstances: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
     for reason in reasons {
-        let kind = reason
-            .split_once(": ")
-            .map_or(reason.as_str(), |(kind, _)| kind);
+        let kind = reason_kind(reason);
         let group = if is_circumstance(kind) {
             &mut circumstances
         } else {
@@ -692,12 +690,18 @@ pub(crate) fn select_risk_reasons(
     SelectedReasons { chosen, omitted }
 }
 
+/// The text before the first `: `, without the ` in {file}` that some kinds name.
+fn reason_kind(reason: &str) -> &str {
+    let kind = reason.split_once(": ").map_or(reason, |(kind, _)| kind);
+    kind.split_once(" in ").map_or(kind, |(kind, _)| kind)
+}
+
 /// Whether a kind of reason describes the surroundings, not the edit itself, or
 /// only counts others.
 fn is_circumstance(kind: &str) -> bool {
     matches!(
         kind,
-        "High temporal coupling" | "High volume" | "Moderate volume"
+        "High temporal coupling" | "High volume" | "Moderate volume" | "Advisory"
     ) || kind.starts_with("(escalated due to ")
         || kind.starts_with(".. and ")
 }
