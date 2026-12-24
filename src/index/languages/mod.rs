@@ -36,6 +36,28 @@ pub fn parse_symbols(path: &Path, content: &str) -> Result<Option<Vec<Symbol>>> 
     }
 }
 
+/// Whether `node` is an item or a statement and nothing more. An attribute in
+/// front of a field or an argument belongs to more than the node after it.
+fn is_whole_rust_item(node: tree_sitter::Node, content: &str) -> bool {
+    match node.kind() {
+        "use_declaration"
+        | "let_declaration"
+        | "extern_crate_declaration"
+        | "macro_definition"
+        | "macro_invocation" => true,
+        // After a braced macro or block the grammar reads on: `m! { .. }` and
+        // `*x = 1;` in the next line are one statement to it, but two to Rust.
+        "expression_statement" => {
+            node.named_child(0)
+                .is_some_and(|child| matches!(child.kind(), "macro_invocation" | "block"))
+                || content
+                    .get(node.byte_range())
+                    .is_some_and(|text| !text.contains('{'))
+        }
+        kind => kind.ends_with("_item"),
+    }
+}
+
 /// What the grammar says about a source text.
 pub(crate) struct SyntaxFacts {
     pub has_errors: bool,
@@ -46,6 +68,9 @@ pub(crate) struct SyntaxFacts {
     /// Where the text in front of a node begins (attributes, decorators and
     /// wrapping nodes such as `export`), keyed by the node's byte range.
     pub fronts: std::collections::HashMap<(usize, usize), usize>,
+    /// Byte ranges of the Rust items and statements with an exact `#[cfg(test)]`
+    /// of their own, from their first attribute on.
+    pub tests: Vec<std::ops::Range<usize>>,
 }
 
 /// `None` for a language that is not supported or cannot be parsed at all.
@@ -69,12 +94,14 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
         comments: Vec::new(),
         strings: Vec::new(),
         fronts: std::collections::HashMap::new(),
+        tests: Vec::new(),
     };
     let mut stack = vec![(tree.root_node(), tree.root_node().start_byte())];
     while let Some((node, front)) = stack.pop() {
         let mut cursor = node.walk();
         // Start of the run of attributes or decorators before the next node.
         let mut attributes = None;
+        let mut only_tests = false;
         // Only leading parts of `node` came before the current child.
         let mut leading = true;
         for child in node.children(&mut cursor) {
@@ -85,6 +112,8 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
                 continue;
             }
             if !child.is_named() {
+                // The attribute was that of an unnamed node, such as `_`.
+                only_tests = false;
                 // A group, a body or a second item of a list.
                 leading &= !matches!(kind, "(" | "{" | "[" | ",");
                 continue;
@@ -94,10 +123,17 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
                 "attribute_item" | "attribute_declaration" | "decorator"
             ) {
                 attributes.get_or_insert(start);
+                only_tests |= kind == "attribute_item"
+                    && content
+                        .get(start..end)
+                        .is_some_and(rust::symbols::cfg_attr_is_exact_test);
                 stack.push((child, start));
                 continue;
             }
             let mut child_front = attributes.take().unwrap_or(start);
+            if std::mem::take(&mut only_tests) && is_whole_rust_item(child, content) {
+                facts.tests.push(child_front..end);
+            }
             if leading && wraps_declaration(node.kind()) {
                 child_front = child_front.min(front);
             }

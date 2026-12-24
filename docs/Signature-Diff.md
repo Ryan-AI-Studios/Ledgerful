@@ -94,6 +94,7 @@ the merge base of a `--base-ref` run):
 | Deleted file | none (its symbols are not read) | none |
 | Previous version not readable or not parsed | `Public symbol in a changed file: {name}` | yes |
 | Unchanged, also when moved or in a renamed file | none | none |
+| Only `#[cfg(test)]` items of a Rust file differ | none, also no `Signature changed` | none |
 | Code outside all symbols differs, except in a test file without public symbols | `Code outside known symbols changed: {path}` | yes, once per file |
 | Only a private symbol differs, in a file with public symbols | `Private code changed: {path}` | yes, once per file |
 | Only a private symbol differs, in a file without public symbols | none, as before; `topSymbols` can name it | none |
