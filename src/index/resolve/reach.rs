@@ -14,7 +14,7 @@ pub(crate) const META_CALL_SCOPE: &str = "callScope";
 /// `2`, or `self,2` for a method with two parameters beside `self`.
 pub(crate) const META_CALL_PARAMS: &str = "callParams";
 /// On `mod name;`, one line for each way it can be loaded: empty for the usual
-/// files, a `#[path]` value, or `?file.rs` when only the file name is known.
+/// files, a `#[path]` value, or `?file.rs` when only the end of the path is known.
 pub(crate) const META_MOD_FILE: &str = "modFile";
 
 /// `index_metadata` key and value that say the Rust rows carry these facts.
@@ -119,11 +119,11 @@ impl RustFacts {
     /// `mods` are `(declaring file, name, ways)`.
     fn build_tree(&mut self, index: &ImportIndex, mods: &[(i64, &str, String)]) {
         let mut path_targets: HashSet<i64> = HashSet::new();
-        let mut unsure_names: HashSet<&str> = HashSet::new();
+        let mut unsure_ends: HashSet<&str> = HashSet::new();
         for (parent, _, ways) in mods {
             for way in ways.split('\n').filter(|way| !way.is_empty()) {
-                if let Some(file_name) = way.strip_prefix('?') {
-                    unsure_names.insert(file_name);
+                if let Some(end) = way.strip_prefix('?') {
+                    unsure_ends.insert(end);
                 } else if let Some(child) = index.path_target(*parent, way) {
                     path_targets.insert(child);
                     self.parents.entry(child).or_default().push(*parent);
@@ -147,8 +147,11 @@ impl RustFacts {
             if let Some(module) = index.module_of(file_id) {
                 self.modules.insert(file_id, module.to_string());
             }
-            let file_name = path.rsplit('/').next().unwrap_or(path);
-            if unsure_names.contains(file_name) {
+            let unsure = unsure_ends.iter().any(|end| {
+                path.strip_suffix(end)
+                    .is_some_and(|folder| folder.is_empty() || folder.ends_with('/'))
+            });
+            if unsure {
                 self.parents.remove(&file_id);
                 self.roots.remove(&file_id);
             }

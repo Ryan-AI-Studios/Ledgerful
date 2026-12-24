@@ -8,14 +8,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tree_sitter::Node;
 
 /// Attributes that leave the parameters of a function as they are written.
-const PLAIN_ATTRIBUTES: [&str; 20] = [
+const PLAIN_ATTRIBUTES: [&str; 19] = [
     "allow",
     "warn",
     "deny",
     "forbid",
     "expect",
     "cfg",
-    "cfg_attr",
     "inline",
     "cold",
     "must_use",
@@ -210,7 +209,7 @@ fn call_params(node: Node<'_>, content: &str) -> Option<String> {
 }
 
 /// The ways `mod name;` can be loaded, one per line. `None` for a module with a
-/// body, and for one inside such a module that has no `#[path]`.
+/// body. Inside such a module only the end of the path is known.
 fn module_ways(node: Node<'_>, content: &str) -> Option<String> {
     if node.child_by_field_name("body").is_some() {
         return None;
@@ -236,10 +235,16 @@ fn module_ways(node: Node<'_>, content: &str) -> Option<String> {
             _ => {}
         }
     }
-    if !inline {
+    if inline {
+        let name = node.child_by_field_name("name")?;
+        let name = name.utf8_text(content.as_bytes()).ok()?;
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        maybe.push(format!("?{name}.rs"));
+        maybe.push(format!("?{name}/mod.rs"));
+    } else {
         maybe.insert(0, String::new());
     }
-    (!maybe.is_empty()).then(|| maybe.join("\n"))
+    Some(maybe.join("\n"))
 }
 
 #[cfg(test)]
@@ -302,6 +307,7 @@ mod tests {
             ("extern \"C\" { fn f(format: *const u8, ...); }", None),
             ("fn f(a: u8, #[cfg(unix)] b: u8) {}", None),
             ("#[inject_context]\nfn f(a: u8) {}", None),
+            ("#[cfg_attr(unix, inject)]\nfn f(a: u8) {}", None),
         ] {
             let name = if content.starts_with("impl") {
                 "T.f"
@@ -340,7 +346,7 @@ mod tests {
                 Some("\nu.rs"),
             ),
             ("mod m {}", None),
-            ("mod outer { mod m; }", None),
+            ("mod outer { mod m; }", Some("?m.rs\n?m/mod.rs")),
         ] {
             let found = fact(content, "m", META_MOD_FILE);
             assert_eq!(found.as_deref(), expected, "{content:?}");

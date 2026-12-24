@@ -200,6 +200,19 @@ fn a_file_of_two_modules_is_reached_from_both() {
 }
 
 #[test]
+fn a_file_that_an_inline_module_may_load_stays() {
+    let project = Project::new(&[
+        ("src/lib.rs", "mod a;\nmod b;\n"),
+        ("src/a.rs", "mod inner { mod f; pub fn h() {} }\n"),
+        ("src/b.rs", "#[path = \"a/inner/f.rs\"]\nmod f;\n"),
+        ("src/a/inner/f.rs", "pub(super) fn g() {}\n"),
+    ]);
+    for caller in ["src/a.rs", "src/b.rs"] {
+        assert!(project.reaches(caller, "src/a/inner/f.rs", "g"), "{caller}");
+    }
+}
+
+#[test]
 fn without_a_proven_place_the_candidate_stays() {
     let project = Project::new(&[
         (
