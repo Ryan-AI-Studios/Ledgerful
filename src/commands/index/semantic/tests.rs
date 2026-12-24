@@ -6,6 +6,7 @@ use crate::index::symbols::SymbolKind;
 use crate::semantic::chunker::AstChunk;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn chunk(name: &str) -> AstChunk {
     AstChunk {
@@ -21,27 +22,151 @@ fn chunk(name: &str) -> AstChunk {
     }
 }
 
+fn portion_of(name: &str, chunks: usize) -> SemanticPortion {
+    SemanticPortion {
+        files: vec![(name.to_string(), "hash".to_string())],
+        chunks: (0..chunks).map(|i| chunk(&format!("{name}{i}"))).collect(),
+    }
+}
+
+/// A vector that names its snippet, so that a mix-up shows.
+fn vector_for(chunk: &AstChunk) -> Vec<f32> {
+    chunk.name.bytes().map(f32::from).collect()
+}
+
 #[test]
-fn semantic_embedding_batches_preserve_order() {
-    let chunks: Vec<AstChunk> = (0..10).map(|i| chunk(&format!("chunk_{i}"))).collect();
+fn embed_portions_pairs_vectors_and_keeps_the_limit_of_requests() {
+    let portions = [
+        portion_of("a", 20),
+        portion_of("empty", 0),
+        portion_of("b", 3),
+        portion_of("c", 40),
+    ];
+    let (active, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let others = AtomicUsize::new(0);
+    let mut taken = Vec::new();
 
-    let batches = semantic_embedding_batches(&chunks, 4);
-    let flattened_names: Vec<&str> = batches
-        .iter()
-        .flat_map(|batch| batch.iter().map(|chunk| chunk.name.as_str()))
-        .collect();
-
-    assert_eq!(batches.len(), 3);
-    assert_eq!(batches[0].len(), 4);
-    assert_eq!(batches[1].len(), 4);
-    assert_eq!(batches[2].len(), 2);
-    assert_eq!(
-        flattened_names,
-        chunks
-            .iter()
-            .map(|chunk| chunk.name.as_str())
-            .collect::<Vec<_>>()
+    let failure = embed_portions(
+        &portions,
+        3,
+        |chunks| {
+            assert!(chunks.len() <= SEMANTIC_EMBEDDING_BATCH_SIZE);
+            most.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            // The first request ends after the three other portions are taken.
+            let started = std::time::Instant::now();
+            while chunks[0].name == "a0"
+                && others.load(Ordering::SeqCst) < 3
+                && started.elapsed().as_secs() < 20
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(chunks.iter().map(vector_for).collect())
+        },
+        |portion, vectors| {
+            let expected: Vec<Vec<f32>> = portion.chunks.iter().map(vector_for).collect();
+            assert_eq!(vectors, expected);
+            taken.push(portion.files[0].0.clone());
+            others.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
     );
+
+    assert_eq!(failure, None);
+    // `a` waited for its slow request and did not hold the others back.
+    assert_eq!(taken.first().map(String::as_str), Some("empty"));
+    assert_eq!(taken.last().map(String::as_str), Some("a"));
+    assert_eq!(taken.len(), 4);
+    assert!((2..=3).contains(&most.load(Ordering::SeqCst)));
+}
+
+#[test]
+fn embed_portions_asks_for_more_while_a_portion_is_taken() {
+    let portions = [portion_of("a", 8), portion_of("b", 8), portion_of("c", 8)];
+    let requests = AtomicUsize::new(0);
+    let failure = embed_portions(
+        &portions,
+        1,
+        |chunks| {
+            requests.fetch_add(1, Ordering::SeqCst);
+            Ok(chunks.iter().map(vector_for).collect())
+        },
+        |_, _| {
+            let started = std::time::Instant::now();
+            while requests.load(Ordering::SeqCst) < 3 {
+                if started.elapsed().as_secs() > 20 {
+                    return Err("the requests wait for the save".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(failure, None);
+}
+
+#[test]
+fn embed_portions_stops_at_a_failure_and_keeps_what_is_complete() {
+    let portions: Vec<_> = ["a", "b", "c", "d"].map(|n| portion_of(n, 16)).into();
+    let requests = AtomicUsize::new(0);
+    let embed = |chunks: &[AstChunk]| -> Result<Vec<Vec<f32>>, String> {
+        requests.fetch_add(1, Ordering::SeqCst);
+        if chunks[0].name == "c0" {
+            return Err("server gone".to_string());
+        }
+        Ok(chunks.iter().map(vector_for).collect())
+    };
+    let mut taken = 0;
+    let failure = embed_portions(&portions, 1, embed, |_, _| {
+        taken += 1;
+        Ok(())
+    });
+    assert_eq!(failure.as_deref(), Some("server gone"));
+    assert_eq!((taken, requests.load(Ordering::SeqCst)), (2, 5));
+
+    let mut offered = 0;
+    let failure = embed_portions(&portions[..2], 2, embed, |_, _| {
+        offered += 1;
+        Err("disk full".to_string())
+    });
+    assert_eq!(failure.as_deref(), Some("disk full"));
+    assert_eq!(offered, 1);
+}
+
+/// 0758: portions hold whole files, also a file larger than a portion.
+#[test]
+fn semantic_portions_never_split_a_file() {
+    let file = |key: &str, count: usize| SemanticFile {
+        key: key.to_string(),
+        hash: format!("hash-{key}"),
+        chunks: (0..count).map(|i| chunk(&format!("{key}_{i}"))).collect(),
+    };
+    let portions = semantic_portions(
+        vec![
+            file("a", 3),
+            file("big", 9),
+            file("none", 0),
+            file("b", 4),
+            file("c", 1),
+        ],
+        4,
+    );
+    let shape: Vec<(Vec<&str>, usize)> = portions
+        .iter()
+        .map(|p| {
+            let keys = p.files.iter().map(|(key, _)| key.as_str()).collect();
+            (keys, p.chunks.len())
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (vec!["a", "big"], 12),
+            (vec!["none", "b"], 4),
+            (vec!["c"], 1),
+        ]
+    );
+    assert!(semantic_portions(Vec::new(), 4).is_empty());
 }
 
 // ── 0167 non-TTY progress step (0161-A) ─────────────────────────────────

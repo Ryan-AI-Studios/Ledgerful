@@ -5,21 +5,23 @@ mod stages;
 use crate::config::model::Config;
 use crate::semantic::SemanticDiscovery;
 use crate::semantic::chunker::{AstChunker, semantic_file_content_hash};
-use crate::semantic::concurrency::EmbedSemaphore;
 use crate::semantic::walk_repo_for_semantic_files;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use crate::util::path::{path_is_under_work_root, resolve_under_work_root, semantic_path_key};
 use miette::Result;
 use serde::Serialize;
-use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use chunk_failures::{
-    ChunkDropOutcome, chunk_failure_progress_line, drop_failed_chunk_rows, failed_chunk_files,
+    ChunkDropOutcome, chunk_failure_progress_line, drop_failed_chunk_rows,
+    drop_failed_chunk_rows_with, failed_chunk_files,
 };
-use progress::{embedding_done_progress_line, emit_semantic_progress};
-use stages::{embed_semantic_chunks, parse_semantic_files, persist_semantic_chunks};
+use progress::emit_semantic_progress;
+use stages::{
+    SEMANTIC_PORTION_CHUNKS, SemanticFile, embed_and_save_portions, parse_semantic_files,
+    semantic_portions,
+};
 
 /// Resolve effective semantic index mode from flags + post-purge vector count.
 /// Warm SoT = `vector_count > 0` (not hash presence). Pure / unit-testable (0161).
@@ -217,11 +219,42 @@ pub(crate) fn execute_semantic_index(
     );
     info!("Semantic indexing threads: parse={parse_threads}, embed_concurrency={embed_cap}");
 
+    // 0758: a `--full` that stopped is continued by the next one with the same
+    // model. A new one forgets the hashes first, so that whatever it does not
+    // reach counts as not done; the vectors stay for searches in the meantime.
+    let identity = semantic.full_run_identity();
+    let unfinished = semantic.unfinished_full_run()?;
+    let resume = force_full && unfinished.as_deref() == Some(identity.as_str());
+    // Kept for files that fail to chunk: their rows stay while the content does.
+    let replaced_hashes = if force_full && !resume {
+        let hashes = semantic.stored_file_hashes()?;
+        semantic.start_full_run()?;
+        Some(hashes)
+    } else {
+        if unfinished.is_some_and(|run| run != identity) {
+            semantic.clear_full_run()?;
+        }
+        None
+    };
+    if resume {
+        emit_semantic_progress(json, "Continuing the unfinished --full run.");
+    }
+
     // ── Phase 1: Collect candidate files ───────────────────────────────────
     let candidate_paths = walk_repo_for_semantic_files(repo_root);
     let files_candidates = candidate_paths.len();
 
-    // HP3: On incremental runs filter to changed hashes OR missing snippets (C1).
+    // HP3: a file is left out when its hash is current and its snippets are there.
+    let not_saved = |path: &std::path::PathBuf| {
+        let Ok(content) = crate::util::fs::read_to_string_with_encoding(path) else {
+            return true; // re-try unreadable files (C10 soft)
+        };
+        let hash = semantic_file_content_hash(&content);
+        let Ok(key) = semantic_path_key(repo_root, path) else {
+            return true;
+        };
+        !skip_warm_incremental_file(&semantic, path, &content, &key, &hash)
+    };
     let files_to_process: Vec<std::path::PathBuf> = if incremental {
         let tracked_files = semantic.get_tracked_files()?;
         for tracked in tracked_files {
@@ -249,23 +282,15 @@ pub(crate) fn execute_semantic_index(
             }
         }
 
-        candidate_paths
-            .into_iter()
-            .filter(|path| {
-                let Ok(content) = crate::util::fs::read_to_string_with_encoding(path) else {
-                    return true; // re-try unreadable files (C10 soft)
-                };
-                let hash = semantic_file_content_hash(&content);
-                let Ok(key) = semantic_path_key(repo_root, path) else {
-                    return true;
-                };
-                !skip_warm_incremental_file(&semantic, path, &content, &key, &hash)
-            })
-            .collect()
+        candidate_paths.into_iter().filter(not_saved).collect()
     } else {
         // Full index: prune snippets for files that no longer exist (also purges foreign leftovers)
         semantic.prune_deleted_snippets(repo_root)?;
-        candidate_paths
+        if resume {
+            candidate_paths.into_iter().filter(not_saved).collect()
+        } else {
+            candidate_paths
+        }
     };
 
     let to_process = files_to_process.len();
@@ -276,6 +301,7 @@ pub(crate) fn execute_semantic_index(
 
     // B4: zero-delta up-to-date — always print (mode-aware); exit 0.
     if files_to_process.is_empty() {
+        semantic.clear_full_run()?;
         if incremental {
             emit_semantic_progress(
                 json,
@@ -314,9 +340,7 @@ pub(crate) fn execute_semantic_index(
         .build()
         .map_err(|e| miette::miette!("Failed to build Rayon thread pool: {}", e))?;
 
-    let embed_semaphore = Arc::new(EmbedSemaphore::new(embed_cap));
-
-    // ── Phase 3: Parallel parse + embed with progress (HP2 + HP4 + 0161 B1) ─
+    // ── Phase 3: Parallel parse with progress (HP2 + HP4 + 0161 B1) ─────────
     let total = files_to_process.len();
 
     let parsed_files_res = parse_semantic_files(&pool, files_to_process, json);
@@ -334,10 +358,9 @@ pub(crate) fn execute_semantic_index(
         warn!("Semantic indexing skipped due to parse error: {}", err);
     }
 
-    // Flatten chunks — rewrite absolute chunk.file_path to work-root-relative keys (0152 B1).
-    let mut flat_chunks = Vec::new();
+    // Rewrite absolute chunk.file_path to work-root-relative keys (0152 B1).
     let mut successful_files = Vec::new();
-    for (path, content, chunks) in parsed_files {
+    for (path, content, mut chunks) in parsed_files {
         let hash = semantic_file_content_hash(&content);
         let Ok(path_key) = semantic_path_key(repo_root, &path) else {
             warn!(
@@ -346,66 +369,54 @@ pub(crate) fn execute_semantic_index(
             );
             continue;
         };
-        successful_files.push((path_key.clone(), hash));
-        for mut chunk in chunks {
+        for chunk in &mut chunks {
             chunk.file_path = path_key.clone();
-            flat_chunks.push(chunk);
         }
+        successful_files.push(SemanticFile {
+            key: path_key,
+            hash,
+            chunks,
+        });
     }
 
     let files_indexed_count = successful_files.len();
-    let chunks_to_embed = flat_chunks.len();
+    let chunks_to_embed: usize = successful_files.iter().map(|f| f.chunks.len()).sum();
 
-    // Batch embedding generation
-    let mut all_embeddings = Vec::new();
-    if !flat_chunks.is_empty() {
-        match embed_semantic_chunks(&pool, &semantic, embed_semaphore, &flat_chunks, json) {
-            Ok(batches) => {
-                if let Some(line) = embedding_done_progress_line(chunks_to_embed, true) {
-                    emit_semantic_progress(json, &line);
-                }
-                for batch in batches {
-                    all_embeddings.extend(batch);
-                }
-            }
-            Err(e) => {
-                // Soft C: never emit "embedding done" on failure (None when succeeded=false).
-                debug_assert!(embedding_done_progress_line(chunks_to_embed, false).is_none());
-                return Err(miette::miette!("Embedding generation failed: {}", e));
-            }
-        }
-    }
-
-    // ── Phase 4: Batch ingest into CozoDB (single-threaded for safety) ─────
-    let hnsw_rebuilt = persist_semantic_chunks(
-        &semantic,
-        config,
-        &successful_files,
-        flat_chunks,
-        all_embeddings,
-        json,
-    )?;
-
-    // 0545: clear rows of changed files that failed to chunk (never `Read` errors),
-    // after the successful files are persisted and before their hashes are recorded.
+    // 0545: clear rows of changed files that failed to chunk (never `Read` errors).
     // 0569: the progress line and JSON counts come from what cleanup actually did.
     let chunk_failures = failed_chunk_files(&parse_errors, repo_root);
-    let dropped = drop_failed_chunk_rows(&semantic, &chunk_failures);
+    let dropped = match &replaced_hashes {
+        Some(hashes) => {
+            let dropped = drop_failed_chunk_rows_with(&semantic, &chunk_failures, |key| {
+                Ok(hashes.get(key).cloned())
+            });
+            for failure in &chunk_failures {
+                if hashes.get(&failure.key) == Some(&failure.content_hash)
+                    && let Err(e) = semantic.record_file_hash(&failure.key, &failure.content_hash)
+                {
+                    warn!("Failed to record file hash for {}: {e}", failure.key);
+                }
+            }
+            dropped
+        }
+        None => drop_failed_chunk_rows(&semantic, &chunk_failures),
+    };
     if dropped.total() > 0 {
         debug!(
             "Chunk-failure rows: cleared={}, kept_current={}, failed={}, lookup_unknown={}",
             dropped.cleared, dropped.kept_current, dropped.failed, dropped.lookup_unknown
         );
     }
+
+    // ── Phase 4: Embed and save in portions (0758) ─────────────────────────
+    let portions = semantic_portions(successful_files, SEMANTIC_PORTION_CHUNKS);
+    // The parse limit counts here too: `[local_model].concurrency` is for both.
+    let workers = embed_cap.min(parse_threads);
+    let hnsw_rebuilt = embed_and_save_portions(&semantic, workers, &portions, json)?;
+    semantic.clear_full_run()?;
+
     if let Some(line) = chunk_failure_progress_line(&dropped) {
         emit_semantic_progress(json, &line);
-    }
-
-    // Record new hashes only for successfully processed files (relative keys).
-    for (path_key, hash) in successful_files {
-        if let Err(e) = semantic.record_file_hash(&path_key, &hash) {
-            warn!("Failed to record file hash for {path_key}: {e}");
-        }
     }
 
     let complete_msg = format!(
