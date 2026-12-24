@@ -412,7 +412,7 @@ a value or type of that name at its top level, or passes on names of another
 file (`pub use ..::*`, `export .. from`, a Python star import; a star is not
 checked for the name). In Rust a private `use`, `const`, `static` or `struct`
 counts only for callers in that file and its submodules, and others need
-`pub`. In TypeScript and JavaScript another file needs an `export`. A bound
+`pub` or `pub(..)`, whose scope is not checked. In TypeScript and JavaScript another file needs an `export`. A bound
 Rust method call is left out when its chain starts at an outside crate other
 than the standard library.
 
