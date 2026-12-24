@@ -151,7 +151,7 @@ jobs:
         # host cache would be pure I/O.
         if: matrix.asset != 'ledgerful-x86_64-unknown-linux-gnu'
       - name: Install cargo-auditable + cargo-audit
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-auditable,cargo-audit@0.23.0
       - name: Build Linux on the pinned glibc baseline
@@ -724,7 +724,7 @@ jobs:
           test "${#packages[@]}" -eq 1
           test "${packages[0]}" = "dist/$MCP_FILENAME"
           printf '%s  %s\n' "$MCP_ARCHIVE_SHA" "${packages[0]}" | sha256sum --check
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           body_path: notes.md
           files: |
