@@ -1208,7 +1208,8 @@ fn impossible_links_are_left_out_on_every_index_path() {
     let callers = [
         (
             "src/caller.rs",
-            r#"use crate::support::imported;
+            r#"use crate::support::*;
+use crate::support::imported;
 pub fn product(agent: Agent) {
     agent.route();
     handler();
@@ -1226,7 +1227,7 @@ fn local() {}
         ),
         (
             "tests/suite.rs",
-            "fn suite(router: Router) {\n    router.route();\n    mutate();\n}\n",
+            "mod helpers;\nuse helpers::{Router, mutate};\nfn suite(router: Router) {\n    router.route();\n    mutate();\n}\n",
         ),
         ("native/io.c", "void shut(void) {\n    exit(1);\n}\n"),
         ("tools/run.py", "def run():\n    paint()\n"),
