@@ -967,6 +967,15 @@ fn tolerant_query_text(query: &str, is_field: impl Fn(&str) -> bool) -> String {
     let blanked = query
         .replace("-(", "-")
         .replace(['(', ')', '[', ']', '{', '}', '^'], " ");
+    // `Config::load` alone names one thing: its parts belong together.
+    let name = blanked.trim();
+    if name.contains("::")
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
+    {
+        return format!("\"{name}\"");
+    }
     let mut words: Vec<String> = Vec::new();
     for word in blanked.split_whitespace() {
         // `--no-verify` is the name of a flag, not an exclusion.
@@ -1606,6 +1615,13 @@ mod tests {
                 "query: {query:?}"
             );
         }
+        // `Type::method` alone finds the two together, not either half.
+        index_doc(&engine, "src/call.rs", "fn main() { Stable::gallop(); }");
+        index_doc(&engine, "src/half.rs", "fn gallop() {}");
+        for query in ["Stable::gallop", "Stable::gallop()"] {
+            assert_eq!(paths(query), ["src/call.rs"], "query: {query:?}");
+        }
+        assert!(paths("Stable::missing").is_empty());
         // An exclusion beside other words still excludes.
         for query in ["it's the file's text -zebra", "text() -(zebra)"] {
             let kept = paths(query);
