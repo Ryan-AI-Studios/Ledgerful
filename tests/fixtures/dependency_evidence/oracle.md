@@ -10,10 +10,10 @@ The source cases are hand-authored and use ordinary source constructs. Exact nat
 | rust-import | main.rs:4 | rust_alias binds rust_defs.rs real_rust | no call witness | none |
 | rust-alias-call | main.rs:5 | alias_rust_caller calls rust_defs.rs real_rust | unresolved nativeCall, null callee | none |
 | ts-import | main.ts:3 | tsAlias binds ts_defs.ts realTs | no call witness | none |
-| ts-alias-call | main.ts:4 | aliasTsCaller calls ts_defs.ts realTs | unresolved nativeCall, null callee | none |
+| ts-alias-call | main.ts:4 | aliasTsCaller calls ts_defs.ts realTs | resolved nativeCall with those symbols, through the relative import | none |
 | ts-re-export | ts_re_export.ts:1 | ts_defs.ts realTs exported as reExportedTs | no call witness | none |
 | python-import | main.py:1 | py_alias binds python_defs.py real_py | no call witness | none |
-| python-alias-call | main.py:7 | alias_py_caller calls python_defs.py real_py | unresolved nativeCall, null callee | none |
+| python-alias-call | main.py:7 | alias_py_caller calls python_defs.py real_py | resolved nativeCall with those symbols, through the import | none |
 | runtime-bridge-mention | bridge.ts:1 | comment names a possible runtime bridge | no call witness or cross-language resolution | none |
 
 Every non-resolved case forbids a concrete callee witness. In particular a bare alias must never be credited to a similarly named but different target. The only engineered SCIP relation is the Rust direct pair. The fixture records no producer behavior outside the pinned artifact and certifies no import or cross-language coverage.

@@ -1012,12 +1012,18 @@ mod dependency_evidence {
                 "provenance":provenance,"equivalentRows":1
             })
         };
+        // A call that the file's import leads to another file (0760).
+        let imported = |file: &str, caller: &str, callee_file: &str, callee: &str| {
+            let mut witness = witness(file, caller, Some(callee), "nativeCall");
+            witness["calleeFile"] = json!(callee_file);
+            witness
+        };
         let mut expected = vec![
-            witness("main.py", "alias_py_caller", None, "nativeCall"),
+            imported("main.py", "alias_py_caller", "python_defs.py", "real_py"),
             witness("main.py", "py_caller", Some("py_target"), "nativeCall"),
             witness("main.rs", "alias_rust_caller", None, "nativeCall"),
             witness("main.rs", "rust_caller", Some("rust_target"), "nativeCall"),
-            witness("main.ts", "aliasTsCaller", None, "nativeCall"),
+            imported("main.ts", "aliasTsCaller", "ts_defs.ts", "realTs"),
             witness("main.ts", "tsCaller", Some("tsTarget"), "nativeCall"),
         ];
         // Exact inventory excludes import-only, re-export-only and bridge mentions.
