@@ -251,6 +251,7 @@ def caller():
             module_path_by_file: &modules,
             rust_method_call: None,
             files: &std::collections::HashMap::new(),
+            imports: None,
         });
         assert_eq!(r.status, ResolutionStatus::Unresolved);
         assert_eq!(r.callee_symbol_id, None);

@@ -6,8 +6,8 @@ use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
-    FileFacts, ResolveCandidate, ResolveInput, build_resolve_maps, file_facts, resolve_callee,
-    resolve_candidate_from_row, rust_method_call,
+    FileFacts, ImportIndex, Imports, ResolveCandidate, ResolveInput, build_resolve_maps,
+    file_facts, resolve_callee, resolve_candidate_from_row, rust_method_call,
 };
 use crate::index::rows::{
     FileIdAllocator, delete_file_index_dependents, get_file_id_by_path, insert_symbol_row,
@@ -35,6 +35,7 @@ struct SymbolMaps {
     /// file_id → bound_name → BindingInfo
     bindings_by_file: HashMap<i64, HashMap<String, crate::index::bindings::BindingInfo>>,
     files: FileFacts,
+    imports: ImportIndex,
 }
 
 pub struct IncrementalSyncEngine {
@@ -387,7 +388,7 @@ impl IncrementalSyncEngine {
         derived_rows::restore(&tx, &before, built, names)?;
 
         // Phase 3: Build symbol resolution maps from the current DB state
-        let symbol_maps = Self::build_symbol_maps(&tx)?;
+        let symbol_maps = Self::build_symbol_maps(&tx, self.repo_path.as_std_path())?;
 
         // Phase 4: Resolve calls and insert structural edges, then build GraphEdges
         for item in &parsed {
@@ -467,6 +468,10 @@ impl IncrementalSyncEngine {
                     module_path_by_file: &symbol_maps.module_path_by_file,
                     rust_method_call: rust_method_call(call, file_id, &symbol_maps.files),
                     files: &symbol_maps.files,
+                    imports: Some(Imports {
+                        index: &symbol_maps.imports,
+                        bindings: &symbol_maps.bindings_by_file,
+                    }),
                 });
                 let resolution_status = resolved.status.as_str();
 
@@ -586,7 +591,7 @@ impl IncrementalSyncEngine {
         Ok(names)
     }
 
-    fn build_symbol_maps(conn: &Connection) -> Result<SymbolMaps> {
+    fn build_symbol_maps(conn: &Connection, repo_path: &std::path::Path) -> Result<SymbolMaps> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, file_id, symbol_name, qualified_name, symbol_kind \
@@ -640,6 +645,10 @@ impl IncrementalSyncEngine {
         let files = file_facts(file_paths.iter().map(|(id, path)| (*id, path.as_str())));
 
         let bindings_by_file = load_all_file_bindings(conn)?;
+        let imports = ImportIndex::new(
+            repo_path,
+            file_paths.iter().map(|(id, path)| (*id, path.as_str())),
+        );
 
         Ok(SymbolMaps {
             by_bare,
@@ -648,6 +657,7 @@ impl IncrementalSyncEngine {
             module_path_by_file,
             bindings_by_file,
             files,
+            imports,
         })
     }
 

@@ -4,8 +4,8 @@ use crate::index::languages;
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
-    FileFacts, ResolveCandidate, ResolveInput, build_resolve_maps, file_facts, is_callable_kind,
-    resolve_callee, resolve_candidate_from_row, rust_method_call,
+    FileFacts, ImportIndex, Imports, ResolveCandidate, ResolveInput, build_resolve_maps,
+    file_facts, is_callable_kind, resolve_callee, resolve_candidate_from_row, rust_method_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
@@ -40,6 +40,7 @@ struct CallContext {
     module_path_by_file: HashMap<i64, String>,
     bindings_by_file: HashMap<i64, HashMap<String, BindingInfo>>,
     files: FileFacts,
+    imports: ImportIndex,
 }
 
 /// What one file gave.
@@ -130,6 +131,10 @@ impl CallContext {
                 module_path_by_file: &self.module_path_by_file,
                 rust_method_call: rust_method_call(call_edge, file_id, &self.files),
                 files: &self.files,
+                imports: Some(Imports {
+                    index: &self.imports,
+                    bindings: &self.bindings_by_file,
+                }),
             });
 
             let callee_is_public = resolved
@@ -382,6 +387,11 @@ impl<'a> CallGraphBuilder<'a> {
         let bindings_by_file = crate::index::rows::load_all_file_bindings(conn)?;
         let files = file_facts(file_paths.iter().map(|(id, path)| (*id, path.as_str())));
 
+        let imports = ImportIndex::new(
+            &self.repo_path,
+            file_paths.iter().map(|(id, path)| (*id, path.as_str())),
+        );
+
         let has_symbols = !symbol_rows.is_empty();
         let mut uncovered_code_file = false;
 
@@ -402,6 +412,7 @@ impl<'a> CallGraphBuilder<'a> {
             module_path_by_file,
             bindings_by_file,
             files,
+            imports,
         };
         let repo_path = self.repo_path.as_path();
 

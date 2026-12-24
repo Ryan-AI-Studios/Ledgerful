@@ -1,0 +1,706 @@
+//! A plain call follows its import (0760).
+//!
+//! Rust `use`, a relative TypeScript or JavaScript `import { name }` and a
+//! Python `from module import name` say which function a plain call means.
+//! When the index cannot tell, [`resolve_import`] gives no answer and the
+//! lookup by name stays.
+
+use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
+use super::{ambiguous, resolved, unresolved};
+use crate::index::bindings::BindingInfo;
+use crate::index::module_path::expand_rooted_callee;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// file_id → bound name → binding.
+pub type FileBindings = HashMap<i64, HashMap<String, BindingInfo>>;
+
+/// How many `use` declarations of other files are followed behind one import.
+const MAX_RE_EXPORTS: usize = 4;
+
+/// Extensions that a relative script import may leave out.
+const SCRIPT_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+
+/// Where each indexed file stands, for imports.
+#[derive(Debug, Clone, Default)]
+pub struct ImportIndex {
+    paths: HashMap<i64, String>,
+    ids: HashMap<String, i64>,
+    rust: HashMap<i64, Location>,
+    /// (crate, module) → files of that module.
+    modules: HashMap<(String, String), Vec<i64>>,
+    /// file_id → folder of its Cargo package.
+    package_of: HashMap<i64, String>,
+    packages: HashMap<String, Package>,
+}
+
+/// What [`ResolveInput`] needs to follow an import.
+#[derive(Debug, Clone, Copy)]
+pub struct Imports<'a> {
+    pub index: &'a ImportIndex,
+    pub bindings: &'a FileBindings,
+}
+
+/// The place of a Rust file: the crate it is compiled into and its module.
+#[derive(Debug, Clone)]
+struct Location {
+    /// The folder of the crate root, or the file itself when it is one alone.
+    krate: String,
+    module: String,
+    /// A crate root, whose own module is `crate` whatever `module` says.
+    root: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Package {
+    lib_name: String,
+    lib_dir: String,
+    /// The name in code → the folder of a dependency of this repository, or
+    /// `None` for a crate from outside.
+    dependencies: HashMap<String, Option<String>>,
+}
+
+/// What a `use` path leads to.
+enum UsePath {
+    Unknown,
+    /// Proven to be another crate.
+    External,
+    /// `name` in one of these (crate, module) readings.
+    Local {
+        name: String,
+        modules: Vec<(String, String)>,
+    },
+}
+
+#[derive(Default)]
+struct Found<'a> {
+    functions: Vec<&'a ResolveCandidate>,
+    external: bool,
+}
+
+impl ImportIndex {
+    /// `files` are all indexed files. The `Cargo.toml` files above the Rust
+    /// ones are read from `repo_root`.
+    pub fn new<'a>(repo_root: &Path, files: impl IntoIterator<Item = (i64, &'a str)>) -> Self {
+        Self::with_manifests(files, |path| {
+            std::fs::read_to_string(repo_root.join(path)).ok()
+        })
+    }
+
+    /// [`Self::new`] with a reader of files by their path in the repository.
+    fn with_manifests<'a>(
+        files: impl IntoIterator<Item = (i64, &'a str)>,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let mut index = Self::default();
+        for (id, path) in files {
+            let path = path.replace('\\', "/");
+            index.ids.insert(path.clone(), id);
+            index.paths.insert(id, path);
+        }
+
+        let mut folders: HashSet<String> = HashSet::new();
+        for path in index.paths.values().filter(|path| path.ends_with(".rs")) {
+            let mut folder = parent(path);
+            while folders.insert(folder.to_string()) && !folder.is_empty() {
+                folder = parent(folder);
+            }
+        }
+        let manifests: HashMap<String, toml::Table> = folders
+            .into_iter()
+            .filter_map(|folder| {
+                let table = read(&in_folder(&folder, "Cargo.toml"))?
+                    .parse::<toml::Table>()
+                    .ok()?;
+                Some((folder, table))
+            })
+            .collect();
+        index.packages = packages(&manifests);
+
+        for (id, path) in &index.paths {
+            if !path.ends_with(".rs") {
+                continue;
+            }
+            let mut folder = parent(path);
+            let package = loop {
+                if index.packages.contains_key(folder) {
+                    break Some(folder);
+                }
+                if folder.is_empty() {
+                    break None;
+                }
+                folder = parent(folder);
+            };
+            if let Some(package) = package {
+                index.package_of.insert(*id, package.to_string());
+            }
+            if let Some(location) = locate(path, package, &index.ids) {
+                index
+                    .modules
+                    .entry((location.krate.clone(), location.module.clone()))
+                    .or_default()
+                    .push(*id);
+                index.rust.insert(*id, location);
+            }
+        }
+        for files in index.modules.values_mut() {
+            files.sort_unstable();
+        }
+        index
+    }
+
+    /// Read the path of a `use` declaration of `file_id`.
+    fn read_use(&self, file_id: i64, source_path: &str, bindings: &FileBindings) -> UsePath {
+        let mut path: Vec<&str> = source_path.split("::").filter(|s| !s.is_empty()).collect();
+        // `use path::{self}` binds the last segment of `path`.
+        if path.len() > 1 && path.last() == Some(&"self") {
+            path.pop();
+        }
+        let Some((&name, parents)) = path.split_last() else {
+            return UsePath::Unknown;
+        };
+        let Some(&first) = parents.first() else {
+            return UsePath::Unknown;
+        };
+        let here = self.rust.get(&file_id);
+        let local = |krate: &str, modules: Vec<String>| UsePath::Local {
+            name: name.to_string(),
+            modules: modules
+                .into_iter()
+                .map(|module| (krate.to_string(), module))
+                .collect(),
+        };
+
+        if first == "crate" {
+            return match here {
+                Some(here) => local(&here.krate, vec![module_below("crate", &parents[1..])]),
+                None => UsePath::Unknown,
+            };
+        }
+        if matches!(first, "self" | "super") {
+            let Some(here) = here else {
+                return UsePath::Unknown;
+            };
+            let own = if here.root { "crate" } else { &here.module };
+            // As in `resolve_through_use`: a `super` may only lead out of an
+            // inline module, so every reading is tried.
+            let supers = path.iter().take_while(|s| **s == "super").count();
+            let mut modules = Vec::new();
+            for skipped in 0..=supers {
+                let mut reading = path[skipped..].to_vec();
+                if supers > 0 && skipped == supers {
+                    reading.insert(0, "self");
+                }
+                let Some((base, lookup)) = expand_rooted_callee(&reading, Some(own)) else {
+                    continue;
+                };
+                if let Some((_, between)) = lookup.split_last() {
+                    let between: Vec<&str> = between.iter().map(String::as_str).collect();
+                    modules.push(module_below(&base, &between));
+                }
+            }
+            return local(&here.krate, modules);
+        }
+
+        let binding = bindings.get(&file_id).and_then(|b| b.get(first));
+        match binding {
+            // `mod child;` of this file.
+            Some(b) if matches!(b.binding_kind.as_str(), "mod" | "mod_inline") => {
+                return match here {
+                    Some(here) => {
+                        let own = if here.root { "crate" } else { &here.module };
+                        local(&here.krate, vec![module_below(own, parents)])
+                    }
+                    None => UsePath::Unknown,
+                };
+            }
+            // Another import brought the first segment in.
+            Some(b) if b.source_path.trim_end_matches("::self") != first => {
+                return UsePath::Unknown;
+            }
+            _ => {}
+        }
+        if matches!(first, "std" | "core" | "alloc" | "proc_macro") {
+            return UsePath::External;
+        }
+        let Some(package) = self
+            .package_of
+            .get(&file_id)
+            .and_then(|folder| self.packages.get(folder))
+        else {
+            return UsePath::Unknown;
+        };
+        let module = module_below("crate", &parents[1..]);
+        if first == package.lib_name {
+            return local(&package.lib_dir, vec![module]);
+        }
+        match package.dependencies.get(first) {
+            Some(None) => UsePath::External,
+            Some(Some(folder)) => match self.packages.get(folder) {
+                Some(other) => local(&other.lib_dir, vec![module]),
+                None => UsePath::Unknown,
+            },
+            None => UsePath::Unknown,
+        }
+    }
+}
+
+/// The folder of `path`; empty at the top of the repository.
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn in_folder(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_string()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+/// `relative` read from `folder`; `None` when it leaves the repository.
+fn join(folder: &str, relative: &str) -> Option<String> {
+    let mut parts: Vec<&str> = folder.split('/').filter(|s| !s.is_empty()).collect();
+    for part in relative.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn module_below(base: &str, segments: &[&str]) -> String {
+    let mut module = base.to_string();
+    for segment in segments {
+        module.push_str("::");
+        module.push_str(segment);
+    }
+    module
+}
+
+/// The crate and module of a Rust file by Cargo's layout. `None` for a file
+/// outside `src`, `tests`, `benches` and `examples`.
+fn locate(path: &str, package: Option<&str>, ids: &HashMap<String, i64>) -> Option<Location> {
+    let stem = path.strip_suffix(".rs")?;
+    let parts: Vec<&str> = stem.split('/').collect();
+    // Without a manifest the package is the folder above the first of these.
+    let start = match package {
+        Some("") => 0,
+        Some(package) => package.split('/').count(),
+        None => parts
+            .iter()
+            .position(|p| matches!(*p, "src" | "tests" | "benches" | "examples"))?,
+    };
+    let folder = parts.get(..start)?.join("/");
+    let (&top, rest) = parts.get(start..)?.split_first()?;
+    let (&first, below) = rest.split_first()?;
+    let top_folder = in_folder(&folder, top);
+    let at = |krate: String, segments: &[&str], entry: &[&str]| {
+        let segments = match segments.split_last() {
+            Some((&"mod", parents)) => parents,
+            Some((last, [])) if entry.contains(last) => &[],
+            _ => segments,
+        };
+        Some(Location {
+            krate,
+            module: module_below("crate", segments),
+            root: segments.is_empty(),
+        })
+    };
+
+    match top {
+        "src" if first == "bin" && !below.is_empty() => match below {
+            [_] => Some(Location {
+                krate: path.to_string(),
+                module: "crate".to_string(),
+                root: true,
+            }),
+            [program, inside @ ..] => at(
+                in_folder(&top_folder, &format!("bin/{program}")),
+                inside,
+                &["main"],
+            ),
+            [] => None,
+        },
+        "src" => at(top_folder, rest, &["lib", "main"]),
+        // A program of one file. As a target module it is the file of that
+        // name, so that `mod common;` of a neighbour reaches it.
+        "tests" | "benches" | "examples" if below.is_empty() => Some(Location {
+            krate: top_folder,
+            module: module_below("crate", rest),
+            root: true,
+        }),
+        "tests" | "benches" | "examples" => {
+            let program = in_folder(&top_folder, first);
+            if ids.contains_key(&in_folder(&program, "main.rs")) {
+                at(program, below, &["main"])
+            } else {
+                at(top_folder, rest, &[])
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The packages of the manifests, by folder.
+fn packages(manifests: &HashMap<String, toml::Table>) -> HashMap<String, Package> {
+    let mut packages = HashMap::new();
+    for (folder, manifest) in manifests {
+        let Some(name) = manifest
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+        else {
+            continue;
+        };
+        let lib = manifest.get("lib");
+        let lib_name = lib
+            .and_then(|l| l.get("name"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(name)
+            .replace('-', "_");
+        let lib_path = lib
+            .and_then(|l| l.get("path"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("src/lib.rs");
+        let lib_dir = join(folder, parent(lib_path)).unwrap_or_default();
+
+        let targets = manifest
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|t| t.values())
+            .filter_map(toml::Value::as_table);
+        let mut dependencies: HashMap<String, Option<String>> = HashMap::new();
+        for table in std::iter::once(manifest).chain(targets) {
+            for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                let Some(list) = table.get(kind).and_then(toml::Value::as_table) else {
+                    continue;
+                };
+                for (key, value) in list {
+                    let local = dependency_folder(manifests, folder, key, value);
+                    // A `[lib] name` of its own, unless the dependency is renamed.
+                    let lib_name = local
+                        .as_ref()
+                        .filter(|_| value.get("package").is_none())
+                        .and_then(|f| manifests.get(f))
+                        .and_then(|m| m.get("lib"))
+                        .and_then(|l| l.get("name"))
+                        .and_then(toml::Value::as_str);
+                    for name in std::iter::once(key.as_str()).chain(lib_name) {
+                        let entry = dependencies.entry(name.replace('-', "_")).or_default();
+                        if local.is_some() {
+                            entry.clone_from(&local);
+                        }
+                    }
+                }
+            }
+        }
+        packages.insert(
+            folder.clone(),
+            Package {
+                lib_name,
+                lib_dir,
+                dependencies,
+            },
+        );
+    }
+    packages
+}
+
+/// The folder of a `path` dependency, also one that the workspace declares.
+fn dependency_folder(
+    manifests: &HashMap<String, toml::Table>,
+    folder: &str,
+    key: &str,
+    value: &toml::Value,
+) -> Option<String> {
+    if let Some(path) = value.get("path").and_then(toml::Value::as_str) {
+        return join(folder, path);
+    }
+    if value.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let mut above = folder;
+    loop {
+        if let Some(workspace) = manifests.get(above).and_then(|m| m.get("workspace")) {
+            let path = workspace.get("dependencies")?.get(key)?.get("path")?;
+            return join(above, path.as_str()?);
+        }
+        if above.is_empty() {
+            return None;
+        }
+        above = parent(above);
+    }
+}
+
+/// The callables of this name in the caller's language that are not methods.
+fn functions<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<&'a ResolveCandidate> {
+    let candidates = input
+        .candidates_by_bare_name
+        .get(name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut matches = input.callable(candidates);
+    matches.retain(|c| !c.qualified_name.contains('.'));
+    matches
+}
+
+/// The answer for the plain call `name(..)` when an import of the calling file
+/// decides it.
+pub(super) fn resolve_import(input: &ResolveInput<'_>, name: &str) -> Option<ResolveResult> {
+    let imports = input.imports?;
+    let binding = input.caller_bindings.get(name)?;
+    // A function of the calling file is another reading of the name; the
+    // lookup by name prefers it.
+    if !binding.is_enumerable
+        || functions(input, name)
+            .iter()
+            .any(|c| c.file_id == input.caller_file_id)
+    {
+        return None;
+    }
+    let source = binding.source_path.as_str();
+    match (
+        input.family(input.caller_file_id)?,
+        binding.binding_kind.as_str(),
+    ) {
+        (Family::Rust, "use") => resolve_rust(input, imports, name, source),
+        (Family::Script, "import") => resolve_script(input, imports.index, name, source),
+        (Family::Python, "from_import") => resolve_python(input, imports.index, name, source),
+        _ => None,
+    }
+}
+
+fn resolve_rust(
+    input: &ResolveInput<'_>,
+    imports: Imports<'_>,
+    original: &str,
+    source: &str,
+) -> Option<ResolveResult> {
+    let (name, modules) =
+        match imports
+            .index
+            .read_use(input.caller_file_id, source, imports.bindings)
+        {
+            UsePath::Unknown => return None,
+            UsePath::External => return Some(unresolved(original)),
+            UsePath::Local { name, modules } => (name, modules),
+        };
+
+    let mut found = Found::default();
+    let mut seen = HashSet::new();
+    declared(input, imports, &name, &modules, 0, &mut seen, &mut found);
+    found.functions.sort_by_key(|c| c.symbol_id);
+    found.functions.dedup_by_key(|c| c.symbol_id);
+    match found.functions.as_slice() {
+        [one] => return Some(resolved(one)),
+        [_, ..] => return Some(ambiguous(original)),
+        [] if found.external => return Some(unresolved(original)),
+        [] => {}
+    }
+
+    // A `pub use` that the index does not show, such as `pub use child::*`.
+    let mut anywhere = functions(input, &name);
+    anywhere.retain(|c| input.reaches(c));
+    Some(match anywhere.as_slice() {
+        [] => unresolved(original),
+        [one] => resolved(one),
+        _ => {
+            let below: Vec<&ResolveCandidate> = anywhere
+                .iter()
+                .copied()
+                .filter(|c| {
+                    imports.index.rust.get(&c.file_id).is_some_and(|at| {
+                        modules.iter().any(|(krate, module)| {
+                            at.krate == *krate
+                                && at
+                                    .module
+                                    .strip_prefix(module.as_str())
+                                    .is_some_and(|rest| rest.starts_with("::"))
+                        })
+                    })
+                })
+                .collect();
+            match below.as_slice() {
+                [one] => resolved(one),
+                _ => ambiguous(original),
+            }
+        }
+    })
+}
+
+/// Collect the functions `name` that the modules declare, or that a `use` of
+/// theirs names.
+fn declared<'a>(
+    input: &ResolveInput<'a>,
+    imports: Imports<'_>,
+    name: &str,
+    modules: &[(String, String)],
+    depth: usize,
+    seen: &mut HashSet<(String, String, String)>,
+    found: &mut Found<'a>,
+) {
+    for (krate, module) in modules {
+        if !seen.insert((krate.clone(), module.clone(), name.to_string())) {
+            continue;
+        }
+        let before = found.functions.len();
+        found
+            .functions
+            .extend(functions(input, name).into_iter().filter(|c| {
+                imports
+                    .index
+                    .rust
+                    .get(&c.file_id)
+                    .is_some_and(|at| at.krate == *krate && at.module == *module)
+            }));
+        if found.functions.len() > before || depth == MAX_RE_EXPORTS {
+            continue;
+        }
+        let files = imports.index.modules.get(&(krate.clone(), module.clone()));
+        for file_id in files.into_iter().flatten() {
+            let Some(binding) = imports.bindings.get(file_id).and_then(|b| b.get(name)) else {
+                continue;
+            };
+            if binding.binding_kind != "use" {
+                continue;
+            }
+            match imports
+                .index
+                .read_use(*file_id, &binding.source_path, imports.bindings)
+            {
+                UsePath::Unknown => {}
+                UsePath::External => found.external = true,
+                UsePath::Local {
+                    name: next,
+                    modules,
+                } => declared(input, imports, &next, &modules, depth + 1, seen, found),
+            }
+        }
+    }
+}
+
+/// The answer among the functions `name` of the files an import leads to.
+/// `entry_stem` names the file that stands for its folder.
+fn pick_in_files(
+    input: &ResolveInput<'_>,
+    index: &ImportIndex,
+    original: &str,
+    name: &str,
+    files: &[i64],
+    entry_stem: &str,
+) -> Option<ResolveResult> {
+    if files.is_empty() {
+        return None;
+    }
+    let all = functions(input, name);
+    let own: Vec<&ResolveCandidate> = all
+        .iter()
+        .copied()
+        .filter(|c| files.contains(&c.file_id))
+        .collect();
+    match own.as_slice() {
+        [one] => return Some(resolved(one)),
+        [_, ..] => return Some(ambiguous(original)),
+        [] => {}
+    }
+    // An `index` or `__init__` file may pass on a function of its folder.
+    let folders: Vec<String> = files
+        .iter()
+        .filter_map(|id| index.paths.get(id))
+        .filter(|path| {
+            Path::new(path.as_str())
+                .file_stem()
+                .is_some_and(|stem| stem == entry_stem)
+        })
+        .map(|path| format!("{}/", parent(path)))
+        .collect();
+    let below: Vec<&ResolveCandidate> = all
+        .into_iter()
+        .filter(|c| {
+            index
+                .paths
+                .get(&c.file_id)
+                .is_some_and(|path| folders.iter().any(|folder| path.starts_with(folder)))
+        })
+        .collect();
+    match below.as_slice() {
+        [one] => Some(resolved(one)),
+        _ => None,
+    }
+}
+
+/// `import { name } from './module'`, stored as `./module#name`.
+fn resolve_script(
+    input: &ResolveInput<'_>,
+    index: &ImportIndex,
+    original: &str,
+    source: &str,
+) -> Option<ResolveResult> {
+    let (module, name) = source.split_once('#')?;
+    // A bare specifier is a package, or an alias of a `tsconfig`.
+    if !(module.starts_with("./") || module.starts_with("../")) {
+        return None;
+    }
+    let base = join(parent(index.paths.get(&input.caller_file_id)?), module)?;
+    let mut paths = vec![base.clone()];
+    for extension in SCRIPT_EXTENSIONS {
+        paths.push(format!("{base}.{extension}"));
+        paths.push(in_folder(&base, &format!("index.{extension}")));
+    }
+    // TypeScript imports `x.ts` as `./x.js`.
+    if let Some((stem, "js" | "jsx" | "mjs" | "cjs")) = base.rsplit_once('.') {
+        for extension in ["ts", "tsx", "mts", "cts"] {
+            paths.push(format!("{stem}.{extension}"));
+        }
+    }
+    let files: Vec<i64> = paths
+        .iter()
+        .filter_map(|path| index.ids.get(path).copied())
+        .collect();
+    pick_in_files(input, index, original, name, &files, "index")
+}
+
+/// `from module import name`, stored as `module.name`.
+fn resolve_python(
+    input: &ResolveInput<'_>,
+    index: &ImportIndex,
+    original: &str,
+    source: &str,
+) -> Option<ResolveResult> {
+    let (module, name) = source.rsplit_once('.')?;
+    let rest = module.trim_start_matches('.');
+    let dots = module.len() - rest.len();
+    let folder = parent(index.paths.get(&input.caller_file_id)?);
+    // A relative module counts from the folder of the file. An absolute one is
+    // looked for there and at the top of the repository.
+    let mut bases = Vec::new();
+    if dots == 0 {
+        bases.push(folder.to_string());
+        if !folder.is_empty() {
+            bases.push(String::new());
+        }
+    } else {
+        bases.push(join(folder, &"../".repeat(dots - 1))?);
+    }
+    let mut files = Vec::new();
+    for base in bases {
+        let path = join(&base, &rest.replace('.', "/"))?;
+        let mut paths = vec![in_folder(&path, "__init__.py")];
+        if !rest.is_empty() {
+            paths.push(format!("{path}.py"));
+            paths.push(format!("{path}.pyi"));
+        }
+        files.extend(paths.iter().filter_map(|p| index.ids.get(p).copied()));
+    }
+    pick_in_files(input, index, original, name, &files, "__init__")
+}
+
+#[cfg(test)]
+#[path = "imports_tests.rs"]
+mod tests;
