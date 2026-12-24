@@ -381,6 +381,8 @@ pub(crate) fn ping_completions_detailed(
 pub struct CompletionText {
     pub text: String,
     pub stop_reason: Option<String>,
+    /// Who answered: the local server or one cloud provider.
+    pub provider: Provider,
 }
 
 /// True only when the provider stop reason is ASCII-case-insensitive `length`.
@@ -493,7 +495,12 @@ fn complete_with_options(
                     first_byte_secs,
                     false, // cloud
                 ) {
-                    Ok(response) => return Ok(response),
+                    Ok(response) => {
+                        return Ok(CompletionText {
+                            provider,
+                            ..response
+                        });
+                    }
                     Err(e) => {
                         tracing::debug!("{label} failed: {}", e);
                         let is_cq = fallback_error::classify_error(&e)
@@ -533,6 +540,7 @@ fn complete_with_options(
                 return Ok(CompletionText {
                     text,
                     stop_reason: None,
+                    provider: Provider::Gemini,
                 });
             }
             Err(e) => {
@@ -558,7 +566,31 @@ fn complete_with_options(
     }
 }
 
-pub(super) const NO_MODEL_CONFIGURED: &str = "Local model server is not configured. Start llama-server, configure Ollama Cloud, OpenRouter, or Gemini fallback.";
+pub(super) const NO_MODEL_CONFIGURED: &str =
+    "Local model server is not configured. Choose what answers: ledgerful config models";
+
+/// What to change for another address than `used`: the variable that holds it,
+/// the project config when a variable is set but did not decide, else the
+/// command that names the server of this machine.
+pub(super) fn address_setting(used: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let same =
+        |value: &str| value.trim().trim_end_matches('/') == used.trim().trim_end_matches('/');
+    let set: Vec<(&str, String)> = [
+        "LEDGERFUL_LOCAL_GENERATION_URL",
+        "LEDGERFUL_LOCAL_MODEL_URL",
+    ]
+    .into_iter()
+    .filter_map(|name| env(name).map(|value| (name, value)))
+    .filter(|(_, value)| !value.trim().is_empty())
+    .collect();
+    if let Some((name, _)) = set.iter().find(|(_, value)| same(value)) {
+        format!("the environment variable {name}")
+    } else if set.is_empty() {
+        "`ledgerful config models --answers local --url \"<address>\"`".to_string()
+    } else {
+        "the project config".to_string()
+    }
+}
 
 /// The request to the local server. Every failure ends here.
 fn complete_local(
@@ -599,7 +631,8 @@ fn complete_local(
             )));
         }
         return Err(format!(
-            "{unreachable}. Start llama-server, OpenRouter, or Gemini."
+            "{unreachable}. Start the server there, or change its address: {}.",
+            address_setting(local_base_url, &|name| std::env::var(name).ok())
         ));
     }
 
@@ -1197,7 +1230,12 @@ fn completion_text_from_parts(
     stop_reason: Option<String>,
 ) -> Result<CompletionText, String> {
     let text = apply_completion_text(label, content, reasoning)?;
-    Ok(CompletionText { text, stop_reason })
+    // The cloud arms name their own provider on top of this.
+    Ok(CompletionText {
+        text,
+        stop_reason,
+        provider: Provider::Local,
+    })
 }
 
 /// Reads a reply. One that breaks off or is not JSON fails to parse; complete

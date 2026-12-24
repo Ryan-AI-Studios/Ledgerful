@@ -100,8 +100,22 @@ bootstrap so the index never silently stays empty.
   counts chunk-failure cleanup unknowns only, and a warm-path lookup error adds
   no JSON field.
 - **Force rebuild:** `index --semantic --full` always wins over `-i`.
-- **After repo absolute-path move / isolation cleanup:** prefer
-  `index --semantic --full` once so foreign keys purge and relative keys rewrite.
+- **After the repository is moved or renamed:** run `index --semantic`. It removes
+  the keys of the old folder and indexes what is then missing. When every hit of a
+  search is such a key, `search --semantic` says so and names this command.
+- **Interrupted runs:** files are embedded in portions of at least 512
+  snippets, whole files only, and what is ready is saved in one transaction after 10
+  seconds or 4,096 snippets, when the next portion is ready. After an error of the
+  model server, Ctrl+C or a kill, the saved files stay, the other files stay as
+  they were, and the same command goes on with what is missing. On an error the
+  command exits non-zero and says how many files of this run are saved.
+- **Interrupted `--full`:** `--full` first forgets all file hashes, so that no file
+  counts as done before this run has saved it, also after a change of the model.
+  Old vectors stay searchable until their file is replaced. The next `--full` with
+  the same `embedding_model` and width continues the unfinished one; any run that
+  completes ends it. A plain `index --semantic` also finishes the missing files.
+  If the model behind an unchanged name was swapped during an unfinished run, run
+  `index --semantic`, then `--full`.
 - **Progress:** interactive TTY keeps indicatif parse/embed bars + HNSW spinner.
   Non-TTY / agent runs (`CI`, `LEDGERFUL_NON_INTERACTIVE`, non-TTY stdin) emit
   product phase lines and throttled counters on stdout (mode early, parse,
@@ -116,8 +130,11 @@ bootstrap so the index never silently stays empty.
   `chunkFailureOutcomes`). `chunkFailedFiles` remains the total in-root chunk-failure
   count; the additive `chunkFailureOutcomes` object (`cleared`, `keptCurrent`,
   `cleanupFailed`, `lookupUnknown`) accompanies it, and the four integers sum to it.
-- **HNSW rebuild:** large batches (≥ `semantic.hnsw_rebuild_threshold`, default
-  500) drop and rebuild the HNSW index over the **whole** relation. The
+- **HNSW rebuild:** a run with at least `semantic.hnsw_rebuild_threshold` new
+  snippets (default 500) drops the HNSW index before its first write and builds it
+  once, over the **whole** relation, at the end. Until then queries compare with
+  every vector. After a kill the next command that writes the store builds a
+  missing index. The
   announce line uses total store size (existing + new), not batch-only undercount.
   The rebuild itself takes seconds, also for tens of thousands of snippets;
   most of the time of a first run goes to the embedding model.
@@ -187,7 +204,7 @@ and may share `state_dir` (see worktree layout / 0108).
 | **Prune** | Full and incremental `index --semantic` purge foreign keys from both relations. |
 | **Honesty** | Envelope `search --json` may include `semantic.filteredForeignCount` when foreign hits were filtered (omit when zero). Residual count is **envelope-only** — not present on `--json-lines`. |
 
-**After upgrade or moving the repo to a new absolute path:** old absolute keys look empty / filtered until you run `ledgerful index --semantic --full` to purge leftovers and rewrite relative keys. Do not interpret residual empty results as “no matches” without checking that the index was rebuilt under the new root.
+**After upgrade or moving the repo to a new absolute path:** old absolute keys look empty / filtered until you run `ledgerful index --semantic` to purge leftovers and write relative keys. Do not interpret residual empty results as “no matches” without checking that the index was rebuilt under the new root.
 
 **Do not share `LEDGERFUL_STATE_DIR` across unrelated repos.** Relative keys can collide (`src/main.rs` from repo A vs B). Linked worktrees of the **same** tree are fine; multi-root semantic federation is not productized on the default path.
 

@@ -143,7 +143,7 @@ pub(crate) fn execute_ask_with_providers(
                             crate::commands::ask::gather::format_ask_meta_line(
                                 evidence,
                                 gather_ms,
-                                crate::commands::ask::gather::ask_provider_token(entry.backend),
+                                crate::commands::ask::gather::ask_provider_token(response.provider),
                                 crate::local_model::client::is_length_stop(
                                     response.stop_reason.as_deref()
                                 ),

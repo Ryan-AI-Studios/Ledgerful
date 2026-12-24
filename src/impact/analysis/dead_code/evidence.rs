@@ -35,16 +35,9 @@ impl<'a> ConfidenceScorer<'a> {
             return Ok(None);
         }
 
-        if let Some(ref cache) = self.precomputed_reachable_symbols {
-            if cache.contains(&symbol_id) {
-                return Ok(Some(0.0));
-            }
-            return self.unreachable_or_unknown_call(symbol, symbol_id, file_path);
-        }
-
-        let reachable = match self.cozo {
-            Some(cozo) => self.reachability_via_cozo(symbol, cozo),
-            None => self.reachability_via_sqlite(symbol, file_path),
+        let reachable = match self.precomputed_reachable_symbols {
+            Some(ref cache) => Ok(cache.contains(&symbol_id)),
+            None => self.is_reachable(symbol_id),
         };
 
         match reachable {
@@ -366,105 +359,16 @@ impl<'a> ConfidenceScorer<'a> {
         Ok(names)
     }
 
-    fn reachability_via_cozo(&self, symbol: &Symbol, cozo: &CozoStorage) -> Result<bool> {
-        use crate::platform::urn::build_urn;
-        use crate::state::graph_kinds::NodeKind;
-
-        let entrypoints = self.get_entrypoint_qualified_names()?;
-        if entrypoints.is_empty() {
-            return Ok(false);
+    /// The SQLite edges, as `dead-code` reads them. The Cozo graph is not
+    /// asked: it is rebuilt less often and would call live code dead.
+    fn is_reachable(&self, symbol_id: i64) -> Result<bool> {
+        if let Some(ids) = self.loaded_reachable.borrow().as_ref() {
+            return Ok(ids.contains(&symbol_id));
         }
-
-        let qualified = match &symbol.qualified_name {
-            Some(q) => q.clone(),
-            None => symbol.name.clone(),
-        };
-
-        let target_urn = build_urn(NodeKind::Symbol, &qualified);
-        let entry_values: Vec<serde_json::Value> = entrypoints
-            .iter()
-            .map(|e| serde_json::json!([build_urn(NodeKind::Symbol, e)]))
-            .collect();
-        let entry_list_json = serde_json::Value::Array(entry_values);
-
-        let mut params = std::collections::BTreeMap::new();
-        params.insert(
-            "entry_list".to_string(),
-            cozo::DataValue::from(entry_list_json),
-        );
-        params.insert(
-            "target_node".to_string(),
-            cozo::DataValue::Str(target_urn.into()),
-        );
-
-        let script = "
-            entry[id] <- $entry_list
-            reachable[node] := entry[e], *edge{source: e, target: node}
-            reachable[node] := reachable[mid], *edge{source: mid, target: node}
-            ?[count(node)] := reachable[node], node = $target_node
-        ";
-
-        let res = cozo.run_script_with_params(script, params, cozo::ScriptMutability::Immutable)?;
-        let count = res
-            .rows
-            .first()
-            .and_then(|r| r.first())
-            .and_then(|v| match v {
-                cozo::DataValue::Num(cozo::Num::Int(n)) => Some(*n),
-                _ => None,
-            })
-            .unwrap_or(0);
-
-        Ok(count > 0)
-    }
-
-    fn reachability_via_sqlite(&self, symbol: &Symbol, _file_path: &Path) -> Result<bool> {
-        let conn = self.storage.get_connection();
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT id FROM project_symbols WHERE entrypoint_kind IN ('ENTRYPOINT', 'HANDLER', 'PUBLIC_API')"
-            )
-            .into_diagnostic()?;
-        let entrypoint_ids: HashSet<i64> = stmt
-            .query_map([], |row| row.get::<_, i64>(0))
-            .into_diagnostic()?
-            .collect::<Result<Vec<_>, _>>()
-            .into_diagnostic()?
-            .into_iter()
-            .collect();
-        drop(stmt);
-
-        if entrypoint_ids.is_empty() {
-            return Ok(false);
-        }
-
-        let adj = self.load_callees()?;
-
-        let mut visited: HashSet<i64> = HashSet::new();
-        let mut queue: Vec<i64> = entrypoint_ids.iter().copied().collect();
-        for &id in &queue {
-            visited.insert(id);
-        }
-
-        let mut idx = 0;
-        while idx < queue.len() {
-            let current = queue[idx];
-            idx += 1;
-            if let Some(neighbors) = adj.get(&current) {
-                for &neighbor in neighbors {
-                    if visited.insert(neighbor) {
-                        queue.push(neighbor);
-                    }
-                }
-            }
-        }
-
-        let symbol_id = self.find_symbol_id(symbol, _file_path)?;
-        match symbol_id {
-            Some(id) => Ok(visited.contains(&id)),
-            None => Ok(false),
-        }
+        let loaded = self.precompute_reachability()?;
+        let hit = loaded.contains(&symbol_id);
+        *self.loaded_reachable.borrow_mut() = Some(loaded);
+        Ok(hit)
     }
 
     pub(super) fn precompute_reachability(&self) -> Result<HashSet<i64>> {
@@ -506,23 +410,6 @@ impl<'a> ConfidenceScorer<'a> {
         }
 
         Ok(visited)
-    }
-
-    pub(super) fn get_entrypoint_qualified_names(&self) -> Result<Vec<String>> {
-        let conn = self.storage.get_connection();
-        let mut stmt = conn
-            .prepare(
-                "SELECT qualified_name FROM project_symbols WHERE entrypoint_kind IN ('ENTRYPOINT', 'HANDLER', 'PUBLIC_API')"
-            )
-            .into_diagnostic()?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .into_diagnostic()?;
-        let mut names = Vec::new();
-        for row in rows {
-            names.push(row.into_diagnostic()?);
-        }
-        Ok(names)
     }
 
     pub(super) fn find_symbol_id(&self, symbol: &Symbol, file_path: &Path) -> Result<Option<i64>> {

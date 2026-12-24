@@ -172,9 +172,9 @@ fn ledger_graph_rich_returns_populated_graph() {
     // node columns: id, label, category, risk_score, metadata
     cozo.run_script(&format!(
         "?[id, label, category, risk_score, metadata] <- [ \
-            ['urn:ledgerful:symbol:crate::api::dummy_fn', 'dummy_fn', 'symbol', 0.0, '{{}}'], \
-            ['urn:ledgerful:symbol:crate::api::caller_fn', 'caller_fn', 'symbol', 0.0, '{{}}'], \
-            ['urn:ledgerful:symbol:crate::api::neighbor_fn', 'neighbor_fn', 'symbol', 0.0, '{{}}'], \
+            ['urn:ledgerful:symbol:src/api.rs::crate::api::dummy_fn', 'dummy_fn', 'symbol', 0.0, '{{}}'], \
+            ['urn:ledgerful:symbol:src/api.rs::crate::api::caller_fn', 'caller_fn', 'symbol', 0.0, '{{}}'], \
+            ['urn:ledgerful:symbol:src/api.rs::crate::api::neighbor_fn', 'neighbor_fn', 'symbol', 0.0, '{{}}'], \
             ['urn:ledgerful:file:src/api.rs', 'src/api.rs', 'file', 0.0, '{{}}'], \
             ['urn:ledgerful:ledger_transaction:historical_tx_1', 'historical_tx_1', 'ledger_transaction', 0.0, '{{}}'], \
             ['urn:ledgerful:adr:adr_1', 'adr_1', 'adr', 0.0, '{{}}'], \
@@ -187,10 +187,10 @@ fn ledger_graph_rich_returns_populated_graph() {
     // edge columns: source, target, relation, confidence, provenance_id
     cozo.run_script(&format!(
         "?[source, target, relation, confidence, provenance_id] <- [ \
-            ['urn:ledgerful:symbol:crate::api::dummy_fn', 'urn:ledgerful:symbol:crate::api::caller_fn', 'calls', 1.0, ''], \
-            ['urn:ledgerful:symbol:crate::api::caller_fn', 'urn:ledgerful:symbol:crate::api::neighbor_fn', 'calls', 1.0, ''], \
-            ['urn:ledgerful:ledger_transaction:historical_tx_1', 'urn:ledgerful:symbol:crate::api::caller_fn', 'affects', 1.0, ''], \
-            ['urn:ledgerful:symbol:crate::api::caller_fn', 'urn:ledgerful:adr:adr_1', 'governs', 1.0, ''], \
+            ['urn:ledgerful:symbol:src/api.rs::crate::api::dummy_fn', 'urn:ledgerful:symbol:src/api.rs::crate::api::caller_fn', 'calls', 1.0, ''], \
+            ['urn:ledgerful:symbol:src/api.rs::crate::api::caller_fn', 'urn:ledgerful:symbol:src/api.rs::crate::api::neighbor_fn', 'calls', 1.0, ''], \
+            ['urn:ledgerful:ledger_transaction:historical_tx_1', 'urn:ledgerful:symbol:src/api.rs::crate::api::caller_fn', 'affects', 1.0, ''], \
+            ['urn:ledgerful:symbol:src/api.rs::crate::api::caller_fn', 'urn:ledgerful:adr:adr_1', 'governs', 1.0, ''], \
             ['urn:ledgerful:ledger_transaction:{}', 'urn:ledgerful:file:src/kg_file.rs', 'affects', 1.0, ''] \
          ] :put edge",
          tx_id
@@ -723,7 +723,7 @@ fn graph_json_completeness_when_depth_capped() {
     cozo.run_script(
         "?[id, label, category, risk_score, metadata] <- [ \
             ['urn:ledgerful:file:src/api.rs', 'src/api.rs', 'file', 0.0, '{}'], \
-            ['urn:ledgerful:symbol:crate::api::dummy_fn', 'dummy_fn', 'symbol', 0.0, '{}'], \
+            ['urn:ledgerful:symbol:src/api.rs::crate::api::dummy_fn', 'dummy_fn', 'symbol', 0.0, '{}'], \
             ['urn:ledgerful:symbol:crate::chain::hop1', 'hop1', 'symbol', 0.0, '{}'], \
             ['urn:ledgerful:symbol:crate::chain::hop2', 'hop2', 'symbol', 0.0, '{}'], \
             ['urn:ledgerful:symbol:crate::chain::hop3', 'hop3', 'symbol', 0.0, '{}'] \
@@ -732,7 +732,7 @@ fn graph_json_completeness_when_depth_capped() {
     .unwrap();
     cozo.run_script(
         "?[source, target, relation, confidence, provenance_id] <- [ \
-            ['urn:ledgerful:symbol:crate::api::dummy_fn', 'urn:ledgerful:symbol:crate::chain::hop1', 'calls', 1.0, ''], \
+            ['urn:ledgerful:symbol:src/api.rs::crate::api::dummy_fn', 'urn:ledgerful:symbol:crate::chain::hop1', 'calls', 1.0, ''], \
             ['urn:ledgerful:symbol:crate::chain::hop1', 'urn:ledgerful:symbol:crate::chain::hop2', 'calls', 1.0, ''], \
             ['urn:ledgerful:symbol:crate::chain::hop2', 'urn:ledgerful:symbol:crate::chain::hop3', 'calls', 1.0, ''] \
          ] :put edge",

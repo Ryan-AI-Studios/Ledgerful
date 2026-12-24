@@ -19,9 +19,7 @@ impl EnrichmentProvider for DeadCodeProvider {
 
         debug!("Enriching impact packet with dead code findings...");
 
-        let cozo = context.storage.cozo();
         let scorer = ConfidenceScorer::new(
-            cozo,
             context.storage,
             &context.config.dead_code,
             &context.project_root,

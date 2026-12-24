@@ -159,6 +159,16 @@ pub fn execute_viz(
         .cozo()
         .ok_or_else(|| miette::miette!("CozoDB not initialized. Run 'index' first."))?;
 
+    if let Some(notice) = cozo.graph_refresh_notice() {
+        eprintln!("{notice}");
+    }
+    let entity = match entity {
+        Some(name) => {
+            Some(crate::commands::graph_export::resolve_entity(cozo, &name)?.unwrap_or(name))
+        }
+        None => None,
+    };
+
     let fetch_limit = limit.saturating_add(1);
     let nodes_script = if let Some(ref root_entity) = entity {
         let root = crate::commands::ask::escape_cozo_string(root_entity);

@@ -76,7 +76,7 @@ fn java_index_user_and_store_fixture() {
         let nodes = cozo
             .run_script("?[id, label] := *node{id, label}")
             .expect("query nodes");
-        let create_urn = "urn:ledgerful:symbol:com.example.User.create";
+        let create_urn = "urn:ledgerful:symbol:src/User.java::com.example.User.create";
         let hit = nodes.rows.iter().any(|row| {
             matches!(
                 (row.first(), row.get(1)),

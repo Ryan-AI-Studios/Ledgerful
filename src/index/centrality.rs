@@ -131,22 +131,33 @@ impl<'a> CentralityComputer<'a> {
 
         // 4. Load id and qualified_name from project_symbols to map SQLite symbol_id to URN representation
         let mut sym_stmt = conn
-            .prepare("SELECT id, qualified_name FROM project_symbols")
+            .prepare(
+                "SELECT ps.id, pf.file_path, ps.qualified_name FROM project_symbols ps \
+                 JOIN project_files pf ON ps.file_id = pf.id",
+            )
             .into_diagnostic()?;
-        let sym_rows: Vec<(i64, String)> = sym_stmt
+        let sym_rows: Vec<(i64, String, String)> = sym_stmt
             .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
             .into_diagnostic()?
             .collect::<Result<Vec<_>, _>>()
             .into_diagnostic()?;
         drop(sym_stmt);
 
-        let mut urn_to_symbol_id = HashMap::new();
-        for (id, qname) in &sym_rows {
-            let urn =
-                crate::platform::urn::build_urn(crate::state::graph_kinds::NodeKind::Symbol, qname);
-            urn_to_symbol_id.insert(urn, *id);
+        // Symbols of one name in one file (a type and its `impl`) share a node.
+        let mut urn_to_symbol_ids: HashMap<String, Vec<i64>> = HashMap::new();
+        for (id, path, qname) in &sym_rows {
+            let urn = crate::platform::urn::symbol_urn(
+                crate::state::graph_kinds::NodeKind::Symbol,
+                path,
+                qname,
+            );
+            urn_to_symbol_ids.entry(urn).or_default().push(*id);
         }
 
         // 5. Run PageRank algorithm query on CozoDB if present
@@ -165,7 +176,11 @@ impl<'a> CentralityComputer<'a> {
                         cozo::Num::Float(f) => *f,
                         cozo::Num::Int(i) => *i as f64,
                     };
-                    if let Some(&sym_id) = urn_to_symbol_id.get(node_urn.as_str()) {
+                    for &sym_id in urn_to_symbol_ids
+                        .get(node_urn.as_str())
+                        .into_iter()
+                        .flatten()
+                    {
                         pagerank_scores.insert(sym_id, rank_score);
                     }
                 }
@@ -650,6 +665,51 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
+    fn pagerank__one_name_in_two_files__ranks_both() {
+        let storage = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        let cozo = storage.cozo().unwrap();
+
+        let mut ids = Vec::new();
+        for path in ["src/a.rs", "src/b.rs"] {
+            let file_id = insert_file(conn, path);
+            let main = insert_symbol(conn, file_id, "main", "ENTRYPOINT");
+            let load = insert_symbol(conn, file_id, "load", "INTERNAL");
+            insert_edge(conn, main, load, file_id, file_id);
+            let urn = |name: &str| {
+                crate::platform::urn::symbol_urn(
+                    crate::state::graph_kinds::NodeKind::Symbol,
+                    path,
+                    name,
+                )
+            };
+            cozo.put_edge_batch(&[crate::state::storage_cozo::GraphEdge {
+                source: urn("crate::main"),
+                target: urn("crate::load"),
+                relation: crate::state::graph_kinds::EdgeKind::Calls,
+                confidence: 1.0,
+                provenance_id: "tx_1".to_string(),
+            }])
+            .unwrap();
+            ids.push(load);
+        }
+
+        CentralityComputer::new(&storage).compute().unwrap();
+
+        for id in ids {
+            let rank: f64 = conn
+                .query_row(
+                    "SELECT betweenness FROM symbol_centrality WHERE symbol_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(rank > 0.0, "symbol {id}");
+        }
+    }
+
+    #[test]
     fn test_depth_cap() {
         let storage = in_memory_storage();
         let conn = storage.get_connection();
@@ -731,16 +791,19 @@ mod tests {
         insert_edge(conn, a_id, b_id, file_id, file_id);
 
         // Map symbols to URNs
-        let ep_urn = crate::platform::urn::build_urn(
+        let ep_urn = crate::platform::urn::symbol_urn(
             crate::state::graph_kinds::NodeKind::Symbol,
+            "src/lib.rs",
             "crate::main",
         );
-        let a_urn = crate::platform::urn::build_urn(
+        let a_urn = crate::platform::urn::symbol_urn(
             crate::state::graph_kinds::NodeKind::Symbol,
+            "src/lib.rs",
             "crate::a",
         );
-        let b_urn = crate::platform::urn::build_urn(
+        let b_urn = crate::platform::urn::symbol_urn(
             crate::state::graph_kinds::NodeKind::Symbol,
+            "src/lib.rs",
             "crate::b",
         );
 
