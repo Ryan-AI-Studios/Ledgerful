@@ -265,11 +265,15 @@ pub(crate) fn find(
             let Some(target) = targets.get(index) else {
                 continue;
             };
-            // A function that its file still has from elsewhere still works.
+            // A function that its file still has from elsewhere still works,
+            // for the callers that can see it there.
             if !target.method
-                && target
-                    .family
-                    .is_some_and(|f| current.still_has(&target.new_path, f, &target.name))
+                && target.family.is_some_and(|family| {
+                    let private = [&target.path, &target.new_path]
+                        .iter()
+                        .any(|file| sees_private(family, &call.file, file));
+                    current.still_has(&target.new_path, family, &target.name, private)
+                })
             {
                 continue;
             }
@@ -408,6 +412,10 @@ struct CurrentSources<'a> {
     changes: Vec<&'a ChangedFile>,
     /// By the path of the caller; `None` when the file cannot tell.
     read: HashMap<String, Option<(&'a ChangedFile, String)>>,
+    /// By path: the code without comments and strings.
+    code: HashMap<String, Option<String>>,
+    /// What [`Self::still_has`] found, by path, name and visibility.
+    has: HashMap<(String, String, bool), bool>,
 }
 
 impl<'a> CurrentSources<'a> {
@@ -419,6 +427,8 @@ impl<'a> CurrentSources<'a> {
             repo: head.and_then(|_| crate::git::repo::open_repo(project_root).ok()),
             changes: primary_changes(&packet.changes),
             read: HashMap::new(),
+            code: HashMap::new(),
+            has: HashMap::new(),
         }
     }
 
@@ -451,19 +461,27 @@ impl<'a> CurrentSources<'a> {
     }
 
     /// Whether the changed file at `path` still has `name` from somewhere.
-    fn still_has(&mut self, path: &str, family: Family, name: &str) -> bool {
-        if !self.read.contains_key(path) {
-            let source = self.source(path);
-            self.read.insert(path.to_string(), source);
+    /// `private` as in [`has_name`].
+    fn still_has(&mut self, path: &str, family: Family, name: &str, private: bool) -> bool {
+        let key = (path.to_string(), name.to_string(), private);
+        if let Some(&found) = self.has.get(&key) {
+            return found;
         }
-        let Some(Some((change, text))) = self.read.get(path) else {
-            return false;
-        };
-        let Some(facts) = languages::syntax_facts(&change.path, text) else {
-            return false;
-        };
-        let code = blank_out(&blank_out(text, &facts.comments), &facts.strings);
-        has_name(family, &code.replace('\0', " "), name)
+        if !self.code.contains_key(path) {
+            let code = self.source(path).and_then(|(change, text)| {
+                let facts = languages::syntax_facts(&change.path, &text)?;
+                let code = blank_out(&blank_out(&text, &facts.comments), &facts.strings);
+                Some(code.replace('\0', " "))
+            });
+            self.code.insert(path.to_string(), code);
+        }
+        let found = self
+            .code
+            .get(path)
+            .and_then(Option::as_deref)
+            .is_some_and(|code| has_name(family, code, name, private));
+        self.has.insert(key, found);
+        found
     }
 
     /// The changed file at `path`, or renamed from it, when what is on disk is
@@ -646,19 +664,58 @@ fn method_chain(call: &Call) -> Vec<String> {
     }
 }
 
+/// Whether the file `caller` sees names of `file` that are not exported.
+fn sees_private(family: Family, caller: &str, file: &str) -> bool {
+    match family {
+        Family::Rust => {
+            let (folder, own) = file.rsplit_once('/').unwrap_or(("", file));
+            // Where the submodules of the file are.
+            let below = match own {
+                "mod.rs" | "lib.rs" | "main.rs" if folder.is_empty() => String::new(),
+                "mod.rs" | "lib.rs" | "main.rs" => format!("{folder}/"),
+                _ => format!("{}/", file.trim_end_matches(".rs")),
+            };
+            caller == file || caller.starts_with(&below)
+        }
+        Family::Python => true,
+        Family::Script | Family::Go | Family::C | Family::Java => caller == file,
+    }
+}
+
+/// Every whole word `word` of `code`, as the text in front of it and the text
+/// that follows. With `top`, only those outside all braces.
+fn words<'t>(code: &'t str, word: &str, top: Option<&[bool]>) -> Vec<(&'t str, &'t str)> {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    code.match_indices(word)
+        .filter(|(at, _)| top.is_none_or(|top| top.get(*at) == Some(&true)))
+        .map(|(at, _)| (&code[..at], &code[at + word.len()..]))
+        .filter(|(front, rest)| {
+            !front.chars().next_back().is_some_and(part) && !rest.chars().next().is_some_and(part)
+        })
+        .map(|(front, rest)| (front.trim_end(), rest.trim_start()))
+        .collect()
+}
+
+/// Whether Rust code in front of an item says `pub` or `pub(..)`.
+fn is_pub(front: &str) -> bool {
+    let front = match front.strip_suffix(')') {
+        Some(scoped) => scoped.rfind('(').map_or("", |at| scoped[..at].trim_end()),
+        None => front,
+    };
+    front
+        .strip_suffix("pub")
+        .is_some_and(|rest| !rest.ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
 /// Whether a file with this code, without comments and strings, still has
 /// `name` from somewhere: a star that passes names on, an import of it or a
-/// value.
-fn has_name(family: Family, code: &str, name: &str) -> bool {
+/// value. Without `private`, only what other files can see counts (Python has
+/// no such difference).
+fn has_name(family: Family, code: &str, name: &str, private: bool) -> bool {
     let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    // What follows each whole word `word`.
-    let after = |text: &str, word: &'static str| -> Vec<String> {
-        text.match_indices(word)
-            .filter(|(at, _)| !text[..*at].chars().next_back().is_some_and(part))
-            .map(|(at, _)| &text[at + word.len()..])
-            .filter(|rest| !rest.chars().next().is_some_and(part))
-            .map(|rest| rest.trim_start().to_string())
-            .collect()
+    let starts = |text: &str| {
+        text.strip_prefix(name)
+            .is_some_and(|tail| !tail.starts_with(part))
     };
     // Whether a list of imports gives the name, as `a::name` or `x as name`.
     let gives = |list: &str| {
@@ -668,37 +725,38 @@ fn has_name(family: Family, code: &str, name: &str) -> bool {
                 .is_some_and(|last| last.rsplit("::").next() == Some(name))
         })
     };
-    let declares = |words: &[&'static str]| {
-        words.iter().any(|&word| {
-            after(code, word).iter().any(|rest| {
-                rest.strip_prefix(name)
-                    .is_some_and(|tail| !tail.starts_with(part))
-            })
+    // By byte: whether it is outside all braces.
+    let mut depth = 0i32;
+    let top: Vec<bool> = code
+        .bytes()
+        .map(|byte| {
+            depth += i32::from(byte == b'{') - i32::from(byte == b'}');
+            depth <= 0
         })
-    };
+        .collect();
+    let top = Some(top.as_slice());
     match family {
         Family::Rust => {
-            declares(&["const", "static", "struct"])
-                || code.split(';').any(|statement| {
-                    let star = after(statement, "pub").iter().any(|rest| {
-                        let rest = match rest.strip_prefix('(') {
-                            Some(scope) => scope.split_once(')').map_or("", |(_, tail)| tail),
-                            None => rest,
-                        };
-                        rest.trim_start()
-                            .strip_prefix("use")
-                            .is_some_and(|path| !path.starts_with(part) && path.contains('*'))
-                    });
-                    star || after(statement, "use").iter().any(|path| gives(path))
-                })
+            ["const", "static", "struct"].iter().any(|word| {
+                words(code, word, top)
+                    .iter()
+                    .any(|&(front, rest)| (private || is_pub(front)) && starts(rest))
+            }) || words(code, "use", top).iter().any(|&(front, rest)| {
+                let path = rest.split(';').next().unwrap_or_default();
+                let public = is_pub(front);
+                // A private `use ..::*` does not count.
+                (public && path.contains('*')) || ((private || public) && gives(path))
+            })
         }
         Family::Script => {
-            declares(&["const", "let", "var", "class"])
-                || ["import", "export"].into_iter().any(|word| {
-                    after(code, word).iter().any(|rest| {
-                        let rest = rest
-                            .strip_prefix("type ")
-                            .map_or(rest.as_str(), str::trim_start);
+            ["const", "let", "var", "class"].iter().any(|word| {
+                words(code, word, top)
+                    .iter()
+                    .any(|&(front, rest)| (private || front.ends_with("export")) && starts(rest))
+            }) || ["import", "export"].iter().any(|&word| {
+                (private || word == "export")
+                    && words(code, word, top).iter().any(|&(_, rest)| {
+                        let rest = rest.strip_prefix("type ").map_or(rest, str::trim_start);
                         if let Some(star) = rest.strip_prefix('*') {
                             // `* as ns` gives out the namespace only.
                             return word == "export" && !star.trim_start().starts_with("as");
@@ -708,20 +766,22 @@ fn has_name(family: Family, code: &str, name: &str) -> bool {
                             .find(|c: char| !(part(c) || c.is_whitespace() || c == ','))
                             .unwrap_or(rest.len());
                         let (head, tail) = rest.split_at(end);
-                        let mut words = head.split_whitespace();
+                        let mut names = head.split_whitespace();
                         let default = word == "import"
-                            && words.next().map(|w| w.trim_end_matches(',')) == Some(name)
-                            && (head.contains(',') || words.next() == Some("from"));
+                            && names.next().map(|n| n.trim_end_matches(',')) == Some(name)
+                            && (head.contains(',') || names.next() == Some("from"));
+                        // The braces of a class or an interface are no list.
                         default
-                            || tail
-                                .strip_prefix('{')
-                                .and_then(|list| list.split_once('}'))
-                                .is_some_and(|(list, _)| gives(list))
+                            || (word == "import" || head.trim().is_empty())
+                                && tail
+                                    .strip_prefix('{')
+                                    .and_then(|list| list.split_once('}'))
+                                    .is_some_and(|(list, _)| gives(list))
                     })
-                })
+            })
         }
         Family::Python => {
-            after(code, "import").iter().any(|rest| {
+            words(code, "import", None).iter().any(|&(_, rest)| {
                 let list = match rest.strip_prefix('(') {
                     Some(list) => list.split(')').next(),
                     None => rest.lines().next(),
@@ -735,11 +795,9 @@ fn has_name(family: Family, code: &str, name: &str) -> bool {
                         .is_some_and(|value| !value.starts_with('='))
                 });
                 assigned
-                    || line.strip_prefix("class ").is_some_and(|rest| {
-                        rest.trim_start()
-                            .strip_prefix(name)
-                            .is_some_and(|tail| !tail.starts_with(part))
-                    })
+                    || line
+                        .strip_prefix("class ")
+                        .is_some_and(|rest| starts(rest.trim_start()))
             })
         }
         Family::Go | Family::C | Family::Java => false,
@@ -810,19 +868,7 @@ impl Finder<'_> {
     /// The free functions `name` that one of `files` lost.
     fn in_files(&self, family: Family, name: &str, files: &[i64]) -> Vec<usize> {
         self.left(family, name, |t| {
-            !t.method && t.files.iter().any(|id| files.contains(id)) && !self.still_imports(t)
-        })
-    }
-
-    /// The file imports the name now, so a call through it still works.
-    fn still_imports(&self, target: &Target) -> bool {
-        target.files.iter().any(|id| {
-            self.bindings
-                .get(id)
-                .and_then(|b| b.get(&target.name))
-                .is_some_and(|b| {
-                    matches!(b.binding_kind.as_str(), "use" | "import" | "from_import")
-                })
+            !t.method && t.files.iter().any(|id| files.contains(id))
         })
     }
 
@@ -1250,12 +1296,62 @@ mod tests {
         ];
         for (family, with, without) in cases {
             for code in with {
-                assert!(has_name(family, code, "f"), "{code}");
+                assert!(has_name(family, code, "f", true), "{code}");
             }
             for code in without {
-                assert!(!has_name(family, code, "f"), "{code}");
+                assert!(!has_name(family, code, "f", true), "{code}");
             }
         }
+    }
+
+    #[test]
+    fn other_files_see_only_what_is_exported() {
+        for (family, code) in [
+            (Family::Rust, "pub use b::f;"),
+            (Family::Rust, "pub(in crate::a) use b::{g, f};"),
+            (Family::Rust, "pub const f: u8 = 0;"),
+            (Family::Script, "export const f = g"),
+            (Family::Script, "export { g as f }"),
+            (Family::Script, "export * from"),
+            (Family::Python, "from b import f"),
+        ] {
+            assert!(has_name(family, code, "f", false), "{code}");
+        }
+        for (family, code) in [
+            (Family::Rust, "use b::f;"),
+            (Family::Rust, "const f: u8 = 0;"),
+            (Family::Script, "import { f } from"),
+            (Family::Script, "const f = g"),
+            (Family::Script, "export default class f {}"),
+            (Family::Script, "export class C { g, f }"),
+        ] {
+            assert!(!has_name(family, code, "f", false), "{code}");
+        }
+    }
+
+    #[test]
+    fn what_is_inside_braces_hides_nobody() {
+        for (family, code) in [
+            (Family::Rust, "mod tests {\n    use b::f;\n}"),
+            (
+                Family::Rust,
+                "fn g() {\n    use b::f;\n    const f: u8 = 0;\n}",
+            ),
+            (Family::Script, "function g() {\n  const f = 1\n}"),
+        ] {
+            assert!(!has_name(family, code, "f", true), "{code}");
+        }
+    }
+
+    #[test]
+    fn private_names_are_seen_in_the_file_and_its_submodules() {
+        let rust = |caller, file| sees_private(Family::Rust, caller, file);
+        assert!(rust("src/a.rs", "src/a.rs"));
+        assert!(rust("src/a/child.rs", "src/a.rs"));
+        assert!(rust("src/a/child.rs", "src/a/mod.rs"));
+        assert!(rust("src/user.rs", "src/lib.rs"));
+        assert!(!rust("src/user.rs", "src/a.rs"));
+        assert!(!sees_private(Family::Script, "web/b.ts", "web/a.ts"));
     }
 
     #[test]

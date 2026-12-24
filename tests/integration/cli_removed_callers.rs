@@ -407,3 +407,64 @@ fn a_function_that_its_file_now_imports_has_no_broken_callers__slow() {
     let packet = json(root, &["scan", "--impact", "--json"]);
     assert_eq!(removed_calls(&packet), ["go -> lost"], "{packet}");
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn a_private_import_of_a_moved_function_hides_no_outside_caller__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n");
+    write(root, "Cargo.toml", MANIFEST);
+    write(root, "src/lib.rs", "pub mod a;\npub mod user;\n");
+    let calls = "pub fn inside() {\n    helper();\n}\n";
+    write(
+        root,
+        "src/a.rs",
+        &format!("pub mod child;\n\npub fn helper() {{}}\n\n{calls}"),
+    );
+    write(
+        root,
+        "src/a/child.rs",
+        "pub fn below() {\n    super::helper();\n}\n",
+    );
+    write(
+        root,
+        "src/user.rs",
+        "pub fn run() {\n    crate::a::helper();\n}\n",
+    );
+    git_add_and_commit(root, "first");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+
+    write(
+        root,
+        "src/lib.rs",
+        "pub mod a;\npub mod b;\npub mod user;\n",
+    );
+    write(
+        root,
+        "src/a.rs",
+        &format!("pub mod child;\n\nuse crate::b::helper;\n\n{calls}"),
+    );
+    write(root, "src/b.rs", "pub fn helper() {}\n");
+    git_cmd(root, &["add", "-A", "--", "src"]);
+
+    // The old index, then the new one.
+    for update in [false, true] {
+        if update {
+            ledgerful(root, &["index", "--incremental"]);
+        }
+        let packet = json(root, &["scan", "--impact", "--json"]);
+        let listed = packet["blastRadius"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["fromSymbol"] == "run" && edge["toSymbol"] == "helper");
+        assert!(listed, "{update}: {packet}");
+        for call in removed_calls(&packet) {
+            assert_eq!(call, "run -> helper", "{update}: {packet}");
+        }
+    }
+}

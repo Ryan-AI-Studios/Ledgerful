@@ -407,11 +407,14 @@ A caller in a changed file is left out when it is gone or its text no longer
 has the name (or its import alias) and, for a method call written with its
 type, the type. A name that only a comment still has keeps it listed. The
 calls of a function (not a method) are left out when its file, as it is now,
-still has the name from somewhere: it imports it (a private Rust `use` counts
-too), declares a value or type of that name, or passes on names of another
+still has the name from somewhere the caller can see: it imports it, declares
+a value or type of that name at its top level, or passes on names of another
 file (`pub use ..::*`, `export .. from`, a Python star import; a star is not
-checked for the name). A bound Rust method call is left out when its chain
-starts at an outside crate other than the standard library.
+checked for the name). In Rust a private `use`, `const`, `static` or `struct`
+counts only for callers in that file and its submodules, and others need
+`pub`. In TypeScript and JavaScript another file needs an `export`. A bound
+Rust method call is left out when its chain starts at an outside crate other
+than the standard library.
 
 When several removed methods have one name, such as a trait method and its
 implementations, a call that only the name tells counts for one of them. With
