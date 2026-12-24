@@ -474,6 +474,7 @@ impl<'a> SemanticDiscovery<'a> {
             skip_hnsw,
             semantic_config.hnsw_rebuild_threshold(),
         )?;
+        vector_store.refresh_older_indexes()?;
         let this = Self {
             embedder,
             vector_store,
