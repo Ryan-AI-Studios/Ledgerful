@@ -68,7 +68,7 @@ $version = $env:RELEASE_TAG.Substring(1)
 # No token is passed here: this is the public consumer path, with discovery disabled.
 Remove-Item Env:GH_TOKEN, Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
 $installerVersion = cargo-binstall binstall -V
-if ($LASTEXITCODE -ne 0 -or $installerVersion -cne '1.29.0') { throw "Unexpected cargo-binstall version: $installerVersion" }
+if ($LASTEXITCODE -ne 0 -or $installerVersion -cne '1.30.0') { throw "Unexpected cargo-binstall version: $installerVersion" }
 cargo binstall --git 'https://github.com/Ryan-AI-Studios/Ledgerful' --rev $env:RELEASE_SHA --version "=$version" --targets $env:TARGET --disable-strategies 'quick-install,compile' --disable-telemetry --no-discover-github-token --no-confirm --install-path $install ledgerful
 if ($LASTEXITCODE -ne 0) { throw 'cargo binstall failed' }
 $installed = Join-Path $install $binary
