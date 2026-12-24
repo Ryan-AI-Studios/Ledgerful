@@ -162,7 +162,7 @@ mod tests {
     fn only_a_model_that_did_not_answer_switches() {
         for error in [
             NO_MODEL_CONFIGURED,
-            "Local model server at http://127.0.0.1:1 is unreachable. Start llama-server, OpenRouter, or Gemini.",
+            "Local model server at http://127.0.0.1:1 is unreachable. Start the server there, or change its address: ledgerful config models --answers local --url \"<address>\"",
             "Local model server not reachable at http://127.0.0.1:1 \u{2014} refused",
             "Local model server timed out after 5s",
             "Local model server returned 500: boom",

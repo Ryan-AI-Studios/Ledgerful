@@ -467,7 +467,12 @@ model = "my-model"
   key. An older Ledgerful refuses a file with a backup and turns both sides off.
 
 Order for a model value: command line, environment, machine file, project
-config. A new project config names no server.
+config. A new project config names no server. `ledgerful doctor` names the
+model lines that an earlier `init` wrote into a project config.
+
+The machine file is refused when it is inside the repository you are working in.
+In a home directory under Git this counts for every folder in it that is no
+repository of its own; `LEDGERFUL_CONFIG_HOME` moves the config directory.
 
 Without the file, a local model that does not answer, fails or is refused stops
 the request: nothing is sent to a cloud provider. When a cloud provider is

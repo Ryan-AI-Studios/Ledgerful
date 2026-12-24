@@ -445,6 +445,11 @@ configuration after a config-load failure; rerun `ledgerful doctor --json`.
 When the project config is malformed, `legacy-config` reports
 `Failed to load project config in the Ledgerful state directory (read|parse|validation|other)`.
 
+`model-template-lines` (0757) is **info / optional**. The project config holds
+a model address equal to the one that an earlier `ledgerful init` wrote, so it
+does not count as a choice. The message names the keys. A line written by hand
+with the same value reads the same.
+
 Doctor uses positional codes for its existing timing warnings. A successful
 total count above 10,000 emits `timings-0` and names
 `ledgerful timings --prune --older-than 90d`. A successful count of 10,000 or

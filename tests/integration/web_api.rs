@@ -1353,6 +1353,90 @@ async fn test_knowledge_graph_returns_json__slow() {
 
 #[tokio::test]
 #[allow(non_snake_case)]
+async fn test_knowledge_graph_focus_finds_changed_file__slow() {
+    use ledgerful::state::graph_kinds::{EdgeKind, NodeKind};
+    use ledgerful::state::storage::StorageManager;
+    use ledgerful::state::storage_cozo::{GraphEdge, GraphNode};
+
+    let guard = temp_layout();
+    let layout = guard.layout();
+    let root = layout.root.as_std_path();
+    crate::common::setup_git_repo(root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/zz_changed.rs"), "fn before() {}\n").unwrap();
+    crate::common::git_add_and_commit(root, "initial");
+    std::fs::write(root.join("src/zz_changed.rs"), "fn changed() {}\n").unwrap();
+
+    layout.ensure_state_dir().unwrap();
+    let db_path = layout.state_subdir().join("ledger.db");
+    let storage = StorageManager::init(db_path.as_std_path()).unwrap();
+    let changed = "urn:ledgerful:file:src/zz_changed.rs";
+    let neighbour = "urn:ledgerful:config_key:neighbour";
+    let risky = "urn:ledgerful:file:src/risky.rs";
+    let nodes = [
+        (changed, NodeKind::File, 0.0),
+        (neighbour, NodeKind::ConfigKey, 0.0),
+        (risky, NodeKind::File, 0.9),
+    ]
+    .map(|(id, category, risk_score)| GraphNode {
+        id: id.to_string(),
+        label: id.to_string(),
+        category,
+        risk_score,
+        metadata: None,
+    });
+    let cozo = storage.cozo().expect("CozoDB available");
+    cozo.insert_nodes(&nodes).unwrap();
+    cozo.insert_edges(&[GraphEdge {
+        source: neighbour.to_string(),
+        target: changed.to_string(),
+        relation: EdgeKind::DependsOn,
+        confidence: 1.0,
+        provenance_id: "seed".to_string(),
+    }])
+    .unwrap();
+    drop(storage);
+
+    let (url, token, handle) = spawn_server(layout.clone()).await;
+
+    let (focused, capped, unfocused) = tokio::task::spawn_blocking(move || {
+        let get = |query: &str| -> serde_json::Value {
+            let body = authed_get(&url, &token, &format!("/api/knowledge-graph?{query}"))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap();
+            serde_json::from_str(&body).unwrap()
+        };
+        (
+            get("limit=10&focus=changed"),
+            get("limit=1&focus=changed"),
+            get("limit=1"),
+        )
+    })
+    .await
+    .unwrap();
+
+    let ids = |json: &serde_json::Value| -> Vec<String> {
+        json["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .map(|n| n["id"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&focused), [neighbour, changed], "{focused}");
+    assert_eq!(focused["edges"].as_array().map(Vec::len), Some(1));
+    assert_eq!(focused["truncated"].as_bool(), Some(false));
+    assert_eq!(ids(&capped), [changed], "{capped}");
+    assert_eq!(capped["truncated"].as_bool(), Some(true));
+    assert_eq!(ids(&unfocused), [risky], "{unfocused}");
+    assert_eq!(unfocused["truncated"].as_bool(), Some(true));
+    handle.abort();
+}
+
+#[tokio::test]
+#[allow(non_snake_case)]
 async fn test_problem_detail_on_forbidden__slow() {
     let guard = temp_layout();
     let (url, _token, handle) = spawn_server(guard.layout()).await;
