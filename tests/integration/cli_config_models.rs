@@ -380,7 +380,24 @@ fn doctor_names_a_server_without_a_model_name() {
         assert!(!line.contains("Not configured"), "{text}: {shown}");
     }
 
-    // With a Gemini key `ask` does not use that server, so nothing contacts it.
+    // With a provider list `ask` uses the local server before any cloud entry.
+    std::fs::write(
+        &config,
+        "[local_model]\nbase_url = \"http://127.0.0.1:9\"\n\n[[ask.providers.priority]]\nbackend = \"gemini\"\n",
+    )
+    .expect("write config");
+    let out = ledgerful(&fx)
+        .arg("doctor")
+        .env("GEMINI_API_KEY", "test-key-not-real")
+        .output()
+        .expect("spawn doctor");
+    let shown = combined(&out);
+    assert!(
+        !shown.contains("Completion Model:    Not configured"),
+        "{shown}"
+    );
+
+    // With only a Gemini key `ask` does not use that server.
     let probe = ConnProbe::start();
     std::fs::write(
         &config,
