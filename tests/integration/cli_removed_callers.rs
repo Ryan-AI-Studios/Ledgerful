@@ -167,6 +167,7 @@ fn callers_of_removed_functions_with_an_old_and_a_new_index__slow() {
     // call bound, so there it is an ordinary caller of the new function.
     let mut newer = EXPECTED.to_vec();
     newer.push("trip -> travels");
+    newer.sort_unstable();
     check_scan(root, &newer);
 }
 
