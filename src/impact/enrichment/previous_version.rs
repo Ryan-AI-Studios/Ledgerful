@@ -6,7 +6,7 @@ use crate::impact::packet::{
     AnalysisStatus, ChangedFile, FileBasis, ImpactPacket, PreviousContent, SymbolChange,
     SymbolComparison, primary_changes, symbol_id, symbol_match_key,
 };
-use crate::index::languages::{self, rust::symbols::cfg_attr_is_exact_test};
+use crate::index::languages;
 use crate::index::resolve::{Family, file_family};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::{decode_bytes_with_encoding, read_to_string_with_encoding};
@@ -246,6 +246,7 @@ struct Version<'a> {
     /// [`Version::outside`], so no code is left out of both.
     spans: Vec<Option<Range<usize>>>,
     strings: &'a [Range<usize>],
+    tests: &'a [Range<usize>],
     python: bool,
 }
 
@@ -273,6 +274,7 @@ impl<'a> Version<'a> {
             symbols,
             spans,
             strings: &facts.strings,
+            tests: &facts.tests,
             python,
         }
     }
@@ -306,24 +308,15 @@ impl<'a> Version<'a> {
         lines
     }
 
-    /// The lines of the file, in order, without its `#[cfg(test)]` items.
+    /// The lines of the file, in order and as written, without what has a
+    /// `#[cfg(test)]`.
     fn production(&self) -> Vec<String> {
-        let tests = self
-            .symbols
-            .iter()
-            .zip(&self.spans)
-            .filter(|(sym, _)| {
-                sym.metadata
-                    .get("cfg")
-                    .is_some_and(|cfg| cfg_attr_is_exact_test(cfg))
-            })
-            .filter_map(|(_, span)| span.as_ref());
-        self.lines_around(tests.collect(), true)
+        self.lines_around(self.tests.iter().collect(), true)
     }
 
-    /// The lines that none of `spans` holds. A line of only `;` or `,` counts
-    /// with `terminators`; without them it can be what a symbol left behind.
-    fn lines_around(&self, mut spans: Vec<&Range<usize>>, terminators: bool) -> Vec<String> {
+    /// The lines that none of `spans` holds. With `exact`, indentation counts, and
+    /// so does a line of only `;` or `,`, which can be what a symbol left behind.
+    fn lines_around(&self, mut spans: Vec<&Range<usize>>, exact: bool) -> Vec<String> {
         spans.sort_by_key(|span| span.start);
 
         let mut gaps = Vec::new();
@@ -343,14 +336,14 @@ impl<'a> Version<'a> {
                     return Some(line);
                 }
                 // Indentation is code in Python.
-                let line = if self.python {
+                let line = if exact || self.python {
                     line
                 } else {
                     line.trim_start().to_string()
                 };
                 let code = !line
                     .chars()
-                    .all(|c| c.is_whitespace() || (!terminators && (c == ';' || c == ',')));
+                    .all(|c| c.is_whitespace() || (!exact && (c == ';' || c == ',')));
                 code.then_some(line)
             })
             .collect()
@@ -702,6 +695,45 @@ mod tests {
         let any = base.replace("cfg(test)", "cfg(any(test, unix))");
         assert!(!reasons(&any).is_empty());
         assert!(!reasons(&body.replace("4\n}", "4\n")).is_empty());
+    }
+
+    #[test]
+    fn test_only_imports_constants_and_statements_are_no_risk() {
+        let base = format!(
+            "#[cfg(test)]\nuse std::path::Path;\n{BASE}\n#[cfg(test)]\nstatic SEEN: u32 = 1;\n\npub fn delta() {{\n    #[cfg(test)]\n    alpha();\n    beta();\n}}\n"
+        );
+        let reasons = |content: &str| {
+            let dir = repo_with(&base);
+            fs::write(dir.path().join("lib.rs"), content).unwrap();
+            score(&loaded(dir.path(), "lib.rs", "Modified", None)).reasons
+        };
+        for (from, to) in [
+            ("path::Path;", "path::PathBuf;"),
+            ("#[cfg(test)]\nuse std::path::Path;\n", ""),
+            ("SEEN: u32 = 1", "SEEN: u32 = 2"),
+            ("    #[cfg(test)]\n    alpha();\n", ""),
+        ] {
+            let edited = base.replace(from, to);
+            assert_ne!(edited, base);
+            assert_eq!(reasons(&edited), Vec::<String>::new(), "{from}");
+        }
+
+        // The attribute itself decides what is production code.
+        assert_eq!(
+            reasons(&base.replace("    #[cfg(test)]\n    alpha", "    alpha")),
+            vec!["Public symbol modified: delta"]
+        );
+        assert_eq!(
+            reasons(&base.replace("#[cfg(test)]\nstatic", "static")),
+            vec!["Code outside known symbols changed: lib.rs"]
+        );
+        assert_eq!(
+            reasons(&base.replace(
+                "cfg(test)]\nstatic SEEN: u32 = 1",
+                "cfg(unix)]\nstatic SEEN: u32 = 1"
+            )),
+            vec!["Code outside known symbols changed: lib.rs"]
+        );
     }
 
     #[test]

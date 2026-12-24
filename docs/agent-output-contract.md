@@ -2203,8 +2203,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   no reason of its own was edited, added or removed and the file has public
   symbols. A test file without public symbols gets neither. New files get either one
   only when no symbol reason names them.
-- When the code of a file outside its exact `#[cfg(test)]` items is the same as
-  before, in the same order, the file gives none of these reasons and no
+- When the code of a file outside all that has an exact `#[cfg(test)]` (modules,
+  functions, imports, constants, statements) is the same as before, in the same
+  order, the file gives none of these reasons and no
   `Signature changed`. `#[cfg(any(test, ..))]` is not such an item.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was
   edited, added or removed, or could not be compared, and not when only the

@@ -46,6 +46,9 @@ pub(crate) struct SyntaxFacts {
     /// Where the text in front of a node begins (attributes, decorators and
     /// wrapping nodes such as `export`), keyed by the node's byte range.
     pub fronts: std::collections::HashMap<(usize, usize), usize>,
+    /// Byte ranges of all that has an exact `#[cfg(test)]` of its own, from its
+    /// first attribute on.
+    pub tests: Vec<std::ops::Range<usize>>,
 }
 
 /// `None` for a language that is not supported or cannot be parsed at all.
@@ -69,12 +72,14 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
         comments: Vec::new(),
         strings: Vec::new(),
         fronts: std::collections::HashMap::new(),
+        tests: Vec::new(),
     };
     let mut stack = vec![(tree.root_node(), tree.root_node().start_byte())];
     while let Some((node, front)) = stack.pop() {
         let mut cursor = node.walk();
         // Start of the run of attributes or decorators before the next node.
         let mut attributes = None;
+        let mut only_tests = false;
         // Only leading parts of `node` came before the current child.
         let mut leading = true;
         for child in node.children(&mut cursor) {
@@ -94,10 +99,17 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
                 "attribute_item" | "attribute_declaration" | "decorator"
             ) {
                 attributes.get_or_insert(start);
+                only_tests |= kind == "attribute_item"
+                    && content
+                        .get(start..end)
+                        .is_some_and(rust::symbols::cfg_attr_is_exact_test);
                 stack.push((child, start));
                 continue;
             }
             let mut child_front = attributes.take().unwrap_or(start);
+            if std::mem::take(&mut only_tests) {
+                facts.tests.push(child_front..end);
+            }
             if leading && wraps_declaration(node.kind()) {
                 child_front = child_front.min(front);
             }
