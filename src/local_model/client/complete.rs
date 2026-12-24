@@ -179,7 +179,7 @@ pub(crate) fn allow_cloud_hint(
     Some(format!(
         "{}. The local model server at {} failed, and only a person can allow the cloud.\n\
          Allow it for this computer: ledgerful config models --answers cloud --provider {provider}\n\
-         Allow it as a backup on this computer: ledgerful config models --answers local --url <address> --backup cloud --backup-provider {provider}\n\
+         Allow it as a backup on this computer: ledgerful config models --answers local --url \"<address>\" --backup cloud --backup-provider {provider}\n\
          Allow it for one question: ledgerful ask --backend {backend} \"<question>\"",
         fallback_error::CLOUD_NOT_USED,
         egress::shown_origin(url)

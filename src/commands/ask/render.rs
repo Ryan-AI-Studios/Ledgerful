@@ -154,6 +154,11 @@ pub(crate) fn execute_ask_with_providers(
                         );
                     }
                     Err(e) => {
+                        if let Some(missing) =
+                            crate::local_model::client::named_cloud_without_key(&provider_config)
+                        {
+                            return Err(miette::miette!("{missing}"));
+                        }
                         let err_str =
                             crate::commands::ask::sanitize_error_for_logging(&e.to_string());
                         // M6: compact single-line for next-provider / degrade templates
@@ -233,7 +238,12 @@ pub(crate) fn execute_ask_with_providers(
         "All providers exhausted. Degrading to context-only output."
             .if_supports_color(Stream::Stderr, |s| s.yellow())
     );
-    render_retrieved_context(relevant_chunks);
+    let cause = if crate::local_model::client::chosen_cloud().is_some() {
+        DegradeCause::CloudUnavailable
+    } else {
+        DegradeCause::LocalUnavailable
+    };
+    render_retrieved_context_for(relevant_chunks, cause);
     Ok(())
 }
 

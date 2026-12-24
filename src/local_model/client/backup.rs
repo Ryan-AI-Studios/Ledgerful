@@ -98,6 +98,13 @@ fn no_answer_reason(error: &str) -> Option<String> {
     if starts("First byte timeout") || starts("Hard timeout") {
         return Some("it timed out".to_string());
     }
+    // The connection broke off, or something other than a model replied.
+    if starts("Failed to parse completion response")
+        || starts("Failed to parse Ollama native response")
+        || starts("Failed to parse Gemini response")
+    {
+        return Some("its reply broke off or was not readable".to_string());
+    }
     if starts("Gemini API quota exhausted (429)") {
         return status_reason(429);
     }
@@ -163,6 +170,9 @@ mod tests {
             "Ollama Cloud fallback rate limited. Wait a moment or check your quota/credits.",
             "First byte timeout: model did not begin responding within 15s",
             "Hard timeout: request did not complete within 5s",
+            "Failed to parse completion response: eof",
+            "Failed to parse Ollama native response: timed out reading response",
+            "Failed to parse Gemini response: eof",
             "Gemini API error 403: denied",
             "Gemini API error 400: API key not valid. Please pass a valid API key.",
             "Gemini HTTP error: refused",
@@ -175,7 +185,6 @@ mod tests {
             "Local model server returned 404: no such model",
             "Local model server returned empty content (reasoning only: 3 chars)",
             "Local model server redirect refused",
-            "Failed to parse completion response: eof",
             "No completion choices returned",
             "cloud_policy_forbidden: the key is sent only to its own origin",
             "Gemini API error 400: bad request",

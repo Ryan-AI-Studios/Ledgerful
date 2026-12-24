@@ -445,8 +445,9 @@ model = "my-model"
 ```
 
 - The backup is asked only when the default did not answer: it is not reachable,
-  timed out, replied HTTP 408, 409, 429 or 5xx, has a missing or refused key, or
-  has no credit (401, 402, 403). An answer, however poor, any other 4xx reply and
+  timed out, broke off its reply or sent one that is not readable, replied HTTP
+  408, 409, 429 or 5xx, has a missing or refused key, or has no credit (401, 402,
+  403). An answer, however poor, any other 4xx reply and
   an address refused by the origin rules do not switch.
 - A line on stderr names the reason and the backup before it is asked, and the
   `ask` trailer names the model that answered.

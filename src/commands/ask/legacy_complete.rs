@@ -193,16 +193,19 @@ pub(crate) fn execute_legacy_complete(inputs: LegacyCompleteInputs<'_>) -> Resul
 
             // Show progress indicator before LLM call with backend selection
             eprintln!("Using local/cloud model...");
+            // With a chosen cloud provider the local model is not asked (0747).
+            let chosen = crate::local_model::client::chosen_cloud();
             // B4: wait honesty when Local effective budget is large enough
             // that cold load may consume most of it.
-            if matches!(timeout_kind, AskTimeoutKind::Local) && effective_timeout >= 60 {
+            if chosen.is_none()
+                && matches!(timeout_kind, AskTimeoutKind::Local)
+                && effective_timeout >= 60
+            {
                 eprintln!(
                     "Waiting for local model (up to {effective_timeout}s; cold load may use most of this)…"
                 );
             }
             eprintln!("Contacting LLM...");
-            // With a chosen cloud provider the local model is not asked (0747).
-            let chosen = crate::local_model::client::chosen_cloud();
 
             match crate::local_model::client::complete_with_hard_deadline(
                 &config.local_model,

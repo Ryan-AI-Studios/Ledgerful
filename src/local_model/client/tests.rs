@@ -3265,6 +3265,52 @@ fn both_failing_names_both_reasons_the_default_first() {
     }
 }
 
+/// A default that uses up its time leaves the backup its own; a reply that is
+/// not readable is no answer.
+#[test]
+#[serial_test::serial(env)]
+fn a_slow_or_unreadable_default_leaves_the_backup_its_time() {
+    let _iso = isolate_cloud_env();
+    for slow in [true, false] {
+        let local = MockServer::start();
+        let local_requests = local.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/v1/chat/completions");
+            if slow {
+                then.status(200)
+                    .delay(std::time::Duration::from_secs(4))
+                    .body("{}");
+            } else {
+                then.status(200).body("{\"choices\": [");
+            }
+        });
+        let cloud = MockServer::start();
+        let cloud_requests = cloud.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/v1/chat/completions");
+            then.status(200)
+                .delay(std::time::Duration::from_millis(1200))
+                .header("Content-Type", "application/json")
+                .json_body(serde_json::json!({
+                    "choices": [{ "message": { "content": "from the cloud" } }]
+                }));
+        });
+        let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+        let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+        let _machine = Machine::set(local_then_cloud());
+        let answer = complete_with_hard_deadline(
+            &test_config(&local.base_url()),
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(2),
+        )
+        .map(|answer| answer.text);
+        assert_eq!(answer.as_deref(), Ok("from the cloud"), "slow: {slow}");
+        assert_eq!(local_requests.calls(), 1, "slow: {slow}");
+        assert_eq!(cloud_requests.calls(), 1, "slow: {slow}");
+    }
+}
+
 #[test]
 #[serial_test::serial(env)]
 fn a_cloud_default_without_a_key_asks_the_local_backup() {
