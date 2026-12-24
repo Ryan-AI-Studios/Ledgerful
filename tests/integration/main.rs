@@ -194,6 +194,7 @@ mod track_z4_repro;
 mod track_z5_repro;
 mod track_z6_repro;
 mod watch_graph_sync;
+mod watch_keeps_callers;
 
 #[test]
 fn test_integration_harness_init() {

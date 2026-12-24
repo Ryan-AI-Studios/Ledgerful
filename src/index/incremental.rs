@@ -3,6 +3,7 @@ use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
 use crate::index::call_graph::{CallEdge, CallKind, CallerLookupRow, lookup_caller_id};
 use crate::index::derived_rows::{self, Built, FileRows};
+use crate::index::incoming_calls;
 use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
@@ -55,6 +56,13 @@ pub struct SyncDelta {
     pub edges_removed: usize,
 }
 
+/// What the SQLite half of a batch hands to the graph store.
+struct SqliteDelta {
+    affected: Vec<AffectedFileRecord>,
+    /// `(source, target)` of the calls that other files lost.
+    unlinked: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone)]
 struct AffectedFileRecord {
     file_path: String,
@@ -74,8 +82,8 @@ impl IncrementalSyncEngine {
             return Ok(SyncDelta::default());
         }
 
-        let affected = self.apply_sqlite_delta(&events)?;
-        let delta = self.apply_cozo_delta(&affected)?;
+        let stored = self.apply_sqlite_delta(&events)?;
+        let delta = self.apply_cozo_delta(&stored)?;
 
         // 0154: diagnostic only — product surface is watch `println!` (B3).
         // Keep debug so ambient RUST_LOG=info does not dual-emit with watch.
@@ -116,7 +124,7 @@ impl IncrementalSyncEngine {
         raw.replace('\\', "/")
     }
 
-    fn apply_sqlite_delta(&mut self, events: &[WatchEvent]) -> Result<Vec<AffectedFileRecord>> {
+    fn apply_sqlite_delta(&mut self, events: &[WatchEvent]) -> Result<SqliteDelta> {
         // Collect old qualified names before any mutations (immutable borrow)
         let mut old_names_by_path: HashMap<String, Vec<String>> = HashMap::new();
         {
@@ -287,6 +295,7 @@ impl IncrementalSyncEngine {
             .collect();
         let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         let before = derived_rows::before_delete(&tx, &path_refs)?;
+        let incoming = incoming_calls::let_go(&tx, &path_refs)?;
         let mut derived: Vec<(i64, String, &FileRows)> = Vec::new();
 
         let mut affected: Vec<AffectedFileRecord> = Vec::new();
@@ -389,6 +398,7 @@ impl IncrementalSyncEngine {
             .flat_map(|item| &item.project_symbols)
             .map(|ps| ps.symbol_name.as_str());
         derived_rows::restore(&tx, &before, built, names)?;
+        let unlinked = incoming_calls::relink(&tx, &incoming)?;
 
         // Phase 3: Build symbol resolution maps from the current DB state
         let symbol_maps = Self::build_symbol_maps(&tx, self.repo_path.as_std_path())?;
@@ -519,10 +529,11 @@ impl IncrementalSyncEngine {
         }
 
         tx.commit().into_diagnostic()?;
-        Ok(affected)
+        Ok(SqliteDelta { affected, unlinked })
     }
 
-    fn apply_cozo_delta(&self, affected: &[AffectedFileRecord]) -> Result<SyncDelta> {
+    fn apply_cozo_delta(&self, stored: &SqliteDelta) -> Result<SyncDelta> {
+        let affected = &stored.affected;
         let Some(cozo) = self.indexer.cozo() else {
             let files_processed = affected.len();
             return Ok(SyncDelta {
@@ -571,6 +582,8 @@ impl IncrementalSyncEngine {
         cozo.remove_nodes_by_id(&gone_tests)?;
         cozo.remove_edges_for_source(&gone_tests)?;
         cozo.remove_edges_for_target(&gone_symbols)?;
+        // The node can be kept while a call no longer means it.
+        cozo.remove_edges(&stored.unlinked, EdgeKind::Calls)?;
 
         // H2: Prune stale snippet embeddings for all affected file paths so the
         // vector store stays consistent after re-indexing.
