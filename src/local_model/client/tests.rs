@@ -1561,7 +1561,7 @@ fn openrouter_sanitize_redacts_api_key_shaped_strings() {
     }
 
     let config = LocalModelConfig {
-        base_url: "http://127.0.0.1:1".to_string(),
+        base_url: String::new(),
         generation_model: "test".to_string(),
         timeout_secs: 10,
         ..LocalModelConfig::default()

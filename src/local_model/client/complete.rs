@@ -115,23 +115,22 @@ pub(crate) fn named_cloud_without_key(config: &LocalModelConfig) -> Option<&'sta
     (!usable).then_some(missing)
 }
 
-/// Whether a person chose the cloud: this machine's answers are `cloud`, or the
-/// command line named a cloud `--backend` whose provider is configured. A key
-/// or a project file is not a choice (track 0747).
-fn cloud_chosen(config: &LocalModelConfig) -> bool {
-    if matches!(egress::machine_answers(), Some(AnswersMode::Cloud { .. })) {
-        return true;
+/// The cloud provider a person chose: this machine's answers are `cloud`, or
+/// the command line named one with `--backend`. A key or a project file is not
+/// a choice (track 0747).
+pub(crate) fn chosen_cloud() -> Option<Provider> {
+    if let Some(AnswersMode::Cloud { provider, .. }) = egress::machine_answers() {
+        return Some(provider);
     }
-    !CloudPolicy::from_env().is_forbidden()
-        && egress::explicit_cloud().is_some_and(|provider| {
-            resolve_cloud_arm_with(provider, config, &CredentialResolver::from_process())
-                .is_configured()
-        })
+    if CloudPolicy::from_env().is_forbidden() {
+        return None;
+    }
+    egress::explicit_cloud()
 }
 
 /// The local server this request goes to, empty when it goes to the cloud.
 fn local_url_to_ask(config: &LocalModelConfig) -> &str {
-    if cloud_chosen(config) {
+    if chosen_cloud().is_some() {
         ""
     } else {
         configured_local_url(config)
@@ -155,7 +154,10 @@ pub(crate) fn allow_cloud_hint(
     gemini_key_in_config: bool,
 ) -> Option<String> {
     let url = local_url_to_ask(config);
-    if url.is_empty() || CloudPolicy::from_env().is_forbidden() {
+    if url.is_empty()
+        || egress::explicit_cloud().is_some()
+        || CloudPolicy::from_env().is_forbidden()
+    {
         return None;
     }
     let resolver = CredentialResolver::from_process();
@@ -174,7 +176,7 @@ pub(crate) fn allow_cloud_hint(
     })
     .map(|(_, provider, backend)| (provider, backend))?;
     Some(format!(
-        "{} for the local model server at {}, which failed: only a person may choose the cloud.\n\
+        "{}. The local model server at {} failed, and only a person can allow the cloud.\n\
          Allow it for this computer: ledgerful config models --answers cloud --provider {provider}\n\
          Allow it for one question: ledgerful ask --backend {backend} \"<question>\"",
         fallback_error::CLOUD_NOT_USED,

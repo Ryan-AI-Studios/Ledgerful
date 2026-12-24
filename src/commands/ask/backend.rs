@@ -229,6 +229,13 @@ pub fn resolve_provider_entries(
         crate::local_model::egress::machine_answers(),
         Some(AnswersMode::Cloud { .. })
     );
+    // Without a key, `--backend gemini` means the local model (stated on stderr).
+    let explicit = explicit.filter(|backend| {
+        *backend != Backend::Gemini
+            || !has_local
+            || crate::config::model::credentials::gemini_api_key(config.gemini.api_key.as_deref())
+                .is_some()
+    });
     let names_cloud = explicit.is_some_and(|backend| backend != Backend::Local);
     if names_cloud || (has_local && !machine_cloud) {
         let named = match explicit {

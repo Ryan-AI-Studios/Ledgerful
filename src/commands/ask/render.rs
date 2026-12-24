@@ -458,6 +458,8 @@ pub(crate) enum DegradeCause {
     NoNetwork,
     /// This machine's answers are off (`machine.toml`).
     MachineOff,
+    /// The chosen cloud provider did not answer.
+    CloudUnavailable,
 }
 
 /// Context-only render with the header for `cause`, on stdout (so MCP
@@ -489,6 +491,9 @@ pub(crate) fn degrade_context_header_for(cause: DegradeCause) -> String {
         ),
         DegradeCause::MachineOff => {
             "Retrieved context (synthesis skipped: answers are off on this machine):".to_string()
+        }
+        DegradeCause::CloudUnavailable => {
+            "Retrieved context (synthesis skipped: the cloud provider did not answer):".to_string()
         }
     }
 }

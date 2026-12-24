@@ -19,7 +19,8 @@ pub use complete::{
     ping_completions, verified_loopback_target,
 };
 pub(crate) use complete::{
-    allow_cloud_hint, configured_local_url, named_cloud_without_key, ping_completions_detailed,
+    allow_cloud_hint, chosen_cloud, configured_local_url, named_cloud_without_key,
+    ping_completions_detailed,
 };
 pub(crate) use fallback_error::failure_text;
 pub use fallback_error::{
