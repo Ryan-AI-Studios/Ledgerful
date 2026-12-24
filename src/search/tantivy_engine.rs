@@ -984,7 +984,10 @@ fn tolerant_query_text(query: &str, is_field: impl Fn(&str) -> bool) -> String {
             Some((name, _)) if !is_field(name.trim_start_matches(['+', '-'])) => {
                 // `C:/dev/src/lib.rs`: a full path is not in the index, which
                 // holds relative ones, so each part is a word of its own.
-                for (i, part) in word.split([':', '/', '\\']).enumerate() {
+                // `src/lib.rs:42` keeps its path together.
+                let relative = name.contains(['/', '\\']);
+                let splits = |c: char| c == ':' || (!relative && matches!(c, '/' | '\\'));
+                for (i, part) in word.split(splits).enumerate() {
                     let part = if i == 0 {
                         part
                     } else {
@@ -1616,6 +1619,9 @@ mod tests {
                 "query: {query:?}"
             );
         }
+        // A path with a line number stays one phrase.
+        assert!(paths("src/zebra.rs:42").contains(&"src/zebra.rs".to_string()));
+        assert!(!paths("src/zebra.rs:42").contains(&"src/text.rs".to_string()));
         // `Type::method` alone finds the two together, not either half.
         index_doc(&engine, "src/call.rs", "fn main() { Stable::gallop(); }");
         index_doc(&engine, "src/half.rs", "fn gallop() {}");
