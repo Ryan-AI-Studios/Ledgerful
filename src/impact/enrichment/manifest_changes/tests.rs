@@ -1,0 +1,326 @@
+use super::*;
+use crate::config::model::Config;
+use crate::impact::analysis::manifests::ManifestImpactProvider;
+use crate::impact::analysis::{ImpactProvider, analyze_risk};
+use crate::impact::packet::{FileBasis, RiskImpact, RiskLevel, SymbolComparison};
+use crate::policy::rules::Rules;
+use std::fs;
+use std::path::PathBuf;
+use tempfile::tempdir;
+
+/// One changed file: `previous` is what it was, `current` what the disk holds.
+struct File<'a> {
+    path: &'a str,
+    status: &'a str,
+    previous: PreviousContent,
+    current: Option<&'a str>,
+}
+
+fn modified<'a>(path: &'a str, previous: &str, current: &'a str) -> File<'a> {
+    File {
+        path,
+        status: "Modified",
+        previous: PreviousContent::Text(previous.to_string()),
+        current: Some(current),
+    }
+}
+
+/// A packet with `files`, compared. The previous versions are given, so no Git
+/// repository is needed.
+fn packet_of(files: &[File], mode: &str) -> ImpactPacket {
+    let dir = tempdir().unwrap();
+    let mut packet = ImpactPacket {
+        analysis_mode: mode.to_string(),
+        ..ImpactPacket::default()
+    };
+    let mut basis = BTreeMap::new();
+    for file in files {
+        if let Some(current) = file.current {
+            let on_disk = dir.path().join(file.path);
+            fs::create_dir_all(on_disk.parent().unwrap()).unwrap();
+            fs::write(on_disk, current).unwrap();
+        }
+        packet.changes.push(ChangedFile {
+            path: PathBuf::from(file.path),
+            status: file.status.to_string(),
+            ..ChangedFile::default()
+        });
+        basis.insert(
+            PathBuf::from(file.path),
+            FileBasis {
+                previous: file.previous.clone(),
+                previous_symbols: None,
+                comparison: SymbolComparison::default(),
+            },
+        );
+    }
+    packet.change_basis.files = Some(basis);
+    load(dir.path(), &mut packet);
+    packet
+}
+
+fn score(files: &[File]) -> RiskImpact {
+    ManifestImpactProvider
+        .analyze(
+            &packet_of(files, "working_tree"),
+            &Rules::default(),
+            &Config::default(),
+        )
+        .unwrap()
+}
+
+fn cargo(previous: &str, current: &str) -> Vec<String> {
+    score(&[modified("Cargo.toml", previous, current)]).reasons
+}
+
+fn npm(previous: &str, current: &str) -> Vec<String> {
+    score(&[modified("package.json", previous, current)]).reasons
+}
+
+#[test]
+fn cargo_sections_targets_and_workspace_are_compared() {
+    let after = "[dependencies]\nserde = \"1\"\nlocal = { path = \"../local\" }\n\
+                 [dev-dependencies]\ntempfile = \"3\"\n\
+                 [build-dependencies]\ncc = { git = \"https://example.com/cc\" }\n\
+                 [target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\
+                 [workspace.dependencies]\nrand = \"0.9\"\n";
+    assert_eq!(
+        cargo("", after),
+        [
+            "Dependency added: libc 0.2",
+            "Dependency added: local path ../local",
+            "Dependency added: rand 0.9",
+            "Dependency added: serde 1",
+            "Build dependency added: cc git https://example.com/cc",
+            "Development dependency added: tempfile 3",
+        ]
+    );
+    assert_eq!(
+        cargo(
+            "[dependencies]\nserde = \"1\"\ngone = \"2\"\n",
+            "[dependencies]\nserde = { workspace = true }\n"
+        ),
+        [
+            "Dependency removed: gone",
+            "Dependency changed: serde 1 → workspace",
+        ]
+    );
+}
+
+#[test]
+fn cargo_settings_are_a_change() {
+    let base = "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n";
+    for edited in [
+        base.replace("\"derive\"", "\"derive\", \"rc\""),
+        base.replace("\"1\",", "\"1\", default-features = false,"),
+        base.replace("\"1\",", "\"1\", optional = true,"),
+        base.replace("\"1\",", "\"1\", package = \"other\","),
+        base.replace("\"1\",", "\"1\", registry = \"mine\","),
+    ] {
+        assert_eq!(
+            cargo(base, &edited),
+            ["Dependency settings changed: serde"],
+            "{edited}"
+        );
+    }
+    assert_eq!(score(&[modified("Cargo.toml", base, "")]).weight, 12);
+    let settings = base.replace("derive", "rc");
+    assert_eq!(score(&[modified("Cargo.toml", base, &settings)]).weight, 0);
+}
+
+#[test]
+fn npm_sections_are_normal_or_development() {
+    let after = r#"{"dependencies":{"a":"1"},"optionalDependencies":{"b":"2"},
+        "peerDependencies":{"c":"3"},"devDependencies":{"d":"4"}}"#;
+    assert_eq!(
+        npm("{}", after),
+        [
+            "Dependency added: a 1",
+            "Dependency added: b 2",
+            "Dependency added: c 3",
+            "Development dependency added: d 4",
+        ]
+    );
+    // A second section for a dependency that is already used is a setting.
+    assert_eq!(
+        npm(
+            r#"{"dependencies":{"a":"1"}}"#,
+            r#"{"dependencies":{"a":"1"},"peerDependencies":{"a":"1"}}"#
+        ),
+        ["Dependency settings changed: a"]
+    );
+}
+
+#[test]
+fn a_move_between_sections_is_one_change() {
+    assert_eq!(
+        cargo(
+            "[dev-dependencies]\nserde = \"1\"\n",
+            "[dependencies]\nserde = \"1\"\n"
+        ),
+        ["Dependency changed: serde: development → normal"]
+    );
+    assert_eq!(
+        npm(
+            r#"{"dependencies":{"a":"1"}}"#,
+            r#"{"devDependencies":{"a":"1"}}"#
+        ),
+        ["Dependency changed: a: normal → development"]
+    );
+    // An entry beside an unchanged one is named for its own section.
+    assert_eq!(
+        cargo(
+            "[dependencies]\ntokio = \"1\"\n",
+            "[dependencies]\ntokio = \"1\"\n[dev-dependencies]\ntokio = \"1\"\n"
+        ),
+        ["Development dependency added: tokio 1"]
+    );
+}
+
+#[test]
+fn order_comments_and_spelling_are_no_change() {
+    let before = "[dependencies]\na = \"1\"\nb = { version = \"2\", features = [\"x\", \"y\"] }\n";
+    let after = "# why\n[dependencies]\n\
+                 b = { features = [\"y\", \"x\"], version = \"2\", default-features = true, optional = false }\n\n\
+                 [dependencies.a]\nversion   =   \"1\"\nfeatures = []\n";
+    assert_eq!(cargo(before, after), Vec::<String>::new());
+    assert_eq!(
+        npm(
+            r#"{"dependencies":{"a":"1","b":"2"}}"#,
+            "{\n  \"dependencies\": { \"b\": \"2\", \"a\": \"1\" }\n}\n"
+        ),
+        Vec::<String>::new()
+    );
+
+    let mut packet = packet_of(&[modified("Cargo.toml", before, after)], "working_tree");
+    analyze_risk(&mut packet, &Rules::default(), &Config::default()).unwrap();
+    assert_eq!(packet.risk_reasons, ["Minimal changes detected"]);
+}
+
+#[test]
+fn nothing_is_claimed_without_both_versions() {
+    let added = "[dependencies]\nserde = \"1\"\n";
+    let unknown = File {
+        previous: PreviousContent::Unknown,
+        ..modified("Cargo.toml", "", added)
+    };
+    assert_eq!(score(&[unknown]).reasons, Vec::<String>::new());
+    assert_eq!(cargo("not toml [", added), Vec::<String>::new());
+    assert_eq!(cargo(added, "not toml ["), Vec::<String>::new());
+    assert_eq!(
+        npm("{", r#"{"dependencies":{"a":"1"}}"#),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_new_or_deleted_manifest_gets_one_reason() {
+    let new = File {
+        path: "crates/new/Cargo.toml",
+        status: "Added",
+        previous: PreviousContent::Absent,
+        current: Some("[dependencies]\nserde = \"1\"\n"),
+    };
+    let gone = File {
+        path: "web/package.json",
+        status: "Deleted",
+        previous: PreviousContent::Text(r#"{"dependencies":{"a":"1"}}"#.to_string()),
+        current: None,
+    };
+    let impact = score(&[new, gone]);
+    assert_eq!(
+        impact.reasons,
+        [
+            "New package manifest: crates/new/Cargo.toml",
+            "Package manifest deleted: web/package.json",
+        ]
+    );
+    assert_eq!(impact.weight, 0);
+}
+
+#[test]
+fn several_manifests_name_their_path() {
+    let impact = score(&[
+        modified("Cargo.toml", "", "[dependencies]\nserde = \"1\"\n"),
+        modified("web/package.json", "{}", "{}"),
+    ]);
+    assert_eq!(impact.reasons, ["Dependency added: serde 1 (Cargo.toml)"]);
+}
+
+#[test]
+fn weight_is_capped_and_development_has_none() {
+    let weight = |current: &str| score(&[modified("Cargo.toml", "", current)]).weight;
+    // 15, times 0.8 for a toml file.
+    assert_eq!(weight("[dependencies]\na = \"1\"\n"), 12);
+    assert_eq!(weight("[build-dependencies]\na = \"1\"\n"), 12);
+    assert_eq!(weight("[dev-dependencies]\na = \"1\"\n"), 0);
+    assert_eq!(
+        weight("[dependencies]\na = \"1\"\nb = \"1\"\nc = \"1\"\n"),
+        30
+    );
+
+    let mut packet = packet_of(
+        &[modified(
+            "Cargo.toml",
+            "",
+            "[dependencies]\nserde = \"1\"\n",
+        )],
+        "working_tree",
+    );
+    analyze_risk(&mut packet, &Rules::default(), &Config::default()).unwrap();
+    assert_eq!(packet.risk_level, RiskLevel::Low);
+    assert_eq!(packet.risk_reasons, ["Dependency added: serde 1"]);
+}
+
+#[test]
+fn ten_reasons_normal_ones_first() {
+    let mut after = "[dev-dependencies]\naaa = \"1\"\n[dependencies]\n".to_string();
+    for n in 10..21 {
+        after.push_str(&format!("d{n} = \"1\"\n"));
+    }
+    let reasons = cargo("", &after);
+    assert_eq!(reasons.len(), 11, "{reasons:?}");
+    assert_eq!(reasons[0], "Dependency added: d10 1");
+    assert_eq!(reasons[9], "Dependency added: d19 1");
+    assert_eq!(reasons[10], ".. and 2 more dependency changes");
+}
+
+#[test]
+fn url_credentials_are_not_shown() {
+    let git = "[dependencies]\na = { git = \"https://me:secret@example.com/a\" }\n";
+    assert_eq!(
+        cargo("", git),
+        ["Dependency added: a git https://example.com/a"]
+    );
+    // Only the credential differs: a change, with nothing of it shown.
+    assert_eq!(
+        cargo(git, &git.replace("secret", "other")),
+        ["Dependency settings changed: a"]
+    );
+    assert_eq!(
+        npm(
+            r#"{"dependencies":{"a":"git+https://token@example.com/a#v1"}}"#,
+            r#"{"dependencies":{"a":"git+https://token@example.com/a#v2"}}"#
+        ),
+        ["Dependency changed: a git+https://example.com/a#v1 → git+https://example.com/a#v2"]
+    );
+}
+
+#[test]
+fn lock_files_alone_give_nothing() {
+    assert_eq!(
+        score(&[
+            modified("Cargo.lock", "version = 3\n", "version = 4\n"),
+            modified("package-lock.json", "{}", r#"{"a":1}"#),
+        ])
+        .reasons,
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn prospective_runs_give_nothing() {
+    let file = modified("Cargo.toml", "", "[dependencies]\nserde = \"1\"\n");
+    let packet = packet_of(&[file], "prospective");
+    assert_eq!(packet.change_basis.manifests, Some(Vec::new()));
+}

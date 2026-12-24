@@ -22,6 +22,56 @@ pub struct ChangeBasis {
     /// The routes and data models that changed, keyed by `ChangedFile::path`.
     /// A file without an entry was not compared: all of them count.
     pub surfaces: Option<BTreeMap<PathBuf, SurfaceChanges>>,
+    /// Every changed `Cargo.toml` and `package.json`. `None` until compared.
+    pub manifests: Option<Vec<ManifestChange>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestChange {
+    pub path: PathBuf,
+    pub difference: ManifestDifference,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestDifference {
+    Added,
+    Deleted,
+    /// Empty when no declared dependency differs, or when that is not known.
+    Dependencies(Vec<DependencyChange>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DependencyChange {
+    pub name: String,
+    /// The section after the change, or before it for a removal.
+    pub kind: DependencyKind,
+    pub edit: DependencyEdit,
+}
+
+/// What a dependency is used for, the strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyKind {
+    Normal,
+    Build,
+    Development,
+}
+
+/// Requirements carry no URL credentials.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyEdit {
+    Added {
+        requirement: String,
+    },
+    Changed {
+        old: String,
+        new: String,
+    },
+    Removed,
+    /// Something differs that the shown requirement does not tell.
+    Settings,
+    Moved {
+        from: DependencyKind,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

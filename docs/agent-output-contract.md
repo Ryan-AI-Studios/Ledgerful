@@ -2252,6 +2252,36 @@ Signature deltas and runtime usage deltas compare with the same version.
 
 `schemaVersion` is unchanged; only values differ.
 
+### Changed dependencies (0769)
+
+For a changed `Cargo.toml` or `package.json`, `riskReasons` compare the declared
+dependencies with the previous version of the file.
+
+- One reason for each difference: `Dependency added: {name} {requirement}`,
+  `Dependency changed: {name} {old} → {new}` or `Dependency removed: {name}`.
+  `Dependency settings changed: {name}` means that features, `default-features`,
+  `optional`, `package`, the source or another setting differs while the shown
+  requirement does not. A dependency that moves between sections is one reason,
+  such as `Dependency changed: {name}: development → normal`.
+- The requirement is the version, or `git ..`, `path ..` or `workspace`, or `*`
+  when none is written. URL credentials are not shown.
+- An entry of `dev-dependencies` or `devDependencies` starts with
+  `Development dependency`, one of `build-dependencies` with `Build dependency`.
+  A new or removed name is one reason, named for its strongest section.
+- When several manifests changed, each of these reasons ends with ` ({path})`.
+- A new manifest gives only `New package manifest: {path}`, a deleted one only
+  `Package manifest deleted: {path}`.
+- At most 10 dependency reasons are listed, normal ones kept first, and then
+  `.. and {n} more dependency changes`. The packet sorts `riskReasons`, so their
+  order there is alphabetical.
+- Each normal or build dependency that is added, changed, removed or moved adds
+  15, at most 30 in total, after the path weight. Development dependencies,
+  settings and new or deleted manifests add none.
+- Nothing is claimed when the previous version is unknown or a side does not
+  parse, for lock files, or on prospective runs.
+
+`schemaVersion` is unchanged; only values differ.
+
 ### Changed routes and data models (0732)
 
 A route or data model of a changed file is a reason only when the change touches

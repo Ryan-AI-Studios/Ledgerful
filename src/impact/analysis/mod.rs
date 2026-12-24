@@ -7,6 +7,7 @@ pub mod dead_code;
 pub mod dependencies;
 pub mod environment;
 pub mod git;
+pub mod manifests;
 pub mod semantic;
 pub mod temporal;
 
@@ -29,6 +30,7 @@ impl Default for AnalysisRegistry {
         let mut registry = Self::new();
         registry.register(Box::new(git::GitImpactProvider));
         registry.register(Box::new(dependencies::DependencyImpactProvider));
+        registry.register(Box::new(manifests::ManifestImpactProvider));
         registry.register(Box::new(semantic::SemanticImpactProvider));
         registry.register(Box::new(temporal::TemporalImpactProvider));
         registry.register(Box::new(environment::EnvironmentImpactProvider));

@@ -1,0 +1,387 @@
+//! Which declared dependencies of each changed `Cargo.toml` and `package.json`
+//! differ from the previous version (0769).
+
+use crate::commands::config_verify::strip_url_userinfo;
+use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
+use crate::impact::packet::{
+    ChangedFile, DependencyChange, DependencyEdit, DependencyKind, ImpactPacket, ManifestChange,
+    ManifestDifference, PreviousContent, primary_changes,
+};
+use crate::util::fs::read_to_string_with_encoding;
+use miette::Result;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+#[cfg(test)]
+mod tests;
+
+pub struct ManifestChangeProvider;
+
+impl EnrichmentProvider for ManifestChangeProvider {
+    fn name(&self) -> &'static str {
+        "Manifest Change Enrichment Provider"
+    }
+
+    fn enrich(&self, context: &EnrichmentContext, packet: &mut ImpactPacket) -> Result<()> {
+        load(&context.project_root, packet);
+        Ok(())
+    }
+}
+
+/// Fill `packet.change_basis.manifests`. Does nothing when already filled.
+pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
+    if packet.change_basis.manifests.is_some() {
+        return;
+    }
+    // Prospective paths have no edit to compare.
+    let manifests = if packet.analysis_mode == "prospective" {
+        Vec::new()
+    } else {
+        previous_version::load(project_root, packet);
+        compare(project_root, packet)
+    };
+    packet.change_basis.manifests = Some(manifests);
+}
+
+fn compare(project_root: &Path, packet: &ImpactPacket) -> Vec<ManifestChange> {
+    let Some(files) = packet.change_basis.files.as_ref() else {
+        return Vec::new();
+    };
+    primary_changes(&packet.changes)
+        .into_iter()
+        .filter_map(|change| {
+            let basis = files.get(&change.path)?;
+            manifest_change(project_root, change, &basis.previous)
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Cargo,
+    Npm,
+}
+
+impl Format {
+    fn of(path: &Path) -> Option<Self> {
+        match path.file_name()?.to_str()? {
+            "Cargo.toml" => Some(Self::Cargo),
+            "package.json" => Some(Self::Npm),
+            _ => None,
+        }
+    }
+}
+
+/// `None` when the file is no manifest before or after the change.
+fn manifest_change(
+    project_root: &Path,
+    change: &ChangedFile,
+    previous: &PreviousContent,
+) -> Option<ManifestChange> {
+    let old_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
+    let was = Format::of(old_path);
+    let Some(format) = Format::of(&change.path) else {
+        // Renamed to something that is no manifest.
+        was?;
+        return Some(ManifestChange {
+            path: old_path.to_path_buf(),
+            difference: ManifestDifference::Deleted,
+        });
+    };
+    let difference = if change.status == "Deleted" {
+        ManifestDifference::Deleted
+    } else if was != Some(format) || *previous == PreviousContent::Absent {
+        ManifestDifference::Added
+    } else {
+        let found = match previous {
+            PreviousContent::Text(previous) => {
+                read_to_string_with_encoding(&project_root.join(&change.path))
+                    .ok()
+                    .and_then(|current| compare_texts(format, previous, &current))
+            }
+            PreviousContent::Absent | PreviousContent::Unknown => None,
+        };
+        ManifestDifference::Dependencies(found.unwrap_or_default())
+    };
+    Some(ManifestChange {
+        path: change.path.clone(),
+        difference,
+    })
+}
+
+/// `None` when a side does not parse.
+fn compare_texts(format: Format, previous: &str, current: &str) -> Option<Vec<DependencyChange>> {
+    let parse = match format {
+        Format::Cargo => cargo_declarations,
+        Format::Npm => npm_declarations,
+    };
+    Some(differences(&parse(previous)?, &parse(current)?))
+}
+
+/// One declaration of a dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Declaration {
+    kind: DependencyKind,
+    /// The table that holds it.
+    place: String,
+    /// What a reason shows, without credentials.
+    requirement: String,
+    /// All that is declared, as written but in one order. Never shown.
+    settings: BTreeMap<String, String>,
+}
+
+/// By dependency name.
+type Declarations = BTreeMap<String, Vec<Declaration>>;
+
+/// The place of `workspace.dependencies`: it declares, but uses nothing.
+const WORKSPACE: &str = "workspace";
+
+const CARGO_SECTIONS: [(&str, DependencyKind); 3] = [
+    ("dependencies", DependencyKind::Normal),
+    ("build-dependencies", DependencyKind::Build),
+    ("dev-dependencies", DependencyKind::Development),
+];
+
+const NPM_SECTIONS: [(&str, DependencyKind); 4] = [
+    ("dependencies", DependencyKind::Normal),
+    ("optionalDependencies", DependencyKind::Normal),
+    ("peerDependencies", DependencyKind::Normal),
+    ("devDependencies", DependencyKind::Development),
+];
+
+fn cargo_declarations(text: &str) -> Option<Declarations> {
+    let document = toml::from_str::<toml::Table>(text).ok()?;
+    let mut found = Declarations::new();
+    for (section, kind) in CARGO_SECTIONS {
+        add_cargo_table(&mut found, document.get(section), kind, section)?;
+    }
+    if let Some(targets) = document.get("target") {
+        for (target, tables) in targets.as_table()? {
+            let tables = tables.as_table()?;
+            for (section, kind) in CARGO_SECTIONS {
+                let place = format!("{target}.{section}");
+                add_cargo_table(&mut found, tables.get(section), kind, &place)?;
+            }
+        }
+    }
+    if let Some(workspace) = document.get("workspace") {
+        let table = workspace.as_table()?.get("dependencies");
+        add_cargo_table(&mut found, table, DependencyKind::Normal, WORKSPACE)?;
+    }
+    Some(found)
+}
+
+fn add_cargo_table(
+    found: &mut Declarations,
+    table: Option<&toml::Value>,
+    kind: DependencyKind,
+    place: &str,
+) -> Option<()> {
+    let Some(table) = table else {
+        return Some(());
+    };
+    for (name, value) in table.as_table()? {
+        let mut settings = BTreeMap::new();
+        let requirement = match value {
+            toml::Value::String(version) => {
+                settings.insert("version".to_string(), version.clone());
+                version.clone()
+            }
+            toml::Value::Table(detail) => {
+                settings.extend(
+                    detail
+                        .iter()
+                        .filter_map(|(key, value)| cargo_setting(key, value)),
+                );
+                cargo_requirement(detail)
+            }
+            _ => return None,
+        };
+        found.entry(name.clone()).or_default().push(Declaration {
+            kind,
+            place: place.to_string(),
+            requirement,
+            settings,
+        });
+    }
+    Some(())
+}
+
+/// `None` for a value that says what leaving the key out says.
+fn cargo_setting(key: &str, value: &toml::Value) -> Option<(String, String)> {
+    let key = if key == "default_features" {
+        "default-features"
+    } else {
+        key
+    };
+    let value = match value {
+        toml::Value::String(text) => text.clone(),
+        toml::Value::Boolean(true) if key == "default-features" => return None,
+        toml::Value::Boolean(false) if key == "optional" => return None,
+        toml::Value::Array(items) if items.is_empty() => return None,
+        // The order of features means nothing.
+        toml::Value::Array(items) => items
+            .iter()
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(","),
+        other => other.to_string(),
+    };
+    Some((key.to_string(), value))
+}
+
+fn cargo_requirement(detail: &toml::Table) -> String {
+    let text = |key: &str| detail.get(key).and_then(toml::Value::as_str);
+    if let Some(version) = text("version") {
+        version.to_string()
+    } else if let Some(url) = text("git") {
+        format!("git {}", strip_url_userinfo(url))
+    } else if let Some(path) = text("path") {
+        format!("path {path}")
+    } else if detail.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+        "workspace".to_string()
+    } else {
+        // Cargo takes any version then.
+        "*".to_string()
+    }
+}
+
+fn npm_declarations(text: &str) -> Option<Declarations> {
+    let document = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let document = document.as_object()?;
+    let mut found = Declarations::new();
+    for (section, kind) in NPM_SECTIONS {
+        let Some(table) = document.get(section) else {
+            continue;
+        };
+        for (name, value) in table.as_object()? {
+            let written = value.as_str()?;
+            found.entry(name.clone()).or_default().push(Declaration {
+                kind,
+                place: section.to_string(),
+                requirement: strip_url_userinfo(written),
+                settings: BTreeMap::from([("version".to_string(), written.to_string())]),
+            });
+        }
+    }
+    Some(found)
+}
+
+fn differences(previous: &Declarations, current: &Declarations) -> Vec<DependencyChange> {
+    let names: BTreeSet<&String> = previous.keys().chain(current.keys()).collect();
+    let mut changes = Vec::new();
+    for name in names {
+        let old = previous.get(name).map_or(&[][..], Vec::as_slice);
+        let new = current.get(name).map_or(&[][..], Vec::as_slice);
+        changes.extend(
+            edits(old, new)
+                .into_iter()
+                .map(|(kind, edit)| DependencyChange {
+                    name: name.clone(),
+                    kind,
+                    edit,
+                }),
+        );
+    }
+    changes
+}
+
+/// How the declarations of one dependency changed, each difference once.
+fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, DependencyEdit)> {
+    let mut found = BTreeSet::new();
+    // A dependency that is new or gone is one change, however often it is
+    // declared.
+    if old.is_empty() {
+        if let Some(first) = new.iter().min_by_key(|d| d.kind) {
+            let requirement = first.requirement.clone();
+            found.insert((first.kind, DependencyEdit::Added { requirement }));
+        }
+        return found;
+    }
+    if new.is_empty() {
+        if let Some(first) = old.iter().min_by_key(|d| d.kind) {
+            found.insert((first.kind, DependencyEdit::Removed));
+        }
+        return found;
+    }
+
+    let mut before = old.to_vec();
+    let mut after = new.to_vec();
+    // What is the same on both sides is no change.
+    pair(&mut before, &mut after, |a, b| a == b);
+    let mut pairs = pair(&mut before, &mut after, |a, b| {
+        a.kind == b.kind && a.place == b.place
+    });
+    pairs.extend(pair(&mut before, &mut after, |a, b| a.kind == b.kind));
+    // What is left on both sides moved between sections.
+    pairs.extend(pair(&mut before, &mut after, |_, _| true));
+
+    for (was, is) in pairs {
+        let edit = if was.kind != is.kind {
+            DependencyEdit::Moved { from: was.kind }
+        } else if was.requirement != is.requirement {
+            DependencyEdit::Changed {
+                old: was.requirement,
+                new: is.requirement,
+            }
+        } else {
+            DependencyEdit::Settings
+        };
+        found.insert((is.kind, edit));
+    }
+    // One more or one fewer table for a use that was there is a setting.
+    for gone in before {
+        let edit = if used(new, &gone) {
+            DependencyEdit::Settings
+        } else {
+            DependencyEdit::Removed
+        };
+        found.insert((gone.kind, edit));
+    }
+    for added in after {
+        let edit = if used(old, &added) {
+            DependencyEdit::Settings
+        } else {
+            DependencyEdit::Added {
+                requirement: added.requirement.clone(),
+            }
+        };
+        found.insert((added.kind, edit));
+    }
+
+    // Another reason of the same section already says that it changed.
+    let told: Vec<DependencyKind> = found
+        .iter()
+        .filter(|(_, edit)| *edit != DependencyEdit::Settings)
+        .map(|(kind, _)| *kind)
+        .collect();
+    found.retain(|(kind, edit)| *edit != DependencyEdit::Settings || !told.contains(kind));
+    found
+}
+
+/// Take the pairs that `alike` accepts out of both sides.
+fn pair(
+    before: &mut Vec<Declaration>,
+    after: &mut Vec<Declaration>,
+    alike: impl Fn(&Declaration, &Declaration) -> bool,
+) -> Vec<(Declaration, Declaration)> {
+    let mut pairs = Vec::new();
+    before.retain(|old| {
+        let at = after.iter().position(|new| alike(old, new));
+        if let Some(at) = at {
+            pairs.push((old.clone(), after.remove(at)));
+        }
+        at.is_none()
+    });
+    pairs
+}
+
+/// Whether `side` already uses the dependency the way `declaration` does.
+fn used(side: &[Declaration], declaration: &Declaration) -> bool {
+    side.iter().any(|other| {
+        other.kind == declaration.kind
+            && (declaration.place == WORKSPACE || other.place != WORKSPACE)
+    })
+}
