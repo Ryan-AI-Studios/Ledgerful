@@ -1434,6 +1434,7 @@ fn change_context_schema_version_stays_one_with_affected_flows_key() {
         base_ref: None,
         risk_level: Some("low".into()),
         risk_reasons: vec![],
+        risk_reasons_omitted: None,
         read_set: vec![],
         read_set_capped: false,
         read_set_total_candidates: 0,
@@ -1635,6 +1636,7 @@ fn change_context_json_emits_freshness_rows() {
         base_ref: None,
         risk_level: Some("low".into()),
         risk_reasons: vec![],
+        risk_reasons_omitted: None,
         read_set: vec![],
         read_set_capped: false,
         read_set_total_candidates: 0,
@@ -1710,6 +1712,7 @@ fn change_context_packet__additive_completeness_omit_when_complete() {
         base_ref: None,
         risk_level: None,
         risk_reasons: vec![],
+        risk_reasons_omitted: None,
         read_set: vec![],
         read_set_capped: false,
         read_set_total_candidates: 0,
@@ -1774,6 +1777,7 @@ fn change_context_human_prints_freshness_block() {
         base_ref: None,
         risk_level: None,
         risk_reasons: vec![],
+        risk_reasons_omitted: None,
         read_set: vec![],
         read_set_capped: false,
         read_set_total_candidates: 0,
@@ -2297,4 +2301,113 @@ fn suggested_tests_sample_keeps_the_order_of_suggested_tests() {
         summary.suggested_tests_sample,
         ["src/z_tests.rs", "tests/a.rs", "tests/b.rs"]
     );
+}
+
+fn numbered(kind: &str, count: usize) -> Vec<String> {
+    (1..=count).map(|n| format!("{kind}: {n:02}")).collect()
+}
+
+#[test]
+fn risk_reasons_that_fit_stay_as_they_are() {
+    let mut reasons = numbered("High temporal coupling", 3);
+    reasons.extend(numbered("Public symbol modified", 2));
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(selected.chosen, reasons);
+    assert_eq!(selected.omitted, None);
+}
+
+#[test]
+fn risk_reasons_that_do_not_fit_name_the_edit_first() {
+    let mut reasons = numbered("High temporal coupling", 5);
+    reasons.extend(numbered("Private code changed", 1));
+    reasons.extend(numbered("Public symbol modified", 2));
+    reasons.extend(numbered("Structurally coupled", 1));
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(
+        selected.chosen,
+        [
+            "Private code changed: 01",
+            "Public symbol modified: 01",
+            "Structurally coupled: 01",
+            "Public symbol modified: 02",
+            "High temporal coupling: 01",
+        ]
+    );
+    assert_eq!(selected.omitted, Some(4));
+}
+
+#[test]
+fn risk_reasons_of_only_circumstances_take_turns() {
+    let mut reasons = vec!["(escalated due to 2 changed file(s))".to_string()];
+    reasons.extend(numbered("High temporal coupling", 4));
+    reasons.extend(numbered("High volume", 1));
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(
+        selected.chosen,
+        [
+            "(escalated due to 2 changed file(s))",
+            "High temporal coupling: 01",
+            "High volume: 01",
+            "High temporal coupling: 02",
+            "High temporal coupling: 03",
+        ]
+    );
+    assert_eq!(selected.omitted, Some(1));
+}
+
+#[test]
+fn risk_reasons_of_one_kind_do_not_crowd_out_another() {
+    let mut reasons = vec![".. and 2 more dependency changes".to_string()];
+    reasons.extend(numbered("Public symbol added", 8));
+    reasons.extend(numbered("Signature changed", 1));
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(
+        selected.chosen,
+        [
+            "Public symbol added: 01",
+            "Signature changed: 01",
+            "Public symbol added: 02",
+            "Public symbol added: 03",
+            "Public symbol added: 04",
+        ]
+    );
+    assert_eq!(selected.omitted, Some(5));
+}
+
+#[test]
+fn risk_reasons_at_standard_detail_keep_twenty() {
+    let mut reasons = numbered("High temporal coupling", 15);
+    reasons.extend(numbered("Public symbol modified", 10));
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Standard);
+    assert_eq!(selected.chosen.len(), 20);
+    assert_eq!(selected.chosen[0], "Public symbol modified: 01");
+    assert_eq!(selected.chosen[10], "High temporal coupling: 01");
+    assert_eq!(selected.chosen[19], "High temporal coupling: 10");
+    assert_eq!(selected.omitted, Some(5));
+}
+
+#[test]
+fn risk_reasons_omitted_is_serialized_only_when_set() {
+    let mut packet = not_ready_packet(
+        "x".into(),
+        None,
+        DoctorSection {
+            status: "missing".into(),
+            ready_for_publish: false,
+            block: 0,
+            warn: 0,
+            info: 0,
+            top_findings: Vec::new(),
+        },
+        LedgerSection {
+            pending_count: 0,
+            active_tx: Vec::new(),
+        },
+        NotReadyErrorClass::Other,
+    );
+    let without = serde_json::to_value(&packet).unwrap();
+    assert!(without.get("riskReasonsOmitted").is_none(), "{without}");
+    packet.risk_reasons_omitted = Some(3);
+    let with = serde_json::to_value(&packet).unwrap();
+    assert_eq!(with["riskReasonsOmitted"], 3);
 }

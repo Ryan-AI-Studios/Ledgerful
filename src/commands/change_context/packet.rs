@@ -108,6 +108,9 @@ pub struct ChangeContextPacket {
     pub risk_level: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub risk_reasons: Vec<String>,
+    /// How many risk reasons the detail level left out (0770). Omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_reasons_omitted: Option<usize>,
     #[serde(default)]
     pub read_set: Vec<ReadSetEntry>,
     pub read_set_capped: bool,
