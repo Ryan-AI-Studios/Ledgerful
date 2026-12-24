@@ -180,12 +180,11 @@ fn bound_by_value(call: Node, name: &str, content: &str) -> bool {
             // A later condition of `if let .. && ..`.
             "let_chain" => {
                 let mut cursor = node.walk();
-                let found = node.named_children(&mut cursor).any(|c| {
+                node.named_children(&mut cursor).any(|c| {
                     c.kind() == "let_condition"
                         && c.end_byte() <= child.start_byte()
                         && binds(c, "pattern")
-                });
-                found
+                })
             }
             _ => false,
         };
@@ -215,10 +214,8 @@ fn pattern_binds(node: Node, name: &str, content: &str) -> bool {
         // An expression of a `let` chain binds nothing.
         "let_chain" => {
             let mut cursor = node.walk();
-            let found = node
-                .named_children(&mut cursor)
-                .any(|c| c.kind() == "let_condition" && pattern_binds(c, name, content));
-            found
+            node.named_children(&mut cursor)
+                .any(|c| c.kind() == "let_condition" && pattern_binds(c, name, content))
         }
         "binary_expression" | "call_expression" | "unary_expression" => false,
         _ => {
@@ -227,10 +224,8 @@ fn pattern_binds(node: Node, name: &str, content: &str) -> bool {
                 .child_by_field_name("type")
                 .or_else(|| node.child_by_field_name("condition"));
             let mut cursor = node.walk();
-            let found = node
-                .named_children(&mut cursor)
-                .any(|c| Some(c) != skipped && pattern_binds(c, name, content));
-            found
+            node.named_children(&mut cursor)
+                .any(|c| Some(c) != skipped && pattern_binds(c, name, content))
         }
     }
 }

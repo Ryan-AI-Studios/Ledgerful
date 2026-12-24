@@ -219,17 +219,15 @@ fn target_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
         "attribute" | "subscript" => false,
         _ => {
             let mut cursor = node.walk();
-            let found = node
-                .named_children(&mut cursor)
-                .any(|c| target_binds(c, name, content));
-            found
+            node.named_children(&mut cursor)
+                .any(|c| target_binds(c, name, content))
         }
     }
 }
 
 fn parameters_bind(parameters: tree_sitter::Node, name: &str, content: &str) -> bool {
     let mut cursor = parameters.walk();
-    let found = parameters.named_children(&mut cursor).any(|parameter| {
+    parameters.named_children(&mut cursor).any(|parameter| {
         let target = match parameter.kind() {
             "default_parameter" | "typed_default_parameter" => {
                 parameter.child_by_field_name("name")
@@ -238,8 +236,7 @@ fn parameters_bind(parameters: tree_sitter::Node, name: &str, content: &str) -> 
             _ => Some(parameter),
         };
         target.is_some_and(|t| target_binds(t, name, content))
-    });
-    found
+    })
 }
 
 /// Walk up the tree to find the nearest enclosing function_definition and return its name.

@@ -178,12 +178,11 @@ fn bound_by_value(call: tree_sitter::Node, name: &str, content: &str) -> bool {
                 let parameter = binds("parameter")
                     || node.child_by_field_name("parameters").is_some_and(|list| {
                         let mut cursor = list.walk();
-                        let found = list.named_children(&mut cursor).any(|p| {
+                        list.named_children(&mut cursor).any(|p| {
                             p.child_by_field_name("pattern")
                                 .or_else(|| p.child_by_field_name("name"))
                                 .is_some_and(|x| pattern_binds(x, name, content))
-                        });
-                        found
+                        })
                     });
                 if local
                     || parameter
@@ -209,23 +208,21 @@ fn declares_symbol(block: tree_sitter::Node, name: &str, content: &str) -> bool 
             .is_some_and(|x| x.utf8_text(content.as_bytes()) == Ok(name))
     };
     let mut cursor = block.walk();
-    let found = block
+    block
         .named_children(&mut cursor)
         .any(|statement| match statement.kind() {
             "function_declaration" => is_name(statement),
             "lexical_declaration" | "variable_declaration" => {
                 let mut cursor = statement.walk();
-                let found = statement.named_children(&mut cursor).any(|declarator| {
+                statement.named_children(&mut cursor).any(|declarator| {
                     is_name(declarator)
                         && declarator
                             .child_by_field_name("value")
                             .is_some_and(is_arrow_function)
-                });
-                found
+                })
             }
             _ => false,
-        });
-    found
+        })
 }
 
 fn is_arrow_function(value: tree_sitter::Node) -> bool {
@@ -241,10 +238,9 @@ fn is_arrow_function(value: tree_sitter::Node) -> bool {
 /// Whether a statement right in `block` declares `name`.
 fn declares(block: tree_sitter::Node, name: &str, content: &str) -> bool {
     let mut cursor = block.walk();
-    let found = block
+    block
         .named_children(&mut cursor)
-        .any(|s| declaration_binds(s, name, content));
-    found
+        .any(|s| declaration_binds(s, name, content))
 }
 
 fn declaration_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
@@ -255,8 +251,7 @@ fn declaration_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool
     match node.kind() {
         "lexical_declaration" | "variable_declaration" => {
             let mut cursor = node.walk();
-            let found = node.named_children(&mut cursor).any(named);
-            found
+            node.named_children(&mut cursor).any(named)
         }
         "function_declaration" | "generator_function_declaration" => named(node),
         _ => false,
@@ -276,10 +271,8 @@ fn declares_var(node: tree_sitter::Node, name: &str, content: &str) -> bool {
         _ => {}
     }
     let mut cursor = node.walk();
-    let found = node
-        .named_children(&mut cursor)
-        .any(|c| declares_var(c, name, content));
-    found
+    node.named_children(&mut cursor)
+        .any(|c| declares_var(c, name, content))
 }
 
 fn pattern_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
@@ -295,10 +288,8 @@ fn pattern_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
             .is_some_and(|l| pattern_binds(l, name, content)),
         "object_pattern" | "array_pattern" | "rest_pattern" => {
             let mut cursor = node.walk();
-            let found = node
-                .named_children(&mut cursor)
-                .any(|c| pattern_binds(c, name, content));
-            found
+            node.named_children(&mut cursor)
+                .any(|c| pattern_binds(c, name, content))
         }
         _ => false,
     }
