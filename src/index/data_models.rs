@@ -1,6 +1,6 @@
-use crate::index::content_cache::{CheckedSource, load_checked_source};
 use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::languages;
+use crate::index::parallel_steps::{FileOutcome, extract_checked, map_in_order};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
@@ -89,7 +89,7 @@ impl<'a> DataModelExtractor<'a> {
             )
             .into_diagnostic()?;
 
-        let file_rows: Vec<(i64, String, Option<String>, Option<String>)> = file_stmt
+        let mut file_rows: Vec<(i64, String, Option<String>, Option<String>)> = file_stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -171,46 +171,53 @@ impl<'a> DataModelExtractor<'a> {
         let mut incomplete = false;
         let mut all_models: Vec<(i64, bool, ExtractedModel)> = Vec::new();
 
-        for (file_id, file_path, language, content_hash) in &file_rows {
-            // Skip non-source language files
-            if !derived_rows::has_extractors(language.as_deref()) {
-                continue;
-            }
-
-            let content = match load_checked_source(
-                self.content_cache,
-                file_path,
-                content_hash.as_deref(),
-                &self.repo_path,
-            ) {
-                CheckedSource::Text(content) => content,
-                CheckedSource::Changed => {
-                    files_skipped += 1;
-                    incomplete = true;
-                    warn!(
-                        path = %file_path,
-                        "skipping data model extract: file changed since it was indexed"
-                    );
-                    continue;
-                }
-                CheckedSource::Unreadable(e) => {
-                    files_skipped += 1;
-                    warn!(
-                        path = %file_path,
-                        error = %e,
-                        "skipping data model extract: file unreadable"
-                    );
-                    continue;
-                }
-            };
-
-            let path = PathBuf::from(file_path);
-            let file_symbols = file_symbols_slice(&symbols_by_file, *file_id);
-
-            let extracted_models =
-                match languages::extract_data_models(&path, content.as_ref(), file_symbols) {
-                    Ok(m) => m,
-                    Err(e) => {
+        // Skip non-source language files
+        file_rows.retain(|(_, _, language, _)| derived_rows::has_extractors(language.as_deref()));
+        let content_cache = self.content_cache;
+        let repo_path = self.repo_path.as_path();
+        map_in_order(
+            &file_rows,
+            |(file_id, file_path, _, content_hash)| {
+                extract_checked(
+                    content_cache,
+                    file_path,
+                    content_hash.as_deref(),
+                    repo_path,
+                    |path, content| {
+                        let file_symbols = file_symbols_slice(&symbols_by_file, *file_id);
+                        languages::extract_data_models(path, content, file_symbols)
+                    },
+                )
+            },
+            |(file_id, file_path, _, _), outcome| {
+                match outcome {
+                    // Ok([]) is NOT a skip: the file is fine, just no models.
+                    FileOutcome::Extracted(extracted_models) => {
+                        files_processed += 1;
+                        let in_generated = is_in_generated_dir(file_path, &generated_dirs);
+                        all_models.extend(
+                            extracted_models
+                                .into_iter()
+                                .map(|model| (*file_id, in_generated, model)),
+                        );
+                    }
+                    FileOutcome::Changed => {
+                        files_skipped += 1;
+                        incomplete = true;
+                        warn!(
+                            path = %file_path,
+                            "skipping data model extract: file changed since it was indexed"
+                        );
+                    }
+                    FileOutcome::Unreadable(e) => {
+                        files_skipped += 1;
+                        warn!(
+                            path = %file_path,
+                            error = %e,
+                            "skipping data model extract: file unreadable"
+                        );
+                    }
+                    FileOutcome::Failed(e) => {
                         files_skipped += 1;
                         incomplete = true;
                         warn!(
@@ -218,20 +225,11 @@ impl<'a> DataModelExtractor<'a> {
                             error = %e,
                             "skipping data model extract: parse failed"
                         );
-                        continue;
                     }
-                };
-
-            // Ok([]) is NOT a skip — file is fine, just no models.
-            files_processed += 1;
-
-            let in_generated = is_in_generated_dir(file_path, &generated_dirs);
-            all_models.extend(
-                extracted_models
-                    .into_iter()
-                    .map(|model| (*file_id, in_generated, model)),
-            );
-        }
+                }
+                Ok(())
+            },
+        )?;
 
         // Fail-safe inventory: a partial walk must not DELETE good rows.
         // 6. Atomic rebuild: one transaction DELETE + inserts. A crash mid-tx

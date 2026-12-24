@@ -3,6 +3,7 @@ use crate::index::entrypoint::{
     EntrypointKind, EntrypointStats, detect_python_entrypoints, detect_rust_entrypoints,
     detect_typescript_entrypoints,
 };
+use crate::index::parallel_steps::map_in_order;
 use crate::index::topology::{DirectoryRole, TopologyIndexStats, classify_directory};
 use miette::{IntoDiagnostic, Result};
 use std::collections::{HashMap, HashSet};
@@ -319,73 +320,92 @@ pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats>
     let now = chrono::Utc::now().to_rfc3339();
     let mut updates = Vec::new();
 
-    for (file_id, symbols) in &file_symbols {
-        let file_path = match file_paths.get(file_id) {
-            Some(p) => p.clone(),
-            None => continue,
-        };
-        let file_lang = path_rows
-            .iter()
-            .find(|(id, _, _)| id == file_id)
-            .and_then(|(_, _, lang)| lang.clone());
-        let full_path = indexer.repo_path.join(&file_path);
-        let Ok(content) = crate::util::fs::read_to_string_with_encoding(full_path.as_std_path())
-        else {
-            continue;
-        };
-
-        let mut sym_vec: Vec<crate::index::symbols::Symbol> = Vec::new();
-        for (_, name, kind, is_public, metadata) in symbols {
-            let Some(parsed_kind) = symbol_kind_for_entrypoint(kind, name, &file_path) else {
-                continue;
-            };
-            sym_vec.push(crate::index::symbols::Symbol {
-                name: name.clone(),
-                kind: parsed_kind,
-                is_public: *is_public,
-                cognitive_complexity: None,
-                cyclomatic_complexity: None,
-                line_start: None,
-                line_end: None,
-                qualified_name: None,
-                byte_start: None,
-                byte_end: None,
-                entrypoint_kind: None,
-                metadata: metadata
-                    .as_ref()
-                    .and_then(|m| serde_json::from_str(m).ok())
-                    .unwrap_or_default(),
-            });
-        }
-
-        let classifications = match file_lang.as_deref() {
-            Some("Rust") => detect_rust_entrypoints(&content, &sym_vec),
-            Some("TypeScript") | Some("JavaScript") => {
-                detect_typescript_entrypoints(&content, &sym_vec, &file_path)
-            }
-            Some("Python") => detect_python_entrypoints(&content, &sym_vec, &file_path),
-            _ => continue,
-        };
-
-        for class in classifications {
-            let db_id = symbols
+    let jobs: Vec<_> = file_symbols
+        .iter()
+        .filter_map(|(file_id, symbols)| {
+            let file_path = file_paths.get(file_id)?.as_str();
+            let file_lang = path_rows
                 .iter()
-                .find(|(_, name, _, _, _)| name == &class.symbol_name)
-                .map(|(id, _, _, _, _)| *id);
-            if let Some(id) = db_id {
-                match class.kind {
-                    EntrypointKind::Entrypoint => stats.entrypoints += 1,
-                    EntrypointKind::Handler => stats.handlers += 1,
-                    EntrypointKind::PublicApi => stats.public_apis += 1,
-                    EntrypointKind::Test => stats.tests += 1,
-                    EntrypointKind::Ffi => stats.ffi += 1,
-                    EntrypointKind::Macro => stats.macros += 1,
-                    EntrypointKind::Internal => stats.internal += 1,
-                }
-                updates.push((id, class));
+                .find(|(id, _, _)| id == file_id)
+                .and_then(|(_, _, lang)| lang.as_deref());
+            Some((symbols, file_path, file_lang))
+        })
+        .collect();
+    let repo_path = &indexer.repo_path;
+
+    map_in_order(
+        &jobs,
+        |&(symbols, file_path, file_lang)| -> Option<_> {
+            let full_path = repo_path.join(file_path);
+            let content =
+                crate::util::fs::read_to_string_with_encoding(full_path.as_std_path()).ok()?;
+
+            // Positions of the symbols that are left out, to warn about in order.
+            let mut unknown = Vec::new();
+            let mut sym_vec: Vec<crate::index::symbols::Symbol> = Vec::new();
+            for (position, (_, name, kind, is_public, metadata)) in symbols.iter().enumerate() {
+                let Some(parsed_kind) = crate::index::symbols::SymbolKind::parse(kind) else {
+                    unknown.push(position);
+                    continue;
+                };
+                sym_vec.push(crate::index::symbols::Symbol {
+                    name: name.clone(),
+                    kind: parsed_kind,
+                    is_public: *is_public,
+                    cognitive_complexity: None,
+                    cyclomatic_complexity: None,
+                    line_start: None,
+                    line_end: None,
+                    qualified_name: None,
+                    byte_start: None,
+                    byte_end: None,
+                    entrypoint_kind: None,
+                    metadata: metadata
+                        .as_ref()
+                        .and_then(|m| serde_json::from_str(m).ok())
+                        .unwrap_or_default(),
+                });
             }
-        }
-    }
+
+            let classifications = match file_lang {
+                Some("Rust") => detect_rust_entrypoints(&content, &sym_vec),
+                Some("TypeScript") | Some("JavaScript") => {
+                    detect_typescript_entrypoints(&content, &sym_vec, file_path)
+                }
+                Some("Python") => detect_python_entrypoints(&content, &sym_vec, file_path),
+                _ => Vec::new(),
+            };
+            Some((unknown, classifications))
+        },
+        |&(symbols, file_path, _), found| {
+            let Some((unknown, classifications)) = found else {
+                return Ok(());
+            };
+            for (_, name, kind, _, _) in unknown.iter().filter_map(|at| symbols.get(*at)) {
+                // Warns about the unknown kind.
+                symbol_kind_for_entrypoint(kind, name, file_path);
+            }
+            for class in classifications {
+                let db_id = symbols
+                    .iter()
+                    .find(|(_, name, _, _, _)| name == &class.symbol_name)
+                    .map(|(id, _, _, _, _)| *id);
+                if let Some(id) = db_id {
+                    match class.kind {
+                        EntrypointKind::Entrypoint => stats.entrypoints += 1,
+                        EntrypointKind::Handler => stats.handlers += 1,
+                        EntrypointKind::PublicApi => stats.public_apis += 1,
+                        EntrypointKind::Test => stats.tests += 1,
+                        EntrypointKind::Ffi => stats.ffi += 1,
+                        EntrypointKind::Macro => stats.macros += 1,
+                        EntrypointKind::Internal => stats.internal += 1,
+                    }
+                    updates.push((id, class));
+                }
+            }
+            Ok(())
+        },
+    )?;
 
     // One short write after all files were read.
     let tx = conn.unchecked_transaction().into_diagnostic()?;
