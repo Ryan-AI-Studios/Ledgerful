@@ -322,6 +322,7 @@ mod tests {
                 confidence: None,
                 expandable: true,
                 confidence_class: ConfidenceClass::Unknown,
+                callee_id: None,
             }],
             ..Default::default()
         };

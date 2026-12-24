@@ -301,7 +301,7 @@ impl<'a> Version<'a> {
     /// The sorted lines that no symbol span holds, so that moved code compares
     /// as equal.
     fn outside(&self) -> Vec<String> {
-        let mut lines = self.lines_around(self.spans.iter().flatten().collect());
+        let mut lines = self.lines_around(self.spans.iter().flatten().collect(), false);
         lines.sort_unstable();
         lines
     }
@@ -318,11 +318,12 @@ impl<'a> Version<'a> {
                     .is_some_and(|cfg| cfg_attr_is_exact_test(cfg))
             })
             .filter_map(|(_, span)| span.as_ref());
-        self.lines_around(tests.collect())
+        self.lines_around(tests.collect(), true)
     }
 
-    /// The lines that none of `spans` holds.
-    fn lines_around(&self, mut spans: Vec<&Range<usize>>) -> Vec<String> {
+    /// The lines that none of `spans` holds. A line of only `;` or `,` counts
+    /// with `terminators`; without them it can be what a symbol left behind.
+    fn lines_around(&self, mut spans: Vec<&Range<usize>>, terminators: bool) -> Vec<String> {
         spans.sort_by_key(|span| span.start);
 
         let mut gaps = Vec::new();
@@ -347,11 +348,9 @@ impl<'a> Version<'a> {
                 } else {
                     line.trim_start().to_string()
                 };
-                // A lone terminator stays behind when the value before it is a
-                // symbol.
                 let code = !line
                     .chars()
-                    .all(|c| c.is_whitespace() || c == ';' || c == ',');
+                    .all(|c| c.is_whitespace() || (!terminators && (c == ';' || c == ',')));
                 code.then_some(line)
             })
             .collect()
@@ -703,6 +702,15 @@ mod tests {
         let any = base.replace("cfg(test)", "cfg(any(test, unix))");
         assert!(!reasons(&any).is_empty());
         assert!(!reasons(&body.replace("4\n}", "4\n")).is_empty());
+    }
+
+    #[test]
+    fn a_lone_terminator_is_production_code() {
+        let base = "pub fn run() -> i32 {\n    one()\n    ;\n    -2\n}\n";
+        let dir = repo_with(base);
+        fs::write(dir.path().join("lib.rs"), base.replace("    ;\n", "")).unwrap();
+        let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
+        assert_eq!(impact.reasons, vec!["Public symbol modified: run"]);
     }
 
     #[test]

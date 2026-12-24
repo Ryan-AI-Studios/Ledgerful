@@ -507,6 +507,7 @@ fn raw_to_blast_edge(raw: &RawEdge, hop: u32) -> BlastEdge {
         confidence: raw.confidence,
         expandable,
         confidence_class: class,
+        callee_id: Some(raw.callee_id),
     }
 }
 
@@ -815,10 +816,10 @@ pub fn derive_structural_couplings(
         .flat_map(|change| std::iter::once(&change.path).chain(&change.old_path))
         .map(|path| normalize_path(&path.to_string_lossy()))
         .collect();
-    let touched: BTreeSet<(&str, &str)> = seeds
+    let touched: BTreeSet<i64> = seeds
         .iter()
         .filter(|seed| !seed.is_unchanged() && !only_tests.contains(&seed.file_path))
-        .map(|seed| (seed.name.as_str(), seed.file_path.as_str()))
+        .map(|seed| seed.symbol_id)
         .collect();
     let mut out: Vec<StructuralCoupling> = blast
         .edges
@@ -826,7 +827,7 @@ pub fn derive_structural_couplings(
         .filter(|e| e.hop == 1 && e.direction == "caller")
         .filter(|e| {
             e.evidence.starts_with(REMOVED_EVIDENCE)
-                || touched.contains(&(e.to_symbol.as_str(), e.to_file.as_str()))
+                || e.callee_id.is_some_and(|id| touched.contains(&id))
         })
         .map(|e| StructuralCoupling {
             caller_symbol_name: e.from_symbol.clone(),
@@ -1786,6 +1787,7 @@ mod tests {
                     expandable: true,
                     confidence_class:
                         crate::impact::enrichment::edge_confidence::ConfidenceClass::Resolved,
+                    callee_id: Some(1),
                 },
                 BlastEdge {
                     hop: 2,
@@ -1800,6 +1802,7 @@ mod tests {
                     expandable: true,
                     confidence_class:
                         crate::impact::enrichment::edge_confidence::ConfidenceClass::ScipBound,
+                    callee_id: None,
                 },
             ],
             ..Default::default()
@@ -1831,6 +1834,43 @@ mod tests {
             derive_structural_couplings(&removed, &same, &packet).len(),
             1
         );
+    }
+
+    #[test]
+    fn blast_no_coupling_into_an_untouched_namesake_in_the_same_file() {
+        let conn = setup_conn();
+        let types = insert_file(&conn, "src/types.rs");
+        let user = insert_file(&conn, "src/user.rs");
+        let edited = insert_symbol(&conn, types, "new", "A::new");
+        let same = insert_symbol(&conn, types, "new", "B::new");
+        for (caller, callee) in [("calls_a", edited), ("calls_b", same)] {
+            let id = insert_symbol(&conn, user, caller, caller);
+            insert_edge(&conn, id, user, callee, types, "RESOLVED", "call_expr");
+        }
+        let seeds = [
+            (edited, SymbolChange::Modified),
+            (same, SymbolChange::Unchanged),
+        ]
+        .map(|(symbol_id, change)| Seed {
+            symbol_id,
+            name: "new".into(),
+            file_path: "src/types.rs".into(),
+            qualified_name: None,
+            change: Some(change),
+        });
+        let blast = compute_blast(
+            &conn,
+            &seeds,
+            1,
+            3,
+            BlastCaps::default(),
+            &BlastAugment::silent(),
+        )
+        .unwrap();
+        assert_eq!(blast.edges.len(), 2);
+        let couplings = derive_structural_couplings(&blast, &seeds, &ImpactPacket::default());
+        assert_eq!(couplings.len(), 1);
+        assert_eq!(couplings[0].caller_symbol_name, "calls_a");
     }
 
     #[test]

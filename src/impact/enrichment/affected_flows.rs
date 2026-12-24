@@ -1081,6 +1081,7 @@ mod tests {
                 ConfidenceClass::ScipBound | ConfidenceClass::Resolved
             ),
             confidence_class: class,
+            callee_id: None,
         }
     }
 
