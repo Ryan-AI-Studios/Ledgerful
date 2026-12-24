@@ -4,6 +4,7 @@ use crate::impact::packet::{ImpactPacket, RiskImpact, SymbolChange, primary_chan
 use crate::index::signature::SignatureChangeClass;
 use crate::policy::rules::Rules;
 use miette::Result;
+use std::collections::BTreeSet;
 
 /// Provider that analyzes semantic risk: centrality and reachability.
 pub struct SemanticImpactProvider;
@@ -38,6 +39,10 @@ impl ImpactProvider for SemanticImpactProvider {
             let reasons_before = reasons.len();
             let weight_mult = _config.impact.get_path_weight(&change.path);
             let comparison = packet.symbol_comparison(change);
+            // Nothing outside the tests of the file was edited.
+            if packet.production_unchanged(change) {
+                continue;
+            }
 
             // Symbols that the previous version had and this one lacks.
             if let Some(comparison) = comparison {
@@ -147,8 +152,15 @@ impl ImpactProvider for SemanticImpactProvider {
         // 3. Function signature shape changes (0088) — beside Public symbol modified,
         // not replacing it. Shape only; cosmetic/unknown are not scored.
         // Floor claim: name the symbol and show old → new. Never claim completeness.
+        let only_tests: BTreeSet<_> = primary_changes(&packet.changes)
+            .into_iter()
+            .filter(|change| packet.production_unchanged(change))
+            .map(|change| change.path.to_string_lossy())
+            .collect();
         for delta in &packet.signature_deltas {
-            if delta.change_class != SignatureChangeClass::Shape.as_str() {
+            if delta.change_class != SignatureChangeClass::Shape.as_str()
+                || only_tests.contains(delta.file_path.as_str())
+            {
                 continue;
             }
             reasons.push(format!(

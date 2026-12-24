@@ -6,7 +6,7 @@ use crate::impact::packet::{
     AnalysisStatus, ChangedFile, FileBasis, ImpactPacket, PreviousContent, SymbolChange,
     SymbolComparison, primary_changes, symbol_id, symbol_match_key,
 };
-use crate::index::languages;
+use crate::index::languages::{self, rust::symbols::cfg_attr_is_exact_test};
 use crate::index::resolve::{Family, file_family};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::{decode_bytes_with_encoding, read_to_string_with_encoding};
@@ -230,6 +230,7 @@ fn compare_with_worktree(
             .retain(|_, c| *c != SymbolChange::Added);
     }
     result.removal_proven = !after.has_errors && !before.has_errors;
+    result.production_unchanged = result.removal_proven && old.production() == new.production();
     if !result.removal_proven {
         result.removed_callables.clear();
     }
@@ -300,7 +301,28 @@ impl<'a> Version<'a> {
     /// The sorted lines that no symbol span holds, so that moved code compares
     /// as equal.
     fn outside(&self) -> Vec<String> {
-        let mut spans: Vec<&Range<usize>> = self.spans.iter().flatten().collect();
+        let mut lines = self.lines_around(self.spans.iter().flatten().collect());
+        lines.sort_unstable();
+        lines
+    }
+
+    /// The lines of the file, in order, without its `#[cfg(test)]` items.
+    fn production(&self) -> Vec<String> {
+        let tests = self
+            .symbols
+            .iter()
+            .zip(&self.spans)
+            .filter(|(sym, _)| {
+                sym.metadata
+                    .get("cfg")
+                    .is_some_and(|cfg| cfg_attr_is_exact_test(cfg))
+            })
+            .filter_map(|(_, span)| span.as_ref());
+        self.lines_around(tests.collect())
+    }
+
+    /// The lines that none of `spans` holds.
+    fn lines_around(&self, mut spans: Vec<&Range<usize>>) -> Vec<String> {
         spans.sort_by_key(|span| span.start);
 
         let mut gaps = Vec::new();
@@ -313,8 +335,7 @@ impl<'a> Version<'a> {
         }
         gaps.push(at..self.code.len());
 
-        let mut lines: Vec<String> = gaps
-            .into_iter()
+        gaps.into_iter()
             .flat_map(|gap| self.code_lines(gap))
             .filter_map(|(in_string, line)| {
                 if in_string {
@@ -333,9 +354,7 @@ impl<'a> Version<'a> {
                     .all(|c| c.is_whitespace() || c == ';' || c == ',');
                 code.then_some(line)
             })
-            .collect();
-        lines.sort_unstable();
-        lines
+            .collect()
     }
 
     /// The lines of `range` that count, each with whether it starts inside a
@@ -624,6 +643,79 @@ mod tests {
         fs::write(dir.path().join("tests").join("t.rs"), &edited).unwrap();
         let test_file = score(&loaded(dir.path(), "tests/t.rs", "Renamed", Some("lib.rs")));
         assert_eq!((test_file.weight, test_file.reasons), (0, Vec::new()));
+    }
+
+    #[test]
+    fn an_edit_of_inline_tests_is_no_risk() {
+        let tests = "\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    pub struct Case(u32);\n\n    #[test]\n    fn adds() {\n        assert_eq!(alpha(), 1);\n    }\n}\n";
+        let base = format!("{BASE}{tests}");
+        let reasons = |content: &str| {
+            let dir = repo_with(&base);
+            fs::write(dir.path().join("lib.rs"), content).unwrap();
+            let mut packet = loaded(dir.path(), "lib.rs", "Modified", None);
+            let storage =
+                StorageManager::init_from_conn(rusqlite::Connection::open_in_memory().unwrap());
+            let config = Config::default();
+            let context = EnrichmentContext {
+                storage: &storage,
+                config: &config,
+                file_id_map: HashMap::new(),
+                project_root: dir.path().to_path_buf(),
+                warnings: Default::default(),
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+                skip_git_history_enrichment: false,
+                history_budget: None,
+                overall_deadline: None,
+            };
+            SignatureDeltaProvider
+                .enrich(&context, &mut packet)
+                .unwrap();
+            score(&packet).reasons
+        };
+
+        let body = base.replace("alpha(), 1", "alpha() + 0, 1");
+        assert_eq!(reasons(&body), Vec::<String>::new());
+        let public_item = base.replace("Case(u32)", "Case(u64)");
+        assert_eq!(reasons(&public_item), Vec::<String>::new());
+        let signature = base.replace("fn adds()", "fn adds(n: u32)");
+        assert_eq!(reasons(&signature), Vec::<String>::new());
+        let import = base.replace("use super::*;", "use super::{alpha, beta};");
+        assert_eq!(reasons(&import), Vec::<String>::new());
+        assert_eq!(reasons(BASE), Vec::<String>::new());
+        let comment = body.replace("pub fn beta", "/// Two.\npub fn beta");
+        assert_eq!(reasons(&comment), Vec::<String>::new());
+
+        // Production code beside it counts as before.
+        assert_eq!(
+            reasons(&body.replace("    2\n", "    20\n")),
+            vec!["Public symbol modified: beta"]
+        );
+        assert_eq!(
+            reasons(&body.replace("    4\n", "    40\n")),
+            vec!["Private code changed: lib.rs"]
+        );
+        // A function that only tests can see from now on is gone for the others.
+        assert_eq!(
+            reasons(&base.replace("pub fn beta", "#[cfg(test)]\npub fn beta")),
+            vec!["Public symbol modified: beta"]
+        );
+        // `any` also builds without tests, and broken code proves nothing.
+        let any = base.replace("cfg(test)", "cfg(any(test, unix))");
+        assert!(!reasons(&any).is_empty());
+        assert!(!reasons(&body.replace("4\n}", "4\n")).is_empty());
+    }
+
+    #[test]
+    fn the_order_of_production_lines_counts_beside_test_edits() {
+        let base =
+            "pub fn run() {\n    one();\n    two();\n}\n\n#[cfg(test)]\nfn case() {\n    1;\n}\n";
+        let dir = repo_with(base);
+        let edited = base
+            .replace("one();\n    two();", "two();\n    one();")
+            .replace("1;", "2;");
+        fs::write(dir.path().join("lib.rs"), edited).unwrap();
+        let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
+        assert_eq!(impact.reasons, vec!["Public symbol modified: run"]);
     }
 
     #[test]

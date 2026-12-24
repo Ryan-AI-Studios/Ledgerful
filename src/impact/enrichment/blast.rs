@@ -11,7 +11,7 @@ use crate::impact::enrichment::edge_confidence::{
 use crate::impact::enrichment::removed_callers::{REMOVED_EVIDENCE, RemovedCallers};
 use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
-    SymbolChange, TestCoverage,
+    SymbolChange, TestCoverage, primary_changes,
 };
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
 use miette::{IntoDiagnostic, Result};
@@ -802,11 +802,32 @@ fn apply_fanout(
 }
 
 /// Derive legacy structural_couplings from hop-1 reverse-caller edges (single writer).
-pub fn derive_structural_couplings(blast: &BlastRadius) -> Vec<StructuralCoupling> {
+/// Each is a risk reason, so a call of a symbol that is the same as before gives
+/// none, nor does a call into a file of which only the tests were edited.
+pub fn derive_structural_couplings(
+    blast: &BlastRadius,
+    seeds: &[Seed],
+    packet: &ImpactPacket,
+) -> Vec<StructuralCoupling> {
+    let only_tests: BTreeSet<String> = primary_changes(&packet.changes)
+        .into_iter()
+        .filter(|change| packet.production_unchanged(change))
+        .flat_map(|change| std::iter::once(&change.path).chain(&change.old_path))
+        .map(|path| normalize_path(&path.to_string_lossy()))
+        .collect();
+    let touched: BTreeSet<(&str, &str)> = seeds
+        .iter()
+        .filter(|seed| !seed.is_unchanged() && !only_tests.contains(&seed.file_path))
+        .map(|seed| (seed.name.as_str(), seed.file_path.as_str()))
+        .collect();
     let mut out: Vec<StructuralCoupling> = blast
         .edges
         .iter()
         .filter(|e| e.hop == 1 && e.direction == "caller")
+        .filter(|e| {
+            e.evidence.starts_with(REMOVED_EVIDENCE)
+                || touched.contains(&(e.to_symbol.as_str(), e.to_file.as_str()))
+        })
         .map(|e| StructuralCoupling {
             caller_symbol_name: e.from_symbol.clone(),
             callee_symbol_name: e.to_symbol.clone(),
@@ -1783,9 +1804,51 @@ mod tests {
             ],
             ..Default::default()
         };
-        let couplings = derive_structural_couplings(&blast);
-        assert_eq!(couplings.len(), 1);
-        assert_eq!(couplings[0].caller_symbol_name, "a");
+        let seed = |change| Seed {
+            symbol_id: 1,
+            name: "s".into(),
+            file_path: "s.rs".into(),
+            qualified_name: None,
+            change,
+        };
+        let packet = ImpactPacket::default();
+        for change in [
+            None,
+            Some(SymbolChange::Modified),
+            Some(SymbolChange::Added),
+        ] {
+            let couplings = derive_structural_couplings(&blast, &[seed(change)], &packet);
+            assert_eq!(couplings.len(), 1);
+            assert_eq!(couplings[0].caller_symbol_name, "a");
+        }
+        let same = [seed(Some(SymbolChange::Unchanged))];
+        assert!(derive_structural_couplings(&blast, &same, &packet).is_empty());
+
+        // The old name of a removed function is no seed.
+        let mut removed = blast;
+        removed.edges[0].evidence = format!("{REMOVED_EVIDENCE}call_expr");
+        assert_eq!(
+            derive_structural_couplings(&removed, &same, &packet).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn blast_no_coupling_into_a_file_of_which_only_the_tests_changed() {
+        let conn = graph(&["edited"], &[("a", "edited")]);
+        let mut packet = compared_packet(&[("edited", Some(SymbolChange::Modified))]);
+        let seeds = resolve_seeds(&packet, &conn).unwrap();
+        let blast = blast_of(&conn, &packet, 1, 50);
+        assert_eq!(
+            derive_structural_couplings(&blast, &seeds, &packet).len(),
+            1
+        );
+
+        for basis in packet.change_basis.files.as_mut().unwrap().values_mut() {
+            basis.comparison.production_unchanged = true;
+        }
+        assert!(derive_structural_couplings(&blast, &seeds, &packet).is_empty());
+        assert_eq!(blast.edges.len(), 1);
     }
 
     #[test]

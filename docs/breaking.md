@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Only edited functions are coupling reasons (0768)
+
+`Structurally coupled` was a risk reason with weight for callers of every function in a changed file, edited or not. It is now given only for a function that was edited, added or removed, or that could not be compared. An edit of only the `#[cfg(test)]` items of a Rust file gives no reason for the file. So `riskLevel` can be lower than before for the same change. The call lists of `blastRadius` are the same.
+
 ### Calls that Rust would refuse are no longer linked (0762)
 
 A Rust function or method is not the target of a call that cannot see it, or that has another number of arguments than it has parameters (`docs/Call-Resolution.md`). A Rust method call named `build`, `close`, `finalize` or `query` on a value of unknown type is `AMBIGUOUS` instead of linked by its name alone. Callers, impact, affected flows, coupling, centrality and dead-code results change. A call graph built by an older release reads as `incomplete`: run `ledgerful index --incremental`, which also reads every Rust file again, once. The post-commit hook does the same when the work fits its time budget. A baseline stored by an older release holds the old links; build the call graph again and store a new one. A library caller that builds `ResolveInput` or `CallEdge` by literal must add `reach` and `args`. No migration and no `schemaVersion` change.

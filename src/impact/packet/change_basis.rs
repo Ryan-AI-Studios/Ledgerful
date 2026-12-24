@@ -77,6 +77,9 @@ pub struct SymbolComparison {
     pub outside_changed: bool,
     /// A symbol that gets no reason of its own was edited, added or removed.
     pub private_changed: bool,
+    /// Both versions were read without syntax errors, and their code outside
+    /// `#[cfg(test)]` items is the same: at most tests were edited.
+    pub production_unchanged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +152,12 @@ impl ImpactPacket {
             .symbol_changes
             .get(&symbol_id(sym))
             .copied()
+    }
+
+    /// Only code that a normal build leaves out was edited in `file`.
+    pub(crate) fn production_unchanged(&self, file: &ChangedFile) -> bool {
+        self.symbol_comparison(file)
+            .is_some_and(|comparison| comparison.production_unchanged)
     }
 
     pub(crate) fn symbol_comparison(&self, file: &ChangedFile) -> Option<&SymbolComparison> {

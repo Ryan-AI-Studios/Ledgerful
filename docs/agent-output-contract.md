@@ -2203,6 +2203,13 @@ Signature deltas and runtime usage deltas compare with the same version.
   no reason of its own was edited, added or removed and the file has public
   symbols. A test file without public symbols gets neither. New files get either one
   only when no symbol reason names them.
+- When the code of a file outside its exact `#[cfg(test)]` items is the same as
+  before, in the same order, the file gives none of these reasons and no
+  `Signature changed`. `#[cfg(any(test, ..))]` is not such an item.
+- `Structurally coupled: {caller} calls {callee}` is given only when the callee was
+  edited, added or removed, or could not be compared, and not when only the
+  `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of
+  every symbol of a changed file.
 - A public symbol that the previous version had and the current one lacks is
   `Public symbol removed: {name}`, with the same weight as a modified one. A
   symbol that stops being public is `modified`. Removal is claimed only when both
