@@ -1,0 +1,276 @@
+use super::*;
+use crate::index::bindings::bindings_to_map;
+use crate::index::module_path::derive_module_path;
+use crate::index::references::extract_file_bindings;
+use crate::index::resolve::{
+    build_resolve_maps, file_facts, resolve_callee, resolve_candidate_from_row,
+};
+
+/// A file: its path, its text, and the functions it declares. `Type.name` is a
+/// method. The text gives the bindings, or the manifest of a `Cargo.toml`.
+type File = (&'static str, &'static str, &'static [&'static str]);
+
+const MANIFEST: File = (
+    "Cargo.toml",
+    "[package]\nname = \"my-app\"\n[dependencies]\noutside = \"1\"\n",
+    &[],
+);
+
+/// What the plain call `name()` of `caller` gives: a `path:function`, or
+/// `AMBIGUOUS` or `UNRESOLVED`.
+fn call(project: &[File], caller: &str, name: &str) -> String {
+    let mut candidates = Vec::new();
+    let mut targets = Vec::new();
+    let mut bindings = FileBindings::new();
+    let mut modules = HashMap::new();
+    for (file_id, (path, text, functions)) in project.iter().enumerate() {
+        let file_id = file_id as i64;
+        for function in *functions {
+            let id = targets.len() as i64;
+            let bare = function.rsplit('.').next().unwrap();
+            candidates.push(resolve_candidate_from_row(
+                id,
+                file_id,
+                bare.to_string(),
+                function.to_string(),
+                "Function".to_string(),
+            ));
+            targets.push(format!("{path}:{function}"));
+        }
+        if let Some(found) = extract_file_bindings(Path::new(path), text).unwrap() {
+            bindings.insert(file_id, bindings_to_map(&found));
+        }
+        if let Some(module) = derive_module_path(path, None) {
+            modules.insert(file_id, module);
+        }
+    }
+    let ids: Vec<(i64, &str)> = project
+        .iter()
+        .enumerate()
+        .map(|(id, file)| (id as i64, file.0))
+        .collect();
+    let index = ImportIndex::with_manifests(ids.iter().copied(), |path| {
+        project
+            .iter()
+            .find(|file| file.0 == path)
+            .map(|file| file.1.to_string())
+    });
+    let files = file_facts(ids.iter().copied());
+    let (by_bare, by_qualified) = build_resolve_maps(candidates);
+    let caller_file_id = project.iter().position(|f| f.0 == caller).unwrap() as i64;
+    let empty = HashMap::new();
+    let result = resolve_callee(ResolveInput {
+        callee_name: name,
+        caller_file_id,
+        candidates_by_bare_name: &by_bare,
+        candidates_by_qualified: &by_qualified,
+        caller_module_path: modules.get(&caller_file_id).map(String::as_str),
+        caller_bindings: bindings.get(&caller_file_id).unwrap_or(&empty),
+        module_path_by_file: &modules,
+        rust_method_call: None,
+        files: &files,
+        imports: Some(Imports {
+            index: &index,
+            bindings: &bindings,
+        }),
+    });
+    match result.callee_symbol_id {
+        Some(id) => targets[id as usize].clone(),
+        None => result.status.as_str().to_string(),
+    }
+}
+
+#[test]
+fn a_plain_call_goes_to_the_function_the_import_names() {
+    let project: &[File] = &[
+        MANIFEST,
+        ("src/a.rs", "", &["load", "Store.load"]),
+        ("src/b.rs", "", &["load"]),
+        ("src/top.rs", "use crate::a::load;", &[]),
+        ("src/renamed.rs", "use crate::b::load as fetch;", &[]),
+        ("src/a/child.rs", "use super::load;", &[]),
+        ("src/listed.rs", "use crate::{b::{self, load}};", &[]),
+    ];
+    assert_eq!(call(project, "src/top.rs", "load"), "src/a.rs:load");
+    assert_eq!(call(project, "src/renamed.rs", "fetch"), "src/b.rs:load");
+    assert_eq!(call(project, "src/a/child.rs", "load"), "src/a.rs:load");
+    assert_eq!(call(project, "src/listed.rs", "load"), "src/b.rs:load");
+}
+
+#[test]
+fn crate_in_a_test_program_is_the_program() {
+    let project: &[File] = &[
+        MANIFEST,
+        ("src/common.rs", "", &["setup"]),
+        ("tests/all/main.rs", "mod common;", &[]),
+        ("tests/all/common/mod.rs", "", &["setup"]),
+        ("tests/all/a.rs", "use crate::common::setup;", &[]),
+        ("tests/one.rs", "mod common;\nuse common::setup;", &[]),
+        ("tests/common/mod.rs", "", &["setup"]),
+    ];
+    assert_eq!(
+        call(project, "tests/all/a.rs", "setup"),
+        "tests/all/common/mod.rs:setup"
+    );
+    assert_eq!(
+        call(project, "tests/one.rs", "setup"),
+        "tests/common/mod.rs:setup"
+    );
+}
+
+#[test]
+fn a_re_export_is_followed_or_the_index_decides() {
+    let project: &[File] = &[
+        MANIFEST,
+        (
+            "src/common/mod.rs",
+            "pub use git::*;\npub use crate::other::named;",
+            &[],
+        ),
+        ("src/common/git.rs", "", &["commit", "twice"]),
+        ("src/common/more.rs", "", &["twice"]),
+        ("src/other.rs", "", &["commit", "named", "lonely", "far"]),
+        ("src/third.rs", "", &["named", "far"]),
+        (
+            "src/top.rs",
+            "use crate::common::{commit, twice, named, lonely, far};",
+            &[],
+        ),
+    ];
+    let from_top = |name| call(project, "src/top.rs", name);
+    // The only one below the named module.
+    assert_eq!(from_top("commit"), "src/common/git.rs:commit");
+    assert_eq!(from_top("twice"), "AMBIGUOUS");
+    // The `pub use` that names it.
+    assert_eq!(from_top("named"), "src/other.rs:named");
+    // The only function of its name.
+    assert_eq!(from_top("lonely"), "src/other.rs:lonely");
+    assert_eq!(from_top("far"), "AMBIGUOUS");
+}
+
+#[test]
+fn an_import_from_another_crate_binds_to_nothing_here() {
+    let project: &[File] = &[
+        MANIFEST,
+        ("src/lib.rs", "pub use outside::passed;", &["own"]),
+        ("src/local.rs", "", &["save", "passed", "read", "own"]),
+        ("src/std_user.rs", "use std::fs::read;", &[]),
+        (
+            "src/main.rs",
+            "use outside::save;\nuse my_app::own;\nuse my_app::passed;",
+            &[],
+        ),
+        ("tests/t.rs", "use my_app::own;", &[]),
+        ("src/unknown.rs", "use mystery::save;", &[]),
+    ];
+    assert_eq!(call(project, "src/std_user.rs", "read"), "UNRESOLVED");
+    assert_eq!(call(project, "src/main.rs", "save"), "UNRESOLVED");
+    assert_eq!(call(project, "src/main.rs", "passed"), "UNRESOLVED");
+    assert_eq!(call(project, "src/main.rs", "own"), "src/lib.rs:own");
+    assert_eq!(call(project, "tests/t.rs", "own"), "src/lib.rs:own");
+    // Neither a dependency nor a module: as before.
+    assert_eq!(call(project, "src/unknown.rs", "save"), "src/local.rs:save");
+}
+
+#[test]
+fn a_member_of_the_workspace_is_not_another_crate() {
+    let project: &[File] = &[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n\
+             [workspace.dependencies]\nshared = { path = \"crates/shared\" }\n\
+             [package]\nname = \"app\"\n[dependencies]\nshared.workspace = true\n",
+            &[],
+        ),
+        (
+            "crates/shared/Cargo.toml",
+            "[package]\nname = \"shared\"\n",
+            &[],
+        ),
+        ("crates/shared/src/db.rs", "", &["open"]),
+        ("crates/shared/src/lib.rs", "pub mod db;", &[]),
+        ("crates/shared/tests/t.rs", "use shared::db::open;", &[]),
+        ("src/db.rs", "", &["open"]),
+        ("src/top.rs", "use shared::db::open;", &[]),
+    ];
+    for caller in ["src/top.rs", "crates/shared/tests/t.rs"] {
+        assert_eq!(
+            call(project, caller, "open"),
+            "crates/shared/src/db.rs:open"
+        );
+    }
+}
+
+#[test]
+fn another_reading_of_the_name_keeps_the_old_answer() {
+    let project: &[File] = &[
+        MANIFEST,
+        ("src/a.rs", "", &["load"]),
+        ("src/b.rs", "", &["load"]),
+        // Its own function and an import in an inline module.
+        ("src/own.rs", "mod tests { use crate::a::load; }", &["load"]),
+        (
+            "src/twice.rs",
+            "fn x() { use crate::a::load; }\nfn y() { use crate::b::load; }",
+            &[],
+        ),
+        ("src/glob.rs", "use crate::a::*;", &[]),
+        // Two different paths, although both mean the same here.
+        (
+            "src/inline.rs",
+            "use crate::b::load;\nmod t { use super::load; }",
+            &[],
+        ),
+    ];
+    assert_eq!(call(project, "src/own.rs", "load"), "src/own.rs:load");
+    assert_eq!(call(project, "src/twice.rs", "load"), "AMBIGUOUS");
+    assert_eq!(call(project, "src/glob.rs", "load"), "AMBIGUOUS");
+    assert_eq!(call(project, "src/inline.rs", "load"), "AMBIGUOUS");
+}
+
+#[test]
+fn a_relative_script_import_names_the_file() {
+    let project: &[File] = &[
+        ("web/a.ts", "", &["load", "save"]),
+        ("web/b.ts", "", &["load", "save", "send"]),
+        ("web/lib/index.ts", "", &[]),
+        ("web/lib/io.ts", "", &["send"]),
+        (
+            "web/top.ts",
+            "import { load } from './a';\nimport { save as store } from './b.js';\n\
+             import { send } from './lib';",
+            &[],
+        ),
+        ("web/package.ts", "import { load } from 'a';", &[]),
+    ];
+    assert_eq!(call(project, "web/top.ts", "load"), "web/a.ts:load");
+    assert_eq!(call(project, "web/top.ts", "store"), "web/b.ts:save");
+    assert_eq!(call(project, "web/top.ts", "send"), "web/lib/io.ts:send");
+    assert_eq!(call(project, "web/package.ts", "load"), "AMBIGUOUS");
+}
+
+#[test]
+fn a_python_from_import_names_the_module() {
+    let project: &[File] = &[
+        ("pkg/a.py", "", &["load"]),
+        ("pkg/b.py", "", &["load"]),
+        ("pkg/sub/c.py", "from ..b import load as fetch", &[]),
+        ("pkg/top.py", "from a import load", &[]),
+        ("app.py", "from pkg.b import load", &[]),
+        ("other.py", "from elsewhere import load", &[]),
+    ];
+    assert_eq!(call(project, "pkg/sub/c.py", "fetch"), "pkg/b.py:load");
+    assert_eq!(call(project, "pkg/top.py", "load"), "pkg/a.py:load");
+    assert_eq!(call(project, "app.py", "load"), "pkg/b.py:load");
+    assert_eq!(call(project, "other.py", "load"), "AMBIGUOUS");
+}
+
+#[test]
+fn a_python_package_is_taken_over_a_module_of_its_name() {
+    let project: &[File] = &[
+        ("pkg/__init__.py", "", &["load"]),
+        ("pkg.py", "", &["load"]),
+        ("app.py", "from pkg import load", &[]),
+    ];
+    assert_eq!(call(project, "app.py", "load"), "pkg/__init__.py:load");
+}

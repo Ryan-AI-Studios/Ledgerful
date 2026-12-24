@@ -40,14 +40,22 @@ fn collect_ts_call_edges(
                         .to_string();
                     if !name.is_empty() {
                         let evidence = format!("call_expr:{name}()");
+                        // A call of a parameter or a local variable is kept
+                        // for its name and never linked.
+                        let (call_kind, resolution_status) = if bound_by_value(node, &name, content)
+                        {
+                            (CallKind::Dynamic, ResolutionStatus::Unresolved)
+                        } else {
+                            (CallKind::Direct, ResolutionStatus::Resolved)
+                        };
                         edges.push(CallEdge {
                             caller_name,
                             caller_file: path.to_path_buf(),
                             callee_name: name,
                             callee_file: None,
-                            call_kind: CallKind::Direct,
-                            resolution_status: ResolutionStatus::Resolved,
-                            confidence: CallKind::Direct.default_confidence(),
+                            resolution_status,
+                            confidence: call_kind.default_confidence(),
+                            call_kind,
                             evidence,
                             self_type: None,
                         });
@@ -127,6 +135,166 @@ fn collect_ts_call_edges(
     }
 }
 
+/// Whether an enclosing function has a parameter or a local of this name. A
+/// `const` of the module itself is not one, and neither is a local function
+/// that the index has as a symbol.
+fn bound_by_value(call: tree_sitter::Node, name: &str, content: &str) -> bool {
+    let mut local = false;
+    let mut child = call;
+    while let Some(node) = child.parent() {
+        let binds = |field: &str| {
+            node.child_by_field_name(field)
+                .is_some_and(|pattern| pattern_binds(pattern, name, content))
+        };
+        match node.kind() {
+            "statement_block" => {
+                if !local && declares_symbol(node, name, content) {
+                    return false;
+                }
+                local |= declares(node, name, content);
+            }
+            "switch_body" => {
+                let mut cursor = node.walk();
+                for case in node.named_children(&mut cursor) {
+                    local |= declares(case, name, content);
+                }
+            }
+            "for_statement" => {
+                local |= node
+                    .child_by_field_name("initializer")
+                    .is_some_and(|d| declaration_binds(d, name, content));
+            }
+            // `for (x of ..)` without `const` or `let` declares nothing.
+            "for_in_statement" => {
+                local |= node.child_by_field_name("kind").is_some() && binds("left");
+            }
+            "catch_clause" => local |= binds("parameter"),
+            "function_declaration"
+            | "function_expression"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "arrow_function"
+            | "method_definition" => {
+                let parameter = binds("parameter")
+                    || node.child_by_field_name("parameters").is_some_and(|list| {
+                        let mut cursor = list.walk();
+                        list.named_children(&mut cursor).any(|p| {
+                            p.child_by_field_name("pattern")
+                                .or_else(|| p.child_by_field_name("name"))
+                                .is_some_and(|x| pattern_binds(x, name, content))
+                        })
+                    });
+                if local
+                    || parameter
+                    || node
+                        .child_by_field_name("body")
+                        .is_some_and(|body| declares_var(body, name, content))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        child = node;
+    }
+    false
+}
+
+/// Whether a statement right in `block` declares `name` as a function that the
+/// index has as a symbol: `function name() {}` or `const name = () => ..`.
+fn declares_symbol(block: tree_sitter::Node, name: &str, content: &str) -> bool {
+    let is_name = |n: tree_sitter::Node| {
+        n.child_by_field_name("name")
+            .is_some_and(|x| x.utf8_text(content.as_bytes()) == Ok(name))
+    };
+    let mut cursor = block.walk();
+    block
+        .named_children(&mut cursor)
+        .any(|statement| match statement.kind() {
+            "function_declaration" => is_name(statement),
+            "lexical_declaration" | "variable_declaration" => {
+                let mut cursor = statement.walk();
+                statement.named_children(&mut cursor).any(|declarator| {
+                    is_name(declarator)
+                        && declarator
+                            .child_by_field_name("value")
+                            .is_some_and(is_arrow_function)
+                })
+            }
+            _ => false,
+        })
+}
+
+fn is_arrow_function(value: tree_sitter::Node) -> bool {
+    match value.kind() {
+        "arrow_function" => true,
+        "parenthesized_expression" | "as_expression" | "satisfies_expression" => {
+            value.named_child(0).is_some_and(is_arrow_function)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a statement right in `block` declares `name`.
+fn declares(block: tree_sitter::Node, name: &str, content: &str) -> bool {
+    let mut cursor = block.walk();
+    block
+        .named_children(&mut cursor)
+        .any(|s| declaration_binds(s, name, content))
+}
+
+fn declaration_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
+    let named = |n: tree_sitter::Node| {
+        n.child_by_field_name("name")
+            .is_some_and(|x| pattern_binds(x, name, content))
+    };
+    match node.kind() {
+        "lexical_declaration" | "variable_declaration" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor).any(named)
+        }
+        "function_declaration" | "generator_function_declaration" => named(node),
+        _ => false,
+    }
+}
+
+/// A `var` belongs to its whole function, from any block of it.
+fn declares_var(node: tree_sitter::Node, name: &str, content: &str) -> bool {
+    match node.kind() {
+        "variable_declaration" => return declaration_binds(node, name, content),
+        "function_declaration"
+        | "function_expression"
+        | "generator_function"
+        | "generator_function_declaration"
+        | "arrow_function"
+        | "method_definition" => return false,
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|c| declares_var(c, name, content))
+}
+
+fn pattern_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            node.utf8_text(content.as_bytes()) == Ok(name)
+        }
+        "pair_pattern" => node
+            .child_by_field_name("value")
+            .is_some_and(|v| pattern_binds(v, name, content)),
+        "assignment_pattern" | "object_assignment_pattern" => node
+            .child_by_field_name("left")
+            .is_some_and(|l| pattern_binds(l, name, content)),
+        "object_pattern" | "array_pattern" | "rest_pattern" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .any(|c| pattern_binds(c, name, content))
+        }
+        _ => false,
+    }
+}
+
 /// Walk up to find the nearest enclosing function/arrow function and return its name.
 fn find_ts_enclosing_function(node: tree_sitter::Node, content: &str) -> String {
     let mut current = node.parent();
@@ -173,6 +341,52 @@ mod tests {
     use super::*;
     use crate::index::call_graph::CallKind;
     use std::path::Path;
+
+    /// The kinds of the calls of `load` in `content`, in order.
+    fn load_calls(content: &str) -> Vec<CallKind> {
+        extract_calls(Path::new("test.ts"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.callee_name == "load")
+            .map(|e| e.call_kind)
+            .collect()
+    }
+
+    #[test]
+    fn a_call_of_a_parameter_or_local_is_a_call_of_a_value() {
+        for content in [
+            "function run(load: () => void) { load(); }",
+            "function run({ load }: Props) { load(); }",
+            "const run = load => load();",
+            "function run() { const load = make(); load(); }",
+            "function run() { const [a, load = x] = make(); if (a) { load(); } }",
+            "function run() { if (x) { var load = make(); } load(); }",
+            "function run() { const load = useCallback(() => {}); load(); }",
+            "function run() { const load = function () {}; load(); }",
+            "function run() { function load() {} return (load: F) => load(); }",
+            "function run() { for (const load of all()) { load(); } }",
+            "function run(load: F) { items.forEach(() => load()); }",
+        ] {
+            assert_eq!(load_calls(content), [CallKind::Dynamic], "{content}");
+        }
+    }
+
+    #[test]
+    fn a_call_that_no_local_reaches_stays_a_plain_call() {
+        for content in [
+            "function run() { load(); }",
+            "const load = make(); function run() { load(); }",
+            "function run() { { const load = 1; } load(); }",
+            "function other(load: F) {} function run() { load(); }",
+            "function run(x: { load: number }) { load(); }",
+            "function run() { const { load: other } = make(); load(); }",
+            "function run() { function load() {} load(); }",
+            "function run() { const load = () => {}; items.forEach(() => load()); }",
+            "function run(load: F) { const load2 = 1; { const load = async () => {}; load(); } }",
+        ] {
+            assert_eq!(load_calls(content), [CallKind::Direct], "{content}");
+        }
+    }
 
     #[test]
     fn test_extract_calls_named_function() {

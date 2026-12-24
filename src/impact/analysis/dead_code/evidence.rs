@@ -151,7 +151,8 @@ impl<'a> ConfidenceScorer<'a> {
                    AND ps.symbol_name IN ( \
                      SELECT e.unresolved_callee FROM structural_edges e \
                      JOIN project_files cf ON e.caller_file_id = cf.id \
-                     WHERE e.unresolved_callee IS NOT NULL AND e.call_kind = 'DIRECT' \
+                     WHERE e.unresolved_callee IS NOT NULL \
+                       AND e.call_kind IN ('DIRECT', 'DYNAMIC') \
                        AND e.resolution_status IN ('AMBIGUOUS', 'UNRESOLVED', 'CAPPED') \
                        AND cf.file_path LIKE '%.rs')",
             )

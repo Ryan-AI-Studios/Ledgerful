@@ -4,8 +4,9 @@ use crate::index::languages;
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
-    FileFacts, ResolveCandidate, ResolveInput, build_resolve_maps, file_facts, is_callable_kind,
-    resolve_callee, resolve_candidate_from_row, rust_method_call,
+    FileFacts, ImportIndex, Imports, ResolveCandidate, ResolveInput, build_resolve_maps,
+    file_facts, is_callable_kind, resolve_callee, resolve_candidate_from_row, rust_method_call,
+    unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
@@ -19,7 +20,7 @@ use tracing::{info, warn};
 
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges};
 use super::state;
-use super::types::{CallGraphStats, ResolutionStatus};
+use super::types::{CallGraphStats, CallKind, ResolutionStatus};
 
 /// The columns of a `project_symbols` row that the edges of its file need.
 struct FileSymbolRow {
@@ -40,6 +41,7 @@ struct CallContext {
     module_path_by_file: HashMap<i64, String>,
     bindings_by_file: HashMap<i64, HashMap<String, BindingInfo>>,
     files: FileFacts,
+    imports: ImportIndex,
 }
 
 /// What one file gave.
@@ -120,7 +122,7 @@ impl CallContext {
                 .get(&file_id)
                 .unwrap_or(&empty_bindings);
             let caller_module = self.module_path_by_file.get(&file_id);
-            let resolved = resolve_callee(ResolveInput {
+            let input = ResolveInput {
                 callee_name: &call_edge.callee_name,
                 caller_file_id: file_id,
                 candidates_by_bare_name: &self.candidates_by_bare,
@@ -130,7 +132,16 @@ impl CallContext {
                 module_path_by_file: &self.module_path_by_file,
                 rust_method_call: rust_method_call(call_edge, file_id, &self.files),
                 files: &self.files,
-            });
+                imports: Some(Imports {
+                    index: &self.imports,
+                    bindings: &self.bindings_by_file,
+                }),
+            };
+            let resolved = if call_edge.call_kind == CallKind::Dynamic {
+                unlinked_call(&call_edge.callee_name)
+            } else {
+                resolve_callee(input)
+            };
 
             let callee_is_public = resolved
                 .callee_symbol_id
@@ -382,6 +393,11 @@ impl<'a> CallGraphBuilder<'a> {
         let bindings_by_file = crate::index::rows::load_all_file_bindings(conn)?;
         let files = file_facts(file_paths.iter().map(|(id, path)| (*id, path.as_str())));
 
+        let imports = ImportIndex::new(
+            &self.repo_path,
+            file_paths.iter().map(|(id, path)| (*id, path.as_str())),
+        );
+
         let has_symbols = !symbol_rows.is_empty();
         let mut uncovered_code_file = false;
 
@@ -402,6 +418,7 @@ impl<'a> CallGraphBuilder<'a> {
             module_path_by_file,
             bindings_by_file,
             files,
+            imports,
         };
         let repo_path = self.repo_path.as_path();
 

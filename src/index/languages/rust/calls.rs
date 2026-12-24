@@ -39,14 +39,22 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                         .to_string();
                     if !name.is_empty() {
                         let evidence = format!("call_expr:{}()", name);
+                        // A call of a parameter or a local variable is kept
+                        // for its name and never linked.
+                        let (call_kind, resolution_status) = if bound_by_value(node, &name, content)
+                        {
+                            (CallKind::Dynamic, ResolutionStatus::Unresolved)
+                        } else {
+                            (CallKind::Direct, ResolutionStatus::Resolved)
+                        };
                         edges.push(CallEdge {
                             caller_name,
                             caller_file: path.to_path_buf(),
                             callee_name: name,
                             callee_file: None,
-                            call_kind: CallKind::Direct,
-                            resolution_status: ResolutionStatus::Resolved,
-                            confidence: CallKind::Direct.default_confidence(),
+                            resolution_status,
+                            confidence: call_kind.default_confidence(),
+                            call_kind,
                             evidence,
                             self_type: None,
                         });
@@ -121,6 +129,104 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_call_edges(path, child, content, edges);
+    }
+}
+
+/// Whether a parameter or a local variable of this name is in scope at `call`.
+/// A nested `fn` is a function, and it sees no local of the function around it.
+fn bound_by_value(call: Node, name: &str, content: &str) -> bool {
+    let binds = |node: Node, field: &str| {
+        node.child_by_field_name(field)
+            .is_some_and(|pattern| pattern_binds(pattern, name, content))
+    };
+    // A condition without `let` binds nothing.
+    let condition_binds = |node: Node| {
+        node.child_by_field_name("condition").is_some_and(|c| {
+            matches!(c.kind(), "let_condition" | "let_chain") && pattern_binds(c, name, content)
+        })
+    };
+    let mut child = call;
+    while let Some(node) = child.parent() {
+        let came_from = |field: &str| node.child_by_field_name(field) == Some(child);
+        let bound = match node.kind() {
+            "block" => {
+                let mut cursor = node.walk();
+                let statements: Vec<Node> = node.named_children(&mut cursor).collect();
+                // Only a `let` that ends before the call: `let x = x();` calls
+                // the outer `x`.
+                if statements.iter().any(|s| {
+                    s.kind() == "let_declaration"
+                        && s.end_byte() <= child.start_byte()
+                        && binds(*s, "pattern")
+                }) {
+                    return true;
+                }
+                if statements.iter().any(|s| {
+                    s.kind() == "function_item"
+                        && s.child_by_field_name("name")
+                            .is_some_and(|n| n.utf8_text(content.as_bytes()) == Ok(name))
+                }) {
+                    return false;
+                }
+                false
+            }
+            "function_item" => return binds(node, "parameters"),
+            "closure_expression" => binds(node, "parameters"),
+            "for_expression" => came_from("body") && binds(node, "pattern"),
+            // The guard of the arm sees the pattern too.
+            "match_arm" => binds(node, "pattern"),
+            "if_expression" => came_from("consequence") && condition_binds(node),
+            "while_expression" => came_from("body") && condition_binds(node),
+            // A later condition of `if let .. && ..`.
+            "let_chain" => {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor).any(|c| {
+                    c.kind() == "let_condition"
+                        && c.end_byte() <= child.start_byte()
+                        && binds(c, "pattern")
+                })
+            }
+            _ => false,
+        };
+        if bound {
+            return true;
+        }
+        child = node;
+    }
+    false
+}
+
+/// Whether the pattern, parameter list or `let` condition binds `name`.
+fn pattern_binds(node: Node, name: &str, content: &str) -> bool {
+    match node.kind() {
+        "identifier" | "shorthand_field_identifier" => {
+            node.utf8_text(content.as_bytes()) == Ok(name)
+        }
+        "scoped_identifier" | "macro_invocation" | "range_pattern" | "const_block"
+        | "attribute_item" => false,
+        "parameter" | "let_condition" => node
+            .child_by_field_name("pattern")
+            .is_some_and(|p| pattern_binds(p, name, content)),
+        "field_pattern" => node
+            .child_by_field_name("pattern")
+            .or_else(|| node.child_by_field_name("name"))
+            .is_some_and(|p| pattern_binds(p, name, content)),
+        // An expression of a `let` chain binds nothing.
+        "let_chain" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .any(|c| c.kind() == "let_condition" && pattern_binds(c, name, content))
+        }
+        "binary_expression" | "call_expression" | "unary_expression" => false,
+        _ => {
+            // Not the path of `Some(..)` or `Point { .. }`, nor a match guard.
+            let skipped = node
+                .child_by_field_name("type")
+                .or_else(|| node.child_by_field_name("condition"));
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .any(|c| Some(c) != skipped && pattern_binds(c, name, content))
+        }
     }
 }
 
@@ -217,6 +323,53 @@ mod tests {
     use super::*;
     use crate::index::call_graph::CallKind;
     use std::path::Path;
+
+    /// The kinds of the calls of `load` in `content`, in order.
+    fn load_calls(content: &str) -> Vec<CallKind> {
+        extract_calls(Path::new("test.rs"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.callee_name == "load")
+            .map(|e| e.call_kind)
+            .collect()
+    }
+
+    #[test]
+    fn a_call_of_a_parameter_or_local_is_a_call_of_a_value() {
+        for content in [
+            "fn run(load: impl Fn()) { load() }",
+            "fn run((a, load): (u8, F)) { load() }",
+            "fn run() { let f = |load: F| load(); }",
+            "fn run() { let f = |load| { load() }; }",
+            "fn run() { let load = make(); load(); }",
+            "fn run() { let (mut load, _) = make(); if x { load() } }",
+            "fn run(load: F) { let f = || load(); }",
+            "fn run() { if let Some(load) = find() { load(); } }",
+            "fn run() { match find() { Some(load) if load() => {} _ => {} } }",
+            "fn run() { for load in all() { load(); } }",
+            "fn run() { while let Ok(Job { load }) = next() { load(); } }",
+        ] {
+            assert_eq!(load_calls(content), [CallKind::Dynamic], "{content}");
+        }
+    }
+
+    #[test]
+    fn a_call_that_no_local_reaches_stays_a_plain_call() {
+        for content in [
+            "fn run() { load(); let load = 1; }",
+            "fn run() { let load = load(); }",
+            "fn run() { { let load = 1; } load(); }",
+            "fn run(load: F) { fn inner() { load(); } }",
+            "fn run(load: F) { fn load() {} load(); }",
+            "fn run() { if let Some(load) = load() {} }",
+            "fn run() { if let Some(load) = find() {} else { load(); } }",
+            "fn run() { for load in load() {} }",
+            "fn run(x: load) { load(); }",
+            "fn run() { if x.load { load(); } }",
+        ] {
+            assert_eq!(load_calls(content), [CallKind::Direct], "{content}");
+        }
+    }
 
     #[test]
     fn scoped_identifier_stores_dotted_qn_form() {
@@ -348,6 +501,7 @@ fn caller() {
             module_path_by_file: &modules,
             rust_method_call: None,
             files: &std::collections::HashMap::new(),
+            imports: None,
         });
         assert_eq!(r.status, ResolutionStatus::Resolved);
         assert_eq!(r.callee_symbol_id, Some(1));

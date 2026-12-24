@@ -27,7 +27,7 @@ correctly external by design (see honesty ceiling below).
 | **A** | Shipped | Restrict candidates to `Function` / `Method`; same-file preference on collisions; one shared resolver for full + incremental index |
 | **B** | Shipped | Read `qualified_name` (e.g. `Foo.new`); Python/TS method QN backfill; dotted member callees so `json.loads` / `axios.get` do not false-resolve to a local bare name or same-file Method |
 | **C (module + import bindings)** | **Shipped (0092 Part 1)** | Persist per-file bindings (`file_bindings` / m54) from `use` / `mod` / imports; derive module paths; resolve `crate::` / `self::` / `super::` and first-segment-local callees **only** when an enumerable binding proves locality |
-| **C (package roots / manifests)** | **Declined by default (0092 Part 2)** | Cargo workspace / nested `go.mod` / `tsconfig` paths / Python layout — gated; not built without a multi-package fixture |
+| **C (package roots / manifests)** | **Declined by default (0092 Part 2)**, except `Cargo.toml` for plain calls (0760) | Cargo workspace / nested `go.mod` / `tsconfig` paths / Python layout — gated; not built without a multi-package fixture |
 
 ## Algorithm (shared: `src/index/resolve.rs`)
 
@@ -59,6 +59,8 @@ were not possible, not that this one is the target: the name can still be a
 closure, a macro or a symbol outside the index.
 
 1. **Normalize** the callee for QN lookup: replace `::` with `.` (`Foo::new` → `Foo.new`).
+   A plain call whose name an import of the calling file binds is decided by
+   the import first; see [A plain call and its import](#a-plain-call-and-its-import-0760).
 2. **Module + binding arm (0092, ahead of QN)** for multi-segment names:
    - `crate` / `self` / `super` rooted paths expand via the caller's module path
      and match callables whose declaring file sits under the target module.
@@ -94,8 +96,8 @@ closure, a macro or a symbol outside the index.
 
      A name that two `use` declarations of one file bind to different paths is
      not looked up this way: one of the paths is taken as a module, as before
-     0731. An import of the package by its own name (`my_crate::Type`) counts as
-     external and stays `UNRESOLVED`.
+     0731. In a path of several segments, an import of the package by its own
+     name (`my_crate::Type`) counts as external and stays `UNRESOLVED`.
 3. **Qualified match** (when the name contains `.` or is an exact QN key): among callable kinds only.
    - 1 match → `RESOLVED`
    - \>1 → `AMBIGUOUS`
@@ -137,6 +139,74 @@ caller's module path and bindings.
 
 Language call extractors receive a `&[Symbol]` slice (real qualified names from the index),
 but extractors do not yet consume that slice — plumbing is live for a future consumer.
+
+## A plain call and its import (0760)
+
+`use crate::a::load;` then `load()` goes to the `load` that the import names,
+even when other files have a `load`. An `as` import looks up the original name.
+Only functions that are not methods are candidates. Implemented in
+`src/index/resolve/imports.rs`.
+
+**Rust.** `crate` is the crate of the calling file by Cargo's layout: `src/`,
+each `src/bin` program, and each program in `tests`, `benches` and `examples`
+(a folder with a `main.rs` is one program; files of the folder itself that no
+such program holds share `crate::`). `self` and `super` are read as for imported
+types above, and a child module needs its `mod` line in the file. The `[lib]`
+or package name in `Cargo.toml` leads to the library of the package, and the
+name of a `path` or workspace dependency to the library of that package.
+
+1. The module of the import declares the function: that one. Declared twice:
+   `AMBIGUOUS`.
+2. Otherwise a `use` of the name in that module is followed, through up to four
+   files.
+3. Otherwise (`pub use child::*`, a `#[path]` module, a macro): the only function
+   of that name in the index; of several, the only one below the named module;
+   else `AMBIGUOUS`.
+
+`std`, `core`, `alloc`, `proc_macro` and a dependency of the `Cargo.toml`
+without a `path` are other crates: the call is `UNRESOLVED`, also when the
+project has a function of that name. A dependency replaced by `[patch]` counts
+as another crate.
+
+**TypeScript and JavaScript.** `import { name } from './module'` (or `../`)
+goes to the function in that file, or below the folder of an `index` file.
+**Python.** `from module import name` does the same for `module.py` or
+`module/__init__.py`, beside the calling file or (for an absolute module) at the
+top of the repository. A default import, a package specifier such as `'react'`,
+a `tsconfig` alias and a module in another source folder are not followed.
+
+**A value of the name (rule 1).** When the name of a plain Rust, TypeScript or
+Python call is a parameter or a local variable there, the call goes to that
+value. The row is stored as `DYNAMIC` and `UNRESOLVED` and is never linked,
+also without an import; `dead-code` still counts the name as a possible use.
+Rust: a parameter of the function or of a closure around the call, or a `let`,
+`if let`, `while let`, `match` or `for` pattern in scope; a nested `fn` sees
+none of its outer function's. TypeScript: a parameter, or a `const`, `let` or
+`var` inside an enclosing function, but not a nested `function name() {}` or
+`const name = () => ..`, which are functions of the file. Python: a parameter or an
+assignment in an enclosing function, except a `global` name or a nested `def`.
+Calls inside Rust macros are not indexed at all.
+
+The import does not decide, and the lookup by name below stays, when:
+
+- the calling file declares a function of that name itself;
+- two `use` declarations of the file bind the name to different paths, even two
+  spellings of one path (`crate::a::load` and, in `mod tests`, `super::load`);
+- the name comes only from a wildcard import;
+- a Rust path starts with something that is neither a module of the file, a
+  dependency nor the package itself, or with a name that another `use` brought;
+- a script or Python import leads to no indexed file with such a function.
+
+A `[lib] path` outside `src/`, or in a subfolder of it, is not read as a crate
+root: imports of that library fall to the lookup by name or to step 3.
+
+A change of `Cargo.toml` alone does not change the index of sources, so
+`ledgerful index --incremental` and the post-commit hook keep the old links. It
+takes effect with the next `ledgerful index` without `--incremental`, or with the
+first build of the call graph after a source file changes.
+
+Bindings are stored for a whole file. A `use` inside one function therefore
+also decides a call of that name elsewhere in the file.
 
 ## Honesty ceiling (quantitative)
 
@@ -376,14 +446,16 @@ counts-only by design** (token budget). Full edges:
 
 The following remain out of reach of a name+path heuristic:
 
-- Re-exports (`pub use`) are not followed (see the imported-type lookup above)
+- Re-exports (`pub use`) are followed only for plain calls, not for names of
+  several parts (see the imported-type lookup above)
 - Glob imports (`use foo::*`, `from x import *`) — recorded non-enumerable; never prove locality
 - Conditional compilation (`#[cfg(...)]`)
 - Macro-generated symbols
 - Dynamic / reflective dispatch
 - Trait / interface dispatch that needs type inference on the receiver
-- Multi-package root mapping (Cargo workspace members, nested `go.mod`,
-  `tsconfig` paths / legacy `baseUrl`) — 0092 Part 2, declined without a fixture
+- Multi-package root mapping for names of several parts (Cargo workspace
+  members), nested `go.mod`, `tsconfig` paths / legacy `baseUrl` — 0092 Part 2,
+  declined without a fixture
 
 ## External stays external
 
