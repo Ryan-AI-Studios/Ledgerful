@@ -965,29 +965,47 @@ fn without_apostrophes(query: &str) -> String {
 fn tolerant_query_text(query: &str, is_field: impl Fn(&str) -> bool) -> String {
     let blanked = query.replace(['(', ')', '[', ']', '{', '}', '^'], " ");
     let sentence = blanked.split_whitespace().nth(1).is_some();
-    let words: Vec<String> = blanked
-        .split_whitespace()
-        .filter(|word| *word != "*")
-        .map(|word| {
-            // `--no-verify` is the name of a flag, not an exclusion.
-            let word = word.strip_prefix("--").unwrap_or(word);
-            let starts_syntax = word
-                .trim_start_matches(['+', '-'])
-                .starts_with(['/', '<', '>']);
-            let word = if starts_syntax {
-                word.trim_start_matches(['+', '-', '/', '<', '>'])
-            } else {
-                word
-            };
-            match word.split_once(':') {
-                Some((name, _)) if sentence && !is_field(name.trim_start_matches(['+', '-'])) => {
-                    word.replace(':', " ")
+    let mut words: Vec<String> = Vec::new();
+    for word in blanked.split_whitespace() {
+        // `--no-verify` is the name of a flag, not an exclusion.
+        let word = word.strip_prefix("--").unwrap_or(word);
+        match word.split_once(':') {
+            Some((name, _)) if sentence && !is_field(name.trim_start_matches(['+', '-'])) => {
+                // `C:/dev`: every part after the first is plain text.
+                for (i, part) in word.split(':').enumerate() {
+                    let part = if i == 0 {
+                        part
+                    } else {
+                        part.trim_start_matches(['+', '-'])
+                    };
+                    words.push(without_leading_syntax(part).to_string());
                 }
-                _ => word.to_string(),
             }
-        })
-        .collect();
+            // `path:/src` opens a regex that `path:/src/` closes.
+            Some((name, value)) if value.starts_with('/') && !value[1..].ends_with('/') => {
+                match value.trim_start_matches('/') {
+                    "" => words.push(name.to_string()),
+                    value => words.push(format!("{name}:{value}")),
+                }
+            }
+            _ => words.push(without_leading_syntax(word).to_string()),
+        }
+    }
+    // A sign on its own (`the cache - why`) would act on the word after it.
+    words.retain(|word| !word.chars().all(|c| matches!(c, '+' | '-' | '*')));
     words.join(" ")
+}
+
+/// `/health`, `-/health` and `<T` without the signs that open a regex or range.
+fn without_leading_syntax(word: &str) -> &str {
+    if word
+        .trim_start_matches(['+', '-'])
+        .starts_with(['/', '<', '>'])
+    {
+        word.trim_start_matches(['+', '-', '/', '<', '>'])
+    } else {
+        word
+    }
 }
 
 #[cfg(test)]
@@ -1570,12 +1588,22 @@ mod tests {
             "it's [ zebra",
             "error: zebra",
             "it's a^ zebra",
+            "the cache - zebra",
+            "is it slow -- zebra",
+            "why does C:/dev fail for zebra",
+            "error:/health returns zebra",
+            "path:/nowhere zebra",
+            "path:/ zebra",
         ] {
             assert!(
                 paths(query).contains(&"src/zebra.rs".to_string()),
                 "query: {query:?}"
             );
         }
+        // An exclusion beside other words still excludes.
+        let kept = paths("it's the file's text -zebra");
+        assert!(kept.contains(&"src/text.rs".to_string()), "{kept:?}");
+        assert!(!kept.contains(&"src/zebra.rs".to_string()), "{kept:?}");
         assert!(paths("the --zebra flag").contains(&"src/zebra.rs".to_string()));
         assert!(paths("--zebra").contains(&"src/zebra.rs".to_string()));
         // Exclusions only find neither what they exclude nor everything else,
