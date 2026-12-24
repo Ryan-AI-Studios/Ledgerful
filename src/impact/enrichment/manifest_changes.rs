@@ -1,13 +1,13 @@
 //! Which declared dependencies of each changed `Cargo.toml` and `package.json`
 //! differ from the previous version (0769).
 
-use crate::commands::config_verify::strip_url_userinfo;
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
 use crate::impact::packet::{
     ChangedFile, DependencyChange, DependencyEdit, DependencyKind, ImpactPacket, ManifestChange,
     ManifestDifference, PreviousContent, primary_changes,
 };
 use crate::util::fs::read_to_string_with_encoding;
+use crate::util::url_text::{redact_url_query, strip_url_userinfo};
 use miette::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -237,7 +237,7 @@ fn cargo_requirement(detail: &toml::Table) -> String {
     if let Some(version) = text("version") {
         version.to_string()
     } else if let Some(url) = text("git") {
-        format!("git {}", strip_url_userinfo(url))
+        format!("git {}", shown(url))
     } else if let Some(path) = text("path") {
         format!("path {path}")
     } else if detail.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
@@ -246,6 +246,19 @@ fn cargo_requirement(detail: &toml::Table) -> String {
         // Cargo takes any version then.
         "*".to_string()
     }
+}
+
+/// A requirement without the user part and the query values of a URL. What
+/// follows `#` stays: it names a tag or commit.
+fn shown(written: &str) -> String {
+    if !written.contains("://") {
+        return written.to_string();
+    }
+    let (url, reference) = match written.find('#') {
+        Some(at) => written.split_at(at),
+        None => (written, ""),
+    };
+    format!("{}{reference}", redact_url_query(&strip_url_userinfo(url)))
 }
 
 fn npm_declarations(text: &str) -> Option<Declarations> {
@@ -261,7 +274,7 @@ fn npm_declarations(text: &str) -> Option<Declarations> {
             found.entry(name.clone()).or_default().push(Declaration {
                 kind,
                 place: section.to_string(),
-                requirement: strip_url_userinfo(written),
+                requirement: shown(written),
                 settings: BTreeMap::from([("version".to_string(), written.to_string())]),
             });
         }

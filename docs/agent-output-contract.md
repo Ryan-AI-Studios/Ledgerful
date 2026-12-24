@@ -2264,7 +2264,8 @@ dependencies with the previous version of the file.
   requirement does not. A dependency that moves between sections is one reason,
   such as `Dependency changed: {name}: development → normal`.
 - The requirement is the version, or `git ..`, `path ..` or `workspace`, or `*`
-  when none is written. URL credentials are not shown.
+  when none is written. The user part
+  and the query values of a URL are not shown.
 - An entry of `dev-dependencies` or `devDependencies` starts with
   `Development dependency`, one of `build-dependencies` with `Build dependency`.
   A new or removed name is one reason, named for its strongest section.

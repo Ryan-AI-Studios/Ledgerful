@@ -304,6 +304,13 @@ fn url_credentials_are_not_shown() {
         ),
         ["Dependency changed: a git+https://example.com/a#v1 → git+https://example.com/a#v2"]
     );
+    assert_eq!(
+        npm(
+            "{}",
+            r#"{"dependencies":{"a":"https://example.com/a.tgz?token=secret"}}"#
+        ),
+        ["Dependency added: a https://example.com/a.tgz?token=redacted"]
+    );
 }
 
 #[test]
