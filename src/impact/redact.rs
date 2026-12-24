@@ -317,7 +317,7 @@ mod tests {
             old_path: None,
             is_staged: false,
             symbols: Some(vec![Symbol {
-                name: "AIzaSyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q".to_string(),
+                name: format!("AIza{}", "x".repeat(35)),
                 kind: SymbolKind::Constant,
                 is_public: false,
                 cognitive_complexity: None,
