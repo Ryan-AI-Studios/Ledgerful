@@ -202,7 +202,7 @@ pub(crate) fn persist_semantic_chunks(
             emit_semantic_progress(
                 json,
                 &format!(
-                    "Semantic index: rebuilding HNSW (~{total_after} total snippets; batch {} new) (may take several minutes)…",
+                    "Semantic index: rebuilding HNSW (~{total_after} total snippets; batch {} new)…",
                     flat_chunks.len()
                 ),
             );
