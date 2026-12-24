@@ -7,14 +7,34 @@ use crate::commands::web::types::{
 use crate::git::repo::open_repo;
 use crate::git::status::get_repo_status;
 use crate::impact::hotspots::query_file_complexities;
+use crate::platform::urn::build_urn;
+use crate::state::graph_kinds::NodeKind;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
+use crate::state::storage_cozo::CozoStorage;
 use miette::Result;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Maximum number of nodes returned by `/api/knowledge-graph`.
 pub(crate) const KG_MAX_LIMIT: usize = 1000;
+
+// Each script joins the `$ids` list on a bound column instead of testing
+// membership, which compares every stored row with the whole list. The body is
+// evaluated in the written order.
+const STORED_NODES: &str = "ids[id] <- $ids\n?[id] := ids[id], *node{id}";
+const NODES_NAMING_FILES: &str = "ids[path] <- $ids\n\
+     ?[id] := *node{id, metadata}, path = maybe_get(metadata, 'source_file'), ids[path]";
+// `edge` has no index on `target`: the second rule scans the edges once.
+const NEIGHBOUR_NODES: &str = "ids[id] <- $ids\n\
+     ?[nid] := ids[s], *edge{source: s, target: nid}, *node{id: nid}\n\
+     ?[nid] := *edge{source: nid, target: t}, ids[t], *node{id: nid}";
+const NODE_DETAILS: &str = "ids[id] <- $ids\n\
+     ?[id, label, category, risk_score, metadata] := \
+     ids[id], *node{id, label, category, risk_score, metadata}";
+const EDGES_AMONG: &str = "ids[id] <- $ids\n\
+     ?[source, target, relation, confidence, provenance_id] := \
+     ids[source], *edge{source, target, relation, confidence, provenance_id}, ids[target]";
 
 // ---------------------------------------------------------------------------
 // Security boundaries endpoint
@@ -84,49 +104,18 @@ pub(crate) fn fetch_knowledge_graph(
         }
     };
 
-    let mut node_ids: Vec<String> = Vec::new();
-    let mut truncated = false;
-
-    if focus_changed {
-        let changed_files = collect_changed_file_paths(layout);
-        if !changed_files.is_empty() {
-            let params = id_list_param("files", &changed_files);
-            let changed_res = cozo.run_script_with_params(
-                "?[id] := *node{id, metadata: meta}, \
-                 source_file = get(meta, 'source_file'), \
-                 source_file in $files",
-                params,
-                cozo::ScriptMutability::Immutable,
-            );
-
-            let mut seed_ids = HashSet::new();
-            if let Ok(res) = changed_res {
-                for row in &res.rows {
-                    if let Some(cozo::DataValue::Str(id)) = row.first() {
-                        seed_ids.insert(id.to_string());
-                    }
-                }
-            }
-
-            if !seed_ids.is_empty() {
-                let mut ids_within_two_hops =
-                    expand_two_hops(cozo, &seed_ids, limit.saturating_mul(2))?;
-                if ids_within_two_hops.len() > limit {
-                    truncated = true;
-                    ids_within_two_hops.truncate(limit);
-                }
-                node_ids = ids_within_two_hops.into_iter().collect();
-            }
-        }
-    }
+    let changed_files = if focus_changed {
+        collect_changed_file_paths(layout)
+    } else {
+        Vec::new()
+    };
+    let (node_ids, truncated) = select_node_ids(cozo, &changed_files, limit)?;
 
     if node_ids.is_empty() {
-        // Fallback: highest-risk nodes when there are no recent changes or focus is off.
-        node_ids = fetch_top_risk_nodes(cozo, limit)?;
-    }
-
-    if node_ids.is_empty() {
-        return Ok(empty_kg_response());
+        return Ok(KnowledgeGraphResponse {
+            truncated,
+            ..empty_kg_response()
+        });
     }
 
     let mut nodes = fetch_node_details(cozo, &node_ids)?;
@@ -253,95 +242,124 @@ fn collect_changed_file_paths(layout: &Layout) -> Vec<String> {
     paths.into_iter().collect()
 }
 
-fn id_list_param(key: &str, ids: &[String]) -> BTreeMap<String, cozo::DataValue> {
-    let mut params = BTreeMap::new();
-    let list: Vec<cozo::DataValue> = ids
-        .iter()
-        .map(|id| cozo::DataValue::Str(id.clone().into()))
-        .collect();
-    params.insert(key.to_string(), cozo::DataValue::List(Box::new(list)));
-    params
-}
-
-/// Return all node IDs within two undirected hops of `seed_ids`, capped at `cap`.
-fn expand_two_hops(
-    cozo: &crate::state::storage_cozo::CozoStorage,
-    seed_ids: &HashSet<String>,
-    cap: usize,
-) -> Result<Vec<String>> {
-    let mut current: HashSet<String> = seed_ids.clone();
-    let seed_vec: Vec<String> = seed_ids.iter().cloned().collect();
-
-    // First hop.
-    let params = id_list_param("ids", &seed_vec);
-    let res = cozo.run_script_with_params(
-        "?[nid] := *edge{source: s, target: nid}, s in $ids \n\
-         ?[nid] := *edge{source: nid, target: s}, s in $ids",
-        params,
-        cozo::ScriptMutability::Immutable,
-    )?;
-    for row in &res.rows {
-        if let Some(cozo::DataValue::Str(id)) = row.first() {
-            current.insert(id.to_string());
-            if current.len() >= cap {
-                break;
-            }
-        }
-    }
-
-    // Second hop, using the expanded first-hop set.
-    let first_hop: Vec<String> = current.iter().cloned().collect();
-    let params = id_list_param("ids", &first_hop);
-    let res = cozo.run_script_with_params(
-        "?[nid] := *edge{source: s, target: nid}, s in $ids \n\
-         ?[nid] := *edge{source: nid, target: s}, s in $ids",
-        params,
-        cozo::ScriptMutability::Immutable,
-    )?;
-    for row in &res.rows {
-        if let Some(cozo::DataValue::Str(id)) = row.first() {
-            current.insert(id.to_string());
-            if current.len() >= cap {
-                break;
-            }
-        }
-    }
-
-    let mut ids: Vec<String> = current.into_iter().collect();
-    ids.sort_unstable();
-    Ok(ids)
-}
-
-fn fetch_top_risk_nodes(
-    cozo: &crate::state::storage_cozo::CozoStorage,
+/// Choose at most `limit` node ids, and say whether the limit left any out.
+/// With no changed file in the graph, these are the highest-risk nodes.
+fn select_node_ids(
+    cozo: &CozoStorage,
+    changed_files: &[String],
     limit: usize,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, bool)> {
+    let seeds = find_changed_nodes(cozo, changed_files);
+    if seeds.is_empty() {
+        fetch_top_risk_nodes(cozo, limit)
+    } else {
+        select_around(cozo, seeds, limit)
+    }
+}
+
+/// File nodes of the changed files, and nodes whose metadata names one.
+fn find_changed_nodes(cozo: &CozoStorage, changed_files: &[String]) -> BTreeSet<String> {
+    let file_ids: Vec<String> = changed_files
+        .iter()
+        .map(|path| build_urn(NodeKind::File, path))
+        .collect();
+
+    let mut found = BTreeSet::new();
+    for (script, values) in [
+        (STORED_NODES, file_ids.as_slice()),
+        (NODES_NAMING_FILES, changed_files),
+    ] {
+        match query_ids(cozo, script, values) {
+            Ok(ids) => found.extend(ids),
+            Err(e) => {
+                tracing::warn!("Changed-node query failed for /api/knowledge-graph: {e}");
+            }
+        }
+    }
+    found
+}
+
+/// The seeds, then the nodes one hop away, then two hops, each group by id.
+fn select_around(
+    cozo: &CozoStorage,
+    seeds: BTreeSet<String>,
+    limit: usize,
+) -> Result<(Vec<String>, bool)> {
+    let mut selected: Vec<String> = seeds.iter().cloned().collect();
+    let mut frontier = selected.clone();
+    let mut seen = seeds;
+
+    for _hop in 0..2 {
+        if selected.len() > limit {
+            break;
+        }
+        let next: Vec<String> = query_ids(cozo, NEIGHBOUR_NODES, &frontier)?
+            .difference(&seen)
+            .cloned()
+            .collect();
+        seen.extend(next.iter().cloned());
+        selected.extend(next.iter().cloned());
+        frontier = next;
+    }
+
+    let truncated = selected.len() > limit;
+    selected.truncate(limit);
+    Ok((selected, truncated))
+}
+
+/// Parameters binding `$ids` to one row per value.
+fn id_rows_param(values: &[String]) -> BTreeMap<String, cozo::DataValue> {
+    let rows: Vec<cozo::DataValue> = values
+        .iter()
+        .map(|value| {
+            cozo::DataValue::List(Box::new(vec![cozo::DataValue::Str(value.as_str().into())]))
+        })
+        .collect();
+    BTreeMap::from([("ids".to_string(), cozo::DataValue::List(Box::new(rows)))])
+}
+
+/// Run a script that joins `$ids` and returns one id column.
+fn query_ids(cozo: &CozoStorage, script: &str, values: &[String]) -> Result<BTreeSet<String>> {
+    if values.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let res = cozo.run_script_with_params(
+        script,
+        id_rows_param(values),
+        cozo::ScriptMutability::Immutable,
+    )?;
+    Ok(res
+        .rows
+        .iter()
+        .filter_map(|row| match row.first() {
+            Some(cozo::DataValue::Str(id)) => Some(id.to_string()),
+            _ => None,
+        })
+        .collect())
+}
+
+fn fetch_top_risk_nodes(cozo: &CozoStorage, limit: usize) -> Result<(Vec<String>, bool)> {
+    // One row more than asked for shows that the limit left nodes out.
     let query = format!(
-        "?[id, risk_score] := *node{{id, risk_score}} \n         :order -risk_score \n         :limit {}",
-        limit
+        "?[id, risk_score] := *node{{id, risk_score}} \n         :order -risk_score, id \n         :limit {}",
+        limit.saturating_add(1)
     );
     let res = cozo.run_script(&query)?;
     let mut ids = Vec::new();
     for row in &res.rows {
         if let Some(cozo::DataValue::Str(id)) = row.first() {
             ids.push(id.to_string());
-            if ids.len() >= limit {
-                break;
-            }
         }
     }
-    Ok(ids)
+    let truncated = ids.len() > limit;
+    ids.truncate(limit);
+    Ok((ids, truncated))
 }
 
-fn fetch_node_details(
-    cozo: &crate::state::storage_cozo::CozoStorage,
-    ids: &[String],
-) -> Result<Vec<KgNode>> {
-    let params = id_list_param("ids", ids);
+fn fetch_node_details(cozo: &CozoStorage, ids: &[String]) -> Result<Vec<KgNode>> {
     let res = cozo.run_script_with_params(
-        "?[id, label, category, risk_score, metadata] := \
-         *node{id, label, category, risk_score, metadata}, id in $ids",
-        params,
+        NODE_DETAILS,
+        id_rows_param(ids),
         cozo::ScriptMutability::Immutable,
     )?;
 
@@ -404,16 +422,10 @@ fn node_complexity(metadata: &Option<serde_json::Value>) -> i32 {
         .unwrap_or(0) as i32
 }
 
-fn fetch_edges_among(
-    cozo: &crate::state::storage_cozo::CozoStorage,
-    ids: &[String],
-) -> Result<Vec<KgEdge>> {
-    let params = id_list_param("ids", ids);
+fn fetch_edges_among(cozo: &CozoStorage, ids: &[String]) -> Result<Vec<KgEdge>> {
     let res = cozo.run_script_with_params(
-        "?[source, target, relation, confidence, provenance_id] := \
-         *edge{source, target, relation, confidence, provenance_id}, \
-         source in $ids, target in $ids",
-        params,
+        EDGES_AMONG,
+        id_rows_param(ids),
         cozo::ScriptMutability::Immutable,
     )?;
 
@@ -448,8 +460,11 @@ fn fetch_edges_among(
 }
 
 #[cfg(test)]
+#[allow(non_snake_case)]
 mod tests {
     use super::*;
+    use crate::state::graph_kinds::EdgeKind;
+    use crate::state::storage_cozo::{GraphEdge, GraphNode};
 
     #[test]
     fn node_file_path_prefers_metadata_source_file() {
@@ -485,5 +500,112 @@ mod tests {
     #[test]
     fn node_complexity_defaults_to_zero() {
         assert_eq!(node_complexity(&None), 0);
+    }
+
+    fn node(id: &str, risk_score: f64, metadata: Option<serde_json::Value>) -> GraphNode {
+        GraphNode {
+            id: id.to_string(),
+            label: id.to_string(),
+            category: NodeKind::File,
+            risk_score,
+            metadata,
+        }
+    }
+
+    fn edge(source: &str, target: &str) -> GraphEdge {
+        GraphEdge {
+            source: source.to_string(),
+            target: target.to_string(),
+            relation: EdgeKind::DependsOn,
+            confidence: 1.0,
+            provenance_id: "seed".to_string(),
+        }
+    }
+
+    const CHANGED: &str = "urn:ledgerful:file:src/zz.rs";
+    const NAMING: &str = "urn:ledgerful:policy:p";
+    const INBOUND: &str = "urn:ledgerful:config_key:in";
+    const TWO_HOPS: &str = "urn:ledgerful:adr:two";
+    const THREE_HOPS: &str = "urn:ledgerful:adr:three";
+    const RISKY: &str = "urn:ledgerful:file:src/other.rs";
+
+    fn seeded() -> CozoStorage {
+        let cozo = CozoStorage::new_in_memory().expect("in-memory store");
+        cozo.insert_nodes(&[
+            node(CHANGED, 0.0, None),
+            node(NAMING, 0.0, Some(json!({ "source_file": "src/zz.rs" }))),
+            node(INBOUND, 0.0, Some(json!({ "effect": "permit" }))),
+            node(TWO_HOPS, 0.0, None),
+            node(THREE_HOPS, 0.0, None),
+            node(RISKY, 0.9, None),
+        ])
+        .expect("nodes");
+        cozo.insert_edges(&[
+            edge(INBOUND, CHANGED),
+            edge(INBOUND, TWO_HOPS),
+            edge(TWO_HOPS, THREE_HOPS),
+            edge(CHANGED, "urn:ledgerful:symbol:no_node"),
+        ])
+        .expect("edges");
+        cozo
+    }
+
+    fn select(cozo: &CozoStorage, changed: &[&str], limit: usize) -> (Vec<String>, bool) {
+        let changed: Vec<String> = changed.iter().map(|path| path.to_string()).collect();
+        select_node_ids(cozo, &changed, limit).expect("selection")
+    }
+
+    #[test]
+    fn select_node_ids__focus__orders_by_distance_then_id() {
+        let cozo = seeded();
+        let changed = ["src/zz.rs", "src/not_in_store.rs"];
+
+        let (ids, truncated) = select(&cozo, &changed, 10);
+        assert_eq!(ids, [CHANGED, NAMING, INBOUND, TWO_HOPS]);
+        assert!(!truncated);
+
+        let (ids, truncated) = select(&cozo, &changed, 4);
+        assert_eq!(ids.len(), 4);
+        assert!(!truncated);
+
+        let (ids, truncated) = select(&cozo, &changed, 3);
+        assert_eq!(ids, [CHANGED, NAMING, INBOUND]);
+        assert!(truncated);
+
+        let (ids, truncated) = select(&cozo, &changed, 1);
+        assert_eq!(ids, [CHANGED]);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn select_node_ids__no_changed_node__falls_back_to_risk() {
+        let cozo = seeded();
+        let unfocused = select(&cozo, &[], 2);
+        assert_eq!(unfocused.0, [RISKY, THREE_HOPS]);
+        assert!(unfocused.1);
+        assert_eq!(select(&cozo, &["src/not_in_store.rs"], 2), unfocused);
+
+        let (ids, truncated) = select(&cozo, &[], 6);
+        assert_eq!(ids.len(), 6);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn select_node_ids__empty_store__selects_nothing() {
+        let cozo = CozoStorage::new_in_memory().expect("in-memory store");
+        assert_eq!(select(&cozo, &["src/zz.rs"], 10), (Vec::new(), false));
+    }
+
+    #[test]
+    fn fetch_details_and_edges__missing_id__is_skipped() {
+        let cozo = seeded();
+        let ids = [CHANGED, INBOUND, "urn:ledgerful:file:gone"].map(str::to_string);
+        let nodes = fetch_node_details(&cozo, &ids).expect("nodes");
+        let found: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(found, [INBOUND, CHANGED]);
+        let edges = fetch_edges_among(&cozo, &ids).expect("edges");
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].source, INBOUND);
+        assert_eq!(edges[0].target, CHANGED);
     }
 }
