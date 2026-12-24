@@ -33,6 +33,7 @@
 //! `model_egress_structurally_pinned` (client tests) fails if a model agent or
 //! socket probe is built anywhere else.
 
+use crate::config::machine::AnswersMode;
 use crate::config::model::Provider;
 use crate::config::model::credentials::{ALLOWED_ORIGINS_ENV, PROCESS_URL_VARS, http_origin};
 use crate::local_model::cloud_policy::{
@@ -215,13 +216,59 @@ static HOST_CONFIG_ORIGINS: std::sync::Mutex<HostConfigRegistry> =
     std::sync::Mutex::new(HostConfigRegistry {
         published_seq: 0,
         origins: Vec::new(),
+        answers: None,
     });
+
+/// The cloud provider named with `--backend` for the running command.
+static EXPLICIT_CLOUD: std::sync::Mutex<Option<Provider>> = std::sync::Mutex::new(None);
+
+/// Keeps an explicit cloud `--backend` in force until dropped.
+pub(crate) struct ExplicitCloud(Option<Provider>);
+
+impl Drop for ExplicitCloud {
+    fn drop(&mut self) {
+        *EXPLICIT_CLOUD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = self.0;
+    }
+}
+
+/// Let the command line's cloud `provider` stand above the machine's choice.
+pub(crate) fn allow_explicit_cloud(provider: Provider) -> ExplicitCloud {
+    let mut current = EXPLICIT_CLOUD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ExplicitCloud(current.replace(provider))
+}
+
+/// The cloud provider the command line named, if any.
+pub(crate) fn explicit_cloud() -> Option<Provider> {
+    *EXPLICIT_CLOUD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What this machine allows for answers, `None` without a machine choice.
+/// An explicit cloud backend replaces the choice; without one it changes
+/// nothing.
+pub(crate) fn machine_answers() -> Option<AnswersMode> {
+    let published = HOST_CONFIG_ORIGINS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .answers
+        .clone()?;
+    let explicit = *EXPLICIT_CLOUD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Some(published.with_explicit(explicit))
+}
 
 /// The published host-config origin set and the sequence number of the load
 /// that published it.
 struct HostConfigRegistry {
     published_seq: u64,
     origins: Vec<url::Origin>,
+    answers: Option<AnswersMode>,
 }
 
 /// Sequence of config loads, taken when a load starts.
@@ -238,9 +285,10 @@ pub(crate) fn begin_host_config_load() -> u64 {
 /// swapped in under the lock only if `seq` is newer than the last published
 /// load: a load that started earlier but finishes later is discarded.
 /// Returns whether the set was published.
-pub(crate) fn publish_host_config_urls<'a>(
+pub(crate) fn publish_host_config<'a>(
     seq: u64,
     urls: impl IntoIterator<Item = &'a str>,
+    answers: Option<AnswersMode>,
 ) -> bool {
     let mut origins: Vec<url::Origin> = Vec::new();
     for origin in urls.into_iter().filter_map(http_origin) {
@@ -256,17 +304,18 @@ pub(crate) fn publish_host_config_urls<'a>(
     }
     registry.published_seq = seq;
     registry.origins = origins;
+    registry.answers = answers;
     true
 }
 
 /// Test-only: forget every registered host-config origin.
 #[cfg(test)]
 pub(crate) fn clear_host_config_origins() {
-    HOST_CONFIG_ORIGINS
+    let mut registry = HOST_CONFIG_ORIGINS
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .origins
-        .clear();
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.origins.clear();
+    registry.answers = None;
 }
 
 /// Origins the host named: the origin of every process-env model URL

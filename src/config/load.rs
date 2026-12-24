@@ -1,4 +1,5 @@
 use crate::config::error::ConfigError;
+use crate::config::machine::{self, AnswersMode, MachineFile, MachineModels};
 use crate::config::model::Config;
 use crate::config::validate::validate_config;
 use crate::state::layout::Layout;
@@ -49,25 +50,35 @@ pub fn load_config_with_unknown_keys(layout: &Layout) -> Result<(Config, Vec<Str
     // anything is read, so a load that finishes late cannot overwrite a newer
     // load's set.
     let seq = crate::local_model::egress::begin_host_config_load();
-    publish_loaded(seq, load_config_and_host_urls(layout))
+    // The machine file is read apart from the project file, so a broken
+    // project file cannot lift this machine's "off".
+    let machine = machine::read_machine(layout);
+    publish_loaded(
+        seq,
+        machine.models.answers_mode(),
+        load_config_and_host_urls(layout, &machine),
+    )
 }
 
 /// Publish the outcome of the load numbered `seq`: its host URLs on success,
-/// the empty set on error. Returns the loaded config (or the error).
+/// the empty set on error, and the machine's answers mode either way.
+/// Returns the loaded config (or the error).
 pub(crate) fn publish_loaded(
     seq: u64,
+    answers: Option<AnswersMode>,
     loaded: Result<LoadedWithHostUrls>,
 ) -> Result<(Config, Vec<String>)> {
     match loaded {
         Ok((loaded, host_urls)) => {
-            crate::local_model::egress::publish_host_config_urls(
+            crate::local_model::egress::publish_host_config(
                 seq,
                 host_urls.iter().map(String::as_str),
+                answers,
             );
             Ok(loaded)
         }
         Err(error) => {
-            crate::local_model::egress::publish_host_config_urls(seq, std::iter::empty());
+            crate::local_model::egress::publish_host_config(seq, std::iter::empty(), answers);
             Err(error)
         }
     }
@@ -77,8 +88,12 @@ pub(crate) fn publish_loaded(
 pub(crate) type LoadedWithHostUrls = ((Config, Vec<String>), Vec<String>);
 
 /// [`load_config_with_unknown_keys`] without publishing: the loaded config and
-/// the model URLs of a host-controlled template (empty for repository config).
-pub(crate) fn load_config_and_host_urls(layout: &Layout) -> Result<LoadedWithHostUrls> {
+/// the model URLs of a host-controlled template (empty for repository config)
+/// and those written in the machine file.
+pub(crate) fn load_config_and_host_urls(
+    layout: &Layout,
+    machine: &MachineFile,
+) -> Result<LoadedWithHostUrls> {
     let path = layout.config_file();
 
     let content = if path.exists() {
@@ -97,7 +112,7 @@ pub(crate) fn load_config_and_host_urls(layout: &Layout) -> Result<LoadedWithHos
         // The registry is replaced on every load, so a reload that drops an
         // origin de-authorizes it; the caller publishes only after
         // validation.
-        let host_urls: Vec<String> = if host_controlled {
+        let mut host_urls: Vec<String> = if host_controlled {
             config_model_urls(&config)
                 .into_iter()
                 .map(str::to_string)
@@ -105,12 +120,17 @@ pub(crate) fn load_config_and_host_urls(layout: &Layout) -> Result<LoadedWithHos
         } else {
             Vec::new()
         };
-        let loaded = finalize_loaded(config, Vec::new())?;
+        // Only what the machine file literally contains, never the merged config.
+        host_urls.extend(machine.models.host_urls());
+        let loaded = finalize_loaded(config, Vec::new(), &machine.models)?;
         return Ok((loaded, host_urls));
     };
 
     let (config, unknown) = parse_project_toml(&content)?;
-    Ok((finalize_loaded(config, unknown)?, Vec::new()))
+    Ok((
+        finalize_loaded(config, unknown, &machine.models)?,
+        machine.models.host_urls(),
+    ))
 }
 
 /// The default-config template text and whether it is host-controlled.
@@ -138,11 +158,7 @@ fn read_default_template(layout: &Layout) -> Result<(String, bool)> {
         path: "global default config".to_string(),
         source,
     };
-    let host_file = canonical_repo_roots(layout)
-        .filter(|roots| selected_outside_roots(selected, &roots.paths))
-        .filter(|_| !same_repository_as_invocation(selected, layout))
-        .and_then(|roots| open_host_template(selected, &roots));
-    match host_file {
+    match open_host_controlled(selected, layout) {
         Some(mut file) => {
             use std::io::Read;
             let mut content = String::new();
@@ -151,6 +167,18 @@ fn read_default_template(layout: &Layout) -> Result<(String, bool)> {
         }
         None => Ok((fs::read_to_string(selected).map_err(read_failed)?, false)),
     }
+}
+
+/// Open `selected` when it is a host-controlled file (see
+/// [`read_default_template`] for the rule), else `None`.
+pub(crate) fn open_host_controlled(
+    selected: &std::path::Path,
+    layout: &Layout,
+) -> Option<std::fs::File> {
+    canonical_repo_roots(layout)
+        .filter(|roots| selected_outside_roots(selected, &roots.paths))
+        .filter(|_| !same_repository_as_invocation(selected, layout))
+        .and_then(|roots| open_host_template(selected, &roots))
 }
 
 /// True when any checkout enclosing the template belongs to the same
@@ -425,7 +453,7 @@ pub(crate) fn parse_project_toml(content: &str) -> Result<(Config, Vec<String>)>
 fn finalize_config(content: String, unknown: Vec<String>) -> Result<(Config, Vec<String>)> {
     let config: Config =
         toml::from_str(&content).map_err(|e| ConfigError::ParseFailed { source: e })?;
-    finalize_loaded(config, unknown)
+    finalize_loaded(config, unknown, &MachineModels::default())
 }
 
 /// Model endpoint URLs named by `config` (before environment resolution).
@@ -447,9 +475,15 @@ fn config_model_urls(config: &Config) -> Vec<&str> {
     urls
 }
 
-fn finalize_loaded(mut config: Config, unknown: Vec<String>) -> Result<(Config, Vec<String>)> {
+fn finalize_loaded(
+    mut config: Config,
+    unknown: Vec<String>,
+    machine: &MachineModels,
+) -> Result<(Config, Vec<String>)> {
     // Apply environment variable overrides and resolve model settings
     config.local_model = crate::config::model::resolve_local_model_config(&config.local_model);
+    // After the environment, so that "off" clears whatever it or the project names.
+    machine::apply_machine(&mut config, machine, &|name| std::env::var(name).ok());
     config.bridge = crate::config::model::resolve_bridge_config(&config.bridge);
     validate_local_config(&mut config, true)?;
     Ok((config, unknown))
@@ -509,34 +543,44 @@ fn sanitize_verify_steps(config: &mut Config, warn_verify_steps: bool) {
 pub fn doctor_config_findings(layout: &Layout) -> Vec<crate::doctor::finding::DoctorFinding> {
     use crate::doctor::finding::{DoctorCategory, DoctorFinding};
 
+    let mut findings = Vec::new();
+    if let Some(problem) = machine::read_machine(layout).problem {
+        findings.push(DoctorFinding::warn(
+            "machine-config",
+            DoctorCategory::Optional,
+            format!("{problem}. Answers and embeddings are off until it is fixed."),
+        ));
+    }
+
     let path = layout.config_file();
     if !path.exists() {
-        return Vec::new();
+        return findings;
     }
 
     match load_config_with_unknown_keys(layout) {
-        Ok((_cfg, unknown)) if unknown.is_empty() => Vec::new(),
+        Ok((_cfg, unknown)) if unknown.is_empty() => {}
         Ok((_cfg, unknown)) => {
             let keys = unknown.join(", ");
-            vec![DoctorFinding::warn(
+            findings.push(DoctorFinding::warn(
                 "legacy-config",
                 DoctorCategory::Migration,
                 format!(
                     "unknown or retired config key(s) ignored: {keys}. Review the project config in the Ledgerful state directory or run `ledgerful init` to refresh starter config (unknown keys are never a hard error)."
                 ),
-            )]
+            ));
         }
         Err(e) => {
             let reason = load_error_reason(&e);
-            vec![DoctorFinding::warn(
+            findings.push(DoctorFinding::warn(
                 "legacy-config",
                 DoctorCategory::Migration,
                 format!(
                     "Failed to load project config in the Ledgerful state directory ({reason}). Using defaults at runtime; review the project config and rerun ledgerful doctor --json."
                 ),
-            )]
+            ));
         }
     }
+    findings
 }
 
 /// Fixed reason token for a project-config load failure.

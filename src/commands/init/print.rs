@@ -17,7 +17,7 @@ pub(super) fn print_init_status_block(gate_mode: &str) {
     let model_line = if has_local_model {
         "cloud env detected"
     } else {
-        "none (run 'ledgerful setup ai' or set GEMINI_API_KEY / OLLAMA_CLOUD_API_KEY)"
+        "none found in the environment (see 'ledgerful config models')"
     };
     println!("  Model:      {}", model_line);
 

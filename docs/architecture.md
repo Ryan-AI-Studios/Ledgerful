@@ -79,7 +79,7 @@ CLI
     - `verify/`: deterministic verification plan generation, predictive verification (semantic and probability-based), subprocess execution, and explanation generation.
     - `federated/`: sibling schema parsing, path confinement, dependency discovery, and cross-repo impact checks.
     - `gemini/`: mode-specific prompts, narrative prompt construction, prompt sanitization, and subprocess invocation.
-    - `local_model/`: OpenAI-compatible HTTP client for local LLMs, context assembly, and fallback logic.
+    - `local_model/`: OpenAI-compatible HTTP client for local LLMs, context assembly, and cloud provider failover.
     - `embed/`: unified HTTP client and SQLite vector storage for local embedding generation.
     - `semantic/`: AST chunking, logic extraction, and local vector search powered by CozoDB HNSW indices.
     - `search/`: streaming trigram indexing, Tantivy regex execution, and ranked BM25 search.

@@ -68,7 +68,9 @@ pub fn fetch_observability(
     let log_signals = if config.log_paths.is_empty() {
         vec![]
     } else {
-        let local_model = if local_model_config.base_url.is_empty() {
+        let local_model = if local_model_config.base_url.is_empty()
+            && local_model_config.embedding_url.is_none()
+        {
             None
         } else {
             Some(local_model_config)

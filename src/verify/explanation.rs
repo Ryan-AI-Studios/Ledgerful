@@ -20,7 +20,7 @@ impl ExplanationEngine {
         diff_summary: &str,
         historical_outcomes: &[(TestOutcome, f32)],
     ) -> Result<String> {
-        if self.config.base_url.is_empty() {
+        if self.config.base_url.is_empty() && self.config.generation_url.is_none() {
             return Ok("Local model not configured; cannot provide explanation.".to_string());
         }
 
@@ -57,7 +57,7 @@ impl ExplanationEngine {
         diff_summary: &str,
         historical_outcomes: &[(CIJobOutcome, f32)],
     ) -> Result<String> {
-        if self.config.base_url.is_empty() {
+        if self.config.base_url.is_empty() && self.config.generation_url.is_none() {
             return Ok("Local model not configured; cannot provide explanation.".to_string());
         }
 

@@ -1,6 +1,9 @@
 //! Legacy single-backend complete path for `ask` (no provider-priority chain).
 
-use crate::commands::ask::gather::{EvidenceCounts, ask_backend_token, format_ask_meta_line};
+use crate::commands::ask::gather::{
+    EvidenceCounts, ask_backend_token, ask_provider_token, format_ask_meta_line,
+};
+use crate::commands::ask::render::{DegradeCause, render_retrieved_context_for};
 use crate::commands::ask::{
     AskTimeoutKind, Backend, ask_completion_options, degrade_to_context, run_gemini_synthesis,
     sanitize_error_for_logging,
@@ -80,6 +83,8 @@ pub(crate) fn execute_legacy_complete(inputs: LegacyCompleteInputs<'_>) -> Resul
                 );
             }
             eprintln!("Contacting LLM...");
+            // With a chosen cloud provider the local model is not asked (0747).
+            let chosen = crate::local_model::client::chosen_cloud();
 
             match crate::local_model::client::complete_with_hard_deadline(
                 &config.local_model,
@@ -88,9 +93,14 @@ pub(crate) fn execute_legacy_complete(inputs: LegacyCompleteInputs<'_>) -> Resul
                 complete_override,
             ) {
                 Ok(response) => {
+                    let heading = if chosen.is_some() {
+                        "Response:"
+                    } else {
+                        "Local Model Response:"
+                    };
                     println!(
                         "\n{}",
-                        "Local Model Response:".if_supports_color(Stream::Stdout, |s| s
+                        heading.if_supports_color(Stream::Stdout, |s| s
                             .style(Style::new().bold().green()))
                     );
                     println!("{}", response.text);
@@ -99,7 +109,7 @@ pub(crate) fn execute_legacy_complete(inputs: LegacyCompleteInputs<'_>) -> Resul
                         format_ask_meta_line(
                             &evidence,
                             gather_ms,
-                            ask_backend_token(resolved_backend),
+                            chosen.map_or(ask_backend_token(resolved_backend), ask_provider_token),
                             crate::local_model::client::is_length_stop(
                                 response.stop_reason.as_deref()
                             ),
@@ -112,6 +122,21 @@ pub(crate) fn execute_legacy_complete(inputs: LegacyCompleteInputs<'_>) -> Resul
                     let err_str = sanitize_error_for_logging(&raw);
                     // M6/M7: compact for degrade path and miette; full multi-line once on stderr.
                     let compact = crate::local_model::client::compact_completion_error(&err_str);
+                    if let Some(provider) = chosen {
+                        let failed = format!("{} failed: {compact}", provider.display_name());
+                        if !crate::commands::ask::render::is_degradable_error(&raw) {
+                            return Err(miette::miette!("{failed}"));
+                        }
+                        eprintln!(
+                            "{}",
+                            failed.if_supports_color(Stream::Stderr, |s| s.yellow())
+                        );
+                        render_retrieved_context_for(
+                            relevant_chunks,
+                            DegradeCause::CloudUnavailable,
+                        );
+                        return Ok(());
+                    }
                     if crate::commands::ask::render::is_degradable_error(&raw) {
                         // Transport-level failure during synthesis — degrade
                         // to context render instead of hard-failing.
