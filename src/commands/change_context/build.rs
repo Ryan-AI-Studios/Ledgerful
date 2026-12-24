@@ -118,7 +118,7 @@ pub fn build_change_context(
         change_hints.as_ref(),
         risk_level_str(impact.risk_level),
     ));
-    let risk_reasons = trim_reasons(&impact.risk_reasons, opts.detail);
+    let risk_reasons = select_risk_reasons(&impact.risk_reasons, opts.detail);
     let mut warnings = trim_reasons(&analysis_warnings, opts.detail);
     // Never trimmed away: without it a low risk level reads as complete.
     let derived_note = crate::index::derived_rows::risk_note(storage.get_connection());
@@ -164,7 +164,8 @@ pub fn build_change_context(
         head_hash: impact.head_hash.clone(),
         base_ref: opts.base_ref.clone(),
         risk_level: Some(risk_level_str(impact.risk_level).to_string()),
-        risk_reasons,
+        risk_reasons: risk_reasons.chosen,
+        risk_reasons_omitted: risk_reasons.omitted,
         read_set,
         read_set_capped,
         read_set_total_candidates,
@@ -314,6 +315,7 @@ pub(crate) fn not_ready_packet(
         base_ref,
         risk_level: None,
         risk_reasons: Vec::new(),
+        risk_reasons_omitted: None,
         read_set: Vec::new(),
         read_set_capped: false,
         read_set_total_candidates: 0,
@@ -637,12 +639,85 @@ pub(crate) fn risk_level_str(level: RiskLevel) -> &'static str {
     }
 }
 
-pub(crate) fn trim_reasons(reasons: &[String], detail: ChangeContextDetail) -> Vec<String> {
-    let limit = match detail {
+fn reason_limit(detail: ChangeContextDetail) -> usize {
+    match detail {
         ChangeContextDetail::Minimal => 5,
         ChangeContextDetail::Standard => 20,
-    };
-    reasons.iter().take(limit).cloned().collect()
+    }
+}
+
+/// The plain cut, for `analysisWarnings`.
+pub(crate) fn trim_reasons(reasons: &[String], detail: ChangeContextDetail) -> Vec<String> {
+    reasons.iter().take(reason_limit(detail)).cloned().collect()
+}
+
+/// The risk reasons that the packet lists, and how many it leaves out.
+pub(crate) struct SelectedReasons {
+    pub(crate) chosen: Vec<String>,
+    /// `None` when every reason is listed.
+    pub(crate) omitted: Option<usize>,
+}
+
+/// All reasons as they are when they fit. Otherwise the kinds take turns,
+/// first those that say what the change did, then the circumstances in the
+/// places that are left.
+pub(crate) fn select_risk_reasons(
+    reasons: &[String],
+    detail: ChangeContextDetail,
+) -> SelectedReasons {
+    let limit = reason_limit(detail);
+    if reasons.len() <= limit {
+        return SelectedReasons {
+            chosen: reasons.to_vec(),
+            omitted: None,
+        };
+    }
+    let mut changes: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    let mut circumstances: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    for reason in reasons {
+        let kind = reason_kind(reason);
+        let group = if is_circumstance(kind) {
+            &mut circumstances
+        } else {
+            &mut changes
+        };
+        group.entry(kind).or_default().push(reason);
+    }
+    let mut chosen = take_turns(&changes, limit);
+    let left = limit.saturating_sub(chosen.len());
+    chosen.extend(take_turns(&circumstances, left));
+    let omitted = Some(reasons.len().saturating_sub(chosen.len()));
+    SelectedReasons { chosen, omitted }
+}
+
+/// The text before the first `: `, without the ` in {file}` that some kinds name.
+fn reason_kind(reason: &str) -> &str {
+    let kind = reason.split_once(": ").map_or(reason, |(kind, _)| kind);
+    kind.split_once(" in ").map_or(kind, |(kind, _)| kind)
+}
+
+/// Whether a kind of reason describes the surroundings, not the edit itself, or
+/// only counts others.
+fn is_circumstance(kind: &str) -> bool {
+    matches!(
+        kind,
+        "High temporal coupling" | "High volume" | "Moderate volume" | "Advisory"
+    ) || kind.starts_with("(escalated due to ")
+        || kind.starts_with(".. and ")
+}
+
+/// The first reason of each kind, then the second of each, up to `limit`.
+fn take_turns(kinds: &BTreeMap<&str, Vec<&String>>, limit: usize) -> Vec<String> {
+    let turns = kinds.values().map(Vec::len).max().unwrap_or(0);
+    (0..turns)
+        .flat_map(|turn| {
+            kinds
+                .values()
+                .filter_map(move |group| group.get(turn).copied())
+        })
+        .take(limit)
+        .cloned()
+        .collect()
 }
 
 /// Prefer impact-attached gaps (shared orchestrator seeds); else recompute.
