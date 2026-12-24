@@ -149,6 +149,9 @@ const NO_SEED_NOTE: &str =
     "No seed symbols bound to the index (file+name or qualified_name required)";
 pub(crate) const NO_CALLER_NOTE: &str = "No reverse callers found for bound seeds (native resolution included; zero edges is not isolation)";
 
+pub(crate) const NO_REMOVED_CALLER_NOTE: &str =
+    "No call that still names a removed function was found (zero edges is not isolation)";
+
 fn unavailable_sentence(label: &str, exe: &str) -> String {
     format!(
         "Optional SCIP augmentation unavailable for {label}: {exe} not available (capability probe). Native edges are unaffected. This command does not install an indexer."
@@ -704,7 +707,12 @@ pub(crate) fn compute_blast_with_removed(
     // Bound seeds and zero edges: native resolution ran. Capability notes are
     // separate facts and are omitted when any edge was found.
     if all_edges.is_empty() {
-        honesty_notes.push(NO_CALLER_NOTE.to_string());
+        let note = if seeds.is_empty() {
+            NO_REMOVED_CALLER_NOTE
+        } else {
+            NO_CALLER_NOTE
+        };
+        honesty_notes.push(note.to_string());
         push_wired_capability_notes(seeds, augment, &mut honesty_notes);
     }
 
@@ -1030,6 +1038,26 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn blast_removed_without_a_call_says_so() {
+        let conn = setup_conn();
+        let removed = RemovedCallers {
+            ids: BTreeSet::from([-1]),
+            ..RemovedCallers::default()
+        };
+        let blast = compute_blast_with_removed(
+            &conn,
+            &[],
+            &removed,
+            1,
+            3,
+            BlastCaps::default(),
+            &BlastAugment::silent(),
+        )
+        .unwrap();
+        assert_eq!(blast.honesty_notes, [NO_REMOVED_CALLER_NOTE]);
     }
 
     #[test]

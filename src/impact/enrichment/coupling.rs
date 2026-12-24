@@ -3,7 +3,7 @@ use crate::impact::enrichment::affected_flows::{
     AffectedFlowsOpts, AffectedFlowsReport, compute_affected_flows,
 };
 use crate::impact::enrichment::blast::{
-    BlastAugment, BlastCaps, NO_CALLER_NOTE, compute_blast_with_removed,
+    BlastAugment, BlastCaps, NO_CALLER_NOTE, NO_REMOVED_CALLER_NOTE, compute_blast_with_removed,
     derive_structural_couplings, resolve_seeds, unwired_honesty_notes,
 };
 use crate::impact::enrichment::test_gaps::{TestGapsOpts, populate_test_coverage_and_gaps};
@@ -167,7 +167,9 @@ impl CouplingProvider {
                 blast.test_hints = test_hints;
                 if incomplete {
                     // "No reverse callers found" would state what is not known.
-                    blast.honesty_notes.retain(|note| note != NO_CALLER_NOTE);
+                    blast
+                        .honesty_notes
+                        .retain(|note| note != NO_CALLER_NOTE && note != NO_REMOVED_CALLER_NOTE);
                     blast
                         .honesty_notes
                         .push(INCOMPLETE_CALL_GRAPH_NOTE.to_string());

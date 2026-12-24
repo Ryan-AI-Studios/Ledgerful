@@ -41,6 +41,9 @@ struct Target {
     name: String,
     qualified: Option<String>,
     method: bool,
+    /// Another changed file gained one like it: only a call whose path or
+    /// import names the old file counts.
+    moved: bool,
     family: Option<Family>,
     /// The ids of both paths, as the imports know them.
     files: Vec<i64>,
@@ -147,6 +150,10 @@ pub(crate) fn find(
             )
             .into_diagnostic()?;
         for (index, target) in targets.iter().enumerate() {
+            // The seed of the new function finds the calls an index has bound.
+            if target.moved {
+                continue;
+            }
             for path in [&target.path, &target.new_path] {
                 let rows = stmt
                     .query_map(
@@ -249,11 +256,15 @@ pub(crate) fn find(
         }
     }
 
-    Ok(RemovedCallers {
-        ids: (0..targets.len()).map(Target::id).collect(),
-        files: targets.iter().map(|t| t.new_path.clone()).collect(),
-        edges,
-    })
+    // A moved one without a call of its old place changes nothing.
+    let called: HashSet<i64> = edges.iter().map(|e| e.callee_id).collect();
+    let (ids, files) = targets
+        .iter()
+        .enumerate()
+        .filter(|(index, t)| !t.moved || called.contains(&Target::id(*index)))
+        .map(|(index, t)| (Target::id(index), t.new_path.clone()))
+        .unzip();
+    Ok(RemovedCallers { ids, files, edges })
 }
 
 fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {
@@ -267,7 +278,9 @@ fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {
             || new_path.clone(),
             |old| normalize_path(&old.to_string_lossy()),
         );
-        for sym in &comparison.removed_callables {
+        let removed = comparison.removed_callables.iter().map(|sym| (sym, false));
+        let moved = comparison.moved_callables.iter().map(|sym| (sym, true));
+        for (sym, moved) in removed.chain(moved) {
             let qualified = sym.qualified_name.clone().filter(|qn| *qn != sym.name);
             let method = sym.kind == SymbolKind::Method
                 || qualified.as_ref().is_some_and(|qn| qn.contains('.'));
@@ -280,6 +293,7 @@ fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {
                     name: sym.name.clone(),
                     qualified,
                     method,
+                    moved,
                     files: Vec::new(),
                 },
             );
@@ -480,8 +494,14 @@ impl Finder<'_> {
         }
     }
 
-    /// The removed functions of this name and language that `keep` accepts.
+    /// The removed, not moved, functions of this name and language that `keep`
+    /// accepts.
     fn named(&self, family: Family, name: &str, keep: impl Fn(&Target) -> bool) -> Vec<usize> {
+        self.left(family, name, |t| !t.moved && keep(t))
+    }
+
+    /// As [`Self::named`], with the moved ones.
+    fn left(&self, family: Family, name: &str, keep: impl Fn(&Target) -> bool) -> Vec<usize> {
         self.by_name
             .get(name)
             .into_iter()
@@ -495,9 +515,9 @@ impl Finder<'_> {
             .collect()
     }
 
-    /// The removed free functions `name` of one of `files`.
+    /// The free functions `name` that one of `files` lost.
     fn in_files(&self, family: Family, name: &str, files: &[i64]) -> Vec<usize> {
-        self.named(family, name, |t| {
+        self.left(family, name, |t| {
             !t.method && t.files.iter().any(|id| files.contains(id)) && !self.still_imports(t)
         })
     }
@@ -556,7 +576,10 @@ impl Finder<'_> {
             Family::Rust if method_call => t.method,
             // Without an import a plain call stays in its file.
             Family::Rust => !t.method && (glob || t.files.contains(&call.file_id)),
-            Family::Script | Family::Python => !t.method && !method_call,
+            // As in Rust: a parameter or a local can have the name.
+            Family::Script | Family::Python => {
+                !t.method && !method_call && (glob || t.files.contains(&call.file_id))
+            }
             Family::Go => t.method == method_call,
             Family::C => t.method || !method_call,
             Family::Java => true,
@@ -723,6 +746,7 @@ mod tests {
             name: name.to_string(),
             qualified: qualified.map(str::to_string),
             method: qualified.is_some(),
+            moved: false,
             family: Some(Family::Rust),
             files: vec![1],
         }
@@ -766,6 +790,34 @@ mod tests {
         assert_eq!(unique.target_of(&call(2, "len", "METHOD_CALL")), None);
         let namesake = finder(&targets, &[]);
         assert_eq!(namesake.target_of(&call(1, "helper", "DIRECT")), None);
+    }
+
+    #[test]
+    fn a_bare_python_or_script_call_stays_in_its_file_without_a_star_import() {
+        for (family, file) in [
+            (Family::Python, "src/user.py"),
+            (Family::Script, "src/user.ts"),
+        ] {
+            let mut targets = [target("callback", None)];
+            targets[0].family = Some(family);
+            let mut unique = finder(&targets, &["callback"]);
+            let call_in = |file_id| Call {
+                file: file.to_string(),
+                ..call(file_id, "callback", "DIRECT")
+            };
+            assert_eq!(unique.target_of(&call_in(1)), Some(0), "{file}");
+            assert_eq!(unique.target_of(&call_in(2)), None, "{file}");
+            let star = crate::index::bindings::BindingInfo {
+                source_path: "a.*".to_string(),
+                binding_kind: "from_import_wildcard".to_string(),
+                is_enumerable: false,
+                is_local: false,
+            };
+            unique
+                .bindings
+                .insert(2, HashMap::from([("*".to_string(), star)]));
+            assert_eq!(unique.target_of(&call_in(2)), Some(0), "{file}");
+        }
     }
 
     #[test]

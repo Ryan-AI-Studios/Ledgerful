@@ -2210,8 +2210,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   `in a changed file`.
 - A deleted file gives the same reason for each public function and method it
   had, unless another changed file gained it.
-- A call that still names a removed function, private ones too, is a hop-1
-  `blastRadius` edge. It is never `RESOLVED`, its `evidence` starts with
+- A call that still names a removed function, private ones too, or that names
+  the old file of a moved one, is a hop-1 `blastRadius` edge. It is never `RESOLVED`, its `evidence` starts with
   `target_removed:`, and `honestyNotes` says so. The removed function and its
   file are not added to `mustTouchSymbols` or `mustTouchFiles`. See
   [Call-Resolution](Call-Resolution.md).

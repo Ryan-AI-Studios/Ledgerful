@@ -137,10 +137,15 @@ fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>)
             continue;
         };
         let family = language(&change.path);
-        let stays = |sym: &Symbol| !gained.contains(&(family, symbol_match_key(sym)));
-        basis.comparison.removed_callables.retain(stays);
+        let moved = |sym: &Symbol| gained.contains(&(family, symbol_match_key(sym)));
+        let (there, gone): (Vec<Symbol>, Vec<Symbol>) =
+            std::mem::take(&mut basis.comparison.removed_callables)
+                .into_iter()
+                .partition(moved);
+        basis.comparison.moved_callables = there;
+        basis.comparison.removed_callables = gone;
         if change.status == "Deleted" {
-            basis.comparison.missing.retain(stays);
+            basis.comparison.missing.retain(|sym| !moved(sym));
         }
     }
 }

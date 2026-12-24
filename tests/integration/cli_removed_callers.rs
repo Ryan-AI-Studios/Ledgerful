@@ -131,9 +131,9 @@ const EXPECTED: [&str; 4] = [
     "tsRun -> helper",
 ];
 
-fn check_scan(root: &Path) {
+fn check_scan(root: &Path, expected: &[&str]) {
     let packet = json(root, &["scan", "--impact", "--json"]);
-    assert_eq!(removed_calls(&packet), EXPECTED, "{packet}");
+    assert_eq!(removed_calls(&packet), expected, "{packet}");
     let files = packet["blastRadius"]["mustTouchFiles"].to_string();
     for file in ["src/user.rs", "app/user.py", "web/user.ts"] {
         assert!(files.contains(file), "{file}: {packet}");
@@ -154,9 +154,13 @@ fn callers_of_removed_functions_with_an_old_and_a_new_index__slow() {
     ledgerful(root, &["index"]);
     edit(root);
 
-    check_scan(root);
+    check_scan(root, &EXPECTED);
     ledgerful(root, &["index", "--incremental"]);
-    check_scan(root);
+    // `travels` moved and `trip` still names its old place. The older index had
+    // that call bound, so it was a caller of the new function.
+    let mut newer = EXPECTED.to_vec();
+    newer.push("trip -> travels");
+    check_scan(root, &newer);
 }
 
 #[test]
@@ -229,4 +233,60 @@ fn an_updated_caller_is_not_listed_with_an_old_index__slow() {
 
     let packet = json(root, &["scan", "--impact", "--json"]);
     assert_eq!(removed_calls(&packet), ["forgot -> helper"], "{packet}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn the_old_path_of_a_moved_function_or_namesake_is_listed__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n");
+    write(root, "Cargo.toml", MANIFEST);
+    write(root, "src/lib.rs", "pub mod a;\npub mod user;\n");
+    write(
+        root,
+        "src/a.rs",
+        "pub fn helper() {}\n\npub fn travels() -> u8 {\n    1\n}\n",
+    );
+    write(
+        root,
+        "src/user.rs",
+        "pub fn old_helper() {\n    crate::a::helper();\n}\n\n\
+         pub fn new_helper() {\n    crate::a::helper();\n}\n\n\
+         pub fn old_travel() {\n    crate::a::travels();\n}\n\n\
+         pub fn new_travel() {\n    crate::a::travels();\n}\n",
+    );
+    git_add_and_commit(root, "first");
+
+    write(
+        root,
+        "src/lib.rs",
+        "pub mod a;\npub mod far;\npub mod user;\n",
+    );
+    write(root, "src/a.rs", "");
+    write(
+        root,
+        "src/far.rs",
+        "pub fn helper() -> u8 {\n    2\n}\n\npub fn travels() -> u8 {\n    1\n}\n",
+    );
+    write(
+        root,
+        "src/user.rs",
+        "pub fn old_helper() {\n    crate::a::helper();\n}\n\n\
+         pub fn new_helper() {\n    crate::far::helper();\n}\n\n\
+         pub fn old_travel() {\n    crate::a::travels();\n}\n\n\
+         pub fn new_travel() {\n    crate::far::travels();\n}\n",
+    );
+    git_cmd(root, &["add", "-A", "--", "src"]);
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+
+    let packet = json(root, &["scan", "--impact", "--json"]);
+    assert_eq!(
+        removed_calls(&packet),
+        ["old_helper -> helper", "old_travel -> travels"],
+        "{packet}"
+    );
 }
