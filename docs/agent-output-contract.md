@@ -1717,6 +1717,16 @@ that frame first.
 | `semantic` | object \| **omitted** | On `--semantic` paths: readiness fields + optional `error` |
 | `fallbackUsed` | string \| **omitted** | When hybrid empty path used identifier-literal AllPaths fallback and produced ≥1 hit: `"identifier_literal"`. `schemaVersion` stays **1**; kind vocabulary unchanged (`regex_match` for those hits) |
 
+Without `--regex`, `--hybrid` or `--semantic`, `search` picks the mode from
+the text. A single word with a regex metacharacter (`main.rs`, `foo|bar`) is
+`regex`. In a query of several words, sentence punctuation (`.` or `?` after a
+word, a dot in a name, plain parentheses, `$HOME`, `[config]`, a `|` between
+spaces) does not count, so a question is `bm25`; `fn .*regex` stays `regex`. Text that does not compile as a regex is
+never picked as one. An identifier such as `std::fs` is `hybrid`; anything else
+is `bm25`. `--regex` always selects `regex`. BM25 reads text that is not valid
+query syntax tolerantly instead of failing. A query that only excludes
+(`-word`, `NOT word`) or that has no letter or digit is still an error.
+
 Regex matches against the full normalized line before trimming. On lines
 longer than 1000 UTF-8 bytes, the preview shows up to 1000 bytes around the
 first match, including `…` for omitted text. When both regex and BM25 find

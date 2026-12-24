@@ -2,7 +2,7 @@ use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::QueryParser;
+use tantivy::query::{Query, QueryParser, QueryParserError};
 use tantivy::schema::*;
 use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{
@@ -333,7 +333,20 @@ impl TantivySearchEngine {
 
         // 2. Standard BM25 Ranking
         let query_parser = QueryParser::for_index(&self.index, vec![content_field, path_field]);
-        let bm25_query = query_parser.parse_query(query_str).into_diagnostic()?;
+        // `(` or `*` alone would be read as "everything".
+        if !query_str.trim().is_empty() && !query_str.chars().any(char::is_alphanumeric) {
+            return Err(miette::miette!(
+                "The query has no word to search for: {query_str}"
+            ));
+        }
+        let query_text = without_apostrophes(query_str);
+        let bm25_query = match query_parser.parse_query(&query_text) {
+            Ok(query) => query,
+            Err(e) => {
+                tracing::debug!("Query is not valid query syntax, reading it tolerantly: {e}");
+                self.parse_tolerantly(&query_parser, &query_text, e)?
+            }
+        };
 
         // Combined query: (Trigrams MUST match) AND (BM25 ranking)
         let final_query: Box<dyn tantivy::query::Query> = if let Some(trigram_q) = pre_filter_query
@@ -395,6 +408,29 @@ impl TantivySearchEngine {
         }
 
         Ok(results)
+    }
+
+    /// Best-effort reading of text that is not valid query syntax. A query of
+    /// exclusions only stays an error: it must not find what it excludes, nor
+    /// everything else.
+    fn parse_tolerantly(
+        &self,
+        parser: &QueryParser,
+        query_str: &str,
+        strict_error: QueryParserError,
+    ) -> Result<Box<dyn Query>> {
+        if matches!(strict_error, QueryParserError::AllButQueryForbidden) {
+            return Err(strict_error).into_diagnostic();
+        }
+        let text = tolerant_query_text(query_str, |name| self.schema.get_field(name).is_ok());
+        let (query, errors) = parser.parse_query_lenient(&text);
+        match errors
+            .into_iter()
+            .find(|e| matches!(e, QueryParserError::AllButQueryForbidden))
+        {
+            Some(e) => Err(e).into_diagnostic(),
+            None => Ok(query),
+        }
     }
 
     /// Exact full-identifier term match on the content field (lowercased).
@@ -889,6 +925,101 @@ impl TokenStream for CodeIdentifierTokenStream<'_> {
 
     fn token_mut(&mut self) -> &mut Token {
         &mut self.token
+    }
+}
+
+/// An apostrophe is not a quote: `the file's and the user's` must not become the
+/// phrase between the two. The tokenizer splits at `'` as well, so a space finds
+/// the same words. Single quotes around a phrase keep their meaning.
+fn without_apostrophes(query: &str) -> String {
+    let chars: Vec<char> = query.chars().collect();
+    let after_word = |i: usize| {
+        i > 0
+            && chars
+                .get(i - 1)
+                .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+    };
+    let opens_phrase = chars
+        .iter()
+        .enumerate()
+        .any(|(i, c)| *c == '\'' && !after_word(i));
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let inside_word =
+                after_word(i) && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric());
+            if c == '\'' && (inside_word || !opens_phrase) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Remove what makes the lenient parser drop words a person typed. It stops at
+/// an unmatched `)` or `^`, and reads a leading `/`, `[`, `{`, `<` or `>` as
+/// the start of a regex, set or range that can swallow the rest of the text.
+/// `word:` that names no field would drop the word after it.
+fn tolerant_query_text(query: &str, is_field: impl Fn(&str) -> bool) -> String {
+    // `-(zebra)` still excludes when its brackets go.
+    let blanked = query
+        .replace("-(", "-")
+        .replace(['(', ')', '[', ']', '{', '}', '^'], " ");
+    // `Config::load` alone names one thing: its parts belong together.
+    let name = blanked.trim();
+    if name.contains("::")
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
+    {
+        return format!("\"{name}\"");
+    }
+    let mut words: Vec<String> = Vec::new();
+    for word in blanked.split_whitespace() {
+        // `--no-verify` is the name of a flag, not an exclusion.
+        let word = word.strip_prefix("--").unwrap_or(word);
+        match word.split_once(':') {
+            Some((name, _)) if !is_field(name.trim_start_matches(['+', '-'])) => {
+                // `C:/dev/src/lib.rs`: a full path is not in the index, which
+                // holds relative ones, so each part is a word of its own.
+                // `src/lib.rs:42` keeps its path together.
+                let relative = name.contains(['/', '\\']);
+                let splits = |c: char| c == ':' || (!relative && matches!(c, '/' | '\\'));
+                for (i, part) in word.split(splits).enumerate() {
+                    let part = if i == 0 {
+                        part
+                    } else {
+                        part.trim_start_matches(['+', '-'])
+                    };
+                    words.push(without_leading_syntax(part).to_string());
+                }
+            }
+            // `path:/src` opens a regex that `path:/src/` closes.
+            Some((name, value)) if value.starts_with('/') && !value[1..].ends_with('/') => {
+                match value.trim_start_matches('/') {
+                    "" => words.push(name.to_string()),
+                    value => words.push(format!("{name}:{value}")),
+                }
+            }
+            _ => words.push(without_leading_syntax(word).to_string()),
+        }
+    }
+    // A sign on its own (`the cache - why`) would act on the word after it.
+    words.retain(|word| !word.chars().all(|c| matches!(c, '+' | '-' | '*')));
+    words.join(" ")
+}
+
+/// `/health`, `-/health` and `<T` without the signs that open a regex or range.
+fn without_leading_syntax(word: &str) -> &str {
+    if word
+        .trim_start_matches(['+', '-'])
+        .starts_with(['/', '<', '>'])
+    {
+        word.trim_start_matches(['+', '-', '/', '<', '>'])
+    } else {
+        word
     }
 }
 
@@ -1447,6 +1578,91 @@ mod tests {
 
         let part_step = engine.search("step", 10).expect("search step");
         assert!(!part_step.is_empty(), "part step should hit");
+    }
+
+    #[test]
+    fn search_reads_text_that_is_not_query_syntax() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = make_engine(&dir);
+        index_doc(&engine, "src/text.rs", "// the file's text encoding");
+        index_doc(&engine, "src/zebra.rs", "fn zebra() {}");
+        let paths = |query: &str| -> Vec<String> {
+            engine
+                .search(query, 10)
+                .expect("no syntax error")
+                .into_iter()
+                .map(|r| r.path)
+                .collect()
+        };
+
+        assert!(paths("a file's text encoding").contains(&"src/text.rs".to_string()));
+        // The words after `)`, `/`, `[` and `word:` are still searched.
+        for query in [
+            "it's foo() zebra",
+            "it's /health zebra",
+            "it's [ zebra",
+            "error: zebra",
+            "it's a^ zebra",
+            "the cache - zebra",
+            "is it slow -- zebra",
+            "why does C:/dev fail for zebra",
+            "error:/health returns zebra",
+            "path:/nowhere foo() zebra",
+            "path:/ foo() zebra",
+            r"src\zebra",
+            r"C:\dev\zebra",
+            "C:/dev/zebra",
+            "error:zebra",
+        ] {
+            assert!(
+                paths(query).contains(&"src/zebra.rs".to_string()),
+                "query: {query:?}"
+            );
+        }
+        // A path with a line number stays one phrase.
+        assert!(paths("src/zebra.rs:42").contains(&"src/zebra.rs".to_string()));
+        assert!(!paths("src/zebra.rs:42").contains(&"src/text.rs".to_string()));
+        // `Type::method` alone finds the two together, not either half.
+        index_doc(&engine, "src/call.rs", "fn main() { Stable::gallop(); }");
+        index_doc(&engine, "src/half.rs", "fn gallop() {}");
+        for query in ["Stable::gallop", "Stable::gallop()"] {
+            assert_eq!(paths(query), ["src/call.rs"], "query: {query:?}");
+        }
+        assert!(paths("Stable::missing").is_empty());
+        // An exclusion beside other words still excludes.
+        for query in ["it's the file's text -zebra", "text() -(zebra)"] {
+            let kept = paths(query);
+            assert!(kept.contains(&"src/text.rs".to_string()), "{kept:?}");
+            assert!(!kept.contains(&"src/zebra.rs".to_string()), "{kept:?}");
+        }
+        assert!(paths("the --zebra flag").contains(&"src/zebra.rs".to_string()));
+        assert!(paths("--zebra").contains(&"src/zebra.rs".to_string()));
+        // Exclusions only find neither what they exclude nor everything else,
+        // and signs alone do not find everything.
+        for query in ["-zebra", "NOT zebra", "NOT zebra)", "(", "*", "' \""] {
+            assert!(engine.search(query, 10).is_err(), "query: {query:?}");
+        }
+        // The words between two apostrophes are not a phrase.
+        assert!(
+            paths("the user's zebra or the owner's horse").contains(&"src/zebra.rs".to_string())
+        );
+    }
+
+    #[test]
+    fn an_apostrophe_is_not_a_quote() {
+        for (query, expected) in [
+            ("a file's and a user's", "a file s and a user s"),
+            (
+                "the users' and owners' names",
+                "the users  and owners  names",
+            ),
+            ("'text encoding'", "'text encoding'"),
+            ("path:'src foo'", "path:'src foo'"),
+            ("'the file's encoding'", "'the file s encoding'"),
+            ("fn zebra", "fn zebra"),
+        ] {
+            assert_eq!(without_apostrophes(query), expected, "query: {query:?}");
+        }
     }
 
     #[test]
