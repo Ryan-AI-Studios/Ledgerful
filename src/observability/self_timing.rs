@@ -308,11 +308,14 @@ fn persist_batch(rows: &[TimingRow]) -> miette::Result<()> {
     }
     let mut conn = rusqlite::Connection::open(db_path.as_std_path())
         .map_err(|e| miette::miette!("open ledger.db: {e}"))?;
-    // Ensure schema is current (m52 may not have run if another process created the DB).
-    let migrations = crate::state::migrations::get_migrations();
-    migrations
-        .to_latest(&mut conn)
-        .map_err(|e| miette::miette!("migrate: {e}"))?;
+    // 0748: a recorder never upgrades the database. The command may just have
+    // refused it.
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| miette::miette!("read schema version: {e}"))?;
+    if usize::try_from(version).ok() != Some(crate::state::migrations::get_migrations_count()) {
+        return Err(miette::miette!("ledger.db is at schema version {version}"));
+    }
     insert_timing_batch(&mut conn, rows)?;
     #[cfg(test)]
     {
