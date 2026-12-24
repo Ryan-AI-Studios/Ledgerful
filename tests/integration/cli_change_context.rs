@@ -235,6 +235,62 @@ fn change_context_base_ref_names_only_the_committed_edit() {
 }
 
 #[test]
+fn change_context_counts_the_risk_reasons_it_leaves_out() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    let source = |value: u32| -> String {
+        let mut text = String::new();
+        for n in 1..=8 {
+            text.push_str(&format!("pub fn f{n}() -> u32 {{\n    {value}\n}}\n\n"));
+        }
+        text
+    };
+    fs::write(root.join("src/lib.rs"), source(1)).unwrap();
+    git_add_and_commit(root, "init");
+    fs::write(root.join("src/lib.rs"), source(2)).unwrap();
+    git_add_and_commit(root, "edit all");
+
+    let layout = Layout::new(root.to_string_lossy().as_ref());
+    layout.ensure_state_dir().unwrap();
+    let storage =
+        StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path()).unwrap();
+    storage.shutdown().unwrap();
+
+    let _guard = DirGuard::new(root);
+    let run = |detail: &str| -> serde_json::Value {
+        let args = [
+            "change-context",
+            "--json",
+            "--base-ref",
+            "HEAD~1",
+            "--detail",
+            detail,
+        ];
+        let (stdout, stderr, code) = run_cli_isolated(root, &args);
+        assert_eq!(code, 0, "stderr={stderr}");
+        serde_json::from_str(stdout.trim()).unwrap()
+    };
+
+    let minimal = run("minimal");
+    let standard = run("standard");
+    assert!(standard.get("riskReasonsOmitted").is_none(), "{standard}");
+    let all = standard["riskReasons"].as_array().unwrap().len();
+    assert!(all > 5, "{standard}");
+    assert_eq!(
+        minimal["riskReasons"].as_array().unwrap().len(),
+        5,
+        "{minimal}"
+    );
+    assert_eq!(
+        minimal["riskReasonsOmitted"].as_u64(),
+        Some(all as u64 - 5),
+        "{minimal}"
+    );
+}
+
+#[test]
 fn change_context_invalid_base_ref_is_not_ready() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
