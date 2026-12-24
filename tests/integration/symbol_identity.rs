@@ -206,3 +206,57 @@ fn symbol_identity__old_or_unfinished_store__asks_for_a_refresh__slow() {
         assert!(err.contains(GRAPH_REFRESH_COMMAND), "{to}: {err}");
     }
 }
+
+#[test]
+fn symbol_identity__test_of_two_functions__is_one_node__slow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(nested_repo_root(tmp.path())).unwrap();
+    setup_git_repo(root.as_std_path());
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("lib.rs"),
+        "pub fn one() {}\npub fn two() {}\npub fn checks() {}\n",
+    )
+    .unwrap();
+    let state = root.join(".ledgerful").join("state");
+    fs::create_dir_all(&state).unwrap();
+    let storage = StorageManager::init(state.join("ledger.db").as_std_path()).unwrap();
+    let mut indexer = ProjectIndexer::new(storage, root.clone(), Config::default());
+    index_and_build(&mut indexer);
+
+    let build = |indexer: &ProjectIndexer| {
+        let cozo = indexer.cozo().unwrap();
+        build_native_graph(indexer.storage(), cozo, "full", &Config::default()).expect("graph")
+    };
+    let before = build(&indexer);
+    let linked = indexer
+        .storage()
+        .get_connection()
+        .execute(
+            "INSERT INTO test_mapping (test_symbol_id, test_file_id, tested_symbol_id, \
+             tested_file_id, mapping_kind, evidence, last_indexed_at) \
+             SELECT t.id, t.file_id, s.id, s.file_id, 'IMPORT', s.symbol_name, 'now' \
+             FROM project_symbols t, project_symbols s \
+             WHERE t.symbol_name = 'checks' AND s.symbol_name IN ('one', 'two') \
+             ORDER BY s.symbol_name",
+            [],
+        )
+        .unwrap();
+    assert_eq!(linked, 2);
+    let after = build(&indexer);
+
+    assert_eq!(after.nodes_added, before.nodes_added + 1);
+    assert_eq!(after.edges_added, before.edges_added + 2);
+    let cozo = indexer.cozo().unwrap();
+    let nodes = cozo
+        .run_script("?[id] := *node{id, category: 'test'}")
+        .unwrap();
+    assert_eq!(nodes.rows.len(), 1, "{:?}", nodes.rows);
+    let edges = cozo
+        .run_script(
+            "?[source, target] := *edge{source, target}, *node{id: source, category: 'test'}",
+        )
+        .unwrap();
+    assert_eq!(edges.rows.len(), 2, "{:?}", edges.rows);
+}

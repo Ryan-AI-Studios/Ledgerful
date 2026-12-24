@@ -1778,7 +1778,8 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
         .into_diagnostic()?;
     drop(tm_stmt);
 
-    let mut test_nodes = Vec::new();
+    // A test has one row per symbol it covers but is one node; its last row counts.
+    let mut test_nodes = BTreeMap::new();
     let mut test_edges = Vec::new();
 
     for (test_id, tested_id, confidence, kind, evidence) in &tm_rows {
@@ -1789,7 +1790,7 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
         let test_urn = test.urn(NodeKind::Test);
         let tested_urn = tested.urn(NodeKind::Symbol);
 
-        test_nodes.push(GraphNode {
+        let node = GraphNode {
             id: test_urn.clone(),
             label: test.qualified_name.clone(),
             category: NodeKind::Test,
@@ -1801,7 +1802,8 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
                 "mapping_kind": kind,
                 "evidence": evidence
             })),
-        });
+        };
+        test_nodes.insert(test_urn.clone(), node);
 
         test_edges.push(GraphEdge {
             source: test_urn,
@@ -1812,6 +1814,7 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
         });
     }
 
+    let test_nodes: Vec<GraphNode> = test_nodes.into_values().collect();
     ctx.cozo.insert_nodes(&test_nodes)?;
     ctx.cozo.insert_edges(&test_edges)?;
 
