@@ -308,8 +308,8 @@ impl<'a> Version<'a> {
         lines
     }
 
-    /// The lines of the file, in order and as written, without what has a
-    /// `#[cfg(test)]`.
+    /// The lines of the file, in order and as written, without the items and
+    /// statements that have a `#[cfg(test)]`.
     fn production(&self) -> Vec<String> {
         self.lines_around(self.tests.iter().collect(), true)
     }
@@ -734,6 +734,26 @@ mod tests {
             )),
             vec!["Code outside known symbols changed: lib.rs"]
         );
+    }
+
+    #[test]
+    fn production_code_beside_a_test_attribute_counts() {
+        let base = "pub fn delta(prod: &mut u32) {\n    #[cfg(test)]\n    thread_local! { static A: u32 = 1; }\n    *prod = 1;\n    #[cfg(test)]\n    {\n        seen();\n    }\n}\n\npub trait Epsilon {\n    fn f(#[cfg(test)] _: u8, prod: u8);\n}\n\npub struct Zeta {\n    #[cfg(test)]\n    pub seen: u32,\n    pub prod: u32,\n}\n";
+        let reasons = |from: &str, to: &str| {
+            let dir = repo_with(base);
+            let edited = base.replace(from, to);
+            assert_ne!(edited, base);
+            fs::write(dir.path().join("lib.rs"), edited).unwrap();
+            score(&loaded(dir.path(), "lib.rs", "Modified", None)).reasons
+        };
+        for (from, to) in [
+            ("*prod = 1", "*prod = 2"),
+            ("prod: u8", "prod: u16"),
+            ("pub prod: u32", "pub prod: u64"),
+        ] {
+            assert_ne!(reasons(from, to), Vec::<String>::new(), "{from}");
+        }
+        assert_eq!(reasons("seen();", "saw();"), Vec::<String>::new());
     }
 
     #[test]

@@ -2203,10 +2203,12 @@ Signature deltas and runtime usage deltas compare with the same version.
   no reason of its own was edited, added or removed and the file has public
   symbols. A test file without public symbols gets neither. New files get either one
   only when no symbol reason names them.
-- When the code of a file outside all that has an exact `#[cfg(test)]` (modules,
-  functions, imports, constants, statements) is the same as before, in the same
-  order, the file gives none of these reasons and no
-  `Signature changed`. `#[cfg(any(test, ..))]` is not such an item.
+- When the code of a Rust file outside the items and statements with an exact
+  `#[cfg(test)]` (modules, functions, imports, constants, `let`, calls) is the
+  same as before, in the same order, the file gives none of these reasons and no
+  `Signature changed`. Everything else counts as production code: fields,
+  variants, match arms and arguments with that attribute, a statement that holds
+  a `{` unless it is a block or a macro call, and `#[cfg(any(test, ..))]`.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was
   edited, added or removed, or could not be compared, and not when only the
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of
