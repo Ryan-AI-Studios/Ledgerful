@@ -194,8 +194,9 @@ impl EmbedRun<'_, '_> {
     }
 }
 
-/// Embed and save portion by portion. Returns whether the vector index was built
-/// again. On an error the portions saved before it stay, and the message says so.
+/// Embed portion by portion and save what is ready from time to time. Returns
+/// whether the vector index was built again. On an error the saved files stay,
+/// and the message says how many.
 pub(crate) fn embed_and_save_portions(
     pool: &rayon::ThreadPool,
     semantic: &SemanticDiscovery,
@@ -286,6 +287,7 @@ pub(crate) fn embed_and_save_portions(
     if !ready.files.is_empty()
         && let Err(e) = save(ready, ready_embeddings)
     {
+        warn!("{e}");
         failure.get_or_insert(e);
     }
     embed_progress.finish();

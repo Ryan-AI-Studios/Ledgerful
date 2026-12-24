@@ -7,6 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ledgerful::state::storage_cozo::CozoStorage;
 use serial_test::serial;
@@ -24,6 +25,9 @@ const PORTION_REQUESTS: usize = 2 * FUNCTIONS / 8;
 struct Served {
     /// Requests that are still answered; `None` answers all.
     allow: Option<usize>,
+    /// Leave the others without an answer instead of refusing them.
+    hang: bool,
+    hanging: usize,
     /// The inputs of the answered requests.
     inputs: Vec<String>,
 }
@@ -99,6 +103,12 @@ fn answer(mut stream: TcpStream, served: &Mutex<Served>) {
         let mut served = served.lock().expect("lock");
         match served.allow {
             _ if width_check => false,
+            Some(0) if served.hang => {
+                served.hanging += 1;
+                drop(served);
+                std::thread::sleep(Duration::from_secs(120));
+                return;
+            }
             Some(0) => true,
             allow => {
                 served.allow = allow.map(|n| n - 1);
@@ -345,6 +355,50 @@ fn a_full_run_starts_over_after_another_model_or_a_completed_run__slow() {
     assert_eq!(server.take_inputs().len(), 2 * FUNCTIONS);
     succeed(root, &["index", "--semantic", "--full"]);
     assert_eq!(server.take_inputs().len(), 4 * FUNCTIONS);
+}
+
+#[test]
+#[serial(test)]
+#[allow(non_snake_case)]
+fn a_killed_run_keeps_what_it_saved_on_the_way__slow() {
+    let server = FakeServer::start();
+    // Seven portions pass the 4,096 snippets of a save; the eighth never ends.
+    let tmp = repo(&server, &[FUNCTIONS; 16]);
+    let root = tmp.path();
+    {
+        let mut served = server.served.lock().expect("lock");
+        served.allow = Some(7 * PORTION_REQUESTS);
+        served.hang = true;
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
+        .args(["index", "--semantic"])
+        .current_dir(root)
+        .env("LEDGERFUL_NON_INTERACTIVE", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let started = Instant::now();
+    while server.served.lock().expect("lock").hanging == 0 {
+        let ended = child.try_wait().expect("child state");
+        if ended.is_some() || started.elapsed() > Duration::from_secs(90) {
+            let _ = child.kill();
+            panic!("the run did not reach the eighth portion: {ended:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+    let (rows, hashes) = stored(root);
+    assert_eq!((rows.len(), hashes.len()), (14 * FUNCTIONS, 14));
+
+    server.take_inputs();
+    server.allow(None);
+    succeed(root, &["index", "--semantic"]);
+    assert_eq!(server.take_inputs().len(), 2 * FUNCTIONS);
+    let (rows, hashes) = stored(root);
+    assert_eq!((rows.len(), hashes.len()), (16 * FUNCTIONS, 16));
+    assert!(has_vector_index(root));
 }
 
 #[test]
