@@ -65,8 +65,16 @@ use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 pub struct ChoiceMessage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub content: String,
     #[serde(default, alias = "reasoning_content")]
     pub reasoning: Option<String>,
+}
+
+/// Servers write `"content": null` for a refusal, a tool call or an answer that
+/// ended while the model was still reasoning. That is an empty answer.
+pub(super) fn null_as_empty<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }

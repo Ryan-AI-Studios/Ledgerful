@@ -1200,6 +1200,19 @@ fn completion_text_from_parts(
     Ok(CompletionText { text, stop_reason })
 }
 
+/// Reads a reply. One that breaks off or is not JSON fails to parse; complete
+/// JSON of another shape is unexpected: something did answer, so it must not
+/// send the question to a backup (0751).
+fn read_reply<T: serde::de::DeserializeOwned>(
+    response: ureq::Response,
+    what: &str,
+) -> Result<T, String> {
+    let value: serde_json::Value = response
+        .into_json()
+        .map_err(|e| format!("Failed to parse {what}: {e}"))?;
+    serde_json::from_value(value).map_err(|e| format!("Unexpected {what}: {e}"))
+}
+
 fn parse_endpoint_response(
     response: ureq::Response,
     endpoint: &CompletionEndpoint<'_>,
@@ -1207,9 +1220,8 @@ fn parse_endpoint_response(
 ) -> Result<CompletionText, String> {
     match target.kind {
         EndpointKind::OllamaNative => {
-            let parsed: ollama::OllamaChatResponse = response
-                .into_json()
-                .map_err(|e| format!("Failed to parse Ollama native response: {e}"))?;
+            let parsed: ollama::OllamaChatResponse =
+                read_reply(response, "Ollama native response")?;
             completion_text_from_parts(
                 endpoint.label,
                 &parsed.message.content,
@@ -1218,9 +1230,7 @@ fn parse_endpoint_response(
             )
         }
         EndpointKind::OpenAICompatible => {
-            let parsed: openai::CompletionResponse = response
-                .into_json()
-                .map_err(|e| format!("Failed to parse completion response: {e}"))?;
+            let parsed: openai::CompletionResponse = read_reply(response, "completion response")?;
             let choice = parsed
                 .choices
                 .into_iter()
@@ -1448,9 +1458,8 @@ fn parse_endpoint_response_owned(
 ) -> Result<CompletionText, String> {
     match target.kind {
         EndpointKind::OllamaNative => {
-            let parsed: ollama::OllamaChatResponse = response
-                .into_json()
-                .map_err(|e| format!("Failed to parse Ollama native response: {e}"))?;
+            let parsed: ollama::OllamaChatResponse =
+                read_reply(response, "Ollama native response")?;
             completion_text_from_parts(
                 &endpoint.label,
                 &parsed.message.content,
@@ -1459,9 +1468,7 @@ fn parse_endpoint_response_owned(
             )
         }
         EndpointKind::OpenAICompatible => {
-            let parsed: openai::CompletionResponse = response
-                .into_json()
-                .map_err(|e| format!("Failed to parse completion response: {e}"))?;
+            let parsed: openai::CompletionResponse = read_reply(response, "completion response")?;
             let choice = parsed
                 .choices
                 .into_iter()

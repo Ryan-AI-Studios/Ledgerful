@@ -154,8 +154,11 @@ pub(crate) fn execute_ask_with_providers(
                         );
                     }
                     Err(e) => {
-                        if let Some(missing) =
-                            crate::local_model::client::named_cloud_without_key(&provider_config)
+                        if !crate::local_model::cloud_policy::CloudPolicy::from_env().is_forbidden()
+                            && let Some(missing) =
+                                crate::local_model::client::named_cloud_without_key(
+                                    &provider_config,
+                                )
                         {
                             return Err(miette::miette!("{missing}"));
                         }

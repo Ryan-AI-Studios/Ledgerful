@@ -98,7 +98,7 @@ fn no_answer_reason(error: &str) -> Option<String> {
     if starts("First byte timeout") || starts("Hard timeout") {
         return Some("it timed out".to_string());
     }
-    // The connection broke off, or something other than a model replied.
+    // The connection broke off, or the reply is not JSON at all.
     if starts("Failed to parse completion response")
         || starts("Failed to parse Ollama native response")
         || starts("Failed to parse Gemini response")
@@ -186,6 +186,8 @@ mod tests {
             "Local model server returned empty content (reasoning only: 3 chars)",
             "Local model server redirect refused",
             "No completion choices returned",
+            "Unexpected completion response: invalid type: sequence, expected a string",
+            "Unexpected Ollama native response: missing field `message`",
             "cloud_policy_forbidden: the key is sent only to its own origin",
             "Gemini API error 400: bad request",
             "No text in Gemini response: {}",

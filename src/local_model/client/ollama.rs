@@ -11,6 +11,7 @@ pub struct OllamaChatResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct OllamaChatMessage {
+    #[serde(deserialize_with = "super::types::null_as_empty")]
     pub content: String,
     #[serde(default)]
     pub thinking: Option<String>,

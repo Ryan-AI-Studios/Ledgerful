@@ -3208,6 +3208,45 @@ fn an_answer_or_a_wrong_request_leaves_the_backup_alone() {
     }
 }
 
+/// `"content": null` and a reply of another shape are answers: the question
+/// stays where it was asked.
+#[test]
+#[serial_test::serial(env)]
+fn a_null_or_unexpected_answer_leaves_the_backup_alone() {
+    let _iso = isolate_cloud_env();
+    for body in [
+        serde_json::json!({ "choices": [{ "message": { "content": null }, "finish_reason": "length" }] }),
+        serde_json::json!({ "choices": [{ "message": { "content": ["a", "b"] } }] }),
+        serde_json::json!({ "error": "not today" }),
+    ] {
+        let local = MockServer::start();
+        let local_requests = local.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/v1/chat/completions");
+            then.status(200)
+                .header("Content-Type", "application/json")
+                .json_body(body.clone());
+        });
+        let cloud = MockServer::start();
+        let cloud_requests = answering(&cloud, 200, "from the cloud");
+        let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+        let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+        let _machine = Machine::set(local_then_cloud());
+        let answer = complete_with_hard_deadline(
+            &test_config(&local.base_url()),
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(5),
+        );
+        assert!(answer.is_err(), "{body}");
+        assert_eq!(
+            (local_requests.calls(), cloud_requests.calls()),
+            (1, 0),
+            "{body}"
+        );
+    }
+}
+
 #[test]
 #[serial_test::serial(env)]
 fn a_forbidden_cloud_policy_asks_only_the_local_part() {
@@ -3278,7 +3317,7 @@ fn a_slow_or_unreadable_default_leaves_the_backup_its_time() {
                 .path("/v1/chat/completions");
             if slow {
                 then.status(200)
-                    .delay(std::time::Duration::from_secs(4))
+                    .delay(std::time::Duration::from_secs(10))
                     .body("{}");
             } else {
                 then.status(200).body("{\"choices\": [");
@@ -3289,7 +3328,7 @@ fn a_slow_or_unreadable_default_leaves_the_backup_its_time() {
             when.method(httpmock::Method::POST)
                 .path("/v1/chat/completions");
             then.status(200)
-                .delay(std::time::Duration::from_millis(1200))
+                .delay(std::time::Duration::from_millis(2600))
                 .header("Content-Type", "application/json")
                 .json_body(serde_json::json!({
                     "choices": [{ "message": { "content": "from the cloud" } }]
@@ -3302,7 +3341,7 @@ fn a_slow_or_unreadable_default_leaves_the_backup_its_time() {
             &test_config(&local.base_url()),
             &test_messages(),
             &CompletionOptions::default(),
-            Some(2),
+            Some(5),
         )
         .map(|answer| answer.text);
         assert_eq!(answer.as_deref(), Ok("from the cloud"), "slow: {slow}");
