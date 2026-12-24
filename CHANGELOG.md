@@ -25,6 +25,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `ledgerful index --export-docs` writes only documents with content: `module_map`, `module_summary`, `dependency_graph`, `symbol_index` and `ci_pipeline_map`, built from the SQLite index; before, most files were empty or held one sentence, and an unknown `--doc-type` name or a failed write did not fail the command. See `docs/breaking.md`.
 - Rust `Self::name()` calls are now linked to the function of the same type, and calls with type arguments such as `x.get::<T>()` or `Type::<T>::new()` are read as ordinary calls, so callers, impact and dead-code results change. An existing call graph reads as incomplete until `ledgerful index --incremental` builds it again. See `docs/breaking.md`.
 - A Rust method call such as `path.join()` or `result.expect()` is no longer linked to an unrelated function or method of the same name, so callers, impact and dead-code results change. An existing call graph reads as incomplete until `ledgerful index --incremental` builds it again. See `docs/breaking.md`.
 - The MCP tool `verify_plan` no longer replaces the saved scan and impact reports. It is a preview, but a later full verification or review could read its report in place of the one that you made, for example of a branch.
