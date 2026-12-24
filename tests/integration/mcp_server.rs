@@ -88,7 +88,10 @@ to = "ui"
                 git_cmd(&self.root, &["config", "core.autocrlf", "false"]);
                 git_cmd(&self.root, &["config", "commit.gpgsign", "false"]);
                 self.write(FROM, "pub fn helper() {}\n");
-                self.write(TO, "pub fn caller() { helper(); }\n");
+                self.write(
+                    TO,
+                    "use crate::core::b::helper;\npub fn caller() { helper(); }\n",
+                );
                 self.write(".gitignore", concat!(".change", "guard/\n.ledgerful/\n"));
                 git_cmd(&self.root, &["add", "-A"]);
                 git_cmd(&self.root, &commit_args("native call fixture"));
