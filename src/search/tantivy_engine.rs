@@ -961,16 +961,18 @@ fn without_apostrophes(query: &str) -> String {
 /// Remove what makes the lenient parser drop words a person typed. It stops at
 /// an unmatched `)` or `^`, and reads a leading `/`, `[`, `{`, `<` or `>` as
 /// the start of a regex, set or range that can swallow the rest of the text.
-/// In a sentence, `word:` that names no field would drop the word after it.
+/// `word:` that names no field would drop the word after it.
 fn tolerant_query_text(query: &str, is_field: impl Fn(&str) -> bool) -> String {
-    let blanked = query.replace(['(', ')', '[', ']', '{', '}', '^'], " ");
-    let sentence = blanked.split_whitespace().nth(1).is_some();
+    // `-(zebra)` still excludes when its brackets go.
+    let blanked = query
+        .replace("-(", "-")
+        .replace(['(', ')', '[', ']', '{', '}', '^'], " ");
     let mut words: Vec<String> = Vec::new();
     for word in blanked.split_whitespace() {
         // `--no-verify` is the name of a flag, not an exclusion.
         let word = word.strip_prefix("--").unwrap_or(word);
         match word.split_once(':') {
-            Some((name, _)) if sentence && !is_field(name.trim_start_matches(['+', '-'])) => {
+            Some((name, _)) if !is_field(name.trim_start_matches(['+', '-'])) => {
                 // `C:/dev`: every part after the first is plain text.
                 for (i, part) in word.split(':').enumerate() {
                     let part = if i == 0 {
@@ -1592,8 +1594,12 @@ mod tests {
             "is it slow -- zebra",
             "why does C:/dev fail for zebra",
             "error:/health returns zebra",
-            "path:/nowhere zebra",
-            "path:/ zebra",
+            "path:/nowhere foo() zebra",
+            "path:/ foo() zebra",
+            r"src\zebra",
+            r"C:\dev\zebra",
+            "C:/dev/zebra",
+            "error:zebra",
         ] {
             assert!(
                 paths(query).contains(&"src/zebra.rs".to_string()),
@@ -1601,9 +1607,11 @@ mod tests {
             );
         }
         // An exclusion beside other words still excludes.
-        let kept = paths("it's the file's text -zebra");
-        assert!(kept.contains(&"src/text.rs".to_string()), "{kept:?}");
-        assert!(!kept.contains(&"src/zebra.rs".to_string()), "{kept:?}");
+        for query in ["it's the file's text -zebra", "text() -(zebra)"] {
+            let kept = paths(query);
+            assert!(kept.contains(&"src/text.rs".to_string()), "{kept:?}");
+            assert!(!kept.contains(&"src/zebra.rs".to_string()), "{kept:?}");
+        }
         assert!(paths("the --zebra flag").contains(&"src/zebra.rs".to_string()));
         assert!(paths("--zebra").contains(&"src/zebra.rs".to_string()));
         // Exclusions only find neither what they exclude nor everything else,
