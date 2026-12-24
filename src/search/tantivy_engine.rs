@@ -982,8 +982,9 @@ fn tolerant_query_text(query: &str, is_field: impl Fn(&str) -> bool) -> String {
         let word = word.strip_prefix("--").unwrap_or(word);
         match word.split_once(':') {
             Some((name, _)) if !is_field(name.trim_start_matches(['+', '-'])) => {
-                // `C:/dev`: every part after the first is plain text.
-                for (i, part) in word.split(':').enumerate() {
+                // `C:/dev/src/lib.rs`: a full path is not in the index, which
+                // holds relative ones, so each part is a word of its own.
+                for (i, part) in word.split([':', '/', '\\']).enumerate() {
                     let part = if i == 0 {
                         part
                     } else {
