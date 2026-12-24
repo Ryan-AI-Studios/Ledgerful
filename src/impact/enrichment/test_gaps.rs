@@ -657,6 +657,7 @@ mod tests {
 
     fn seed(id: i64, name: &str, file: &str, qn: Option<&str>) -> Seed {
         Seed {
+            change: None,
             symbol_id: id,
             name: name.to_string(),
             file_path: file.to_string(),

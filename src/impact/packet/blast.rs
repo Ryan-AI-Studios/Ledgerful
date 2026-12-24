@@ -2,6 +2,7 @@ use crate::impact::enrichment::edge_confidence::{
     ConfidenceClass, EdgeConfidenceSummary, confidence_class,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// One evidence-tagged call-graph edge in the structural blast radius.
 ///
@@ -84,9 +85,27 @@ pub struct BlastRadius {
     /// serialized (may be all zeros). JSON key: `confidenceSummary`.
     #[serde(default)]
     pub confidence_summary: EdgeConfidenceSummary,
+    /// Files with a call to an edited or uncompared symbol, set when another
+    /// symbol of the change is unchanged. Lives for one run only.
+    #[serde(skip)]
+    pub priority_files: BTreeSet<String>,
 }
 
 impl BlastRadius {
+    /// `must_touch_files` in the order to read them: `priority_files` first,
+    /// each group by path.
+    pub(crate) fn read_order(&self) -> Vec<String> {
+        let mut files: Vec<String> = self
+            .must_touch_files
+            .iter()
+            .map(|path| path.replace('\\', "/"))
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        files.sort_by_key(|path| !self.priority_files.contains(path));
+        files
+    }
+
     /// True when the section has nothing useful to emit (quiet packets stay small).
     /// Zero-only `confidence_summary` does not keep an otherwise-empty blast alive.
     pub fn is_empty_for_serde(&self) -> bool {

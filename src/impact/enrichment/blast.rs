@@ -10,12 +10,12 @@ use crate::impact::enrichment::edge_confidence::{
 };
 use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
-    TestCoverage,
+    SymbolChange, TestCoverage,
 };
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
 use miette::{IntoDiagnostic, Result};
 use rusqlite::{Connection, params_from_iter};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::path::{Path, PathBuf};
 
 /// High-confidence edge: non-null callee is assumed by caller; status/evidence rule.
@@ -29,6 +29,14 @@ pub struct Seed {
     pub name: String,
     pub file_path: String,
     pub qualified_name: Option<String>,
+    /// How the symbol changed; `None` when that is not known.
+    pub change: Option<SymbolChange>,
+}
+
+impl Seed {
+    fn is_unchanged(&self) -> bool {
+        self.change == Some(SymbolChange::Unchanged)
+    }
 }
 
 /// Caps for blast traversal.
@@ -294,6 +302,7 @@ impl<'c> SeedLookup<'c> {
                 name: row.get(1)?,
                 file_path: normalize_path(&row.get::<_, String>(2)?),
                 qualified_name: row.get(3)?,
+                change: None,
             })
         };
         let qualified_name = qualified_name.filter(|qn| !qn.is_empty()).unwrap_or(name);
@@ -319,8 +328,7 @@ impl<'c> SeedLookup<'c> {
 /// Resolve seed symbols from the impact packet against the index
 /// (see [`SeedLookup::rows`]).
 pub fn resolve_seeds(packet: &ImpactPacket, conn: &Connection) -> Result<Vec<Seed>> {
-    let mut seeds: Vec<Seed> = Vec::new();
-    let mut seen_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut seeds: BTreeMap<i64, Seed> = BTreeMap::new();
     let mut lookup = SeedLookup::new(conn, &packet.changes).into_diagnostic()?;
 
     for change in &packet.changes {
@@ -332,13 +340,33 @@ pub fn resolve_seeds(packet: &ImpactPacket, conn: &Connection) -> Result<Vec<See
             let rows = lookup
                 .rows(&file_path, &symbol.name, symbol.qualified_name.as_deref())
                 .into_diagnostic()?;
-            seeds.extend(
-                rows.into_iter()
-                    .filter(|seed| seen_ids.insert(seed.symbol_id)),
-            );
+            // Nothing of a deleted file is unchanged.
+            let state = packet
+                .symbol_change(change, symbol)
+                .filter(|_| change.status != "Deleted");
+            for row in rows {
+                match seeds.entry(row.symbol_id) {
+                    btree_map::Entry::Vacant(slot) => {
+                        slot.insert(Seed {
+                            change: state,
+                            ..row
+                        });
+                    }
+                    // Unchanged only when every symbol bound to the row is.
+                    btree_map::Entry::Occupied(mut slot) => {
+                        let seed = slot.get_mut();
+                        if seed.is_unchanged()
+                            || (seed.change.is_none() && state != Some(SymbolChange::Unchanged))
+                        {
+                            seed.change = state;
+                        }
+                    }
+                }
+            }
         }
     }
 
+    let mut seeds: Vec<Seed> = seeds.into_values().collect();
     seeds.sort_by(|a, b| {
         a.file_path
             .cmp(&b.file_path)
@@ -507,6 +535,7 @@ pub fn compute_blast(
         test_hints: Vec::new(),
         honesty_notes: Vec::new(),
         confidence_summary: EdgeConfidenceSummary::default(),
+        priority_files: BTreeSet::new(),
     };
 
     if seeds.is_empty() {
@@ -522,20 +551,64 @@ pub fn compute_blast(
     let mut all_edges: Vec<BlastEdge> = Vec::new();
 
     // --- Hop 1: reverse callers of seeds (all resolution statuses with bound callee) ---
-    let hop1_raw = collapse_pairs(query_callers_of(conn, &seed_ids, false)?);
-    let hop1_capped = apply_fanout(hop1_raw, caps.fanout_per_hop, &mut honesty_notes, 1);
+    // Callers of what was edited, or not compared, come before the others.
+    let edited_ids: BTreeSet<i64> = seeds
+        .iter()
+        .filter(|s| !s.is_unchanged())
+        .map(|s| s.symbol_id)
+        .collect();
+    let mut hop1_raw = collapse_pairs(query_callers_of(conn, &seed_ids, false)?);
+    let edited_callers = put_first(&mut hop1_raw, &edited_ids);
+
+    // What a cap leaves of the callers of edited symbols.
+    let shown_edges = caps.fanout_per_hop.min(total_budget);
+    let mut of_edited = String::new();
+    if hop1_raw.len() > shown_edges && seeds.iter().any(|s| s.change.is_some()) {
+        let shown: BTreeSet<i64> = hop1_raw
+            .iter()
+            .take(shown_edges)
+            .filter(|raw| edited_ids.contains(&raw.callee_id))
+            .map(|raw| raw.caller_id)
+            .collect();
+        of_edited = format!(
+            "; {} of {} callers of edited or uncompared symbols shown",
+            shown.len(),
+            edited_callers.len()
+        );
+    }
+    let fanout_cut = hop1_raw.len() > caps.fanout_per_hop;
+    let total_suffix = if fanout_cut { "" } else { of_edited.as_str() };
+    let hop1_capped = apply_fanout(
+        hop1_raw,
+        caps.fanout_per_hop,
+        &mut honesty_notes,
+        1,
+        &of_edited,
+    );
+    if edited_ids.len() < seeds.len() {
+        result.priority_files = hop1_capped
+            .iter()
+            .filter(|raw| edited_ids.contains(&raw.callee_id))
+            .map(|raw| raw.caller_file.clone())
+            .collect();
+    }
     let mut expandable_ids: BTreeSet<i64> = BTreeSet::new();
+    // Those of them that were reached through an edited symbol.
+    let mut reached_ids: BTreeSet<i64> = BTreeSet::new();
 
     for raw in &hop1_capped {
         if all_edges.len() >= total_budget {
             honesty_notes.push(format!(
-                "Total edge cap ({total_budget}) hit at hop 1; remaining edges omitted"
+                "Total edge cap ({total_budget}) hit at hop 1; remaining edges omitted{total_suffix}"
             ));
             break;
         }
         let edge = raw_to_blast_edge(raw, 1);
         if edge.expandable {
             expandable_ids.insert(raw.caller_id);
+            if edited_ids.contains(&raw.callee_id) {
+                reached_ids.insert(raw.caller_id);
+            }
         }
         all_edges.push(edge);
     }
@@ -560,10 +633,13 @@ pub fn compute_blast(
             if frontier.is_empty() || all_edges.len() >= total_budget {
                 break;
             }
-            let hop_raw = collapse_pairs(query_callers_of(
+            let mut hop_raw = collapse_pairs(query_callers_of(
                 conn, &frontier, true, /* high conf only */
             )?);
-            let hop_capped = apply_fanout(hop_raw, caps.fanout_per_hop, &mut honesty_notes, hop);
+            put_first(&mut hop_raw, &reached_ids);
+            let hop_capped =
+                apply_fanout(hop_raw, caps.fanout_per_hop, &mut honesty_notes, hop, "");
+            let mut next_reached: BTreeSet<i64> = BTreeSet::new();
 
             let mut next_frontier: BTreeSet<i64> = BTreeSet::new();
             for raw in &hop_capped {
@@ -577,11 +653,15 @@ pub fn compute_blast(
                 let edge = raw_to_blast_edge(raw, hop);
                 if edge.expandable {
                     next_frontier.insert(raw.caller_id);
+                    if reached_ids.contains(&raw.callee_id) {
+                        next_reached.insert(raw.caller_id);
+                    }
                 }
                 all_edges.push(edge);
             }
             frontier = next_frontier.into_iter().collect();
             frontier.sort_unstable();
+            reached_ids = next_reached;
         }
     } else if depth_applied >= 2 && expandable_ids.is_empty() {
         honesty_notes
@@ -628,15 +708,33 @@ pub fn compute_blast(
     Ok(result)
 }
 
+/// Move the calls to a symbol of `first` to the front, then the other calls of
+/// those callers, and return the callers. The order inside each group stays.
+fn put_first(edges: &mut [RawEdge], first: &BTreeSet<i64>) -> BTreeSet<i64> {
+    let callers: BTreeSet<i64> = edges
+        .iter()
+        .filter(|edge| first.contains(&edge.callee_id))
+        .map(|edge| edge.caller_id)
+        .collect();
+    edges.sort_by_key(|edge| {
+        (
+            !first.contains(&edge.callee_id),
+            !callers.contains(&edge.caller_id),
+        )
+    });
+    callers
+}
+
 fn apply_fanout(
     mut edges: Vec<RawEdge>,
     fanout: usize,
     notes: &mut Vec<String>,
     hop: u32,
+    suffix: &str,
 ) -> Vec<RawEdge> {
     if edges.len() > fanout {
         notes.push(format!(
-            "Hop {hop} fan-out capped at {fanout} (had {} edges after pair collapse)",
+            "Hop {hop} fan-out capped at {fanout} (had {} edges after pair collapse){suffix}",
             edges.len()
         ));
         edges.truncate(fanout);
@@ -791,7 +889,9 @@ pub fn apply_cli_blast_depth(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::impact::packet::{ChangedFile, FileAnalysisStatus};
+    use crate::impact::packet::{
+        ChangedFile, FileAnalysisStatus, FileBasis, PreviousContent, SymbolComparison, symbol_id,
+    };
     use crate::index::symbols::{Symbol, SymbolKind};
     use crate::state::migrations::get_migrations;
     use rusqlite::Connection;
@@ -1344,6 +1444,182 @@ mod tests {
         );
     }
 
+    /// `packet_with_symbol` for `src/seed.rs` with these symbols, compared with
+    /// their previous version as given.
+    fn compared_packet(symbols: &[(&str, Option<SymbolChange>)]) -> ImpactPacket {
+        let mut packet = packet_with_symbol("src/seed.rs", "template", None);
+        let template = packet.changes[0].symbols.clone().unwrap().remove(0);
+        let current: Vec<Symbol> = symbols
+            .iter()
+            .map(|(name, _)| Symbol {
+                name: (*name).to_string(),
+                ..template.clone()
+            })
+            .collect();
+        let symbol_changes = current
+            .iter()
+            .zip(symbols)
+            .filter_map(|(symbol, (_, change))| Some((symbol_id(symbol), (*change)?)))
+            .collect();
+        packet.changes[0].symbols = Some(current);
+        packet.change_basis.files = Some(BTreeMap::from([(
+            PathBuf::from("src/seed.rs"),
+            FileBasis {
+                previous: PreviousContent::Unknown,
+                previous_symbols: None,
+                comparison: SymbolComparison {
+                    symbol_changes,
+                    ..Default::default()
+                },
+            },
+        )]));
+        packet
+    }
+
+    /// Each symbol of `src/seed.rs` and each caller, in a file of its own name.
+    fn graph(seeds: &[&str], calls: &[(&str, &str)]) -> Connection {
+        let conn = setup_conn();
+        let seed_file = insert_file(&conn, "src/seed.rs");
+        let mut ids: HashMap<String, (i64, i64)> = HashMap::new();
+        for name in seeds {
+            let id = insert_symbol(&conn, seed_file, name, name);
+            ids.insert((*name).to_string(), (id, seed_file));
+        }
+        for (caller, callee) in calls {
+            let (caller_id, caller_file) = *ids.entry((*caller).to_string()).or_insert_with(|| {
+                let file = insert_file(&conn, &format!("src/{caller}.rs"));
+                (insert_symbol(&conn, file, caller, caller), file)
+            });
+            let (callee_id, callee_file) = ids[*callee];
+            insert_edge(
+                &conn,
+                caller_id,
+                caller_file,
+                callee_id,
+                callee_file,
+                "RESOLVED",
+                "call_expr",
+            );
+        }
+        conn
+    }
+
+    fn blast_of(
+        conn: &Connection,
+        packet: &ImpactPacket,
+        depth: u32,
+        fanout: usize,
+    ) -> BlastRadius {
+        let seeds = resolve_seeds(packet, conn).unwrap();
+        let caps = BlastCaps {
+            fanout_per_hop: fanout,
+            total_edges: 200,
+        };
+        compute_blast(conn, &seeds, depth, 3, caps, &BlastAugment::silent()).unwrap()
+    }
+
+    fn calls_at(blast: &BlastRadius, hop: u32) -> Vec<(&str, &str)> {
+        blast
+            .edges
+            .iter()
+            .filter(|e| e.hop == hop)
+            .map(|e| (e.from_symbol.as_str(), e.to_symbol.as_str()))
+            .collect()
+    }
+
+    fn callers_of_kept_and_edited() -> Connection {
+        graph(
+            &["edited", "kept", "odd"],
+            &[
+                ("a", "kept"),
+                ("m", "kept"),
+                ("y", "odd"),
+                ("z", "edited"),
+                ("z", "kept"),
+            ],
+        )
+    }
+
+    const COMPARED: [(&str, Option<SymbolChange>); 3] = [
+        ("edited", Some(SymbolChange::Modified)),
+        ("kept", Some(SymbolChange::Unchanged)),
+        ("odd", None),
+    ];
+
+    #[test]
+    fn blast_cap_keeps_callers_of_edited_and_unknown_symbols() {
+        let conn = callers_of_kept_and_edited();
+        let packet = compared_packet(&COMPARED);
+
+        let blast = blast_of(&conn, &packet, 1, 2);
+        assert_eq!(calls_at(&blast, 1), [("y", "odd"), ("z", "edited")]);
+        assert_eq!(
+            blast.honesty_notes,
+            [
+                "Hop 1 fan-out capped at 2 (had 5 edges after pair collapse); \
+                 2 of 2 callers of edited or uncompared symbols shown"
+            ]
+        );
+        let cut = blast_of(&conn, &packet, 1, 1);
+        assert!(
+            cut.honesty_notes[0]
+                .ends_with("; 1 of 2 callers of edited or uncompared symbols shown")
+        );
+
+        // The other call of an edited symbol's caller is next.
+        let three = blast_of(&conn, &packet, 1, 3);
+        assert_eq!(
+            calls_at(&three, 1),
+            [("y", "odd"), ("z", "edited"), ("z", "kept")]
+        );
+
+        // Nothing that fits is dropped, and the files are read in the same order.
+        let all = blast_of(&conn, &packet, 1, 50);
+        assert_eq!(all.edges.len(), 5);
+        assert_eq!(
+            all.read_order(),
+            ["src/y.rs", "src/z.rs", "src/a.rs", "src/m.rs"]
+        );
+        assert_eq!(
+            all.must_touch_files,
+            ["src/a.rs", "src/m.rs", "src/y.rs", "src/z.rs"]
+        );
+    }
+
+    #[test]
+    fn blast_without_a_comparison_keeps_the_path_order() {
+        let conn = callers_of_kept_and_edited();
+        let packet = compared_packet(&[("edited", None), ("kept", None), ("odd", None)]);
+
+        let blast = blast_of(&conn, &packet, 1, 2);
+        assert_eq!(calls_at(&blast, 1), [("a", "kept"), ("m", "kept")]);
+        assert_eq!(
+            blast.honesty_notes,
+            ["Hop 1 fan-out capped at 2 (had 5 edges after pair collapse)"]
+        );
+        assert!(blast.priority_files.is_empty());
+    }
+
+    #[test]
+    fn blast_hop2_cap_keeps_callers_reached_through_an_edited_symbol() {
+        let conn = graph(
+            &["edited", "kept"],
+            &[
+                ("a", "kept"),
+                ("z", "edited"),
+                ("b1", "a"),
+                ("b2", "a"),
+                ("y2", "z"),
+            ],
+        );
+        let packet = compared_packet(&COMPARED[..2]);
+
+        let blast = blast_of(&conn, &packet, 2, 2);
+        let mut hop2 = calls_at(&blast, 2);
+        hop2.sort_unstable();
+        assert_eq!(hop2, [("b1", "a"), ("y2", "z")]);
+    }
+
     #[test]
     fn blast_test_mapping_join() {
         let conn = setup_conn();
@@ -1632,12 +1908,14 @@ mod tests {
                 name: "a_fn".into(),
                 file_path: "src/a.rs".into(),
                 qualified_name: Some("crate::a_fn".into()),
+                change: None,
             },
             Seed {
                 symbol_id: 2,
                 name: "b_fn".into(),
                 file_path: "src/b.rs".into(),
                 qualified_name: Some("crate::b_fn".into()),
+                change: None,
             },
         ];
         let augment = BlastAugment::fixed(&[]);
