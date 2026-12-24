@@ -20,12 +20,13 @@ updates:
         update-types:
           - minor
           - patch
-    # Exact pins must not be rewritten. Keep both intentional `=` pins.
+    # Exact `=` pins of fs4 and url must not be rewritten. The third exact pin,
+    # sigstore-verify, is left out of this list so that its updates are proposed.
     ignore:
       - dependency-name: "fs4"
-        # Exact pin =0.13.1 — do not rewrite
+        # Exact pin — do not rewrite
       - dependency-name: "url"
-        # Exact pin =2.5.8 — do not rewrite
+        # Exact pin — do not rewrite
       - dependency-name: "scip"
         update-types: ["version-update:semver-major"]
         # Classic-range consumer only; typed_range adapter = future track

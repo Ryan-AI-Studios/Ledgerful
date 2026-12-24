@@ -2364,8 +2364,8 @@ fn risk_reasons_of_one_kind_do_not_crowd_out_another() {
     assert_eq!(
         selected.chosen,
         [
-            "Public symbol added: 01",
             "Signature changed: 01",
+            "Public symbol added: 01",
             "Public symbol added: 02",
             "Public symbol added: 03",
             "Public symbol added: 04",
@@ -2379,9 +2379,10 @@ fn risk_reasons_that_name_a_file_are_one_kind() {
     let mut reasons: Vec<String> = (1..=5)
         .map(|n| format!("Configuration key references changed in src/{n}.rs: 1 added"))
         .collect();
-    reasons.extend(numbered("Public symbol modified", 1));
+    // Same rank and later in the alphabet, so that only the one kind lets it in.
+    reasons.extend(numbered("Deployment manifest change", 1));
     let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
-    assert_eq!(selected.chosen[1], "Public symbol modified: 01");
+    assert_eq!(selected.chosen[1], "Deployment manifest change: 01");
     assert_eq!(selected.omitted, Some(1));
 }
 
@@ -2395,6 +2396,135 @@ fn risk_reasons_at_standard_detail_keep_twenty() {
     assert_eq!(selected.chosen[10], "High temporal coupling: 01");
     assert_eq!(selected.chosen[19], "High temporal coupling: 10");
     assert_eq!(selected.omitted, Some(5));
+}
+
+#[test]
+fn risk_reasons_rank_goes_before_the_alphabet() {
+    let mut reasons = numbered("High centrality", 1);
+    for kind in [
+        "Aardvark happened",
+        "Public symbol added",
+        "Signature changed",
+        "Zebra removed",
+        // Not a known kind: after what the code offers, before the surroundings.
+        "Zulu happened",
+    ] {
+        reasons.extend(numbered(kind, 1));
+    }
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(
+        selected.chosen,
+        [
+            "Signature changed: 01",
+            "Zebra removed: 01",
+            "Public symbol added: 01",
+            "Aardvark happened: 01",
+            "Zulu happened: 01",
+        ]
+    );
+}
+
+#[test]
+fn risk_reasons_name_a_removed_symbol_among_many_kinds() {
+    let mut reasons = Vec::new();
+    for kind in [
+        "Build dependency added",
+        "CI pipeline config change",
+        "Deployment manifest change",
+        "Generated CI file changed",
+        "New SDK dependency",
+        "Public symbol removed",
+    ] {
+        reasons.extend(numbered(kind, 1));
+    }
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(selected.chosen[0], "Public symbol removed: 01");
+}
+
+#[test]
+fn risk_reasons_of_several_adrs_are_one_kind() {
+    let mut reasons: Vec<String> = (1..=5)
+        .map(|n| format!("Change touches entity governed by ADR 000{n}: x (Status: accepted)"))
+        .collect();
+    reasons.push("Stale architectural context: docs/a.md (400 days old)".to_string());
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(selected.chosen[0], reasons[0]);
+    assert_eq!(selected.chosen[1], reasons[5]);
+}
+
+#[test]
+fn risk_reasons_of_dead_code_and_volume_only_fill_what_is_left() {
+    let mut reasons = numbered("Advisory", 1);
+    reasons.extend(numbered("Moderate volume", 1));
+    reasons.extend(numbered("High centrality", 5));
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(selected.chosen, reasons[2..]);
+}
+
+#[test]
+fn risk_reason_kinds_have_their_rank() {
+    for (reason, rank) in [
+        ("Public symbol removed: a", 1),
+        ("Public symbol deleted: a", 1),
+        ("Entry point removed: a", 1),
+        ("Handler removed: a", 1),
+        ("Data model removed: A (struct)", 1),
+        ("Public API removal: GET /a", 1),
+        ("Dependency removed: a", 1),
+        ("Build dependency removed: a", 1),
+        ("Package manifest deleted: a/Cargo.toml", 1),
+        ("Signature changed: a: fn a() → fn a(b: u8)", 1),
+        ("Protected path hit: a (weight: 1)", 1),
+        ("WARNING: ADR 0001 is superseded, review", 1),
+        ("Public symbol added: a", 2),
+        ("Public symbol modified: a", 2),
+        ("Public symbol in a changed file: a", 2),
+        (
+            "Public API present (prospective): a (1 public symbol(s))",
+            2,
+        ),
+        ("Public API route change: GET /a", 2),
+        ("Entry point changed: a", 2),
+        ("Handler in a changed file: a", 2),
+        ("Data model changed: A (struct)", 2),
+        ("Code outside known symbols changed: a", 2),
+        ("Private code changed: a", 2),
+        ("Cross-service change affecting 3 services", 2),
+        ("Development dependency removed: a", 3),
+        ("Development dependency added: a 1", 3),
+        ("Dependency added: a 1", 3),
+        ("Dependency settings changed: a", 3),
+        ("New package manifest: a/Cargo.toml", 3),
+        ("New SDK dependency: a", 3),
+        ("Modified SDK dependency: a", 3),
+        ("New environment variable dependency: A", 3),
+        ("Undeclared environment variable in a changed file: A", 3),
+        ("New environment variable references in a (0 -> 1)", 3),
+        (
+            "Environment variable identities changed in a (added: [], removed: [])",
+            3,
+        ),
+        ("Configuration key references changed in a", 3),
+        ("CI pipeline config change: a", 3),
+        ("Pre-commit hooks modified: a", 3),
+        ("Unknown CI-like file changed: a", 3),
+        ("Generated CI file changed: a", 3),
+        ("Deployment manifest change: a", 3),
+        ("Observability config drift: a", 3),
+        ("Cross-repo impact: Sibling 'a' modified 'b'", 3),
+        ("Structurally coupled: a calls b", 4),
+        (
+            "High centrality: changed symbol 'a' can reach 5 entry points",
+            4,
+        ),
+        (
+            "Change touches entity governed by ADR 0001: a (Status: accepted)",
+            4,
+        ),
+        ("Stale architectural context: a (400 days old)", 4),
+    ] {
+        assert_eq!(kind_rank(reason_kind(reason)), rank, "{reason}");
+    }
 }
 
 #[test]
