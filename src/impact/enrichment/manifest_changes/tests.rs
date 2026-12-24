@@ -330,6 +330,124 @@ fn url_credentials_are_not_shown() {
 }
 
 #[test]
+fn odd_urls_show_no_secret() {
+    for (written, seen) in [
+        ("https://u:pa/ss@example.com/a", "https://example.com/a"),
+        ("https://u:pa#ss@example.com/a", "https://example.com/a"),
+        ("https://u:pa?ss@example.com/a", "https://example.com/a"),
+        (
+            "git+https://example.com/a#token=x",
+            "git+https://example.com/a#redacted",
+        ),
+        // These are ordinary and stay.
+        (
+            "git+https://example.com/a#semver:>=1.2",
+            "git+https://example.com/a#semver:>=1.2",
+        ),
+        (
+            "git+ssh://git@example.com:me/a.git#v1",
+            "git+ssh://example.com:me/a.git#v1",
+        ),
+        (
+            "https://example.com:8080/@me/a.tgz",
+            "https://example.com:8080/@me/a.tgz",
+        ),
+        ("npm:@me/a@^1", "npm:@me/a@^1"),
+        ("me/a#main", "me/a#main"),
+    ] {
+        assert_eq!(shown(written), seen, "{written}");
+    }
+    assert_eq!(shown(&"x".repeat(5000)).len(), 200);
+}
+
+#[test]
+fn a_version_beside_git_hides_no_other_commit() {
+    let at = |rev: &str| {
+        format!(
+            "[dependencies]\na = {{ version = \"1\", git = \"https://example.com/a\", rev = \"{rev}\" }}\n"
+        )
+    };
+    let impact = score(&[modified("Cargo.toml", &at("aaaa"), &at("bbbb"))]);
+    assert_eq!(
+        impact.reasons,
+        [
+            "Dependency changed: a 1 git https://example.com/a rev aaaa → 1 git https://example.com/a rev bbbb"
+        ]
+    );
+    assert_eq!(impact.weight, 12);
+}
+
+#[test]
+fn a_dependency_through_the_workspace_table_is_named_for_its_use() {
+    let table = "[workspace.dependencies]\na = \"1.2\"\n";
+    let with = |section: &str| format!("[{section}]\na = {{ workspace = true }}\n{table}");
+    assert_eq!(
+        cargo("", &with("dependencies")),
+        ["Dependency added: a 1.2"]
+    );
+    assert_eq!(
+        cargo("", &with("dev-dependencies")),
+        ["Development dependency added: a 1.2"]
+    );
+    assert_eq!(
+        cargo(&with("dev-dependencies"), ""),
+        ["Development dependency removed: a"]
+    );
+}
+
+#[test]
+fn a_byte_order_mark_and_line_ends_are_no_change() {
+    let base = "[dependencies]\nserde = \"1\"\n";
+    let windows = format!("\u{feff}{}", base.replace('\n', "\r\n"));
+    assert_eq!(cargo(base, &windows), Vec::<String>::new());
+}
+
+#[test]
+fn a_moved_manifest_is_compared_with_where_it_was() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("Cargo.toml"), "[dependencies]\na = \"2\"\n").unwrap();
+    let moved = |old: &str| {
+        let change = ChangedFile {
+            path: PathBuf::from("Cargo.toml"),
+            status: "Renamed".to_string(),
+            old_path: Some(PathBuf::from(old)),
+            ..ChangedFile::default()
+        };
+        let previous = PreviousContent::Text("[dependencies]\na = \"1\"\n".to_string());
+        manifest_change(dir.path(), &change, &previous)
+            .unwrap()
+            .difference
+    };
+    let ManifestDifference::Dependencies(changes) = moved("crates/a/Cargo.toml") else {
+        panic!("a moved manifest is compared");
+    };
+    assert_eq!(changes.len(), 1);
+    assert_eq!(moved("notes.toml"), ManifestDifference::Added);
+}
+
+#[test]
+fn many_new_manifests_are_counted() {
+    let paths: Vec<String> = (10..22)
+        .map(|n| format!("crates/c{n}/Cargo.toml"))
+        .collect();
+    let files: Vec<File> = paths
+        .iter()
+        .map(|path| File {
+            path,
+            status: "Added",
+            previous: PreviousContent::Absent,
+            current: Some(""),
+        })
+        .collect();
+    let reasons = score(&files).reasons;
+    assert_eq!(reasons.len(), 11);
+    assert_eq!(
+        reasons[10],
+        ".. and 2 more new or deleted package manifests"
+    );
+}
+
+#[test]
 fn lock_files_alone_give_nothing() {
     assert_eq!(
         score(&[

@@ -2263,16 +2263,16 @@ dependencies with the previous version of the file.
   `optional`, `package`, the source or another setting differs while the shown
   requirement does not. A dependency that moves between sections is one reason,
   such as `Dependency changed: {name}: development → normal`.
-- The requirement is the version, or `git ..` with its `rev` (12 characters),
-  `tag` or `branch`, or `path ..`, or `workspace`, or `*`
-  when none is written. The user part
-  and the query values of a URL are not shown.
+- The requirement is the version, `git ..` with its `rev` (12 characters), `tag`
+  or `branch`, both when both are written, or else `path ..`, `workspace` or `*`
+  (none is written). At most 200 characters of each part are shown. Of a URL the
+  user part, the query values and a `#key=value` are not shown.
 - An entry of `dev-dependencies` or `devDependencies` starts with
   `Development dependency`, one of `build-dependencies` with `Build dependency`.
   A new or removed name is one reason, named for its strongest section.
 - When several manifests changed, each of these reasons ends with ` ({path})`.
 - A new manifest gives only `New package manifest: {path}`, a deleted one only
-  `Package manifest deleted: {path}`.
+  `Package manifest deleted: {path}`. After 10 of these the rest is counted.
 - At most 10 dependency reasons are listed, normal ones kept first, and then
   `.. and {n} more dependency changes`. The packet sorts `riskReasons`, so their
   order there is alphabetical.

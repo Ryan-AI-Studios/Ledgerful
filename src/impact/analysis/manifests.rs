@@ -12,7 +12,8 @@ use std::path::Path;
 /// For each normal or build dependency that is added, changed or removed.
 const DEPENDENCY_WEIGHT: f64 = 15.0;
 const MAX_WEIGHT: u32 = 30;
-const MAX_DEPENDENCY_REASONS: usize = 10;
+/// Of dependencies, and as many of new or deleted manifests.
+const MAX_REASONS: usize = 10;
 
 pub struct ManifestImpactProvider;
 
@@ -61,13 +62,21 @@ impl ImpactProvider for ManifestImpactProvider {
             }
         }
 
+        if reasons.len() > MAX_REASONS {
+            let more = reasons.len() - MAX_REASONS;
+            reasons.truncate(MAX_REASONS);
+            reasons.push(format!(
+                ".. and {more} more new or deleted package manifests"
+            ));
+        }
+
         // Stable: within one kind the order of the files and names stays.
         dependencies.sort_by_key(|(rank, _)| *rank);
-        let more = dependencies.len().saturating_sub(MAX_DEPENDENCY_REASONS);
+        let more = dependencies.len().saturating_sub(MAX_REASONS);
         reasons.extend(
             dependencies
                 .into_iter()
-                .take(MAX_DEPENDENCY_REASONS)
+                .take(MAX_REASONS)
                 .map(|(_, text)| text),
         );
         if more > 0 {

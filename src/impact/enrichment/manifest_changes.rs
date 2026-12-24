@@ -137,6 +137,12 @@ type Declarations = BTreeMap<String, Vec<Declaration>>;
 /// The place of `workspace.dependencies`: it declares, but uses nothing.
 const WORKSPACE: &str = "workspace";
 
+/// The requirement of a dependency that takes it from the workspace.
+const INHERITED: &str = "workspace";
+
+/// The longest part of a requirement that a reason shows.
+const MAX_SHOWN: usize = 200;
+
 const CARGO_SECTIONS: [(&str, DependencyKind); 3] = [
     ("dependencies", DependencyKind::Normal),
     ("build-dependencies", DependencyKind::Build),
@@ -186,7 +192,7 @@ fn add_cargo_table(
         let requirement = match value {
             toml::Value::String(version) => {
                 settings.insert("version".to_string(), version.clone());
-                version.clone()
+                shown(version)
             }
             toml::Value::Table(detail) => {
                 settings.extend(
@@ -235,39 +241,70 @@ fn cargo_setting(key: &str, value: &toml::Value) -> Option<(String, String)> {
 
 fn cargo_requirement(detail: &toml::Table) -> String {
     let text = |key: &str| detail.get(key).and_then(toml::Value::as_str);
-    if let Some(version) = text("version") {
-        version.to_string()
-    } else if let Some(url) = text("git") {
-        let mut requirement = format!("git {}", shown(url));
+    let mut parts: Vec<String> = text("version").map(shown).into_iter().collect();
+    if let Some(url) = text("git") {
+        parts.push(format!("git {}", shown(url)));
         for key in ["rev", "tag", "branch"] {
             if let Some(name) = text(key) {
                 // Enough of a commit id to tell two apart.
-                let length = if key == "rev" { 12 } else { usize::MAX };
-                requirement.push_str(&format!(" {key} {}", truncate_chars(name, length)));
+                let length = if key == "rev" { 12 } else { MAX_SHOWN };
+                parts.push(format!("{key} {}", truncate_chars(name, length)));
             }
         }
-        requirement
-    } else if let Some(path) = text("path") {
-        format!("path {path}")
-    } else if detail.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
-        "workspace".to_string()
-    } else {
-        // Cargo takes any version then.
-        "*".to_string()
     }
+    if parts.is_empty() {
+        if let Some(path) = text("path") {
+            parts.push(format!("path {}", shown(path)));
+        } else if detail.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+            parts.push(INHERITED.to_string());
+        } else {
+            // Cargo takes any version then.
+            parts.push("*".to_string());
+        }
+    }
+    parts.join(" ")
 }
 
-/// A requirement without the user part and the query values of a URL. What
-/// follows `#` stays: it names a tag or commit.
+/// What a reason shows of a requirement: no user part and no query values of a
+/// URL, and no endless text. What follows `#` stays when it names a tag or commit.
 fn shown(written: &str) -> String {
-    if !written.contains("://") {
-        return written.to_string();
-    }
-    let (url, reference) = match written.find('#') {
-        Some(at) => written.split_at(at),
-        None => (written, ""),
+    let url = without_user(written);
+    let (url, fragment) = match url.find('#') {
+        Some(at) if url.contains("://") => url.split_at(at),
+        _ => (url.as_str(), ""),
     };
-    format!("{}{reference}", redact_url_query(&strip_url_userinfo(url)))
+    let url = if url.contains("://") {
+        redact_url_query(url)
+    } else {
+        url.to_string()
+    };
+    let key = fragment.split_once('=').map_or("", |(key, _)| key);
+    let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '#' | '_' | '-');
+    let fragment = if !key.is_empty() && key.chars().all(is_key) {
+        "#redacted"
+    } else {
+        fragment
+    };
+    truncate_chars(&format!("{url}{fragment}"), MAX_SHOWN)
+}
+
+/// `strip_url_userinfo`, also for a password with a bare `/`, `?` or `#`: what
+/// stands before it then reads as a host with a port that is no number.
+fn without_user(written: &str) -> String {
+    let stripped = strip_url_userinfo(written);
+    let Some((scheme, rest)) = stripped.split_once("://") else {
+        return stripped;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // `git+ssh://git@host:owner/repo` lost its user part above.
+    let broken = stripped == written
+        && host
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| port.chars().any(|c| !c.is_ascii_digit()));
+    match rest.rsplit_once('@') {
+        Some((_, host)) if broken => format!("{scheme}://{host}"),
+        _ => stripped,
+    }
 }
 
 fn npm_declarations(text: &str) -> Option<Declarations> {
@@ -316,14 +353,18 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
     // A dependency that is new or gone is one change, however often it is
     // declared.
     if old.is_empty() {
-        if let Some(first) = new.iter().min_by_key(|d| d.kind) {
-            let requirement = first.requirement.clone();
+        if let Some(first) = strongest(new) {
+            // The workspace table of the same file says which version.
+            let declared = new
+                .iter()
+                .find(|d| d.place == WORKSPACE && first.requirement == INHERITED);
+            let requirement = declared.unwrap_or(first).requirement.clone();
             found.insert((first.kind, DependencyEdit::Added { requirement }));
         }
         return found;
     }
     if new.is_empty() {
-        if let Some(first) = old.iter().min_by_key(|d| d.kind) {
+        if let Some(first) = strongest(old) {
             found.insert((first.kind, DependencyEdit::Removed));
         }
         return found;
@@ -381,6 +422,12 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
         .collect();
     found.retain(|(kind, edit)| *edit != DependencyEdit::Settings || !told.contains(kind));
     found
+}
+
+/// The declaration that names the use: one of the workspace only when no other
+/// uses the dependency.
+fn strongest(side: &[Declaration]) -> Option<&Declaration> {
+    side.iter().min_by_key(|d| (d.place == WORKSPACE, d.kind))
 }
 
 /// Take the pairs that `alike` accepts out of both sides.
