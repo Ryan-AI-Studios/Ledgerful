@@ -241,6 +241,13 @@ pub(crate) fn gather_semantic_chunks(
         };
     }
 
+    // Without an index there is nothing to compare the question with.
+    if matches!(cozo.snippet_embedding_dim(), Ok(None)) {
+        return SemanticGather::Skipped {
+            reason: "semantic index not present".to_string(),
+        };
+    }
+
     // 0746: the embedded question also answers whether the server is ready.
     let question = question
         .get_or_insert_with(|| crate::semantic::EmbeddedQuestion::ask(config, query_string));
@@ -253,12 +260,6 @@ pub(crate) fn gather_semantic_chunks(
             reason: "embedding dimension unset and no stored snippet_embedding".to_string(),
         };
     };
-    if matches!(cozo.snippet_embedding_dim(), Ok(None)) {
-        return SemanticGather::Skipped {
-            reason: "semantic index not present".to_string(),
-        };
-    }
-
     let vector_store =
         match crate::semantic::vector_store::VectorStore::new(cozo, dim, config.disable_hnsw) {
             Ok(vs) => vs,

@@ -119,7 +119,13 @@ bootstrap so the index never silently stays empty.
 - **HNSW rebuild:** large batches (≥ `semantic.hnsw_rebuild_threshold`, default
   500) drop and rebuild the HNSW index over the **whole** relation. The
   announce line uses total store size (existing + new), not batch-only undercount.
-  Wall clock can be multi-minute on large stores — expected.
+  The rebuild itself takes seconds, also for tens of thousands of snippets;
+  most of the time of a first run goes to the embedding model.
+- **One rebuild after an update:** the first `index --semantic` on a store of an
+  older release builds its vector index again, also when no file has changed.
+  `search` and `ask` never do that and work before it as well.
+- **Exact results:** up to about 50,000 snippets a query compares with every
+  vector. Larger stores use the approximate graph search.
 
 ## States (backend × index)
 
