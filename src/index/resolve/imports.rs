@@ -72,6 +72,18 @@ enum UsePath {
     },
 }
 
+/// What a Rust path written in a file names.
+pub(crate) enum PathTarget {
+    Unknown,
+    /// Another crate.
+    External,
+    /// `name` in one of these files.
+    Files {
+        name: String,
+        files: Vec<i64>,
+    },
+}
+
 #[derive(Default)]
 struct Found<'a> {
     functions: Vec<&'a ResolveCandidate>,
@@ -147,6 +159,96 @@ impl ImportIndex {
             files.sort_unstable();
         }
         index
+    }
+
+    /// Where the path of a `use`, or of a call written like one, leads.
+    pub(crate) fn rust_path(
+        &self,
+        file_id: i64,
+        path: &str,
+        bindings: &FileBindings,
+    ) -> PathTarget {
+        match self.read_use(file_id, path, bindings) {
+            UsePath::Unknown => PathTarget::Unknown,
+            UsePath::External => PathTarget::External,
+            UsePath::Local { name, modules } => PathTarget::Files {
+                name,
+                files: modules
+                    .iter()
+                    .filter_map(|module| self.modules.get(module))
+                    .flatten()
+                    .copied()
+                    .collect(),
+            },
+        }
+    }
+
+    /// The files that a relative script import of `module` can mean.
+    pub(crate) fn script_files(&self, file_id: i64, module: &str) -> Vec<i64> {
+        // A bare specifier is a package, or an alias of a `tsconfig`.
+        if !(module.starts_with("./") || module.starts_with("../")) {
+            return Vec::new();
+        }
+        let Some(base) = self
+            .paths
+            .get(&file_id)
+            .and_then(|path| join(parent(path), module))
+        else {
+            return Vec::new();
+        };
+        let mut paths = vec![base.clone()];
+        for extension in SCRIPT_EXTENSIONS {
+            paths.push(format!("{base}.{extension}"));
+            paths.push(in_folder(&base, &format!("index.{extension}")));
+        }
+        // TypeScript imports `x.ts` as `./x.js`.
+        if let Some((stem, "js" | "jsx" | "mjs" | "cjs")) = base.rsplit_once('.') {
+            for extension in ["ts", "tsx", "mts", "cts"] {
+                paths.push(format!("{stem}.{extension}"));
+            }
+        }
+        paths
+            .iter()
+            .filter_map(|path| self.ids.get(path).copied())
+            .collect()
+    }
+
+    /// The files of the Python module `module`, as written in `file_id`.
+    pub(crate) fn python_files(&self, file_id: i64, module: &str) -> Vec<i64> {
+        let rest = module.trim_start_matches('.');
+        let dots = module.len() - rest.len();
+        let Some(folder) = self.paths.get(&file_id).map(|path| parent(path)) else {
+            return Vec::new();
+        };
+        // A relative module counts from the folder of the file. An absolute one
+        // is looked for there and at the top of the repository.
+        let mut bases = Vec::new();
+        if dots == 0 {
+            bases.push(folder.to_string());
+            if !folder.is_empty() {
+                bases.push(String::new());
+            }
+        } else {
+            let Some(base) = join(folder, &"../".repeat(dots - 1)) else {
+                return Vec::new();
+            };
+            bases.push(base);
+        }
+        let mut files = Vec::new();
+        for base in bases {
+            let Some(path) = join(&base, &rest.replace('.', "/")) else {
+                return Vec::new();
+            };
+            // Python takes the package over a module of the same name.
+            let package = in_folder(&path, "__init__.py");
+            let paths = if rest.is_empty() || self.ids.contains_key(&package) {
+                vec![package]
+            } else {
+                vec![format!("{path}.py"), format!("{path}.pyi")]
+            };
+            files.extend(paths.iter().filter_map(|p| self.ids.get(p).copied()));
+        }
+        files
     }
 
     /// The indexed Rust files, by id and path.
@@ -697,26 +799,7 @@ fn resolve_script(
     source: &str,
 ) -> Option<ResolveResult> {
     let (module, name) = source.split_once('#')?;
-    // A bare specifier is a package, or an alias of a `tsconfig`.
-    if !(module.starts_with("./") || module.starts_with("../")) {
-        return None;
-    }
-    let base = join(parent(index.paths.get(&input.caller_file_id)?), module)?;
-    let mut paths = vec![base.clone()];
-    for extension in SCRIPT_EXTENSIONS {
-        paths.push(format!("{base}.{extension}"));
-        paths.push(in_folder(&base, &format!("index.{extension}")));
-    }
-    // TypeScript imports `x.ts` as `./x.js`.
-    if let Some((stem, "js" | "jsx" | "mjs" | "cjs")) = base.rsplit_once('.') {
-        for extension in ["ts", "tsx", "mts", "cts"] {
-            paths.push(format!("{stem}.{extension}"));
-        }
-    }
-    let files: Vec<i64> = paths
-        .iter()
-        .filter_map(|path| index.ids.get(path).copied())
-        .collect();
+    let files = index.script_files(input.caller_file_id, module);
     pick_in_files(input, index, original, name, &files, "index")
 }
 
@@ -728,32 +811,7 @@ fn resolve_python(
     source: &str,
 ) -> Option<ResolveResult> {
     let (module, name) = source.rsplit_once('.')?;
-    let rest = module.trim_start_matches('.');
-    let dots = module.len() - rest.len();
-    let folder = parent(index.paths.get(&input.caller_file_id)?);
-    // A relative module counts from the folder of the file. An absolute one is
-    // looked for there and at the top of the repository.
-    let mut bases = Vec::new();
-    if dots == 0 {
-        bases.push(folder.to_string());
-        if !folder.is_empty() {
-            bases.push(String::new());
-        }
-    } else {
-        bases.push(join(folder, &"../".repeat(dots - 1))?);
-    }
-    let mut files = Vec::new();
-    for base in bases {
-        let path = join(&base, &rest.replace('.', "/"))?;
-        // Python takes the package over a module of the same name.
-        let package = in_folder(&path, "__init__.py");
-        let paths = if rest.is_empty() || index.ids.contains_key(&package) {
-            vec![package]
-        } else {
-            vec![format!("{path}.py"), format!("{path}.pyi")]
-        };
-        files.extend(paths.iter().filter_map(|p| index.ids.get(p).copied()));
-    }
+    let files = index.python_files(input.caller_file_id, module);
     pick_in_files(input, index, original, name, &files, "__init__")
 }
 

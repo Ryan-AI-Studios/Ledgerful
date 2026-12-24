@@ -378,8 +378,54 @@ edges). `change-context` also lists the files with such a hop-1 call first in
 `agentSummary.mustTouchSample` and in the `blast` entries of `readSet`.
 `mustTouchFiles`, `mustTouchSymbols` and `edges` stay sorted as before.
 
-Removed functions and deleted files have no changed symbols, so their remaining
-callers are not listed.
+**Calls of removed functions.** When a changed file lost a function or method
+(both versions read without syntax errors), or was deleted, the calls that still
+name it are hop-1 edges and count as callers of edited symbols. Such an edge is
+never `RESOLVED`: a call that an older index had bound shows `UNRESOLVED`, and
+every one has `evidence` starting with `target_removed:`.
+
+When another changed file gained a function of the same kind and name, it may have
+moved there. Then only a call whose path or import still names the old file is
+listed this way. Calls that the index has bound, to the old place before the edit
+or through an import after it, are listed as ordinary callers of the new one.
+
+An index from before the edit still has the row of the function and the calls it
+could bind to it; only those are listed. A newer one has only the name as
+written, so a call is listed only when:
+
+- its path or import names the file of a removed function (Rust `use` and paths,
+  relative TypeScript imports, Python `import` and `from` imports, Go
+  `package.Name` where the package is named after the folder), or names the type
+  of a removed method that no other symbol has; or
+- it is a bare or method call, no other symbol of the project has the name, and
+  the name is not a known standard library method. A plain Rust, Python,
+  TypeScript or JavaScript call must also be in the same file or in a file with a
+  star import. A Rust method chain that starts at another type, as in
+  `Other::new().name()`, or at a path of another crate is not matched.
+
+A caller in a changed file is left out when it is gone or its text no longer
+has the name (or its import alias) and, for a method call written with its
+type, the type. A name that only a comment still has keeps it listed. The
+calls of a function (not a method) are left out when its file, as it is now,
+still has the name from somewhere the caller can see: it imports it, declares
+a value or type of that name at its top level, or passes on names of another
+file (`pub use ..::*`, `export .. from`, a Python star import; a star is not
+checked for the name). In Rust a private `use`, `const`, `static` or `struct`
+counts only for callers in that file and its submodules, and others need
+`pub` or `pub(..)`, whose scope is not checked. In TypeScript and JavaScript another file needs an `export`. A bound
+Rust method call is left out when its chain starts at an outside crate other
+than the standard library.
+
+When several removed methods have one name, such as a trait method and its
+implementations, a call that only the name tells counts for one of them. With
+an index from before the edit such a call, which it could not bind to one of
+them, is not listed.
+
+So some are left out: Rust `self.name(..)` when another type has the name, a type
+imported under another name, TypeScript path aliases and default imports, calls
+through a re-export or a value, a removed overload or `cfg` twin whose name is
+still there, a caller that was renamed or moved while the index is from before
+the edit, and calls outside any function.
 
 `structural_couplings` is **derived** from blast hop-1. Depth-1 + confidence
 filters are a portable floor, not a complete or compiler-proven call graph.

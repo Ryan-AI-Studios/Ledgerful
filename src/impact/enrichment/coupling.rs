@@ -3,11 +3,13 @@ use crate::impact::enrichment::affected_flows::{
     AffectedFlowsOpts, AffectedFlowsReport, compute_affected_flows,
 };
 use crate::impact::enrichment::blast::{
-    BlastAugment, BlastCaps, NO_CALLER_NOTE, compute_blast, derive_structural_couplings,
-    resolve_seeds, unwired_honesty_notes,
+    BlastAugment, BlastCaps, NO_CALLER_NOTE, NO_REMOVED_CALLER_NOTE, compute_blast_with_removed,
+    derive_structural_couplings, resolve_seeds, unwired_honesty_notes,
 };
 use crate::impact::enrichment::test_gaps::{TestGapsOpts, populate_test_coverage_and_gaps};
-use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
+use crate::impact::enrichment::{
+    EnrichmentContext, EnrichmentProvider, previous_version, removed_callers,
+};
 use crate::impact::packet::ImpactPacket;
 use crate::impact::temporal::{GixHistoryProvider, TemporalEngine};
 use crate::index::call_graph::{CallGraphState, call_graph_state};
@@ -88,11 +90,18 @@ impl CouplingProvider {
             warn!("call graph state unreadable: {e}");
             CallGraphState::NeverBuilt
         });
+        let removed =
+            removed_callers::find(conn, &context.project_root, packet).unwrap_or_else(|e| {
+                warn!("callers of removed functions failed: {e}");
+                context.add_warning(format!("callers of removed functions failed: {e}"));
+                Default::default()
+            });
         // A symbol that is not indexed yet binds no seed; its callers are unknown too.
-        let has_changed_symbols = packet
-            .changes
-            .iter()
-            .any(|change| change.symbols.as_ref().is_some_and(|s| !s.is_empty()));
+        let has_changed_symbols = !removed.ids.is_empty()
+            || packet
+                .changes
+                .iter()
+                .any(|change| change.symbols.as_ref().is_some_and(|s| !s.is_empty()));
         // A change without symbols, such as a document, has no callers to miss.
         let incomplete =
             graph_state == CallGraphState::Incomplete && (has_changed_symbols || !seeds.is_empty());
@@ -138,7 +147,15 @@ impl CouplingProvider {
         // (DoD-7: unbound seeds must not be silent when structural_edges exists).
         // On Err: warn and continue — do not early-return before attach_affected_flows
         // (kinds 1–3 still run without blast edges).
-        match compute_blast(conn, &seeds, depth_requested, depth_max, caps, augment) {
+        match compute_blast_with_removed(
+            conn,
+            &seeds,
+            &removed,
+            depth_requested,
+            depth_max,
+            caps,
+            augment,
+        ) {
             Ok(mut blast) => {
                 if blast.edges.is_empty() {
                     blast
@@ -150,7 +167,9 @@ impl CouplingProvider {
                 blast.test_hints = test_hints;
                 if incomplete {
                     // "No reverse callers found" would state what is not known.
-                    blast.honesty_notes.retain(|note| note != NO_CALLER_NOTE);
+                    blast
+                        .honesty_notes
+                        .retain(|note| note != NO_CALLER_NOTE && note != NO_REMOVED_CALLER_NOTE);
                     blast
                         .honesty_notes
                         .push(INCOMPLETE_CALL_GRAPH_NOTE.to_string());

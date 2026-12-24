@@ -14,6 +14,7 @@ use crate::index::std_methods::is_std_method;
 use std::collections::{HashMap, HashSet};
 
 mod imports;
+pub(crate) use imports::PathTarget;
 pub use imports::{FileBindings, ImportIndex, Imports};
 mod reach;
 pub(crate) use reach::{
@@ -77,7 +78,7 @@ pub struct RustMethodCall<'a> {
 
 /// The language of a file, as far as a call is concerned: JavaScript and
 /// TypeScript are one, and so are C and C++.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Family {
     Rust,
     Script,
