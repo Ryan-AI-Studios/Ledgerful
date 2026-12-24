@@ -1878,7 +1878,8 @@ mod tests {
 
     /// 0753: what can run without a link to it is unknown, not dead: the
     /// implementation of a called trait method, `Drop::drop`, a possible
-    /// foreign function, and what these call.
+    /// foreign function, a function that an unlinked plain call names, and what
+    /// these call.
     #[test]
     fn implied_targets_and_their_callees_are_unknown() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
@@ -1934,16 +1935,20 @@ mod tests {
             )
             .unwrap();
         }
-        // A Rust call of a C name, a C call of a Rust name, and two Rust
-        // candidates of one name, which is no foreign call.
-        for (caller, caller_file, name) in [
-            (entry, entry_file, "native_fn"),
-            (c_caller, c, "exported"),
-            (entry, entry_file, "twice"),
+        add(rs, "included", "included", "Function", None);
+        add(rs, "Dial.included", "included", "Function", None);
+        add(rs, "orphan", "orphan", "Function", None);
+        // A Rust call of a C name, a C call of a Rust name, two Rust candidates
+        // of one name, and a function that `include!` brings in.
+        for (caller, caller_file, name, status) in [
+            (entry, entry_file, "native_fn", "AMBIGUOUS"),
+            (c_caller, c, "exported", "AMBIGUOUS"),
+            (entry, entry_file, "twice", "AMBIGUOUS"),
+            (entry, entry_file, "included", "UNRESOLVED"),
         ] {
             conn.execute(
-                "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, unresolved_callee, call_kind, resolution_status) VALUES (?1, ?2, ?3, 'DIRECT', 'AMBIGUOUS')",
-                rusqlite::params![caller, caller_file, name],
+                "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, unresolved_callee, call_kind, resolution_status) VALUES (?1, ?2, ?3, 'DIRECT', ?4)",
+                rusqlite::params![caller, caller_file, name, status],
             )
             .unwrap();
         }
@@ -1959,7 +1964,10 @@ mod tests {
                 ("src/lib.rs", "Dial.h", "h", Some(1.0)),
                 ("src/lib.rs", "Dial.drop", "drop", None),
                 ("src/lib.rs", "exported", "exported", None),
-                ("src/lib.rs", "twice", "twice", Some(1.0)),
+                ("src/lib.rs", "twice", "twice", None),
+                ("src/lib.rs", "included", "included", None),
+                ("src/lib.rs", "Dial.included", "included", Some(1.0)),
+                ("src/lib.rs", "orphan", "orphan", Some(1.0)),
                 ("native/io.c", "native_fn", "native_fn", None),
                 ("native/io.c", "c_orphan", "c_orphan", Some(1.0)),
             ] {

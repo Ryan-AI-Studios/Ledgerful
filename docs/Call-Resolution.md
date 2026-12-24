@@ -44,7 +44,8 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
 - A method, for a plain Rust call `name()`. Only free functions remain.
 - A function of another file, for a plain Rust call `name()`, unless a `use` or
   `mod` of the calling file names it or the file has a glob import. Without one,
-  the name is a closure, a parameter or a function that a macro writes.
+  the name is mostly a closure or a parameter. A function that `include!` or a
+  macro brings into the file is missed; `dead-code` counts it as unknown.
 - A symbol of a Cargo test, bench or example folder, for a Rust method call on
   an unknown receiver and for a plain Rust call that no `use` or `mod` of the
   file names, unless the caller is in such a folder too. The folder is
@@ -429,6 +430,10 @@ Some code can run without a link to it (0753). The scorer also counts these,
 and what they call, as unknown: each implementation of a method of a trait that
 the project declares, when the declaration in the trait is called or is an entry
 point (matched by the names of trait and method); each `Drop::drop`, which the
-compiler calls; and, for an `AMBIGUOUS` plain call between C or C++ and another
-language, each function of the called name on the other side. `dead-code --prune` offers only symbols that are proven
-unreachable.
+compiler calls; each free Rust function that an unlinked plain Rust call names;
+and, for an `AMBIGUOUS` plain call from or to C or C++, each function of the
+called name on the other side. A Rust function that `wasm_bindgen`, `napi`,
+`pyfunction`, `pymodule`, `uniffi::export` or `no_mangle` exports is public API,
+because its callers in other languages are not linked. Methods exported through
+an attribute of their `impl` block are not recognised. `dead-code --prune`
+offers only symbols that are proven unreachable.

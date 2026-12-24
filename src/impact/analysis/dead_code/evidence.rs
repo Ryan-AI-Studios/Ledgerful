@@ -140,7 +140,33 @@ impl<'a> ConfidenceScorer<'a> {
     fn load_implied_targets(&self) -> Result<HashSet<i64>> {
         let mut targets = self.load_trait_impl_targets()?;
         targets.extend(self.load_foreign_targets()?);
+        targets.extend(self.load_plain_call_targets()?);
         Ok(targets)
+    }
+
+    /// Free Rust functions that an unlinked plain Rust call names. The name is
+    /// mostly a closure, but `include!` or an import that a macro writes can
+    /// make it this function.
+    fn load_plain_call_targets(&self) -> Result<HashSet<i64>> {
+        let conn = self.storage.get_connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT ps.id FROM project_symbols ps \
+                 JOIN project_files pf ON ps.file_id = pf.id \
+                 WHERE ps.symbol_kind = 'Function' AND pf.file_path LIKE '%.rs' \
+                   AND instr(COALESCE(ps.qualified_name, ''), '.') = 0 \
+                   AND ps.symbol_name IN ( \
+                     SELECT e.unresolved_callee FROM structural_edges e \
+                     JOIN project_files cf ON e.caller_file_id = cf.id \
+                     WHERE e.unresolved_callee IS NOT NULL AND e.call_kind = 'DIRECT' \
+                       AND e.resolution_status IN ('AMBIGUOUS', 'UNRESOLVED', 'CAPPED') \
+                       AND cf.file_path LIKE '%.rs')",
+            )
+            .into_diagnostic()?;
+        stmt.query_map([], |row| row.get::<_, i64>(0))
+            .into_diagnostic()?
+            .collect::<Result<HashSet<_>, _>>()
+            .into_diagnostic()
     }
 
     /// The implementations of a project trait's method that is called or is an
