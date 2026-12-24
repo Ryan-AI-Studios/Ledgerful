@@ -148,7 +148,8 @@ closure, a macro or a symbol outside the index.
      function, a symbol of another language or, from product code, a method of
      a test program is never one.
    - A name that is a method of the Rust standard library (a fixed list in
-     `src/index/std_methods.rs`) is not bound: `AMBIGUOUS` with a candidate,
+     `src/index/std_methods.rs`), or `build`, `close`, `finalize` or `query`,
+     which many other crates use, is not bound: `AMBIGUOUS` with a candidate,
      else `UNRESOLVED`.
    - Any other name follows step 5.
 5. **Bare single-segment match**, callable kinds only:
