@@ -325,56 +325,79 @@ fn url_credentials_are_not_shown() {
             "{}",
             r#"{"dependencies":{"a":"https://example.com/a.tgz?token=secret"}}"#
         ),
-        ["Dependency added: a https://example.com/a.tgz?token=redacted"]
+        ["Dependency added: a https://example.com/a.tgz?redacted"]
     );
 }
 
 #[test]
 fn odd_urls_show_no_secret() {
+    for hidden in [
+        "https://u:se/cret@example.com/a",
+        "https://u:se#cret@example.com/a",
+        "https://u:se?cret@example.com/a",
+        "https://u:12/secret@example.com/a",
+        "https://u:/secret@example.com/a",
+        "https://u:p@secret/w@example.com/a",
+        "https://u:secret/@example.com/a",
+        "https://us/er:secret@example.com/a",
+        "https://us#x:secret@example.com/a",
+        "https://example.com:8443/a.tgz?user=me@example.com&token=secret",
+        "https://u:p@example.com/a.tgz?email=me@example.com&token=secret",
+        "https://example.com/a;token=secret",
+    ] {
+        let seen = shown(hidden);
+        assert!(
+            !["secret", "se", "cret", "12"]
+                .iter()
+                .any(|part| seen.contains(part)),
+            "{hidden} is shown as {seen}"
+        );
+    }
     for (written, seen) in [
         ("https://u:p@example.com/a", "https://example.com/a"),
-        ("https://u:pa/ss@example.com/a", "https://..@example.com/a"),
-        ("https://u:pa#ss@example.com/a", "https://..@example.com/a"),
-        ("https://u:pa?ss@example.com/a", "https://..@example.com/a"),
-        ("https://u:12/ss@example.com/a", "https://..@example.com/a"),
-        ("https://u:/ss@example.com/a", "https://..@example.com/a"),
-        ("https://u:p@ss/w@example.com/a", "https://..@example.com/a"),
-        ("https://u:p/@example.com/a", "https://..@example.com/a"),
+        ("https://token@example.com/a#v1", "https://example.com/a#v1"),
         (
-            "git+https://example.com/a#token=x",
-            "git+https://example.com/a#redacted",
+            "https://example.com/a.tgz?t=x#v1",
+            "https://example.com/a.tgz?redacted#v1",
         ),
         (
-            "git+https://example.com/a#main&t=x",
-            "git+https://example.com/a#redacted",
+            "https://example.com/a#token=x",
+            "https://example.com/a#redacted",
+        ),
+        (
+            "https://example.com/a#main&t=x",
+            "https://example.com/a#redacted",
+        ),
+        (
+            "https://example.com/a#semver:^1&t=x",
+            "https://example.com/a#redacted",
+        ),
+        (
+            "https://example.com/a#semver:t=x",
+            "https://example.com/a#redacted",
         ),
         ("me/a#token=x", "me/a#redacted"),
-        // These are ordinary and stay.
-        (
-            "git+https://example.com/a#semver:>=1.2",
-            "git+https://example.com/a#semver:>=1.2",
-        ),
-        (
-            "https://example.com/a.git#commit=ab12",
-            "https://example.com/a.git#commit=ab12",
-        ),
+        ("example.com/a?token=x", "example.com/a?redacted"),
         (
             "git+ssh://git@example.com:me/a.git#v1",
             "git+ssh://example.com:me/a.git#v1",
         ),
-        (
-            "git+ssh://git@example.com/a#pkg@1.0",
-            "git+ssh://example.com/a#pkg@1.0",
-        ),
-        (
-            "https://example.com/@me/a@1.2.tgz",
-            "https://example.com/@me/a@1.2.tgz",
-        ),
-        ("npm:@me/a@^1", "npm:@me/a@^1"),
-        (">=1.2 <2", ">=1.2 <2"),
-        ("me/a#main", "me/a#main"),
     ] {
         assert_eq!(shown(written), seen, "{written}");
+    }
+    for plain in [
+        "https://example.com/a#semver:>=1.2 <2",
+        "https://example.com/a.git#commit=ab12",
+        "https://example.com:8080/a-1.2.tgz",
+        "https://example.com/@me/a@1.2.tgz",
+        "git+https://example.com/a#pkg@1.0",
+        "npm:@me/a@^1",
+        ">=1.2 <2",
+        "workspace:*",
+        "file:../a",
+        "me/a#main",
+    ] {
+        assert_eq!(shown(plain), plain);
     }
     assert_eq!(shown(&"x".repeat(5000)).len(), 200);
 }
@@ -418,6 +441,23 @@ fn a_dependency_through_the_workspace_table_is_named_for_its_use() {
         cargo("", &with("dev-dependencies")),
         ["Development dependency added: a 1.2"]
     );
+    // Moved into the table: only another version is a change with weight.
+    let own = "[dependencies]\na = \"1.2\"\n";
+    assert_eq!(
+        cargo(own, &with("dependencies")),
+        ["Dependency settings changed: a"]
+    );
+    assert_eq!(
+        cargo(own, &with("dependencies").replace("1.2", "2")),
+        ["Dependency changed: a 1.2 → 2"]
+    );
+    assert_eq!(
+        cargo(&with("dependencies").replace("1.2", "2"), own),
+        ["Dependency changed: a 2 → 1.2"]
+    );
+    let own = own.replace("dependencies", "dev-dependencies");
+    let impact = score(&[modified("Cargo.toml", &own, &with("dev-dependencies"))]);
+    assert_eq!(impact.weight, 0, "{:?}", impact.reasons);
     // Already in the table, now also used.
     assert_eq!(
         cargo(table, &with("dependencies")),

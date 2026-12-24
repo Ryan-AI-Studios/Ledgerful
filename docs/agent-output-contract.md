@@ -2266,12 +2266,15 @@ dependencies with the previous version of the file.
 - The requirement is the version, `git ..` with its `rev`, `tag` or `branch` (a
   commit id as 12 characters), both when both are written, or else `path ..`,
   `workspace` or `*` (none is written). At most 200 characters of each part are
-  shown. Of a URL the user part and the query values are not shown, nor is a
-  `#key=value` that names no commit, tag or branch. When a password with a bare
-  `/`, `?`, `#` or `@` can stand in front of the last `@`, `..` stands for all of it.
+  shown.
+- A URL is shown without its user, and its query as `?redacted`. What follows `#` is
+  shown when it is a plain name, `semver:` with a range, or names a `commit`,
+  `tag`, `branch` or `head`, otherwise as `#redacted`. A URL in which a secret can
+  be taken for a host or a path reads `a URL that is not shown`; when only such
+  parts differ, the reason is `Dependency settings changed`.
 - An entry of `workspace.dependencies` counts as a normal dependency, since any
   member can use it. A dependency that takes its version from the table in the
-  same file shows that version when it is added.
+  same file shows that version.
 - An entry of `dev-dependencies` or `devDependencies` starts with
   `Development dependency`, one of `build-dependencies` with `Build dependency`.
   A new or removed name is one reason, named for its strongest section.

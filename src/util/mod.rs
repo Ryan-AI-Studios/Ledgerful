@@ -9,5 +9,4 @@ pub mod process;
 pub mod query;
 pub mod term;
 pub mod text;
-pub mod url_text;
 pub mod which;

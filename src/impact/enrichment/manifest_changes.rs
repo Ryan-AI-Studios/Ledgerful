@@ -8,7 +8,6 @@ use crate::impact::packet::{
 };
 use crate::util::fs::read_to_string_with_encoding;
 use crate::util::text::truncate_chars;
-use crate::util::url_text::{redact_url_query, strip_url_userinfo};
 use miette::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -143,6 +142,9 @@ const INHERITED: &str = "workspace";
 /// The longest part of a requirement that a reason shows.
 const MAX_SHOWN: usize = 200;
 
+/// Stands for a URL that is not plain.
+const HIDDEN_URL: &str = "a URL that is not shown";
+
 const CARGO_SECTIONS: [(&str, DependencyKind); 3] = [
     ("dependencies", DependencyKind::Normal),
     ("build-dependencies", DependencyKind::Build),
@@ -267,53 +269,94 @@ fn cargo_requirement(detail: &toml::Table) -> String {
     parts.join(" ")
 }
 
-/// What a reason shows of a requirement: no user part and no query values of a
-/// URL, and no endless text.
+/// What a reason shows of a requirement. A URL is shown only when it is plain, so
+/// that no secret is taken for a part of it, and never with its user or query.
 fn shown(written: &str) -> String {
-    let url = without_user(written);
-    let (url, fragment) = match url.find('#') {
-        Some(at) => url.split_at(at),
-        None => (url.as_str(), ""),
+    let (text, fragment) = match written.find('#') {
+        Some(at) => written.split_at(at),
+        None => (written, ""),
     };
-    let url = if url.contains("://") {
-        redact_url_query(url)
-    } else {
-        url.to_string()
+    let text = match written.split_once("://") {
+        Some((scheme, rest)) => match plain_url(rest) {
+            Some(url) if scheme.chars().all(is_scheme_char) => format!("{scheme}://{url}"),
+            _ => return HIDDEN_URL.to_string(),
+        },
+        None => without_query(text),
     };
     let fragment = if names_a_version(fragment) {
         fragment
     } else {
         "#redacted"
     };
-    truncate_chars(&format!("{url}{fragment}"), MAX_SHOWN)
+    truncate_chars(&format!("{text}{fragment}"), MAX_SHOWN)
 }
 
-/// Whether what follows `#` is a plain name or a known way to name a commit. Any
-/// other `key=value` can be a secret.
-fn names_a_version(fragment: &str) -> bool {
-    let known = ["#commit=", "#tag=", "#branch=", "#head="]
-        .iter()
-        .any(|key| fragment.starts_with(key));
-    !fragment.contains('=')
-        || fragment.starts_with("#semver:")
-        || (known && !fragment.contains('&'))
+fn is_scheme_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
 }
 
-/// `strip_url_userinfo`, and `..` for all before the last `@` when a password with
-/// a bare `/`, `?`, `#` or `@` can stand there. This also hides the host of a few
-/// harmless URLs with a port and an `@` in the path.
-fn without_user(written: &str) -> String {
-    let stripped = strip_url_userinfo(written);
-    let Some((scheme, rest)) = stripped.split_once("://") else {
-        return stripped;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // `git@` is the usual user of ssh and holds no secret.
-    let had_user = stripped != written && !written.contains("://git@");
-    match rest.rsplit_once('@') {
-        Some((_, tail)) if had_user || host.contains(':') => format!("{scheme}://..@{tail}"),
-        _ => stripped,
+/// A character that a host, a path or the name of a branch is made of.
+fn is_plain_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | '+' | '%' | '/' | '@')
+}
+
+fn without_query(text: &str) -> String {
+    match text.split_once('?') {
+        Some((before, _)) => format!("{before}?redacted"),
+        None => text.to_string(),
     }
+}
+
+/// Host, port and path of what follows `://`. `None` when a password with a bare
+/// `/`, `?`, `#` or `@` can be taken for one of them.
+fn plain_url(rest: &str) -> Option<String> {
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let (user, host) = match authority.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, authority),
+    };
+    // Behind a port or a user with a password, a later `@` can be the real one.
+    let holds_no_secret = user.is_none_or(|user| user == "git");
+    let (name, port) = host.split_once(':').unwrap_or((host, ""));
+    if tail.contains('@') && (!holds_no_secret || host.contains(':')) {
+        return None;
+    }
+    // `git@host:owner/repo` has a path in the place of the port.
+    let port_is_plain =
+        port.chars().all(|c| c.is_ascii_digit()) || user == Some("git") && is_plain(port);
+    let path = tail.split('#').next().unwrap_or("");
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let plain = is_plain(name) && port_is_plain && is_plain(path) && !query.contains('@');
+    plain.then(|| {
+        let query = if query.is_empty() { "" } else { "?redacted" };
+        format!("{host}{path}{query}")
+    })
+}
+
+fn is_plain(text: &str) -> bool {
+    text.chars().all(is_plain_char)
+}
+
+/// Whether what follows `#` is a plain name or a known way to name a version.
+fn names_a_version(fragment: &str) -> bool {
+    let name = fragment.strip_prefix('#').unwrap_or(fragment);
+    if let Some(range) = name.strip_prefix("semver:") {
+        // `>=1` compares; `token=1` would be a name with a value.
+        let mut before = ' ';
+        return range.chars().all(|c| {
+            let after_name = c == '=' && before.is_alphanumeric();
+            before = c;
+            !after_name
+                && (is_plain_char(c) || matches!(c, '^' | '<' | '>' | '=' | '*' | '|' | ' '))
+        });
+    }
+    ["commit=", "tag=", "branch=", "head="]
+        .iter()
+        .find_map(|key| name.strip_prefix(key))
+        .map_or_else(|| is_plain(name), is_plain)
 }
 
 fn npm_declarations(text: &str) -> Option<Declarations> {
@@ -389,19 +432,22 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
     for (was, is) in pairs {
         let edit = if was.kind != is.kind {
             DependencyEdit::Moved { from: was.kind }
-        } else if was.requirement != is.requirement {
-            DependencyEdit::Changed {
-                old: was.requirement,
-                new: is.requirement,
-            }
         } else {
-            DependencyEdit::Settings
+            let (before, after) = (version_of(old, &was), version_of(new, &is));
+            if before == after {
+                DependencyEdit::Settings
+            } else {
+                DependencyEdit::Changed {
+                    old: before,
+                    new: after,
+                }
+            }
         };
         found.insert((is.kind, edit));
     }
     // One more or one fewer table for a use that was there is a setting.
     for gone in before {
-        let edit = if used(new, &gone) {
+        let edit = if used(new, &gone) || serves(old, &gone) {
             DependencyEdit::Settings
         } else {
             DependencyEdit::Removed
@@ -409,7 +455,7 @@ fn edits(old: &[Declaration], new: &[Declaration]) -> BTreeSet<(DependencyKind, 
         found.insert((gone.kind, edit));
     }
     for added in after {
-        let edit = if used(old, &added) {
+        let edit = if used(old, &added) || serves(new, &added) {
             DependencyEdit::Settings
         } else {
             DependencyEdit::Added {
@@ -460,6 +506,11 @@ fn pair(
         at.is_none()
     });
     pairs
+}
+
+/// Whether `declaration` is the workspace entry of a dependency of the same file.
+fn serves(side: &[Declaration], declaration: &Declaration) -> bool {
+    declaration.place == WORKSPACE && side.iter().any(|d| d.requirement == INHERITED)
 }
 
 /// Whether `side` already uses the dependency the way `declaration` does.
