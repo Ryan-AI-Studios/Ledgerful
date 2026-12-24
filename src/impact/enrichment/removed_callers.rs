@@ -500,7 +500,9 @@ fn written_owner<'t>(call: &Call, target: &'t Target) -> Option<&'t str> {
 
 /// Whether the text of a caller still has the call.
 fn span_holds(span: &str, names: &[&str], owner: Option<&str>) -> bool {
-    names.iter().any(|name| has_word(span, name)) && owner.is_none_or(|owner| has_word(span, owner))
+    // Inside the type itself the call can now be written with `Self`.
+    names.iter().any(|name| has_word(span, name))
+        && owner.is_none_or(|owner| has_word(span, owner) || has_word(span, "Self"))
 }
 
 /// The path that a Rust method chain starts with, as `a::T::new` of
@@ -955,6 +957,7 @@ mod tests {
             None
         );
         assert!(span_holds("EmbedSemaphore::new(1)", &["new"], owner));
+        assert!(span_holds("Self::new(1)", &["new"], owner));
         assert!(!span_holds("Vec::new()", &["new"], owner));
     }
 
