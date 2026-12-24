@@ -5,14 +5,12 @@ mod stages;
 use crate::config::model::Config;
 use crate::semantic::SemanticDiscovery;
 use crate::semantic::chunker::{AstChunker, semantic_file_content_hash};
-use crate::semantic::concurrency::EmbedSemaphore;
 use crate::semantic::walk_repo_for_semantic_files;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use crate::util::path::{path_is_under_work_root, resolve_under_work_root, semantic_path_key};
 use miette::Result;
 use serde::Serialize;
-use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use chunk_failures::{
@@ -342,8 +340,6 @@ pub(crate) fn execute_semantic_index(
         .build()
         .map_err(|e| miette::miette!("Failed to build Rayon thread pool: {}", e))?;
 
-    let embed_semaphore = Arc::new(EmbedSemaphore::new(embed_cap));
-
     // ── Phase 3: Parallel parse with progress (HP2 + HP4 + 0161 B1) ─────────
     let total = files_to_process.len();
 
@@ -414,7 +410,7 @@ pub(crate) fn execute_semantic_index(
 
     // ── Phase 4: Embed and save in portions (0758) ─────────────────────────
     let portions = semantic_portions(successful_files, SEMANTIC_PORTION_CHUNKS);
-    let hnsw_rebuilt = embed_and_save_portions(&pool, &semantic, embed_semaphore, portions, json)?;
+    let hnsw_rebuilt = embed_and_save_portions(&semantic, embed_cap, &portions, json)?;
     semantic.clear_full_run()?;
 
     if let Some(line) = chunk_failure_progress_line(&dropped) {

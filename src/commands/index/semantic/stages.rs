@@ -1,11 +1,10 @@
 use crate::semantic::SemanticDiscovery;
 use crate::semantic::chunker::AstChunk;
-use crate::semantic::concurrency::EmbedSemaphore;
 use indicatif::ProgressBar;
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::{info, warn};
 
 use super::progress::{
@@ -29,24 +28,8 @@ pub(crate) enum SemanticFileError {
     },
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum SemanticEmbedError {
-    #[error("{0}")]
-    Batch(String),
-}
-
-const SEMANTIC_EMBEDDING_BATCH_SIZE: usize = 8;
-
-pub(crate) fn semantic_embedding_batches(
-    chunks: &[crate::semantic::chunker::AstChunk],
-    batch_size: usize,
-) -> Vec<Vec<crate::semantic::chunker::AstChunk>> {
-    debug_assert!(batch_size > 0);
-    chunks
-        .chunks(batch_size)
-        .map(|batch| batch.to_vec())
-        .collect()
-}
+/// Snippets in one request to the model.
+pub(crate) const SEMANTIC_EMBEDDING_BATCH_SIZE: usize = 8;
 
 /// Read and chunk each file. A read failure is `Read`; a chunk failure is `Chunk`
 /// and carries the failing content hash so the indexer can clear rows of a changed
@@ -115,7 +98,6 @@ pub(crate) fn parse_semantic_files(
 }
 
 /// A portion is closed at the first file that brings it to this many snippets.
-/// At the end of each portion some requests run alone.
 pub(crate) const SEMANTIC_PORTION_CHUNKS: usize = 512;
 
 /// Embedded portions are saved together when this much time has passed since the
@@ -158,50 +140,99 @@ pub(crate) fn semantic_portions(files: Vec<SemanticFile>, target: usize) -> Vec<
     portions
 }
 
-/// What the embedding of all portions shares.
-struct EmbedRun<'a, 'db> {
-    pool: &'a rayon::ThreadPool,
-    semantic: &'a SemanticDiscovery<'db>,
-    semaphore: Arc<EmbedSemaphore>,
-    bar: ProgressBar,
-    counter: Arc<AtomicUsize>,
-}
+/// Embed all portions with `workers` requests at a time. `take` gets each complete
+/// portion with its vectors, in order, on the calling thread; the requests of the
+/// next portions go on meanwhile. Returns the first failure: one of `embed` ends
+/// the requests, one of `take` also ends the taking.
+pub(crate) fn embed_portions(
+    portions: &[SemanticPortion],
+    workers: usize,
+    embed: impl Fn(&[AstChunk]) -> Result<Vec<Vec<f32>>, String> + Sync,
+    mut take: impl FnMut(&SemanticPortion, Vec<Vec<f32>>) -> Result<(), String>,
+) -> Option<String> {
+    let jobs: Vec<(usize, usize, &[AstChunk])> = portions
+        .iter()
+        .enumerate()
+        .flat_map(|(portion, content)| {
+            let batches = content.chunks.chunks(SEMANTIC_EMBEDDING_BATCH_SIZE);
+            batches
+                .enumerate()
+                .map(move |(batch, chunks)| (portion, batch, chunks))
+        })
+        .collect();
+    let mut vectors: Vec<Vec<Option<Vec<Vec<f32>>>>> = portions
+        .iter()
+        .map(|p| vec![None; p.chunks.len().div_ceil(SEMANTIC_EMBEDDING_BATCH_SIZE)])
+        .collect();
+    let mut next_portion = 0;
+    let mut take_complete = |vectors: &mut Vec<Vec<Option<Vec<Vec<f32>>>>>| {
+        while let Some(batches) = vectors.get_mut(next_portion) {
+            if batches.iter().any(Option::is_none) {
+                break;
+            }
+            let complete = std::mem::take(batches).into_iter().flatten().flatten();
+            take(&portions[next_portion], complete.collect())?;
+            next_portion += 1;
+        }
+        Ok::<(), String>(())
+    };
 
-impl EmbedRun<'_, '_> {
-    fn embed(&self, chunks: &[AstChunk]) -> Result<Vec<Vec<f32>>, SemanticEmbedError> {
-        let chunk_batches = semantic_embedding_batches(chunks, SEMANTIC_EMBEDDING_BATCH_SIZE);
-        // The rayon closure must not capture `self`: it holds the store.
-        let embedder = &self.semantic.embedder;
-        let (semaphore, bar, counter) = (&self.semaphore, &self.bar, &self.counter);
-        let batches: Result<Vec<Vec<Vec<f32>>>, SemanticEmbedError> = self.pool.install(|| {
-            chunk_batches
-                .into_par_iter()
-                .map(|batch| {
-                    let _permit = semaphore.acquire();
-                    let texts: Vec<String> = batch.iter().map(|c| c.to_embedding_text()).collect();
-                    let text_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-                    let embedder_res = embedder
-                        .embed_batch(&text_refs)
-                        .map_err(|e| SemanticEmbedError::Batch(e.to_string()));
-                    let n = batch.len();
-                    bar.inc(n as u64);
-                    counter.fetch_add(n, Ordering::Relaxed);
-                    embedder_res
-                })
-                .collect()
-        });
-        Ok(batches?.into_iter().flatten().collect())
-    }
+    let next_job = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Bounded, so that a slow save holds the requests back.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(64);
+        for _ in 0..workers.max(1).min(jobs.len()) {
+            let sender = sender.clone();
+            let (jobs, embed, next_job, stopped) = (&jobs, &embed, &next_job, &stopped);
+            scope.spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let job = next_job.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(portion, batch, chunks)) = jobs.get(job) else {
+                        break;
+                    };
+                    let result = embed(chunks);
+                    if result.is_err() {
+                        stopped.store(true, Ordering::Relaxed);
+                    }
+                    if sender.send((portion, batch, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+
+        // Files without snippets are complete from the start.
+        let mut failure = None;
+        if let Err(e) = take_complete(&mut vectors) {
+            stopped.store(true, Ordering::Relaxed);
+            return Some(e);
+        }
+        for (portion, batch, result) in receiver {
+            match result {
+                Ok(embedded) => vectors[portion][batch] = Some(embedded),
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+            if let Err(e) = take_complete(&mut vectors) {
+                stopped.store(true, Ordering::Relaxed);
+                failure.get_or_insert(e);
+                break;
+            }
+        }
+        failure
+    })
 }
 
 /// Embed portion by portion and save what is ready from time to time. Returns
 /// whether the vector index was built again. On an error the saved files stay,
 /// and the message says how many.
 pub(crate) fn embed_and_save_portions(
-    pool: &rayon::ThreadPool,
     semantic: &SemanticDiscovery,
-    embed_semaphore: Arc<EmbedSemaphore>,
-    portions: Vec<SemanticPortion>,
+    workers: usize,
+    portions: &[SemanticPortion],
     json: bool,
 ) -> miette::Result<bool> {
     let total_files: usize = portions.iter().map(|p| p.files.len()).sum();
@@ -228,13 +259,6 @@ pub(crate) fn embed_and_save_portions(
         pb_embed.enable_steady_tick(std::time::Duration::from_millis(80));
     }
     let embed_progress = NonTtyPhaseProgress::start("embedding", chunks_to_embed, "chunks", json);
-    let run = EmbedRun {
-        pool,
-        semantic,
-        semaphore: embed_semaphore,
-        bar: pb_embed.clone(),
-        counter: Arc::clone(&embed_progress.counter),
-    };
 
     // A large run builds the index once at the end. It is dropped only when
     // there is something to write, and every later open builds a missing one.
@@ -256,33 +280,40 @@ pub(crate) fn embed_and_save_portions(
         saved_files += ready.files.len();
         Ok(())
     };
-    let mut failure = None;
     let mut ready = SemanticPortion::default();
     let mut ready_embeddings = Vec::new();
     let mut last_save = std::time::Instant::now();
-    for portion in portions {
-        match run.embed(&portion.chunks) {
-            Ok(embeddings) => {
-                ready.files.extend(portion.files);
-                ready.chunks.extend(portion.chunks);
-                ready_embeddings.extend(embeddings);
+    // The workers must not capture `semantic`: it holds the store.
+    let embedder = &semantic.embedder;
+    let mut failure = embed_portions(
+        portions,
+        workers,
+        |chunks| {
+            let texts: Vec<String> = chunks.iter().map(|c| c.to_embedding_text()).collect();
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let embedded = embedder
+                .embed_batch(&texts)
+                .map_err(|e| format!("Embedding generation failed: {e}"));
+            pb_embed.inc(chunks.len() as u64);
+            embed_progress
+                .counter
+                .fetch_add(chunks.len(), Ordering::Relaxed);
+            embedded
+        },
+        |portion, embeddings| {
+            ready.files.extend_from_slice(&portion.files);
+            ready.chunks.extend_from_slice(&portion.chunks);
+            ready_embeddings.extend(embeddings);
+            if ready.chunks.len() >= SAVE_AT_CHUNKS || last_save.elapsed() >= SAVE_AFTER {
+                save(
+                    std::mem::take(&mut ready),
+                    std::mem::take(&mut ready_embeddings),
+                )?;
+                last_save = std::time::Instant::now();
             }
-            Err(e) => {
-                failure = Some(format!("Embedding generation failed: {e}"));
-                break;
-            }
-        }
-        if ready.chunks.len() >= SAVE_AT_CHUNKS || last_save.elapsed() >= SAVE_AFTER {
-            if let Err(e) = save(
-                std::mem::take(&mut ready),
-                std::mem::take(&mut ready_embeddings),
-            ) {
-                failure = Some(e);
-                break;
-            }
-            last_save = std::time::Instant::now();
-        }
-    }
+            Ok(())
+        },
+    );
     // The rest, also after a failure of the model server.
     if !ready.files.is_empty()
         && let Err(e) = save(ready, ready_embeddings)

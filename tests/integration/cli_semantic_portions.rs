@@ -174,6 +174,9 @@ fn fail(root: &Path, args: &[&str]) -> String {
     text(&output)
 }
 
+/// One request at a time, so that it is known which ones the server answered.
+const ONE_BY_ONE: &str = "--concurrency=1";
+
 fn set_model(root: &Path, url: &str, model: &str) {
     // The last table of the file, so that it replaces none of the template's.
     let path = root.join(".ledgerful").join("config.toml");
@@ -258,7 +261,7 @@ fn an_interrupted_index_keeps_finished_files__slow() {
 
     let cut = repo(&server, &files);
     server.allow(Some(PORTION_REQUESTS));
-    let message = fail(cut.path(), &["index", "--semantic"]);
+    let message = fail(cut.path(), &["index", "--semantic", ONE_BY_ONE]);
     assert!(
         message.contains("2 of the 4 files of this run are saved"),
         "{message}"
@@ -271,7 +274,7 @@ fn an_interrupted_index_keeps_finished_files__slow() {
 
     // A second failure counts the files of its own run.
     server.allow(Some(0));
-    let message = fail(cut.path(), &["index", "--semantic"]);
+    let message = fail(cut.path(), &["index", "--semantic", ONE_BY_ONE]);
     assert!(
         message.contains("0 of the 2 files of this run are saved"),
         "{message}"
@@ -299,7 +302,7 @@ fn an_interrupted_full_run_is_continued_by_the_next_one__slow() {
 
     set_model(cut.path(), &server.url, "model-b");
     server.allow(Some(PORTION_REQUESTS));
-    let message = fail(cut.path(), &["index", "--semantic", "--full"]);
+    let message = fail(cut.path(), &["index", "--semantic", "--full", ONE_BY_ONE]);
     assert!(
         message.contains("2 of the 4 files of this run are saved"),
         "{message}"
@@ -338,7 +341,7 @@ fn a_full_run_starts_over_after_another_model_or_a_completed_run__slow() {
     succeed(root, &["index", "--semantic"]);
     let interrupt = || {
         server.allow(Some(PORTION_REQUESTS));
-        fail(root, &["index", "--semantic", "--full"]);
+        fail(root, &["index", "--semantic", "--full", ONE_BY_ONE]);
         server.allow(None);
         server.take_inputs();
     };
@@ -371,7 +374,7 @@ fn a_killed_run_keeps_what_it_saved_on_the_way__slow() {
         served.hang = true;
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
-        .args(["index", "--semantic"])
+        .args(["index", "--semantic", ONE_BY_ONE])
         .current_dir(root)
         .env("LEDGERFUL_NON_INTERACTIVE", "1")
         .stdout(std::process::Stdio::null())
@@ -410,7 +413,7 @@ fn a_file_larger_than_a_portion_is_saved_whole_or_not_at_all__slow() {
     let root = tmp.path();
 
     server.allow(Some(10));
-    let message = fail(root, &["index", "--semantic"]);
+    let message = fail(root, &["index", "--semantic", ONE_BY_ONE]);
     assert!(
         message.contains("0 of the 1 files of this run are saved"),
         "{message}"
