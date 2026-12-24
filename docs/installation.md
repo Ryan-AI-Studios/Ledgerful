@@ -396,7 +396,8 @@ model = "my-model"
 - A side without a section is left to the project config and the environment.
 - `off`: that side has no model URL and no model name, whatever the environment
   or a project names.
-- `off` and `local` also forbid cloud answers. A cloud `--backend` on the `ask`
+- `off` and `local` also forbid cloud answers, apart from a cloud backup you
+  set (below). A cloud `--backend` on the `ask`
   command line lifts that for one command. `LEDGERFUL_NO_NETWORK` and
   `LEDGERFUL_CLOUD_POLICY=forbidden` stay above it.
 - `cloud` uses the one provider named; the others are not tried, unless the
@@ -412,6 +413,57 @@ model = "my-model"
   sides off; `ledgerful config verify` and `ledgerful doctor` say so.
 - `watch`, the daemon, MCP and the web server take a change after a restart.
 
+### A default and a backup
+
+Answers can have a second model, the other kind of the first: local with a cloud
+backup, or cloud with a local backup. Choosing a backup is your permission to
+use it.
+
+Local first, then the cloud:
+
+```bash
+ledgerful config models --answers local --url http://127.0.0.1:9000 --model my-model --backup cloud --backup-provider openrouter
+```
+
+The cloud first, then your own server:
+
+```bash
+ledgerful config models --answers cloud --provider openrouter --backup local --backup-url http://127.0.0.1:9000 --backup-model my-model
+```
+
+The second writes:
+
+```toml
+[answers]
+use = "cloud"
+provider = "openrouter"
+
+[answers.backup]
+use = "local"
+url = "http://127.0.0.1:9000"
+model = "my-model"
+```
+
+- The backup is asked only when the default did not answer: it is not reachable,
+  timed out, replied HTTP 408, 409, 429 or 5xx, has a missing or refused key, or
+  has no credit (401, 402, 403). An answer, however poor, any other 4xx reply and
+  an address refused by the origin rules do not switch.
+- A line on stderr names the reason and the backup before it is asked, and the
+  `ask` trailer names the model that answered.
+- The backup has its own time limit.
+- `--backend` means that one model and no other. `LEDGERFUL_NO_NETWORK` stops
+  both. Where the cloud is forbidden (`LEDGERFUL_CLOUD_POLICY=forbidden`, as for
+  MCP), only the local part is asked.
+- If both fail, the error gives both reasons, and `ask` shows the retrieved
+  context.
+- `--backup none` removes it. Changing `--answers` removes a backup that no
+  longer fits.
+- Embeddings have no backup: vectors made by two models cannot be compared, and
+  cloud embeddings do not exist.
+- A local backup is not used to draft commit messages.
+- `ledgerful config verify` and `ledgerful doctor` report a cloud part without a
+  key. An older Ledgerful refuses a file with a backup and turns both sides off.
+
 Order for a model value: command line, environment, machine file, project
 config. A new project config names no server.
 
@@ -423,6 +475,9 @@ configured, the error names the two ways to allow it:
 ledgerful config models --answers cloud --provider openrouter   # this computer
 ledgerful ask --backend open-router "your question"             # one question
 ```
+
+It also names the command that keeps the local model first and allows the cloud
+as a backup (see "A default and a backup").
 
 A cloud `--backend` goes straight to the named provider and does not ask the
 local server first. A key in the environment or a config file is not a choice,

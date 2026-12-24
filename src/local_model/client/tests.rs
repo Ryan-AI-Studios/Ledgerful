@@ -3073,3 +3073,181 @@ pub fn later() {
 /// 0614 PR-3 (D1): origin binding, dotenv scope and redirects.
 #[path = "origin_tests.rs"]
 mod origin_d1;
+
+// --- 0751 default and backup ---
+
+/// Publishes a machine answers choice and forgets it on drop.
+struct Machine;
+
+impl Machine {
+    fn set(mode: crate::config::machine::AnswersMode) -> Self {
+        use crate::local_model::egress;
+        egress::publish_host_config(
+            egress::begin_host_config_load(),
+            std::iter::empty(),
+            Some(mode),
+        );
+        Self
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        crate::local_model::egress::clear_host_config_origins();
+    }
+}
+
+fn local_then_cloud() -> crate::config::machine::AnswersMode {
+    crate::config::machine::AnswersMode::LocalThenCloud {
+        provider: crate::config::model::Provider::OpenRouter,
+        model: None,
+    }
+}
+
+fn cloud_then_local() -> crate::config::machine::AnswersMode {
+    crate::config::machine::AnswersMode::CloudThenLocal {
+        provider: crate::config::model::Provider::OpenRouter,
+        model: None,
+    }
+}
+
+fn answering<'a>(server: &'a MockServer, status: u16, content: &str) -> httpmock::Mock<'a> {
+    server.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path("/v1/chat/completions");
+        then.status(status)
+            .header("Content-Type", "application/json")
+            .json_body(serde_json::json!({
+                "choices": [{ "message": { "content": content } }]
+            }));
+    })
+}
+
+/// The answer, and how often the local and the cloud server were asked.
+fn run_with_backup(
+    mode: crate::config::machine::AnswersMode,
+    local_status: u16,
+    local_content: &str,
+    cloud_status: u16,
+    cloud_content: &str,
+) -> (Result<String, String>, usize, usize) {
+    let local = MockServer::start();
+    let local_requests = answering(&local, local_status, local_content);
+    let cloud = MockServer::start();
+    let cloud_requests = answering(&cloud, cloud_status, cloud_content);
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &cloud.base_url());
+    let _machine = Machine::set(mode);
+    // The hard deadline runs the request on another thread.
+    let result = complete_with_hard_deadline(
+        &test_config(&local.base_url()),
+        &test_messages(),
+        &CompletionOptions::default(),
+        Some(5),
+    )
+    .map(|answer| answer.text);
+    (result, local_requests.calls(), cloud_requests.calls())
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn a_default_that_does_not_answer_asks_the_backup_once() {
+    let _iso = isolate_cloud_env();
+    for status in [401, 500] {
+        let (answer, local, cloud) =
+            run_with_backup(local_then_cloud(), status, "", 200, "from the cloud");
+        assert_eq!(answer.as_deref(), Ok("from the cloud"), "{status}");
+        assert_eq!((local, cloud), (1, 1), "{status}");
+
+        let (answer, local, cloud) =
+            run_with_backup(cloud_then_local(), 200, "from here", status, "");
+        assert_eq!(answer.as_deref(), Ok("from here"), "{status}");
+        assert_eq!((local, cloud), (1, 1), "{status}");
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn an_answer_or_a_wrong_request_leaves_the_backup_alone() {
+    let _iso = isolate_cloud_env();
+    for (status, content) in [(200, "fine"), (200, ""), (400, ""), (404, "")] {
+        let (_, local, cloud) = run_with_backup(local_then_cloud(), status, content, 200, "backup");
+        assert_eq!((local, cloud), (1, 0), "{status} {content:?}");
+        let (_, local, cloud) = run_with_backup(cloud_then_local(), 200, "backup", status, content);
+        assert_eq!((local, cloud), (0, 1), "{status} {content:?}");
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn a_forbidden_cloud_policy_asks_only_the_local_part() {
+    let _iso = isolate_cloud_env();
+    let _policy = TempEnv::set(
+        crate::local_model::cloud_policy::CLOUD_POLICY_ENV,
+        "forbidden",
+    );
+    let (answer, local, cloud) = run_with_backup(local_then_cloud(), 500, "", 200, "cloud");
+    assert!(answer.is_err());
+    assert_eq!((local, cloud), (1, 0));
+    let (answer, local, cloud) = run_with_backup(cloud_then_local(), 200, "here", 200, "cloud");
+    assert_eq!(answer.as_deref(), Ok("here"));
+    assert_eq!((local, cloud), (1, 0));
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn no_network_and_a_named_backend_never_switch() {
+    let _iso = isolate_cloud_env();
+    {
+        let _flag = TempEnv::set(crate::util::network::NO_NETWORK_ENV, "1");
+        for mode in [local_then_cloud(), cloud_then_local()] {
+            let (answer, local, cloud) = run_with_backup(mode, 200, "a", 200, "b");
+            assert!(answer.is_err());
+            assert_eq!((local, cloud), (0, 0));
+        }
+    }
+    // `--backend open-router`: that provider, and nothing after it.
+    let _explicit = crate::local_model::egress::allow_explicit_cloud(
+        crate::config::model::Provider::OpenRouter,
+    );
+    for mode in [local_then_cloud(), cloud_then_local()] {
+        let (answer, local, cloud) = run_with_backup(mode, 200, "a", 500, "");
+        assert!(answer.is_err());
+        assert_eq!((local, cloud), (0, 1));
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn both_failing_names_both_reasons_the_default_first() {
+    let _iso = isolate_cloud_env();
+    for (mode, first, second) in [
+        (local_then_cloud(), "returned 500", "returned 401"),
+        (cloud_then_local(), "returned 401", "returned 500"),
+    ] {
+        let (answer, local, cloud) = run_with_backup(mode, 500, "", 401, "");
+        let error = answer.expect_err("both fail");
+        assert!(error.starts_with(super::backup::BOTH_FAILED), "{error}");
+        let first = error.find(first).expect("default reason");
+        let second = error.find(second).expect("backup reason");
+        assert!(first < second, "{error}");
+        assert_eq!((local, cloud), (1, 1));
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn a_cloud_default_without_a_key_asks_the_local_backup() {
+    let _iso = isolate_cloud_env();
+    let local = MockServer::start();
+    let requests = answering(&local, 200, "here");
+    let _machine = Machine::set(cloud_then_local());
+    let answer = complete(
+        &test_config(&local.base_url()),
+        &test_messages(),
+        &CompletionOptions::default(),
+        Some(5),
+    );
+    assert_eq!(answer.as_deref(), Ok("here"));
+    assert_eq!(requests.calls(), 1);
+}

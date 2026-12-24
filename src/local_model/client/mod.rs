@@ -1,3 +1,4 @@
+mod backup;
 mod cloud;
 mod complete;
 mod completion_text;
@@ -9,7 +10,10 @@ mod openai;
 mod types;
 mod util;
 
+pub(crate) use backup::{BOTH_FAILED, backup_names, cloud_key_missing, default_then_backup};
 pub use cloud::has_ollama_cloud_fallback;
+pub(crate) use cloud::{CloudArm, resolve_cloud_arm};
+pub(crate) use complete::complete_attempt;
 pub use complete::{
     CompletionText, DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS, DraftSkip, HARD_DEADLINE_BUFFER_SECS,
     LOCAL_TCP_PRECHECK_CAP_SECS, LoopbackTarget, complete, complete_loopback_only,

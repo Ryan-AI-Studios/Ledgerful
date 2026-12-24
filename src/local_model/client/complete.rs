@@ -1,3 +1,4 @@
+use super::backup::default_then_backup;
 use super::cloud::{CloudArm, resolve_cloud_arm_with};
 use super::completion_text;
 use super::fallback_error;
@@ -151,6 +152,7 @@ pub(crate) fn allow_cloud_hint(
     Some(format!(
         "{} for the local model server at {}, which failed: only a person may choose the cloud.\n\
          Allow it for this computer: ledgerful config models --answers cloud --provider {provider}\n\
+         Allow it as a backup on this computer: ledgerful config models --answers local --url <address> --backup cloud --backup-provider {provider}\n\
          Allow it for one question: ledgerful ask --backend {backend} \"<question>\"",
         fallback_error::CLOUD_NOT_USED,
         egress::shown_origin(url)
@@ -365,8 +367,10 @@ pub fn complete(
     options: &CompletionOptions,
     timeout_secs_override: Option<u64>,
 ) -> Result<String, String> {
-    complete_with_options(config, messages, options, timeout_secs_override, None)
-        .map(|output| output.text)
+    default_then_backup(|| {
+        complete_with_options(config, messages, options, timeout_secs_override, None)
+    })
+    .map(|output| output.text)
 }
 
 fn complete_with_options(
@@ -477,7 +481,15 @@ fn complete_with_options(
     if let CloudArm::Ready(resolved) = resolve_cloud_arm_with(Provider::Gemini, config, &resolver) {
         // Same M2 budget as OR/OC: omit CLI → 15; explicit N → N.
         // Do not use default GeminiConfig (None → 120) or the old .max(300) floor.
+        let machine_model = match egress::machine_answers() {
+            Some(AnswersMode::Cloud {
+                provider: Provider::Gemini,
+                model,
+            }) => model,
+            _ => None,
+        };
         let default_gemini = crate::config::model::GeminiConfig {
+            fast_model: machine_model,
             api_key: Some(resolved.key),
             timeout_secs: Some(cloud_timeout),
             ..Default::default()
@@ -498,6 +510,13 @@ fn complete_with_options(
         }
     }
 
+    // With a backup, the one attempt's own error says whether to ask it.
+    if egress::has_backup()
+        && let [(_, only)] = cloud_attempts.as_slice()
+    {
+        return Err(only.clone());
+    }
+
     if !cloud_attempts.is_empty() {
         // M2: multi-cause report always contains greppable `Cloud fallback exhausted`.
         Err(format_full_report(None, &cloud_attempts))
@@ -506,7 +525,7 @@ fn complete_with_options(
     }
 }
 
-const NO_MODEL_CONFIGURED: &str = "Local model server is not configured. Start llama-server, configure Ollama Cloud, OpenRouter, or Gemini fallback.";
+pub(super) const NO_MODEL_CONFIGURED: &str = "Local model server is not configured. Start llama-server, configure Ollama Cloud, OpenRouter, or Gemini fallback.";
 
 /// The request to the local server. Every failure ends here.
 fn complete_local(
@@ -530,6 +549,9 @@ fn complete_local(
             "Local model server at {} is unreachable",
             egress::shown_origin(local_base_url)
         );
+        if egress::has_backup() {
+            return Err(unreachable);
+        }
         if has_cloud_fallback(config) {
             return Err(explain_local_failure(config, unreachable));
         }
@@ -562,7 +584,9 @@ fn complete_local(
         true, // is_local: explicit param, never label match (D7/L3)
     )
     .map_err(|error| {
-        if policy.is_forbidden() && has_cloud_fallback_credentials(config) {
+        if egress::has_backup() {
+            error
+        } else if policy.is_forbidden() && has_cloud_fallback_credentials(config) {
             cloud_policy_forbidden_error(&format!(
                 "local completion failed ({error}); cloud fallback denied"
             ))
@@ -645,6 +669,10 @@ pub fn verified_loopback_target(url: &str) -> Result<LoopbackTarget, DraftSkip> 
 pub fn loopback_draft_preflight(config: &LocalModelConfig) -> Result<LoopbackTarget, DraftSkip> {
     if egress::check_offline().is_err() {
         return Err(DraftSkip::Offline);
+    }
+    // A local URL under a cloud default is its backup, not the drafting model.
+    if matches!(egress::machine_answers(), Some(AnswersMode::Cloud { .. })) {
+        return Err(DraftSkip::NotConfigured);
     }
     let url = config.generation_url.as_deref().unwrap_or(&config.base_url);
     if url.trim().is_empty() {
@@ -854,13 +882,15 @@ pub fn complete_with_first_byte_timeout(
     timeout_secs_override: Option<u64>,
     first_byte_secs: Option<u64>,
 ) -> Result<String, String> {
-    complete_with_options(
-        config,
-        messages,
-        options,
-        timeout_secs_override,
-        first_byte_secs.or(Some(15)),
-    )
+    default_then_backup(|| {
+        complete_with_options(
+            config,
+            messages,
+            options,
+            timeout_secs_override,
+            first_byte_secs.or(Some(15)),
+        )
+    })
     .map(|output| output.text)
 }
 
@@ -899,6 +929,17 @@ pub fn complete_with_hard_deadline(
     options: &CompletionOptions,
     timeout_secs: Option<u64>,
 ) -> Result<CompletionText, String> {
+    // Each model gets its own deadline: a slow default leaves the backup's whole.
+    default_then_backup(|| complete_attempt(config, messages, options, timeout_secs))
+}
+
+/// [`complete_with_hard_deadline`] for one model: no backup is asked.
+pub(crate) fn complete_attempt(
+    config: &LocalModelConfig,
+    messages: &[ChatMessage],
+    options: &CompletionOptions,
+    timeout_secs: Option<u64>,
+) -> Result<CompletionText, String> {
     let primary_timeout = timeout_secs.unwrap_or(config.timeout_secs);
     let deadline_secs = hard_deadline_secs(config, timeout_secs);
     let deadline = Duration::from_secs(deadline_secs);
@@ -911,7 +952,9 @@ pub fn complete_with_hard_deadline(
     let options_clone = options.clone();
 
     // Pass Option through so cloud fallback stays short when CLI omitted (M2).
+    let only = egress::answers_override();
     std::thread::spawn(move || {
+        let _only = only.map(egress::override_answers);
         let result = complete_with_options(
             &config_clone,
             &messages_clone,

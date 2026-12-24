@@ -273,3 +273,76 @@ fn cloud_backend_on_the_command_line_reaches_the_cloud() {
     let (out, accepts) = ask_with_dead_local(&["--backend", "open-router"]);
     assert!(accepts >= 1, "{}", combined(&out));
 }
+
+/// 0751: one command sets, shows and removes the backup.
+#[test]
+fn config_models_backup_is_set_shown_and_dropped_when_it_no_longer_fits() {
+    let fx = fixture("");
+    let models = |args: &[&str]| {
+        let mut all = vec!["config", "models"];
+        all.extend_from_slice(args);
+        run(&fx, &all)
+    };
+    let view = || -> serde_json::Value {
+        serde_json::from_slice(&models(&["--json"]).stdout).expect("json")
+    };
+    let out = models(&["--backup", "cloud", "--backup-provider", "openrouter"]);
+    assert!(!out.status.success(), "a backup needs a default");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--answers"),
+        "{}",
+        combined(&out)
+    );
+
+    let local = ["--answers", "local", "--url", "http://127.0.0.1:9000"];
+    assert!(models(&local).status.success());
+    for wrong in [
+        &["--backup", "local", "--backup-url", "http://127.0.0.1:9000"][..],
+        &["--backup", "cloud"][..],
+        &["--backup-model", "my-model"][..],
+    ] {
+        assert!(!models(wrong).status.success(), "{wrong:?}");
+    }
+    let out = models(&["--backup", "cloud", "--backup-provider", "openrouter"]);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(view()["answers"]["backup"]["use"], "cloud");
+    assert_eq!(view()["answers"]["backup"]["provider"], "openrouter");
+
+    let out = run(&fx, &["config", "verify", "--json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("answers.backup.key"), "{}", combined(&out));
+    assert!(
+        stdout.contains("missing: this model cannot answer"),
+        "{}",
+        combined(&out)
+    );
+
+    let out = models(&["--answers", "cloud", "--provider", "openrouter"]);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Removed the backup"),
+        "{}",
+        combined(&out)
+    );
+    assert!(view()["answers"]["backup"].is_null());
+
+    let out = models(&[
+        "--backup",
+        "local",
+        "--backup-url",
+        "http://127.0.0.1:9000/v1?token=zzsecretzz",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("zzsecretzz"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(view()["answers"]["url"], serde_json::Value::Null);
+    assert_eq!(view()["answers"]["backup"]["use"], "local");
+
+    assert!(models(&["--backup", "none"]).status.success());
+    assert!(view()["answers"]["backup"].is_null());
+    assert_eq!(view()["answers"]["use"], "cloud");
+}
