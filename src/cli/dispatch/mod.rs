@@ -710,7 +710,7 @@ const GLOBAL_CONFIG_LOAD_FALLBACK_WARN: &str =
 
 /// The startup of an ordinary command: its configuration, and a database that
 /// this version can read. `update` decides about the upgrade itself, and `reset`
-/// removes the database.
+/// opens none.
 fn prepare_state(
     layout: &crate::state::layout::Layout,
     command: &Commands,
