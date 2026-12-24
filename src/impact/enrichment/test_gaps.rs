@@ -285,6 +285,19 @@ fn file_covering_count(conn: &Connection, file_id: i64) -> Option<usize> {
     .map(|c| c as usize)
 }
 
+/// Whether no test can be linked to this symbol. The mapping links functions, so
+/// modules, `use` re-exports, `impl` blocks (stored as `Type`), type aliases,
+/// constants and variables are never gaps. A failed lookup keeps the symbol.
+fn is_unlinkable(conn: &Connection, symbol_id: i64) -> bool {
+    conn.query_row(
+        "SELECT symbol_kind IN ('Module', 'Type', 'Constant', 'Variable')
+         FROM project_symbols WHERE id = ?1",
+        [symbol_id],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 /// Resolve `project_files.id` for a normalized path.
 /// - `Ok(None)` — path not in index (honest unknown → treat as unmapped)
 /// - `Err` — query/schema failure (caller must emit `unavailable`, not unmapped)
@@ -310,6 +323,7 @@ pub fn compute_change_set_test_gaps_from_seeds(
     let source_seeds: Vec<&Seed> = seeds
         .iter()
         .filter(|s| !is_documentation_shaped(&s.file_path) && !is_test_path(&s.file_path))
+        .filter(|s| !is_unlinkable(conn, s.symbol_id))
         .collect();
     let source_seed_count = source_seeds.len();
 
@@ -649,6 +663,32 @@ mod tests {
             file_path: file.to_string(),
             qualified_name: qn.map(|s| s.to_string()),
         }
+    }
+
+    #[test]
+    fn test_gap_leaves_out_symbols_no_test_can_link() {
+        let conn = setup_conn();
+        let src = insert_file(&conn, "src/foo.rs");
+        let tst = insert_file(&conn, "tests/foo_test.rs");
+        let function = insert_symbol(&conn, src, "lonely", "lonely");
+        let tsym = insert_symbol(&conn, tst, "test_other", "test_other");
+        insert_mapping(&conn, tsym, tst, None, Some(tst));
+        let mut seeds = vec![seed(function, "lonely", "src/foo.rs", None)];
+        for kind in ["Module", "Type", "Constant", "Variable"] {
+            let id = insert_symbol(&conn, src, kind, kind);
+            conn.execute(
+                "UPDATE project_symbols SET symbol_kind = ?1 WHERE id = ?2",
+                rusqlite::params![kind, id],
+            )
+            .unwrap();
+            seeds.push(seed(id, kind, "src/foo.rs", None));
+        }
+
+        let report =
+            compute_change_set_test_gaps_from_seeds(&conn, &seeds, &TestGapsOpts::default());
+        assert_eq!(report.source_seed_count, 1);
+        assert_eq!(report.unmapped_total, 1);
+        assert_eq!(report.unmapped[0].symbol, "lonely");
     }
 
     #[test]

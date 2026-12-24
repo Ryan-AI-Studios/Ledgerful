@@ -98,13 +98,16 @@ fn print_human(packet: &ChangeContextPacket) {
             hints.new_package_prefixes.len()
         );
     }
+    let health = match super::build::doctor_report_gap(&packet.doctor.status) {
+        Some(gap) => format!("health report {gap}"),
+        None => format!(
+            "{} readyForPublish={}",
+            packet.doctor.status, packet.doctor.ready_for_publish
+        ),
+    };
     println!(
-        "  doctor:           {} readyForPublish={} (block={} warn={} info={})",
-        packet.doctor.status,
-        packet.doctor.ready_for_publish,
-        packet.doctor.block,
-        packet.doctor.warn,
-        packet.doctor.info
+        "  doctor:           {health} (block={} warn={} info={})",
+        packet.doctor.block, packet.doctor.warn, packet.doctor.info
     );
     println!(
         "  ledger:           pendingCount={}",
