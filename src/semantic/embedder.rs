@@ -1,5 +1,7 @@
 use crate::config::model::LocalModelConfig;
-use crate::embed::client::{embed_inputs, embed_long_text, is_embedding_backend_configured};
+use crate::embed::client::{
+    EmbedConnection, embed_inputs, embed_long_text_over, is_embedding_backend_configured,
+};
 use miette::Result;
 
 /// Error message when semantic embed is attempted without a configured backend.
@@ -10,18 +12,22 @@ pub const EMBEDDING_NOT_CONFIGURED_MSG: &str = "Embedding backend not configured
 
 pub struct SemanticEmbedder {
     config: LocalModelConfig,
+    connection: EmbedConnection,
 }
 
 impl SemanticEmbedder {
     pub fn new(config: LocalModelConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            connection: EmbedConnection::default(),
+        }
     }
 
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
         if !is_embedding_backend_configured(&self.config) {
             return Err(miette::miette!("{}", EMBEDDING_NOT_CONFIGURED_MSG));
         }
-        match embed_long_text(&self.config, text) {
+        match embed_long_text_over(&self.connection, &self.config, text) {
             Ok(v) => Ok(v),
             Err(e) => Err(miette::miette!(e)),
         }
@@ -32,7 +38,7 @@ impl SemanticEmbedder {
             return Err(miette::miette!("{}", EMBEDDING_NOT_CONFIGURED_MSG));
         }
 
-        embed_inputs(&self.config, texts).map_err(|error| miette::miette!(error))
+        embed_inputs(&self.connection, &self.config, texts).map_err(|error| miette::miette!(error))
     }
 }
 
