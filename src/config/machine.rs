@@ -3,7 +3,7 @@
 //! project on the machine. Keys never go into this file.
 
 use crate::config::model::credentials::{CheckoutAt, PhysicalCheckout, http_origin};
-use crate::config::model::{Config, Provider};
+use crate::config::model::{Config, GeminiConfig, LocalModelConfig, Provider};
 use crate::state::layout::Layout;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -49,6 +49,34 @@ pub struct ModelSide {
     /// Local embeddings only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<usize>,
+    /// Answers only: asked when the choice above did not answer (0751).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupSide>,
+}
+
+/// `[answers.backup]`: the other kind of the default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupSide {
+    #[serde(rename = "use")]
+    pub mode: ModelUse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+impl BackupSide {
+    pub fn new(mode: ModelUse) -> Self {
+        Self {
+            mode,
+            url: None,
+            model: None,
+            provider: None,
+        }
+    }
 }
 
 impl ModelSide {
@@ -59,6 +87,7 @@ impl ModelSide {
             model: None,
             provider: None,
             dimensions: None,
+            backup: None,
         }
     }
 }
@@ -83,18 +112,47 @@ pub enum AnswersMode {
         provider: Provider,
         model: Option<String>,
     },
+    /// `Local`, with a cloud backup.
+    LocalThenCloud {
+        provider: Provider,
+        model: Option<String>,
+    },
+    /// `Cloud`, with a local backup.
+    CloudThenLocal {
+        provider: Provider,
+        model: Option<String>,
+    },
 }
 
 impl AnswersMode {
+    /// The default alone, which is all the policy sees.
+    pub(crate) fn primary(self) -> Self {
+        match self {
+            Self::LocalThenCloud { .. } => Self::Local,
+            Self::CloudThenLocal { provider, model } => Self::Cloud { provider, model },
+            mode => mode,
+        }
+    }
+
+    /// The backup alone.
+    pub(crate) fn backup(&self) -> Option<Self> {
+        match self {
+            Self::LocalThenCloud { provider, model } => Some(Self::Cloud {
+                provider: *provider,
+                model: model.clone(),
+            }),
+            Self::CloudThenLocal { .. } => Some(Self::Local),
+            _ => None,
+        }
+    }
+
     /// The mode once the command line named a cloud `provider`.
     pub(crate) fn with_explicit(self, explicit: Option<Provider>) -> Self {
         match (explicit, self) {
             (None, mode) => mode,
             (
                 Some(named),
-                Self::Cloud {
-                    provider, model, ..
-                },
+                Self::Cloud { provider, model } | Self::CloudThenLocal { provider, model },
             ) if named == provider => Self::Cloud { provider, model },
             (Some(provider), _) => Self::Cloud {
                 provider,
@@ -120,8 +178,8 @@ fn filled(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn check_local_url(side: &ModelSide, name: &str) -> Result<(), String> {
-    let Some(url) = filled(side.url.as_deref()) else {
+fn check_local_url(url: Option<&str>, name: &str) -> Result<(), String> {
+    let Some(url) = filled(url) else {
         return Err(format!("{name}: use = \"local\" needs a url"));
     };
     if http_origin(&url).is_none() {
@@ -147,7 +205,7 @@ impl MachineModels {
             match side.mode {
                 ModelUse::Off => {}
                 ModelUse::Local => {
-                    check_local_url(side, "answers")?;
+                    check_local_url(side.url.as_deref(), "answers")?;
                     if side.provider.is_some() {
                         return Err("answers: provider belongs to use = \"cloud\"".to_string());
                     }
@@ -163,6 +221,39 @@ impl MachineModels {
                         .map_err(|_| "answers: unknown cloud provider".to_string())?;
                 }
             }
+            if let Some(backup) = &side.backup {
+                match (side.mode, backup.mode) {
+                    (ModelUse::Local, ModelUse::Cloud) => {
+                        if backup.url.is_some() {
+                            return Err("answers.backup: use = \"cloud\" takes no url".to_string());
+                        }
+                        let Some(provider) = &backup.provider else {
+                            return Err(
+                                "answers.backup: use = \"cloud\" needs a provider".to_string()
+                            );
+                        };
+                        parse_cloud_provider(provider)
+                            .map_err(|_| "answers.backup: unknown cloud provider".to_string())?;
+                    }
+                    (ModelUse::Cloud, ModelUse::Local) => {
+                        check_local_url(backup.url.as_deref(), "answers.backup")?;
+                        if backup.provider.is_some() {
+                            return Err(
+                                "answers.backup: provider belongs to use = \"cloud\"".to_string()
+                            );
+                        }
+                    }
+                    (ModelUse::Off, _) => {
+                        return Err("answers: use = \"off\" takes no backup".to_string());
+                    }
+                    _ => {
+                        return Err(
+                            "answers.backup: the backup is the other kind, local or cloud"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
         }
         if let Some(side) = &self.embeddings {
             if side.mode == ModelUse::Cloud {
@@ -171,8 +262,13 @@ impl MachineModels {
             if side.provider.is_some() {
                 return Err("embeddings: provider is not supported".to_string());
             }
+            if side.backup.is_some() {
+                return Err(
+                    "embeddings: no backup, vectors of two models cannot be compared".to_string(),
+                );
+            }
             if side.mode == ModelUse::Local {
-                check_local_url(side, "embeddings")?;
+                check_local_url(side.url.as_deref(), "embeddings")?;
             }
         }
         Ok(())
@@ -180,7 +276,7 @@ impl MachineModels {
 
     pub fn answers_mode(&self) -> Option<AnswersMode> {
         let side = self.answers.as_ref()?;
-        Some(match side.mode {
+        let primary = match side.mode {
             ModelUse::Off => AnswersMode::Off,
             ModelUse::Local => AnswersMode::Local,
             ModelUse::Cloud => match side
@@ -196,16 +292,44 @@ impl MachineModels {
                 // Refused by `validate`; nothing is allowed.
                 None => AnswersMode::Off,
             },
+        };
+        let Some(backup) = &side.backup else {
+            return Some(primary);
+        };
+        Some(match (primary, backup.mode) {
+            (AnswersMode::Local, ModelUse::Cloud) => match backup
+                .provider
+                .as_deref()
+                .map(parse_cloud_provider)
+                .and_then(Result::ok)
+            {
+                Some(provider) => AnswersMode::LocalThenCloud {
+                    provider,
+                    model: filled(backup.model.as_deref()),
+                },
+                None => AnswersMode::Local,
+            },
+            (AnswersMode::Cloud { provider, model }, ModelUse::Local) => {
+                AnswersMode::CloudThenLocal { provider, model }
+            }
+            (primary, _) => primary,
         })
     }
 
     /// The URLs written in the file, for the host-named origins.
     pub(crate) fn host_urls(&self) -> Vec<String> {
+        let backup = self
+            .answers
+            .as_ref()
+            .and_then(|side| side.backup.as_ref())
+            .filter(|backup| backup.mode == ModelUse::Local)
+            .and_then(|backup| filled(backup.url.as_deref()));
         [&self.answers, &self.embeddings]
             .into_iter()
             .flatten()
             .filter(|side| side.mode == ModelUse::Local)
             .filter_map(|side| filled(side.url.as_deref()))
+            .chain(backup)
             .collect()
     }
 }
@@ -393,33 +517,43 @@ pub fn apply_machine(
                 }
             }
             ModelUse::Cloud => {
-                model.generation_url = None;
-                model.generation_model.clear();
-                match side
-                    .provider
-                    .as_deref()
-                    .map(parse_cloud_provider)
-                    .and_then(Result::ok)
-                {
-                    Some(Provider::OllamaCloud) => {
-                        if let Some(name) = var("OLLAMA_CLOUD_MODEL").or(chosen) {
-                            model.ollama_cloud_model = Some(name);
-                        }
-                        if model.ollama_cloud_url.is_none() {
-                            model.ollama_cloud_url = Some(OLLAMA_CLOUD_DEFAULT_URL.to_string());
+                match side.backup.as_ref().filter(|b| b.mode == ModelUse::Local) {
+                    // The local backup stays in the config; the policy keeps
+                    // the default request away from it.
+                    Some(backup) => {
+                        model.generation_url = var("LEDGERFUL_LOCAL_GENERATION_URL")
+                            .or_else(|| var("LEDGERFUL_LOCAL_MODEL_URL"))
+                            .or_else(|| filled(backup.url.as_deref()));
+                        if let Some(name) = var("LEDGERFUL_GENERATION_MODEL")
+                            .or_else(|| filled(backup.model.as_deref()))
+                        {
+                            model.generation_model = name;
                         }
                     }
-                    Some(Provider::Gemini) => {
-                        if let Some(name) = chosen {
-                            config.gemini.model = Some(name.clone());
-                            config.gemini.fast_model = Some(name.clone());
-                            config.gemini.deep_model = Some(name);
-                        }
+                    None => {
+                        model.generation_url = None;
+                        model.generation_model.clear();
                     }
-                    // OpenRouter takes its model where the arm is resolved.
-                    _ => {}
                 }
+                apply_cloud(
+                    model,
+                    &mut config.gemini,
+                    side.provider.as_deref(),
+                    chosen,
+                    env,
+                );
             }
+        }
+        if side.mode == ModelUse::Local
+            && let Some(backup) = side.backup.as_ref().filter(|b| b.mode == ModelUse::Cloud)
+        {
+            apply_cloud(
+                model,
+                &mut config.gemini,
+                backup.provider.as_deref(),
+                filled(backup.model.as_deref()),
+                env,
+            );
         }
     }
 
@@ -447,6 +581,35 @@ pub fn apply_machine(
                 }
             }
         }
+    }
+}
+
+/// The settings of the cloud provider the machine names.
+fn apply_cloud(
+    model: &mut LocalModelConfig,
+    gemini: &mut GeminiConfig,
+    provider: Option<&str>,
+    chosen: Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
+) {
+    match provider.map(parse_cloud_provider).and_then(Result::ok) {
+        Some(Provider::OllamaCloud) => {
+            if let Some(name) = filled(env("OLLAMA_CLOUD_MODEL").as_deref()).or(chosen) {
+                model.ollama_cloud_model = Some(name);
+            }
+            if model.ollama_cloud_url.is_none() {
+                model.ollama_cloud_url = Some(OLLAMA_CLOUD_DEFAULT_URL.to_string());
+            }
+        }
+        Some(Provider::Gemini) => {
+            if let Some(name) = chosen {
+                gemini.model = Some(name.clone());
+                gemini.fast_model = Some(name.clone());
+                gemini.deep_model = Some(name);
+            }
+        }
+        // OpenRouter takes its model where the arm is resolved.
+        _ => {}
     }
 }
 
@@ -625,6 +788,80 @@ mod tests {
         assert!(!named.contains(&http_origin("http://192.0.2.8:9000").expect("project origin")));
         crate::local_model::egress::clear_host_config_origins();
         crate::state::rollup::set_test_config_home(previous);
+    }
+
+    fn with_backup(default: ModelSide, backup: BackupSide) -> MachineModels {
+        MachineModels {
+            answers: Some(ModelSide {
+                backup: Some(backup),
+                ..default
+            }),
+            embeddings: None,
+        }
+    }
+
+    fn cloud_side() -> ModelSide {
+        ModelSide {
+            provider: Some("openrouter".to_string()),
+            ..ModelSide::new(ModelUse::Cloud)
+        }
+    }
+
+    fn cloud_backup() -> BackupSide {
+        BackupSide {
+            provider: Some("openrouter".to_string()),
+            ..BackupSide::new(ModelUse::Cloud)
+        }
+    }
+
+    fn local_backup() -> BackupSide {
+        BackupSide {
+            url: Some(URL.to_string()),
+            ..BackupSide::new(ModelUse::Local)
+        }
+    }
+
+    #[test]
+    fn a_backup_is_the_other_kind_and_keeps_its_rules() {
+        let local = side(ModelUse::Local, Some(URL));
+        assert!(
+            with_backup(local.clone(), cloud_backup())
+                .validate()
+                .is_ok()
+        );
+        assert!(with_backup(cloud_side(), local_backup()).validate().is_ok());
+        for models in [
+            with_backup(local.clone(), local_backup()),
+            with_backup(cloud_side(), cloud_backup()),
+            with_backup(ModelSide::new(ModelUse::Off), cloud_backup()),
+            with_backup(local.clone(), BackupSide::new(ModelUse::Cloud)),
+            with_backup(local.clone(), BackupSide::new(ModelUse::Off)),
+            with_backup(cloud_side(), BackupSide::new(ModelUse::Local)),
+            MachineModels {
+                answers: None,
+                embeddings: Some(ModelSide {
+                    backup: Some(cloud_backup()),
+                    ..local.clone()
+                }),
+            },
+        ] {
+            assert!(models.validate().is_err(), "{models:?}");
+        }
+        let unknown = "[answers]\nuse = \"local\"\nurl = \"http://127.0.0.1:9000\"\n\
+                       [answers.backup]\nuse = \"cloud\"\nkey = \"x\"\n";
+        assert!(toml::from_str::<MachineModels>(unknown).is_err());
+    }
+
+    #[test]
+    fn a_local_backup_is_configured_and_host_named() {
+        let models = with_backup(cloud_side(), local_backup());
+        assert_eq!(models.host_urls(), vec![URL.to_string()]);
+        let mut config = project("");
+        apply_machine(&mut config, &models, &|_| None);
+        assert_eq!(config.local_model.generation_url.as_deref(), Some(URL));
+        let mode = models.answers_mode().expect("mode");
+        assert_eq!(mode.backup(), Some(AnswersMode::Local));
+        assert!(matches!(mode.primary(), AnswersMode::Cloud { .. }));
     }
 
     #[test]

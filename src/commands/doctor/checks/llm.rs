@@ -627,6 +627,9 @@ pub(crate) fn format_active_ask_backend_with(
     env_reader: &dyn Fn(&str) -> Option<String>,
     dotenv_reader: &dyn Fn(&str) -> Option<String>,
 ) -> String {
+    if let Some((default, backup)) = crate::local_model::client::backup_names() {
+        return format!("{default} \u{2192} {backup} (backup)");
+    }
     // If user configured a provider priority list, show the full chain
     // with model names (TA14 R6). Uses resolve_provider_entries so env var
     // overrides (LEDGERFUL_ASK_MODEL_N) are reflected in the display.

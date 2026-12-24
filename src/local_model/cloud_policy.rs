@@ -170,10 +170,16 @@ pub fn cloud_policy_forbidden_error(context: &str) -> String {
     match CloudPolicy::forbidden_cause() {
         Some(ForbiddenCause::NoNetwork) => return model_network_disabled_error(),
         Some(ForbiddenCause::Machine) => {
+            let backup = match crate::local_model::egress::machine_answers() {
+                Some(AnswersMode::Local) => {
+                    " To allow it as a backup: `ledgerful config models --backup cloud --backup-provider <name>`."
+                }
+                _ => "",
+            };
             return format!(
                 "{CLOUD_POLICY_FORBIDDEN_CODE}: {context}. \
                  This machine's model settings do not allow cloud answers. \
-                 See `ledgerful config models`, or name a cloud --backend for one command."
+                 See `ledgerful config models`, or name a cloud --backend for one command.{backup}"
             );
         }
         Some(ForbiddenCause::PolicyEnv) | None => {}

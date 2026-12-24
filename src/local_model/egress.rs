@@ -252,15 +252,58 @@ pub(crate) fn explicit_cloud() -> Option<Provider> {
 /// An explicit cloud backend replaces the choice; without one it changes
 /// nothing.
 pub(crate) fn machine_answers() -> Option<AnswersMode> {
-    let published = HOST_CONFIG_ORIGINS
+    if let Some(mode) = answers_override() {
+        return Some(mode);
+    }
+    let published = published_answers()?;
+    Some(published.with_explicit(explicit_cloud()).primary())
+}
+
+fn published_answers() -> Option<AnswersMode> {
+    HOST_CONFIG_ORIGINS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .answers
-        .clone()?;
-    let explicit = *EXPLICIT_CLOUD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Some(published.with_explicit(explicit))
+        .clone()
+}
+
+thread_local! {
+    /// The one model this thread's request goes to (0751). Per thread, so a
+    /// backup request never widens what another request may do.
+    static ANSWERS_OVERRIDE: std::cell::RefCell<Option<AnswersMode>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous override when dropped.
+pub(crate) struct AnswersOverride(Option<AnswersMode>);
+
+impl Drop for AnswersOverride {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        ANSWERS_OVERRIDE.with(|current| *current.borrow_mut() = previous);
+    }
+}
+
+pub(crate) fn override_answers(mode: AnswersMode) -> AnswersOverride {
+    AnswersOverride(ANSWERS_OVERRIDE.with(|current| current.borrow_mut().replace(mode)))
+}
+
+pub(crate) fn answers_override() -> Option<AnswersMode> {
+    ANSWERS_OVERRIDE.with(|current| current.borrow().clone())
+}
+
+/// The backup still to be asked: none once a model was singled out, by
+/// `--backend` or because this is already the backup request.
+pub(crate) fn machine_backup() -> Option<AnswersMode> {
+    if answers_override().is_some() || explicit_cloud().is_some() {
+        return None;
+    }
+    published_answers()?.backup()
+}
+
+/// Whether this machine's backup applies to the command at all.
+pub(crate) fn has_backup() -> bool {
+    explicit_cloud().is_none() && published_answers().is_some_and(|mode| mode.backup().is_some())
 }
 
 /// The published host-config origin set and the sequence number of the load

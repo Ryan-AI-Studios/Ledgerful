@@ -16,7 +16,7 @@ pub use edit::{
     execute_config_set, execute_config_set_in, execute_config_set_in_quiet, execute_config_unset,
     execute_config_unset_in,
 };
-pub use models::{ModelsArgs, execute_config_models};
+pub use models::{BackupUse, ModelsArgs, execute_config_models};
 pub use schema::execute_config_schema;
 pub use verify::execute_config_verify;
 pub use view::execute_config_view;

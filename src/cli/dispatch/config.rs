@@ -15,6 +15,10 @@ pub(super) fn dispatch_config(command: ConfigCommands, global_verbose: bool) -> 
             model,
             provider,
             dimensions,
+            backup,
+            backup_url,
+            backup_model,
+            backup_provider,
             json,
         } => crate::commands::config::execute_config_models(crate::commands::config::ModelsArgs {
             answers,
@@ -23,6 +27,10 @@ pub(super) fn dispatch_config(command: ConfigCommands, global_verbose: bool) -> 
             model,
             provider,
             dimensions,
+            backup,
+            backup_url,
+            backup_model,
+            backup_provider,
             json,
         }),
         ConfigCommands::View { json, section, key } => {
