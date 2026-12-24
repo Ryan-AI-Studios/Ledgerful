@@ -370,15 +370,14 @@ edges). `change-context` also lists the files with such a hop-1 call first in
 
 **Calls of removed functions.** When a changed file lost a function or method
 (both versions read without syntax errors), or was deleted, the calls that still
-name it are hop-1 edges and count as callers of edited symbols. When another
-changed file gained a function of the same kind and name, it may have moved
-there: then only a call whose path or import still names the old file is listed
-this way. An index from before the edit has the other calls bound to the old
-function, and they are listed as callers of the new one. A newer index can also
-bind an import of the old file to the new function; such a caller is listed as
-an ordinary caller of it. Such an edge is never
-`RESOLVED`: a call that an older index had bound shows `UNRESOLVED`, and every
-one has `evidence` starting with `target_removed:`.
+name it are hop-1 edges and count as callers of edited symbols. Such an edge is
+never `RESOLVED`: a call that an older index had bound shows `UNRESOLVED`, and
+every one has `evidence` starting with `target_removed:`.
+
+When another changed file gained a function of the same kind and name, it may have
+moved there. Then only a call whose path or import still names the old file is
+listed this way. Calls that the index has bound, to the old place before the edit
+or through an import after it, are listed as ordinary callers of the new one.
 
 An index from before the edit has these calls bound to the function. A newer one
 has only the name as written, so a call is listed only when:

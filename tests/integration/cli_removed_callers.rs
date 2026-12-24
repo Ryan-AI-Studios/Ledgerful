@@ -134,6 +134,13 @@ const EXPECTED: [&str; 4] = [
 fn check_scan(root: &Path, expected: &[&str]) {
     let packet = json(root, &["scan", "--impact", "--json"]);
     assert_eq!(removed_calls(&packet), expected, "{packet}");
+    // `travels` moved: its caller is listed with every index.
+    let edges = packet["blastRadius"]["edges"].as_array().unwrap();
+    let trips = edges
+        .iter()
+        .filter(|e| e["fromSymbol"] == "trip" && e["toSymbol"] == "travels")
+        .count();
+    assert_eq!(trips, 1, "{packet}");
     let files = packet["blastRadius"]["mustTouchFiles"].to_string();
     for file in ["src/user.rs", "app/user.py", "web/user.ts"] {
         assert!(files.contains(file), "{file}: {packet}");
@@ -156,8 +163,8 @@ fn callers_of_removed_functions_with_an_old_and_a_new_index__slow() {
 
     check_scan(root, &EXPECTED);
     ledgerful(root, &["index", "--incremental"]);
-    // `travels` moved and `trip` still names its old place. The older index had
-    // that call bound, so it was a caller of the new function.
+    // `trip` still names the old place of `travels`. The older index had that
+    // call bound, so there it is an ordinary caller of the new function.
     let mut newer = EXPECTED.to_vec();
     newer.push("trip -> travels");
     check_scan(root, &newer);
