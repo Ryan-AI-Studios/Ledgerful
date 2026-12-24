@@ -54,7 +54,7 @@ serde_ignored = "0.1.14"
 toml = "1.1.6"
 toml_parser = "1.1.3"
 toml_edit = "0.25.13"
-cozo = { git = "https://github.com/Ryan-AI-Studios/cozo-redux", rev = "511528753686bef4d8b5d95e7f9f31f51ea395bb", default-features = false, features = ["storage-sqlite", "graph-algo", "rayon"] }
+cozo = { git = "https://github.com/Ryan-AI-Studios/cozo-redux", rev = "de174e6e2f990816f272c63b53c9a7a89fc8c244", default-features = false, features = ["storage-sqlite", "graph-algo", "rayon"] }
 rayon = "1.11"
 
 anyhow = "1.0.104"
