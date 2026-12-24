@@ -306,8 +306,9 @@ fn is_plain_char(c: char) -> bool {
 /// the known forms that hold one, such as `npm:@me/a@^1`, `git@host:me/a` and
 /// `me/a#pkg@1.0`.
 fn can_hold_a_user(written: &str) -> bool {
-    const LOCAL: [&str; 8] = [
+    const LOCAL: [&str; 9] = [
         "npm:",
+        "jsr:",
         "workspace:",
         "file:",
         "link:",
@@ -323,7 +324,7 @@ fn can_hold_a_user(written: &str) -> bool {
     if let Some(remote) = source.strip_prefix("git@") {
         return !remote
             .split_once(':')
-            .is_some_and(|(host, path)| host.contains('.') && is_plain(host) && is_plain(path))
+            .is_some_and(|(host, path)| is_plain(host) && is_plain(path))
             || remote.contains('@');
     }
     let source = ["github:", "gitlab:", "bitbucket:"]

@@ -2293,7 +2293,8 @@ dependencies with the previous version of the file.
   table entry comes or goes with it. When the table is in another file, the
   requirement reads `workspace`.
 - One more declaration of a used dependency, such as for another target, is
-  `Dependency added` when its requirement is new and a setting when it is not.
+  `Dependency added` when its requirement is new and a setting when it is not. One
+  fewer is a setting, since the dependency is still used.
 - An entry of `dev-dependencies` or `devDependencies` starts with
   `Development dependency`, one of `build-dependencies` with `Build dependency`.
   A new or removed name is one reason, named for its strongest section.

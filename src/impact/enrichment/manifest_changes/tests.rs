@@ -413,6 +413,8 @@ fn odd_urls_show_no_secret() {
         "github:me/a#pkg@1.0",
         "me/a#pkg@1.0",
         "git@example.com:me/a.git#v1",
+        "git@server:me/a.git",
+        "jsr:@me/a@^1",
         "../@me/a",
     ] {
         assert_eq!(shown(plain), plain);
