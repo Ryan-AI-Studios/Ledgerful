@@ -86,6 +86,7 @@ fn collect_cpp_call_edges(
                     confidence,
                     evidence: format!("call_expr:{full}"),
                     self_type: None,
+                    args: None,
                 });
             }
         }

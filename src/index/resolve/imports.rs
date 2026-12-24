@@ -149,6 +149,60 @@ impl ImportIndex {
         index
     }
 
+    /// The indexed Rust files, by id and path.
+    pub(super) fn rust_files(&self) -> impl Iterator<Item = (i64, &str)> {
+        self.paths
+            .iter()
+            .filter(|(_, path)| path.ends_with(".rs"))
+            .map(|(id, path)| (*id, path.as_str()))
+    }
+
+    /// Whether Cargo's layout makes this file the root of a crate.
+    pub(super) fn is_crate_root(&self, file_id: i64) -> bool {
+        self.rust.get(&file_id).is_some_and(|at| at.root)
+    }
+
+    /// The module of a file by Cargo's layout.
+    pub(super) fn module_of(&self, file_id: i64) -> Option<&str> {
+        self.rust.get(&file_id).map(|at| at.module.as_str())
+    }
+
+    /// The file of `#[path = "relative"] mod ..;` in `file_id`.
+    pub(super) fn path_target(&self, file_id: i64, relative: &str) -> Option<i64> {
+        let path = join(parent(self.paths.get(&file_id)?), relative)?;
+        self.ids.get(&path).copied()
+    }
+
+    /// The files that `mod name;` in `file_id` can load. A file that `#[path]`
+    /// loads looks beside itself, as a crate root and a `mod.rs` do.
+    pub(super) fn module_files(&self, file_id: i64, name: &str, loaded_by_path: bool) -> Vec<i64> {
+        let Some(path) = self.paths.get(&file_id) else {
+            return Vec::new();
+        };
+        let folder = parent(path);
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
+        let beside = self.is_crate_root(file_id) || stem == "mod";
+        let mut folders = Vec::new();
+        if beside || loaded_by_path {
+            folders.push(folder.to_string());
+        }
+        if !beside {
+            folders.push(in_folder(folder, stem));
+        }
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        folders
+            .iter()
+            .flat_map(|folder| {
+                [
+                    in_folder(folder, &format!("{name}.rs")),
+                    in_folder(folder, &format!("{name}/mod.rs")),
+                ]
+            })
+            .filter_map(|path| self.ids.get(&path).copied())
+            .collect()
+    }
+
     /// Read the path of a `use` declaration of `file_id`.
     fn read_use(&self, file_id: i64, source_path: &str, bindings: &FileBindings) -> UsePath {
         let mut path: Vec<&str> = source_path.split("::").filter(|s| !s.is_empty()).collect();

@@ -73,6 +73,7 @@ fn call(project: &[File], caller: &str, name: &str) -> String {
             index: &index,
             bindings: &bindings,
         }),
+        reach: None,
     });
     match result.callee_symbol_id {
         Some(id) => targets[id as usize].clone(),

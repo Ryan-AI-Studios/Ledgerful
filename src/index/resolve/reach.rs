@@ -1,0 +1,228 @@
+//! What a Rust call can reach (0762): a function that is not visible from the
+//! caller, or that takes another number of arguments, is not its target.
+//!
+//! Only proven facts count. A symbol without a fact, or a file whose place in
+//! the module tree is not proven, leaves the candidate in.
+
+use super::{ImportIndex, ResolveCandidate};
+use crate::index::call_graph::{CallEdge, CallKind};
+use std::collections::{HashMap, HashSet};
+
+/// `private`, `super`, `crate` or `in crate::a::b`. Public functions and trait
+/// methods have none.
+pub(crate) const META_CALL_SCOPE: &str = "callScope";
+/// `2`, or `self,2` for a method with two parameters beside `self`.
+pub(crate) const META_CALL_PARAMS: &str = "callParams";
+/// On `mod name;`, one line for each way it can be loaded: empty for the usual
+/// files, a `#[path]` value, or `?file.rs` when only the end of the path is known.
+pub(crate) const META_MOD_FILE: &str = "modFile";
+
+/// `index_metadata` key and value that say the Rust rows carry these facts.
+pub(crate) const RUST_FACTS_KEY: &str = "rust_call_facts";
+pub(crate) const RUST_FACTS: &str = "1";
+
+#[derive(Debug, Default)]
+struct Declared {
+    scope: Option<String>,
+    /// Parameters beside `self`, and whether there is a `self`.
+    params: Option<(usize, bool)>,
+}
+
+/// The facts of the indexed Rust symbols and the module tree of their files.
+#[derive(Debug, Default)]
+pub struct RustFacts {
+    symbols: HashMap<i64, Declared>,
+    /// file_id → the files that declare it with `mod`.
+    parents: HashMap<i64, Vec<i64>>,
+    /// file_id → itself and every file above it, for the files whose whole way
+    /// up to a crate root is known.
+    above: HashMap<i64, HashSet<i64>>,
+    roots: HashSet<i64>,
+    modules: HashMap<i64, String>,
+}
+
+/// The facts that apply to one call.
+#[derive(Debug, Clone, Copy)]
+pub struct Reach<'a> {
+    pub facts: &'a RustFacts,
+    /// The number of arguments as written; `None` when it is not known.
+    pub args: Option<usize>,
+    /// Written `receiver.name(..)`, so `self` is not among the arguments.
+    pub method: bool,
+}
+
+impl<'a> Reach<'a> {
+    pub fn of(facts: &'a RustFacts, call: &CallEdge) -> Self {
+        Self {
+            facts,
+            args: call.args,
+            method: call.call_kind == CallKind::MethodCall,
+        }
+    }
+
+    pub(super) fn allows(&self, c: &ResolveCandidate, caller_file_id: i64) -> bool {
+        let Some(declared) = self.facts.symbols.get(&c.symbol_id) else {
+            return true;
+        };
+        if let (Some(args), Some((params, has_self))) = (self.args, declared.params) {
+            let fits = if self.method {
+                has_self && args == params
+            } else {
+                args == params + usize::from(has_self)
+            };
+            if !fits {
+                return false;
+            }
+        }
+        match &declared.scope {
+            Some(scope) => self.facts.visible(scope, c.file_id, caller_file_id),
+            None => true,
+        }
+    }
+}
+
+impl RustFacts {
+    /// `symbols` are `(symbol_id, file_id, symbol_name, metadata)` of all
+    /// indexed symbols.
+    pub fn new<'a>(
+        index: &ImportIndex,
+        symbols: impl IntoIterator<Item = (i64, i64, &'a str, Option<&'a str>)>,
+    ) -> Self {
+        let mut facts = Self::default();
+        let mut mods: Vec<(i64, &str, String)> = Vec::new();
+        for (symbol_id, file_id, name, metadata) in symbols {
+            let Some(metadata) = metadata.filter(|m| {
+                [META_CALL_SCOPE, META_CALL_PARAMS, META_MOD_FILE]
+                    .iter()
+                    .any(|key| m.contains(key))
+            }) else {
+                continue;
+            };
+            let Ok(metadata) = serde_json::from_str::<HashMap<String, String>>(metadata) else {
+                continue;
+            };
+            if let Some(ways) = metadata.get(META_MOD_FILE) {
+                mods.push((file_id, name, ways.clone()));
+            }
+            let declared = Declared {
+                scope: metadata.get(META_CALL_SCOPE).cloned(),
+                params: metadata.get(META_CALL_PARAMS).and_then(|p| parse_params(p)),
+            };
+            if declared.scope.is_some() || declared.params.is_some() {
+                facts.symbols.insert(symbol_id, declared);
+            }
+        }
+        facts.build_tree(index, &mods);
+        facts
+    }
+
+    /// `mods` are `(declaring file, name, ways)`.
+    fn build_tree(&mut self, index: &ImportIndex, mods: &[(i64, &str, String)]) {
+        let mut path_targets: HashSet<i64> = HashSet::new();
+        let mut unsure_ends: HashSet<&str> = HashSet::new();
+        for (parent, _, ways) in mods {
+            for way in ways.split('\n').filter(|way| !way.is_empty()) {
+                if let Some(end) = way.strip_prefix('?') {
+                    unsure_ends.insert(end);
+                } else if let Some(child) = index.path_target(*parent, way) {
+                    path_targets.insert(child);
+                    self.parents.entry(child).or_default().push(*parent);
+                }
+            }
+        }
+        for (parent, name, ways) in mods {
+            if !ways.split('\n').any(str::is_empty) {
+                continue;
+            }
+            let loaded_by_path = path_targets.contains(parent);
+            for child in index.module_files(*parent, name, loaded_by_path) {
+                self.parents.entry(child).or_default().push(*parent);
+            }
+        }
+
+        for (file_id, path) in index.rust_files() {
+            if index.is_crate_root(file_id) {
+                self.roots.insert(file_id);
+            }
+            if let Some(module) = index.module_of(file_id) {
+                self.modules.insert(file_id, module.to_string());
+            }
+            let unsure = unsure_ends.iter().any(|end| {
+                path.strip_suffix(end)
+                    .is_some_and(|folder| folder.is_empty() || folder.ends_with('/'))
+            });
+            if unsure {
+                self.parents.remove(&file_id);
+                self.roots.remove(&file_id);
+            }
+        }
+        let files: Vec<i64> = index.rust_files().map(|(id, _)| id).collect();
+        for file_id in files {
+            if let Some(above) = self.walk_up(file_id) {
+                self.above.insert(file_id, above);
+            }
+        }
+    }
+
+    /// `None` when a file on the way up is neither declared nor a crate root.
+    fn walk_up(&self, file_id: i64) -> Option<HashSet<i64>> {
+        let mut seen = HashSet::from([file_id]);
+        let mut open = vec![file_id];
+        while let Some(file) = open.pop() {
+            match self.parents.get(&file) {
+                Some(parents) => {
+                    for parent in parents {
+                        if seen.insert(*parent) {
+                            open.push(*parent);
+                        }
+                    }
+                }
+                None if self.roots.contains(&file) => {}
+                None => return None,
+            }
+        }
+        Some(seen)
+    }
+
+    /// Whether `scope`, declared in `callee`, can be seen from `caller`.
+    fn visible(&self, scope: &str, callee: i64, caller: i64) -> bool {
+        if callee == caller {
+            return true;
+        }
+        let (Some(from), Some(to)) = (self.above.get(&caller), self.above.get(&callee)) else {
+            return true;
+        };
+        match scope {
+            "private" => from.contains(&callee),
+            "super" => self
+                .parents
+                .get(&callee)
+                .is_none_or(|parents| parents.iter().any(|p| from.contains(p))),
+            "crate" => to
+                .iter()
+                .any(|file| self.roots.contains(file) && from.contains(file)),
+            _ => {
+                let Some(path) = scope.strip_prefix("in ") else {
+                    return true;
+                };
+                let mut named = to
+                    .iter()
+                    .filter(|file| self.modules.get(*file).is_some_and(|m| m == path))
+                    .peekable();
+                // An inline module of that name has no file.
+                named.peek().is_none() || named.any(|file| from.contains(file))
+            }
+        }
+    }
+}
+
+fn parse_params(text: &str) -> Option<(usize, bool)> {
+    match text.strip_prefix("self,") {
+        Some(count) => Some((count.parse().ok()?, true)),
+        None => Some((text.parse().ok()?, false)),
+    }
+}
+
+#[cfg(test)]
+#[path = "reach_tests.rs"]
+mod tests;

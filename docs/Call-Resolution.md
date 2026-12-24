@@ -54,6 +54,34 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
   the root, is not recognised. A call with a path, such as `TempEnv::set()`,
   follows the steps below unchanged. A glob import does not name the function.
 
+**What a Rust call cannot reach (0762).** These two filters work on the
+candidates of every Rust call, also behind imports and paths, before they are
+counted. Implemented in `src/index/resolve/reach.rs`.
+
+- *Visibility.* Without `pub` (or with `pub(self)`), a function is reached only
+  from its module and the modules below it; with `pub(super)`, from the parent
+  module and below; with `pub(in path)`, from that module and below; with
+  `pub(crate)`, from the same crate. An integration test, bench, example or
+  binary is another crate than the library. Methods of `impl Trait for Type` and
+  of a `trait` have no visibility of their own.
+- *Number of arguments.* `x.name(a)` needs `self` and one other parameter;
+  `Type::name(x, a)` counts `self`. A C-variadic function is exempt.
+
+In doubt the candidate stays. The module tree comes from the `mod` lines,
+`#[path]` included, up to a crate root of Cargo's layout. A file that no such
+line leads to (a module declared inside a macro or an inline module, an
+`include!`d file, a crate root that `Cargo.toml` puts elsewhere) is exempt from
+the visibility filter, as caller and as target. So is every file with the name
+of a module that is declared inside an inline module or under a conditional
+`#[path]`, and what is below it. The number of arguments is not
+checked for a function with a `cfg` on a parameter or with an attribute that is
+not known to leave the parameters alone. Neither filter applies when two
+declarations that share one index row, such as `cfg` twins, differ.
+
+`ledgerful index --incremental` reads all Rust files once more on an index that
+an older release wrote. `watch` alone does not, and keeps the candidates of the
+files that it has not read again.
+
 When one candidate is left, it is `RESOLVED`. That claims only that the others
 were not possible, not that this one is the target: the name can still be a
 closure, a macro or a symbol outside the index.
@@ -122,7 +150,8 @@ closure, a macro or a symbol outside the index.
      function, a symbol of another language or, from product code, a method of
      a test program is never one.
    - A name that is a method of the Rust standard library (a fixed list in
-     `src/index/std_methods.rs`) is not bound: `AMBIGUOUS` with a candidate,
+     `src/index/std_methods.rs`), or `build`, `close`, `finalize` or `query`,
+     which many other crates use, is not bound: `AMBIGUOUS` with a candidate,
      else `UNRESOLVED`.
    - Any other name follows step 5.
 5. **Bare single-segment match**, callable kinds only:

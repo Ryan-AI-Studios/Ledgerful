@@ -15,6 +15,11 @@ use std::collections::{HashMap, HashSet};
 
 mod imports;
 pub use imports::{FileBindings, ImportIndex, Imports};
+mod reach;
+pub(crate) use reach::{
+    META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
+};
+pub use reach::{Reach, RustFacts};
 
 /// Callable kinds accepted as call targets (locked kind-filter decision).
 pub const CALLABLE_KINDS: &[&str] = &["Function", "Method"];
@@ -58,6 +63,8 @@ pub struct ResolveInput<'a> {
     /// Where each file stands, so that a plain call follows its import. `None`
     /// leaves such a call to the lookup by name.
     pub imports: Option<Imports<'a>>,
+    /// What a Rust call can reach (0762). `None` leaves every callable in.
+    pub reach: Option<Reach<'a>>,
 }
 
 /// A call written `receiver.name(..)` or `Self::name(..)` in a Rust file.
@@ -275,11 +282,17 @@ impl ResolveInput<'_> {
     }
 
     /// The candidates that can be a call target: callables of the caller's
-    /// language.
+    /// language that the call can reach.
     fn callable<'c>(&self, candidates: &'c [ResolveCandidate]) -> Vec<&'c ResolveCandidate> {
         candidates
             .iter()
-            .filter(|c| is_callable_kind(&c.symbol_kind) && self.other_language(c).is_none())
+            .filter(|c| {
+                is_callable_kind(&c.symbol_kind)
+                    && self.other_language(c).is_none()
+                    && self
+                        .reach
+                        .is_none_or(|reach| reach.allows(c, self.caller_file_id))
+            })
             .collect()
     }
 
@@ -843,6 +856,7 @@ mod tests {
             rust_method_call: None,
             files: &FileFacts::new(),
             imports: None,
+            reach: None,
         })
     }
 
@@ -866,6 +880,7 @@ mod tests {
             rust_method_call: None,
             files: &FileFacts::new(),
             imports: None,
+            reach: None,
         })
     }
 
@@ -888,6 +903,7 @@ mod tests {
             rust_method_call: Some(RustMethodCall { self_type }),
             files: &files,
             imports: None,
+            reach: None,
         })
     }
 
@@ -1041,6 +1057,7 @@ mod tests {
             rust_method_call: None,
             files: &files,
             imports: None,
+            reach: None,
         })
     }
 

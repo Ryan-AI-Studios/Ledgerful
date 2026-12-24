@@ -130,6 +130,7 @@ fn test_enumerate_from_route_handler() {
                 confidence: 1.0,
                 evidence: "".to_string(),
                 self_type: None,
+                args: None,
             },
             CallEdge {
                 caller_name: "service_b".to_string(),
@@ -141,6 +142,7 @@ fn test_enumerate_from_route_handler() {
                 confidence: 1.0,
                 evidence: "".to_string(),
                 self_type: None,
+                args: None,
             },
         ],
     };
@@ -189,6 +191,7 @@ fn test_cycle_terminates_at_max_depth() {
                 confidence: 1.0,
                 evidence: "".to_string(),
                 self_type: None,
+                args: None,
             },
             CallEdge {
                 caller_name: "B".to_string(),
@@ -200,6 +203,7 @@ fn test_cycle_terminates_at_max_depth() {
                 confidence: 1.0,
                 evidence: "".to_string(),
                 self_type: None,
+                args: None,
             },
         ],
     };
@@ -244,6 +248,7 @@ fn test_stdlib_excluded() {
                 confidence: 1.0,
                 evidence: "".to_string(),
                 self_type: None,
+                args: None,
             },
             CallEdge {
                 caller_name: "handler".to_string(),
@@ -255,6 +260,7 @@ fn test_stdlib_excluded() {
                 confidence: 1.0,
                 evidence: "".to_string(),
                 self_type: None,
+                args: None,
             },
         ],
     };
@@ -1128,7 +1134,7 @@ pub fn outside(value: Option<u8>, page: Page) {
         ("src/caller.rs", caller),
         (
             "src/helpers.rs",
-            "pub fn tidy() {}\npub struct Child;\nimpl Child {\n    pub fn expect(&self) {}\n    pub fn state_subdir(&self) {}\n}\n",
+            "pub fn tidy() {}\npub struct Child;\nimpl Child {\n    pub fn expect(&self, _why: &str) {}\n    pub fn state_subdir(&self) {}\n}\n",
         ),
         (
             "src/view.py",

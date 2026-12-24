@@ -67,6 +67,10 @@ pub struct CallEdge {
     /// method of the type or trait `T`.
     #[serde(default)]
     pub self_type: Option<String>,
+    /// The number of arguments of a Rust call. It is read with the call and is
+    /// not stored: calls are never resolved again from stored rows.
+    #[serde(default)]
+    pub args: Option<usize>,
 }
 
 pub struct CallGraph {

@@ -4,6 +4,7 @@ use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::durable_tables;
 use crate::index::languages::Language;
 use crate::index::reorder::ReorderBuffer;
+use crate::index::resolve::{RUST_FACTS, RUST_FACTS_KEY};
 use crate::index::rows as row_helpers;
 use crate::index::types::{ProjectFile, ProjectSymbol, symbol_to_project_symbol};
 use crate::index::worker_pool::{
@@ -287,6 +288,9 @@ pub(crate) fn incremental_index_with(
             })
             .or_insert(file);
     }
+    // 0762: Rust rows of an older release lack the facts that a call is matched
+    // against, so all Rust files are read once more.
+    let reread_rust = lacks_rust_facts(&indexer.storage)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -301,7 +305,9 @@ pub(crate) fn incremental_index_with(
             match crate::util::fs::read_to_string_with_encoding(file_path.as_std_path()) {
                 Ok(content) => {
                     let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-                    if existing.content_hash.as_deref() != Some(&hash) {
+                    if existing.content_hash.as_deref() != Some(&hash)
+                        || (reread_rust && relative.ends_with(".rs"))
+                    {
                         files_to_reindex.push(file_path.clone());
                     }
                 }
@@ -1061,6 +1067,7 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
         ("last_indexed_at", &now),
         ("index_version", "1"),
         ("schema_version", "1"),
+        (RUST_FACTS_KEY, RUST_FACTS),
     ] {
         tx.execute(
             "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, ?2)",
@@ -1118,6 +1125,19 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 
     tx.commit().into_diagnostic()?;
     Ok(())
+}
+
+/// Whether a release without `RUST_FACTS` wrote this index.
+fn lacks_rust_facts(storage: &StorageManager) -> Result<bool> {
+    storage
+        .get_connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_metadata WHERE key = 'parser_version') \
+             AND NOT EXISTS(SELECT 1 FROM index_metadata WHERE key = ?1 AND value = ?2)",
+            [RUST_FACTS_KEY, RUST_FACTS],
+            |row| row.get(0),
+        )
+        .into_diagnostic()
 }
 
 /// Code sources that `discover_files` can see (not enrichment-only rows).

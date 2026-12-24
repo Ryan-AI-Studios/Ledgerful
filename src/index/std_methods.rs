@@ -1,4 +1,5 @@
-//! Method names of the Rust standard library (0739).
+//! Method names of the Rust standard library (0739), and a few that many other
+//! crates use (0762).
 //!
 //! The receiver of `x.name()` is unknown. When `name` is here, the call may as
 //! well be the one of `std`, so it is not bound to a local method that happens
@@ -717,13 +718,26 @@ const STD_METHODS: &[&str] = &[
     "zip",
 ];
 
+/// Not of `std`, but the usual name of builders, database statements, hashers
+/// and connections of other crates (0762).
+const CRATE_METHODS: [&str; 4] = ["build", "close", "finalize", "query"];
+
 pub(crate) fn is_std_method(name: &str) -> bool {
-    STD_METHODS.binary_search(&name).is_ok()
+    STD_METHODS.binary_search(&name).is_ok() || CRATE_METHODS.contains(&name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usual_names_of_other_crates_are_not_bound_either() {
+        for name in CRATE_METHODS {
+            assert!(is_std_method(name), "{name}");
+            assert!(STD_METHODS.binary_search(&name).is_err(), "{name}");
+        }
+        assert!(!is_std_method("state_subdir"));
+    }
 
     #[test]
     fn std_method_list_is_sorted_and_has_no_duplicates() {
