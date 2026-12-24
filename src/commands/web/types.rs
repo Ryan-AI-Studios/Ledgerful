@@ -645,6 +645,9 @@ pub struct KnowledgeGraphResponse {
     pub nodes: Vec<KgNode>,
     pub edges: Vec<KgEdge>,
     pub truncated: bool,
+    /// Set when the stored graph must be refreshed; names the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

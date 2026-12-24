@@ -21,10 +21,10 @@ pub enum GraphCommands {
 
 #[derive(Args, Debug)]
 pub struct GraphPathArgs {
-    /// Start node id in the Cozo `node` table
+    /// Start node: an id, or a symbol name that only one symbol has
     #[arg(long)]
     pub from: String,
-    /// Goal node id in the Cozo `node` table
+    /// Goal node: an id, or a symbol name that only one symbol has
     #[arg(long)]
     pub to: String,
     /// Keep only edges whose stored relation equals this string
@@ -47,7 +47,7 @@ pub struct GraphExportArgs {
         value_parser = clap::value_parser!(u64).range(1..=MAX_LIMIT)
     )]
     pub limit: u64,
-    /// Root node id. Omit to export an id prefix.
+    /// Root node: an id or a symbol name. Omit to export an id prefix.
     #[arg(long)]
     pub entity: Option<String>,
     /// Walk depth from --entity. Omitted depth is 2. Requires --entity.

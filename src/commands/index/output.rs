@@ -288,7 +288,10 @@ pub(crate) fn print_human_output(output: &IndexOutputStats) {
         println!("Centrality:");
         println!("  Entry points:   {}", output.cent_stats.entry_points_count);
         println!("  Symbols computed: {}", output.cent_stats.symbols_computed);
-        println!("  Max reachable:  {}", output.cent_stats.max_reachable);
+        println!(
+            "  Max entry points reaching one symbol: {}",
+            output.cent_stats.max_reachable
+        );
     }
 
     if let Some(ref cs) = output.contracts_summary {

@@ -87,7 +87,9 @@ fn load_walk(
     entity: &str,
     depth: u32,
 ) -> Result<(Vec<ExportNode>, Vec<ExportEdge>, bool)> {
-    let root = load_root(cozo, entity)?;
+    let id = super::resolve_entity(cozo, entity)?
+        .ok_or_else(|| miette!("{}", super::not_in_graph(cozo, entity)))?;
+    let root = load_root(cozo, &id)?;
     let root_id = root.id.clone();
     let mut by_id = BTreeMap::from([(root_id.clone(), root)]);
     let walk = select_walk(

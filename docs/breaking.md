@@ -18,6 +18,22 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Symbol and test ids of the code graph changed (0759)
+
+Ids were `urn:ledgerful:symbol:<qualified name>` and `urn:ledgerful:test:<qualified name>`. They are now `urn:ledgerful:symbol:<file>::<qualified name>` and `urn:ledgerful:test:<file>::<qualified name>`, with the file path relative to the repository. Run once per repository:
+
+```bash
+ledgerful index --incremental --analyze-graph
+```
+
+Until then `graph path`, `graph export`, `viz`, `ledger graph` and the dashboard graph say that the graph must be refreshed. An older release can still open the store, but if it writes to it, the newer release asks for a refresh again.
+
+- A script that holds an old id can pass it to `graph path`, `graph export --entity` or `viz --entity`: it counts as its name. If several symbols have the name, the command lists them.
+- Read a node's `file_path` and `qualified_name` metadata instead of taking its id apart.
+- Calls that could not be resolved are no longer edges.
+- A graph build removes the symbol and test nodes and their build and `watch` edges before it writes, and any other edge to a symbol that is gone.
+- `ConfidenceScorer::new` of the library no longer takes a graph store.
+
 ### The environment now wins over project model values (0747)
 
 A value in `.ledgerful/config.toml` used to win over `LEDGERFUL_LOCAL_MODEL_URL` and the other model variables, so they had no effect after `init`. Now a model variable that is set wins, key by key: `LEDGERFUL_LOCAL_MODEL_URL`, `LEDGERFUL_LOCAL_EMBEDDING_URL`, `LEDGERFUL_LOCAL_GENERATION_URL`, `LEDGERFUL_EMBEDDING_MODEL`, `LEDGERFUL_GENERATION_MODEL`, `LEDGERFUL_RERANK_MODEL`, `LEDGERFUL_EMBEDDING_DIMENSIONS`, `LEDGERFUL_DISABLE_HNSW`, `LEDGERFUL_LOCAL_CONTEXT_WINDOW`, `OLLAMA_CLOUD_URL` and `OLLAMA_CLOUD_MODEL`. Check for leftover variables, `LEDGERFUL_EMBEDDING_DIMENSIONS` above all: with another width than the stored one, the next `ledgerful index --semantic` builds the semantic index again. Provider keys are unchanged: a key in the config still comes first.

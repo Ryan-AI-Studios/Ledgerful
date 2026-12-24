@@ -1,8 +1,10 @@
+use crate::platform::urn::{SYMBOL_URN_PREFIX, symbol_urn};
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
 use crate::state::storage::StorageManager;
 use crate::state::storage_cozo::{CozoStorage, GraphEdge, GraphNode};
 use miette::{IntoDiagnostic, Result};
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::{debug, info};
 
 #[derive(Debug, Clone)]
@@ -49,12 +51,73 @@ pub struct PhaseCounters {
 type RouteRow = (
     String,
     String,
-    Option<String>,
+    Option<i64>,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
 );
+
+struct SymbolRef {
+    file_path: String,
+    qualified_name: String,
+    symbol_name: String,
+}
+
+impl SymbolRef {
+    fn urn(&self, kind: NodeKind) -> String {
+        symbol_urn(kind, &self.file_path, &self.qualified_name)
+    }
+}
+
+/// The node of one symbol, the same from a graph build and from `watch`.
+pub(crate) fn symbol_node(
+    file_path: &str,
+    qualified_name: &str,
+    symbol_name: &str,
+    symbol_kind: &str,
+) -> GraphNode {
+    GraphNode {
+        id: symbol_urn(NodeKind::Symbol, file_path, qualified_name),
+        label: symbol_name.to_string(),
+        category: NodeKind::Symbol,
+        risk_score: 0.0,
+        metadata: Some(json!({
+            "kind": symbol_kind,
+            "file_path": file_path.replace('\\', "/"),
+            "qualified_name": qualified_name,
+            "schema_version": "v1"
+        })),
+    }
+}
+
+/// The one node that a name without a file stands for: an id, else a qualified
+/// name, else a plain name. `Err` has the number of nodes that have it.
+fn find_symbol_urn(
+    symbols: &HashMap<i64, SymbolRef>,
+    entity: &str,
+) -> std::result::Result<String, usize> {
+    let name = entity.strip_prefix(SYMBOL_URN_PREFIX).unwrap_or(entity);
+    let urns = |wanted: fn(&SymbolRef, &str) -> bool| {
+        symbols
+            .values()
+            .filter(|s| wanted(s, name))
+            .map(|s| s.urn(NodeKind::Symbol))
+            .collect::<BTreeSet<_>>()
+    };
+    let mut found = urns(|s, n| format!("{}::{}", s.file_path, s.qualified_name) == n);
+    if found.is_empty() {
+        found = urns(|s, n| s.qualified_name == n);
+    }
+    if found.is_empty() {
+        found = urns(|s, n| s.symbol_name == n);
+    }
+    let count = found.len();
+    match found.pop_first() {
+        Some(urn) if count == 1 => Ok(urn),
+        _ => Err(count),
+    }
+}
 
 /// Internal context shared across graph load phases.
 struct GraphLoadContext<'a> {
@@ -63,6 +126,8 @@ struct GraphLoadContext<'a> {
     provenance_id: &'a str,
     config: &'a crate::config::model::Config,
     counters: PhaseCounters,
+    // By `project_symbols.id`, loaded with the symbol nodes.
+    symbols: HashMap<i64, SymbolRef>,
     // Intermediate data for cross-phase linking (security cross-surface pass).
     route_rows: Vec<RouteRow>,
     adr_nodes: Vec<GraphNode>,
@@ -84,6 +149,7 @@ pub fn build_native_graph(
         provenance_id,
         config,
         counters: PhaseCounters::default(),
+        symbols: HashMap::new(),
         route_rows: Vec::new(),
         adr_nodes: Vec::new(),
         config_nodes: Vec::new(),
@@ -92,6 +158,10 @@ pub fn build_native_graph(
     };
 
     drop_node_text_index(cozo);
+    // Readers ask for a refresh until the last phase has written, so a build
+    // that stops half way does not count as a graph.
+    cozo.set_graph_build_state("building")?;
+    remove_symbol_rows(cozo, provenance_id)?;
 
     let files_indexed = phase_files(&mut ctx)?;
     let symbols_indexed = phase_symbols(&mut ctx)?;
@@ -104,6 +174,8 @@ pub fn build_native_graph(
     phase_environment(&mut ctx)?;
     phase_observability(&mut ctx)?;
     phase_security(&mut ctx)?;
+    cozo.run_script(REMOVE_EDGES_WITHOUT_SYMBOL)?;
+    cozo.set_graph_build_state("complete")?;
 
     info!(
         "Native graph built: {} files, {} symbols, {} edges, {} endpoints, {} ADRs, {} packages, {} tests, {} deploy nodes, \
@@ -172,6 +244,47 @@ fn drop_node_text_index(cozo: &CozoStorage) {
     }
 }
 
+/// The edges at a symbol or test that a build or `watch` wrote.
+const REMOVE_OWNED_EDGES: &str = r#"
+at_symbol[source, target, relation] := *edge{source, target, relation}, starts_with(source, "urn:ledgerful:symbol:")
+at_symbol[source, target, relation] := *edge{source, target, relation}, starts_with(target, "urn:ledgerful:symbol:")
+at_symbol[source, target, relation] := *edge{source, target, relation}, starts_with(source, "urn:ledgerful:test:")
+at_symbol[source, target, relation] := *edge{source, target, relation}, starts_with(target, "urn:ledgerful:test:")
+?[source, target, relation] := at_symbol[source, target, relation], *edge{source, target, relation, provenance_id}, provenance_id in $owners
+:rm edge {source, target, relation}
+"#;
+
+const REMOVE_SYMBOL_NODES: &str = r#"
+?[id] := *node{id}, starts_with(id, "urn:ledgerful:symbol:")
+?[id] := *node{id}, starts_with(id, "urn:ledgerful:test:")
+:rm node {id}
+"#;
+
+/// Edges of any owner whose symbol or test is gone.
+const REMOVE_EDGES_WITHOUT_SYMBOL: &str = r#"
+?[source, target, relation] := *edge{source, target, relation}, starts_with(source, "urn:ledgerful:symbol:"), not *node{id: source}
+?[source, target, relation] := *edge{source, target, relation}, starts_with(target, "urn:ledgerful:symbol:"), not *node{id: target}
+?[source, target, relation] := *edge{source, target, relation}, starts_with(source, "urn:ledgerful:test:"), not *node{id: source}
+?[source, target, relation] := *edge{source, target, relation}, starts_with(target, "urn:ledgerful:test:"), not *node{id: target}
+:rm edge {source, target, relation}
+"#;
+
+/// Remove what an earlier build wrote for symbols and tests. The build only
+/// adds, so without this a removed function would stay for ever.
+fn remove_symbol_rows(cozo: &CozoStorage, provenance_id: &str) -> Result<()> {
+    let owners = [provenance_id, "native_kg", "incremental_sync"]
+        .iter()
+        .map(|owner| cozo::DataValue::Str((*owner).into()))
+        .collect();
+    let params = BTreeMap::from([(
+        "owners".to_string(),
+        cozo::DataValue::List(Box::new(owners)),
+    )]);
+    cozo.run_script_with_params(REMOVE_OWNED_EDGES, params, cozo::ScriptMutability::Mutable)?;
+    cozo.run_script(REMOVE_SYMBOL_NODES)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Phase 1 — File nodes
 // ---------------------------------------------------------------------------
@@ -216,15 +329,22 @@ fn phase_files(ctx: &mut GraphLoadContext) -> Result<usize> {
 fn phase_symbols(ctx: &mut GraphLoadContext) -> Result<usize> {
     let conn = ctx.storage.get_connection();
     let mut sym_stmt = conn
-        .prepare("SELECT qualified_name, symbol_name, symbol_kind FROM project_symbols")
+        .prepare(
+            "SELECT ps.id, ps.qualified_name, ps.symbol_name, ps.symbol_kind, pf.file_path \
+             FROM project_symbols ps \
+             JOIN project_files pf ON ps.file_id = pf.id \
+             WHERE pf.parse_status != 'DELETED'",
+        )
         .into_diagnostic()?;
 
-    let sym_rows: Vec<(String, String, String)> = sym_stmt
+    let sym_rows: Vec<(i64, String, String, String, String)> = sym_stmt
         .query_map([], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
             ))
         })
         .into_diagnostic()?
@@ -233,19 +353,23 @@ fn phase_symbols(ctx: &mut GraphLoadContext) -> Result<usize> {
     drop(sym_stmt);
 
     let mut node_batch = Vec::new();
-    let mut symbols_indexed = 0usize;
-    for (qualified_name, symbol_name, symbol_kind) in &sym_rows {
-        let metadata = json!({ "kind": symbol_kind, "schema_version": "v1" });
-        let id = crate::platform::urn::build_urn(NodeKind::Symbol, qualified_name);
-        node_batch.push(GraphNode {
+    for (id, qualified_name, symbol_name, symbol_kind, file_path) in sym_rows {
+        node_batch.push(symbol_node(
+            &file_path,
+            &qualified_name,
+            &symbol_name,
+            &symbol_kind,
+        ));
+        ctx.symbols.insert(
             id,
-            label: symbol_name.clone(),
-            category: NodeKind::Symbol,
-            risk_score: 0.0,
-            metadata: Some(metadata),
-        });
-        symbols_indexed += 1;
+            SymbolRef {
+                file_path,
+                qualified_name,
+                symbol_name,
+            },
+        );
     }
+    let symbols_indexed = node_batch.len();
 
     ctx.cozo.insert_nodes(&node_batch)?;
     ctx.counters.symbols = symbols_indexed;
@@ -257,53 +381,39 @@ fn phase_symbols(ctx: &mut GraphLoadContext) -> Result<usize> {
 // ---------------------------------------------------------------------------
 fn phase_call_edges(ctx: &mut GraphLoadContext) -> Result<()> {
     let conn = ctx.storage.get_connection();
+    // A call without a callee id is unresolved and makes no edge: its text
+    // would land on whatever symbol happens to have that name.
     let mut edge_stmt = conn
         .prepare(
-            "SELECT \
-             ps_caller.qualified_name, \
-             COALESCE(ps_callee.qualified_name, se.unresolved_callee), \
-             se.call_kind \
-             FROM structural_edges se \
-             JOIN project_symbols ps_caller ON se.caller_symbol_id = ps_caller.id \
-             LEFT JOIN project_symbols ps_callee ON se.callee_symbol_id = ps_callee.id",
+            "SELECT caller_symbol_id, callee_symbol_id FROM structural_edges \
+             WHERE callee_symbol_id IS NOT NULL",
         )
         .into_diagnostic()?;
 
-    let edge_rows: Vec<(String, Option<String>, String)> = edge_stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
+    let edge_rows: Vec<(i64, i64)> = edge_stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .into_diagnostic()?
         .collect::<Result<Vec<_>, _>>()
         .into_diagnostic()?;
     drop(edge_stmt);
 
     let mut edge_batch = Vec::new();
-    let mut edges_added = 0usize;
-    for (source, target_opt, _call_kind) in &edge_rows {
-        let target = match target_opt {
-            Some(t) => t.as_str(),
-            None => continue,
+    for (caller, callee) in &edge_rows {
+        let (Some(source), Some(target)) = (ctx.symbols.get(caller), ctx.symbols.get(callee))
+        else {
+            continue;
         };
-        let source_id = crate::platform::urn::build_urn(NodeKind::Symbol, source);
-        let target_id = crate::platform::urn::build_urn(NodeKind::Symbol, target);
-
         edge_batch.push(GraphEdge {
-            source: source_id,
-            target: target_id,
+            source: source.urn(NodeKind::Symbol),
+            target: target.urn(NodeKind::Symbol),
             relation: EdgeKind::Calls,
             confidence: 1.0,
             provenance_id: ctx.provenance_id.to_string(),
         });
-        edges_added += 1;
     }
 
     ctx.cozo.insert_edges(&edge_batch)?;
-    ctx.counters.call_edges = edges_added;
+    ctx.counters.call_edges = edge_batch.len();
     Ok(())
 }
 
@@ -315,7 +425,7 @@ fn phase_routes(ctx: &mut GraphLoadContext) -> Result<()> {
     let mut route_stmt = conn
         .prepare(
             "SELECT \
-             ar.method, ar.path_pattern, ps.qualified_name, \
+             ar.method, ar.path_pattern, ps.id, \
              ar.auth_requirements, ar.schema_refs, ar.owning_service, ar.consumers \
              FROM api_routes ar \
              LEFT JOIN project_symbols ps ON ar.handler_symbol_id = ps.id",
@@ -360,10 +470,9 @@ fn phase_routes(ctx: &mut GraphLoadContext) -> Result<()> {
             metadata: Some(metadata),
         });
 
-        if let Some(qn) = qn_opt {
-            let handler_urn = crate::platform::urn::build_urn(NodeKind::Symbol, qn);
+        if let Some(handler) = qn_opt.and_then(|id| ctx.symbols.get(&id)) {
             endpoint_edges.push(GraphEdge {
-                source: handler_urn,
+                source: handler.urn(NodeKind::Symbol),
                 target: endpoint_id.clone(),
                 relation: EdgeKind::Handles,
                 confidence: 1.0,
@@ -516,13 +625,25 @@ fn phase_dependencies(ctx: &mut GraphLoadContext) -> Result<()> {
             && let Ok(entities) = serde_json::from_str::<Vec<String>>(affected_json)
         {
             for entity in entities {
-                let entity_urn = if entity.starts_with("urn:") {
-                    entity.clone()
-                } else if entity.contains('/') || entity.ends_with(".rs") || entity.ends_with(".ts")
+                let found = if entity.starts_with("urn:") && !entity.starts_with(SYMBOL_URN_PREFIX)
                 {
-                    crate::platform::urn::build_urn(NodeKind::File, &entity)
+                    Ok(entity.clone())
+                } else if !entity.starts_with("urn:")
+                    && (entity.contains('/') || entity.ends_with(".rs") || entity.ends_with(".ts"))
+                {
+                    Ok(crate::platform::urn::build_urn(NodeKind::File, &entity))
                 } else {
-                    crate::platform::urn::build_urn(NodeKind::Symbol, &entity)
+                    find_symbol_urn(&ctx.symbols, &entity)
+                };
+                let entity_urn = match found {
+                    Ok(urn) => urn,
+                    Err(count) => {
+                        tracing::warn!(
+                            "Decision record {adr_id} is not linked to '{entity}': \
+                             {count} symbols have that name, and it must be exactly one"
+                        );
+                        continue;
+                    }
                 };
                 adr_edges.push(GraphEdge {
                     source: urn.clone(),
@@ -1631,15 +1752,12 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
     let conn = ctx.storage.get_connection();
     let mut tm_stmt = conn
         .prepare(
-            "SELECT ps_test.qualified_name, ps_tested.qualified_name, \
-                    tm.confidence, tm.mapping_kind, tm.evidence \
-             FROM test_mapping tm \
-             JOIN project_symbols ps_test ON tm.test_symbol_id = ps_test.id \
-             JOIN project_symbols ps_tested ON tm.tested_symbol_id = ps_tested.id",
+            "SELECT test_symbol_id, tested_symbol_id, confidence, mapping_kind, evidence \
+             FROM test_mapping",
         )
         .into_diagnostic()?;
 
-    let tm_rows: Vec<(String, String, f64, String, Option<String>)> = tm_stmt
+    let tm_rows: Vec<(i64, i64, f64, String, Option<String>)> = tm_stmt
         .query_map([], |row| {
             Ok((
                 row.get(0)?,
@@ -1657,17 +1775,23 @@ fn phase_test_mappings(ctx: &mut GraphLoadContext) -> Result<()> {
     let mut test_nodes = Vec::new();
     let mut test_edges = Vec::new();
 
-    for (test_qn, tested_qn, confidence, kind, evidence) in &tm_rows {
-        let test_urn = crate::platform::urn::build_urn(NodeKind::Test, test_qn);
-        let tested_urn = crate::platform::urn::build_urn(NodeKind::Symbol, tested_qn);
+    for (test_id, tested_id, confidence, kind, evidence) in &tm_rows {
+        let (Some(test), Some(tested)) = (ctx.symbols.get(test_id), ctx.symbols.get(tested_id))
+        else {
+            continue;
+        };
+        let test_urn = test.urn(NodeKind::Test);
+        let tested_urn = tested.urn(NodeKind::Symbol);
 
         test_nodes.push(GraphNode {
             id: test_urn.clone(),
-            label: test_qn.clone(),
+            label: test.qualified_name.clone(),
             category: NodeKind::Test,
             risk_score: 0.0,
             metadata: Some(json!({
                 "schema_version": "v1",
+                "file_path": test.file_path.replace('\\', "/"),
+                "qualified_name": test.qualified_name,
                 "mapping_kind": kind,
                 "evidence": evidence
             })),
@@ -1946,6 +2070,44 @@ mod tests {
         assert_eq!(read(), (1, false), "not UTF-8");
         std::fs::write(dir.join("b.cedar"), GOOD).expect("b");
         assert_eq!(read(), (2, true));
+    }
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod symbol_name_tests {
+    use super::*;
+
+    fn symbol(file: &str, qualified: &str, name: &str) -> SymbolRef {
+        SymbolRef {
+            file_path: file.to_string(),
+            qualified_name: qualified.to_string(),
+            symbol_name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn find_symbol_urn__links_only_a_name_that_one_symbol_has() {
+        let symbols = HashMap::from([
+            (1, symbol("src/a.rs", "load", "load")),
+            (2, symbol("src/b.rs", "load", "load")),
+            (3, symbol("src/b.rs", "Store.save", "save")),
+        ]);
+        let save = "urn:ledgerful:symbol:src/b.rs::Store.save";
+        for name in [
+            "save",
+            "Store.save",
+            save,
+            "urn:ledgerful:symbol:Store.save",
+        ] {
+            assert_eq!(
+                find_symbol_urn(&symbols, name),
+                Ok(save.to_string()),
+                "{name}"
+            );
+        }
+        assert_eq!(find_symbol_urn(&symbols, "load"), Err(2));
+        assert_eq!(find_symbol_urn(&symbols, "gone"), Err(0));
     }
 }
 

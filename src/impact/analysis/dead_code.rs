@@ -2,7 +2,6 @@ use crate::config::model::DeadCodeConfig;
 use crate::impact::packet::{ConfidenceFactor, DeadCodeFinding, ImpactPacket};
 use crate::index::symbols::Symbol;
 use crate::state::storage::StorageManager;
-use crate::state::storage_cozo::CozoStorage;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -125,7 +124,6 @@ pub(super) fn resolve_symbol_id(candidates: &[SymbolIdCandidate], symbol: &Symbo
 }
 
 pub struct ConfidenceScorer<'a> {
-    pub(super) cozo: Option<&'a CozoStorage>,
     pub(super) storage: &'a StorageManager,
     pub(super) config: &'a DeadCodeConfig,
     pub(super) repo_path: &'a Path,
@@ -154,18 +152,18 @@ pub struct ConfidenceScorer<'a> {
     /// Ids that are unknown although no call names them: see
     /// `load_called_below_unknown`. `None` until the first lookup.
     pub(super) called_below_unknown: std::cell::RefCell<Option<HashSet<i64>>>,
+    /// Ids reached from an entry point, for a run without `precompute()`.
+    pub(super) loaded_reachable: std::cell::RefCell<Option<HashSet<i64>>>,
 }
 
 impl<'a> ConfidenceScorer<'a> {
     pub fn new(
-        cozo: Option<&'a CozoStorage>,
         storage: &'a StorageManager,
         config: &'a DeadCodeConfig,
         repo_path: &'a Path,
         include_traits: bool,
     ) -> Self {
         Self {
-            cozo,
             storage,
             config,
             repo_path,
@@ -184,6 +182,7 @@ impl<'a> ConfidenceScorer<'a> {
             precomputed_git_activity: None,
             unbound_call_names: std::cell::RefCell::new(None),
             called_below_unknown: std::cell::RefCell::new(None),
+            loaded_reachable: std::cell::RefCell::new(None),
         }
     }
 
@@ -490,10 +489,53 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
+    fn reachability__one_name_in_two_files__only_the_called_one_is_live() {
+        let (storage, _cozo) = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        let symbol = |path: &str, name: &str, entrypoint: &str| -> (i64, i64) {
+            conn.execute(
+                "INSERT OR IGNORE INTO project_files (file_path, language, parse_status, last_indexed_at) VALUES (?1, 'Rust', 'OK', '2026-01-01')",
+                [path],
+            )
+            .unwrap();
+            let file: i64 = conn
+                .query_row(
+                    "SELECT id FROM project_files WHERE file_path = ?1",
+                    [path],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, last_indexed_at) VALUES (?1, ?2, ?2, 'Function', ?3, '2026-01-01')",
+                rusqlite::params![file, name, entrypoint],
+            )
+            .unwrap();
+            (conn.last_insert_rowid(), file)
+        };
+        let (main, a_file) = symbol("src/a.rs", "main", "ENTRYPOINT");
+        let (called, _) = symbol("src/a.rs", "load", "INTERNAL");
+        symbol("src/b.rs", "load", "INTERNAL");
+        conn.execute(
+            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, call_kind, resolution_status) VALUES (?1, ?2, ?3, ?2, 'DIRECT', 'RESOLVED')",
+            [main, a_file, called],
+        )
+        .unwrap();
+
+        let config = default_config();
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
+        let load = make_symbol("load", Some("load"), None);
+        for (path, expected) in [("src/a.rs", 0.0), ("src/b.rs", 1.0)] {
+            let score = scorer.reachability_score(&load, Path::new(path)).unwrap();
+            assert_eq!(score, Some(expected), "{path}");
+        }
+    }
+
+    #[test]
     fn test_entrypoint_skipped() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         let symbol = make_symbol("main", Some("crate::main"), Some("ENTRYPOINT"));
         let result = scorer
@@ -541,82 +583,7 @@ mod tests {
         ).unwrap();
 
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
-
-        let helper = make_symbol("helper", Some("crate::helper"), None);
-        let score = scorer
-            .reachability_score(&helper, Path::new("src/lib.rs"))
-            .unwrap();
-        assert_eq!(score, Some(0.0));
-
-        let unused = make_symbol("unused", Some("crate::unused"), None);
-        let score = scorer
-            .reachability_score(&unused, Path::new("src/lib.rs"))
-            .unwrap();
-        assert_eq!(score, Some(1.0));
-    }
-
-    #[test]
-    fn test_reachability_via_cozo() {
-        use crate::platform::urn::build_urn;
-        use crate::state::graph_kinds::NodeKind;
-
-        let (storage, cozo) = in_memory_storage_with_cozo();
-
-        let main_urn = build_urn(NodeKind::Symbol, "crate::main");
-        let helper_urn = build_urn(NodeKind::Symbol, "crate::helper");
-        let unused_urn = build_urn(NodeKind::Symbol, "crate::unused");
-
-        cozo.run_script(&format!(
-            "?[id, label, category, risk_score, metadata] <- [
-                ['{}', 'main', 'code', 0.0, {{}}],
-                ['{}', 'helper', 'code', 0.0, {{}}],
-                ['{}', 'unused', 'code', 0.0, {{}}]
-            ] :put node",
-            main_urn, helper_urn, unused_urn
-        ))
-        .unwrap();
-
-        cozo.run_script(&format!(
-            "?[source, target, relation, confidence, provenance_id] <- [
-                ['{}', '{}', 'calls', 1.0, 'tx1']
-            ] :put edge",
-            main_urn, helper_urn
-        ))
-        .unwrap();
-
-        let conn = storage.get_connection();
-        conn.execute(
-            "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at) VALUES ('src/main.rs', 'Rust', 'h1', 100, 'OK', '2026-01-01')",
-            [],
-        ).unwrap();
-        let main_file = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, last_indexed_at) VALUES (?1, 'crate::main', 'main', 'Function', 'ENTRYPOINT', '2026-01-01')",
-            [main_file],
-        ).unwrap();
-        let main_sym = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at) VALUES ('src/lib.rs', 'Rust', 'h2', 100, 'OK', '2026-01-01')",
-            [],
-        ).unwrap();
-        let lib_file = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, last_indexed_at) VALUES (?1, 'crate::helper', 'helper', 'Function', 'INTERNAL', '2026-01-01')",
-            [lib_file],
-        ).unwrap();
-        let helper_sym = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, last_indexed_at) VALUES (?1, 'crate::unused', 'unused', 'Function', 'INTERNAL', '2026-01-01')",
-            [lib_file],
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, call_kind, resolution_status) VALUES (?1, ?2, ?3, ?4, 'DIRECT', 'RESOLVED')",
-            [main_sym, main_file, helper_sym, lib_file],
-        ).unwrap();
-
-        let config = default_config();
-        let scorer = ConfidenceScorer::new(Some(&cozo), &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         let helper = make_symbol("helper", Some("crate::helper"), None);
         let score = scorer
@@ -635,7 +602,7 @@ mod tests {
     fn test_test_coverage_no_mapping() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         let symbol = make_symbol("foo", Some("crate::foo"), None);
         let score = scorer
@@ -673,7 +640,7 @@ mod tests {
         ).unwrap();
 
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         let symbol = make_symbol("foo", Some("crate::foo"), None);
         let score = scorer
@@ -686,7 +653,7 @@ mod tests {
     fn test_blend_expected_value() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         let confidence = scorer.blend(Some(1.0), 0.5, Some(0.0));
         assert!((confidence - 0.5).abs() < 1e-6);
@@ -703,7 +670,7 @@ mod tests {
             git_activity_weight: 0.0,
             test_coverage_weight: 0.0,
         };
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let confidence = scorer.blend(Some(1.0), 1.0, Some(1.0));
         assert_eq!(confidence, 0.0);
     }
@@ -712,7 +679,7 @@ mod tests {
     fn test_standard_trait_filtered_by_default() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         // The Rust extractor stores `impl Eq for MyType {}` as (name="Eq", kind=Type).
         let eq_symbol = Symbol {
@@ -755,7 +722,7 @@ mod tests {
             git_activity_weight: 0.0,
             test_coverage_weight: 0.0,
         };
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), true);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), true);
 
         let eq_symbol = Symbol {
             name: "Eq".to_string(),
@@ -842,7 +809,7 @@ mod tests {
     fn test_derived_struct_suppressed_by_default_threshold() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config(); // threshold 0.75
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         let user = make_symbol_with_kind(
             "User",
@@ -866,7 +833,7 @@ mod tests {
     fn test_plain_struct_without_derives_is_flagged() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         let plain = make_symbol_with_kind("Plain", SymbolKind::Struct, Vec::new());
         let result = scorer
@@ -887,7 +854,7 @@ mod tests {
     fn test_derived_struct_still_suppressed_with_include_traits() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), true);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), true);
 
         let user = make_symbol_with_kind(
             "User",
@@ -910,7 +877,7 @@ mod tests {
     fn test_struct_with_only_non_implicit_derive_is_flagged() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         let widget = make_symbol_with_kind(
             "Widget",
@@ -937,7 +904,7 @@ mod tests {
     fn test_db_reflection_derive_fromrow_suppressed_by_default() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config(); // threshold 0.75
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         let model = make_symbol_with_kind(
             "Account",
@@ -973,7 +940,7 @@ mod tests {
 
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config(); // threshold 0.75
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
 
         // Build a realistic metadata map exactly as the Rust AST extractor
         // would: sorted, comma-joined `derived_traits`.
@@ -1086,7 +1053,7 @@ mod tests {
 
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, root, false);
+        let scorer = ConfidenceScorer::new(&storage, &config, root, false);
 
         let index = scorer.precompute_git_activity().unwrap();
         assert!(index.repo_available);
@@ -1129,7 +1096,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, tmp.path(), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, tmp.path(), false);
 
         let index = scorer.precompute_git_activity().unwrap();
         assert!(!index.repo_available);
@@ -1155,7 +1122,7 @@ mod tests {
 
         let config = default_config();
         let tmp = tempfile::tempdir().unwrap();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, tmp.path(), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, tmp.path(), false);
 
         let explanation = scorer.explain_file(Path::new("src/lib.rs")).unwrap();
         assert_eq!(explanation.file, "src/lib.rs");
@@ -1199,7 +1166,7 @@ mod tests {
 
         let config = default_config();
         let tmp = tempfile::tempdir().unwrap();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, tmp.path(), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, tmp.path(), false);
 
         #[cfg(not(target_os = "windows"))]
         let inputs = vec!["./src/lib.rs", "src/lib.rs/"];
@@ -1243,7 +1210,7 @@ mod tests {
 
         let config = default_config();
         let tmp = tempfile::tempdir().unwrap();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, tmp.path(), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, tmp.path(), false);
 
         // `lib.rs` is weak: only the basename matches both candidates, so the
         // resolver must error instead of guessing.
@@ -1274,7 +1241,7 @@ mod tests {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
         let tmp = tempfile::tempdir().unwrap();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, tmp.path(), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, tmp.path(), false);
 
         let explanation = scorer.explain_file(Path::new("src/missing.rs")).unwrap();
         assert!(explanation.symbols.is_empty());
@@ -1299,7 +1266,7 @@ mod tests {
         .unwrap();
         let config = default_config();
         let tmp = tempfile::tempdir().unwrap();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, tmp.path(), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, tmp.path(), false);
         let explanation = scorer.explain_file(Path::new("src/empty.rs")).unwrap();
         assert!(explanation.symbols.is_empty());
         assert!(
@@ -1333,7 +1300,7 @@ mod tests {
 
         let config = default_config();
         let tmp = tempfile::tempdir().unwrap();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, tmp.path(), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, tmp.path(), false);
 
         let start = std::time::Instant::now();
         let explanation = scorer.explain_file(Path::new("src/lib.rs")).unwrap();
@@ -1380,7 +1347,7 @@ mod tests {
 
         let config = default_config();
         let tmp = tempfile::tempdir().unwrap();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, tmp.path(), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, tmp.path(), false);
         scorer.precompute_for_file(Path::new("src/a.rs")).unwrap();
 
         let symbol_ids = scorer.precomputed_symbol_ids.as_ref().unwrap();
@@ -1451,7 +1418,7 @@ mod tests {
         ).unwrap();
 
         let config = default_config();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         scorer.precompute_for_file(Path::new("src/lib.rs")).unwrap();
 
         let reachable = scorer.precomputed_reachable_symbols.as_ref().unwrap();
@@ -1499,7 +1466,7 @@ mod tests {
         ).unwrap();
 
         let config = default_config();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         scorer.precompute_for_file(Path::new("src/lib.rs")).unwrap();
 
         let tested = scorer.precomputed_tested_symbols.as_ref().unwrap();
@@ -1538,7 +1505,7 @@ mod tests {
 
         let config = default_config();
         let tmp = tempfile::tempdir().unwrap();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, tmp.path(), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, tmp.path(), false);
 
         let start = std::time::Instant::now();
         let explanation = scorer.explain_file(Path::new("src/lib.rs")).unwrap();
@@ -1558,7 +1525,7 @@ mod tests {
         let conn = storage.get_connection();
         seed_rs_edge_and_mapping(conn);
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let module = make_symbol_with_kind("calls", SymbolKind::Module, Vec::new());
         assert!(
             scorer
@@ -1574,7 +1541,7 @@ mod tests {
         let conn = storage.get_connection();
         seed_rs_edge_and_mapping(conn);
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let reexport = make_symbol_with_kind("calls", SymbolKind::Type, vec![("reexport", "true")]);
         assert!(
             scorer
@@ -1590,7 +1557,7 @@ mod tests {
         let conn = storage.get_connection();
         seed_rs_edge_and_mapping(conn);
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let main_fn = make_symbol("main", Some("main"), None);
         for path in [
             "mcp-server/bin/x.js",
@@ -1624,7 +1591,7 @@ mod tests {
         )
         .unwrap();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let isolated = make_symbol("isolated", Some("crate::isolated"), None);
         let finding = scorer
             .score_symbol(&isolated, Path::new("src/gen_1.rs"))
@@ -1642,7 +1609,7 @@ mod tests {
         let conn = storage.get_connection();
         seed_rs_edge_and_mapping(conn);
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let ghost = make_symbol("ghost", Some("crate::ghost"), None);
         let score = scorer
             .reachability_score(&ghost, Path::new("src/missing.rs"))
@@ -1702,7 +1669,7 @@ mod tests {
         )
         .unwrap();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let analyze =
             make_symbol_with_kind("analyze", SymbolKind::Function, vec![("impl_trait", "Foo")]);
         assert_eq!(
@@ -1776,7 +1743,7 @@ mod tests {
         )
         .unwrap();
         let config = default_config();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         scorer.precomputed_reachable_symbols = Some(HashSet::new());
         let analyze =
             make_symbol_with_kind("analyze", SymbolKind::Function, vec![("impl_trait", "Foo")]);
@@ -1851,7 +1818,7 @@ mod tests {
         }
         let config = default_config();
         for precompute in ["all", "file", "none"] {
-            let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+            let mut scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
             match precompute {
                 "all" => scorer.precompute().unwrap(),
                 "file" => scorer.precompute_for_file(Path::new("src/lib.rs")).unwrap(),
@@ -1954,7 +1921,7 @@ mod tests {
         }
         let config = default_config();
         for precompute in ["all", "none"] {
-            let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+            let mut scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
             if precompute == "all" {
                 scorer.precompute().unwrap();
             }
@@ -1998,7 +1965,7 @@ mod tests {
         )
         .unwrap();
         let config = default_config();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         scorer.precomputed_reachable_symbols = Some(HashSet::new());
         *scorer.entrypoints_present.borrow_mut() = Some(true);
         *scorer.extension_has_edges.borrow_mut() = Some(["rs".to_string()].into_iter().collect());
@@ -2048,7 +2015,7 @@ mod tests {
         )
         .unwrap();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let mut method = make_symbol_with_kind("analyze", SymbolKind::Function, Vec::new());
         method.qualified_name = Some("Bar.analyze".to_string());
         let mut free = make_symbol_with_kind("analyze", SymbolKind::Function, Vec::new());
@@ -2104,7 +2071,7 @@ mod tests {
                 [callee],
             )
             .unwrap();
-            let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+            let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
             assert_eq!(
                 scorer
                     .reachability_score(&method, Path::new("src/lib.rs"))
@@ -2132,7 +2099,7 @@ mod tests {
         )
         .unwrap();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let js_fn = make_symbol("cacheRoot", Some("cacheRoot"), None);
         assert_eq!(
             scorer
@@ -2211,7 +2178,7 @@ mod tests {
         let config = default_config();
         let ensure = make_symbol("ensureBinary", Some("ensureBinary"), None);
         let dead_fn = make_symbol("dead_fn", Some("crate::dead_fn"), None);
-        let default_scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let default_scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         assert_eq!(
             default_scorer
                 .reachability_score(&ensure, Path::new("mcp-server/lib/install.js"))
@@ -2284,7 +2251,7 @@ mod tests {
         .unwrap();
 
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false)
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false)
             .with_path_include(false, true);
         let ensure = make_symbol("ensureBinary", Some("ensureBinary"), None);
         assert_eq!(
@@ -2345,7 +2312,7 @@ mod tests {
         .unwrap();
 
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let lonely = make_symbol("lonely", Some("lonely"), None);
         assert_eq!(
             scorer
@@ -2405,7 +2372,7 @@ mod tests {
         .unwrap();
 
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let still = make_symbol("stillHere", Some("stillHere"), None);
         assert_eq!(
             scorer
@@ -2437,7 +2404,7 @@ mod tests {
         )
         .ok();
         let config = default_config();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let symbol = make_symbol("foo", Some("crate::foo"), None);
         let score = scorer
             .test_coverage_score(&symbol, Path::new("src/lib.rs"))
@@ -2477,8 +2444,8 @@ mod tests {
         let conn = storage.get_connection();
         seed_isolated_fn(conn, "tests/foo.rs", "test_only");
         let config = default_config();
-        let default = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
-        let included = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false)
+        let default = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
+        let included = ConfidenceScorer::new(&storage, &config, Path::new("."), false)
             .with_path_include(true, false);
         let symbol = make_symbol("test_only", Some("test_only"), None);
         assert!(
@@ -2493,7 +2460,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let mut explainer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let mut explainer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let explanation = explainer.explain_file(Path::new("tests/foo.rs")).unwrap();
         assert!(
             explanation
@@ -2556,7 +2523,7 @@ mod tests {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();
         let repo = tempfile::tempdir().unwrap();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         for path in [
             "src/index/test_mapping.rs",
             "src/contest.rs",
@@ -2586,21 +2553,21 @@ mod tests {
         insert_project_symbol(conn, file_id, "helper_fn", "Function", None, None, None);
         let config = default_config();
         let repo = tempfile::tempdir().unwrap();
-        let default = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let default = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         let path = Path::new("src/commands/hook_repair/tests.rs");
         let omitted = default.score_file(path).unwrap();
         assert!(finding_named(&omitted, "helper_fn").is_none());
         assert_eq!(default.omitted_test_path_count(), 1);
 
         for (include_tests, include_vendor) in [(true, false), (true, true)] {
-            let included = ConfidenceScorer::new(None, &storage, &config, repo.path(), false)
+            let included = ConfidenceScorer::new(&storage, &config, repo.path(), false)
                 .with_path_include(include_tests, include_vendor);
             let findings = included.score_file(path).unwrap();
             let helper = finding_named(&findings, "helper_fn").expect("helper_fn");
             assert!(!has_no_test_coverage(helper));
         }
 
-        let mut explainer = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let mut explainer = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         let explanation = explainer.explain_file(path).unwrap();
         let explained = explanation
             .symbols
@@ -2715,7 +2682,7 @@ mod tests {
         let config = default_config();
         let repo = tempfile::tempdir().unwrap();
         let path = Path::new("src/widget.rs");
-        let default = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let default = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         let file_findings = default.score_file(path).unwrap();
         for name in [
             "widget_prod",
@@ -2753,7 +2720,7 @@ mod tests {
         assert!(finding_named(&scanned, "helper_method").is_none());
         assert_eq!(default.omitted_test_path_count(), 0);
 
-        let included = ConfidenceScorer::new(None, &storage, &config, repo.path(), false)
+        let included = ConfidenceScorer::new(&storage, &config, repo.path(), false)
             .with_path_include(true, false);
         let restored = included.score_file(path).unwrap();
         for name in ["helper", "helper_method"] {
@@ -2761,7 +2728,7 @@ mod tests {
             assert!(!has_no_test_coverage(finding));
         }
 
-        let mut explainer = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let mut explainer = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         let explanation = explainer.explain_file(path).unwrap();
         let explained_helper = explanation
             .symbols
@@ -2811,7 +2778,7 @@ mod tests {
         }
         let config = default_config();
         let repo = tempfile::tempdir().unwrap();
-        let scorer = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let scorer = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         let mut found: Vec<(String, String)> = scorer
             .scan_repo(3)
             .unwrap()
@@ -2887,7 +2854,7 @@ mod tests {
         .unwrap();
         let config = default_config();
         let repo = tempfile::tempdir().unwrap();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let mut scorer = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         if precompute {
             scorer.precompute().unwrap();
         }
@@ -2981,7 +2948,7 @@ mod tests {
         let config = default_config();
         let repo = tempfile::tempdir().unwrap();
         let path = Path::new("src/stale_feature.rs");
-        let default = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let default = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         let file_findings = default.score_file(path).unwrap();
         let helper = finding_named(&file_findings, "helper").expect("helper finding");
         assert!(has_no_test_coverage(helper));
@@ -3013,7 +2980,7 @@ mod tests {
         let config = default_config();
         let repo = tempfile::tempdir().unwrap();
         let path = Path::new("src/stacked_fn.rs");
-        let default = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let default = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         let file_findings = default.score_file(path).unwrap();
         assert!(finding_named(&file_findings, "helper").is_none());
         assert!(finding_named(&file_findings, "public_helper").is_none());
@@ -3021,7 +2988,7 @@ mod tests {
         assert!(finding_named(&scanned, "helper").is_none());
         assert!(finding_named(&scanned, "public_helper").is_none());
 
-        let included = ConfidenceScorer::new(None, &storage, &config, repo.path(), false)
+        let included = ConfidenceScorer::new(&storage, &config, repo.path(), false)
             .with_path_include(true, false);
         let restored = included.score_file(path).unwrap();
         let helper = finding_named(&restored, "helper").expect("restored helper");
@@ -3030,7 +2997,7 @@ mod tests {
         let included_scan = included.scan_repo(50).unwrap();
         assert!(finding_named(&included_scan, "public_helper").is_none());
 
-        let mut explainer = ConfidenceScorer::new(None, &storage, &config, repo.path(), false);
+        let mut explainer = ConfidenceScorer::new(&storage, &config, repo.path(), false);
         let explanation = explainer.explain_file(path).unwrap();
         let explained_helper = explanation
             .symbols
@@ -3084,7 +3051,7 @@ mod tests {
         .unwrap();
 
         let config = default_config();
-        let mut scorer = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false)
+        let mut scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false)
             .with_path_include(true, false);
         let mut days = HashMap::new();
         days.insert(PathBuf::from("tests/covered.rs"), 45u32);
@@ -3129,7 +3096,7 @@ mod tests {
         let uncovered = scorer.score_file(Path::new("tests/uncovered.rs")).unwrap();
         assert!(finding_named(&uncovered, "uncovered_fn").is_none());
 
-        let omitted = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
+        let omitted = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         assert!(
             omitted
                 .score_file(Path::new("tests/covered.rs"))
@@ -3151,8 +3118,8 @@ mod tests {
         let conn = storage.get_connection();
         seed_isolated_fn(conn, "vendor/x.rs", "vendored");
         let config = default_config();
-        let default = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false);
-        let included = ConfidenceScorer::new(None, &storage, &config, Path::new("."), false)
+        let default = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
+        let included = ConfidenceScorer::new(&storage, &config, Path::new("."), false)
             .with_path_include(false, true);
         let symbol = make_symbol("vendored", Some("vendored"), None);
         assert!(
