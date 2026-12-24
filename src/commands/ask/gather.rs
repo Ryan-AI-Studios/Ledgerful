@@ -7,9 +7,7 @@ use crate::commands::ask::mix::{
     CandidateOrigin, RankedListItem, SymbolRow, content_words, extract_identifier_candidates,
     is_definition_shaped, is_kg_source, rewrite_identifiers, rrf_merge, split_ranked_source,
 };
-use crate::commands::ask::{
-    Backend, fetch_kg_bm25, fetch_kg_neighborhood, gather_semantic_chunks, should_prune_impact,
-};
+use crate::commands::ask::{Backend, fetch_kg_bm25, gather_semantic_chunks, should_prune_impact};
 use crate::config::model::Config;
 use crate::config::model::Provider;
 use crate::impact::packet::ImpactPacket;
@@ -68,6 +66,7 @@ pub(crate) struct EvidenceCounts {
 /// Closed token for a printed `kg=0`. A positive `kg` omits the note.
 fn kg_note_for_empty_count(
     kg: usize,
+    failed: bool,
     chunk_count: usize,
     is_global: bool,
     no_kg_fallback: bool,
@@ -76,7 +75,9 @@ fn kg_note_for_empty_count(
     if kg > 0 {
         return None;
     }
-    Some(if chunk_count > 0 {
+    Some(if failed {
+        "failed"
+    } else if chunk_count > 0 {
         "not-gathered"
     } else if !is_global {
         "no-global-fallback"
@@ -570,11 +571,14 @@ pub(crate) fn gather_semantic_and_kg_with(
             plan.include_kg_neighborhood,
         ),
     };
+    let mut graph_failed = false;
     let (semantic_chunks, semantic_gather_kind) = match semantic_result {
         SemanticGather::Chunks {
             chunks,
             read_failed,
+            kg_failed,
         } => {
+            graph_failed = kg_failed;
             evidence.read_failed = read_failed;
             (chunks, SemanticGatherKind::Succeeded)
         }
@@ -677,42 +681,32 @@ pub(crate) fn gather_semantic_and_kg_with(
             && relevant_chunks.is_empty()
             && !no_kg_fallback
             && let Some(cozo) = storage.cozo()
-            && let Some(kg_bm25_context) = fetch_kg_bm25(cozo, &gathered.query_string, limit)
         {
-            let note = match semantic_gather_kind {
-                SemanticGatherKind::Failed => {
-                    "Note: semantic search failed — using KG text search for context"
+            match fetch_kg_bm25(cozo, &gathered.query_string, limit) {
+                Ok(Some(content)) => {
+                    let note = match semantic_gather_kind {
+                        SemanticGatherKind::Failed => {
+                            "Note: semantic search failed — using KG text search for context"
+                        }
+                        SemanticGatherKind::Skipped => {
+                            "Note: semantic search did not run — using KG text search for context"
+                        }
+                        SemanticGatherKind::Succeeded => {
+                            "Note: semantic index empty — using KG text search for context"
+                        }
+                    };
+                    eprintln!("{}", note.if_supports_color(Stream::Stderr, |s| s.yellow()));
+                    relevant_chunks.push(pruner::RankedChunk {
+                        source: "Knowledge Graph (BM25)".to_string(),
+                        content,
+                        score: 1.0,
+                    });
                 }
-                SemanticGatherKind::Skipped => {
-                    "Note: semantic search did not run — using KG text search for context"
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("Knowledge graph word lookup failed: {e}");
+                    graph_failed = true;
                 }
-                SemanticGatherKind::Succeeded => {
-                    "Note: semantic index empty — using KG text search for context"
-                }
-            };
-            eprintln!("{}", note.if_supports_color(Stream::Stderr, |s| s.yellow()));
-            relevant_chunks.push(pruner::RankedChunk {
-                source: "Knowledge Graph (BM25)".to_string(),
-                content: kg_bm25_context,
-                score: 1.0,
-            });
-        }
-
-        if plan.include_kg_neighborhood
-            && gathered.is_global
-            && !relevant_chunks.is_empty()
-            && let Some(cozo) = storage.cozo()
-        {
-            let syms = relevant_chunks.iter().filter_map(|c| {
-                let path = std::path::Path::new(&c.source);
-                path.file_stem()?.to_str()
-            });
-            if let Some(kg_ctx) = fetch_kg_neighborhood(cozo, syms) {
-                relevant_chunks.push(pruner::RankedChunk {
-                    source: "Knowledge Graph".to_string(),
-                    content: kg_ctx,
-                    score: 0.0,
-                });
             }
         }
     }
@@ -727,6 +721,7 @@ pub(crate) fn gather_semantic_and_kg_with(
         .count();
     evidence.kg_note = kg_note_for_empty_count(
         evidence.kg,
+        graph_failed,
         relevant_chunks.len(),
         gathered.is_global,
         no_kg_fallback,
@@ -1407,6 +1402,7 @@ mod tests {
                         score: 0.9,
                     }],
                     read_failed: 0,
+                    kg_failed: false,
                 }),
                 symbol_rows_override: None,
             },
@@ -1441,6 +1437,7 @@ mod tests {
     #[case("fallback-off")]
     #[case("unavailable")]
     #[case("no-match")]
+    #[case("failed")]
     fn format_lines_kg_zero_prints_kg_note_after_kg(#[case] note: &'static str) {
         let counts = EvidenceCounts {
             semantic: 9,
@@ -1495,6 +1492,7 @@ mod tests {
             semantic_override: Some(SemanticGather::Chunks {
                 chunks,
                 read_failed: 0,
+                kg_failed: false,
             }),
             symbol_rows_override: None,
         }
@@ -1516,9 +1514,6 @@ mod tests {
         }
     }
 
-    /// `fetch_kg_bm25` returns `None` for a script error, zero rows, and a
-    /// formatted context of 40 characters or fewer. Gather maps each of those
-    /// to `no-match`. There is no separate `error` token.
     fn gather_kg_note(
         is_global: bool,
         no_kg_fallback: bool,
@@ -1534,6 +1529,19 @@ mod tests {
         chunks: Vec<RankedChunk>,
         clear_cozo: bool,
     ) -> (EvidenceCounts, Vec<RankedChunk>) {
+        gather_with_store(is_global, no_kg_fallback, chunks, |storage| {
+            if clear_cozo {
+                storage.set_cozo(None);
+            }
+        })
+    }
+
+    fn gather_with_store(
+        is_global: bool,
+        no_kg_fallback: bool,
+        chunks: Vec<RankedChunk>,
+        prepare: impl FnOnce(&mut StorageManager),
+    ) -> (EvidenceCounts, Vec<RankedChunk>) {
         let dir = tempdir().expect("tempdir");
         init_repo_with_commit(dir.path());
         let root = camino::Utf8Path::from_path(dir.path()).expect("utf8");
@@ -1542,9 +1550,7 @@ mod tests {
         let mut storage =
             StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path())
                 .expect("storage");
-        if clear_cozo {
-            storage.set_cozo(None);
-        }
+        prepare(&mut storage);
         let mut gathered = GatherResult {
             latest_packet: ImpactPacket::default(),
             is_global,
@@ -1682,7 +1688,7 @@ mod tests {
     }
 
     #[test]
-    fn append_kg_chunk_site_follows_bm25_and_neighborhood_fallbacks() {
+    fn append_kg_chunk_site_follows_bm25_fallback() {
         let src = include_str!("gather.rs");
         let fn_at = src
             .find("fn gather_semantic_and_kg_with")
@@ -1693,13 +1699,6 @@ mod tests {
         let append_at = body.find("append_kg_chunks_once(").expect("append call");
         assert_eq!(body.matches("append_kg_chunks_once(").count(), 1);
         assert!(append_at > body.find("fetch_kg_bm25(").expect("BM25 fallback"));
-        assert!(
-            append_at
-                > body
-                    .find("fetch_kg_neighborhood(")
-                    .expect("neighborhood fallback"),
-            "supplied KG chunks must not suppress the existing fallback chain"
-        );
     }
 
     #[test]
@@ -1759,30 +1758,43 @@ mod tests {
         assert_eq!(
             evidence.kg_note,
             Some("no-match"),
-            "script error, zero rows, and a BM25 context of 40 characters or fewer are all None"
+            "a lookup that ran and found nothing is not a failure"
         );
     }
 
     #[test]
-    fn fallback_neighborhood_site_is_gated_on_include_kg() {
-        let src = include_str!("gather.rs");
-        let fn_at = src
-            .find("fn gather_semantic_and_kg_with")
-            .expect("gather_semantic_and_kg_with");
-        let body = &src[fn_at..];
-        let call_at = body
-            .find("fetch_kg_neighborhood")
-            .expect("pruner-fallback neighborhood call");
-        let window_start = call_at.saturating_sub(400);
-        let window = &body[window_start..call_at];
-        assert!(
-            window.contains("include_kg_neighborhood"),
-            "fetch_kg_neighborhood must sit behind include_kg_neighborhood; window={window}"
-        );
-        assert!(
-            !window.contains("if gathered.is_global\n            && !relevant_chunks.is_empty()"),
-            "must not attach fallback neighborhood on mere is_global"
-        );
+    #[allow(non_snake_case)]
+    fn gather__word_lookup_match__counted_once_in_kg() {
+        let (evidence, chunks) = gather_with_store(true, false, Vec::new(), |storage| {
+            storage
+                .cozo()
+                .expect("cozo")
+                .run_script(
+                    "?[id, label, category, risk_score, metadata] <- \
+                     [['n1', 'WidgetStore', 'symbol', 0.0, {}]] \
+                     :put node {id => label, category, risk_score, metadata}",
+                )
+                .expect("node");
+        });
+        assert_eq!(evidence.kg, 1);
+        assert_eq!(evidence.kg_note, None);
+        assert_eq!(chunks.iter().filter(|c| is_kg_source(&c.source)).count(), 1);
+        assert!(chunks[0].content.contains("WidgetStore"));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn gather__word_lookup_fails__kg_note_failed() {
+        let (evidence, chunks) = gather_with_store(true, false, Vec::new(), |storage| {
+            // A store without the graph relations: the query cannot run.
+            let bare =
+                crate::state::storage_cozo::CozoStorage::new_in_memory_bare().expect("bare store");
+            storage.set_cozo(Some(bare));
+        });
+        assert!(chunks.is_empty());
+        assert_eq!(evidence.kg, 0);
+        assert_eq!(evidence.kg_note, Some("failed"));
+        assert!(format_evidence_line(&evidence).contains("kg=0 kgNote=failed"));
     }
 
     #[test]
@@ -1874,6 +1886,7 @@ mod tests {
                         },
                     ],
                     read_failed: 0,
+                    kg_failed: false,
                 }),
                 symbol_rows_override: Some(vec![
                     SymbolRow {
