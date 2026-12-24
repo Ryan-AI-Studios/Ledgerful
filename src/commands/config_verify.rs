@@ -1,6 +1,6 @@
 use crate::commands::ask::{self, Backend};
 use crate::config::machine::{MachineModels, ModelUse};
-use crate::config::model::Config;
+use crate::config::model::{Config, Provider};
 use comfy_table::Table;
 use serde::Serialize;
 
@@ -506,6 +506,58 @@ fn machine_rows(
             }
             if let Some(name) = &side.model {
                 rows.push(row("answers.model", name.clone(), &[]));
+            }
+        }
+        if let Some(backup) = &side.backup {
+            rows.push(row(
+                "answers.backup.use",
+                backup.mode.as_str().to_string(),
+                &[],
+            ));
+            if backup.mode == ModelUse::Local {
+                if let Some(url) = &model.generation_url {
+                    rows.push(row(
+                        "answers.backup.url",
+                        url.clone(),
+                        &[
+                            "LEDGERFUL_LOCAL_GENERATION_URL",
+                            "LEDGERFUL_LOCAL_MODEL_URL",
+                        ],
+                    ));
+                }
+                if !model.generation_model.is_empty() {
+                    rows.push(row(
+                        "answers.backup.model",
+                        model.generation_model.clone(),
+                        &["LEDGERFUL_GENERATION_MODEL"],
+                    ));
+                }
+            }
+            if let Some(provider) = &backup.provider {
+                rows.push(row("answers.backup.provider", provider.clone(), &[]));
+            }
+            if backup.mode == ModelUse::Cloud
+                && let Some(name) = &backup.model
+            {
+                rows.push(row("answers.backup.model", name.clone(), &[]));
+            }
+            // Both parts are checked, so that a missing key shows before it matters.
+            for (label, provider) in [
+                ("answers.key", &side.provider),
+                ("answers.backup.key", &backup.provider),
+            ] {
+                if let Some(provider) = provider
+                    .as_deref()
+                    .and_then(|name| Provider::from_str_fail_fast(name, label).ok())
+                {
+                    let status = if crate::local_model::client::cloud_key_missing(provider, config)
+                    {
+                        "missing: this model cannot answer"
+                    } else {
+                        "present"
+                    };
+                    rows.push(row(label, status.to_string(), &[]));
+                }
             }
         }
     }

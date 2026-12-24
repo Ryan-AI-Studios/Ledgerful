@@ -79,6 +79,24 @@ fn explicit_cloud_backend(
     Some(crate::local_model::egress::allow_explicit_cloud(provider))
 }
 
+/// With a backup on this machine, `--backend` still means one model: the
+/// named local model may be either part, and nothing else is asked. A usable
+/// cloud name is handled by [`explicit_cloud_backend`].
+fn one_backend_only(
+    backend: Option<Backend>,
+) -> Option<crate::local_model::egress::AnswersOverride> {
+    use crate::local_model::egress;
+    let backend = backend?;
+    let backup = egress::machine_backup()?;
+    let default = egress::machine_answers()?;
+    let only = if backend == Backend::Local && backup == AnswersMode::Local {
+        backup
+    } else {
+        default
+    };
+    Some(egress::override_answers(only))
+}
+
 /// `ask` on a machine with answers off: the retrieved context, no model call.
 fn machine_off_decision(relevant_chunks: &[crate::local_model::pruner::RankedChunk]) -> Result<()> {
     if relevant_chunks.is_empty() {
@@ -116,6 +134,7 @@ pub fn execute_ask(opts: ExecuteAskOpts) -> Result<()> {
     let layout = get_layout()?;
     let config = load_ledger_config(&layout)?;
     let _explicit_cloud = explicit_cloud_backend(backend, &config);
+    let _one_backend = one_backend_only(backend);
 
     layout.ensure_state_dir()?;
     let storage = StorageManager::init_with_layout(&layout)?;
@@ -269,6 +288,7 @@ pub fn execute_ask(opts: ExecuteAskOpts) -> Result<()> {
             resolved_backend,
             timeout_kind,
             effective_timeout,
+            cli_timeout: timeout_secs,
             complete_override,
             gemini_timeout,
             base_system_prompt: &base_system_prompt,
@@ -529,7 +549,8 @@ fn validate_backend_configured(
                 crate::config::model::credentials::gemini_api_key(config.gemini.api_key.as_deref())
                     .is_some();
 
-            if !has_gemini_key {
+            // With a backup, a missing key is a reason to ask it.
+            if !has_gemini_key && crate::local_model::egress::machine_backup().is_none() {
                 return Err(miette::miette!(
                     "Gemini backend selected but GEMINI_API_KEY is not configured. Use --backend local or set the API key."
                 ));

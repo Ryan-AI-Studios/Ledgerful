@@ -707,6 +707,10 @@ impl Commands {
                     model,
                     provider,
                     dimensions,
+                    backup,
+                    backup_url,
+                    backup_model,
+                    backup_provider,
                     json,
                 } => {
                     for (present, name) in [
@@ -716,6 +720,10 @@ impl Commands {
                         (model.is_some(), "model"),
                         (provider.is_some(), "provider"),
                         (dimensions.is_some(), "dimensions"),
+                        (backup.is_some(), "backup"),
+                        (backup_url.is_some(), "backup_url"),
+                        (backup_model.is_some(), "backup_model"),
+                        (backup_provider.is_some(), "backup_provider"),
                         (*json, "json"),
                     ] {
                         if present {

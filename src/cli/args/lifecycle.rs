@@ -193,6 +193,9 @@ Examples:
   ledgerful config models --answers off --embeddings off
   ledgerful config models --answers local --url http://127.0.0.1:9000 --model my-model
   ledgerful config models --answers cloud --provider openrouter
+  ledgerful config models --backup cloud --backup-provider openrouter
+  ledgerful config models --answers cloud --provider openrouter --backup local --backup-url http://127.0.0.1:9000
+  ledgerful config models --backup none
 ")]
     Models {
         /// How `ask` is answered
@@ -213,6 +216,18 @@ Examples:
         /// Vector size of local embeddings
         #[arg(long)]
         dimensions: Option<usize>,
+        /// Model asked when the answers default does not answer
+        #[arg(long, value_enum)]
+        backup: Option<crate::commands::config::BackupUse>,
+        /// Server address of a local backup
+        #[arg(long)]
+        backup_url: Option<String>,
+        /// Model name of the backup
+        #[arg(long)]
+        backup_model: Option<String>,
+        /// Provider of a cloud backup
+        #[arg(long, value_parser = ["gemini", "openrouter", "ollama_cloud"])]
+        backup_provider: Option<String>,
         /// Output as JSON
         #[arg(long)]
         json: bool,
