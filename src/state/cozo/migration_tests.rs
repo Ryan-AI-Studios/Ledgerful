@@ -8,7 +8,7 @@
 //! semantics of `fs4`.
 
 use super::migration_hooks::{self, Point};
-use super::queries::{CREATE_EDGE_TABLE, CREATE_FTS_INDEX, CREATE_NODE_TABLE};
+use super::queries::{CREATE_EDGE_TABLE, CREATE_NODE_TABLE};
 use crate::platform::urn::build_urn;
 use crate::state::graph_kinds::NodeKind;
 use crate::state::storage_cozo::CozoStorage;
@@ -26,6 +26,8 @@ const HANG: Duration = Duration::from_secs(60);
 const BOUNDARY: &str = "urn:ledgerful:\u{10FFFF}x";
 const PROBE_DEFAULT_NODES: usize = 2000;
 
+/// The index that older releases created; existing stores still have it.
+const OLDER_FTS_INDEX: &str = "::fts create node:fts_idx {extractor: label, tokenizer: Simple}";
 const PUT_NODES: &str = "?[id, label, category, risk_score, metadata] <- $batch :put node";
 const PUT_EDGES: &str =
     "?[source, target, relation, confidence, provenance_id] <- $batch :put edge";
@@ -2003,7 +2005,7 @@ fn settle(tx: cozo::MultiTransaction) {
 
 fn prb_engine(engine: &str, path: &Path) {
     let db = DbInstance::new(engine, path, "").expect("prb: open");
-    for script in [CREATE_NODE_TABLE, CREATE_EDGE_TABLE, CREATE_FTS_INDEX] {
+    for script in [CREATE_NODE_TABLE, CREATE_EDGE_TABLE, OLDER_FTS_INDEX] {
         db.run_script(script, BTreeMap::new(), ScriptMutability::Mutable)
             .expect("prb: schema");
     }
