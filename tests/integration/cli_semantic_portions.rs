@@ -373,6 +373,13 @@ fn a_killed_run_keeps_what_it_saved_on_the_way__slow() {
         served.allow = Some(7 * PORTION_REQUESTS);
         served.hang = true;
     }
+    // A save is one transaction: the store has grown and its journal is gone.
+    let store = store_path(root);
+    let size = || fs::metadata(&store).expect("store").len();
+    let size_before = size();
+    let journal = store.with_extension("cozo-journal");
+    let saved = || size() > size_before + 256 * 1024 && !journal.exists();
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
         .args(["index", "--semantic", ONE_BY_ONE])
         .current_dir(root)
@@ -382,11 +389,11 @@ fn a_killed_run_keeps_what_it_saved_on_the_way__slow() {
         .spawn()
         .expect("spawn");
     let started = Instant::now();
-    while server.served.lock().expect("lock").hanging == 0 {
+    while server.served.lock().expect("lock").hanging == 0 || !saved() {
         let ended = child.try_wait().expect("child state");
         if ended.is_some() || started.elapsed() > Duration::from_secs(90) {
             let _ = child.kill();
-            panic!("the run did not reach the eighth portion: {ended:?}");
+            panic!("no save, or no eighth portion: {ended:?}, {} bytes", size());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
