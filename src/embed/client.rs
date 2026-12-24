@@ -196,19 +196,36 @@ pub(crate) fn embed_inputs(
 /// connections (0761). Every request is still authorized on its own.
 #[derive(Default)]
 pub(crate) struct EmbedConnection {
-    /// Origin and agent, from a passed probe until a request fails.
-    kept: Mutex<Option<(String, ureq::Agent)>>,
+    /// The agent of the next request, from a passed probe until a request fails.
+    kept: Mutex<Option<KeptAgent>>,
+}
+
+#[derive(Clone)]
+struct KeptAgent {
+    /// Tells it from the agents before and after it.
+    id: uuid::Uuid,
+    origin: String,
+    agent: ureq::Agent,
 }
 
 impl EmbedConnection {
-    fn slot(&self) -> MutexGuard<'_, Option<(String, ureq::Agent)>> {
+    fn slot(&self) -> MutexGuard<'_, Option<KeptAgent>> {
         self.kept
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn forget(&self) {
+    fn forget_all(&self) {
         *self.slot() = None;
+    }
+
+    /// Forget the agent of a failed request, but not one that another thread
+    /// has put in its place since.
+    fn forget(&self, failed: uuid::Uuid) {
+        let mut slot = self.slot();
+        if slot.as_ref().is_some_and(|kept| kept.id == failed) {
+            *slot = None;
+        }
     }
 
     /// The agent for `target` and whether the server was probed just now, or
@@ -218,22 +235,32 @@ impl EmbedConnection {
         target: &egress::AuthorizedTarget,
         timeouts: ModelTimeouts,
         new: bool,
-    ) -> Option<(ureq::Agent, bool)> {
+    ) -> Option<(KeptAgent, bool)> {
         let mut slot = self.slot();
-        if !new
-            && let Some((origin, agent)) = slot.as_ref()
-            && origin == target.origin()
+        if slot
+            .as_ref()
+            .is_some_and(|kept| kept.origin != target.origin())
         {
-            return Some((agent.clone(), false));
+            *slot = None;
         }
-        *slot = None;
+        if !new && let Some(kept) = slot.as_ref() {
+            return Some((kept.clone(), false));
+        }
         // CR3: Fast network probe to prevent 20s TCP hangs when model server is down.
         if !target.probe(Duration::from_millis(500)) {
+            *slot = None;
             return None;
         }
-        let agent = target.kept_agent(timeouts);
-        *slot = Some((target.origin().to_string(), agent.clone()));
-        Some((agent, true))
+        let made = KeptAgent {
+            id: uuid::Uuid::new_v4(),
+            origin: target.origin().to_string(),
+            agent: target.kept_agent(timeouts),
+        };
+        // An agent of another thread keeps its place and its connections.
+        if slot.is_none() {
+            *slot = Some(made.clone());
+        }
+        Some((made, true))
     }
 }
 
@@ -303,18 +330,19 @@ fn embed_batch_over(
 
     // Set for the one repeat after a kept connection turned out to be closed.
     let mut resent = false;
-    let response = loop {
+    let (response, used) = loop {
         let target =
             egress::authorize(&ModelTarget::model(base_url, EMBED_LABEL)).map_err(|refusal| {
-                connection.forget();
+                connection.forget_all();
                 refusal.reason().to_string()
             })?;
-        let (agent, probed) = connection
+        let (kept, probed) = connection
             .agent(&target, timeouts, resent)
             .ok_or_else(unreachable)?;
 
         let dials = egress::dials_on_this_thread();
-        let sent = agent
+        let sent = kept
+            .agent
             .post(&url)
             // ureq drops the socket timeouts of a connection it keeps; only a
             // request deadline puts one back.
@@ -322,10 +350,10 @@ fn embed_batch_over(
             .set("Content-Type", "application/json")
             .send_json_quiet(&body);
         if sent.is_err() {
-            connection.forget();
+            connection.forget(kept.id);
         }
         match sent {
-            Ok(response) => break response,
+            Ok(response) => break (response, kept.id),
             Err(ureq::Error::Status(code, response)) => {
                 let msg = response.into_string().unwrap_or_default();
                 return Err(if code == 400 && msg.contains("pooling type none") {
@@ -361,13 +389,14 @@ fn embed_batch_over(
     };
 
     // 0614 P6: model POSTs follow no redirect.
-    egress::refuse_redirect(EMBED_LABEL, response.status()).inspect_err(|_| connection.forget())?;
+    egress::refuse_redirect(EMBED_LABEL, response.status())
+        .inspect_err(|_| connection.forget(used))?;
     // Reads the body to its end, which hands the connection back to the agent.
     response
         .into_json::<serde_json::Value>()
         .map_err(|e| format!("Failed to parse embedding response: {e}"))
         .and_then(|value| decode_embeddings(&value, texts.len()))
-        .inspect_err(|_| connection.forget())
+        .inspect_err(|_| connection.forget(used))
 }
 
 fn decode_embeddings(value: &serde_json::Value, inputs: usize) -> Result<Vec<Vec<f32>>, String> {
@@ -1165,6 +1194,48 @@ mod kept_connection_tests {
         }
         assert_eq!(server.requests(), 3);
         assert_eq!(server.used(), 2);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn requests_at_a_time_survive_a_server_that_closes_kept_connections() {
+        let server = Server::start(Answer::CloseOnSecond);
+        let connection = EmbedConnection::default();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..10 {
+                        assert_eq!(send(&connection, &server.url), Ok(vec![vec![1.0, 2.0]]));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_failed_request_forgets_only_its_own_agent() {
+        let server = Server::start(Answer::Every);
+        let target = egress::authorize(&ModelTarget::model(&server.url, EMBED_LABEL))
+            .map_err(|refusal| refusal.reason().to_string())
+            .unwrap();
+        let connection = EmbedConnection::default();
+        let agent = |new| {
+            let timeouts = ModelTimeouts {
+                connect: None,
+                read: None,
+                write: None,
+            };
+            connection.agent(&target, timeouts, new).unwrap().0.id
+        };
+        let first = agent(false);
+        // The repeat of another thread gets its own and leaves this one.
+        let repeat = agent(true);
+        assert_ne!(repeat, first);
+        connection.forget(repeat);
+        assert_eq!(agent(false), first);
+        connection.forget(first);
+        assert_ne!(agent(false), first);
     }
 
     #[test]
