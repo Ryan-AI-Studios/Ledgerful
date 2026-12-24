@@ -12,9 +12,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_ledgerful");
 const UI: &str = "src/ui/a.rs";
 const CORE: &str = "src/core/b.rs";
 const EXTRA: &str = "src/core/d.rs";
-const CALLER: &str = "pub fn caller() { helper(); }\n";
+const CALLER: &str = "use crate::core::b::helper; pub fn caller() { helper(); }\n";
 const HELPER: &str = "pub fn helper() {}\n";
-const REVERSE: &str = "pub fn helper() { caller(); }\n";
+const REVERSE: &str = "use crate::ui::a::caller; pub fn helper() { caller(); }\n";
 const CONFIG: &str = r#"schema_version = 1
 
 [[components]]
@@ -1074,7 +1074,10 @@ fn architecture_check_new_forbidden_call_is_regression_present__slow() {
     }
     let fixture = Fixture::cyclic();
     fixture.baseline();
-    fixture.write(EXTRA, "pub fn additional() { caller(); }\n");
+    fixture.write(
+        EXTRA,
+        "use crate::ui::a::caller; pub fn additional() { caller(); }\n",
+    );
     fixture.commit("one more forbidden path pair");
     fixture.full_index();
     fixture.assert_edges(&[
