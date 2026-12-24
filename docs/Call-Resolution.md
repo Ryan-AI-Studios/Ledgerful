@@ -405,12 +405,18 @@ written, so a call is listed only when:
 
 A caller in a changed file is left out when it is gone or its text no longer
 has the name (or its import alias) and, for a method call written with its
-type, the type. A name that only a comment still has keeps it listed. A call
-written with a path or an import is left out when the file it names now imports
-the name or passes on names of another file (`pub use ..::*`, `export .. from`, a
-Python star import); a star is not checked for the name. A bound
-Rust method call is left out when its chain starts at an outside crate other
-than the standard library.
+type, the type. A name that only a comment still has keeps it listed. The
+calls of a function (not a method) are left out when its file, as it is now,
+still has the name from somewhere: it imports it (a private Rust `use` counts
+too), declares a value or type of that name, or passes on names of another
+file (`pub use ..::*`, `export .. from`, a Python star import; a star is not
+checked for the name). A bound Rust method call is left out when its chain
+starts at an outside crate other than the standard library.
+
+When several removed methods have one name, such as a trait method and its
+implementations, a call that only the name tells counts for one of them. With
+an index from before the edit such a call, which it could not bind to one of
+them, is not listed.
 
 So some are left out: Rust `self.name(..)` when another type has the name, a type
 imported under another name, TypeScript path aliases and default imports, calls

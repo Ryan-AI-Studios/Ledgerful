@@ -377,3 +377,33 @@ fn a_file_that_gives_out_a_moved_function_keeps_its_callers_whole__slow() {
     let packet = json(root, &["scan", "--impact", "--json"]);
     assert_eq!(removed_calls(&packet), ["run -> second"], "{packet}");
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn a_function_that_its_file_now_imports_has_no_broken_callers__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n");
+    write(root, "Cargo.toml", MANIFEST);
+    write(
+        root,
+        "src/lib.rs",
+        "pub mod a;\npub mod b;\npub mod user;\n",
+    );
+    write(root, "src/a.rs", "pub fn helper() {}\n\npub fn lost() {}\n");
+    write(root, "src/b.rs", "pub fn helper() {}\n");
+    write(
+        root,
+        "src/user.rs",
+        "pub fn run() {\n    crate::a::helper();\n}\n\npub fn go() {\n    crate::a::lost();\n}\n",
+    );
+    git_add_and_commit(root, "first");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+    write(root, "src/a.rs", "pub use crate::b::helper;\n");
+
+    let packet = json(root, &["scan", "--impact", "--json"]);
+    assert_eq!(removed_calls(&packet), ["go -> lost"], "{packet}");
+}

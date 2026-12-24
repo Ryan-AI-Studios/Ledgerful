@@ -2206,7 +2206,8 @@ Signature deltas and runtime usage deltas compare with the same version.
 - A public symbol that the previous version had and the current one lacks is
   `Public symbol removed: {name}`, with the same weight as a modified one. A
   symbol that stops being public is `modified`. Removal is claimed only when both
-  versions were read without syntax errors; otherwise the reason says
+  versions, or the previous one of a deleted file, were read without syntax
+  errors; otherwise the reason says
   `in a changed file`.
 - A deleted file gives the same reason for each public function and method it
   had, unless another changed file gained it.

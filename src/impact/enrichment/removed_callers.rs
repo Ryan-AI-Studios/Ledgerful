@@ -192,8 +192,7 @@ pub(crate) fn find(
             && !removed.contains(&(call.file.as_str(), qualified.as_str()))
     };
 
-    // With each call, whether a path or an import led to the function.
-    let mut listed: Vec<(Call, usize, bool)> = Vec::new();
+    let mut listed: Vec<(Call, usize)> = Vec::new();
     let mut bound = conn
         .prepare(&format!("{SELECT_CALLS} WHERE se.callee_symbol_id = ?1"))
         .into_diagnostic()?;
@@ -201,7 +200,7 @@ pub(crate) fn find(
         for call in bound.query_map([symbol_id], to_call).into_diagnostic()? {
             let call = call.into_diagnostic()?;
             if remains(&call) {
-                listed.push((call, index, false));
+                listed.push((call, index));
             }
         }
     }
@@ -213,14 +212,14 @@ pub(crate) fn find(
     if finder_runs
         || listed
             .iter()
-            .any(|(call, ..)| !method_chain(call).is_empty())
+            .any(|(call, _)| !method_chain(call).is_empty())
     {
         let imports = ImportIndex::new(
             project_root,
             paths.iter().map(|(id, path)| (*id, path.as_str())),
         );
         let loaded = load_all_file_bindings(conn)?;
-        listed.retain(|(call, ..)| {
+        listed.retain(|(call, _)| {
             !of_another_crate(&imports, &loaded, call.file_id, &method_chain(call))
         });
         if finder_runs {
@@ -246,8 +245,7 @@ pub(crate) fn find(
                 if let Some(index) = finder.target_of(&call)
                     && remains(&call)
                 {
-                    let by_path = finder.has_path(&call);
-                    listed.push((call, index, by_path));
+                    listed.push((call, index));
                 }
             }
             bindings = Some(finder.bindings);
@@ -263,14 +261,15 @@ pub(crate) fn find(
             None => load_all_file_bindings(conn)?,
         };
         let mut current = CurrentSources::new(project_root, packet);
-        for (call, index, by_path) in listed {
+        for (call, index) in listed {
             let Some(target) = targets.get(index) else {
                 continue;
             };
-            if by_path
+            // A function that its file still has from elsewhere still works.
+            if !target.method
                 && target
                     .family
-                    .is_some_and(|f| current.still_gives(&target.new_path, f, &target.name))
+                    .is_some_and(|f| current.still_has(&target.new_path, f, &target.name))
             {
                 continue;
             }
@@ -451,8 +450,8 @@ impl<'a> CurrentSources<'a> {
             })
     }
 
-    /// Whether the changed file at `path` still gives out `name` from another.
-    fn still_gives(&mut self, path: &str, family: Family, name: &str) -> bool {
+    /// Whether the changed file at `path` still has `name` from somewhere.
+    fn still_has(&mut self, path: &str, family: Family, name: &str) -> bool {
         if !self.read.contains_key(path) {
             let source = self.source(path);
             self.read.insert(path.to_string(), source);
@@ -464,7 +463,7 @@ impl<'a> CurrentSources<'a> {
             return false;
         };
         let code = blank_out(&blank_out(text, &facts.comments), &facts.strings);
-        passes_on(family, &code.replace('\0', " "), name)
+        has_name(family, &code.replace('\0', " "), name)
     }
 
     /// The changed file at `path`, or renamed from it, when what is on disk is
@@ -647,10 +646,10 @@ fn method_chain(call: &Call) -> Vec<String> {
     }
 }
 
-/// Whether a file with this code, without comments and strings, gives out names
-/// of another: a `pub use ..::*`, an `export .. from` or a star import. `name`
-/// is the one that is looked for.
-fn passes_on(family: Family, code: &str, name: &str) -> bool {
+/// Whether a file with this code, without comments and strings, still has
+/// `name` from somewhere: a star that passes names on, an import of it or a
+/// value.
+fn has_name(family: Family, code: &str, name: &str) -> bool {
     let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     // What follows each whole word `word`.
     let after = |text: &str, word: &'static str| -> Vec<String> {
@@ -661,33 +660,88 @@ fn passes_on(family: Family, code: &str, name: &str) -> bool {
             .map(|rest| rest.trim_start().to_string())
             .collect()
     };
-    match family {
-        Family::Rust => code.split(';').any(|statement| {
-            after(statement, "pub").iter().any(|rest| {
-                let rest = match rest.strip_prefix('(') {
-                    Some(scope) => scope.split_once(')').map_or("", |(_, tail)| tail),
-                    None => rest,
-                };
-                rest.trim_start()
-                    .strip_prefix("use")
-                    .is_some_and(|path| !path.starts_with(part) && path.contains('*'))
+    // Whether a list of imports gives the name, as `a::name` or `x as name`.
+    let gives = |list: &str| {
+        list.split([',', '{', '}']).any(|item| {
+            item.split_whitespace()
+                .next_back()
+                .is_some_and(|last| last.rsplit("::").next() == Some(name))
+        })
+    };
+    let declares = |words: &[&'static str]| {
+        words.iter().any(|&word| {
+            after(code, word).iter().any(|rest| {
+                rest.strip_prefix(name)
+                    .is_some_and(|tail| !tail.starts_with(part))
             })
-        }),
-        Family::Script => after(code, "export").iter().any(|rest| {
-            if let Some(star) = rest.strip_prefix('*') {
-                // `* as ns` gives out the namespace only.
-                !star.trim_start().starts_with("as")
-            } else {
-                rest.strip_prefix('{')
-                    .and_then(|list| list.split_once('}'))
-                    .is_some_and(|(list, tail)| {
-                        has_word(list, name) && tail.trim_start().starts_with("from")
+        })
+    };
+    match family {
+        Family::Rust => {
+            declares(&["const", "static", "struct"])
+                || code.split(';').any(|statement| {
+                    let star = after(statement, "pub").iter().any(|rest| {
+                        let rest = match rest.strip_prefix('(') {
+                            Some(scope) => scope.split_once(')').map_or("", |(_, tail)| tail),
+                            None => rest,
+                        };
+                        rest.trim_start()
+                            .strip_prefix("use")
+                            .is_some_and(|path| !path.starts_with(part) && path.contains('*'))
+                    });
+                    star || after(statement, "use").iter().any(|path| gives(path))
+                })
+        }
+        Family::Script => {
+            declares(&["const", "let", "var", "class"])
+                || ["import", "export"].into_iter().any(|word| {
+                    after(code, word).iter().any(|rest| {
+                        let rest = rest
+                            .strip_prefix("type ")
+                            .map_or(rest.as_str(), str::trim_start);
+                        if let Some(star) = rest.strip_prefix('*') {
+                            // `* as ns` gives out the namespace only.
+                            return word == "export" && !star.trim_start().starts_with("as");
+                        }
+                        // What is in front of the braces: a default import.
+                        let end = rest
+                            .find(|c: char| !(part(c) || c.is_whitespace() || c == ','))
+                            .unwrap_or(rest.len());
+                        let (head, tail) = rest.split_at(end);
+                        let mut words = head.split_whitespace();
+                        let default = word == "import"
+                            && words.next().map(|w| w.trim_end_matches(',')) == Some(name)
+                            && (head.contains(',') || words.next() == Some("from"));
+                        default
+                            || tail
+                                .strip_prefix('{')
+                                .and_then(|list| list.split_once('}'))
+                                .is_some_and(|(list, _)| gives(list))
                     })
-            }
-        }),
-        Family::Python => after(code, "import")
-            .iter()
-            .any(|rest| rest.trim_start_matches(['(', ' ']).starts_with('*')),
+                })
+        }
+        Family::Python => {
+            after(code, "import").iter().any(|rest| {
+                let list = match rest.strip_prefix('(') {
+                    Some(list) => list.split(')').next(),
+                    None => rest.lines().next(),
+                }
+                .unwrap_or_default();
+                list.trim_start().starts_with('*') || gives(list)
+            }) || code.lines().any(|line| {
+                let assigned = line.strip_prefix(name).is_some_and(|rest| {
+                    rest.trim_start()
+                        .strip_prefix('=')
+                        .is_some_and(|value| !value.starts_with('='))
+                });
+                assigned
+                    || line.strip_prefix("class ").is_some_and(|rest| {
+                        rest.trim_start()
+                            .strip_prefix(name)
+                            .is_some_and(|tail| !tail.starts_with(part))
+                    })
+            })
+        }
         Family::Go | Family::C | Family::Java => false,
     }
 }
@@ -703,13 +757,16 @@ struct Finder<'a> {
 }
 
 impl Finder<'_> {
-    /// Whether a path or an import says where the called name comes from.
-    fn has_path(&self, call: &Call) -> bool {
-        call.written.contains([':', '.'])
-            || self
-                .bindings
-                .get(&call.file_id)
-                .is_some_and(|b| b.contains_key(&call.written))
+    /// One of several methods that only the name found, such as a removed trait
+    /// method and its implementations.
+    fn one_method(&self, mut found: Vec<usize>) -> Vec<usize> {
+        if found
+            .iter()
+            .all(|&index| self.targets.get(index).is_some_and(|t| t.method))
+        {
+            found.truncate(1);
+        }
+        found
     }
 
     /// `None` when the call names no removed function, or more than one.
@@ -841,7 +898,7 @@ impl Finder<'_> {
             }
         }
 
-        self.named(family, name, |t| match family {
+        let found = self.named(family, name, |t| match family {
             Family::Rust if method_call => {
                 t.method && owner.is_none_or(|owner| t.owner() == Some(owner))
             }
@@ -854,7 +911,12 @@ impl Finder<'_> {
             Family::Go => t.method == method_call,
             Family::C => t.method || !method_call,
             Family::Java => true,
-        })
+        });
+        if owner.is_none() {
+            self.one_method(found)
+        } else {
+            found
+        }
     }
 
     /// `a.b.name(..)`, `a::b::name(..)` or `receiver.name(..)`.
@@ -939,7 +1001,7 @@ impl Finder<'_> {
             && self.unique_names.contains(name)
             && !is_std_method(name)
         {
-            found = self.named(family, name, |t| t.method);
+            found = self.one_method(self.named(family, name, |t| t.method));
         }
         found
     }
@@ -1126,25 +1188,90 @@ mod tests {
     }
 
     #[test]
-    fn files_that_give_names_out() {
-        for code in [
-            "pub use other::path::*",
-            "pub(crate) use {\n    a::*,\n    b,\n}",
-        ] {
-            assert!(passes_on(Family::Rust, code, "f"), "{code}");
+    fn files_that_still_have_a_name() {
+        let cases: [(Family, &[&str], &[&str]); 3] = [
+            (
+                Family::Rust,
+                &[
+                    "pub use other::path::*",
+                    "pub(crate) use {\n    a::*,\n    b,\n}",
+                    "use crate::b::f",
+                    "pub use b::{g, f}",
+                    "use b::g as f",
+                    "pub const f: fn() = g",
+                    "static f: u8 = 0",
+                    "struct f(u8)",
+                ],
+                &[
+                    "use super::*",
+                    "pub fn g() {}\nuse super::*",
+                    "use b::f as g",
+                    "use b::{f as g, h}",
+                    "use b::f_two",
+                    "fn g() { f() }",
+                ],
+            ),
+            (
+                Family::Script,
+                &[
+                    "export * from",
+                    "export { f, g } from",
+                    "export { g as f }",
+                    "import { f } from",
+                    "import f from",
+                    "import d, { f } from",
+                    "export const f = () => 1",
+                    "class f {}",
+                ],
+                &[
+                    "export { g } from",
+                    "export * as ns from",
+                    "import { f as g } from",
+                    "export function g() { f() }",
+                ],
+            ),
+            (
+                Family::Python,
+                &[
+                    "from other import *",
+                    "from b import f",
+                    "from b import (\n    g,\n    f,\n)",
+                    "import x as f",
+                    "f = g",
+                    "class f(Base):",
+                ],
+                &[
+                    "from b import f as g",
+                    "    f = 1",
+                    "f == 1",
+                    "def g():\n    f()",
+                ],
+            ),
+        ];
+        for (family, with, without) in cases {
+            for code in with {
+                assert!(has_name(family, code, "f"), "{code}");
+            }
+            for code in without {
+                assert!(!has_name(family, code, "f"), "{code}");
+            }
         }
-        for code in [
-            "use super::*",
-            "pub fn f() {}\nuse super::*",
-            "pub use a::f",
-        ] {
-            assert!(!passes_on(Family::Rust, code, "f"), "{code}");
-        }
-        assert!(passes_on(Family::Script, "export * from", "f"));
-        assert!(passes_on(Family::Script, "export { f, g } from", "f"));
-        assert!(!passes_on(Family::Script, "export { g } from", "f"));
-        assert!(!passes_on(Family::Script, "export * as ns from", "f"));
-        assert!(passes_on(Family::Python, "from other import *", "f"));
+    }
+
+    #[test]
+    fn methods_that_only_the_name_tells_apart_count_once() {
+        let methods = [
+            target("settle", Some("Tr.settle")),
+            target("settle", Some("X.settle")),
+        ];
+        let unique = finder(&methods, &["settle"]);
+        assert_eq!(unique.target_of(&call(2, "settle", "METHOD_CALL")), Some(0));
+        let twins = [
+            target("settle", Some("T.settle")),
+            target("settle", Some("T.settle")),
+        ];
+        let unique = finder(&twins, &["T.settle"]);
+        assert_eq!(unique.target_of(&call(2, "T::settle", "DIRECT")), None);
     }
 
     #[test]

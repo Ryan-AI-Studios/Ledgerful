@@ -64,7 +64,8 @@ pub struct SymbolComparison {
     pub narrowed: BTreeSet<SymbolId>,
     /// Public symbols, entry points and handlers that are no longer found.
     pub missing: Vec<Symbol>,
-    /// Both versions were read without syntax errors, so `missing` are removals.
+    /// Both versions, or the previous one of a deleted file, were read without
+    /// syntax errors, so `missing` are removals.
     pub removal_proven: bool,
     /// Functions and methods, private ones too, that are proven removed and did
     /// not move to another changed file.
