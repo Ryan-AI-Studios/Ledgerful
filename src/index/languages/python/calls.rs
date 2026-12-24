@@ -39,7 +39,10 @@ fn collect_py_call_edges(
                         .to_string();
                     if !name.is_empty() {
                         // Check if this is a known dynamic-dispatch pattern like getattr()
-                        let call_kind = if name == "getattr" {
+                        // A parameter or local variable of the name is a
+                        // value: the call is never linked.
+                        let call_kind = if name == "getattr" || bound_by_value(node, &name, content)
+                        {
                             CallKind::Dynamic
                         } else {
                             CallKind::Direct
@@ -118,6 +121,127 @@ fn collect_py_call_edges(
     }
 }
 
+/// Whether an enclosing function, lambda or comprehension binds `name` as a
+/// value.
+fn bound_by_value(call: tree_sitter::Node, name: &str, content: &str) -> bool {
+    let mut child = call;
+    while let Some(node) = child.parent() {
+        match node.kind() {
+            "function_definition" | "lambda" if node.child_by_field_name("body") == Some(child) => {
+                let mut scope = Scope::default();
+                scope.read(child, name, content);
+                // `global` names the module's, and a `def` is a function.
+                if scope.global || scope.function {
+                    return false;
+                }
+                if (scope.value && !scope.nonlocal)
+                    || node
+                        .child_by_field_name("parameters")
+                        .is_some_and(|p| parameters_bind(p, name, content))
+                {
+                    return true;
+                }
+            }
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                let mut cursor = node.walk();
+                let bound = node.named_children(&mut cursor).any(|c| {
+                    c.kind() == "for_in_clause"
+                        && c.child_by_field_name("left")
+                            .is_some_and(|left| target_binds(left, name, content))
+                });
+                if bound {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        child = node;
+    }
+    false
+}
+
+/// What the body of one function says of a name.
+#[derive(Default)]
+struct Scope {
+    global: bool,
+    nonlocal: bool,
+    function: bool,
+    value: bool,
+}
+
+impl Scope {
+    fn read(&mut self, node: tree_sitter::Node, name: &str, content: &str) {
+        let is_name = |n: tree_sitter::Node| n.utf8_text(content.as_bytes()) == Ok(name);
+        let binds = |field: &str| {
+            node.child_by_field_name(field)
+                .is_some_and(|target| target_binds(target, name, content))
+        };
+        match node.kind() {
+            // Scopes of their own.
+            "function_definition" | "class_definition" => {
+                self.function |= node.child_by_field_name("name").is_some_and(is_name);
+                return;
+            }
+            "lambda"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => return,
+            "global_statement" | "nonlocal_statement" => {
+                let mut cursor = node.walk();
+                let listed = node.named_children(&mut cursor).any(is_name);
+                if node.kind() == "global_statement" {
+                    self.global |= listed;
+                } else {
+                    self.nonlocal |= listed;
+                }
+            }
+            "assignment" | "augmented_assignment" | "for_statement" => self.value |= binds("left"),
+            "named_expression" => self.value |= binds("name"),
+            // `with .. as name` and `except .. as name`.
+            "as_pattern" | "except_clause" => self.value |= binds("alias"),
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.read(child, name, content);
+        }
+    }
+}
+
+/// Whether an assignment target binds `name`; `a.name` and `a[name]` do not.
+fn target_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
+    match node.kind() {
+        "identifier" => node.utf8_text(content.as_bytes()) == Ok(name),
+        "attribute" | "subscript" => false,
+        _ => {
+            let mut cursor = node.walk();
+            let found = node
+                .named_children(&mut cursor)
+                .any(|c| target_binds(c, name, content));
+            found
+        }
+    }
+}
+
+fn parameters_bind(parameters: tree_sitter::Node, name: &str, content: &str) -> bool {
+    let mut cursor = parameters.walk();
+    let found = parameters.named_children(&mut cursor).any(|parameter| {
+        let target = match parameter.kind() {
+            "default_parameter" | "typed_default_parameter" => {
+                parameter.child_by_field_name("name")
+            }
+            "typed_parameter" => parameter.named_child(0),
+            _ => Some(parameter),
+        };
+        target.is_some_and(|t| target_binds(t, name, content))
+    });
+    found
+}
+
 /// Walk up the tree to find the nearest enclosing function_definition and return its name.
 fn find_py_enclosing_function(node: tree_sitter::Node, content: &str) -> String {
     let mut current = node.parent();
@@ -143,6 +267,49 @@ mod tests {
     use super::*;
     use crate::index::call_graph::{CallKind, ResolutionStatus};
     use std::path::Path;
+
+    /// The kinds of the calls of `load` in `content`, in order.
+    fn load_calls(content: &str) -> Vec<CallKind> {
+        extract_calls(Path::new("test.py"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.callee_name == "load")
+            .map(|e| e.call_kind)
+            .collect()
+    }
+
+    #[test]
+    fn a_call_of_a_parameter_or_local_is_a_call_of_a_value() {
+        for content in [
+            "def test_x(load):\n    load()\n",
+            "def run(a, load=None):\n    load()\n",
+            "def run(*, load: int = 1):\n    load()\n",
+            "def run():\n    load = make()\n    load()\n",
+            "def run():\n    a, load = make()\n    load()\n",
+            "def run():\n    for load in all():\n        load()\n",
+            "def run():\n    with open(p) as load:\n        load()\n",
+            "def run(load):\n    def inner():\n        load()\n",
+            "f = lambda load: load()\n",
+            "x = [load() for load in all()]\n",
+        ] {
+            assert_eq!(load_calls(content), [CallKind::Dynamic], "{content}");
+        }
+    }
+
+    #[test]
+    fn a_call_that_no_local_reaches_stays_a_plain_call() {
+        for content in [
+            "def run():\n    load()\n",
+            "load = 1\ndef run():\n    load()\n",
+            "def run():\n    global load\n    load = make()\n    load()\n",
+            "def run():\n    def load():\n        pass\n    load()\n",
+            "def run():\n    self.load = 1\n    load()\n",
+            "def run(a=load()):\n    pass\n",
+            "def other(load):\n    pass\ndef run():\n    load()\n",
+        ] {
+            assert_eq!(load_calls(content), [CallKind::Direct], "{content}");
+        }
+    }
 
     #[test]
     fn test_extract_calls_function() {

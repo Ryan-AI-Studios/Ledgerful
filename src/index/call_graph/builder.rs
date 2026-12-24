@@ -6,6 +6,7 @@ use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     FileFacts, ImportIndex, Imports, ResolveCandidate, ResolveInput, build_resolve_maps,
     file_facts, is_callable_kind, resolve_callee, resolve_candidate_from_row, rust_method_call,
+    unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::storage::StorageManager;
@@ -19,7 +20,7 @@ use tracing::{info, warn};
 
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges};
 use super::state;
-use super::types::{CallGraphStats, ResolutionStatus};
+use super::types::{CallGraphStats, CallKind, ResolutionStatus};
 
 /// The columns of a `project_symbols` row that the edges of its file need.
 struct FileSymbolRow {
@@ -121,7 +122,7 @@ impl CallContext {
                 .get(&file_id)
                 .unwrap_or(&empty_bindings);
             let caller_module = self.module_path_by_file.get(&file_id);
-            let resolved = resolve_callee(ResolveInput {
+            let input = ResolveInput {
                 callee_name: &call_edge.callee_name,
                 caller_file_id: file_id,
                 candidates_by_bare_name: &self.candidates_by_bare,
@@ -135,7 +136,12 @@ impl CallContext {
                     index: &self.imports,
                     bindings: &self.bindings_by_file,
                 }),
-            });
+            };
+            let resolved = if call_edge.call_kind == CallKind::Dynamic {
+                unlinked_call(&call_edge.callee_name)
+            } else {
+                resolve_callee(input)
+            };
 
             let callee_is_public = resolved
                 .callee_symbol_id

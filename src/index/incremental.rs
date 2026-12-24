@@ -1,13 +1,13 @@
 #[cfg(test)]
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
-use crate::index::call_graph::{CallEdge, CallerLookupRow, lookup_caller_id};
+use crate::index::call_graph::{CallEdge, CallKind, CallerLookupRow, lookup_caller_id};
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
     FileFacts, ImportIndex, Imports, ResolveCandidate, ResolveInput, build_resolve_maps,
-    file_facts, resolve_callee, resolve_candidate_from_row, rust_method_call,
+    file_facts, resolve_callee, resolve_candidate_from_row, rust_method_call, unlinked_call,
 };
 use crate::index::rows::{
     FileIdAllocator, delete_file_index_dependents, get_file_id_by_path, insert_symbol_row,
@@ -458,7 +458,7 @@ impl IncrementalSyncEngine {
                     .get(&file_id)
                     .unwrap_or(&empty_bindings);
                 let caller_module = symbol_maps.module_path_by_file.get(&file_id);
-                let resolved = resolve_callee(ResolveInput {
+                let input = ResolveInput {
                     callee_name: &call.callee_name,
                     caller_file_id: file_id,
                     candidates_by_bare_name: &symbol_maps.by_bare,
@@ -472,7 +472,12 @@ impl IncrementalSyncEngine {
                         index: &symbol_maps.imports,
                         bindings: &symbol_maps.bindings_by_file,
                     }),
-                });
+                };
+                let resolved = if call.call_kind == CallKind::Dynamic {
+                    unlinked_call(&call.callee_name)
+                } else {
+                    resolve_callee(input)
+                };
                 let resolution_status = resolved.status.as_str();
 
                 tx.execute(

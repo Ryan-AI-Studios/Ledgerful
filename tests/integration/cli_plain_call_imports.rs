@@ -31,7 +31,7 @@ fn calls(root: &Path) -> Vec<String> {
              JOIN project_symbols s ON s.id = e.caller_symbol_id \
              LEFT JOIN project_symbols c ON c.id = e.callee_symbol_id \
              LEFT JOIN project_files t ON t.id = e.callee_file_id \
-             WHERE e.call_kind = 'DIRECT' ORDER BY 1",
+             WHERE e.call_kind IN ('DIRECT', 'DYNAMIC') ORDER BY 1",
         )
         .unwrap();
     statement
@@ -54,7 +54,7 @@ fn a_plain_call_follows_its_import__slow() {
     write(
         root,
         "src/lib.rs",
-        "pub mod a;\npub mod b;\npub mod facade;\npub mod run;\n",
+        "pub mod a;\npub mod b;\npub mod facade;\npub mod run;\npub mod value;\n",
     );
     write(root, "src/a.rs", "pub fn load() {}\npub fn save() {}\n");
     write(root, "src/b.rs", "pub fn load() {}\npub fn fetch() {}\n");
@@ -76,6 +76,11 @@ fn a_plain_call_follows_its_import__slow() {
         "tests/t.rs",
         "use demo::a::load;\n\n#[test]\nfn t() {\n    load();\n}\n",
     );
+    write(
+        root,
+        "src/value.rs",
+        "use crate::a::load;\n\npub fn taken(load: fn()) {\n    load()\n}\n",
+    );
     git_add_and_commit(root, "initial");
     ledgerful(root, &["init"]);
     ledgerful(root, &["index"]);
@@ -87,7 +92,10 @@ fn a_plain_call_follows_its_import__slow() {
             "run:load -> src/a.rs",
             "run:load -> src/b.rs",
             "run:save -> UNRESOLVED",
+            // `t:` sorts before `taken:`.
             "t:load -> src/a.rs",
+            // A parameter of the name is not the import.
+            "taken:load -> UNRESOLVED",
         ]
     );
 
@@ -111,7 +119,10 @@ fn a_plain_call_follows_its_import__slow() {
         [
             "run:fetch -> src/facade/moved.rs",
             "run:load -> src/b.rs",
+            // `t:` sorts before `taken:`.
             "t:load -> src/a.rs",
+            // A parameter of the name is not the import.
+            "taken:load -> UNRESOLVED",
         ]
     );
 }

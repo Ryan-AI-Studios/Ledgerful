@@ -691,11 +691,13 @@ fn resolve_python(
     let mut files = Vec::new();
     for base in bases {
         let path = join(&base, &rest.replace('.', "/"))?;
-        let mut paths = vec![in_folder(&path, "__init__.py")];
-        if !rest.is_empty() {
-            paths.push(format!("{path}.py"));
-            paths.push(format!("{path}.pyi"));
-        }
+        // Python takes the package over a module of the same name.
+        let package = in_folder(&path, "__init__.py");
+        let paths = if rest.is_empty() || index.ids.contains_key(&package) {
+            vec![package]
+        } else {
+            vec![format!("{path}.py"), format!("{path}.pyi")]
+        };
         files.extend(paths.iter().filter_map(|p| index.ids.get(p).copied()));
     }
     pick_in_files(input, index, original, name, &files, "__init__")

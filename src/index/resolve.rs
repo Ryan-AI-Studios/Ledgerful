@@ -349,6 +349,12 @@ fn unresolved(original: &str) -> ResolveResult {
     }
 }
 
+/// The answer for a `DYNAMIC` call, whose callee is a value or an expression:
+/// it is never linked, and its name is kept.
+pub fn unlinked_call(name: &str) -> ResolveResult {
+    unresolved(name)
+}
+
 /// Resolve a callee name against indexed symbol candidates.
 ///
 /// A Rust method call takes `resolve_rust_method` (0739), and so does

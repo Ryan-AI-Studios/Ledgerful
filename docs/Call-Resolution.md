@@ -175,6 +175,18 @@ goes to the function in that file, or below the folder of an `index` file.
 top of the repository. A default import, a package specifier such as `'react'`,
 a `tsconfig` alias and a module in another source folder are not followed.
 
+**A value of the name (rule 1).** When the name of a plain Rust, TypeScript or
+Python call is a parameter or a local variable there, the call goes to that
+value. The row is stored as `DYNAMIC` and `UNRESOLVED` and is never linked,
+also without an import; `dead-code` still counts the name as a possible use.
+Rust: a parameter of the function or of a closure around the call, or a `let`,
+`if let`, `while let`, `match` or `for` pattern in scope; a nested `fn` sees
+none of its outer function's. TypeScript: a parameter, or a `const`, `let` or
+`var` inside an enclosing function, but not a nested `function name() {}` or
+`const name = () => ..`, which are functions of the file. Python: a parameter or an
+assignment in an enclosing function, except a `global` name or a nested `def`.
+Calls inside Rust macros are not indexed at all.
+
 The import does not decide, and the lookup by name below stays, when:
 
 - the calling file declares a function of that name itself;
@@ -184,6 +196,14 @@ The import does not decide, and the lookup by name below stays, when:
 - a Rust path starts with something that is neither a module of the file, a
   dependency nor the package itself, or with a name that another `use` brought;
 - a script or Python import leads to no indexed file with such a function.
+
+A `[lib] path` outside `src/`, or in a subfolder of it, is not read as a crate
+root: imports of that library fall to the lookup by name or to step 3.
+
+A change of `Cargo.toml` alone does not change the index of sources, so
+`ledgerful index --incremental` and the post-commit hook keep the old links. It
+takes effect with the next `ledgerful index` without `--incremental`, or with the
+first build of the call graph after a source file changes.
 
 Bindings are stored for a whole file. A `use` inside one function therefore
 also decides a call of that name elsewhere in the file.

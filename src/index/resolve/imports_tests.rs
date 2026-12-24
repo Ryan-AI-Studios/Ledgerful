@@ -264,3 +264,13 @@ fn a_python_from_import_names_the_module() {
     assert_eq!(call(project, "app.py", "load"), "pkg/b.py:load");
     assert_eq!(call(project, "other.py", "load"), "AMBIGUOUS");
 }
+
+#[test]
+fn a_python_package_is_taken_over_a_module_of_its_name() {
+    let project: &[File] = &[
+        ("pkg/__init__.py", "", &["load"]),
+        ("pkg.py", "", &["load"]),
+        ("app.py", "from pkg import load", &[]),
+    ];
+    assert_eq!(call(project, "app.py", "load"), "pkg/__init__.py:load");
+}
