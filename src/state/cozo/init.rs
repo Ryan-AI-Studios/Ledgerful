@@ -38,11 +38,6 @@ pub fn setup_schema(storage: &CozoStorage, options: setup_schema::Options) -> Re
         storage.run_script(CREATE_PROJECT_SYMBOL_TABLE)?;
     }
 
-    // FTS Index
-    if !existing.contains(&"node:fts_idx".to_string()) {
-        storage.run_script(CREATE_FTS_INDEX)?;
-    }
-
     // Bridge relations — gated by `bridge.enabled` to keep the default
     // install free of vestigial AI/bridge schema.
     if options.include_bridge_tables {
