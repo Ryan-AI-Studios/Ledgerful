@@ -285,13 +285,12 @@ fn file_covering_count(conn: &Connection, file_id: i64) -> Option<usize> {
     .map(|c| c as usize)
 }
 
-/// Whether no test can be linked to this symbol. The mapping links functions, so
-/// modules, `use` re-exports, `impl` blocks (stored as `Type`), type aliases,
-/// constants and variables are never gaps. A failed lookup keeps the symbol.
+/// Whether no test can be linked to this symbol: the mapping links functions
+/// only, so a type, a module, a constant or a method that is not stored as a
+/// function is never a gap. A failed lookup keeps the symbol.
 fn is_unlinkable(conn: &Connection, symbol_id: i64) -> bool {
     conn.query_row(
-        "SELECT symbol_kind IN ('Module', 'Type', 'Constant', 'Variable')
-         FROM project_symbols WHERE id = ?1",
+        "SELECT symbol_kind != 'Function' FROM project_symbols WHERE id = ?1",
         [symbol_id],
         |row| row.get::<_, bool>(0),
     )
@@ -674,7 +673,9 @@ mod tests {
         let tsym = insert_symbol(&conn, tst, "test_other", "test_other");
         insert_mapping(&conn, tsym, tst, None, Some(tst));
         let mut seeds = vec![seed(function, "lonely", "src/foo.rs", None)];
-        for kind in ["Module", "Type", "Constant", "Variable"] {
+        for kind in [
+            "Module", "Type", "Constant", "Variable", "Struct", "Enum", "Trait", "Method",
+        ] {
             let id = insert_symbol(&conn, src, kind, kind);
             conn.execute(
                 "UPDATE project_symbols SET symbol_kind = ?1 WHERE id = ?2",
