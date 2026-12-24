@@ -5,7 +5,7 @@
 //! counts only when what was written says which function it means.
 
 use crate::impact::enrichment::blast::{RawEdge, normalize_path};
-use crate::impact::enrichment::previous_version::disk_holds;
+use crate::impact::enrichment::previous_version::{blank_out, disk_holds};
 use crate::impact::packet::{ChangedFile, ImpactPacket, primary_changes};
 use crate::index::languages;
 use crate::index::resolve::{
@@ -192,7 +192,8 @@ pub(crate) fn find(
             && !removed.contains(&(call.file.as_str(), qualified.as_str()))
     };
 
-    let mut listed: Vec<(Call, usize)> = Vec::new();
+    // With each call, whether a path or an import led to the function.
+    let mut listed: Vec<(Call, usize, bool)> = Vec::new();
     let mut bound = conn
         .prepare(&format!("{SELECT_CALLS} WHERE se.callee_symbol_id = ?1"))
         .into_diagnostic()?;
@@ -200,43 +201,59 @@ pub(crate) fn find(
         for call in bound.query_map([symbol_id], to_call).into_diagnostic()? {
             let call = call.into_diagnostic()?;
             if remains(&call) {
-                listed.push((call, index));
+                listed.push((call, index, false));
             }
         }
     }
 
-    // Only a function without a row is looked for among the other calls.
+    // Only a function without a row is looked for among the other calls. A
+    // bound method call of a chain needs the imports too.
+    let finder_runs = targets.iter().any(|t| !t.held);
     let mut bindings = None;
-    if targets.iter().any(|t| !t.held) {
-        let finder = Finder {
-            imports: ImportIndex::new(
-                project_root,
-                paths.iter().map(|(id, path)| (*id, path.as_str())),
-            ),
-            bindings: load_all_file_bindings(conn)?,
-            unique_names: unheld(conn, packet, &gone, &targets, "symbol_name")?,
-            unique_qualified: unheld(conn, packet, &gone, &targets, "qualified_name")?,
-            by_name: by_name(&targets),
-            targets: &targets,
-        };
-        // One read of the calls without a target; a `DYNAMIC` one is a value.
-        let mut unbound = conn
-            .prepare(&format!(
-                "{SELECT_CALLS}
-                 WHERE se.callee_symbol_id IS NULL AND se.unresolved_callee IS NOT NULL
-                   AND se.call_kind <> 'DYNAMIC'
-                 ORDER BY se.id"
-            ))
-            .into_diagnostic()?;
-        for call in unbound.query_map([], to_call).into_diagnostic()? {
-            let call = call.into_diagnostic()?;
-            if let Some(index) = finder.target_of(&call)
-                && remains(&call)
-            {
-                listed.push((call, index));
+    if finder_runs
+        || listed
+            .iter()
+            .any(|(call, ..)| !method_chain(call).is_empty())
+    {
+        let imports = ImportIndex::new(
+            project_root,
+            paths.iter().map(|(id, path)| (*id, path.as_str())),
+        );
+        let loaded = load_all_file_bindings(conn)?;
+        listed.retain(|(call, ..)| {
+            !of_another_crate(&imports, &loaded, call.file_id, &method_chain(call))
+        });
+        if finder_runs {
+            let finder = Finder {
+                imports,
+                bindings: loaded,
+                unique_names: unheld(conn, packet, &gone, &targets, "symbol_name")?,
+                unique_qualified: unheld(conn, packet, &gone, &targets, "qualified_name")?,
+                by_name: by_name(&targets),
+                targets: &targets,
+            };
+            // One read of the calls without a target; a `DYNAMIC` one is a value.
+            let mut unbound = conn
+                .prepare(&format!(
+                    "{SELECT_CALLS}
+                     WHERE se.callee_symbol_id IS NULL AND se.unresolved_callee IS NOT NULL
+                       AND se.call_kind <> 'DYNAMIC'
+                     ORDER BY se.id"
+                ))
+                .into_diagnostic()?;
+            for call in unbound.query_map([], to_call).into_diagnostic()? {
+                let call = call.into_diagnostic()?;
+                if let Some(index) = finder.target_of(&call)
+                    && remains(&call)
+                {
+                    let by_path = finder.has_path(&call);
+                    listed.push((call, index, by_path));
+                }
             }
+            bindings = Some(finder.bindings);
+        } else {
+            bindings = Some(loaded);
         }
-        bindings = Some(finder.bindings);
     }
 
     let mut edges = Vec::new();
@@ -246,10 +263,17 @@ pub(crate) fn find(
             None => load_all_file_bindings(conn)?,
         };
         let mut current = CurrentSources::new(project_root, packet);
-        for (call, index) in listed {
+        for (call, index, by_path) in listed {
             let Some(target) = targets.get(index) else {
                 continue;
             };
+            if by_path
+                && target
+                    .family
+                    .is_some_and(|f| current.still_gives(&target.new_path, f, &target.name))
+            {
+                continue;
+            }
             let names = written_as(&bindings, call.file_id, &target.name);
             if !current.may_call(&call, &names, written_owner(&call, target)) {
                 continue;
@@ -427,6 +451,22 @@ impl<'a> CurrentSources<'a> {
             })
     }
 
+    /// Whether the changed file at `path` still gives out `name` from another.
+    fn still_gives(&mut self, path: &str, family: Family, name: &str) -> bool {
+        if !self.read.contains_key(path) {
+            let source = self.source(path);
+            self.read.insert(path.to_string(), source);
+        }
+        let Some(Some((change, text))) = self.read.get(path) else {
+            return false;
+        };
+        let Some(facts) = languages::syntax_facts(&change.path, text) else {
+            return false;
+        };
+        let code = blank_out(&blank_out(text, &facts.comments), &facts.strings);
+        passes_on(family, &code.replace('\0', " "), name)
+    }
+
     /// The changed file at `path`, or renamed from it, when what is on disk is
     /// the new side of the change and can be read without syntax errors.
     fn source(&self, path: &str) -> Option<(&'a ChangedFile, String)> {
@@ -537,6 +577,121 @@ fn chain_start(evidence: &str) -> Vec<String> {
     if path { parts } else { Vec::new() }
 }
 
+/// The Rust path `qualifier::name`, read through the `use` of its first part.
+fn rust_target(
+    imports: &ImportIndex,
+    bindings: &FileBindings,
+    file_id: i64,
+    qualifier: &[&str],
+    name: &str,
+) -> PathTarget {
+    let Some(&first) = qualifier.first() else {
+        return PathTarget::Unknown;
+    };
+    let binding = bindings.get(&file_id).and_then(|b| b.get(first));
+    let mut parts = qualifier.to_vec();
+    parts.push(name);
+    if let Some(binding) = binding
+        && binding.binding_kind == "use"
+        && let Some(start) = parts.first_mut()
+    {
+        *start = binding.source_path.trim_end_matches("::self");
+    }
+    let path = parts.join("::");
+    match imports.rust_path(file_id, &path, bindings) {
+        // A child module of this file.
+        PathTarget::Unknown
+            if binding.is_none() && !matches!(first, "crate" | "self" | "super") =>
+        {
+            imports.rust_path(file_id, &format!("self::{path}"), bindings)
+        }
+        other => other,
+    }
+}
+
+/// Whether a method chain that starts as `chain` is of an outside crate, so
+/// that a link to a method of this project is wrong. `Arc::new(x).m()` of the
+/// standard library can reach one.
+fn of_another_crate(
+    imports: &ImportIndex,
+    bindings: &FileBindings,
+    file_id: i64,
+    chain: &[String],
+) -> bool {
+    let Some((last, qualifier)) = chain.split_last() else {
+        return false;
+    };
+    let qualifier: Vec<&str> = qualifier.iter().map(String::as_str).collect();
+    let Some(&first) = qualifier.first() else {
+        return false;
+    };
+    let root = bindings
+        .get(&file_id)
+        .and_then(|b| b.get(first))
+        .filter(|b| b.binding_kind == "use")
+        .and_then(|b| b.source_path.split("::").find(|part| !part.is_empty()))
+        .unwrap_or(first);
+    !matches!(root, "std" | "core" | "alloc")
+        && matches!(
+            rust_target(imports, bindings, file_id, &qualifier, last),
+            PathTarget::External
+        )
+}
+
+/// The chain of a Rust method call.
+fn method_chain(call: &Call) -> Vec<String> {
+    if call.kind == "METHOD_CALL" && file_family(&call.file) == Some(Family::Rust) {
+        chain_start(&call.evidence)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether a file with this code, without comments and strings, gives out names
+/// of another: a `pub use ..::*`, an `export .. from` or a star import. `name`
+/// is the one that is looked for.
+fn passes_on(family: Family, code: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    // What follows each whole word `word`.
+    let after = |text: &str, word: &'static str| -> Vec<String> {
+        text.match_indices(word)
+            .filter(|(at, _)| !text[..*at].chars().next_back().is_some_and(part))
+            .map(|(at, _)| &text[at + word.len()..])
+            .filter(|rest| !rest.chars().next().is_some_and(part))
+            .map(|rest| rest.trim_start().to_string())
+            .collect()
+    };
+    match family {
+        Family::Rust => code.split(';').any(|statement| {
+            after(statement, "pub").iter().any(|rest| {
+                let rest = match rest.strip_prefix('(') {
+                    Some(scope) => scope.split_once(')').map_or("", |(_, tail)| tail),
+                    None => rest,
+                };
+                rest.trim_start()
+                    .strip_prefix("use")
+                    .is_some_and(|path| !path.starts_with(part) && path.contains('*'))
+            })
+        }),
+        Family::Script => after(code, "export").iter().any(|rest| {
+            if let Some(star) = rest.strip_prefix('*') {
+                // `* as ns` gives out the namespace only.
+                !star.trim_start().starts_with("as")
+            } else {
+                rest.strip_prefix('{')
+                    .and_then(|list| list.split_once('}'))
+                    .is_some_and(|(list, tail)| {
+                        has_word(list, name) && tail.trim_start().starts_with("from")
+                    })
+            }
+        }),
+        Family::Python => after(code, "import")
+            .iter()
+            .any(|rest| rest.trim_start_matches(['(', ' ']).starts_with('*')),
+        Family::Go | Family::C | Family::Java => false,
+    }
+}
+
 /// Says which removed function a call without a target means.
 struct Finder<'a> {
     targets: &'a [Target],
@@ -548,6 +703,15 @@ struct Finder<'a> {
 }
 
 impl Finder<'_> {
+    /// Whether a path or an import says where the called name comes from.
+    fn has_path(&self, call: &Call) -> bool {
+        call.written.contains([':', '.'])
+            || self
+                .bindings
+                .get(&call.file_id)
+                .is_some_and(|b| b.contains_key(&call.written))
+    }
+
     /// `None` when the call names no removed function, or more than one.
     fn target_of(&self, call: &Call) -> Option<usize> {
         let family = file_family(&call.file)?;
@@ -654,7 +818,13 @@ impl Finder<'_> {
         if let Some((last, qualifier)) = start.split_last() {
             let qualifier: Vec<&str> = qualifier.iter().map(String::as_str).collect();
             if matches!(
-                self.rust_target(call.file_id, &qualifier, last),
+                rust_target(
+                    &self.imports,
+                    &self.bindings,
+                    call.file_id,
+                    &qualifier,
+                    last
+                ),
                 PathTarget::External
             ) {
                 return Vec::new();
@@ -715,11 +885,13 @@ impl Finder<'_> {
         let binding = self.bindings.get(&call.file_id).and_then(|b| b.get(first));
         let mut outside = false;
         let files = match family {
-            Family::Rust => match self.rust_target(call.file_id, qualifier, name) {
-                PathTarget::Files { files, .. } => files,
-                PathTarget::External => return Vec::new(),
-                PathTarget::Unknown => Vec::new(),
-            },
+            Family::Rust => {
+                match rust_target(&self.imports, &self.bindings, call.file_id, qualifier, name) {
+                    PathTarget::Files { files, .. } => files,
+                    PathTarget::External => return Vec::new(),
+                    PathTarget::Unknown => Vec::new(),
+                }
+            }
             Family::Script => match binding {
                 Some(b) if b.binding_kind.starts_with("import") => {
                     let module = b.source_path.split('#').next().unwrap_or_default();
@@ -770,33 +942,6 @@ impl Finder<'_> {
             found = self.named(family, name, |t| t.method);
         }
         found
-    }
-
-    /// The Rust path `qualifier::name`, read through the `use` of its first part.
-    fn rust_target(&self, file_id: i64, qualifier: &[&str], name: &str) -> PathTarget {
-        let Some(&first) = qualifier.first() else {
-            return PathTarget::Unknown;
-        };
-        let binding = self.bindings.get(&file_id).and_then(|b| b.get(first));
-        let mut parts = qualifier.to_vec();
-        parts.push(name);
-        if let Some(binding) = binding
-            && binding.binding_kind == "use"
-            && let Some(start) = parts.first_mut()
-        {
-            *start = binding.source_path.trim_end_matches("::self");
-        }
-        let path = parts.join("::");
-        match self.imports.rust_path(file_id, &path, &self.bindings) {
-            // A child module of this file.
-            PathTarget::Unknown
-                if binding.is_none() && !matches!(first, "crate" | "self" | "super") =>
-            {
-                self.imports
-                    .rust_path(file_id, &format!("self::{path}"), &self.bindings)
-            }
-            other => other,
-        }
     }
 
     /// The files of the module that `qualifier` names in a Python file.
@@ -959,6 +1104,47 @@ mod tests {
         assert!(span_holds("EmbedSemaphore::new(1)", &["new"], owner));
         assert!(span_holds("Self::new(1)", &["new"], owner));
         assert!(!span_holds("Vec::new()", &["new"], owner));
+    }
+
+    #[test]
+    fn a_bound_chain_is_dropped_only_for_an_outside_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\noutside = \"1\"\n",
+        )
+        .unwrap();
+        let imports = ImportIndex::new(dir.path(), [(1, "src/user.rs")]);
+        let outside = |text: &str| {
+            let chain = chain_start(&format!("method_call:{text}"));
+            of_another_crate(&imports, &FileBindings::default(), 1, &chain)
+        };
+        assert!(outside("outside::How::new().resolve(1)"));
+        assert!(!outside("std::sync::Arc::new(x).resolve()"));
+        assert!(!outside("Cli::parse().command.resolve()"));
+        assert!(!outside("x.resolve()"));
+    }
+
+    #[test]
+    fn files_that_give_names_out() {
+        for code in [
+            "pub use other::path::*",
+            "pub(crate) use {\n    a::*,\n    b,\n}",
+        ] {
+            assert!(passes_on(Family::Rust, code, "f"), "{code}");
+        }
+        for code in [
+            "use super::*",
+            "pub fn f() {}\nuse super::*",
+            "pub use a::f",
+        ] {
+            assert!(!passes_on(Family::Rust, code, "f"), "{code}");
+        }
+        assert!(passes_on(Family::Script, "export * from", "f"));
+        assert!(passes_on(Family::Script, "export { f, g } from", "f"));
+        assert!(!passes_on(Family::Script, "export { g } from", "f"));
+        assert!(!passes_on(Family::Script, "export * as ns from", "f"));
+        assert!(passes_on(Family::Python, "from other import *", "f"));
     }
 
     #[test]

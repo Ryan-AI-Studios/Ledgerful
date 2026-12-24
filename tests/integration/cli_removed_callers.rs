@@ -330,3 +330,50 @@ fn an_older_index_lists_only_the_calls_it_bound_to_the_method__slow() {
     let packet = json(root, &["scan", "--impact", "--json"]);
     assert_eq!(removed_calls(&packet), ["real -> settle"], "{packet}");
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn a_file_that_gives_out_a_moved_function_keeps_its_callers_whole__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n");
+    write(root, "Cargo.toml", MANIFEST);
+    write(
+        root,
+        "src/lib.rs",
+        "pub mod one;\npub mod two;\npub mod user;\n",
+    );
+    write(root, "src/one.rs", "pub fn first() {}\n");
+    write(root, "src/two.rs", "pub fn second() {}\n");
+    write(
+        root,
+        "src/user.rs",
+        "pub fn run() {\n    crate::one::first();\n    crate::two::second();\n}\n",
+    );
+    git_add_and_commit(root, "first");
+
+    write(
+        root,
+        "src/lib.rs",
+        "pub mod far;\npub mod one;\npub mod two;\npub mod user;\n",
+    );
+    write(
+        root,
+        "src/far.rs",
+        "pub fn first() {}\n\npub fn second() {}\n",
+    );
+    write(root, "src/one.rs", "pub use crate::far::*;\n");
+    write(
+        root,
+        "src/two.rs",
+        "#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+    );
+    git_cmd(root, &["add", "-A", "--", "src"]);
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+
+    let packet = json(root, &["scan", "--impact", "--json"]);
+    assert_eq!(removed_calls(&packet), ["run -> second"], "{packet}");
+}

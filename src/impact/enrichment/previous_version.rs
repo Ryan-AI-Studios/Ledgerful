@@ -370,7 +370,7 @@ impl<'a> Version<'a> {
     }
 }
 
-fn blank_out(content: &str, comments: &[Range<usize>]) -> String {
+pub(super) fn blank_out(content: &str, comments: &[Range<usize>]) -> String {
     let mut bytes = content.as_bytes().to_vec();
     for range in comments {
         if let Some(part) = bytes.get_mut(range.clone()) {
