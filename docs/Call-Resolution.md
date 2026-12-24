@@ -353,12 +353,13 @@ additive **`blastRadius`** (call-graph punchlist). This is **not** deploy
 **Which callers come first.** A changed file also holds functions that were not
 edited. When the run compared the file with its previous version, the calls to
 edited, added or uncompared symbols come first at hop 1, then the other calls of
-those same callers, then the callers of unchanged symbols; inside each group the
-order is by caller path and name. The caps cut from the end, so a caller of an
+those same callers, then the callers of unchanged symbols. Inside each group,
+callers in files outside the change come before callers in the changed files, and
+the order is by caller path and name. The caps cut from the end, so a caller of an
 unchanged symbol is dropped before a caller of an edited one, and is still listed
 when there is room. At hop 2 and beyond, callers reached through an edited symbol
 come first. Every symbol of a deleted file counts as edited. Without a comparison
-(`--paths`, no previous version, parse errors) the order is by path. An edit
+(`--paths`, no previous version, parse errors) all callers are one group. An edit
 outside every symbol, such as a `use` line, does not mark the symbols of its file
 as edited.
 

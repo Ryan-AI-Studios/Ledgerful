@@ -560,7 +560,9 @@ pub fn compute_blast(
         .map(|s| s.symbol_id)
         .collect();
     let mut hop1_raw = collapse_pairs(query_callers_of(conn, &seed_ids, false)?);
-    let edited_callers = put_first(&mut hop1_raw, &edited_ids);
+    // A reader has the changed files open already.
+    let changed_files: BTreeSet<&str> = seeds.iter().map(|s| s.file_path.as_str()).collect();
+    let edited_callers = put_first(&mut hop1_raw, &edited_ids, &changed_files);
 
     // What a cap leaves of the callers of edited symbols.
     let shown_edges = caps.fanout_per_hop.min(total_budget);
@@ -638,7 +640,7 @@ pub fn compute_blast(
             let mut hop_raw = collapse_pairs(query_callers_of(
                 conn, &frontier, true, /* high conf only */
             )?);
-            put_first(&mut hop_raw, &reached_ids);
+            put_first(&mut hop_raw, &reached_ids, &changed_files);
             let hop_capped =
                 apply_fanout(hop_raw, caps.fanout_per_hop, &mut honesty_notes, hop, "");
             let mut next_reached: BTreeSet<i64> = BTreeSet::new();
@@ -711,8 +713,13 @@ pub fn compute_blast(
 }
 
 /// Move the calls to a symbol of `first` to the front, then the other calls of
-/// those callers, and return the callers. The order inside each group stays.
-fn put_first(edges: &mut [RawEdge], first: &BTreeSet<i64>) -> BTreeSet<i64> {
+/// those callers, and return the callers. In each group callers outside
+/// `changed_files` lead; the order is kept otherwise.
+fn put_first(
+    edges: &mut [RawEdge],
+    first: &BTreeSet<i64>,
+    changed_files: &BTreeSet<&str>,
+) -> BTreeSet<i64> {
     let callers: BTreeSet<i64> = edges
         .iter()
         .filter(|edge| first.contains(&edge.callee_id))
@@ -722,6 +729,7 @@ fn put_first(edges: &mut [RawEdge], first: &BTreeSet<i64>) -> BTreeSet<i64> {
         (
             !first.contains(&edge.callee_id),
             !callers.contains(&edge.caller_id),
+            changed_files.contains(edge.caller_file.as_str()),
         )
     });
     callers
@@ -1586,6 +1594,20 @@ mod tests {
             all.must_touch_files,
             ["src/a.rs", "src/m.rs", "src/y.rs", "src/z.rs"]
         );
+    }
+
+    #[test]
+    fn blast_cap_keeps_callers_from_other_files_first() {
+        // `edited` is called from its own file, which sorts first, and by `z`.
+        let conn = graph(
+            &["edited", "kept"],
+            &[("kept", "edited"), ("z", "edited"), ("a", "kept")],
+        );
+        let packet = compared_packet(&COMPARED[..2]);
+        let blast = blast_of(&conn, &packet, 1, 1);
+        assert_eq!(calls_at(&blast, 1), [("z", "edited")]);
+        let two = blast_of(&conn, &packet, 1, 2);
+        assert_eq!(calls_at(&two, 1), [("kept", "edited"), ("z", "edited")]);
     }
 
     #[test]
