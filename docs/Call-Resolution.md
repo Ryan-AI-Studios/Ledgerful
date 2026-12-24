@@ -42,6 +42,9 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
   can be a foreign function call. Otherwise it is `UNRESOLVED`. A Rust method
   call is outside this: a C function was never a candidate for it.
 - A method, for a plain Rust call `name()`. Only free functions remain.
+- A function of another file, for a plain Rust call `name()`, unless a `use` or
+  `mod` of the calling file names it or the file has a glob import. Without one,
+  the name is a closure, a parameter or a function that a macro writes.
 - A symbol of a Cargo test, bench or example folder, for a Rust method call on
   an unknown receiver and for a plain Rust call that no `use` or `mod` of the
   file names, unless the caller is in such a folder too. The folder is

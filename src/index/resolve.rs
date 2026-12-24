@@ -282,14 +282,20 @@ impl ResolveInput<'_> {
         !self.test_program(c.file_id) || self.test_program(self.caller_file_id)
     }
 
-    /// A plain Rust call `name(..)` never calls a method. Unless a binding of
-    /// the file names it, it does not reach into a test program either.
+    /// A plain Rust call `name(..)` never calls a method. It reaches another
+    /// file only when a `use` or `mod` of the calling file names it, or when the
+    /// file has a glob import (key `*`), and then no test program. Without one,
+    /// `name` is a closure, a parameter or a macro's function.
     fn retain_plain_targets(&self, name: &str, matches: &mut Vec<&ResolveCandidate>) {
         if self.family(self.caller_file_id) != Some(Family::Rust) {
             return;
         }
         let bound = self.caller_bindings.contains_key(name);
-        matches.retain(|c| !c.qualified_name.contains('.') && (bound || self.reaches(c)));
+        let glob = self.caller_bindings.contains_key("*");
+        matches.retain(|c| {
+            !c.qualified_name.contains('.')
+                && (bound || c.file_id == self.caller_file_id || (glob && self.reaches(c)))
+        });
     }
 
     /// Whether the callee can be a foreign function: a callable of its name is
@@ -1023,7 +1029,7 @@ mod tests {
         assert_eq!(r.status, ResolutionStatus::Unresolved);
         // What is left alone is the target.
         let free = cand(2, 20, "handler", "handler", "Function");
-        let r = run_in_files("handler", 10, vec![method.clone(), free], &[]);
+        let r = run_in_files("handler", 10, vec![method.clone(), free], &["handler"]);
         assert_eq!(r.callee_symbol_id, Some(2));
         // A path still reaches the method.
         let r = run_in_files("Lang::handler", 10, vec![method], &[]);
@@ -1043,6 +1049,29 @@ mod tests {
         let set = cand(2, 40, "set", "TempEnv.set", "Function");
         let r = run_in_files("TempEnv::set", 10, vec![set], &[]);
         assert_eq!(r.callee_symbol_id, Some(2));
+    }
+
+    #[test]
+    fn plain_rust_call_reaches_another_file_only_through_an_import() {
+        let other = cand(1, 20, "stop", "stop", "Function");
+        // A closure `stop` in a file that imports nothing of that name.
+        let r = run_in_files("stop", 10, vec![other.clone()], &["start"]);
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+        for import in ["stop", "*"] {
+            let r = run_in_files("stop", 10, vec![other.clone()], &[import]);
+            assert_eq!(r.callee_symbol_id, Some(1), "{import}");
+        }
+        let own = cand(2, 10, "stop", "stop", "Function");
+        let r = run_in_files("stop", 10, vec![other.clone(), own], &[]);
+        assert_eq!(r.callee_symbol_id, Some(2));
+        // A glob import does not reach a test program from product code.
+        let helper = cand(3, 40, "stop", "stop", "Function");
+        let r = run_in_files("stop", 10, vec![helper], &["*"]);
+        assert_eq!(r.status, ResolutionStatus::Unresolved);
+        // Other languages share names without an import.
+        let c = cand(4, 50, "stop", "stop", "Function");
+        let r = run_in_files("stop", 50, vec![c], &[]);
+        assert_eq!(r.callee_symbol_id, Some(4));
     }
 
     #[test]
