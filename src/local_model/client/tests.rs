@@ -3398,3 +3398,28 @@ fn a_cloud_default_without_a_key_asks_the_local_backup() {
     assert_eq!(answer.as_deref(), Ok("here"));
     assert_eq!(requests.calls(), 1);
 }
+
+/// `[AskMeta] provider=` is taken from the answer, also without a local model.
+#[test]
+#[serial_test::serial(env)]
+fn an_answer_names_the_provider_that_gave_it() {
+    use crate::config::model::Provider;
+    let _iso = isolate_cloud_env();
+    let server = MockServer::start();
+    let _requests = answering(&server, 200, "fine");
+    let _key = TempEnv::set("LEDGERFUL_OPENROUTER_ENDPOINT_KEY", "sk-or-test-not-real");
+    let _url = TempEnv::set("OPENROUTER_BASE_URL", &server.base_url());
+    for (local, expected) in [
+        (String::new(), Provider::OpenRouter),
+        (server.base_url(), Provider::Local),
+    ] {
+        let answer = complete_with_hard_deadline(
+            &test_config(&local),
+            &test_messages(),
+            &CompletionOptions::default(),
+            Some(5),
+        )
+        .expect("answer");
+        assert_eq!(answer.provider, expected);
+    }
+}

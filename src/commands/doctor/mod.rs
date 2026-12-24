@@ -189,13 +189,7 @@ pub fn execute_doctor(opts: DoctorRunOpts) -> Result<()> {
         findings.push(f);
     }
 
-    let config = match crate::config::load::load_config(&layout) {
-        Ok(c) => c,
-        Err(_) => {
-            tracing::debug!("doctor config load failed (continuing with defaults)");
-            crate::config::model::Config::default()
-        }
-    };
+    let config = crate::config::load::load_config_or_machine(&layout);
     let mut model_config = config.local_model.clone();
     // Short ping budget so doctor stays snappy. A listening local router
     // that misses this window is `completion-not-ready`, not unreachable

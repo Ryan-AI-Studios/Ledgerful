@@ -199,9 +199,10 @@ fn config_home_inside_the_repository_is_refused() {
     };
     let out = write(&inside);
     assert!(!out.status.success(), "{}", combined(&out));
-    assert!(!inside.join("machine.toml").exists());
+    assert!(!inside.exists(), "a refused write leaves no folder behind");
 
     // Planted by the repository: refused, so both sides are off.
+    std::fs::create_dir_all(&inside).expect("repository folder");
     std::fs::write(
         inside.join("machine.toml"),
         "[answers]\nuse = \"local\"\nurl = \"http://127.0.0.1:9000\"\n",

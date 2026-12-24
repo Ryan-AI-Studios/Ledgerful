@@ -401,7 +401,9 @@ pub fn read_machine(layout: &Layout) -> MachineFile {
     else {
         return MachineFile::broken(
             &path,
-            "is refused (a link, not a regular file, or inside a repository)",
+            "is refused (a link, not a regular file, or inside the repository you are working in; \
+             a home directory under Git counts for every folder in it that is no repository of its own). \
+             Keep it as a plain file outside that repository (LEDGERFUL_CONFIG_HOME names another config directory)",
             true,
         );
     };
@@ -441,6 +443,15 @@ pub fn write_machine(layout: &Layout, models: &MachineModels) -> Result<PathBuf,
     let path = dir.join(MACHINE_FILE);
     let text = toml::to_string_pretty(models).map_err(|e| e.to_string())?;
     let failed = |e: std::io::Error| format!("could not write {}: {e}", path.display());
+    // The folders this call makes, so that a refusal leaves none behind.
+    let made: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|folder| {
+            !folder.as_os_str().is_empty()
+                && matches!(std::fs::symlink_metadata(folder),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect();
     std::fs::create_dir_all(&dir).map_err(failed)?;
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
         return Err(format!(
@@ -469,6 +480,10 @@ pub fn write_machine(layout: &Layout, models: &MachineModels) -> Result<PathBuf,
     if result.is_err() {
         // Best effort: the temporary file is ours.
         let _ = std::fs::remove_file(&temp);
+        // Deepest first; `remove_dir` leaves a folder that is not empty.
+        for folder in &made {
+            let _ = std::fs::remove_dir(folder);
+        }
     }
     result.map(|()| path)
 }
@@ -738,6 +753,50 @@ mod tests {
         );
         crate::local_model::egress::clear_host_config_origins();
         crate::state::rollup::set_test_config_home(previous);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_broken_project_file_is_named_and_keeps_the_machine_address() {
+        let home = tempfile::tempdir().expect("home");
+        let repo = tempfile::tempdir().expect("repo");
+        let previous = crate::state::rollup::set_test_config_home(Some(home.path().to_path_buf()));
+        let layout = Layout::new(camino::Utf8Path::from_path(repo.path()).expect("utf8"));
+        layout.ensure_state_dir().expect("state dir");
+        std::fs::write(layout.config_file(), "not = [ toml").expect("broken project");
+        let url = "http://192.0.2.7:9000";
+        std::fs::write(
+            home.path().join(MACHINE_FILE),
+            format!("[answers]\nuse = \"local\"\nurl = \"{url}\"\n"),
+        )
+        .expect("write machine file");
+        let error = crate::config::load::load_config(&layout).expect_err("broken");
+        assert!(
+            error.to_string().contains(layout.config_file().as_str()),
+            "{error}"
+        );
+        let config = crate::config::load::load_config_or_machine(&layout);
+        assert_eq!(config.local_model.generation_url.as_deref(), Some(url));
+        assert!(
+            crate::local_model::egress::host_named_origins()
+                .contains(&http_origin(url).expect("origin"))
+        );
+        crate::local_model::egress::clear_host_config_origins();
+        crate::state::rollup::set_test_config_home(previous);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_refused_config_home_leaves_no_folder_behind() {
+        let repo = tempfile::tempdir().expect("repo");
+        let home = repo.path().join("made").join("home");
+        let previous = crate::state::rollup::set_test_config_home(Some(home));
+        let layout = Layout::new(camino::Utf8Path::from_path(repo.path()).expect("utf8"));
+        let written = write_machine(&layout, &MachineModels::all_off());
+        crate::state::rollup::set_test_config_home(previous);
+        assert!(written.is_err(), "{written:?}");
+        assert!(!repo.path().join("made").exists());
+        assert!(repo.path().exists());
     }
 
     #[test]

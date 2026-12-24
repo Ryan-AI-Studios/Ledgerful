@@ -279,7 +279,7 @@ pub(crate) async fn status_handler(
 fn compute_status(layout: &Layout) -> Result<StatusResponse> {
     let pending_transactions = count_pending_transactions(layout)?;
     let unaudited_drift = count_unaudited_transactions(layout)?;
-    let config = load_ledger_config(layout).unwrap_or_default();
+    let config = crate::config::load::load_config_or_machine(layout);
 
     let index_ready = layout
         .search_index_dir()
@@ -299,6 +299,7 @@ fn compute_status(layout: &Layout) -> Result<StatusResponse> {
                 .local_model
                 .embedding_url
                 .as_deref()
+                .filter(|url| !url.trim().is_empty())
                 .or_else(|| config.local_model.base_url.as_str().non_empty()),
         ),
         completion_model_reachable: model_reachable(
@@ -306,6 +307,7 @@ fn compute_status(layout: &Layout) -> Result<StatusResponse> {
                 .local_model
                 .generation_url
                 .as_deref()
+                .filter(|url| !url.trim().is_empty())
                 .or_else(|| config.local_model.base_url.as_str().non_empty()),
         ),
         is_demo,
@@ -319,7 +321,8 @@ fn model_reachable(url: Option<&str>) -> bool {
             &crate::local_model::egress::ModelTarget::model(u, "Local model server"),
         )
         .is_ok_and(|target| target.probe(std::time::Duration::from_millis(500))),
-        _ => true,
+        // No model set, or models off: there is nothing to reach.
+        _ => false,
     }
 }
 
@@ -2073,6 +2076,17 @@ mod discovery_contract_tests {
         })
         .unwrap();
         assert_eq!(legacy, list);
+    }
+}
+
+#[cfg(test)]
+mod unset_model_tests {
+    use super::model_reachable;
+
+    #[test]
+    fn an_unset_model_is_not_reachable() {
+        assert!(!model_reachable(None));
+        assert!(!model_reachable(Some("")));
     }
 }
 

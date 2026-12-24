@@ -37,8 +37,10 @@ pub use self::verify::*;
 // Implementation helpers stay internal (pub(crate)) so the facade does not
 // leak env-resolution internals as part of the public API.
 pub(crate) use self::credentials::dotenv_key;
+#[cfg(test)]
+pub(crate) use self::env::LEGACY_TEMPLATE_URLS;
 pub(crate) use self::env::resolve_bridge_config;
-pub(crate) use self::env::resolve_local_model_config;
+pub(crate) use self::env::{old_template_lines, resolve_local_model_config};
 
 #[cfg(test)]
 mod tests {
