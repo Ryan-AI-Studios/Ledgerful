@@ -1,6 +1,7 @@
 use crate::config::model::LocalModelConfig;
 use crate::local_model::egress::QuietSend;
 use crate::local_model::egress::{self, ModelTarget, ModelTimeouts};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 const EMBED_LABEL: &str = "Local embedding model server";
@@ -111,13 +112,21 @@ pub fn check_local_model(config: &LocalModelConfig) -> Result<Dimensions, String
 }
 
 pub fn embed_long_text(config: &LocalModelConfig, text: &str) -> Result<Vec<f32>, String> {
+    embed_long_text_over(&EmbedConnection::default(), config, text)
+}
+
+pub(crate) fn embed_long_text_over(
+    connection: &EmbedConnection,
+    config: &LocalModelConfig,
+    text: &str,
+) -> Result<Vec<f32>, String> {
     // Estimate four bytes per token, with a cap for backends with smaller input limits.
     let max_bytes = config.context_window.saturating_mul(4).min(2000);
     if max_bytes == 0 {
         return Err("Embedding context window must be positive".to_string());
     }
     let chunks = text_chunks(text, max_bytes);
-    let vectors = embed_inputs(config, &chunks)?;
+    let vectors = embed_inputs(connection, config, &chunks)?;
     let width = vectors
         .first()
         .ok_or_else(|| "No embedding returned".to_string())?
@@ -154,6 +163,7 @@ fn text_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
 }
 
 pub(crate) fn embed_inputs(
+    connection: &EmbedConnection,
     config: &LocalModelConfig,
     texts: &[&str],
 ) -> Result<Vec<Vec<f32>>, String> {
@@ -161,7 +171,13 @@ pub(crate) fn embed_inputs(
         .ok_or_else(|| "Embedding backend not configured".to_string())?;
     let mut vectors = Vec::<Vec<f32>>::with_capacity(texts.len());
     for batch in texts.chunks(MAX_BATCH_SIZE) {
-        let received = embed_batch(url, &config.embedding_model, batch, config.timeout_secs)?;
+        let received = embed_batch_over(
+            connection,
+            url,
+            &config.embedding_model,
+            batch,
+            config.timeout_secs,
+        )?;
         if let (Some(previous), Some(first)) = (vectors.first(), received.first())
             && previous.len() != first.len()
         {
@@ -176,7 +192,78 @@ pub(crate) fn embed_inputs(
     Ok(vectors)
 }
 
+/// The agent one caller keeps for its embedding server, with its open
+/// connections (0761). Every request is still authorized on its own.
+#[derive(Default)]
+pub(crate) struct EmbedConnection {
+    /// Origin and agent, from a passed probe until a request fails.
+    kept: Mutex<Option<(String, ureq::Agent)>>,
+}
+
+impl EmbedConnection {
+    fn slot(&self) -> MutexGuard<'_, Option<(String, ureq::Agent)>> {
+        self.kept
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn forget(&self) {
+        *self.slot() = None;
+    }
+
+    /// The agent for `target` and whether the server was probed just now, or
+    /// `None` when the probe fails. `new` asks for one without open connections.
+    fn agent(
+        &self,
+        target: &egress::AuthorizedTarget,
+        timeouts: ModelTimeouts,
+        new: bool,
+    ) -> Option<(ureq::Agent, bool)> {
+        let mut slot = self.slot();
+        if !new
+            && let Some((origin, agent)) = slot.as_ref()
+            && origin == target.origin()
+        {
+            return Some((agent.clone(), false));
+        }
+        *slot = None;
+        // CR3: Fast network probe to prevent 20s TCP hangs when model server is down.
+        if !target.probe(Duration::from_millis(500)) {
+            return None;
+        }
+        let agent = target.kept_agent(timeouts);
+        *slot = Some((target.origin().to_string(), agent.clone()));
+        Some((agent, true))
+    }
+}
+
+/// True when the connection ended with no answer. ureq reports an end inside
+/// the response headers the same way; asking for an embedding again is harmless.
+fn closed_unanswered(error: &ureq::Transport) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    error.kind() == ureq::ErrorKind::Io
+        && std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .is_some_and(|io| matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset))
+}
+
 pub fn embed_batch(
+    base_url: &str,
+    model: &str,
+    texts: &[&str],
+    timeout_secs: u64,
+) -> Result<Vec<Vec<f32>>, String> {
+    embed_batch_over(
+        &EmbedConnection::default(),
+        base_url,
+        model,
+        texts,
+        timeout_secs,
+    )
+}
+
+fn embed_batch_over(
+    connection: &EmbedConnection,
     base_url: &str,
     model: &str,
     texts: &[&str],
@@ -198,36 +285,50 @@ pub fn embed_batch(
     let url = format!("{base_url}/v1/embeddings");
     tracing::debug!("Using embedding origin: {}", egress::shown_origin(&url));
 
-    let target = egress::authorize(&ModelTarget::model(base_url, EMBED_LABEL))
-        .map_err(|refusal| refusal.reason().to_string())?;
-
-    // CR3: Fast network probe to prevent 20s TCP hangs when model server is down.
-    if !target.probe(Duration::from_millis(500)) {
-        return Err(format!(
-            "Local embedding model server at {} is unreachable",
-            egress::shown_origin(base_url)
-        ));
-    }
-
     let body = serde_json::json!({
         "model": model,
         "input": texts,
     });
-
-    let agent = target.agent(ModelTimeouts {
+    let timeouts = ModelTimeouts {
         connect: Some(Duration::from_secs(std::cmp::min(timeout_secs, 5))),
         read: Some(Duration::from_secs(timeout_secs)),
         write: Some(Duration::from_secs(30)),
-    });
+    };
+    let unreachable = || {
+        format!(
+            "Local embedding model server at {} is unreachable",
+            egress::shown_origin(base_url)
+        )
+    };
 
-    let response = agent
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .send_json_quiet(&body)
-        .map_err(|e| match e {
-            ureq::Error::Status(code, response) => {
+    // Set for the one repeat after a kept connection turned out to be closed.
+    let mut resent = false;
+    let response = loop {
+        let target =
+            egress::authorize(&ModelTarget::model(base_url, EMBED_LABEL)).map_err(|refusal| {
+                connection.forget();
+                refusal.reason().to_string()
+            })?;
+        let (agent, probed) = connection
+            .agent(&target, timeouts, resent)
+            .ok_or_else(unreachable)?;
+
+        let dials = egress::dials_on_this_thread();
+        let sent = agent
+            .post(&url)
+            // ureq drops the socket timeouts of a connection it keeps; only a
+            // request deadline puts one back.
+            .timeout(Duration::from_secs(timeout_secs))
+            .set("Content-Type", "application/json")
+            .send_json_quiet(&body);
+        if sent.is_err() {
+            connection.forget();
+        }
+        match sent {
+            Ok(response) => break response,
+            Err(ureq::Error::Status(code, response)) => {
                 let msg = response.into_string().unwrap_or_default();
-                if code == 400 && msg.contains("pooling type none") {
+                return Err(if code == 400 && msg.contains("pooling type none") {
                     "Embedding server returned 400: Model is using 'pooling type none'. \
                          To use embeddings, start llama-server with --embedding or --pooling flags."
                         .to_string()
@@ -236,23 +337,37 @@ pub fn embed_batch(
                         "Embedding server returned {code}: {}",
                         msg.chars().take(200).collect::<String>()
                     )
-                }
+                });
             }
-            ureq::Error::Transport(inner) => {
-                format!(
+            Err(ureq::Error::Transport(inner)) => {
+                let reused = egress::dials_on_this_thread() == dials;
+                if reused && !resent && closed_unanswered(&inner) {
+                    resent = true;
+                    continue;
+                }
+                // Without a probe before it, a dead server shows up here.
+                if !probed
+                    && inner.kind() == ureq::ErrorKind::ConnectionFailed
+                    && !target.probe(Duration::from_millis(500))
+                {
+                    return Err(unreachable());
+                }
+                return Err(format!(
                     "Embedding server unreachable: {}",
                     egress::transport_reason(&inner)
-                )
+                ));
             }
-        })?;
+        }
+    };
 
     // 0614 P6: model POSTs follow no redirect.
-    egress::refuse_redirect(EMBED_LABEL, response.status())?;
-    let value: serde_json::Value = response
-        .into_json()
-        .map_err(|e| format!("Failed to parse embedding response: {e}"))?;
-
-    decode_embeddings(&value, texts.len())
+    egress::refuse_redirect(EMBED_LABEL, response.status()).inspect_err(|_| connection.forget())?;
+    // Reads the body to its end, which hands the connection back to the agent.
+    response
+        .into_json::<serde_json::Value>()
+        .map_err(|e| format!("Failed to parse embedding response: {e}"))
+        .and_then(|value| decode_embeddings(&value, texts.len()))
+        .inspect_err(|_| connection.forget())
 }
 
 fn decode_embeddings(value: &serde_json::Value, inputs: usize) -> Result<Vec<Vec<f32>>, String> {
@@ -374,7 +489,7 @@ mod tests {
         let mut texts = vec!["first"; MAX_BATCH_SIZE];
         texts.push("last");
         assert!(
-            embed_inputs(&config, &texts)
+            embed_inputs(&EmbedConnection::default(), &config, &texts)
                 .unwrap_err()
                 .contains("Embedding width changed across batches")
         );
@@ -795,5 +910,327 @@ mod no_network_d2_tests {
         let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
         assert!(optional_embed_tcp_down(&embed_config(&probe.url())));
         assert_eq!(probe.accepts(), 0);
+    }
+}
+
+/// 0761: one kept connection for many requests.
+#[cfg(test)]
+mod kept_connection_tests {
+    use super::*;
+    use crate::semantic::embedder::SemanticEmbedder;
+    use crate::util::network::NO_NETWORK_ENV;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread::JoinHandle;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    /// What the server does with the requests of one connection.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        /// Answer each with a `Content-Length`.
+        Every,
+        /// Answer each in chunks.
+        Chunked,
+        /// Answer the first, say `Connection: close`, and close.
+        SayClose,
+        /// Answer the first; read the second and close without a word.
+        CloseOnSecond,
+        /// Answer the first; read the second and never answer it.
+        HangOnSecond,
+        /// Read the first and close without a word.
+        Never,
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        accepts: AtomicUsize,
+        /// Connections that carried at least one request.
+        used: AtomicUsize,
+        requests: AtomicUsize,
+        stop: AtomicBool,
+        open: Mutex<Vec<TcpStream>>,
+    }
+
+    struct Server {
+        url: String,
+        seen: Arc<Seen>,
+        accepting: Option<JoinHandle<()>>,
+    }
+
+    impl Server {
+        fn start(answer: Answer) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let seen = Arc::new(Seen::default());
+            let shared = Arc::clone(&seen);
+            let accepting = std::thread::spawn(move || {
+                while !shared.stop.load(Ordering::SeqCst) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    shared.accepts.fetch_add(1, Ordering::SeqCst);
+                    stream.set_nonblocking(false).unwrap();
+                    shared
+                        .open
+                        .lock()
+                        .unwrap()
+                        .push(stream.try_clone().unwrap());
+                    let seen = Arc::clone(&shared);
+                    std::thread::spawn(move || serve(stream, answer, &seen));
+                }
+            });
+            Self {
+                url,
+                seen,
+                accepting: Some(accepting),
+            }
+        }
+
+        /// Stop listening and close every connection.
+        fn die(&mut self) {
+            self.seen.stop.store(true, Ordering::SeqCst);
+            if let Some(accepting) = self.accepting.take() {
+                accepting.join().unwrap();
+            }
+            for stream in self.seen.open.lock().unwrap().drain(..) {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+
+        fn accepts(&self) -> usize {
+            self.seen.accepts.load(Ordering::SeqCst)
+        }
+
+        fn used(&self) -> usize {
+            self.seen.used.load(Ordering::SeqCst)
+        }
+
+        fn requests(&self) -> usize {
+            self.seen.requests.load(Ordering::SeqCst)
+        }
+
+        fn config(&self) -> LocalModelConfig {
+            LocalModelConfig {
+                base_url: String::new(),
+                embedding_url: Some(self.url.clone()),
+                embedding_model: "embed-test".to_string(),
+                timeout_secs: 5,
+                ..LocalModelConfig::default()
+            }
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.die();
+        }
+    }
+
+    /// Read one request whole; false when the client has closed.
+    fn read_request(reader: &mut BufReader<TcpStream>) -> bool {
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                return false;
+            }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).is_ok()
+    }
+
+    fn serve(stream: TcpStream, answer: Answer, seen: &Seen) {
+        const BODY: &str = r#"{"data":[{"embedding":[1.0,2.0]}]}"#;
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut number = 0;
+        while read_request(&mut reader) {
+            number += 1;
+            if number == 1 {
+                seen.used.fetch_add(1, Ordering::SeqCst);
+            }
+            seen.requests.fetch_add(1, Ordering::SeqCst);
+            match answer {
+                Answer::Never => break,
+                Answer::CloseOnSecond if number == 2 => break,
+                Answer::HangOnSecond if number == 2 => {
+                    let _ = reader.read(&mut [0; 1]);
+                    break;
+                }
+                _ => {}
+            }
+            let response = match answer {
+                Answer::Chunked => format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{BODY}\r\n0\r\n\r\n",
+                    BODY.len()
+                ),
+                Answer::SayClose => format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{BODY}",
+                    BODY.len()
+                ),
+                _ => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{BODY}",
+                    BODY.len()
+                ),
+            };
+            if writer.write_all(response.as_bytes()).is_err() {
+                break;
+            }
+            if matches!(answer, Answer::SayClose) {
+                break;
+            }
+        }
+        // `Seen::open` holds another handle, so dropping would not close.
+        let _ = writer.shutdown(Shutdown::Both);
+    }
+
+    fn send(connection: &EmbedConnection, url: &str) -> Result<Vec<Vec<f32>>, String> {
+        embed_batch_over(connection, url, "embed-test", &["x"], 5)
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn requests_at_a_time_share_that_many_connections() {
+        const AT_A_TIME: usize = 4;
+        for answer in [Answer::Every, Answer::Chunked] {
+            let server = Server::start(answer);
+            let embedder = SemanticEmbedder::new(server.config());
+            std::thread::scope(|scope| {
+                for _ in 0..AT_A_TIME {
+                    scope.spawn(|| {
+                        for _ in 0..10 {
+                            embedder.embed_batch(&["x"]).unwrap();
+                        }
+                    });
+                }
+            });
+            assert_eq!(server.requests(), 40);
+            assert!(server.used() <= AT_A_TIME, "{}", server.used());
+            // The one extra is the probe.
+            assert!(server.accepts() <= AT_A_TIME + 1, "{}", server.accepts());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn requests_in_turn_use_one_connection_after_the_probe() {
+        let server = Server::start(Answer::Every);
+        let embedder = SemanticEmbedder::new(server.config());
+        for _ in 0..3 {
+            embedder.embed_batch(&["x"]).unwrap();
+            embedder.embed("x").unwrap();
+        }
+        assert_eq!(server.requests(), 6);
+        assert_eq!(server.used(), 1);
+        assert_eq!(server.accepts(), 2);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_server_that_says_close_after_each_answer_works() {
+        let server = Server::start(Answer::SayClose);
+        let connection = EmbedConnection::default();
+        for _ in 0..3 {
+            assert_eq!(send(&connection, &server.url), Ok(vec![vec![1.0, 2.0]]));
+        }
+        assert_eq!(server.requests(), 3);
+        assert_eq!(server.used(), 3);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_kept_connection_closed_without_answer_is_repeated_once() {
+        let server = Server::start(Answer::CloseOnSecond);
+        let connection = EmbedConnection::default();
+        for _ in 0..2 {
+            assert_eq!(send(&connection, &server.url), Ok(vec![vec![1.0, 2.0]]));
+        }
+        assert_eq!(server.requests(), 3);
+        assert_eq!(server.used(), 2);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_new_connection_closed_without_answer_is_not_repeated() {
+        let server = Server::start(Answer::Never);
+        let error = send(&EmbedConnection::default(), &server.url).unwrap_err();
+        assert!(
+            error.starts_with("Embedding server unreachable:"),
+            "{error}"
+        );
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_silent_kept_connection_times_out_without_a_repeat() {
+        let server = Server::start(Answer::HangOnSecond);
+        let connection = EmbedConnection::default();
+        send(&connection, &server.url).unwrap();
+        let error = send(&connection, &server.url).unwrap_err();
+        assert!(
+            error.starts_with("Embedding server unreachable:"),
+            "{error}"
+        );
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_server_that_dies_between_requests_is_reported_unreachable() {
+        let mut server = Server::start(Answer::Every);
+        let connection = EmbedConnection::default();
+        send(&connection, &server.url).unwrap();
+        server.die();
+        // Once without a probe before the request, once with it.
+        for _ in 0..2 {
+            let error = send(&connection, &server.url).unwrap_err();
+            assert!(error.ends_with("is unreachable"), "{error}");
+        }
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_refusal_after_a_success_sends_nothing_and_drops_the_agent() {
+        let server = Server::start(Answer::Every);
+        let connection = EmbedConnection::default();
+        send(&connection, &server.url).unwrap();
+        let accepts = server.accepts();
+
+        let error = send(&connection, "http://192.0.2.1:9").unwrap_err();
+        assert!(error.contains("not authorized"), "{error}");
+        assert!(connection.slot().is_none());
+
+        send(&connection, &server.url).unwrap();
+        let accepts_again = server.accepts();
+        assert!(accepts_again > accepts, "a refused agent was used again");
+
+        let _flag = TempEnv::set(NO_NETWORK_ENV, "1");
+        assert_eq!(
+            send(&connection, &server.url),
+            Err("Model network access is disabled by LEDGERFUL_NO_NETWORK.".to_string())
+        );
+        assert!(connection.slot().is_none());
+        assert_eq!(server.requests(), 2);
+        assert_eq!(server.accepts(), accepts_again);
     }
 }

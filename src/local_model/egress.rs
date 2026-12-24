@@ -615,6 +615,22 @@ impl AuthorizedTarget {
     /// ureq agent for this destination: the given timeouts, the model
     /// [`resolver`], no proxy from the environment, no redirects.
     pub(crate) fn agent(&self, timeouts: ModelTimeouts) -> ureq::Agent {
+        self.agent_builder(timeouts).build()
+    }
+
+    /// [`Self::agent`] for many requests, some at a time: ureq keeps only one
+    /// idle connection per host unless told otherwise.
+    pub(crate) fn kept_agent(&self, timeouts: ModelTimeouts) -> ureq::Agent {
+        self.agent_builder(timeouts)
+            .max_idle_connections_per_host(KEPT_IDLE_CONNECTIONS)
+            .build()
+    }
+
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    fn agent_builder(&self, timeouts: ModelTimeouts) -> ureq::AgentBuilder {
         let mut builder = ureq::AgentBuilder::new()
             .resolver(resolver())
             .redirects(0)
@@ -628,7 +644,7 @@ impl AuthorizedTarget {
         if let Some(write) = timeouts.write {
             builder = builder.timeout_write(write);
         }
-        builder.build()
+        builder
     }
 
     /// TCP reachability probe (no HTTP) to the host and effective port the
@@ -932,8 +948,23 @@ fn connect_before_deadline(
     }
 }
 
+/// Most idle connections a kept agent holds (ureq's own limit for all hosts).
+const KEPT_IDLE_CONNECTIONS: usize = 100;
+
+thread_local! {
+    static DIALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many model connections this thread has set out to open. ureq resolves
+/// only for a new connection, so a request that leaves the number unchanged
+/// went over a kept one.
+pub(crate) fn dials_on_this_thread() -> u64 {
+    DIALS.with(std::cell::Cell::get)
+}
+
 /// Resolve a `host:port` net location for a model connection.
 pub(crate) fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    DIALS.with(|dials| dials.set(dials.get() + 1));
     if let Some((host, port)) = netloc.rsplit_once(':')
         && let Ok(port) = port.parse::<u16>()
         && let Some(addrs) = static_localhost(host, port)
