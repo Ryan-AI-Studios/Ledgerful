@@ -123,10 +123,14 @@ if bash "$SCRIPT" --write --docs-dir "${TMP}/zero" --fixtures-dir "${FIXTURES}/z
   else
     assert_pass "zero open PRs omits Open version PR"
   fi
-  if grep -Fq '2026-01-01' "${TMP}/zero/installation.md"; then
-    assert_pass "as-of date is written"
+  # The date is when the index was read, not when the manifest was published.
+  if grep -Fq 'Ledgerful`, checked 2026-01-01)' "${TMP}/zero/installation.md" \
+    && grep -Fq '(checked 2026-01-01); GitHub' "${TMP}/zero/package-distribution.md" \
+    && grep -Fq 'Ledgerful`, checked 2026-01-01)' "${TMP}/zero/package-distribution.md" \
+    && grep -Eq 'live on winget at [*][*][^*]+[*][*], checked 2026-01-01' "${TMP}/zero/package-distribution.md"; then
+    assert_pass "as-of date is written as the date of the check"
   else
-    assert_fail "as-of date is written"
+    assert_fail "as-of date is written as the date of the check"
   fi
 else
   assert_fail "zero-pr write+check"

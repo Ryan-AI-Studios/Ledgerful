@@ -154,11 +154,11 @@ $facts = Get-Facts
 $prClause = Get-PrClause $facts.Prs
 $lag = Get-LagClause $facts.Index $facts.Tag
 
-$i57 = "community index is live at **$($facts.Index)** (``microsoft/winget-pkgs`` ``manifests/l/Ledgerful/Ledgerful``, $($facts.Date)). GitHub Release **$($facts.TagV)** is published$lag$prClause"
+$i57 = "community index is live at **$($facts.Index)** (``microsoft/winget-pkgs`` ``manifests/l/Ledgerful/Ledgerful``, checked $($facts.Date)). GitHub Release **$($facts.TagV)** is published$lag$prClause"
 $p13Lag = if ($facts.Index -eq $facts.Tag) { "" } else { ", index may lag" }
-$p13 = "Live at **$($facts.Index)** (manifests $($facts.Date)); GitHub **$($facts.TagV)** published$p13Lag.$prClause"
-$p191 = "live on winget at **$($facts.Index)** (``microsoft/winget-pkgs`` ``manifests/l/Ledgerful/Ledgerful``, $($facts.Date)). GitHub Release **$($facts.TagV)** is published$lag$prClause"
-$p215 = "live on winget at **$($facts.Index)**, manifests $($facts.Date)"
+$p13 = "Live at **$($facts.Index)** (checked $($facts.Date)); GitHub **$($facts.TagV)** published$p13Lag.$prClause"
+$p191 = "live on winget at **$($facts.Index)** (``microsoft/winget-pkgs`` ``manifests/l/Ledgerful/Ledgerful``, checked $($facts.Date)). GitHub Release **$($facts.TagV)** is published$lag$prClause"
+$p215 = "live on winget at **$($facts.Index)**, checked $($facts.Date)"
 $p217Lag = if ($facts.Index -eq $facts.Tag) { "." } else { "; do not claim $($facts.Tag) live until that directory exists." }
 $p217 = "community index **$($facts.Index)**. GitHub Release **$($facts.TagV)** is published (checked $($facts.Date))$p217Lag$prClause"
 
@@ -166,7 +166,7 @@ if ($Write) {
     Set-Site $installMd "I-57" $i57 'community index is live at \*\*[^*]+\*\* \([^)]+\)\. GitHub Release \*\*v[^*]+\*\* is published; do not claim winget [0-9.]+ until [^.]*\.'
     Set-Site $pkgMd "P-13" $p13 'Live at \*\*[^*]+\*\* \([^)]+\); GitHub \*\*v[^*]+\*\* published, index may lag'
     Set-Site $pkgMd "P-191" $p191 'live on winget at \*\*[^*]+\*\* \([^)]+\)\. GitHub Release \*\*v[^*]+\*\* is published; do not claim [a-z0-9. -]+ until [^.]*\.'
-    Set-Site $pkgMd "P-215" $p215 'live on winget at \*\*[^*]+\*\*, `winget search` [0-9-]+|live on winget at \*\*[^*]+\*\*, manifests [0-9-]+'
+    Set-Site $pkgMd "P-215" $p215 'live on winget at \*\*[^*]+\*\*, `winget search` [0-9-]+|live on winget at \*\*[^*]+\*\*, (?:manifests|checked) [0-9-]+'
     Set-Site $pkgMd "P-217" $p217 'community index \*\*[^*]+\*\*\. GitHub Release \*\*v[^*]+\*\* published [0-9-]+; do not claim [0-9.]+ live until [^.]*\.'
     $prOut = if ([string]::IsNullOrWhiteSpace($facts.Prs)) { "none" } else { $facts.Prs }
     Write-Host "refresh-distribution-floors: write index=$($facts.Index) latest=$($facts.TagV) date=$($facts.Date) prs=$prOut"
