@@ -140,8 +140,13 @@ pub(crate) fn load_config_and_host_urls(
         return Ok((loaded, host_urls));
     };
 
-    let (config, unknown) = miette::WrapErr::wrap_err_with(parse_project_toml(&content), || {
-        format!("Cannot read the project config {path}: fix or delete that file")
+    let (config, unknown) = parse_project_toml(&content).map_err(|error| {
+        let line = error_line(&content, &error)
+            .map(|line| format!(", line {line}"))
+            .unwrap_or_default();
+        error.wrap_err(format!(
+            "Cannot read the project config {path}{line}: fix or delete that file"
+        ))
     })?;
     Ok((
         finalize_loaded(config, unknown, &machine.models)?,
@@ -470,6 +475,16 @@ fn finalize_config(content: String, unknown: Vec<String>) -> Result<(Config, Vec
     let config: Config =
         toml::from_str(&content).map_err(|e| ConfigError::ParseFailed { source: e })?;
     finalize_loaded(config, unknown, &MachineModels::default())
+}
+
+/// The line where reading stopped. The parser's own text is not shown: it can
+/// quote the line, and that can hold a key.
+fn error_line(content: &str, error: &miette::Report) -> Option<usize> {
+    let ConfigError::ParseFailed { source } = error.downcast_ref::<ConfigError>()? else {
+        return None;
+    };
+    let before = content.get(..source.span()?.start)?;
+    Some(before.matches('\n').count() + 1)
 }
 
 /// Model endpoint URLs named by `config` (before environment resolution).
@@ -980,6 +995,30 @@ x = 1
             ),
             "{error:?}"
         );
+    }
+
+    /// 0776: the line is named, its text is not.
+    #[test]
+    fn a_settings_error_has_a_line_and_no_text_of_the_file() {
+        for (content, line) in [
+            (
+                "[ask]\n\n[[ask.providers.priority]]\nbackend = \"sk-secret\"\n",
+                4,
+            ),
+            ("[ask]\nbroken sk-secret\n", 2),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = camino::Utf8Path::from_path(tmp.path()).expect("utf8 path");
+            let layout = crate::state::layout::Layout::new(root);
+            std::fs::create_dir_all(layout.config_file().parent().expect("parent"))
+                .expect("state dir");
+            std::fs::write(layout.config_file(), content).expect("write config");
+            let error = super::load_config_and_host_urls(&layout, &Default::default())
+                .expect_err("the file is broken")
+                .to_string();
+            assert!(error.contains(&format!(", line {line}:")), "{error}");
+            assert!(!error.contains("sk-secret"), "{error}");
+        }
     }
 
     #[test]

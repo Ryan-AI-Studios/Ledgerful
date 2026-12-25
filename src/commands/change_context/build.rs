@@ -801,7 +801,8 @@ pub(crate) fn summarize_affected_flows(
     detail: ChangeContextDetail,
 ) -> AffectedFlowsSummary {
     use crate::impact::enrichment::affected_flows::{
-        AffectedFlowsOpts, AffectedFlowsReport, compute_affected_flows,
+        AffectedFlowsOpts, AffectedFlowsReport, EditedSymbols, FLOWS_CAP,
+        compute_packet_affected_flows,
     };
 
     let sample_cap = match detail {
@@ -816,13 +817,25 @@ pub(crate) fn summarize_affected_flows(
         let opts = AffectedFlowsOpts {
             head_hash: impact.head_hash.clone(),
         };
-        compute_affected_flows(conn, &impact.changes, impact.blast_radius.as_ref(), &opts)
+        compute_packet_affected_flows(conn, impact, &opts)
             .unwrap_or_else(|_| AffectedFlowsReport::unavailable())
     };
 
     // Token budget: sample only; flowCount/flowTotal stay full-report counts.
     if report.flows.len() > sample_cap {
+        let edited = EditedSymbols::of(impact);
+        report.flows.sort_by_cached_key(|flow| edited.rank(flow));
         report.flows.truncate(sample_cap);
+        // Nothing to lead with when no function is known to be edited.
+        let order = match report.flows.first().map(|flow| edited.rank(flow)) {
+            Some(0) => ", edited handlers first",
+            Some(1) => ", callers of edited functions first",
+            _ => "",
+        };
+        report.notes.push(format!(
+            "{sample_cap} of {} routes shown{order}; `ledgerful scan --impact --json` lists up to {FLOWS_CAP}.",
+            report.flow_total
+        ));
     }
     report
 }

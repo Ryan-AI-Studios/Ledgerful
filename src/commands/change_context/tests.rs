@@ -1363,6 +1363,108 @@ fn summarize_affected_flows_sample_caps_by_detail() {
     // No huge arrays on either detail.
     assert!(minimal.flows.len() <= 5);
     assert!(standard.flows.len() <= 10);
+
+    // 0776: a shortened list says so; a complete one does not.
+    let shortened = |report: &AffectedFlowsSummary, text: &str| {
+        report.notes.iter().any(|note| note.starts_with(text))
+    };
+    assert!(shortened(&minimal, "5 of 15 routes shown"));
+    assert!(shortened(&standard, "10 of 15 routes shown"));
+    let few = ImpactPacket {
+        affected_flows: Some(make_available_flows(5)),
+        ..ImpactPacket::default()
+    };
+    let few = summarize_affected_flows(&storage, &few, ChangeContextDetail::Minimal);
+    assert!(!few.notes.iter().any(|note| note.contains("routes shown")));
+    let _ = storage.shutdown();
+}
+
+/// 0776: the sample keeps the route whose handler was edited, then the one whose
+/// handler calls an edited function, however late they are in the alphabet.
+#[test]
+fn summarize_affected_flows_sample_leads_with_edited_handlers() {
+    use crate::impact::packet::{
+        BlastEdge, FileBasis, PreviousContent, SymbolChange, SymbolComparison, symbol_id,
+    };
+    use crate::index::symbols::{Symbol, SymbolKind};
+    use std::collections::BTreeMap;
+
+    let tmp = tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+    let layout = Layout::new(root);
+    layout.ensure_state_dir().unwrap();
+    let storage =
+        StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path()).unwrap();
+
+    let symbol = |name: &str| Symbol {
+        name: name.to_string(),
+        kind: SymbolKind::Function,
+        is_public: false,
+        cognitive_complexity: None,
+        cyclomatic_complexity: None,
+        line_start: None,
+        line_end: None,
+        qualified_name: None,
+        byte_start: None,
+        byte_end: None,
+        entrypoint_kind: None,
+        metadata: BTreeMap::new(),
+    };
+    let file = |path: &str, symbols: &[(&str, SymbolChange)]| {
+        let mut changed = make_changed(path);
+        changed.symbols = Some(symbols.iter().map(|(name, _)| symbol(name)).collect());
+        let basis = FileBasis {
+            previous: PreviousContent::Unknown,
+            previous_symbols: None,
+            comparison: SymbolComparison {
+                symbol_changes: symbols
+                    .iter()
+                    .map(|(name, change)| (symbol_id(&symbol(name)), *change))
+                    .collect(),
+                ..Default::default()
+            },
+        };
+        (changed, basis)
+    };
+    let files = [
+        file("src/h14.rs", &[("h14", SymbolChange::Modified)]),
+        file("src/h01.rs", &[("h01", SymbolChange::Unchanged)]),
+        file("src/helper.rs", &[("helper", SymbolChange::Modified)]),
+    ];
+    let mut impact = ImpactPacket {
+        affected_flows: Some(make_available_flows(15)),
+        blast_radius: Some(BlastRadius {
+            edges: vec![BlastEdge {
+                hop: 1,
+                direction: "caller".into(),
+                from_symbol: "h13".into(),
+                from_file: "src/h13.rs".into(),
+                to_symbol: "helper".into(),
+                to_file: "src/helper.rs".into(),
+                resolution_status: String::new(),
+                evidence: String::new(),
+                confidence: None,
+                expandable: false,
+                confidence_class: Default::default(),
+                callee_id: None,
+            }],
+            ..Default::default()
+        }),
+        ..ImpactPacket::default()
+    };
+    impact.change_basis.files =
+        Some(BTreeMap::from_iter(files.iter().map(|(changed, basis)| {
+            (changed.path.clone(), basis.clone())
+        })));
+    impact.changes = files.into_iter().map(|(changed, _)| changed).collect();
+
+    let sample = summarize_affected_flows(&storage, &impact, ChangeContextDetail::Minimal);
+    let paths: Vec<&str> = sample
+        .flows
+        .iter()
+        .map(|flow| flow.path_pattern.as_str())
+        .collect();
+    assert_eq!(paths, ["/p14", "/p13", "/p00", "/p01", "/p02"]);
     let _ = storage.shutdown();
 }
 

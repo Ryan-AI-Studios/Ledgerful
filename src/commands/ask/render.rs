@@ -51,49 +51,7 @@ pub(crate) fn execute_ask_with_providers(
                 // Cloud egress is sanitized once inside `complete_with_options` (RT-A1,
                 // 0534) before any Ollama Cloud / OpenRouter / Gemini-fallback call. The
                 // Local arm stays raw by design (local-first). Do not sanitize again here.
-                // Apply per-provider overrides from ProviderEntry (TA14 R1)
-                let mut provider_config = config.local_model.clone();
-                if let Some(ref model) = entry.model {
-                    provider_config.generation_model = model.clone();
-                }
-                if let Some(base_url) = entry.base_url.as_ref().filter(|u| !u.trim().is_empty()) {
-                    // For OllamaCloud, override ollama_cloud_url; for Local, override base_url
-                    match entry.backend {
-                        Provider::OllamaCloud => {
-                            // 0614 D1: the egress origin gate decides whether
-                            // a key may go to this URL (built-in origin for a
-                            // provider key, the paired origin for the
-                            // dedicated endpoint key).
-                            provider_config.ollama_cloud_url = Some(base_url.clone());
-                        }
-                        Provider::Local => {
-                            // 0614 M-03: the entry URL is the destination; an
-                            // inherited generation_url must not win over it.
-                            provider_config.base_url = base_url.clone();
-                            provider_config.generation_url = None;
-                        }
-                        Provider::OpenRouter => {
-                            // OpenRouter uses its own base_url in the fallback chain
-                        }
-                        _ => {}
-                    }
-                }
-                // 0614 D1: `api_key_env` may name only the Ollama key variables
-                // (resolved through the credential resolver: process env, then
-                // the repository-root .env) or the dedicated endpoint key (used
-                // by the cloud arm itself). Any other name is ignored with a
-                // warning that names the entry, never a value.
-                if entry.backend == Provider::OllamaCloud
-                    && let Some(ref key_env) = entry.api_key_env
-                {
-                    apply_ollama_api_key_env(&mut provider_config, key_env);
-                }
-                // For OllamaCloud, apply model override to ollama_cloud_model
-                if entry.backend == Provider::OllamaCloud
-                    && let Some(ref model) = entry.model
-                {
-                    provider_config.ollama_cloud_model = Some(model.clone());
-                }
+                let mut provider_config = entry_config(config, entry);
 
                 // Per-entry timeout on Local primary when CLI omitted: set on
                 // config so complete uses it for local while cloud fallback
@@ -195,7 +153,9 @@ pub(crate) fn execute_ask_with_providers(
                         let err_str = if entry.backend != Provider::Local
                             && text == crate::local_model::client::NO_MODEL_CONFIGURED
                         {
-                            "its API key or settings are missing".to_string()
+                            format!(
+                                "{provider_name} is skipped: its API key or settings are missing"
+                            )
                         } else {
                             crate::commands::ask::sanitize_error_for_logging(&text)
                         };
@@ -283,6 +243,60 @@ pub(crate) fn execute_ask_with_providers(
     };
     render_retrieved_context_for(relevant_chunks, cause);
     Ok(())
+}
+
+/// The settings a request for this list entry uses: the project's, with the
+/// entry's own model, address and key name (TA14 R1).
+pub(crate) fn entry_config(
+    config: &Config,
+    entry: &crate::config::model::ProviderEntry,
+) -> crate::config::model::LocalModelConfig {
+    use crate::config::model::Provider;
+    let mut provider_config = config.local_model.clone();
+    // An empty model means the default of the service.
+    let model = entry.model.as_ref().filter(|m| !m.trim().is_empty());
+    if let Some(model) = model {
+        provider_config.generation_model = model.clone();
+    }
+    if let Some(base_url) = entry.base_url.as_ref().filter(|u| !u.trim().is_empty()) {
+        // For OllamaCloud, override ollama_cloud_url; for Local, override base_url
+        match entry.backend {
+            Provider::OllamaCloud => {
+                // 0614 D1: the egress origin gate decides whether
+                // a key may go to this URL (built-in origin for a
+                // provider key, the paired origin for the
+                // dedicated endpoint key).
+                provider_config.ollama_cloud_url = Some(base_url.clone());
+            }
+            Provider::Local => {
+                // 0614 M-03: the entry URL is the destination; an
+                // inherited generation_url must not win over it.
+                provider_config.base_url = base_url.clone();
+                provider_config.generation_url = None;
+            }
+            Provider::OpenRouter => {
+                // OpenRouter uses its own base_url in the fallback chain
+            }
+            _ => {}
+        }
+    }
+    // 0614 D1: `api_key_env` may name only the Ollama key variables
+    // (resolved through the credential resolver: process env, then
+    // the repository-root .env) or the dedicated endpoint key (used
+    // by the cloud arm itself). Any other name is ignored with a
+    // warning that names the entry, never a value.
+    if entry.backend == Provider::OllamaCloud
+        && let Some(ref key_env) = entry.api_key_env
+    {
+        apply_ollama_api_key_env(&mut provider_config, key_env);
+    }
+    // For OllamaCloud, apply model override to ollama_cloud_model
+    if entry.backend == Provider::OllamaCloud
+        && let Some(model) = model
+    {
+        provider_config.ollama_cloud_model = Some(model.clone());
+    }
+    provider_config
 }
 
 /// Apply an Ollama Cloud entry's `api_key_env` (0614 D1, spec §3.3.8).
@@ -1161,6 +1175,22 @@ mod origin_d1_tests {
                 .iter()
                 .any(|body| body.contains("some/listed-model")),
             "the model of the entry was not sent"
+        );
+
+        // An empty model means the default, not a model without a name.
+        let sent = openrouter.bodies().len();
+        let unnamed = ProviderEntry {
+            model: Some(String::new()),
+            ..entry(Provider::OpenRouter)
+        };
+        run_entries(&config, &[unnamed]);
+        let bodies = openrouter.bodies();
+        assert!(bodies.len() > sent, "the listed service was not asked");
+        assert!(
+            bodies[sent..]
+                .iter()
+                .all(|body| !body.replace(' ', "").contains("\"model\":\"\"")),
+            "an empty model was sent"
         );
 
         let before = openrouter.accepts();
