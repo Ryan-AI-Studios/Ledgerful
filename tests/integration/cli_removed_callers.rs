@@ -468,3 +468,39 @@ fn a_private_import_of_a_moved_function_hides_no_outside_caller__slow() {
         }
     }
 }
+
+/// 0784: of two methods with one name in a file, only the one that still makes
+/// the call is told.
+#[test]
+#[allow(non_snake_case)]
+fn a_caller_is_told_from_its_namesake_in_the_same_file__slow() {
+    let users = |a: &str, b: &str| {
+        format!(
+            "pub struct A;\npub struct B;\n\n\
+             impl A {{\n    pub fn run(&self) {{\n        {a}\n    }}\n}}\n\n\
+             impl B {{\n    pub fn run(&self) {{\n        {b}\n    }}\n}}\n"
+        )
+    };
+    const CALL: &str = "crate::a::helper();";
+    for (a, b) in [("", CALL), (CALL, "")] {
+        let tmp = tempdir().unwrap();
+        let root = nested_repo_root(tmp.path());
+        start(&root);
+        write(&root, "src/user.rs", &users(CALL, CALL));
+        write(&root, "src/twin.rs", "pub fn own() {}\n");
+        for path in ["app/user.py", "web/user.ts"] {
+            fs::remove_file(root.join(path)).unwrap();
+        }
+        git_add_and_commit(&root, "two namesakes");
+        ledgerful(&root, &["init"]);
+        ledgerful(&root, &["index", "--analyze-graph"]);
+        write(&root, "src/a.rs", "pub fn stays() {}\n");
+        write(&root, "src/user.rs", &users(a, b));
+        let packet = json(&root, &["scan", "--impact", "--json"]);
+        let calls: Vec<String> = removed_calls(&packet)
+            .into_iter()
+            .filter(|call| call.ends_with("helper"))
+            .collect();
+        assert_eq!(calls, ["run -> helper"], "{packet}");
+    }
+}

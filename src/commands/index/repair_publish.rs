@@ -1040,7 +1040,7 @@ mod tests {
         fx.conn()
             .execute_batch(
                 "INSERT OR REPLACE INTO index_metadata (key, value) \
-                 VALUES ('call_graph_built', '7'), ('call_graph_build_ms', '5')",
+                 VALUES ('call_graph_built', '8'), ('call_graph_build_ms', '5')",
             )
             .expect("call graph state");
         let before = full_snapshot(&fx.conn());

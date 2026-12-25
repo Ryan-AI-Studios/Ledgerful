@@ -63,6 +63,7 @@ fn collect_go_call_edges(
                             evidence: format!("call_expr:{name}()"),
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -98,6 +99,7 @@ fn collect_go_call_edges(
                             evidence: format!("method_call:{full}"),
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -115,6 +117,7 @@ fn collect_go_call_edges(
                             evidence: format!("dynamic:{text}"),
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }

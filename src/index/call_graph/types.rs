@@ -71,6 +71,10 @@ pub struct CallEdge {
     /// not stored: calls are never resolved again from stored rows.
     #[serde(default)]
     pub args: Option<usize>,
+    /// The byte where the call starts. It finds the caller among functions of
+    /// one name and is not stored.
+    #[serde(default)]
+    pub at: Option<usize>,
 }
 
 pub struct CallGraph {

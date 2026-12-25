@@ -13,7 +13,7 @@ use crate::index::resolve::{
 };
 use crate::index::rows::load_all_file_bindings;
 use crate::index::std_methods::is_std_method;
-use crate::index::symbols::SymbolKind;
+use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::read_to_string_with_encoding;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::{Connection, Row};
@@ -443,14 +443,19 @@ impl<'a> CurrentSources<'a> {
         let Some(Some((change, text))) = self.read.get(&call.file) else {
             return true;
         };
-        // Any symbol of the name: the index ties a call to its caller by name.
+        let is_caller =
+            |s: &Symbol| s.qualified_name.as_ref().unwrap_or(&s.name) == &call.caller_qualified;
+        // Without the caller itself, for example after its type got another
+        // name, any function of its name.
+        let present = change.symbols.iter().flatten().any(is_caller);
         change
             .symbols
             .iter()
             .flatten()
             .filter(|s| {
-                s.qualified_name.as_ref().unwrap_or(&s.name) == &call.caller_qualified
-                    || (s.name == call.caller_name
+                is_caller(s)
+                    || (!present
+                        && s.name == call.caller_name
                         && matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
             })
             .any(|s| {

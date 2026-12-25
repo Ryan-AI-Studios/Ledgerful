@@ -215,6 +215,7 @@ fn method_invocation_edge(
         evidence: format!("call_expr:{name}()"),
         self_type: None,
         args: None,
+        at: Some(node.start_byte()),
     })
 }
 
@@ -374,6 +375,7 @@ fn object_creation_edge(
         evidence: format!("new:{last}"),
         self_type: None,
         args: None,
+        at: Some(node.start_byte()),
     })
 }
 
@@ -395,6 +397,7 @@ fn explicit_ctor_edge(path: &Path, node: Node, content: &str, package: &str) -> 
         evidence: format!("ctor:{which}"),
         self_type: None,
         args: None,
+        at: Some(node.start_byte()),
     })
 }
 

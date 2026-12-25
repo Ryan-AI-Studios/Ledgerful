@@ -176,6 +176,16 @@ Full-index (`call_graph/builder.rs`) and incremental (`incremental.rs`) both con
 `resolve_candidate_from_row` + `build_resolve_maps`, then call `resolve_callee` with the
 caller's module path and bindings.
 
+### The caller of a call (0784)
+
+A call belongs to the indexed function around it, by position. Extractors give the
+name of the enclosing function and the byte where the call starts. `lookup_caller_id`
+takes, in this order: the innermost symbol of that name around the byte; the innermost
+function around it, for a nested function that has no row; the row with the qualified name
+that the function has in the file, for functions that share one row; the last symbol of
+the name. A call whose enclosing function has a name that no symbol of the file has
+gets no edge. Java constructors and methods are matched by qualified name.
+
 Language call extractors receive a `&[Symbol]` slice (real qualified names from the index),
 but extractors do not yet consume that slice — plumbing is live for a future consumer.
 

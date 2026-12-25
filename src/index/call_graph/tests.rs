@@ -131,6 +131,7 @@ fn test_enumerate_from_route_handler() {
                 evidence: "".to_string(),
                 self_type: None,
                 args: None,
+                at: None,
             },
             CallEdge {
                 caller_name: "service_b".to_string(),
@@ -143,6 +144,7 @@ fn test_enumerate_from_route_handler() {
                 evidence: "".to_string(),
                 self_type: None,
                 args: None,
+                at: None,
             },
         ],
     };
@@ -192,6 +194,7 @@ fn test_cycle_terminates_at_max_depth() {
                 evidence: "".to_string(),
                 self_type: None,
                 args: None,
+                at: None,
             },
             CallEdge {
                 caller_name: "B".to_string(),
@@ -204,6 +207,7 @@ fn test_cycle_terminates_at_max_depth() {
                 evidence: "".to_string(),
                 self_type: None,
                 args: None,
+                at: None,
             },
         ],
     };
@@ -249,6 +253,7 @@ fn test_stdlib_excluded() {
                 evidence: "".to_string(),
                 self_type: None,
                 args: None,
+                at: None,
             },
             CallEdge {
                 caller_name: "handler".to_string(),
@@ -261,6 +266,7 @@ fn test_stdlib_excluded() {
                 evidence: "".to_string(),
                 self_type: None,
                 args: None,
+                at: None,
             },
         ],
     };

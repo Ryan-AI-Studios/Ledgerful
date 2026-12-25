@@ -14,7 +14,7 @@ use tracing::debug;
 const BUILT_KEY: &str = "call_graph_built";
 /// Raise this when unchanged sources give different edges. A graph built under
 /// other rules then reads as incomplete until it is built again.
-const RESOLVE_RULES: &str = "7";
+const RESOLVE_RULES: &str = "8";
 /// Duration of the last build, or the budget of an attempt that did not finish.
 const BUILD_MS_KEY: &str = "call_graph_build_ms";
 /// A new unique value from every writer that deletes edges or changes symbols.
