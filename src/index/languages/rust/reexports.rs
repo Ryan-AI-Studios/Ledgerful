@@ -2,7 +2,8 @@
 //! whole declaration. To say what a change does to each name, the comparison of
 //! two versions takes the declaration apart.
 
-use crate::index::symbols::{META_NOT_INDEXED, Symbol};
+use crate::index::symbols::{META_NARROWED_VISIBILITY, META_NOT_INDEXED, Symbol, SymbolKind};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use tree_sitter::Node;
 
@@ -11,6 +12,8 @@ pub(crate) struct Reexport {
     /// From its first attribute on.
     pub whole: Range<usize>,
     declaration: Range<usize>,
+    /// The visibility is less than `pub`.
+    narrowed: bool,
     pub names: Vec<ReexportedName>,
 }
 
@@ -88,33 +91,66 @@ impl Reexport {
         (!names.is_empty()).then(|| Self {
             whole: front..node.end_byte(),
             declaration: node.byte_range(),
+            narrowed: code(visibility, content) != "pub",
             names,
         })
     }
 }
 
 /// Put one symbol for each name in the place of the one for the declaration.
+/// `pub use super::*` had none and gets one, so that `super::*` is the same name
+/// alone and in a list.
 pub(crate) fn split(symbols: Vec<Symbol>, reexports: &[Reexport]) -> Vec<Symbol> {
     let number = |n: usize| i32::try_from(n).ok();
     let mut found = Vec::with_capacity(symbols.len());
+    let mut without_symbol = vec![true; reexports.len()];
     for symbol in symbols {
         let declaration = if symbol.metadata.contains_key("reexport") {
-            reexports.iter().find(|r| {
+            reexports.iter().position(|r| {
                 number(r.declaration.start) == symbol.byte_start
                     && number(r.declaration.end) == symbol.byte_end
             })
         } else {
             None
         };
-        let Some(declaration) = declaration else {
-            found.push(symbol);
-            continue;
+        match declaration {
+            Some(index) => {
+                without_symbol[index] = false;
+                reexports[index].add_names(&symbol, &mut found);
+            }
+            None => found.push(symbol),
+        }
+    }
+    for (declaration, _) in reexports.iter().zip(without_symbol).filter(|(_, w)| *w) {
+        let mut metadata = BTreeMap::from([("reexport".to_string(), "true".to_string())]);
+        if declaration.narrowed {
+            metadata.insert(META_NARROWED_VISIBILITY.to_string(), "true".to_string());
+        }
+        let symbol = Symbol {
+            name: String::new(),
+            kind: SymbolKind::Type,
+            is_public: true,
+            cognitive_complexity: None,
+            cyclomatic_complexity: None,
+            line_start: None,
+            line_end: None,
+            qualified_name: None,
+            byte_start: None,
+            byte_end: None,
+            entrypoint_kind: None,
+            metadata,
         };
-        let indexed = declaration
-            .names
-            .iter()
-            .rposition(|part| part.name == symbol.name);
-        for (index, part) in declaration.names.iter().enumerate() {
+        declaration.add_names(&symbol, &mut found);
+    }
+    found
+}
+
+impl Reexport {
+    /// One copy of `symbol`, the one of the declaration, for each name.
+    fn add_names(&self, symbol: &Symbol, found: &mut Vec<Symbol>) {
+        let number = |n: usize| i32::try_from(n).ok();
+        let indexed = self.names.iter().rposition(|part| part.name == symbol.name);
+        for (index, part) in self.names.iter().enumerate() {
             let mut own = Symbol {
                 name: part.name.clone(),
                 byte_start: number(part.range.start),
@@ -132,7 +168,6 @@ pub(crate) fn split(symbols: Vec<Symbol>, reexports: &[Reexport]) -> Vec<Symbol>
             found.push(own);
         }
     }
-    found
 }
 
 /// The attributes above `node`, the nearest first.
@@ -151,6 +186,7 @@ fn attributes(node: Node) -> Vec<Node> {
 }
 
 /// The text of `node` without comments, and with a blank only between two words.
+/// A string stays as it is written.
 fn code(node: Node, content: &str) -> String {
     let mut text = String::new();
     let mut open = vec![node];
@@ -158,7 +194,7 @@ fn code(node: Node, content: &str) -> String {
         if part.kind().ends_with("comment") {
             continue;
         }
-        if part.child_count() == 0 {
+        if part.child_count() == 0 || part.kind().ends_with("string_literal") {
             let token = part.utf8_text(content.as_bytes()).unwrap_or("");
             let word = |c: char| c.is_alphanumeric() || c == '_';
             if text.ends_with(word) && token.starts_with(word) {
@@ -257,6 +293,10 @@ mod tests {
                     "#[cfg(all(unix,feature=\"a b\"))]\npub(in crate::a) use c::d;",
                 )],
             ),
+            (
+                "#[doc = \"x\\n y  // z\"]\npub use a::b;",
+                vec![("b", "#[doc=\"x\\n y  // z\"]\npub use a::b;")],
+            ),
             ("pub use a::{b, c d};", vec![]),
             ("pub use super::*;", vec![("super::*", "pub use super::*;")]),
             ("use a::b;", vec![]),
@@ -295,6 +335,15 @@ mod tests {
         // The index has the last name of a list only.
         let indexed: Vec<_> = split.iter().map(|s| s.is_indexed()).collect();
         assert_eq!(indexed, [true, false, true, true]);
+        let content = "pub(crate) use super::*;\n";
+        let whole = parse_symbols(path, content).unwrap().unwrap();
+        let split = split_reexports(path, content, whole);
+        assert_eq!(split.len(), 1);
+        assert_eq!(
+            (split[0].name.as_str(), split[0].line_start),
+            ("super::*", Some(1))
+        );
+        assert!(split[0].is_public && !split[0].is_exported() && !split[0].is_indexed());
         // Another language and a file without `pub use` stay as they are.
         let other = parse_symbols(Path::new("a.py"), "def f(): pass\n")
             .unwrap()

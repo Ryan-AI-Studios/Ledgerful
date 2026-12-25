@@ -367,12 +367,7 @@ impl<'a> Version<'a> {
     /// The sorted lines that no symbol span holds, so that moved code compares
     /// as equal.
     fn outside(&self) -> Vec<String> {
-        // `pub use super::*` has no symbol, so it has to stay in here.
-        let held = |whole: &&Range<usize>| {
-            let mut spans = self.spans.iter().flatten();
-            spans.any(|span| whole.contains(&span.start))
-        };
-        let declarations = self.reexports.iter().map(|r| &r.whole).filter(held);
+        let declarations = self.reexports.iter().map(|r| &r.whole);
         let spans = self.spans.iter().flatten().chain(declarations).collect();
         let mut lines = self.lines_around(spans, false);
         lines.sort_unstable();
@@ -1541,56 +1536,138 @@ mod tests {
         (told, old.outside() == new.outside())
     }
 
-    /// From one re-export to any other, or to none, something is always told.
+    /// From one re-export to any other, or to none, exactly the names are told
+    /// that came, went or changed.
     #[test]
-    fn no_change_of_a_reexport_is_silent() {
-        // The texts of one line mean the same.
-        let meanings: &[&[&str]] = &[
-            &[""],
-            &["use a::b;"],
-            &["pub use self::*;"],
-            &["pub use crate::*;"],
-            &["pub use super::*;"],
-            &["pub use super::super::*;"],
-            &["pub use super::{*, b};", "pub use super::{b, *};"],
-            &["pub(crate) use super::*;"],
-            &["#[cfg(unix)]\npub use super::*;"],
-            &["pub use a;", "pub use {a};"],
-            &["pub use ::a;", "pub use ::{a};"],
-            &["pub use a as b;"],
-            &["pub use a::{};"],
-            &["pub use a::{self};"],
-            &["pub use a::*;", "pub use a::{*};"],
-            &["pub use ::a::*;", "pub use ::{a::*};"],
-            &["pub use a::b;", "pub use a::{b};", "pub use {a::{b,},};"],
-            &["pub use ::a::b;", "pub use ::{a::b};", "pub use ::a::{b};"],
-            &["pub use crate::b;", "pub use crate::{b};"],
-            &["pub use super::b;"],
-            &["pub use a::r#b;"],
-            &["pub use a::b as c;"],
-            &["pub use a::b as _;"],
-            &["pub use a::b::{c, d};", "pub use a::{b::{d, c}};"],
-            &["pub(crate) use a::b;", "pub(/* why */ crate) use a::{b};"],
-            &["pub(super) use a::b;"],
-            &["pub(in crate::a) use a::b;"],
-            &[
-                "#[doc(hidden)]\npub use a::b;",
-                "#[doc(/* x */ hidden)]\npub use a::{b};",
-            ],
-            &["#[cfg(unix)]\npub use a::b;"],
+    fn every_change_of_a_reexport_is_told_by_its_names() {
+        // Texts with one meaning, and the names with what each stands for.
+        type Meaning = (
+            &'static [&'static str],
+            &'static [(&'static str, &'static str)],
+        );
+        let meanings: &[Meaning] = &[
+            (&[""], &[]),
+            (
+                &["pub use self::*;", "pub use self::{*};"],
+                &[("self::*", "self")],
+            ),
+            (
+                &["pub use crate::*;", "pub use crate::{*};"],
+                &[("crate::*", "crate")],
+            ),
+            (
+                &["pub use super::*;", "pub use super::{*};"],
+                &[("super::*", "super")],
+            ),
+            (
+                &["pub use super::super::*;"],
+                &[("super::*", "super super")],
+            ),
+            (
+                &[
+                    "pub use super::{*, b};",
+                    "pub use super::{b, *};",
+                    "pub use super::*;\npub use super::b;",
+                ],
+                &[("super::*", "super"), ("b", "super b")],
+            ),
+            (
+                &["pub(crate) use super::*;"],
+                &[("super::*", "narrow super")],
+            ),
+            (
+                &["#[cfg(unix)]\npub use super::*;"],
+                &[("super::*", "unix super")],
+            ),
+            (&["pub use a;", "pub use {a};"], &[("a", "a")]),
+            (&["pub use ::a;", "pub use ::{a};"], &[("a", "::a")]),
+            (&["pub use a as b;"], &[("b", "a")]),
+            (&["pub use a::{self};"], &[("a", "a self")]),
+            (&["pub use a::*;", "pub use a::{*};"], &[("a::*", "a")]),
+            (
+                &["pub use ::a::*;", "pub use ::{a::*};"],
+                &[("a::*", "::a")],
+            ),
+            (
+                &["pub use a::b;", "pub use a::{b};", "pub use {a::{b,},};"],
+                &[("b", "a b")],
+            ),
+            (
+                &["pub use ::a::b;", "pub use ::{a::b};", "pub use ::a::{b};"],
+                &[("b", "::a b")],
+            ),
+            (
+                &["pub use crate::b;", "pub use crate::{b};"],
+                &[("b", "crate b")],
+            ),
+            (&["pub use super::b;"], &[("b", "super b")]),
+            (&["pub use a::r#b;"], &[("r#b", "a b")]),
+            (&["pub use a::b as c;"], &[("c", "a b")]),
+            (&["pub use a::b as _;"], &[("_", "a b")]),
+            (
+                &["pub use a::b::{c, d};", "pub use a::{b::{d, c}};"],
+                &[("c", "a b c"), ("d", "a b d")],
+            ),
+            (
+                &["pub(crate) use a::b;", "pub(/* why */ crate) use a::{b};"],
+                &[("b", "narrow a b")],
+            ),
+            (&["pub(super) use a::b;"], &[("b", "less narrow a b")]),
+            (&["pub(in crate::a) use a::b;"], &[("b", "in a b")]),
+            (
+                &[
+                    "#[doc(hidden)]\npub use a::b;",
+                    "#[doc(/* x */ hidden)]\npub use a::{b};",
+                ],
+                &[("b", "hidden a b")],
+            ),
+            (&["#[cfg(unix)]\npub use a::b;"], &[("b", "unix a b")]),
         ];
         let file = |text: &str| format!("pub fn keep() {{}}\n{text}\npub fn last() {{}}\n");
-        for (i, first) in meanings.iter().enumerate() {
-            for (j, second) in meanings.iter().enumerate() {
-                for (before, after) in first
-                    .iter()
-                    .flat_map(|a| second.iter().map(move |b| (a, b)))
-                {
-                    let (told, same_outside) = told_changes(&file(before), &file(after));
-                    let silent = told.is_empty() && same_outside;
-                    assert_eq!(silent, i == j, "{before}\n->\n{after}\n{told:?}");
+        for (first, second) in meanings
+            .iter()
+            .flat_map(|first| meanings.iter().map(move |second| (first, second)))
+        {
+            let find = |names: &[(&str, &'static str)], name: &str| {
+                names.iter().find(|n| n.0 == name).map(|n| n.1)
+            };
+            let mut expected: Told = Vec::new();
+            for (name, now) in second.1 {
+                match find(first.1, name) {
+                    None => expected.push((name.to_string(), "added")),
+                    Some(before) if before != *now => {
+                        expected.push((name.to_string(), "modified"));
+                    }
+                    Some(_) => {}
                 }
             }
+            for (name, _) in first.1 {
+                if find(second.1, name).is_none() {
+                    expected.push((name.to_string(), "removed"));
+                }
+            }
+            expected.sort();
+            for (before, after) in first
+                .0
+                .iter()
+                .flat_map(|before| second.0.iter().map(move |after| (before, after)))
+            {
+                let told = told_changes(&file(before), &file(after));
+                assert_eq!(told, (expected.clone(), true), "{before}\n->\n{after}");
+            }
+        }
+        // A private `use` and an empty list are no re-exported names.
+        for (before, after) in [
+            ("pub use super::*;", "use super::*;"),
+            ("pub use a::b;", "use a::b;"),
+            ("pub use a::{};", ""),
+            ("pub use a::{};", "pub use a::b;"),
+        ] {
+            let (told, _) = told_changes(&file(before), &file(after));
+            assert!(
+                told.iter().any(|t| t.1 == "removed"),
+                "{before}\n->\n{after}"
+            );
         }
     }
 
