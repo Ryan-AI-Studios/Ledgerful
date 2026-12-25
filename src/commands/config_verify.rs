@@ -622,7 +622,7 @@ impl ConfigSection for BackendSection {
         ));
 
         if let Some(listed) = ask::listed_providers(config) {
-            let names: Vec<&str> = listed.iter().map(|e| e.backend.display_name()).collect();
+            let names: Vec<String> = listed.iter().map(|e| ask::listed_name(config, e)).collect();
             rows.push(ConfigRow::new(
                 "type",
                 names.join(" \u{2192} "),

@@ -3039,6 +3039,13 @@ fn doctor_and_config_verify_name_the_service_that_answers() {
     // Only a cloud key: that service answers, so it is not called local.
     let _key = TempEnv::set("OPENROUTER_API_KEY", DUMMY_OPENROUTER_KEY);
     expect(&bare, "OpenRouter (Cloud)", "OpenRouter", present);
+    // A list that names only a local model is not answered by the cloud.
+    let mut only_local = bare.clone();
+    only_local.ask.providers.priority = vec![crate::config::model::ProviderEntry {
+        backend: Provider::Local,
+        ..listed.ask.providers.priority[0].clone()
+    }];
+    expect(&only_local, "Local, not set up", "Local, not set up", None);
     // A configured local server is not replaced by the cloud.
     expect(&local, "Local (127.0.0.1)", "Local", None);
     {

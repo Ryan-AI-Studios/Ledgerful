@@ -490,7 +490,8 @@ A cloud `--backend` goes straight to the named provider and does not ask the
 local server first. A key in the environment or a config file is not a choice,
 and neither is a project's `[ask.providers]` list: with a local model
 configured, its cloud entries are not used. Without a local model, a configured
-cloud provider answers as before.
+cloud provider answers as before; with a list, only the services it names are
+asked, in its order.
 
 One thing comes before any failure: for `ask` without `--backend`, a Gemini key
 is used ahead of a local model unless the project sets `prefer_local = true`.

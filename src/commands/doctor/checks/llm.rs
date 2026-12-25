@@ -630,7 +630,7 @@ pub(crate) fn format_active_ask_backend_with(
     if let Some((default, backup)) = crate::local_model::client::backup_names() {
         return format!("{default} \u{2192} {backup} (backup)");
     }
-    use crate::commands::ask::{AnswersFrom, answers_from, listed_providers};
+    use crate::commands::ask::{AnswersFrom, answers_from, listed_name, listed_providers};
     // If user configured a provider priority list, show the full chain
     // with model names (TA14 R6). Uses resolve_provider_entries so env var
     // overrides (LEDGERFUL_ASK_MODEL_N) are reflected in the display.
@@ -640,9 +640,9 @@ pub(crate) fn format_active_ask_backend_with(
             .map(|e| {
                 let model = e.model.as_deref().unwrap_or("");
                 if model.is_empty() {
-                    e.backend.display_name().to_string()
+                    listed_name(config, e)
                 } else {
-                    format!("{} ({})", e.backend.display_name(), model)
+                    format!("{} ({})", listed_name(config, e), model)
                 }
             })
             .collect();

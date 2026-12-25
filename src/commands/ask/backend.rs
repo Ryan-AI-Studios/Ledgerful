@@ -313,6 +313,21 @@ pub(crate) enum AnswersFrom {
     Nothing,
 }
 
+/// A listed service by name; a local one without an address is said to be so.
+pub(crate) fn listed_name(config: &Config, entry: &crate::config::model::ProviderEntry) -> String {
+    let own_address = entry
+        .base_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    if entry.backend == Provider::Local
+        && !own_address
+        && crate::local_model::client::configured_local_url(&config.local_model).is_empty()
+    {
+        return "Local, not set up".to_string();
+    }
+    entry.backend.display_name().to_string()
+}
+
 /// The services a project's provider list leads to, in the order `ask` tries
 /// them. `None` without a list, and when the machine's choice decides (0773).
 pub(crate) fn listed_providers(
