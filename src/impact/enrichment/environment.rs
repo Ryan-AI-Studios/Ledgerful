@@ -1,11 +1,33 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
 use crate::impact::packet::{ImpactPacket, PreviousContent, primary_changes};
 use crate::index::env_schema::{EnvSchemaExtractor, EnvVarDep};
+use crate::util::fs::read_to_string_with_encoding;
 use miette::{IntoDiagnostic, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
 pub struct EnvironmentProvider;
+
+/// Whether every line that names `var` stands in the previous version as well,
+/// indentation aside and as often. Otherwise the edit touches one of them: a
+/// comment that became code, a write that became a read, a lost default.
+fn leaves_alone(previous: &str, current: &str, var: &str) -> bool {
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let names_it = |line: &&str| {
+        line.match_indices(var).any(|(at, _)| {
+            !line[..at].ends_with(in_word) && !line[at + var.len()..].starts_with(in_word)
+        })
+    };
+    let mut before: HashMap<&str, usize> = HashMap::new();
+    for line in previous.lines().filter(names_it) {
+        *before.entry(line.trim()).or_default() += 1;
+    }
+    current.lines().filter(names_it).all(|line| {
+        before
+            .get_mut(line.trim())
+            .is_some_and(|left| left.checked_sub(1).map(|n| *left = n).is_some())
+    })
+}
 
 impl EnrichmentProvider for EnvironmentProvider {
     fn name(&self) -> &'static str {
@@ -55,6 +77,7 @@ impl EnrichmentProvider for EnvironmentProvider {
                 })
                 .into_diagnostic()?;
 
+            let current = read_to_string_with_encoding(&context.project_root.join(&change.path));
             // `None` when the previous version of this file is not known.
             let old_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
             let previous_names: Option<HashSet<String>> = packet
@@ -73,6 +96,16 @@ impl EnrichmentProvider for EnvironmentProvider {
                     PreviousContent::Unknown => None,
                 });
 
+            let previous_text = packet
+                .change_basis
+                .files
+                .as_ref()
+                .and_then(|files| files.get(&change.path))
+                .and_then(|basis| match &basis.previous {
+                    PreviousContent::Text(content) => Some(content.as_str()),
+                    _ => None,
+                });
+
             // One entry, and so one reason and one weight, per variable and file.
             let mut seen = HashSet::new();
             for res in refs {
@@ -86,6 +119,10 @@ impl EnrichmentProvider for EnvironmentProvider {
                     let was_there = previous_names
                         .as_ref()
                         .map(|names| names.contains(&var_name));
+                    let untouched = match (previous_text, &current) {
+                        (Some(before), Ok(now)) => leaves_alone(before, now, &var_name),
+                        _ => false,
+                    };
                     let dep = EnvVarDep {
                         var_name,
                         declared: false,
@@ -96,9 +133,11 @@ impl EnrichmentProvider for EnvironmentProvider {
                         ),
                     };
                     match was_there {
-                        Some(true) => packet.change_basis.kept_env_vars.insert(dep.clone()),
+                        Some(true) if untouched => {
+                            packet.change_basis.kept_env_vars.insert(dep.clone())
+                        }
                         Some(false) => packet.change_basis.new_env_vars.insert(dep.clone()),
-                        None => false,
+                        _ => false,
                     };
                     packet.env_var_deps.push(dep);
                 }
@@ -383,26 +422,40 @@ mod tests {
             r#"std::env::var_os("VAR")"#,
             r#"std::env::var("VAR").unwrap_or_default()"#,
             r#"std::env::var("VAR").unwrap_or("x".into())"#,
+            r#"std::env::set_var("VAR", "1")"#,
         ];
         let source = |used: &str| format!("fn f() {{ let _ = {used}; }}\n");
         let path = PathBuf::from("lib.rs");
+        let dir = tempfile::tempdir().unwrap();
         let config = crate::config::model::Config::default();
 
         for now in uses {
+            std::fs::write(dir.path().join(&path), source(now)).unwrap();
             let mut previous = vec![
-                (PreviousContent::Absent, Some(false)),
-                (PreviousContent::Unknown, None),
-                (PreviousContent::Text(source("1")), Some(false)),
+                (PreviousContent::Absent, "new"),
+                (PreviousContent::Unknown, "unknown"),
+                (PreviousContent::Text(source("1")), "new"),
                 (
                     PreviousContent::Text(source(r#"std::env::var("OTHER_VAR")"#)),
-                    Some(false),
+                    "new",
+                ),
+                (
+                    PreviousContent::Text(format!("// old: {}", source(now))),
+                    "touched",
+                ),
+                (
+                    PreviousContent::Text(format!("\r\n   {}\r\n", source(now).trim())),
+                    "old",
                 ),
             ];
-            previous.extend(uses.map(|used| (PreviousContent::Text(source(used)), Some(true))));
+            previous.extend(uses.map(|used| {
+                let truth = if used == now { "old" } else { "touched" };
+                (PreviousContent::Text(source(used)), truth)
+            }));
 
-            for (previous, was_there) in previous {
+            for (previous, truth) in previous {
                 for declared in [false, true] {
-                    for mode in ["worktree", "base_ref", "prospective"] {
+                    for mode in ["working_tree", "base_ref", "range", "prospective"] {
                         let case = format!("{now} after {previous:?}, {declared}, {mode}");
                         let mut conn = Connection::open_in_memory().unwrap();
                         get_migrations().to_latest(&mut conn).unwrap();
@@ -440,7 +493,7 @@ mod tests {
                             storage: &storage,
                             config: &config,
                             file_id_map: HashMap::from([(path.clone(), file_id)]),
-                            project_root: PathBuf::new(),
+                            project_root: dir.path().to_path_buf(),
                             warnings: Arc::new(Mutex::new(Vec::new())),
                             deadline: std::time::Instant::now()
                                 + std::time::Duration::from_secs(120),
@@ -471,14 +524,12 @@ mod tests {
                             .analyze(&packet, &Default::default(), &config)
                             .unwrap();
 
-                        let label = match (declared, mode, was_there) {
+                        let label = match (declared, mode, truth) {
                             (true, ..) => None,
                             (_, "prospective", _) => Some("Undeclared environment variable"),
-                            (_, _, Some(true)) => None,
-                            (_, _, Some(false)) => Some("New environment variable dependency"),
-                            (_, _, None) => {
-                                Some("Undeclared environment variable in a changed file")
-                            }
+                            (_, _, "old") => None,
+                            (_, _, "new") => Some("New environment variable dependency"),
+                            _ => Some("Undeclared environment variable in a changed file"),
                         };
                         let expected: Vec<String> =
                             label.iter().map(|label| format!("{label}: VAR")).collect();
@@ -488,6 +539,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_line_is_left_alone_only_as_often_as_it_stood_there() {
+        let read = "let a = get(\"VAR\");";
+        for (previous, current, expected) in [
+            (read.to_string(), format!("\n    {read}\nother();"), true),
+            (read.to_string(), format!("{read}\n{read}"), false),
+            (format!("{read}\n{read}"), read.to_string(), true),
+            (read.to_string(), format!("{read} // now"), false),
+            (
+                read.to_string(),
+                format!("{read}\nget(\"VAR_TWO\"); MY_VAR"),
+                true,
+            ),
+            (
+                read.to_string(),
+                format!("{read}\nget(\"VAR_TWO\", \"VAR\")"),
+                false,
+            ),
+            (
+                read.to_string(),
+                format!("{read}\nget(\"\u{e9}VAR\")"),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                leaves_alone(&previous, &current, "VAR"),
+                expected,
+                "{previous} -> {current}"
+            );
         }
     }
 }

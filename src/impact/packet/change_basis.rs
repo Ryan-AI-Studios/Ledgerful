@@ -19,8 +19,9 @@ pub struct ChangeBasis {
     /// The entries of `env_var_deps` whose file is proven not to have referred to
     /// the variable before. Another changed file may have.
     pub new_env_vars: BTreeSet<EnvVarDep>,
-    /// The entries of `env_var_deps` whose file is proven to have referred to the
-    /// variable before. In neither set: not known.
+    /// The entries of `env_var_deps` whose file referred to the variable before,
+    /// on lines that the change leaves alone. In neither set: the change touches
+    /// such a line, or the previous version is not known.
     pub kept_env_vars: BTreeSet<EnvVarDep>,
     /// The routes and data models that changed, keyed by `ChangedFile::path`.
     /// A file without an entry was not compared: all of them count.

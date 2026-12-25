@@ -18,9 +18,9 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
-### An environment variable that a file already read is no longer a risk reason (0779)
+### An environment variable that a change leaves alone is no longer a risk reason (0779)
 
-`Undeclared environment variable in a changed file: {name}` is given only when the previous version of the file is not known. A variable that the file already referred to gives no reason and no weight, so `riskLevel` can be lower than before (15 for each variable and file). A new reference still reads `New environment variable dependency: {name}`. `envVarDeps`, `traceEnvVars` and the predictions of `verify` are unchanged. Not told either: a fallback value that is removed, or a declaration that is removed while the file that reads the variable changes too. A library caller that builds `ChangeBasis` by literal must add `kept_env_vars`. `schemaVersion` is unchanged.
+An undeclared variable gives no reason and no weight when the previous version of the changed file referred to it and the change leaves every line that names it alone, so `riskLevel` can be lower than before (15 for each variable and file). A new reference still reads `New environment variable dependency: {name}`. `Undeclared environment variable in a changed file: {name}` remains when the change touches a line that names the variable (a comment that becomes code, a default that is removed on that line) and when the previous version is not known. Runs with `--paths` are unchanged, as are `envVarDeps`, `traceEnvVars` and the predictions of `verify`. Not told: a reference that starts to count because of another line (a block comment or `#[cfg(test)]` around it is removed), and a declaration that is removed while the file that reads the variable changes too. A library caller that builds `ChangeBasis` by literal must add `kept_env_vars`. `schemaVersion` is unchanged.
 
 ### `pub(crate)` items are no longer called public (0778)
 

@@ -25,7 +25,7 @@ impl ImpactProvider for EnvironmentImpactProvider {
         for dep in &packet.env_var_deps {
             if !dep.declared {
                 // "New" only when the previous version proves it (0720). A
-                // reference proven old is not part of the change (0779).
+                // reference on lines left alone is not part of the change (0779).
                 let label = if packet.analysis_mode == "prospective" {
                     "Undeclared environment variable"
                 } else if packet.change_basis.new_env_vars.contains(dep) {
