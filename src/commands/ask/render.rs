@@ -31,6 +31,11 @@ pub(crate) fn execute_ask_with_providers(
     use crate::config::model::Provider;
 
     for entry in entries {
+        // An empty model means the default of the service.
+        let entry = &crate::config::model::ProviderEntry {
+            model: entry.model.clone().filter(|m| !m.trim().is_empty()),
+            ..entry.clone()
+        };
         let provider_name = entry.backend.display_name();
         let kind = AskTimeoutKind::from_provider(entry.backend);
         // D1: CLI always wins; else entry.timeout_secs; else backend-aware resolve.
@@ -186,8 +191,14 @@ pub(crate) fn execute_ask_with_providers(
                         {
                             return Err(miette::miette!("{missing}"));
                         }
-                        let err_str =
-                            crate::commands::ask::sanitize_error_for_logging(&e.to_string());
+                        let text = e.to_string();
+                        let err_str = if entry.backend != Provider::Local
+                            && text == crate::local_model::client::NO_MODEL_CONFIGURED
+                        {
+                            "its API key or settings are missing".to_string()
+                        } else {
+                            crate::commands::ask::sanitize_error_for_logging(&text)
+                        };
                         // M6: compact single-line for next-provider / degrade templates
                         // (multi-cause reports must not embed newlines).
                         let compact =
@@ -1142,6 +1153,14 @@ mod origin_d1_tests {
         assert!(
             openrouter.accepts() >= 1,
             "the listed service was not asked"
+        );
+
+        assert!(
+            openrouter
+                .bodies()
+                .iter()
+                .any(|body| body.contains("some/listed-model")),
+            "the model of the entry was not sent"
         );
 
         let before = openrouter.accepts();

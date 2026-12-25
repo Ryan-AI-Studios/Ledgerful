@@ -114,7 +114,16 @@ pub fn resolve_provider_entries(
             let provider = Provider::from_str_fail_fast(&val, &env_name)?;
             let model = env_reader(&format!("LEDGERFUL_ASK_MODEL_{i}"));
             if i <= entries.len() {
-                entries[i - 1].backend = provider;
+                if entries[i - 1].backend != provider {
+                    // The rest of the entry was written for the other service.
+                    entries[i - 1] = ProviderEntry {
+                        backend: provider,
+                        model: None,
+                        timeout_secs: entries[i - 1].timeout_secs,
+                        api_key_env: None,
+                        base_url: None,
+                    };
+                }
                 if let Some(m) = model {
                     entries[i - 1].model = Some(m);
                 }
@@ -918,6 +927,37 @@ mod tests {
         // A blank address in the list does not hide the local model.
         config.ask.providers.priority[1].base_url = Some(" ".to_string());
         assert_eq!(listed(&config, None), vec![Provider::Local]);
+    }
+
+    /// 0774: a service put in by the environment does not get the model, address
+    /// and key name of the service it replaces.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_replaced_service_drops_the_rest_of_its_entry() {
+        use crate::config::model::{Provider, ProviderEntry};
+
+        clear_provider_env();
+        let mut config = Config::default();
+        config.ask.providers.priority = vec![ProviderEntry {
+            backend: Provider::OllamaCloud,
+            model: Some("model:cloud".to_string()),
+            timeout_secs: Some(7),
+            api_key_env: Some("OLLAMA_API_KEY".to_string()),
+            base_url: Some("https://example.invalid".to_string()),
+        }];
+        {
+            let _same = TempEnv::set("LEDGERFUL_ASK_PROVIDER_1", "ollama_cloud");
+            let entries = resolve_provider_entries(&config, None).unwrap();
+            assert_eq!(entries[0].model.as_deref(), Some("model:cloud"));
+        }
+        let _other = TempEnv::set("LEDGERFUL_ASK_PROVIDER_1", "openrouter");
+        let entry = resolve_provider_entries(&config, None).unwrap().remove(0);
+        assert_eq!(entry.backend, Provider::OpenRouter);
+        assert_eq!(entry.timeout_secs, Some(7));
+        assert_eq!(
+            (entry.model, entry.api_key_env, entry.base_url),
+            (None, None, None)
+        );
     }
 
     #[test]

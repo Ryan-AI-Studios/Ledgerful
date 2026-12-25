@@ -27,13 +27,14 @@ use crate::commands::web::api::handlers::{
 // macro can resolve identifiers that live in `web::types`. They are declared
 // `pub(crate)` there, so we re-export them at crate visibility.
 pub(crate) use crate::commands::web::types::{
-    ChangeEvidenceCapability, ChangeResponse, ChangedFileResponse, ChangesListResponse,
-    ChangesQuery, ComplianceSignatureEntry, ComplianceSummaryResponse, ConfigResponse, DaemonEvent,
-    EvidenceKey, HotspotResponse, HotspotTrendQuery, HotspotTrendResponse, HotspotTrendSeries,
-    HotspotsQueryParams, KgEdge, KgNode, KnowledgeGraphQuery, KnowledgeGraphResponse,
-    LedgerDetailResponse, LedgerEntryResponse, LedgerListQuery, LedgerSearchQuery, ProjectResponse,
-    SecurityBoundariesResponse, SessionExchangeRequest, SessionExchangeResponse, SnapshotResponse,
-    StatusResponse, SyncStatusResponse, TrendPointDto, TrendsQuery, TrendsResponse, UserSession,
+    AnswersState, AnswersStatus, ChangeEvidenceCapability, ChangeResponse, ChangedFileResponse,
+    ChangesListResponse, ChangesQuery, ComplianceSignatureEntry, ComplianceSummaryResponse,
+    ConfigResponse, DaemonEvent, EmbeddingState, EvidenceKey, HotspotResponse, HotspotTrendQuery,
+    HotspotTrendResponse, HotspotTrendSeries, HotspotsQueryParams, KgEdge, KgNode,
+    KnowledgeGraphQuery, KnowledgeGraphResponse, LedgerDetailResponse, LedgerEntryResponse,
+    LedgerListQuery, LedgerSearchQuery, ProjectResponse, SecurityBoundariesResponse,
+    SessionExchangeRequest, SessionExchangeResponse, SnapshotResponse, StatusResponse,
+    SyncStatusResponse, TrendPointDto, TrendsQuery, TrendsResponse, UserSession,
     VerificationHealthResponse, VerificationStepResponse, VerificationTrendPoint,
     VerifyHistoryQuery,
 };
@@ -83,6 +84,9 @@ pub(crate) use crate::commands::web::types::{
         SessionExchangeResponse,
         SnapshotResponse,
         StatusResponse,
+        AnswersStatus,
+        AnswersState,
+        EmbeddingState,
         DaemonEvent,
         ProjectResponse,
         LedgerEntryResponse,

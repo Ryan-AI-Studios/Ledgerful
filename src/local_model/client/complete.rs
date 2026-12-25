@@ -566,7 +566,7 @@ fn complete_with_options(
     }
 }
 
-pub(super) const NO_MODEL_CONFIGURED: &str =
+pub(crate) const NO_MODEL_CONFIGURED: &str =
     "Local model server is not configured. Choose what answers: ledgerful config models";
 
 /// What to change for another address than `used`: the variable that holds it,

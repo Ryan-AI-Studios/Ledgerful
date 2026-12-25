@@ -72,6 +72,46 @@ pub(crate) struct StatusResponse {
     /// self-identify in the UI. Additive; non-demo repos serialize `false`.
     #[serde(skip_serializing_if = "is_false")]
     pub(crate) is_demo: bool,
+    pub(crate) answers: AnswersStatus,
+    pub(crate) embedding_state: EmbeddingState,
+}
+
+/// What answers `ledgerful ask` for this project on this computer.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(any(test, feature = "openapi", feature = "web"), derive(ToSchema))]
+pub(crate) struct AnswersStatus {
+    pub(crate) state: AnswersState,
+    /// The service, or the services in the order they are asked. Absent when
+    /// nothing answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    /// `true` when `state` is `cloud` and its key or settings are missing.
+    pub(crate) key_missing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(any(test, feature = "openapi", feature = "web"), derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AnswersState {
+    // Switched off for this computer.
+    Off,
+    // No local server and no key.
+    NotSet,
+    // The local server; `completion_model_reachable` says whether it listens.
+    Local,
+    // One cloud service. It is not contacted for this answer.
+    Cloud,
+    // Several services, one after the other.
+    Listed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(any(test, feature = "openapi", feature = "web"), derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EmbeddingState {
+    NotSet,
+    Reachable,
+    Unreachable,
 }
 
 fn is_false(v: &bool) -> bool {
