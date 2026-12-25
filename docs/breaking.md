@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### An environment variable that a file already read is no longer a risk reason (0779)
+
+`Undeclared environment variable in a changed file: {name}` is given only when the previous version of the file is not known. A variable that the file already referred to gives no reason and no weight, so `riskLevel` can be lower than before (15 for each variable and file). A new reference still reads `New environment variable dependency: {name}`. `envVarDeps`, `traceEnvVars` and the predictions of `verify` are unchanged. Not told either: a fallback value that is removed, or a declaration that is removed while the file that reads the variable changes too. A library caller that builds `ChangeBasis` by literal must add `kept_env_vars`. `schemaVersion` is unchanged.
+
 ### `pub(crate)` items are no longer called public (0778)
 
 A Rust item with `pub(crate)`, `pub(super)`, `pub(self)` or `pub(in ..)` now reads `Internal symbol ...` (for `--paths`, `Internal API present (prospective)` when the file has no plain `pub` item) instead of `Public symbol ...`, in risk reasons and editor notes. The first such reason of a file weighs as much as a public one and each further one half, so `riskLevel` can be lower than before. An item that stops being `pub` is still a change of a public symbol. A library caller that builds `SymbolComparison` by literal must add `narrowed_internal`. No `schemaVersion` change.

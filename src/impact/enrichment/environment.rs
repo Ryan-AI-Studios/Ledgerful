@@ -83,9 +83,9 @@ impl EnrichmentProvider for EnvironmentProvider {
                 }
 
                 if !declared_names.contains(&var_name) {
-                    let is_new = previous_names
+                    let was_there = previous_names
                         .as_ref()
-                        .is_some_and(|names| !names.contains(&var_name));
+                        .map(|names| names.contains(&var_name));
                     let dep = EnvVarDep {
                         var_name,
                         declared: false,
@@ -95,9 +95,11 @@ impl EnrichmentProvider for EnvironmentProvider {
                             change.path.display()
                         ),
                     };
-                    if is_new {
-                        packet.change_basis.new_env_vars.insert(dep.clone());
-                    }
+                    match was_there {
+                        Some(true) => packet.change_basis.kept_env_vars.insert(dep.clone()),
+                        Some(false) => packet.change_basis.new_env_vars.insert(dep.clone()),
+                        None => false,
+                    };
                     packet.env_var_deps.push(dep);
                 }
             }
@@ -360,14 +362,132 @@ mod tests {
 
         let mut reasons = impact.reasons.clone();
         reasons.sort();
-        assert_eq!(
-            reasons,
-            [
-                "New environment variable dependency: NEW_VAR",
-                "Undeclared environment variable in a changed file: NEW_VAR",
-                "Undeclared environment variable in a changed file: OLD_VAR",
-            ]
-        );
-        assert_eq!(impact.weight, 45);
+        assert_eq!(reasons, ["New environment variable dependency: NEW_VAR",]);
+        assert_eq!(impact.weight, 15);
+        assert_eq!(packet.env_var_deps.len(), 3);
+    }
+
+    /// Every way to refer to a variable, before and now, declared or not, with
+    /// each kind of previous version and mode.
+    #[test]
+    fn only_a_reference_that_is_not_proven_old_is_a_reason() {
+        use crate::impact::analysis::ImpactProvider;
+        use crate::impact::analysis::environment::EnvironmentImpactProvider;
+        use crate::impact::packet::{FileBasis, SymbolComparison};
+        use std::collections::BTreeMap;
+
+        let uses = [
+            r#"env!("VAR")"#,
+            r#"option_env!("VAR")"#,
+            r#"std::env::var("VAR")"#,
+            r#"std::env::var_os("VAR")"#,
+            r#"std::env::var("VAR").unwrap_or_default()"#,
+            r#"std::env::var("VAR").unwrap_or("x".into())"#,
+        ];
+        let source = |used: &str| format!("fn f() {{ let _ = {used}; }}\n");
+        let path = PathBuf::from("lib.rs");
+        let config = crate::config::model::Config::default();
+
+        for now in uses {
+            let mut previous = vec![
+                (PreviousContent::Absent, Some(false)),
+                (PreviousContent::Unknown, None),
+                (PreviousContent::Text(source("1")), Some(false)),
+                (
+                    PreviousContent::Text(source(r#"std::env::var("OTHER_VAR")"#)),
+                    Some(false),
+                ),
+            ];
+            previous.extend(uses.map(|used| (PreviousContent::Text(source(used)), Some(true))));
+
+            for (previous, was_there) in previous {
+                for declared in [false, true] {
+                    for mode in ["worktree", "base_ref", "prospective"] {
+                        let case = format!("{now} after {previous:?}, {declared}, {mode}");
+                        let mut conn = Connection::open_in_memory().unwrap();
+                        get_migrations().to_latest(&mut conn).unwrap();
+                        conn.execute(
+                            "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
+                             VALUES ('lib.rs', 'Rust', 'hash', 1, '2026-01-01T00:00:00Z')",
+                            [],
+                        )
+                        .unwrap();
+                        let file_id = conn.last_insert_rowid();
+                        for found in
+                            EnvSchemaExtractor::extract_references_from_source(&path, &source(now))
+                        {
+                            conn.execute(
+                                "INSERT INTO env_references (file_id, var_name, reference_kind, last_indexed_at)
+                                 VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z')",
+                                rusqlite::params![
+                                    file_id,
+                                    found.var_name,
+                                    found.reference_kind.to_string()
+                                ],
+                            )
+                            .unwrap();
+                        }
+                        if declared {
+                            conn.execute(
+                                "INSERT INTO env_declarations (source_file_id, var_name, source_kind, last_indexed_at)
+                                 VALUES (?1, 'VAR', 'DOTENV_EXAMPLE', '2026-01-01T00:00:00Z')",
+                                [file_id],
+                            )
+                            .unwrap();
+                        }
+                        let storage = StorageManager::init_from_conn(conn);
+                        let context = EnrichmentContext {
+                            storage: &storage,
+                            config: &config,
+                            file_id_map: HashMap::from([(path.clone(), file_id)]),
+                            project_root: PathBuf::new(),
+                            warnings: Arc::new(Mutex::new(Vec::new())),
+                            deadline: std::time::Instant::now()
+                                + std::time::Duration::from_secs(120),
+                            skip_git_history_enrichment: false,
+                            history_budget: None,
+                            overall_deadline: None,
+                        };
+                        let mut packet = ImpactPacket {
+                            analysis_mode: mode.to_string(),
+                            changes: vec![ChangedFile {
+                                path: path.clone(),
+                                status: "Modified".to_string(),
+                                ..ChangedFile::default()
+                            }],
+                            ..Default::default()
+                        };
+                        packet.change_basis.files = Some(BTreeMap::from([(
+                            path.clone(),
+                            FileBasis {
+                                previous: previous.clone(),
+                                previous_symbols: None,
+                                comparison: SymbolComparison::default(),
+                            },
+                        )]));
+
+                        EnvironmentProvider.enrich(&context, &mut packet).unwrap();
+                        let impact = EnvironmentImpactProvider
+                            .analyze(&packet, &Default::default(), &config)
+                            .unwrap();
+
+                        let label = match (declared, mode, was_there) {
+                            (true, ..) => None,
+                            (_, "prospective", _) => Some("Undeclared environment variable"),
+                            (_, _, Some(true)) => None,
+                            (_, _, Some(false)) => Some("New environment variable dependency"),
+                            (_, _, None) => {
+                                Some("Undeclared environment variable in a changed file")
+                            }
+                        };
+                        let expected: Vec<String> =
+                            label.iter().map(|label| format!("{label}: VAR")).collect();
+                        assert_eq!(impact.reasons, expected, "{case}");
+                        assert_eq!(impact.weight, 15 * expected.len() as u32, "{case}");
+                        assert_eq!(packet.env_var_deps.len(), usize::from(!declared), "{case}");
+                    }
+                }
+            }
+        }
     }
 }

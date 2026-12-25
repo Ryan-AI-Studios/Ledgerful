@@ -2268,8 +2268,10 @@ Signature deltas and runtime usage deltas compare with the same version.
   change.
 - `New environment variable dependency: {name}` means the previous version of a
   changed file did not refer to it. That is judged for each file, so a variable
-  that is new in one changed file and old in another gives both lines. Otherwise the reason is
-  `Undeclared environment variable in a changed file: {name}`, and on
+  that is new in one changed file gives one line, also when another changed file had it.
+  A reference that the previous version of the file already had gives no reason
+  and no weight; `envVarDeps` still lists it. When the previous version is not
+  known the reason is `Undeclared environment variable in a changed file: {name}`, and on
   prospective runs `Undeclared environment variable: {name}`. A file that reads
   a variable several times gives one line, one weight and one `envVarDeps`
   entry for it.
