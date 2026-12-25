@@ -12,13 +12,40 @@ Git has already created the commit when `post-commit` runs. Ledgerful therefore
 1. **commit-msg** creates a PENDING ledger row + `pending_hook_tx` sidecar
    (message-hash bind).
 2. Git commit succeeds.
-3. **post-commit promote**
+3. **post-commit promote**. If HEAD has another message than the sidecar,
+   the sidecar goes, unless it is promote-failed; under observe a row that the
+   hook started is rolled back with a reason first, and the sidecar stays if
+   that fails.
    - **OK** → COMMITTED; drop sidecar; `verification_status = Unverified`
      (or `None` if risk was TRIVIAL); `verification_basis = None`.
    - **FAIL under enforce** → keep PENDING + sidecar; set
      `promote_failed=true` + `promote_error`; emit CRITICAL; return Ok to git.
 4. **Next commit-msg** / `ledger status --exit-code` / `doctor` gate the
-   orphan until recovery.
+   orphan until recovery. Under observe commit-msg does not block: it warns
+   that this commit gets no ledger entry until the orphan is recovered.
+
+### Whose row, and leftovers
+
+A PENDING row with `source = "HOOK"` belongs to the hook. Every other row
+belongs to a person: no hook rolls it back or discards it. When a sidecar that
+points at such a row is stale, only the sidecar goes and the row stays open (and
+an ordinary commit may link it, as any single open row).
+
+Under observe only, commit-msg also does the following. Enforce does not.
+
+- **A finished commit without its entry** (`post-commit` did not run): when the
+  sidecar matches HEAD and is not promote-failed, commit-msg records it as
+  `recover-orphan --promote` does, then goes on with the new commit. If that
+  fails, the sidecar is marked promote-failed.
+- **A sidecar whose row is no longer open** (closed by hand, or already
+  recorded) is removed. A promote-failed one whose row is missing stays.
+- **A hook row without a sidecar** (for example from an older version) is not linked. It
+  is rolled back with a reason that says its commit was not recorded. A
+  `Ledger: <uuid>` line still links any row.
+
+When the new commit has the same message as the sidecar (an amend, or a commit
+tried again), commit-msg reuses the sidecar, as before. So if `post-commit` did
+not run and the next commit repeats the message exactly, the two share one entry.
 
 ### Merge commits (post-merge)
 
@@ -76,7 +103,24 @@ that would exceed either limit is not sent: the hook prints the fixed reason
 
 There is **no** `git_commit` oid column in this track. Coverage is bound by
 SHA-256 of the cleaned commit message body. That is amend-ambiguous and not a
-cryptographic object-id bind — do not claim otherwise.
+cryptographic object-id bind, so do not claim otherwise. Cleaning cuts at Git's scissors
+line (what an editor commit with `commit.verbose` puts above the diff) and drops
+lines that start with `#` or with the configured comment string
+(`core.commentString`, else `core.commentChar`; when both are set Git takes the
+later one, Ledgerful prefers `commentString` where it can read the
+configuration directly). The reason and the draft prompt contain neither
+the diff below the scissors line nor the help text that Git puts at the end of
+the file. **Limits:** with `auto`, the character that Git picks is not worked
+out; `#` is assumed. When you set `GIT_EDITOR=:` yourself, the help text of a
+commit without a diff stays in the reason. In an editor with `commit.cleanup`
+`scissors`, `whitespace` or `verbatim`, comment lines of your own at the very
+end are left out of the reason.
+
+A commit that failed after commit-msg with exactly the message of HEAD looks
+like HEAD's own entry. The sidecar therefore records the commit that HEAD was
+when it was written: under observe, the sidecar is stale while HEAD is still
+that commit. Enforce does not use this and blocks as for any orphan. A sidecar
+from an older version does not tell, and is taken for HEAD's own entry.
 
 "HEAD-covered" means a COMMITTED or durable `[SKIPPED]` row whose sidecar hash
 matched HEAD at promote time, **or** an explicit promote-fail orphan still

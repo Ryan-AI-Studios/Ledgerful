@@ -15,10 +15,10 @@ use tempfile::TempDir;
 const MARKER: &str = "# ledgerful-post-merge-gate";
 const MISSING: &str = "post-merge:post-merge-gate (missing)";
 
-struct Repo {
-    tmp: TempDir,
+pub(crate) struct Repo {
+    pub(crate) tmp: TempDir,
     home: PathBuf,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
 fn text(output: &Output) -> String {
@@ -31,7 +31,7 @@ fn text(output: &Output) -> String {
 
 impl Repo {
     /// `main` and `side` have diverged; `init` ran on `main`.
-    fn new(init_args: &[&str]) -> Self {
+    pub(crate) fn new(init_args: &[&str]) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let root = tmp.path().join("repo");
@@ -60,7 +60,7 @@ impl Repo {
 
     /// An isolated child whose `PATH` finds the binary under test first, so
     /// that the hooks' `command -v ledgerful` cannot pass without it.
-    fn command(&self, program: &str, dir: &Path) -> Command {
+    pub(crate) fn command(&self, program: &str, dir: &Path) -> Command {
         let bin = Path::new(env!("CARGO_BIN_EXE_ledgerful"))
             .parent()
             .unwrap()
@@ -80,25 +80,25 @@ impl Repo {
         command
     }
 
-    fn try_git_in(&self, dir: &Path, args: &[&str]) -> Output {
+    pub(crate) fn try_git_in(&self, dir: &Path, args: &[&str]) -> Output {
         self.command("git", dir).args(args).output().unwrap()
     }
 
-    fn try_git(&self, args: &[&str]) -> Output {
+    pub(crate) fn try_git(&self, args: &[&str]) -> Output {
         self.try_git_in(&self.root, args)
     }
 
-    fn git_in(&self, dir: &Path, args: &[&str]) -> String {
+    pub(crate) fn git_in(&self, dir: &Path, args: &[&str]) -> String {
         let output = self.try_git_in(dir, args);
         assert!(output.status.success(), "git {args:?}: {}", text(&output));
         text(&output)
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub(crate) fn git(&self, args: &[&str]) -> String {
         self.git_in(&self.root, args)
     }
 
-    fn ledgerful(&self, args: &[&str]) -> String {
+    pub(crate) fn ledgerful(&self, args: &[&str]) -> String {
         let output = self
             .command(env!("CARGO_BIN_EXE_ledgerful"), &self.root)
             .args(args)
@@ -113,7 +113,7 @@ impl Repo {
     }
 
     /// Plain `doctor` may exit 1 on a finding that these tests do not cover.
-    fn doctor(&self, args: &[&str]) -> String {
+    pub(crate) fn doctor(&self, args: &[&str]) -> String {
         let output = self
             .command(env!("CARGO_BIN_EXE_ledgerful"), &self.root)
             .arg("doctor")
@@ -123,82 +123,82 @@ impl Repo {
         text(&output)
     }
 
-    fn write(&self, dir: &Path, file: &str, content: &str) {
+    pub(crate) fn write(&self, dir: &Path, file: &str, content: &str) {
         let path = dir.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
     }
 
-    fn commit_in(&self, dir: &Path, file: &str, content: &str, message: &str) {
+    pub(crate) fn commit_in(&self, dir: &Path, file: &str, content: &str, message: &str) {
         self.write(dir, file, content);
         self.git_in(dir, &["add", "-A"]);
         self.git_in(dir, &["commit", "-q", "-m", message]);
     }
 
-    fn commit(&self, file: &str, content: &str, message: &str) {
+    pub(crate) fn commit(&self, file: &str, content: &str, message: &str) {
         self.commit_in(&self.root, file, content, message);
     }
 
     /// A branch from the current one with one commit; returns to `main`.
-    fn branch(&self, name: &str, file: &str, content: &str) {
+    pub(crate) fn branch(&self, name: &str, file: &str, content: &str) {
         self.git(&["checkout", "-q", "-b", name]);
         self.commit(file, content, &format!("feat: {name}"));
         self.git(&["checkout", "-q", "main"]);
     }
 
     /// `main` and the branch change the same file.
-    fn conflicting_branch(&self, name: &str) {
+    pub(crate) fn conflicting_branch(&self, name: &str) {
         self.branch(name, "src/base.rs", "pub fn theirs() {}\n");
         self.commit("src/base.rs", "pub fn ours() {}\n", "feat: ours");
     }
 
-    fn resolve(&self) {
+    pub(crate) fn resolve(&self) {
         self.write(&self.root, "src/base.rs", "pub fn both() {}\n");
         self.git(&["add", "src/base.rs"]);
     }
 
-    fn hook(&self, name: &str) -> PathBuf {
+    pub(crate) fn hook(&self, name: &str) -> PathBuf {
         self.root.join(".git").join("hooks").join(name)
     }
 
-    fn append_to_hook(&self, name: &str, line: &str) {
+    pub(crate) fn append_to_hook(&self, name: &str, line: &str) {
         let mut content = fs::read_to_string(self.hook(name)).unwrap();
         content.push_str(line);
         content.push('\n');
         fs::write(self.hook(name), content).unwrap();
     }
 
-    fn sidecar(&self) -> PathBuf {
+    pub(crate) fn sidecar(&self) -> PathBuf {
         self.root
             .join(".ledgerful")
             .join("state")
             .join("pending_hook_tx")
     }
 
-    fn storage(&self) -> StorageManager {
+    pub(crate) fn storage(&self) -> StorageManager {
         let root = Utf8Path::from_path(&self.root).unwrap();
         StorageManager::open_read_only_sqlite_only(&Layout::new(root)).unwrap()
     }
 
-    fn entries(&self) -> Vec<LedgerEntry> {
+    pub(crate) fn entries(&self) -> Vec<LedgerEntry> {
         let storage = self.storage();
         LedgerDb::new(storage.get_connection())
             .get_all_committed_ledger_entries()
             .unwrap()
     }
 
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.entries().len()
     }
 
-    fn entry(&self, summary_prefix: &str) -> LedgerEntry {
+    pub(crate) fn entry(&self, summary_prefix: &str) -> LedgerEntry {
         self.entries()
             .into_iter()
             .find(|entry| entry.summary.starts_with(summary_prefix))
             .unwrap_or_else(|| panic!("no entry starts with {summary_prefix}"))
     }
 
-    fn pending(&self) -> i64 {
+    pub(crate) fn pending(&self) -> i64 {
         self.storage()
             .get_connection()
             .query_row(
@@ -209,7 +209,7 @@ impl Repo {
             .unwrap()
     }
 
-    fn assert_clean(&self) {
+    pub(crate) fn assert_clean(&self) {
         assert_eq!(self.pending(), 0, "pending transaction left");
         assert!(!self.sidecar().exists(), "sidecar left");
         let status = self.ledgerful(&["ledger", "status", "--compact", "--exit-code"]);
@@ -217,7 +217,7 @@ impl Repo {
     }
 
     /// One more committed entry than `before`, and nothing left open.
-    fn assert_one_more(&self, before: usize, what: &str) {
+    pub(crate) fn assert_one_more(&self, before: usize, what: &str) {
         assert_eq!(self.count(), before + 1, "{what}");
         self.assert_clean();
     }

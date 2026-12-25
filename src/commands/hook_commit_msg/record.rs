@@ -1,6 +1,8 @@
 use super::helpers::{parse_category_from_message, related_tickets_value, risk_from_category};
 use crate::commands::helpers::get_layout;
-use crate::commands::hook_sidecar::{PendingHookTx, hash_message, write_pending_sidecar};
+use crate::commands::hook_sidecar::{
+    HOOK_SOURCE, PendingHookTx, head_id, message_hash, write_pending_sidecar,
+};
 use crate::config::model::Config;
 use crate::ledger::crypto::{LedgerSignInput, sign_ledger_entry_v2};
 use crate::ledger::types::{ChangeType, EntryType};
@@ -244,7 +246,7 @@ fn write_signed_sidecar_for_tx(args: WriteSidecarArgs<'_>) -> Result<()> {
 
     let pending = PendingHookTx {
         tx_id: args.tx_id,
-        commit_msg_hash: hash_message(&crate::util::text::clean_commit_msg(args.raw_commit_msg)),
+        commit_msg_hash: message_hash(args.layout.root.as_std_path(), args.raw_commit_msg),
         summary: args.what.to_string(),
         reason: args.why.to_string(),
         committed_at: Some(committed_at),
@@ -257,6 +259,7 @@ fn write_signed_sidecar_for_tx(args: WriteSidecarArgs<'_>) -> Result<()> {
         promote_failed: None,
         promote_error: None,
         merge_parents: args.merge_parents.map(<[String]>::to_vec),
+        head_before: head_id(args.layout.root.as_std_path()),
     };
 
     let sidecar_path = args.layout.state_subdir().join("pending_hook_tx");
@@ -284,7 +287,7 @@ pub(super) fn silently_record_ledger(args: SilentRecordArgs<'_>) -> Result<()> {
         category,
         entity: entity.to_string(),
         planned_action: Some(args.what.to_string()),
-        source: Some("HOOK".into()),
+        source: Some(HOOK_SOURCE.into()),
         ..Default::default()
     };
     let mut entity = args.entity.to_string();

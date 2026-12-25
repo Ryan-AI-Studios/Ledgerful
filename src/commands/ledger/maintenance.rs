@@ -417,17 +417,13 @@ pub fn execute_ledger_hook_repair(force: bool) -> Result<()> {
     let config = load_ledger_config(&layout)?;
     let git_out = crate::git::git_command_with_policy(&config.verify.effective_process_policy())?
         .args(["log", "-1", "--format=%B"])
-        .current_dir(repo_root)
+        .current_dir(&repo_root)
         .output()
         .into_diagnostic()?;
 
     let current_commit_msg = String::from_utf8_lossy(&git_out.stdout).to_string();
-    let cleaned_msg = crate::util::text::clean_commit_msg(&current_commit_msg);
-
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(cleaned_msg.as_bytes());
-    let current_hash = hex::encode(hasher.finalize());
+    let current_hash =
+        crate::commands::hook_sidecar::message_hash(repo_root.as_std_path(), &current_commit_msg);
 
     if pending.commit_msg_hash == current_hash {
         println!("Hook sidecar is matching HEAD commit hash. No repair needed.");
@@ -716,6 +712,7 @@ mod tests {
             promote_failed: None,
             promote_error: None,
             merge_parents: None,
+            head_before: None,
         };
         let sidecar_path = root
             .join(".ledgerful")
