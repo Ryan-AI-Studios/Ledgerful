@@ -36,8 +36,14 @@ impl ImpactProvider for DependencyImpactProvider {
         let touched = TouchedPaths::of(&packet.changes);
         let mut callers: Vec<_> = packet.structural_couplings.iter().collect();
         callers.sort_by_key(|c| (c.caller_is_test, touched.contains(&c.caller_file_path)));
+        // The reason tells names only: one that reads like an earlier one, for a
+        // caller of the same name in another file, goes behind all others.
+        let mut told = BTreeSet::new();
+        let (first, repeated): (Vec<_>, Vec<_>) = callers
+            .into_iter()
+            .partition(|c| told.insert((&c.caller_symbol_name, &c.callee_symbol_name)));
         // Cap at 2 to avoid weight explosion
-        for coupling in callers.into_iter().take(2) {
+        for coupling in first.into_iter().chain(repeated).take(2) {
             structural_weight += weight_per_caller;
             reasons.push(format!(
                 "Structurally coupled: {} calls {}",
@@ -163,7 +169,7 @@ mod tests {
             }),
             caller_is_test: name.contains("test"),
         };
-        let cases: [(&[&str], &[&str]); 8] = [
+        let cases: [(&[&str], &[&str]); 11] = [
             (&[], &[]),
             (&["a_test_in"], &["a_test_in"]),
             (&["a_test_in", "b_test_out"], &["b_test_out", "a_test_in"]),
@@ -178,6 +184,10 @@ mod tests {
                 &["a_test_out", "b_test_out", "c_in"],
                 &["c_in", "a_test_out"],
             ),
+            // Callers of one name in several files.
+            (&["a_out", "a_out", "b_out"], &["a_out", "b_out"]),
+            (&["a_out", "a_out", "b_test_in"], &["a_out", "b_test_in"]),
+            (&["a_out", "a_out"], &["a_out", "a_out"]),
         ];
         for (callers, told) in cases {
             let packet = ImpactPacket {

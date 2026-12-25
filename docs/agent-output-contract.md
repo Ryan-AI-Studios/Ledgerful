@@ -2218,7 +2218,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   (functions in a test file, Rust functions with a test attribute, and functions
   in a Rust item under `#[cfg(test)]`; of a free function and a test with the
   same name in one file the index keeps only the later, which decides). Before,
-  the first two by name were told. `structuralCouplings` is unchanged.
+  the first two by name were told. A reason that would read like an earlier one
+  (a caller of the same name in another file) is given only when no other is
+  left. `structuralCouplings` is unchanged.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was
   edited, added or removed, or could not be compared, and not when only the
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of
