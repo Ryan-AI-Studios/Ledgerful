@@ -101,15 +101,19 @@ impl Reexport {
 /// `pub use super::*` had none and gets one, so that `super::*` is the same name
 /// alone and in a list.
 pub(crate) fn split(symbols: Vec<Symbol>, reexports: &[Reexport]) -> Vec<Symbol> {
-    let number = |n: usize| i32::try_from(n).ok();
     let mut found = Vec::with_capacity(symbols.len());
+    let places: BTreeMap<i32, usize> = reexports
+        .iter()
+        .enumerate()
+        .filter_map(|(index, r)| Some((i32::try_from(r.declaration.start).ok()?, index)))
+        .collect();
     let mut without_symbol = vec![true; reexports.len()];
     for symbol in symbols {
         let declaration = if symbol.metadata.contains_key("reexport") {
-            reexports.iter().position(|r| {
-                number(r.declaration.start) == symbol.byte_start
-                    && number(r.declaration.end) == symbol.byte_end
-            })
+            symbol
+                .byte_start
+                .and_then(|start| places.get(&start))
+                .copied()
         } else {
             None
         };

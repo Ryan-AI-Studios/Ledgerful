@@ -40,10 +40,8 @@ pub fn parse_symbols(path: &Path, content: &str) -> Result<Option<Vec<Symbol>>> 
 /// instead of one for the declaration. Both sides of a comparison need it; the
 /// index keeps the declaration.
 pub(crate) fn split_reexports(path: &Path, content: &str, symbols: Vec<Symbol>) -> Vec<Symbol> {
-    // `pub use super::*` has no symbol yet.
-    let wanted = symbols.iter().any(|s| s.metadata.contains_key("reexport"))
-        || (path.extension().is_some_and(|e| e == "rs") && content.contains('*'));
-    if !wanted {
+    // Some declarations, such as `pub use super::*`, have no symbol yet.
+    if path.extension().is_none_or(|e| e != "rs") || !content.contains("use") {
         return symbols;
     }
     match syntax_facts(path, content) {

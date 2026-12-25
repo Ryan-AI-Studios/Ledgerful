@@ -7,10 +7,10 @@ use crate::impact::packet::{
     SymbolComparison, primary_changes, symbol_id, symbol_match_key,
 };
 use crate::index::languages;
-use crate::index::languages::rust::reexports::{Reexport, ReexportedName};
+use crate::index::languages::rust::reexports::Reexport;
 use crate::index::resolve::{Family, file_family};
 use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
-use crate::index::symbols::{META_NOT_INDEXED, Symbol, SymbolKind};
+use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::{decode_bytes_with_encoding, read_to_string_with_encoding};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -253,6 +253,8 @@ struct Version<'a> {
     strings: &'a [Range<usize>],
     tests: &'a [Range<usize>],
     reexports: &'a [Reexport],
+    /// The names of `reexports` by their bytes, each as a declaration of its own.
+    alone: BTreeMap<(i32, i32), &'a str>,
     python: bool,
 }
 
@@ -264,6 +266,14 @@ impl<'a> Version<'a> {
         python: bool,
     ) -> Self {
         let code = blank_out(original, &facts.comments);
+        let names = facts.reexports.iter().flat_map(|r| &r.names);
+        let alone = names
+            .filter_map(|name| {
+                let start = i32::try_from(name.range.start).ok()?;
+                let end = i32::try_from(name.range.end).ok()?;
+                Some(((start, end), name.alone.as_str()))
+            })
+            .collect();
         // The symbol itself and what the syntax tree puts in front of it.
         let spans = symbols
             .iter()
@@ -282,6 +292,7 @@ impl<'a> Version<'a> {
             strings: &facts.strings,
             tests: &facts.tests,
             reexports: &facts.reexports,
+            alone,
             python,
         }
     }
@@ -329,29 +340,25 @@ impl<'a> Version<'a> {
     fn fingerprint(&self, index: usize) -> Option<Fingerprint> {
         let span = self.spans.get(index)?.clone()?;
         let sym = self.symbols.get(index)?;
-        // A name of a `pub use` is compared as if it had a declaration of its
-        // own, not with its neighbours in the list.
-        let own_part = |name: &&ReexportedName| {
-            i32::try_from(name.range.start).ok() == sym.byte_start
-                && i32::try_from(name.range.end).ok() == sym.byte_end
-        };
-        let alone = if sym.metadata.contains_key("reexport") {
-            let mut names = self.reexports.iter().flat_map(|r| &r.names);
-            names.find(own_part)
-        } else {
-            None
-        };
-        let text = match alone {
-            Some(name) => name.alone.clone(),
-            None => self
-                .code_lines(span)
-                .into_iter()
-                .map(|(_, line)| line)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim_start()
-                .to_string(),
-        };
+        // A name of a `pub use` is compared by the declaration that it would have
+        // alone, which says all of it, not with its neighbours in the list.
+        if let (Some(start), Some(end)) = (sym.byte_start, sym.byte_end)
+            && let Some(alone) = self.alone.get(&(start, end))
+        {
+            return Some(Fingerprint {
+                text: (*alone).to_string(),
+                is_public: sym.is_public,
+                metadata: Vec::new(),
+            });
+        }
+        let text = self
+            .code_lines(span)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim_start()
+            .to_string();
         Some(Fingerprint {
             text,
             is_public: sym.is_public,
@@ -488,14 +495,9 @@ fn without_comments(line: &str) -> String {
     out
 }
 
-/// Facts that follow from the text of an item and of all others of its name or
-/// list, so that they change when one of the others does.
-const SHARED_FACTS: [&str; 4] = [
-    META_CALL_SCOPE,
-    META_CALL_PARAMS,
-    META_MOD_FILE,
-    META_NOT_INDEXED,
-];
+/// Facts that follow from the text of an item and of all others of its name, so
+/// that they change when one of the others does.
+const SHARED_FACTS: [&str; 3] = [META_CALL_SCOPE, META_CALL_PARAMS, META_MOD_FILE];
 
 #[derive(PartialEq, Eq)]
 struct Fingerprint {
@@ -1621,7 +1623,24 @@ mod tests {
                 ],
                 &[("b", "hidden a b")],
             ),
-            (&["#[cfg(unix)]\npub use a::b;"], &[("b", "unix a b")]),
+            (
+                &[
+                    "#[cfg(unix)]\npub use a::b;",
+                    "#[cfg(/* x */ unix)]\npub use a::{b};",
+                ],
+                &[("b", "unix a b")],
+            ),
+            (
+                &[
+                    "#[cfg(unix)]\npub use super::{*, b};",
+                    "#[cfg(unix)]\npub use super::{b, *};",
+                ],
+                &[("super::*", "unix super"), ("b", "unix super b")],
+            ),
+            (
+                &["pub(crate) use super::{*, b};"],
+                &[("super::*", "narrow super"), ("b", "narrow super b")],
+            ),
         ];
         let file = |text: &str| format!("pub fn keep() {{}}\n{text}\npub fn last() {{}}\n");
         for (first, second) in meanings
@@ -1662,6 +1681,7 @@ mod tests {
             ("pub use a::b;", "use a::b;"),
             ("pub use a::{};", ""),
             ("pub use a::{};", "pub use a::b;"),
+            ("pub use crate::{self};", ""),
         ] {
             let (told, _) = told_changes(&file(before), &file(after));
             assert!(

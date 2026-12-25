@@ -101,7 +101,7 @@ impl CouplingProvider {
             || packet
                 .changes
                 .iter()
-                .any(|change| change.symbols.as_ref().is_some_and(|s| !s.is_empty()));
+                .any(|change| change.symbols.iter().flatten().any(|s| s.is_indexed()));
         // A change without symbols, such as a document, has no callers to miss.
         let incomplete =
             graph_state == CallGraphState::Incomplete && (has_changed_symbols || !seeds.is_empty());
