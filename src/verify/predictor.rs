@@ -507,27 +507,27 @@ mod tests {
         git(&["config", "commit.gpgsign", "false"]);
         // The hub and the changelog change always, the small file at times.
         for n in 0..24 {
-            for name in ["hub.txt", "CHANGELOG.md"] {
-                std::fs::write(root.join(name), format!("{n}\n")).unwrap();
+            for name in ["hub.rs", "CHANGELOG.md"] {
+                std::fs::write(root.join(name), format!("// {n}\n")).unwrap();
             }
             if n % 4 == 0 {
-                std::fs::write(root.join("small.txt"), format!("{n}\n")).unwrap();
+                std::fs::write(root.join("small.rs"), format!("// {n}\n")).unwrap();
             }
             git(&["add", "-A"]);
             git(&["commit", "-m", "change"]);
         }
 
         let about_another_file = TemporalCoupling {
-            file_a: PathBuf::from("small.txt"),
-            file_b: PathBuf::from("hub.txt"),
+            file_a: PathBuf::from("small.rs"),
+            file_b: PathBuf::from("hub.rs"),
             score: 1.0,
         };
         let cases: [(&str, Vec<TemporalCoupling>, &[&str]); 4] = [
-            ("hub.txt", vec![], &[]),
+            ("hub.rs", vec![], &[]),
             // Saved by an older version.
-            ("hub.txt", vec![about_another_file.clone()], &[]),
-            ("small.txt", vec![], &["hub.txt"]),
-            ("small.txt", vec![about_another_file], &["hub.txt"]),
+            ("hub.rs", vec![about_another_file.clone()], &[]),
+            ("small.rs", vec![], &["hub.rs"]),
+            ("small.rs", vec![about_another_file], &["hub.rs"]),
         ];
         for (changed, saved, expected) in cases {
             let mut ctx = predict_ctx(in_memory_storage());

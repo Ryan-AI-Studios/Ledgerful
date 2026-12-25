@@ -48,30 +48,30 @@ fn a_coupling_counts_only_for_the_file_it_is_about() {
     setup_git_repo(&root);
     // The synthetic home of the child processes lives inside the repository.
     write(&root, ".git/info/exclude", "home/\n.ledgerful/\n");
-    // `hub.txt` changes in every commit, `small.txt` in every fourth.
+    // `hub.rs` changes in every commit, `small.rs` in every fourth.
     for n in 0..24 {
-        write(&root, "hub.txt", &format!("hub {n}\n"));
+        write(&root, "hub.rs", &format!("// hub {n}\n"));
         if n % 4 == 0 {
-            write(&root, "small.txt", &format!("small {n}\n"));
+            write(&root, "small.rs", &format!("// small {n}\n"));
         }
         git_add_and_commit(&root, &format!("change {n}"));
     }
     let (stdout, stderr, code) = run_cli_isolated(&root, &["init"]);
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
 
-    write(&root, "hub.txt", "edited\n");
+    write(&root, "hub.rs", "// edited\n");
     assert_eq!(told(&root), (vec![], vec![]), "only the hub is edited");
 
-    write(&root, "hub.txt", "hub 23\n");
-    write(&root, "small.txt", "edited\n");
+    write(&root, "hub.rs", "// hub 23\n");
+    write(&root, "small.rs", "// edited\n");
     assert_eq!(
         told(&root),
         (
             vec![
-                "High temporal coupling: small.txt is usually changed together with hub.txt (100%)"
+                "High temporal coupling: small.rs is usually changed together with hub.rs (100%)"
                     .to_string()
             ],
-            vec!["hub.txt".to_string()]
+            vec!["hub.rs".to_string()]
         ),
         "only the small file is edited"
     );
