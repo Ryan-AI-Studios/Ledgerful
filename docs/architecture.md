@@ -139,7 +139,7 @@ Unsupported files, parser failures, temporal failures, hotspot failures, and fed
 - the latest impact packet and packet history from SQLite
 - current repository import data scanned at verification time
 
-Prediction uses current structural imports first, historical packet imports as additional evidence, and temporal couplings when available. Missing or failed prediction inputs are written to `prediction_warnings` in `latest-verify.json`.
+Prediction uses current structural imports first, historical packet imports as additional evidence, and temporal couplings when available. A coupling predicts a file only when the change touches the file whose commits its score is about. Missing or failed prediction inputs are written to `prediction_warnings` in `latest-verify.json`.
 
 ## Complexity And Hotspots
 

@@ -1,12 +1,14 @@
 use crate::config::model::TemporalConfig;
 use crate::git::GitError;
 use crate::impact::budget::{AnalysisBudget, HistoryWalkStop};
-use crate::impact::packet::TemporalCoupling;
+use crate::impact::packet::{ChangedFile, TemporalCoupling};
+use crate::impact::path_class::normalize_path;
 use camino::Utf8PathBuf;
 use gix::Repository;
 use gix::object::tree::diff::ChangeDetached;
 use miette::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 #[derive(Clone, Default)]
 pub struct CommitFileSet {
@@ -24,6 +26,40 @@ pub struct TemporalCouplingReport {
     pub file_couplings: Vec<TemporalCoupling>,
     pub audit_couplings: Vec<TemporalCoupling>,
     pub discarded_tree_paths: Vec<Utf8PathBuf>,
+}
+
+/// Normalized paths a change touches, with the old path of a rename (0780).
+///
+/// A [`TemporalCoupling`] has a direction: `score` is the share of the commits
+/// of `file_a` that changed `file_b` too. It says nothing about a change of
+/// `file_b` alone, so every reader asks here whether a pair applies.
+pub struct TouchedPaths(HashSet<String>);
+
+impl TouchedPaths {
+    pub fn of(changes: &[ChangedFile]) -> Self {
+        Self(
+            changes
+                .iter()
+                .flat_map(|change| std::iter::once(&change.path).chain(&change.old_path))
+                .map(|path| normalize_path(&path.to_string_lossy()))
+                .filter(|key| !key.is_empty())
+                .collect(),
+        )
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.0.contains(&normalize_path(&path.to_string_lossy()))
+    }
+
+    /// The change touches the file whose commits `score` is about.
+    pub fn applies(&self, pair: &TemporalCoupling) -> bool {
+        self.contains(&pair.file_a)
+    }
+
+    /// `file_b` of a pair that applies, when the change does not touch it.
+    pub fn untouched_partner<'a>(&self, pair: &'a TemporalCoupling) -> Option<&'a Path> {
+        (self.applies(pair) && !self.contains(&pair.file_b)).then_some(pair.file_b.as_path())
+    }
 }
 
 /// Result of a budgeted first-parent (or all-parents) walk.
@@ -560,6 +596,53 @@ fn couplings_from_weighted(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_pair_applies_only_to_a_change_of_its_first_file() {
+        let pair = TemporalCoupling {
+            file_a: PathBuf::from("src/small.rs"),
+            file_b: PathBuf::from("src/hub.rs"),
+            score: 1.0,
+        };
+        let change = |path: &str, old: Option<&str>| ChangedFile {
+            path: PathBuf::from(path),
+            old_path: old.map(PathBuf::from),
+            ..ChangedFile::default()
+        };
+        // (changed files, applies, partner is untouched)
+        let cases = [
+            (vec![], false, false),
+            (vec![change("src/other.rs", None)], false, false),
+            (vec![change("src/hub.rs", None)], false, false),
+            (vec![change("src/small.rs", None)], true, true),
+            (vec![change(r".\src\small.rs", None)], true, true),
+            (
+                vec![change("src/small.rs", None), change("src/hub.rs", None)],
+                true,
+                false,
+            ),
+            (vec![change("src/new.rs", Some("src/small.rs"))], true, true),
+            (vec![change("src/new.rs", Some("src/hub.rs"))], false, false),
+            (
+                vec![
+                    change("src/small.rs", None),
+                    change("src/new.rs", Some("src/hub.rs")),
+                ],
+                true,
+                false,
+            ),
+        ];
+        for (changes, applies, untouched) in cases {
+            let touched = TouchedPaths::of(&changes);
+            let paths: Vec<_> = changes.iter().map(|c| (&c.path, &c.old_path)).collect();
+            assert_eq!(touched.applies(&pair), applies, "{paths:?}");
+            assert_eq!(
+                touched.untouched_partner(&pair),
+                untouched.then_some(Path::new("src/hub.rs")),
+                "{paths:?}"
+            );
+        }
+    }
 
     fn make_config(
         min_shared_commits: usize,

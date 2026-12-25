@@ -38,7 +38,7 @@ impl ImpactProvider for TemporalImpactProvider {
                 continue;
             }
             reasons.push(format!(
-                "High temporal coupling: {} and {} often change together ({:.0}%)",
+                "High temporal coupling: {} is usually changed together with {} ({:.0}%)",
                 coupling.file_a.display(),
                 coupling.file_b.display(),
                 coupling.score * 100.0

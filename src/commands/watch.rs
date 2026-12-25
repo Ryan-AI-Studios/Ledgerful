@@ -258,8 +258,8 @@ fn check_temporal_coupling_alerts(batch: &WatchBatch, layout: &Layout, repo_root
         let file_a_str = coupling.file_a.to_string_lossy().to_string();
         let file_b_str = coupling.file_b.to_string_lossy().to_string();
 
-        // Only alert if at least one of the coupled files was changed in this batch
-        if !changed_paths.contains(&file_a_str) && !changed_paths.contains(&file_b_str) {
+        // The score is about the commits of `file_a` (0780).
+        if !changed_paths.contains(&file_a_str) {
             continue;
         }
 

@@ -1,11 +1,14 @@
 use crate::impact::enrichment::blast::{Seed, resolve_seeds};
+use crate::impact::enrichment::coupling::apply_temporal_presentation;
 use crate::impact::packet::{ImpactPacket, primary_changes};
+use crate::impact::temporal::TouchedPaths;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use crate::state::storage::packets::{PREDICTOR_SNAPSHOT_HISTORY_CAP, PacketHistory};
 use crate::verify::engine::VerificationContext;
 use crate::verify::predict::{
-    PredictionResult, Predictor, StructuralCallData, TestMappingData, enrich_with_semantic,
+    PredictionResult, Predictor, StructuralCallData, TEMPORAL_MISSING_WARNING, TestMappingData,
+    enrich_with_semantic,
 };
 use crate::verify::semantic_predictor;
 use miette::Result;
@@ -28,7 +31,7 @@ impl OutcomePredictor {
         }
 
         // Scope the mutable borrow of packet
-        {
+        let temporal_known = {
             let packet = match &mut ctx.packet {
                 Some(p) => p,
                 None => return Ok(PredictionResult::default()),
@@ -43,8 +46,8 @@ impl OutcomePredictor {
                 &ctx.current_dir,
                 &ctx.layout,
                 &mut ctx.warnings,
-            );
-        }
+            )
+        };
 
         let history = match &ctx.storage {
             Some(storage) => match storage.get_recent_packets(PREDICTOR_SNAPSHOT_HISTORY_CAP) {
@@ -96,6 +99,12 @@ impl OutcomePredictor {
             &call_data,
             &test_mapping_data,
         );
+
+        if temporal_known {
+            prediction
+                .warnings
+                .retain(|warning| warning != TEMPORAL_MISSING_WARNING);
+        }
 
         for warning in &prediction.warnings {
             warn!("{}", warning);
@@ -218,14 +227,22 @@ impl OutcomePredictor {
         Ok(prediction)
     }
 
+    /// Reads the history again when no pair of the packet applies to its change.
+    /// True when the pairs are known, also when none applies.
     fn recompute_temporal_if_missing(
         packet: &mut ImpactPacket,
         current_dir: &Path,
         layout: &Layout,
         warnings: &mut Vec<String>,
-    ) {
-        if !packet.temporal_couplings.is_empty() || packet.changes.is_empty() {
-            return;
+    ) -> bool {
+        let touched = TouchedPaths::of(&packet.changes);
+        if packet.changes.is_empty()
+            || packet
+                .temporal_couplings
+                .iter()
+                .any(|pair| touched.applies(pair))
+        {
+            return true;
         }
 
         let repo = match crate::git::repo::open_repo(current_dir) {
@@ -235,7 +252,7 @@ impl OutcomePredictor {
                     format!("Temporal prediction degraded: failed to open repository: {err}");
                 warn!("{warning}");
                 warnings.push(warning);
-                return;
+                return false;
             }
         };
 
@@ -245,7 +262,7 @@ impl OutcomePredictor {
                 let warning = format!("Temporal prediction degraded: failed to load config: {err}");
                 warn!("{warning}");
                 warnings.push(warning);
-                return;
+                return false;
             }
         };
 
@@ -254,12 +271,23 @@ impl OutcomePredictor {
 
         match engine.calculate_couplings() {
             Ok(couplings) => {
-                packet.temporal_couplings = couplings;
+                // The same choice as in an impact report, limit included.
+                let (pairs, _, _) = apply_temporal_presentation(
+                    couplings,
+                    Vec::new(),
+                    &[],
+                    &packet.changes,
+                    &packet.path_mode,
+                    config.coverage.max_coupling_pairs,
+                );
+                packet.temporal_couplings = pairs;
+                true
             }
             Err(err) => {
                 let warning = format!("Temporal prediction degraded: {err}");
                 warn!("{warning}");
                 warnings.push(warning);
+                false
             }
         }
     }
@@ -458,6 +486,67 @@ mod tests {
                 score: 0.9,
             }],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn history_read_again_follows_the_direction_of_a_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@test.com"]);
+        git(&["config", "user.name", "Test User"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        // The hub and the changelog change always, the small file at times.
+        for n in 0..24 {
+            for name in ["hub.txt", "CHANGELOG.md"] {
+                std::fs::write(root.join(name), format!("{n}\n")).unwrap();
+            }
+            if n % 4 == 0 {
+                std::fs::write(root.join("small.txt"), format!("{n}\n")).unwrap();
+            }
+            git(&["add", "-A"]);
+            git(&["commit", "-m", "change"]);
+        }
+
+        let about_another_file = TemporalCoupling {
+            file_a: PathBuf::from("small.txt"),
+            file_b: PathBuf::from("hub.txt"),
+            score: 1.0,
+        };
+        let cases: [(&str, Vec<TemporalCoupling>, &[&str]); 4] = [
+            ("hub.txt", vec![], &[]),
+            // Saved by an older version.
+            ("hub.txt", vec![about_another_file.clone()], &[]),
+            ("small.txt", vec![], &["hub.txt"]),
+            ("small.txt", vec![about_another_file], &["hub.txt"]),
+        ];
+        for (changed, saved, expected) in cases {
+            let mut ctx = predict_ctx(in_memory_storage());
+            ctx.current_dir = root.to_path_buf();
+            let packet = ctx.packet.as_mut().unwrap();
+            packet.changes[0].path = PathBuf::from(changed);
+            packet.temporal_couplings = saved;
+            let prediction = OutcomePredictor::predict(&mut ctx).unwrap();
+            let files: Vec<_> = prediction
+                .files
+                .iter()
+                .map(|file| file.path.to_str().unwrap())
+                .collect();
+            assert_eq!(files, expected, "{changed}");
+            assert!(
+                ctx.warnings.iter().all(|w| !w.contains("emporal")),
+                "{changed}: {:?}",
+                ctx.warnings
+            );
         }
     }
 
