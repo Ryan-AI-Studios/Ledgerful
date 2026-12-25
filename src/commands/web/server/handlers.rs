@@ -2236,9 +2236,19 @@ mod origin_d1_tests {
                 base_url: None,
             })
             .to_vec();
+        // With a local model, a project's list does not send to the cloud (0747).
         assert_eq!(
             answers_status(&config, &none, &none),
-            expected(AnswersState::Listed, Some("Local; Gemini"), false)
+            expected(AnswersState::Listed, Some("Local"), false)
+        );
+        config.local_model.base_url.clear();
+        assert_eq!(
+            answers_status(&config, &none, &none),
+            expected(
+                AnswersState::Listed,
+                Some("Local, not set up; Gemini"),
+                false
+            )
         );
     }
 
