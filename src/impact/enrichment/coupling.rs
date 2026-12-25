@@ -1,6 +1,6 @@
 use crate::git::repo::open_repo;
 use crate::impact::enrichment::affected_flows::{
-    AffectedFlowsOpts, AffectedFlowsReport, compute_affected_flows,
+    AffectedFlowsOpts, AffectedFlowsReport, compute_packet_affected_flows,
 };
 use crate::impact::enrichment::blast::{
     BlastAugment, BlastCaps, NO_CALLER_NOTE, NO_REMOVED_CALLER_NOTE, compute_blast_with_removed,
@@ -203,7 +203,7 @@ impl CouplingProvider {
         let opts = AffectedFlowsOpts {
             head_hash: packet.head_hash.clone(),
         };
-        match compute_affected_flows(conn, &packet.changes, packet.blast_radius.as_ref(), &opts) {
+        match compute_packet_affected_flows(conn, packet, &opts) {
             Ok(report) => {
                 packet.set_affected_flows(Some(report));
             }

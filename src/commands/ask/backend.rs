@@ -352,6 +352,39 @@ pub(crate) fn listed_providers(
         .filter(|entries| !entries.is_empty())
 }
 
+/// The project's list names a local model with its own address, and the list
+/// decides. It can be the only address there is.
+pub(crate) fn listed_local_address(config: &Config) -> bool {
+    listed_providers(config).is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry.backend == Provider::Local
+                && entry
+                    .base_url
+                    .as_deref()
+                    .is_some_and(|url| !url.trim().is_empty())
+        })
+    })
+}
+
+/// A cloud entry of the project's list has its key and settings, its own model
+/// and address included. A refused key counts: the request explains it.
+pub(crate) fn listed_cloud_ready(config: &Config) -> bool {
+    if crate::local_model::CloudPolicy::from_env().is_forbidden() {
+        return false;
+    }
+    listed_providers(config).is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry.backend != Provider::Local
+                && entry.backend != Provider::Gemini
+                && crate::local_model::client::resolve_cloud_arm(
+                    entry.backend,
+                    &crate::commands::ask::entry_config(config, entry),
+                )
+                .is_configured()
+        })
+    })
+}
+
 pub(crate) fn answers_from(
     config: &Config,
     env_reader: &dyn Fn(&str) -> Option<String>,
