@@ -13,7 +13,7 @@ pub fn get_public_symbols(conn: &Connection) -> Result<Vec<crate::state::storage
         .prepare(
             "SELECT file_path, symbol_name, symbol_kind, is_public FROM symbols 
              WHERE snapshot_id = (SELECT MAX(id) FROM snapshots) AND is_public = 1
-               AND (metadata IS NULL OR metadata NOT LIKE '%notIndexed%')
+               AND json_extract(metadata, '$.notIndexed') IS NULL
              ORDER BY file_path, symbol_name",
         )
         .into_diagnostic()?;
@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn exported_interfaces_leave_out_names_of_the_comparison_only() {
         let path = Path::new("lib.rs");
-        let text = "pub fn f() {}\npub use a::{b, c};\nmod m {\n    pub use super::*;\n}\n";
+        let text = "pub fn f() {}\npub fn g(notIndexed: u8) -> NotIndexed {}\npub use a::{b, c};\nmod m {\n    pub use super::*;\n}\n";
         let symbols = parse_symbols(path, text).unwrap().unwrap();
         let symbols = split_reexports(path, text, symbols);
         assert!(symbols.iter().any(|s| s.name == "super::*"));
@@ -115,6 +115,6 @@ mod tests {
         storage.save_packet(&packet).unwrap();
         let exported = get_public_symbols(storage.get_connection()).unwrap();
         let names: Vec<_> = exported.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["c", "f"]);
+        assert_eq!(names, ["c", "f", "g"]);
     }
 }
