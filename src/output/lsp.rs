@@ -157,16 +157,15 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
 
 /// `Public` or `Internal`, as a reason of `impact::analysis::semantic` calls a
 /// current symbol of this name. An item that is internal now can be told as
-/// public, because it was so before. Two items can share a name, so the word that
-/// fits the symbol itself goes first.
+/// public, because it was so before; one that is public is never told as
+/// internal, so such a reason means another item of that name.
 fn class_in_reasons(packet: &ImpactPacket, symbol: &Symbol) -> Option<&'static str> {
-    let own = visibility_class(symbol);
-    let other = if own == "Public" {
-        "Internal"
+    let classes: &[&'static str] = if symbol.is_exported() {
+        &["Public"]
     } else {
-        "Public"
+        &["Internal", "Public"]
     };
-    [own, other].into_iter().find(|class| {
+    classes.iter().copied().find(|class| {
         ["modified", "added", "in a changed file"]
             .iter()
             .any(|verb| {

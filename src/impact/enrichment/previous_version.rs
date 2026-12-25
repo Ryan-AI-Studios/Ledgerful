@@ -429,90 +429,138 @@ struct Fingerprint {
     metadata: Vec<(String, String)>,
 }
 
-/// Match by key. A current symbol equal to a not yet used previous one is
-/// unchanged; previous ones beyond the current count are missing. A change
-/// entry is left out when the texts cannot be compared.
+/// A symbol with what decides its counterpart in the other version.
+struct Candidate<'a> {
+    print: Option<Fingerprint>,
+    sym: &'a Symbol,
+    /// The inline modules around it, from the outermost.
+    modules: Vec<&'a str>,
+}
+
+impl<'a> Candidate<'a> {
+    fn of(version: &'a Version, index: usize) -> Self {
+        let sym = &version.symbols[index];
+        let mut around: Vec<&Symbol> = version
+            .symbols
+            .iter()
+            .filter(|m| m.kind == SymbolKind::Module && !std::ptr::eq(*m, sym))
+            .filter(|m| {
+                m.byte_start.is_some()
+                    && m.byte_start <= sym.byte_start
+                    && sym.byte_end.is_some()
+                    && m.byte_end >= sym.byte_end
+            })
+            .collect();
+        around.sort_by_key(|m| m.byte_start);
+        Self {
+            print: version.fingerprint(index),
+            sym,
+            modules: around.into_iter().map(|m| m.name.as_str()).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    Equal,
+    SameVisibility,
+    /// An exported one goes first, then an internal one, so that lost access is
+    /// not missed.
+    Any,
+}
+
+/// One name can stand for several items, such as of two inline modules or `cfg`
+/// twins. An item keeps its counterpart in its own module; only what finds none
+/// there can have come from elsewhere in the file.
+const PAIRING: [(bool, Fit); 6] = [
+    (true, Fit::Equal),
+    (true, Fit::SameVisibility),
+    (true, Fit::Any),
+    (false, Fit::Equal),
+    (false, Fit::SameVisibility),
+    (false, Fit::Any),
+];
+
+fn counterpart(old: &[Candidate], new: &Candidate, same_module: bool, fit: Fit) -> Option<usize> {
+    let find = |fits: &dyn Fn(&Candidate) -> bool| {
+        old.iter()
+            .position(|o| (!same_module || o.modules == new.modules) && fits(o))
+    };
+    match fit {
+        Fit::Equal => find(&|o| new.print.is_some() && o.print == new.print),
+        Fit::SameVisibility => find(&|o| {
+            (o.sym.is_public, o.sym.is_exported()) == (new.sym.is_public, new.sym.is_exported())
+        }),
+        Fit::Any => find(&|o| o.sym.is_exported())
+            .or_else(|| find(&|o| o.sym.is_public))
+            .or_else(|| find(&|_| true)),
+    }
+}
+
+/// Match by key, then as in `PAIRING`. A current symbol equal to its previous one
+/// is unchanged; previous ones without a counterpart are missing. A change entry
+/// is left out when the texts cannot be compared.
 fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolComparison {
-    let mut unused: BTreeMap<String, Vec<(Option<Fingerprint>, &Symbol)>> = BTreeMap::new();
+    let mut unused: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
     for (index, sym) in old.symbols.iter().enumerate() {
         unused
             .entry(symbol_match_key(sym))
             .or_default()
-            .push((old.fingerprint(index), sym));
+            .push(Candidate::of(old, index));
     }
-    let known: HashSet<String> = unused.keys().cloned().collect();
+    let not_comparable: HashSet<String> = unused
+        .iter()
+        .filter(|(_, candidates)| candidates.iter().any(|c| c.print.is_none()))
+        .map(|(key, _)| key.clone())
+        .collect();
 
     let mut result = SymbolComparison::default();
     let mut added = Vec::new();
-    let mut edited = Vec::new();
-    // Equal texts are paired first, so that an edited twin cannot take them.
+    let mut open = Vec::new();
     for (index, sym) in new.symbols.iter().enumerate() {
         let key = symbol_match_key(sym);
-        let mine = new.fingerprint(index);
-        if !known.contains(&key) {
-            added.push((sym, mine));
-            continue;
-        }
-        let equal = unused.get_mut(&key).and_then(|candidates| {
-            let at = candidates
-                .iter()
-                .position(|(theirs, _)| mine.is_some() && *theirs == mine)?;
-            Some(candidates.swap_remove(at))
-        });
-        if equal.is_some() {
-            result
-                .symbol_changes
-                .insert(symbol_id(sym), SymbolChange::Unchanged);
+        if unused.contains_key(&key) {
+            open.push((key, Candidate::of(new, index)));
         } else {
-            edited.push((sym, key, mine));
+            added.push((sym, new.fingerprint(index)));
         }
     }
 
-    // One name can stand for several items, such as of two inline modules. Those
-    // of the same visibility are paired first, so that a removed public one is
-    // not taken for an internal one that is still there.
-    let mut narrower_or_wider = Vec::new();
-    for (sym, key, mine) in edited {
-        if !is_surface(sym) {
+    let mut edited = Vec::new();
+    for (same_module, fit) in PAIRING {
+        let mut without = Vec::new();
+        for (key, mine) in open {
+            let found = unused.get_mut(&key).and_then(|candidates| {
+                counterpart(candidates, &mine, same_module, fit)
+                    .map(|at| candidates.swap_remove(at).sym)
+            });
+            let Some(old) = found else {
+                without.push((key, mine));
+                continue;
+            };
+            let id = symbol_id(mine.sym);
+            if fit == Fit::Equal {
+                result.symbol_changes.insert(id, SymbolChange::Unchanged);
+                continue;
+            }
+            if old.is_exported() && !mine.sym.is_exported() {
+                result.narrowed.insert(id);
+            } else if old.is_public && !mine.sym.is_public {
+                result.narrowed_internal.insert(id);
+            }
+            edited.push((key, mine));
+        }
+        open = without;
+    }
+    // What is still open is one more item of a known name.
+    for (key, mine) in edited.into_iter().chain(open) {
+        if !is_surface(mine.sym) {
             result.private_changed = true;
         }
-        let Some(candidates) = unused.get_mut(&key) else {
-            continue;
-        };
-        let comparable = mine.is_some() && candidates.iter().all(|(theirs, _)| theirs.is_some());
-        if comparable {
+        if mine.print.is_some() && !not_comparable.contains(&key) {
             result
                 .symbol_changes
-                .insert(symbol_id(sym), SymbolChange::Modified);
-        }
-        let same = candidates.iter().position(|(_, old)| {
-            (old.is_public, old.is_exported()) == (sym.is_public, sym.is_exported())
-        });
-        match same {
-            Some(at) => {
-                candidates.swap_remove(at);
-            }
-            None => narrower_or_wider.push((sym, key)),
-        }
-    }
-    // Of the rest an exported one goes first, then an internal one, so that lost
-    // access is not missed.
-    for (sym, key) in narrower_or_wider {
-        let Some(candidates) = unused.get_mut(&key) else {
-            continue;
-        };
-        let at = candidates
-            .iter()
-            .position(|(_, old)| old.is_exported())
-            .or_else(|| candidates.iter().position(|(_, old)| old.is_public))
-            .unwrap_or(0);
-        if at < candidates.len() {
-            let (_, old) = candidates.swap_remove(at);
-            if old.is_exported() && !sym.is_exported() {
-                result.narrowed.insert(symbol_id(sym));
-            } else if old.is_public && !sym.is_public {
-                result.narrowed_internal.insert(symbol_id(sym));
-            }
+                .insert(symbol_id(mine.sym), SymbolChange::Modified);
         }
     }
 
@@ -522,8 +570,8 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         let same = renamed
             && mine.is_some()
             && unused.values_mut().any(|candidates| {
-                let at = candidates.iter().position(|(theirs, old)| {
-                    old.kind == sym.kind && old.name == sym.name && *theirs == mine
+                let at = candidates.iter().position(|old| {
+                    old.sym.kind == sym.kind && old.sym.name == sym.name && old.print == mine
                 });
                 at.map(|at| candidates.swap_remove(at)).is_some()
             });
@@ -539,7 +587,7 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
     }
 
     // What is left over has no counterpart.
-    result.private_changed |= unused.values().flatten().any(|(_, old)| !is_surface(old));
+    result.private_changed |= unused.values().flatten().any(|old| !is_surface(old.sym));
     result.missing = old
         .symbols
         .iter()
@@ -547,7 +595,7 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
             is_surface(sym)
                 && unused
                     .get(&symbol_match_key(sym))
-                    .is_some_and(|left| left.iter().any(|(_, old)| std::ptr::eq(*old, *sym)))
+                    .is_some_and(|left| left.iter().any(|old| std::ptr::eq(old.sym, *sym)))
         })
         .cloned()
         .collect();
@@ -561,7 +609,7 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
                 && !current.contains(&key)
                 && unused
                     .get(&key)
-                    .is_some_and(|left| left.iter().any(|(_, old)| std::ptr::eq(*old, *sym)))
+                    .is_some_and(|left| left.iter().any(|old| std::ptr::eq(old.sym, *sym)))
         })
         .cloned()
         .collect();
@@ -972,7 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn items_of_one_name_are_paired_by_visibility() {
+    fn items_of_one_name_are_paired_in_their_module() {
         let krate = |n: u8| format!("    pub(crate) fn run() -> u8 {{\n        {n}\n    }}");
         let open = |n: u8| format!("    pub fn run() -> u8 {{\n        {n}\n    }}");
         let own = |n: u8| format!("    fn run() -> u8 {{\n        {n}\n    }}");
@@ -1002,6 +1050,21 @@ mod tests {
                     "Public symbol modified: run",
                 ],
             ),
+            // The internal one becomes public, the public one is removed.
+            (
+                two_modules(&open(1), ""),
+                vec!["Public symbol modified: run", "Public symbol removed: run"],
+            ),
+            // The same, but with the text of the removed one.
+            (
+                two_modules(&open(2), ""),
+                vec!["Public symbol modified: run", "Public symbol removed: run"],
+            ),
+            // They change places.
+            (
+                two_modules(&open(2), &krate(1)),
+                vec!["Public symbol modified: run", "Public symbol modified: run"],
+            ),
             // The internal one is removed, the public one is private now.
             (
                 two_modules("", &own(3)),
@@ -1016,6 +1079,15 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(reasons, expected, "{after}");
         }
+    }
+
+    #[test]
+    fn a_moved_item_beside_its_namesake_is_unchanged() {
+        let item = "    pub fn run() -> u8 {\n        2\n    }";
+        let before = format!("{item}\nmod b {{\n}}\n");
+        let after = format!("mod b {{\n{item}\n}}\n");
+        let reasons = edit("lib.rs", &before, &after);
+        assert!(!reasons.iter().any(|r| r.contains("run")), "{reasons:?}");
     }
 
     #[test]
