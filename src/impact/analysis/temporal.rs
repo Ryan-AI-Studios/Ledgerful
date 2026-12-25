@@ -2,6 +2,7 @@ use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
 use crate::impact::packet::{ImpactPacket, RiskImpact};
 use crate::impact::path_class::should_demote_pair;
+use crate::impact::temporal::TouchedPaths;
 use crate::policy::rules::Rules;
 use miette::Result;
 
@@ -25,6 +26,7 @@ impl ImpactProvider for TemporalImpactProvider {
         let mut total_weight = 0;
         let mut reasons = Vec::new();
         let path_mode = packet.path_mode.as_str();
+        let touched = TouchedPaths::of(&packet.changes);
 
         // 1. Temporal Coupling Risk (code-default demotion: 0173)
         for coupling in &packet.temporal_couplings {
@@ -35,6 +37,10 @@ impl ImpactProvider for TemporalImpactProvider {
             let b = coupling.file_b.to_string_lossy();
             if should_demote_pair(&a, &b, path_mode) {
                 // Skip risk weight/reasons. The audit list is temporal_couplings_audit.
+                continue;
+            }
+            if touched.contains(&coupling.file_b) {
+                // Nothing was left out: the partner is in the change too (0781).
                 continue;
             }
             reasons.push(format!(
@@ -135,6 +141,45 @@ mod tests {
             file_a: PathBuf::from(a),
             file_b: PathBuf::from(b),
             score,
+        }
+    }
+
+    #[test]
+    fn a_partner_in_the_change_is_no_risk() {
+        use crate::impact::packet::ChangedFile;
+        let change = |path: &str, old: Option<&str>| ChangedFile {
+            path: PathBuf::from(path),
+            old_path: old.map(PathBuf::from),
+            ..ChangedFile::default()
+        };
+        // (changed files, reasons for a -> b and b -> a)
+        let cases = [
+            (vec![change("src/a.rs", None)], 1),
+            (vec![change("src/a.rs", None), change("src/c.rs", None)], 1),
+            (vec![change("src/a.rs", None), change("src/b.rs", None)], 0),
+            (
+                vec![
+                    change("src/a.rs", None),
+                    change("src/new.rs", Some("src/b.rs")),
+                ],
+                0,
+            ),
+        ];
+        for (changes, expected) in cases {
+            let mut pairs = vec![coupling("src/a.rs", "src/b.rs", 0.9)];
+            if expected == 0 {
+                pairs.push(coupling("src/b.rs", "src/a.rs", 0.8));
+            }
+            let packet = ImpactPacket {
+                changes,
+                temporal_couplings: pairs,
+                ..ImpactPacket::default()
+            };
+            let impact = TemporalImpactProvider
+                .analyze(&packet, &Rules::default(), &Config::default())
+                .expect("analyze");
+            assert_eq!(impact.reasons.len(), expected, "{:?}", impact.reasons);
+            assert_eq!(impact.weight, 10 * expected as u32);
         }
     }
 

@@ -32,7 +32,7 @@ pub struct TemporalCouplingReport {
 ///
 /// A [`TemporalCoupling`] has a direction: `score` is the share of the commits
 /// of `file_a` that changed `file_b` too. It says nothing about a change of
-/// `file_b` alone, so every reader asks here whether a pair applies.
+/// `file_b` alone, so the places that choose pairs ask here whether one applies.
 pub struct TouchedPaths(HashSet<String>);
 
 impl TouchedPaths {
@@ -47,7 +47,7 @@ impl TouchedPaths {
         )
     }
 
-    fn contains(&self, path: &Path) -> bool {
+    pub fn contains(&self, path: &Path) -> bool {
         self.0.contains(&normalize_path(&path.to_string_lossy()))
     }
 

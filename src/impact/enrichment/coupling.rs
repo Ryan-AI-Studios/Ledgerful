@@ -302,6 +302,8 @@ pub(crate) fn apply_temporal_presentation(
     });
 
     if file_couplings.len() > limit {
+        // Partners that the change leaves out are what readers look for.
+        file_couplings.sort_by_key(|pair| touched.contains(&pair.file_b));
         file_couplings.truncate(limit);
     }
     if audit_couplings.len() > limit {
@@ -967,6 +969,23 @@ mod tests {
         let (files, audit, _) = present(pairs, &[hub], "code", 50);
         assert_eq!(files, vec![own.clone()]);
         assert_eq!(audit, vec![own]);
+    }
+
+    #[test]
+    fn left_out_partners_stay_when_the_limit_cuts() {
+        let changes: Vec<_> = ["src/a.rs", "src/b.rs", "src/c.rs"]
+            .into_iter()
+            .map(|path| ChangedFile {
+                path: PathBuf::from(path),
+                ..ChangedFile::default()
+            })
+            .collect();
+        let inside = temporal_pair("src/a.rs", "src/b.rs", 0.99);
+        let inside_too = temporal_pair("src/b.rs", "src/c.rs", 0.98);
+        let left_out = temporal_pair("src/a.rs", "src/x.rs", 0.8);
+        let all = vec![inside.clone(), inside_too, left_out.clone()];
+        assert_eq!(present(all.clone(), &changes, "code", 3).0, all);
+        assert_eq!(present(all, &changes, "code", 2).0, vec![left_out, inside]);
     }
 
     #[test]

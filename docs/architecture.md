@@ -35,7 +35,7 @@ CLI
     - `doctor` checks the host environment.
     - `scan` records git change summaries.
     - `impact` builds the main impact packet, runs temporal/hotspot/federated enrichment, redacts secrets, writes JSON, and persists to SQLite.
-    - `verify` loads rules and latest packet data, recomputes missing temporal context when possible, scans current imports, predicts additional verification targets, runs commands, and writes `latest-verify.json`.
+    - `verify` loads rules and latest packet data, reads the Git history again when no saved temporal coupling applies to the change, scans current imports, predicts additional verification targets, runs commands, and writes `latest-verify.json`.
     - `ask` loads the latest impact packet, truncates and sanitizes context, then invokes the configured backend (local, Gemini, Ollama Cloud, or OpenRouter). Gemini is optional.
     - `hotspots` computes risk density from git history and stored complexity.
 - `federate` exports public interfaces and scans sibling schemas.
