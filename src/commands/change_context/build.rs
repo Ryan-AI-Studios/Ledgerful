@@ -658,9 +658,12 @@ pub(crate) struct SelectedReasons {
     pub(crate) omitted: Option<usize>,
 }
 
-/// All reasons as they are when they fit. Otherwise the kinds take turns,
-/// first those that say what the change did, then the circumstances in the
-/// places that are left.
+/// Reasons of each kind, keyed by the rank and name of the kind.
+type Kinds<'a> = BTreeMap<(u8, &'a str), Vec<&'a String>>;
+
+/// All reasons as they are when they fit. Otherwise the kinds take turns by
+/// rank, first those that say what the change did, then the circumstances in
+/// the places that are left.
 pub(crate) fn select_risk_reasons(
     reasons: &[String],
     detail: ChangeContextDetail,
@@ -672,8 +675,8 @@ pub(crate) fn select_risk_reasons(
             omitted: None,
         };
     }
-    let mut changes: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
-    let mut circumstances: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    let mut changes = Kinds::new();
+    let mut circumstances = Kinds::new();
     for reason in reasons {
         let kind = reason_kind(reason);
         let group = if is_circumstance(kind) {
@@ -681,7 +684,10 @@ pub(crate) fn select_risk_reasons(
         } else {
             &mut changes
         };
-        group.entry(kind).or_default().push(reason);
+        group
+            .entry((kind_rank(kind), kind))
+            .or_default()
+            .push(reason);
     }
     let mut chosen = take_turns(&changes, limit);
     let left = limit.saturating_sub(chosen.len());
@@ -691,7 +697,12 @@ pub(crate) fn select_risk_reasons(
 }
 
 /// The text before the first `: `, without the ` in {file}` that some kinds name.
-fn reason_kind(reason: &str) -> &str {
+/// All ADR lines are one kind, so that several ADRs do not fill the list.
+pub(crate) fn reason_kind(reason: &str) -> &str {
+    const ADR: &str = "Change touches entity governed by ADR";
+    if reason.starts_with(ADR) {
+        return ADR;
+    }
     let kind = reason.split_once(": ").map_or(reason, |(kind, _)| kind);
     kind.split_once(" in ").map_or(kind, |(kind, _)| kind)
 }
@@ -706,8 +717,46 @@ fn is_circumstance(kind: &str) -> bool {
         || kind.starts_with(".. and ")
 }
 
+/// Where a kind comes in a turn: 1 something is gone or changed its shape,
+/// 2 what the code offers, 3 anything else that the change did, 4 what
+/// surrounds the change.
+pub(crate) fn kind_rank(kind: &str) -> u8 {
+    // These carry no weight, so not even a removal goes ahead.
+    if kind.starts_with("Development dependency ") {
+        return 3;
+    }
+    let gone = [" removed", " removal", " deleted"];
+    let offered = [
+        "Public symbol",
+        "Public API",
+        "Entry point",
+        "Handler",
+        "Data model",
+        "Code outside known symbols changed",
+        "Private code changed",
+        "Cross-service change",
+    ];
+    if gone.iter().any(|end| kind.ends_with(end))
+        || matches!(kind, "Signature changed" | "Protected path hit" | "WARNING")
+    {
+        1
+    } else if offered.iter().any(|start| kind.starts_with(start)) {
+        2
+    } else if matches!(
+        kind,
+        "Structurally coupled"
+            | "High centrality"
+            | "Change touches entity governed by ADR"
+            | "Stale architectural context"
+    ) {
+        4
+    } else {
+        3
+    }
+}
+
 /// The first reason of each kind, then the second of each, up to `limit`.
-fn take_turns(kinds: &BTreeMap<&str, Vec<&String>>, limit: usize) -> Vec<String> {
+fn take_turns(kinds: &Kinds<'_>, limit: usize) -> Vec<String> {
     let turns = kinds.values().map(Vec::len).max().unwrap_or(0);
     (0..turns)
         .flat_map(|turn| {

@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### An older release cannot write after the update (schema 64)
+
+The first command of the new release upgrades `ledger.db` from schema 63 (0.2.25) to 64. History, signatures and open transactions stay. No command undoes the upgrade. With an older `ledgerful`, reading commands such as `ledger status`, `search` and `hotspots` still work, but `ledger start`, `index`, `scan --impact` and `doctor` stop with `Attempt to migrate a database with a migration number that is too high`. The Git hooks run the `ledgerful` that is first on `PATH`; if that is an older one, commits and pushes are refused with `Blocked by ledger state`. Update every copy that works on the project, including the ones used by an editor or an MCP client. To be able to return, copy the `.ledgerful` folder before the update; with that copy put back, the older release works again, without what was recorded since.
+
 ### Changed manifests name their dependencies (0769)
 
 For a changed `Cargo.toml` or `package.json`, `riskReasons` now names each declared dependency that is added, changed or removed, and says when a manifest is new or deleted. Before, such a change could read `Minimal changes detected`. Added, changed, removed and moved normal and build dependencies now add weight (15 each, times the path weight, at most 30 in total), so `riskLevel` can be higher than an older release gave for the same change. No `schemaVersion` change.
