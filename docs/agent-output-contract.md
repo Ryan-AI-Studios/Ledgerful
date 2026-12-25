@@ -2216,7 +2216,7 @@ Signature deltas and runtime usage deltas compare with the same version.
 - **0782:** `Structurally coupled` names at most two callers: those in files that
   the change does not touch first, then those in changed files, and tests last
   (functions in a test file, Rust functions with a test attribute, and functions
-  in a Rust item under `#[cfg(test)]`). When a file has several functions with the
+  in a Rust item or module file under `#[cfg(test)]`). When a file has several functions with the
   name of the caller, it counts as a test only if all of them do; of free
   functions with one name in one file the index keeps only the last. Before, the
   first two by name were told. A reason that would read like an earlier one, for

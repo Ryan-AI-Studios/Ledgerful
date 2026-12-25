@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### `StructuralCoupling` has one more field (0782)
+
+A library caller that builds `StructuralCoupling` by literal must add `caller_is_test`. The field is not written to any output.
+
 ### An environment variable that a change leaves alone is no longer a risk reason (0779)
 
 An undeclared variable gives no reason and no weight when the previous version of the changed file referred to it and every line that refers to it now stood there already (in Python with the same indentation), so `riskLevel` can be lower than before (15 for each variable and file). A new reference still reads `New environment variable dependency: {name}`. `Undeclared environment variable in a changed file: {name}` remains when the change adds or edits a line that refers to the variable (a comment that becomes code, a default that is removed on that line) and when the previous version is not known. Runs with `--paths` are unchanged, as are `envVarDeps`, `traceEnvVars` and the predictions of `verify`. Not told: a reference that starts to act because only other lines change, such as the ends of a block comment around it, a default that is removed on a following line, and a declaration that is removed while the file that reads the variable changes too. A library caller that builds `ChangeBasis` by literal must add `kept_env_vars`. `schemaVersion` is unchanged.
@@ -39,10 +43,6 @@ The first command of the new release upgrades `ledger.db` from schema 63 (0.2.25
 ### Changed manifests name their dependencies (0769)
 
 For a changed `Cargo.toml` or `package.json`, `riskReasons` now names each declared dependency that is added, changed or removed, and says when a manifest is new or deleted. Before, such a change could read `Minimal changes detected`. Added, changed, removed and moved normal and build dependencies now add weight (15 each, times the path weight, at most 30 in total), so `riskLevel` can be higher than an older release gave for the same change. No `schemaVersion` change.
-
-### `StructuralCoupling` has one more field (0782)
-
-A library caller that builds `StructuralCoupling` by literal must add `caller_is_test`. The field is not written to any output
 
 ### Only edited functions are coupling reasons (0768)
 
