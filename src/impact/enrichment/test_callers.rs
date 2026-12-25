@@ -33,7 +33,7 @@ pub(crate) fn mark_test_callers(
     let mut flags = Vec::with_capacity(couplings.len());
     for coupling in couplings.iter() {
         let path = normalize_path(&coupling.caller_file_path.to_string_lossy());
-        if is_test_path(&path) {
+        if is_test_file(&path) {
             flags.push(true);
             continue;
         }
@@ -52,6 +52,18 @@ pub(crate) fn mark_test_callers(
         coupling.caller_is_test = is_test;
     }
     Ok(())
+}
+
+/// [`is_test_path`], and by name in any language: `tests.py` as in Django,
+/// `conftest.py`, `b_test.cc`, `b.test.mts`.
+fn is_test_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    is_test_path(path)
+        || matches!(stem, "tests" | "conftest")
+        || ["_test", "_tests", ".test", ".spec"]
+            .iter()
+            .any(|end| stem.ends_with(end))
 }
 
 fn in_test_item(row: &Row, rows: &[Row]) -> bool {
@@ -189,6 +201,32 @@ mod tests {
         ];
         for (path, symbols, expected) in cases {
             assert_eq!(is_test(path, symbols), expected, "{path}: {symbols:?}");
+        }
+    }
+
+    #[test]
+    fn a_test_file_is_known_by_its_name_in_any_language() {
+        for path in [
+            "tests/a.rs",
+            "billing/tests.py",
+            "tests.py",
+            "billing/conftest.py",
+            "billing/test_core.py",
+            "src/billing/tests.rs",
+            "src/core_test.cc",
+            "web/core.test.mts",
+            "web/core.spec.ts",
+        ] {
+            assert!(is_test_file(path), "{path}");
+        }
+        for path in [
+            "src/test_mapping.rs",
+            "src/latest.rs",
+            "app/health.py",
+            "app/contests.py",
+            "src/lib.rs",
+        ] {
+            assert!(!is_test_file(path), "{path}");
         }
     }
 

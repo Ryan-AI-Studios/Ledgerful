@@ -184,7 +184,7 @@ mod tests {
                 &["a_test_out", "b_test_out", "c_in"],
                 &["c_in", "a_test_out"],
             ),
-            // Callers of one name in several files.
+            // Callers of one name.
             (&["a_out", "a_out", "b_out"], &["a_out", "b_out"]),
             (&["a_out", "a_out", "b_test_in"], &["a_out", "b_test_in"]),
             (&["a_out", "a_out"], &["a_out", "a_out"]),

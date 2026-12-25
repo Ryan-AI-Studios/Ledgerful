@@ -40,6 +40,10 @@ The first command of the new release upgrades `ledger.db` from schema 63 (0.2.25
 
 For a changed `Cargo.toml` or `package.json`, `riskReasons` now names each declared dependency that is added, changed or removed, and says when a manifest is new or deleted. Before, such a change could read `Minimal changes detected`. Added, changed, removed and moved normal and build dependencies now add weight (15 each, times the path weight, at most 30 in total), so `riskLevel` can be higher than an older release gave for the same change. No `schemaVersion` change.
 
+### `StructuralCoupling` has one more field (0782)
+
+A library caller that builds `StructuralCoupling` by literal must add `caller_is_test`. The field is not written to any output
+
 ### Only edited functions are coupling reasons (0768)
 
 `Structurally coupled` was a risk reason with weight for callers of every function in a changed file, edited or not. It is now given only for a function that was edited, added or removed, or that could not be compared. An edit of only the `#[cfg(test)]` items of a Rust file gives no reason for the file. The `structuralCouplings` list holds the same calls as the reasons, so it is shorter too. `riskLevel` can be lower than before for the same change. The call lists of `blastRadius` are the same. A library caller that builds `BlastEdge` by literal must add `callee_id`, and `derive_structural_couplings` takes the seeds and the packet as well.
