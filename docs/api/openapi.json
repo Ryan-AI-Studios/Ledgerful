@@ -1102,7 +1102,7 @@
               "string",
               "null"
             ],
-            "description": "The service, or the services in the order they are asked. Absent when\nnothing answers."
+            "description": "The service, or the services in the order they are asked. Absent for the\nlocal server and when nothing answers."
           },
           "state": {
             "$ref": "#/components/schemas/AnswersState"

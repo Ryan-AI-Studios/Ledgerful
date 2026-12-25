@@ -81,8 +81,8 @@ pub(crate) struct StatusResponse {
 #[cfg_attr(any(test, feature = "openapi", feature = "web"), derive(ToSchema))]
 pub(crate) struct AnswersStatus {
     pub(crate) state: AnswersState,
-    /// The service, or the services in the order they are asked. Absent when
-    /// nothing answers.
+    /// The service, or the services in the order they are asked. Absent for the
+    /// local server and when nothing answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
     /// `true` when `state` is `cloud` and its key or settings are missing.

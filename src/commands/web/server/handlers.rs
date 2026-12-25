@@ -2156,7 +2156,8 @@ mod no_network_d2_tests {
 /// 0614 PR-3 (D1): the web status probe is origin-authorized before any socket.
 #[cfg(test)]
 mod origin_d1_tests {
-    use super::model_reachable;
+    use super::{answers_status, model_reachable};
+    use crate::commands::web::types::{AnswersState, AnswersStatus};
     use crate::test_support::conn_probe::ConnProbe;
     use crate::test_support::provider_origins::TestProviderOrigins;
 

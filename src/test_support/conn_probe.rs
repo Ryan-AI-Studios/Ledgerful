@@ -194,8 +194,6 @@ impl ConnProbe {
         self.settle()
     }
 
-    /// Captured request heads (request line + headers), in arrival order.
-    /// Bare TCP reachability probes send no bytes and are not recorded.
     /// The bodies, in the order the requests arrived.
     pub(crate) fn bodies(&self) -> Vec<String> {
         self.requests();
@@ -206,6 +204,8 @@ impl ConnProbe {
             .unwrap_or_default()
     }
 
+    /// Captured request heads (request line + headers), in arrival order.
+    /// Bare TCP reachability probes send no bytes and are not recorded.
     pub(crate) fn requests(&self) -> Vec<String> {
         let expected = self.settle();
         let deadline = Instant::now() + Duration::from_secs(2);
