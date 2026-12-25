@@ -3,7 +3,7 @@
 use crate::impact::packet::StructuralCoupling;
 use crate::impact::path_class::normalize_path;
 use crate::index::languages::rust::symbols::cfg_attr_is_exact_test;
-use crate::index::resolve::is_callable_kind;
+use crate::index::resolve::{META_MOD_FILE, is_callable_kind};
 use crate::index::test_mapping::is_test_path;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::Connection;
@@ -18,6 +18,11 @@ struct Row {
     marked: bool,
     /// `#[cfg(test)]` stands on it, such as on a test module.
     test_only: bool,
+    /// `#[cfg(test)] mod name;` without `#[path]`. Module declarations of one
+    /// name share a row: it has the attribute and the lines of the last one and
+    /// the file names (`modFile`) of all. So a last one with a body, which stands
+    /// for a file in tests, is known by its lines.
+    loads_test_file: bool,
 }
 
 /// The rows of each file that was asked for.
@@ -47,7 +52,7 @@ pub(crate) fn mark_test_callers(
         let path = normalize_path(&coupling.caller_file_path.to_string_lossy());
         flags.push(
             is_test_file(&path)
-                || rows.all_for_tests(&path, &coupling.caller_symbol_name, is_callable_kind)?
+                || rows.all_for_tests(&path, &coupling.caller_symbol_name)?
                 || rows.in_test_module_file(&path)?,
         );
     }
@@ -66,12 +71,12 @@ impl Rows<'_> {
         Ok(&self.files[path])
     }
 
-    /// The file has symbols of this name and kind, and all are for tests only.
-    fn all_for_tests(&mut self, path: &str, name: &str, kind: fn(&str) -> bool) -> Result<bool> {
+    /// The file has functions of this name, and all are for tests only.
+    fn all_for_tests(&mut self, path: &str, name: &str) -> Result<bool> {
         let rows = self.of(path)?;
         let mut named = rows
             .iter()
-            .filter(|row| row.name == name && kind(&row.kind))
+            .filter(|row| row.name == name && is_callable_kind(&row.kind))
             .peekable();
         Ok(named.peek().is_some() && named.all(|row| row.marked || in_test_item(row, rows)))
     }
@@ -84,23 +89,22 @@ impl Rows<'_> {
         };
         let mut module = file.strip_suffix("/mod").unwrap_or(file);
         while let Some((parent, name)) = module.rsplit_once('/') {
-            let mut declared = 0;
-            let mut for_tests = 0;
+            let mut declared = false;
+            let mut production = false;
             // A module can be declared by the library and by the program.
             for file in [".rs", "/mod.rs", "/lib.rs", "/main.rs"] {
-                let file = format!("{parent}{file}");
-                let is_module: fn(&str) -> bool = |kind| kind == "Module";
-                if self
-                    .of(&file)?
-                    .iter()
-                    .any(|row| row.name == name && is_module(&row.kind))
-                {
-                    declared += 1;
-                    for_tests += usize::from(self.all_for_tests(&file, name, is_module)?);
+                for row in self.of(&format!("{parent}{file}"))? {
+                    if row.kind == "Module" && row.name == name {
+                        declared = true;
+                        production |= !row.loads_test_file;
+                    }
                 }
             }
-            if declared > 0 && declared == for_tests {
+            if declared && !production {
                 return Ok(true);
+            }
+            if parent.rsplit('/').next() == Some("src") {
+                break;
             }
             module = parent;
         }
@@ -134,7 +138,8 @@ fn in_test_item(row: &Row, rows: &[Row]) -> bool {
 fn rows_of(conn: &Connection, path: &str) -> Result<Vec<Row>> {
     let mut statement = conn
         .prepare_cached(
-            "SELECT ps.symbol_name, ps.byte_start, ps.byte_end, ps.metadata, ps.symbol_kind
+            "SELECT ps.symbol_name, ps.byte_start, ps.byte_end, ps.metadata, ps.symbol_kind,
+                    ps.line_start = ps.line_end
              FROM project_symbols ps
              JOIN project_files pf ON ps.file_id = pf.id
              WHERE pf.file_path = ?1",
@@ -146,13 +151,18 @@ fn rows_of(conn: &Connection, path: &str) -> Result<Vec<Row>> {
             let metadata: serde_json::Value = metadata
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
+            let test_only = metadata["cfg"].as_str().is_some_and(cfg_attr_is_exact_test);
+            let one_line: Option<bool> = row.get(5)?;
             Ok(Row {
                 name: row.get(0)?,
                 kind: row.get(4)?,
                 start: row.get(1)?,
                 end: row.get(2)?,
                 marked: metadata["test"] == "true",
-                test_only: metadata["cfg"].as_str().is_some_and(cfg_attr_is_exact_test),
+                test_only,
+                loads_test_file: test_only
+                    && one_line == Some(true)
+                    && metadata[META_MOD_FILE] == "",
             })
         })
         .into_diagnostic()?;
@@ -295,14 +305,41 @@ mod tests {
         assert!(!is_test("src/billing.rs", &[("src/billing.rs", broken)]));
     }
 
+    /// Whether a function of `file` is a test caller, with the symbols that the
+    /// parser and the index make of the other files.
+    fn below(file: &str, others: &[(&str, &str)]) -> bool {
+        let mut conn = database();
+        let transaction = conn.transaction().unwrap();
+        for (path, content) in others.iter().chain([&(file, "fn charge() {}")]) {
+            transaction
+                .execute(
+                    "INSERT INTO project_files (file_path, parse_status, last_indexed_at)
+                     VALUES (?1, 'OK', '2026-01-01T00:00:00Z')",
+                    [path],
+                )
+                .unwrap();
+            let id = transaction.last_insert_rowid();
+            let symbols = crate::index::languages::rust::extract_symbols(content)
+                .unwrap()
+                .unwrap_or_default();
+            for symbol in &symbols {
+                let row = crate::index::types::symbol_to_project_symbol(symbol, id, "now");
+                crate::index::rows::insert_symbol_row(&transaction, &row, id).unwrap();
+            }
+        }
+        transaction.commit().unwrap();
+        let mut couplings = [StructuralCoupling {
+            caller_symbol_name: "charge".to_string(),
+            callee_symbol_name: "price".to_string(),
+            caller_file_path: PathBuf::from(file),
+            caller_is_test: false,
+        }];
+        mark_test_callers(&conn, &mut couplings).unwrap();
+        couplings[0].caller_is_test
+    }
+
     #[test]
     fn a_module_file_is_for_tests_when_its_declaration_is() {
-        let code: &[Symbol<'_>] = &[charge("INTERNAL", OUTSIDE, None)];
-        let declared = |bytes, metadata| ("support", "Module", "INTERNAL", bytes, metadata);
-        let for_tests = declared(OUTSIDE, Some(TEST_ITEM));
-        let plain = declared(OUTSIDE, None);
-        let in_test_module = declared(INSIDE, None);
-        let function = ("support", "Function", "INTERNAL", OUTSIDE, Some(TEST_ITEM));
         // Every place of the module file with every file that can declare it.
         for (file, declaring) in [
             ("src/a/support.rs", "src/a.rs"),
@@ -314,35 +351,58 @@ mod tests {
             ("src/support.rs", "src/main.rs"),
             ("crates/b/src/support/mod.rs", "crates/b/src/lib.rs"),
         ] {
-            let told = |rows: &[Symbol<'_>]| is_test(file, &[(file, code), (declaring, rows)]);
-            assert!(told(&[for_tests]), "{file} by {declaring}");
-            assert!(
-                told(&[TEST_MODULE, in_test_module]),
-                "{file} by {declaring}"
-            );
-            assert!(!told(&[plain]), "{file} by {declaring}");
-            assert!(!told(&[function]), "{file} by {declaring}");
-            assert!(!told(&[]), "{file} by {declaring}");
+            for (content, expected) in [
+                ("#[cfg(test)]\nmod support;", true),
+                ("#[cfg(test)]\npub(crate) mod support;", true),
+                ("#[cfg(test)]\n#[allow(dead_code)]\nmod support;", true),
+                ("", false),
+                ("mod support;", false),
+                ("#[cfg(not(test))]\nmod support;", false),
+                ("#[cfg(any(test, unix))]\nmod support;", false),
+                ("#[cfg(test)]\nfn support() {}", false),
+                // The file of the same name is loaded by the other one.
+                (
+                    "#[cfg(not(test))]\nmod support;\n\
+                     #[cfg(test)]\n#[path = \"fake.rs\"]\nmod support;",
+                    false,
+                ),
+                (
+                    "#[cfg(not(test))]\nmod support;\n\
+                     #[cfg(test)]\nmod support {\n    fn fake() {}\n}",
+                    false,
+                ),
+                (
+                    "mod support;\n#[cfg(test)]\nmod tests {\n    mod support;\n}",
+                    false,
+                ),
+                (
+                    "mod support;\n#[cfg(test)]\nmod tests {\n    mod support {}\n}",
+                    false,
+                ),
+            ] {
+                assert_eq!(
+                    below(file, &[(declaring, content)]),
+                    expected,
+                    "{file} by {declaring}: {content}"
+                );
+            }
         }
-        // Declared for tests somewhere else, or by the library only.
-        for (file, others) in [
-            ("src/b/support.rs", vec![("src/a.rs", for_tests)]),
-            ("src/supports.rs", vec![("src/lib.rs", for_tests)]),
-            (
-                "src/support.rs",
-                vec![("src/lib.rs", for_tests), ("src/main.rs", plain)],
-            ),
-        ] {
-            let rows: Vec<[Symbol<'_>; 1]> = others.iter().map(|(_, row)| [*row]).collect();
-            let mut files: Vec<(&str, &[Symbol<'_>])> = vec![(file, code)];
-            files.extend(
-                others
-                    .iter()
-                    .zip(&rows)
-                    .map(|((path, _), row)| (*path, &row[..])),
-            );
-            assert!(!is_test(file, &files), "{file}");
-        }
+    }
+
+    #[test]
+    fn a_declaration_counts_for_its_own_module_only() {
+        const FOR_TESTS: &str = "#[cfg(test)]\nmod support;";
+        assert!(!below("src/b/support.rs", &[("src/a.rs", FOR_TESTS)]));
+        assert!(!below("src/supports.rs", &[("src/lib.rs", FOR_TESTS)]));
+        // The program uses it too.
+        let both = [("src/lib.rs", FOR_TESTS), ("src/main.rs", "mod support;")];
+        assert!(!below("src/support.rs", &both));
+        // The module is plain and the one above it is for tests.
+        let above = [("src/lib.rs", FOR_TESTS), ("src/support.rs", "mod deep;")];
+        assert!(below("src/support/deep.rs", &above));
+        // Not above the crate.
+        let outside = [("crates.rs", "#[cfg(test)]\nmod b;")];
+        assert!(!below("crates/b/src/deep.rs", &outside));
     }
 
     #[test]

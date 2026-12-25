@@ -2214,14 +2214,16 @@ Signature deltas and runtime usage deltas compare with the same version.
   a statement other than `let` that holds a `{` unless it is a block or a macro
   call, and `#[cfg(any(test, ..))]`.
 - **0782:** `Structurally coupled` names at most two callers: those in files that
-  the change does not touch first, then those in changed files, and tests last
-  (functions in a test file, Rust functions with a test attribute, and functions
-  in a Rust item or module file under `#[cfg(test)]`). When a file has several functions with the
-  name of the caller, it counts as a test only if all of them do; of free
-  functions with one name in one file the index keeps only the last. Before, the
-  first two by name were told. A reason that would read like an earlier one, for
-  example for a caller of the same name in another file, is given only when no
-  other is left. `structuralCouplings` is unchanged.
+  the change does not touch first, then those in changed files, and tests last.
+  Tests are functions in a test file, Rust functions with a test attribute, and
+  functions in a Rust item under `#[cfg(test)]` or in the files of a module that is
+  declared by `#[cfg(test)] mod x;` (not one placed by `#[path]`, or declared
+  twice). When a file has several functions with the name of the caller, it counts
+  as a test only if all of them do; of free functions with one name in one file the
+  index keeps only the last. Before, the first two by name were told. A reason that
+  would read like an earlier one, for example for a caller of the same name in
+  another file, is given only when no other is left. `structuralCouplings` is
+  unchanged.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was
   edited, added or removed, or could not be compared, and not when only the
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of
