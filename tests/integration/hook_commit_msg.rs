@@ -156,6 +156,16 @@ fn test_stale_sidecar_is_rolled_back_on_next_commit_attempt() {
     let status_json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let tx_id = status_json["pendingTxIds"][0].as_str().unwrap().to_string();
 
+    // As if the hook had started it: a person's row is never rolled back.
+    let changed = rusqlite::Connection::open(root.join(".ledgerful/state/ledger.db"))
+        .unwrap()
+        .execute(
+            "UPDATE transactions SET source = 'HOOK' WHERE tx_id = ?1",
+            rusqlite::params![tx_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
     // Write a sidecar with a hash that doesn't match HEAD
     let sidecar_path = root
         .join(".ledgerful")

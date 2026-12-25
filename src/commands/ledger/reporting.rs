@@ -776,8 +776,10 @@ fn print_pending_sidecar(layout: &crate::state::layout::Layout) {
                         && index_lock_path.exists()
                         && let Ok(edit_msg) = std::fs::read_to_string(&editmsg_path)
                     {
-                        let cleaned = crate::util::text::clean_commit_msg(&edit_msg);
-                        let edit_hash = crate::commands::hook_sidecar::hash_message(&cleaned);
+                        let edit_hash = crate::commands::hook_sidecar::message_hash(
+                            layout.root.as_std_path(),
+                            &edit_msg,
+                        );
                         matches_editmsg = edit_hash == pending_sidecar.commit_msg_hash;
                     }
 

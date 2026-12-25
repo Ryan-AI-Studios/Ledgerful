@@ -1117,11 +1117,8 @@ fn execute_verify_inner(
                             && index_lock_path.exists()
                             && let Ok(edit_msg) = std::fs::read_to_string(&editmsg_path)
                         {
-                            let cleaned = crate::util::text::clean_commit_msg(&edit_msg);
-                            use sha2::{Digest, Sha256};
-                            let mut hasher = Sha256::new();
-                            hasher.update(cleaned.as_bytes());
-                            let edit_hash = hex::encode(hasher.finalize());
+                            let edit_hash =
+                                crate::commands::hook_sidecar::message_hash(repo_root, &edit_msg);
                             if edit_hash == pending.commit_msg_hash {
                                 fresh = true;
                             }

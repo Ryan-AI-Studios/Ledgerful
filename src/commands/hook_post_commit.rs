@@ -1,6 +1,7 @@
 use crate::commands::helpers::{get_layout, load_ledger_config};
 use crate::commands::hook_sidecar::{
-    RECOVER_HINT, hash_message, head_parents, mark_promote_failed,
+    RECOVER_HINT, head_parents, mark_promote_failed, message_hash, record_pending_entry,
+    rollback_hook_row,
 };
 // Re-export so existing `hook_post_commit::PendingHookTx` / `read_pending_sidecar`
 // call sites keep working.
@@ -12,7 +13,7 @@ use crate::impact::hotspots::normalize_score;
 use crate::impact::hotspots::{HotspotCalculation, HotspotQuery, calculate_hotspots_detailed};
 use crate::impact::packet::Hotspot;
 use crate::impact::temporal::GixHistoryProvider;
-use crate::ledger::{ChangeType, CommitRequest, TransactionManager, VerificationStatus};
+use crate::ledger::TransactionManager;
 use crate::state::storage::StorageManager;
 use crate::state::storage::hotspot_trends::{
     TrendInsert, insert_hotspot_trends_with_retry, report_is_database_busy,
@@ -217,8 +218,7 @@ fn promote_pending_ledger_tx(
             mark_promote_failed(sidecar_path.as_std_path(), &mut pending, error)?;
             return Err(miette!("{error}"));
         };
-        let cleaned_msg = crate::util::text::clean_commit_msg(&current_commit_msg);
-        let current_hash = hash_message(&cleaned_msg);
+        let current_hash = message_hash(repo_root.as_std_path(), &current_commit_msg);
 
         if pending.commit_msg_hash != current_hash {
             // Never discard a promote-failed orphan on hash mismatch — recovery owns it.
@@ -231,6 +231,29 @@ fn promote_pending_ledger_tx(
                 );
                 return Ok(false);
             }
+            // Observe: the hook's own row would otherwise stay open, and the
+            // next commit would be recorded under its name.
+            if config.gate.is_observe() {
+                let mut storage = StorageManager::init_with_layout(layout)?;
+                let mut tx_mgr = TransactionManager::new(
+                    &mut storage,
+                    layout.root.clone().into(),
+                    config.clone(),
+                );
+                if let Err(e) = rollback_hook_row(
+                    &mut tx_mgr,
+                    &pending.tx_id,
+                    "Its commit was not recorded; the post-commit hook found another commit",
+                ) {
+                    tracing::warn!(
+                        target: "cli_summary",
+                        "[Ledgerful] WARNING: could not roll back pending transaction {}: {}. The sidecar is kept.",
+                        pending.tx_id,
+                        e
+                    );
+                    return Ok(false);
+                }
+            }
             tracing::info!(
                 target: "cli_summary",
                 "[Ledgerful] Pending transaction {} was for a different commit; discarding sidecar.",
@@ -241,46 +264,15 @@ fn promote_pending_ledger_tx(
         }
     }
 
-    // RT-H3: promote never sets Verified/ManualInspection. Only bound
-    // `ledgerful verify --tx-id` may set Verified. TRIVIAL stays None/None.
-    // Durable [SKIPPED] rows always promote as Unverified (phase0 ceiling).
-    let is_skipped_coverage = pending.summary.starts_with("[SKIPPED]");
-    let verification_status = if is_skipped_coverage {
-        Some(VerificationStatus::Unverified)
-    } else if pending.risk.as_deref() == Some("TRIVIAL") {
-        None
-    } else {
-        Some(VerificationStatus::Unverified)
-    };
-
     let mut storage = StorageManager::init_with_layout(layout)?;
     let mut tx_mgr =
         TransactionManager::new(&mut storage, layout.root.clone().into(), config.clone());
-
-    let req = CommitRequest {
-        summary: pending.summary.clone(),
-        reason: pending.reason.clone(),
-        change_type: ChangeType::Modify,
-        is_breaking: false,
-        committed_at: pending.committed_at.clone(),
-        verification_status,
-        verification_basis: None,
-        outcome_notes: None,
-        issue_ref: None,
-        signature: pending.signature.clone(),
-        public_key: pending.public_key.clone(),
-        risk: pending.risk.clone(),
-        related_tickets: pending.related_tickets.clone(),
-        snapshot_id: pending.snapshot_id,
-        observed: pending.observed,
-        ..Default::default()
-    };
 
     let snapshot_id_from_sidecar = pending.snapshot_id;
 
     let committed_tx_id = pending.tx_id.clone();
     let repo_root_for_stats = repo_root.clone();
-    match tx_mgr.commit_change(committed_tx_id.clone(), req, false) {
+    match record_pending_entry(&mut tx_mgr, &pending) {
         Ok(_) => {
             // Best-effort: attach per-file diff stats to the changed_files rows
             // for the transaction's snapshot.  The git commit object now exists,

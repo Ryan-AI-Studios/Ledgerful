@@ -12,14 +12,52 @@ pub fn truncate_chars(value: &str, max_chars: usize) -> String {
 ///   2. Collapse runs of 2+ consecutive blank lines into a single blank line.
 ///   3. Trim leading and trailing blank lines.
 ///
-/// We also strip `#`-comment lines (git does this in the default editor flow
-/// via the `#` comment marker, and the commit-msg hook receives the message
-/// after those are removed — but `clean_commit_msg` is called on both sides
-/// so it must be idempotent).
+/// We also cut at the scissors line and strip comment lines. In the editor flow
+/// the commit-msg hook gets both, and Git removes them after it. This is called
+/// on both sides, so it must be idempotent.
+///
+/// This form is for the default comment string. A comparison of a commit with a
+/// sidecar uses the configured one, see `hook_sidecar::message_hash`.
 pub fn clean_commit_msg(msg: &str) -> String {
-    let lines: Vec<String> = msg
+    clean_commit_msg_with(msg, "#")
+}
+
+/// The message without Git's scissors line and everything below it.
+pub fn cut_at_scissors<'a>(msg: &'a str, comment: &str) -> &'a str {
+    let scissors = format!("{comment} ------------------------ >8 ------------------------");
+    let mut end = 0;
+    for line in msg.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == scissors {
+            return &msg[..end];
+        }
+        end += line.len();
+    }
+    msg
+}
+
+/// The message as a person wrote it: without the scissors part and without the
+/// help text that Git puts at the end of an editor's file. A last line such as
+/// `#12` stays, because `git commit -m` keeps it.
+pub fn without_git_template<'a>(msg: &'a str, comment: &str) -> &'a str {
+    let mut rest = cut_at_scissors(msg, comment).trim_end();
+    loop {
+        let (before, last) = rest.rsplit_once('\n').unwrap_or(("", rest));
+        let help = last
+            .strip_prefix(comment)
+            .is_some_and(|text| text.is_empty() || text.starts_with([' ', '\t']));
+        if !help {
+            return rest;
+        }
+        rest = before.trim_end();
+    }
+}
+
+/// [`clean_commit_msg`] for a repository whose comment string is `comment`,
+/// which must not be empty. `#` lines are dropped as well.
+pub fn clean_commit_msg_with(msg: &str, comment: &str) -> String {
+    let lines: Vec<String> = cut_at_scissors(msg, comment)
         .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| !line.trim_start().starts_with('#') && !line.starts_with(comment))
         .map(|line| line.trim_end().to_string())
         .collect();
 
@@ -95,6 +133,62 @@ mod tests {
         assert_eq!(
             clean_commit_msg(pre_cleanup),
             clean_commit_msg(post_cleanup)
+        );
+    }
+
+    #[test]
+    fn clean_cuts_at_the_scissors_line() {
+        for comment in ["#", ";", "//"] {
+            let msg = format!(
+                "feat: x\n\nbody\n{comment} a comment\n\
+                 {comment} ------------------------ >8 ------------------------\n\
+                 diff --git a/a b/a\n+line\n"
+            );
+            let expected = "feat: x\n\nbody";
+            assert_eq!(clean_commit_msg_with(&msg, comment), expected);
+            let crlf = msg.replace('\n', "\r\n");
+            assert_eq!(clean_commit_msg_with(&crlf, comment), expected);
+        }
+    }
+
+    #[test]
+    fn the_help_text_of_git_is_not_part_of_the_message() {
+        let help = "\n# Please enter the commit message for your changes.\n#\n# Changes:\n#\tnew file: a\n#\n";
+        assert_eq!(
+            without_git_template(&format!("feat: x\n\nbody\n{help}"), "#"),
+            "feat: x\n\nbody"
+        );
+        assert_eq!(
+            without_git_template(&format!("feat: x\n{help}"), "#"),
+            "feat: x"
+        );
+        assert_eq!(without_git_template(help, "#"), "");
+        for kept in ["fix: x\n\nCloses\n#12", "fix: x\n\n# heading\ntext"] {
+            assert_eq!(without_git_template(kept, "#"), kept);
+        }
+    }
+
+    #[test]
+    fn clean_keeps_a_message_that_only_mentions_scissors() {
+        for msg in [
+            "fix: the >8 marker\n\nbody",
+            "fix: x\n\nsee # ------------------------ >8 ------------------------\nbody",
+            "fix: x\n\n; ------------------------ >8 ------------------------\nbody",
+        ] {
+            assert_eq!(clean_commit_msg(msg), msg);
+        }
+    }
+
+    #[test]
+    fn clean_drops_the_configured_comment_lines_only() {
+        let msg = "feat: x\n; dropped\n  ; kept, not at the start\n# dropped\nbody";
+        assert_eq!(
+            clean_commit_msg_with(msg, ";"),
+            "feat: x\n  ; kept, not at the start\nbody"
+        );
+        assert_eq!(
+            clean_commit_msg(msg),
+            "feat: x\n; dropped\n  ; kept, not at the start\nbody"
         );
     }
 

@@ -12,6 +12,10 @@
 //!
 //! Unparseable sidecars remain removable (cannot recover).
 
+use crate::ledger::{
+    ChangeType, CommitRequest, LedgerError, TransactionManager, VerificationStatus,
+};
+use crate::platform::process_policy::ProcessPolicy;
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -47,7 +51,15 @@ pub struct PendingHookTx {
     /// Not signed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_parents: Option<Vec<String>>,
+    /// HEAD when the sidecar was written, empty before the first commit. While
+    /// HEAD is still that commit, it is not the sidecar's commit. Not signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_before: Option<String>,
 }
+
+/// `transactions.source` of a row that the commit-msg hook started. Every
+/// other row is a person's, and no hook rolls it back.
+pub(crate) const HOOK_SOURCE: &str = "HOOK";
 
 impl PendingHookTx {
     /// Whether this sidecar is a promote-failure orphan that must not be GC'd.
@@ -62,6 +74,73 @@ pub fn hash_message(msg: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(msg.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// The hash that binds a sidecar to a commit message. Every comparison of the
+/// two goes through here, so that all of them drop the same lines.
+pub fn message_hash(repo_root: &Path, msg: &str) -> String {
+    let comment = crate::git::local_read::comment_string(repo_root, &ProcessPolicy::default());
+    hash_message(&crate::util::text::clean_commit_msg_with(msg, &comment))
+}
+
+/// Commits the row of a sidecar whose commit exists. The caller removes the
+/// sidecar, or marks it when this fails.
+pub(crate) fn record_pending_entry(
+    tx_mgr: &mut TransactionManager<'_>,
+    pending: &PendingHookTx,
+) -> std::result::Result<(), LedgerError> {
+    // RT-H3: promote never sets Verified/ManualInspection. Only bound
+    // `ledgerful verify --tx-id` may set Verified. TRIVIAL stays None/None.
+    // Durable [SKIPPED] rows always promote as Unverified (phase0 ceiling).
+    let trivial =
+        !pending.summary.starts_with("[SKIPPED]") && pending.risk.as_deref() == Some("TRIVIAL");
+    let request = CommitRequest {
+        change_type: ChangeType::Modify,
+        summary: pending.summary.clone(),
+        reason: pending.reason.clone(),
+        is_breaking: false,
+        committed_at: pending.committed_at.clone(),
+        verification_status: (!trivial).then_some(VerificationStatus::Unverified),
+        verification_basis: None,
+        signature: pending.signature.clone(),
+        public_key: pending.public_key.clone(),
+        risk: pending.risk.clone(),
+        related_tickets: pending.related_tickets.clone(),
+        snapshot_id: pending.snapshot_id,
+        observed: pending.observed,
+        ..Default::default()
+    };
+    tx_mgr.commit_change(pending.tx_id.clone(), request, false)
+}
+
+/// Rolls back the row of a sidecar whose commit was not recorded, when the hook
+/// started it. A person's row stays open.
+pub(crate) fn rollback_hook_row(
+    tx_mgr: &mut TransactionManager<'_>,
+    tx_id: &str,
+    reason: &str,
+) -> std::result::Result<(), LedgerError> {
+    let open_hook_row = tx_mgr
+        .get_transaction(tx_id)?
+        .is_some_and(|tx| tx.source == HOOK_SOURCE && tx.status == "PENDING");
+    if open_hook_row {
+        tx_mgr.rollback_change(tx_id.to_string(), reason.to_string())?;
+    }
+    Ok(())
+}
+
+/// Whether HEAD was there before the sidecar was written, so that it cannot be
+/// the sidecar's commit: a commit with the same message failed after
+/// commit-msg. A sidecar of an older version does not tell.
+pub(crate) fn head_predates_sidecar(repo_root: &Path, pending: &PendingHookTx) -> bool {
+    pending.head_before.is_some() && pending.head_before == head_id(repo_root)
+}
+
+/// Id of HEAD, empty before the first commit. `None` when it cannot be read.
+pub(crate) fn head_id(repo_root: &Path) -> Option<String> {
+    let repo = crate::git::repo::open_repo(repo_root).ok()?;
+    let head = repo.head().ok()?;
+    Some(head.id().map(|id| id.to_string()).unwrap_or_default())
 }
 
 /// Read and parse the pending sidecar, if present.
@@ -128,12 +207,8 @@ pub fn is_gc_eligible(sidecar: &PendingHookTx, ctx: &GcContext<'_>) -> bool {
 /// Uses Default process policy (no `Config` on this helper). Policy deny
 /// returns `None` without spawning.
 pub fn head_message_hash(repo_root: &Path) -> Option<String> {
-    let head_msg = crate::git::local_read::head_message(
-        repo_root,
-        &crate::platform::process_policy::ProcessPolicy::default(),
-    )?;
-    let cleaned = crate::util::text::clean_commit_msg(&head_msg);
-    Some(hash_message(&cleaned))
+    let head_msg = crate::git::local_read::head_message(repo_root, &ProcessPolicy::default())?;
+    Some(message_hash(repo_root, &head_msg))
 }
 
 /// Parents of HEAD, in order. `None` when HEAD cannot be read.
@@ -164,17 +239,6 @@ pub(crate) fn pending_merge_parents(repo_root: &Path) -> Option<Vec<String>> {
         tracing::warn!("Could not read the parents of the merge: {e}");
         None
     })
-}
-
-/// Load COMMIT_EDITMSG hash from a repo root (best-effort).
-pub fn editmsg_hash(repo_root: &Path) -> Option<String> {
-    let editmsg_path = repo_root.join(".git").join("COMMIT_EDITMSG");
-    if !editmsg_path.exists() {
-        return None;
-    }
-    let edit_msg = fs::read_to_string(&editmsg_path).ok()?;
-    let cleaned = crate::util::text::clean_commit_msg(&edit_msg);
-    Some(hash_message(&cleaned))
 }
 
 /// Recovery hint printed on CRITICAL promote-orphan surfaces.
@@ -214,6 +278,7 @@ mod tests {
                 None
             },
             merge_parents: None,
+            head_before: None,
         }
     }
 

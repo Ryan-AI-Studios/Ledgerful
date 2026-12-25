@@ -1,5 +1,6 @@
+use crate::commands::hook_sidecar::{HOOK_SOURCE, read_pending_sidecar};
 use crate::config::model::Config;
-use crate::ledger::TransactionManager;
+use crate::ledger::{Transaction, TransactionManager};
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use miette::Result;
@@ -114,6 +115,36 @@ pub fn classify_provenance_sot(
     }
 }
 
+/// Older versions could leave a hook row without a sidecar, whose commit was
+/// not recorded. Such a row is not linked to this commit, and is rolled back so
+/// that it cannot conflict with the new entry. `keep` holds the ids that the
+/// message or a sidecar name.
+fn discard_stranded_rows(
+    tx_mgr: &mut TransactionManager<'_>,
+    pending: &mut Vec<Transaction>,
+    keep: [Option<&str>; 2],
+) {
+    pending.retain(|tx| {
+        let stranded = tx.source == HOOK_SOURCE
+            && !keep
+                .iter()
+                .flatten()
+                .any(|id| id.eq_ignore_ascii_case(&tx.tx_id));
+        if stranded
+            && let Err(e) = tx_mgr.rollback_change(
+                tx.tx_id.clone(),
+                "Its commit was not recorded; rolled back by the commit-msg hook".to_string(),
+            )
+        {
+            tracing::warn!(
+                "Could not roll back the stranded pending transaction {}: {e}",
+                tx.tx_id
+            );
+        }
+        !stranded
+    });
+}
+
 /// DB-backed resolve of provenance SoT for the commit-msg hook.
 pub(super) fn resolve_provenance_sot(
     raw_commit_msg: &str,
@@ -123,11 +154,23 @@ pub(super) fn resolve_provenance_sot(
 ) -> Result<ProvenanceSotClass> {
     let extracted = extract_ledger_tx_ref(raw_commit_msg);
     let mut storage = StorageManager::init_with_layout(layout)?;
-    let tx_mgr = TransactionManager::new(&mut storage, layout.root.clone().into(), config.clone());
+    let mut tx_mgr =
+        TransactionManager::new(&mut storage, layout.root.clone().into(), config.clone());
 
     let mut pending = tx_mgr
         .get_all_pending()
         .map_err(|e| miette::miette!("Failed to list pending transactions: {}", e))?;
+    if config.gate.is_observe() {
+        let sidecar_path = layout.state_subdir().join("pending_hook_tx");
+        let sidecar = read_pending_sidecar(sidecar_path.as_std_path())
+            .ok()
+            .flatten();
+        let keep = [
+            extracted.as_deref(),
+            sidecar.as_ref().map(|sidecar| sidecar.tx_id.as_str()),
+        ];
+        discard_stranded_rows(&mut tx_mgr, &mut pending, keep);
+    }
     // Deterministic order for single-pending pick when multiple rows ever race.
     pending.sort_by(|a, b| a.tx_id.cmp(&b.tx_id));
     // A merge does not borrow a transaction that someone opened for other

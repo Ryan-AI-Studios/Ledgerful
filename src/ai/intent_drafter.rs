@@ -2,6 +2,7 @@ use crate::config::model::LocalModelConfig;
 use crate::local_model::client::{
     ChatMessage, CompletionOptions, DraftSkip, complete_loopback_only, loopback_draft_preflight,
 };
+use crate::platform::process_policy::ProcessPolicy;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -144,7 +145,9 @@ fn get_staged_diff(repo_root: &Path) -> Option<String> {
 fn get_commit_msg(repo_root: &Path) -> Option<String> {
     let path = repo_root.join(".git/COMMIT_EDITMSG");
     if path.exists() {
-        fs::read_to_string(&path).ok()
+        let message = fs::read_to_string(&path).ok()?;
+        let comment = crate::git::local_read::comment_string(repo_root, &ProcessPolicy::default());
+        Some(crate::util::text::without_git_template(&message, &comment).to_string())
     } else {
         None
     }

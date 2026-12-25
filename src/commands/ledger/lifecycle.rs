@@ -324,7 +324,7 @@ pub fn execute_ledger_recover_orphan(
     abandon: bool,
     reason: Option<String>,
 ) -> Result<()> {
-    use crate::commands::hook_sidecar::{RECOVER_HINT, read_pending_sidecar};
+    use crate::commands::hook_sidecar::{RECOVER_HINT, read_pending_sidecar, record_pending_entry};
     use owo_colors::{OwoColorize, Stream, Style};
 
     if promote == abandon {
@@ -383,36 +383,7 @@ pub fn execute_ledger_recover_orphan(
         TransactionManager::new(&mut storage, layout.root.clone().into(), config.clone());
 
     if promote {
-        let risk = pending.risk.clone();
-        let is_skipped_coverage = pending.summary.starts_with("[SKIPPED]");
-        let verification_status = if is_skipped_coverage {
-            Some(VerificationStatus::Unverified)
-        } else if risk.as_deref() == Some("TRIVIAL") {
-            None
-        } else {
-            Some(VerificationStatus::Unverified)
-        };
-        tx_mgr
-            .commit_change(
-                pending.tx_id.clone(),
-                CommitRequest {
-                    change_type: ChangeType::Modify,
-                    summary: pending.summary.clone(),
-                    reason: pending.reason.clone(),
-                    is_breaking: false,
-                    committed_at: pending.committed_at.clone(),
-                    verification_status,
-                    verification_basis: None,
-                    signature: pending.signature.clone(),
-                    public_key: pending.public_key.clone(),
-                    risk,
-                    related_tickets: pending.related_tickets.clone(),
-                    snapshot_id: pending.snapshot_id,
-                    observed: pending.observed,
-                    ..Default::default()
-                },
-                false,
-            )
+        record_pending_entry(&mut tx_mgr, &pending)
             .map_err(|e| miette::miette!("recover-orphan --promote failed: {}", e))?;
 
         let _ = std::fs::remove_file(&sidecar_path);

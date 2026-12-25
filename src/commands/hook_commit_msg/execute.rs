@@ -7,6 +7,8 @@ use super::sot::{ProvenanceSotClass, resolve_provenance_sot};
 use super::staged::{canonical_entity, capture_staged_snapshot, get_staged_files};
 use crate::commands::helpers::{get_layout, load_ledger_config};
 use crate::commands::hook_sidecar::{CODE_INTENT_NEVER_UNDER_ENFORCE, pending_merge_parents};
+use crate::platform::process_policy::ProcessPolicy;
+use crate::util::text::without_git_template;
 use miette::{IntoDiagnostic, Result};
 use std::fs;
 use std::path::Path;
@@ -34,6 +36,7 @@ pub fn execute_hook_commit_msg(msg_file: &Path) -> Result<()> {
     match gc_pending_sidecar(GcArgs {
         layout: &layout,
         config: &config,
+        msg_file,
     })? {
         GcOutcome::EarlyReturnOk => return Ok(()),
         GcOutcome::Proceed => {}
@@ -53,10 +56,9 @@ pub fn execute_hook_commit_msg(msg_file: &Path) -> Result<()> {
             msg_file.display()
         ));
     }
-    let raw_commit_msg = fs::read_to_string(msg_file)
-        .into_diagnostic()?
-        .trim()
-        .to_string();
+    let message = fs::read_to_string(msg_file).into_diagnostic()?;
+    let comment = crate::git::local_read::comment_string(repo_root, &ProcessPolicy::default());
+    let raw_commit_msg = without_git_template(&message, &comment).trim().to_string();
 
     // Only a merge that Git commits itself hands over MERGE_MSG. A merge
     // finished by `git commit` is an ordinary commit.

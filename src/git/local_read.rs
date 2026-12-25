@@ -25,6 +25,38 @@ pub fn config_author(repo_root: &Path, policy: &ProcessPolicy) -> Option<String>
     read("user.name").or_else(|| read("user.email"))
 }
 
+/// The comment string of commit messages: `core.commentString`, else
+/// `core.commentChar`, else `#`. `auto` is not worked out and reads as `#`.
+pub fn comment_string(repo_root: &Path, policy: &ProcessPolicy) -> String {
+    let value = match open_for_reading(repo_root, policy).filter(config_is_read_like_git) {
+        Some(repo) => configured_comment(&repo),
+        // One `git` call: the keys are normally not set.
+        None => git_output(
+            repo_root,
+            policy,
+            &["config", "--get-regexp", r"^core\.comment(char|string)$"],
+        )
+        .and_then(|output| last_value(&output)),
+    };
+    value
+        .filter(|value| value != "auto")
+        .unwrap_or_else(|| "#".to_string())
+}
+
+fn configured_comment(repo: &Repository) -> Option<String> {
+    let config = repo.config_snapshot();
+    ["core.commentString", "core.commentChar"]
+        .into_iter()
+        .find_map(|key| config.string(key).and_then(|value| text(&value)))
+}
+
+/// The value on the last line of `git config --get-regexp`, which wins in Git.
+fn last_value(output: &[u8]) -> Option<String> {
+    let output = String::from_utf8_lossy(output);
+    let (_, value) = output.lines().last()?.split_once(' ')?;
+    text(value.as_bytes())
+}
+
 /// The whole message of the `HEAD` commit. Compare it only after
 /// [`crate::util::text::clean_commit_msg`]: blank lines at its ends can differ
 /// from what `git log --format=%B` prints.
@@ -254,6 +286,26 @@ mod tests {
             assert!(!environment_is_plain(variable), "{changed}");
         }
         assert_eq!(environment_is_plain(|_| None), !cfg!(windows));
+    }
+
+    #[test]
+    fn the_comment_string_is_the_configured_one() {
+        let dir = repo();
+        let root = dir.path();
+        let read = || comment_string(root, &ProcessPolicy::default());
+        git(root, &["config", "core.commentChar", "auto"]);
+        assert_eq!(read(), "#");
+        git(root, &["config", "core.commentChar", ";"]);
+        assert_eq!(read(), ";");
+        git(root, &["config", "core.commentString", "//"]);
+        assert_eq!(read(), "//");
+        let output = git_output(
+            root,
+            &ProcessPolicy::default(),
+            &["config", "--get-regexp", r"^core\.comment(char|string)$"],
+        )
+        .unwrap();
+        assert_eq!(last_value(&output).as_deref(), Some("//"));
     }
 
     #[test]
