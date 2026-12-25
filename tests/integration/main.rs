@@ -69,6 +69,7 @@ mod cli_ledger_graph;
 mod cli_ledger_stack;
 mod cli_ledger_validator_list;
 mod cli_migration_prompt;
+mod cli_named_callers;
 mod cli_plain_call_imports;
 mod cli_pre_push_committed;
 mod cli_release;

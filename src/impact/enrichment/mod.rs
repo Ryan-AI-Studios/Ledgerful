@@ -29,6 +29,7 @@ pub mod runtime_usage;
 pub mod services;
 pub mod signature_delta;
 pub(crate) mod surface_changes;
+pub(crate) mod test_callers;
 pub mod test_gaps;
 use crate::impact::budget::AnalysisBudget;
 use crate::state::storage::StorageManager;

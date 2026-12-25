@@ -2213,6 +2213,11 @@ Signature deltas and runtime usage deltas compare with the same version.
   variants, match arms and arguments (other than a macro call) with that attribute,
   a statement other than `let` that holds a `{` unless it is a block or a macro
   call, and `#[cfg(any(test, ..))]`.
+- **0782:** `Structurally coupled` names at most two callers: those in files that
+  the change does not touch first, then those in changed files, and tests last
+  (functions in a test file, test functions, and functions in a Rust item under
+  `#[cfg(test)]`). Before, the first two by name were told. `structuralCouplings`
+  is unchanged.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was
   edited, added or removed, or could not be compared, and not when only the
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of

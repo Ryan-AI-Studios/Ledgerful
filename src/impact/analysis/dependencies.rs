@@ -1,6 +1,7 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
 use crate::impact::packet::{ImpactPacket, RiskImpact};
+use crate::impact::temporal::TouchedPaths;
 use crate::policy::rules::Rules;
 use miette::Result;
 use std::collections::BTreeSet;
@@ -30,10 +31,13 @@ impl ImpactProvider for DependencyImpactProvider {
         // 1. Structural Coupling Risk
         let weight_per_caller = 15;
         let mut structural_weight = 0;
-        for (i, coupling) in packet.structural_couplings.iter().enumerate() {
-            if i >= 2 {
-                break;
-            } // Cap at 2 to avoid weight explosion
+        // The callers a reader has to look at first: outside the change, then
+        // inside, then tests. The order is kept otherwise.
+        let touched = TouchedPaths::of(&packet.changes);
+        let mut callers: Vec<_> = packet.structural_couplings.iter().collect();
+        callers.sort_by_key(|c| (c.caller_is_test, touched.contains(&c.caller_file_path)));
+        // Cap at 2 to avoid weight explosion
+        for coupling in callers.into_iter().take(2) {
             structural_weight += weight_per_caller;
             reasons.push(format!(
                 "Structurally coupled: {} calls {}",
@@ -145,6 +149,56 @@ mod tests {
     use crate::impact::packet::{ImpactPacket, Service, ServiceMapDelta};
     use crate::policy::rules::Rules;
     use std::path::PathBuf;
+
+    #[test]
+    fn callers_outside_the_change_are_named_first_and_tests_last() {
+        use crate::impact::packet::{ChangedFile, StructuralCoupling};
+        let caller = |name: &str| StructuralCoupling {
+            caller_symbol_name: name.to_string(),
+            callee_symbol_name: "f".to_string(),
+            caller_file_path: PathBuf::from(if name.contains("in") {
+                "src/in.rs"
+            } else {
+                "src/out.rs"
+            }),
+            caller_is_test: name.contains("test"),
+        };
+        let cases: [(&[&str], &[&str]); 8] = [
+            (&[], &[]),
+            (&["a_test_in"], &["a_test_in"]),
+            (&["a_test_in", "b_test_out"], &["b_test_out", "a_test_in"]),
+            (&["a_test_in", "b_in"], &["b_in", "a_test_in"]),
+            (
+                &["a_test_out", "b_test_in", "c_in", "d_out"],
+                &["d_out", "c_in"],
+            ),
+            (&["a_in", "b_in", "c_out"], &["c_out", "a_in"]),
+            (&["a_out", "b_out", "c_out"], &["a_out", "b_out"]),
+            (
+                &["a_test_out", "b_test_out", "c_in"],
+                &["c_in", "a_test_out"],
+            ),
+        ];
+        for (callers, told) in cases {
+            let packet = ImpactPacket {
+                changes: vec![ChangedFile {
+                    path: PathBuf::from("src/in.rs"),
+                    ..ChangedFile::default()
+                }],
+                structural_couplings: callers.iter().map(|name| caller(name)).collect(),
+                ..ImpactPacket::default()
+            };
+            let impact = DependencyImpactProvider
+                .analyze(&packet, &Rules::default(), &Config::default())
+                .expect("analyze");
+            let expected: Vec<String> = told
+                .iter()
+                .map(|name| format!("Structurally coupled: {name} calls f"))
+                .collect();
+            assert_eq!(impact.reasons, expected, "{callers:?}");
+            assert_eq!(impact.weight, 15 * told.len() as u32);
+        }
+    }
 
     fn named(name: &str) -> Service {
         Service {
