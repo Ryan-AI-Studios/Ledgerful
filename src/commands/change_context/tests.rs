@@ -70,6 +70,25 @@ fn read_set_priority_changed_then_blast_then_temporal() {
 }
 
 #[test]
+fn read_set_lists_only_untouched_partners_of_a_change() {
+    let pair = |a: &str, b: &str| TemporalCoupling {
+        file_a: PathBuf::from(a),
+        file_b: PathBuf::from(b),
+        score: 0.9,
+    };
+    let mut renamed = make_changed("src/new.rs");
+    renamed.old_path = Some(PathBuf::from("src/old.rs"));
+    let mut impact = base_packet(vec![renamed]);
+    impact.temporal_couplings = vec![
+        pair("src/old.rs", "src/partner.rs"),
+        pair("src/other.rs", "src/old.rs"),
+    ];
+    let (set, _, _) = build_read_set(&impact, 20, 0.75, "code");
+    let paths: Vec<&str> = set.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(paths, ["src/new.rs", "src/partner.rs"]);
+}
+
+#[test]
 fn read_set_demotes_governance_temporal_under_code_mode() {
     let mut impact = base_packet(vec![make_changed("src/a.rs")]);
     impact.temporal_couplings = vec![

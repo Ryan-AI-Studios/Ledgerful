@@ -327,7 +327,7 @@ The previously planned standalone `export-schema` command is implemented as `led
 - current repository import scanning
 - latest impact packet data
 - historical impact packets
-- temporal couplings, recomputed when missing and possible
+- temporal couplings, read again from the Git history when no saved one applies to the change
 
 Prediction degradation appears in `latest-verify.json` under `prediction_warnings`.
 

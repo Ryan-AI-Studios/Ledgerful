@@ -592,18 +592,20 @@ pub(crate) fn build_read_set(
     }
 
     // Priority 3: temporal coupling partners above threshold (code-mode demotion)
+    let touched = crate::impact::temporal::TouchedPaths::of(&impact.changes);
     let mut temporal: Vec<String> = Vec::new();
     for tc in &impact.temporal_couplings {
         if tc.score < coupling_threshold {
             continue;
         }
-        let a = normalize_path(&tc.file_a);
-        let b = normalize_path(&tc.file_b);
-        if crate::impact::path_class::should_demote_pair(&a, &b, path_mode) {
+        let Some(partner) = touched.untouched_partner(tc) else {
             continue;
+        };
+        let a = normalize_path(&tc.file_a);
+        let b = normalize_path(partner);
+        if !crate::impact::path_class::should_demote_pair(&a, &b, path_mode) {
+            temporal.push(b);
         }
-        temporal.push(a);
-        temporal.push(b);
     }
     temporal.sort();
     temporal.dedup();

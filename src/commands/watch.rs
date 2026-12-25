@@ -281,7 +281,7 @@ fn check_temporal_coupling_alerts(batch: &WatchBatch, layout: &Layout, repo_root
         let risk_level = if score > 0.95 { "High" } else { "Medium" };
 
         let suggested_remediation = format!(
-            "High temporal coupling ({:.0}%) between {} and {}. Consider testing both files together and reviewing shared dependencies.",
+            "High temporal coupling ({:.0}%): {} is usually changed together with {}. Consider testing both files together and reviewing shared dependencies.",
             score * 100.0,
             file_a_str,
             file_b_str,

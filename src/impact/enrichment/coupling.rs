@@ -258,9 +258,8 @@ impl CouplingProvider {
 
 /// Change-filter both lists, derive tree paths from the filtered audit pairs,
 /// drop code-mode demotions from the file list, then cap each coupling list.
-/// A pair hits when `path_class::normalize_path` of either side equals the
-/// same normalization of `change.path` or `change.old_path`. Pair spellings
-/// stay as stored. `discarded` is not truncated and is not re-filtered after
+/// A pair hits when the change touches its `file_a` (`TouchedPaths`). Pair
+/// spellings stay as stored. `discarded` is not truncated and is not re-filtered after
 /// the cap.
 pub(crate) fn apply_temporal_presentation(
     mut file_couplings: Vec<crate::impact::packet::TemporalCoupling>,
