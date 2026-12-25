@@ -36,11 +36,11 @@ A Rust function or method is not the target of a call that cannot see it, or tha
 
 ### Plain calls follow their import (0760)
 
-A call of an imported function (`use crate::a::load; load()`, and relative TypeScript, JavaScript and Python imports) is linked to the function that the import names, also when other files have one of that name. A name imported from another crate, a parameter and a local variable are no longer linked to a project function of the same name. Callers, blast radius, suggested tests, dead code and the dashboard can change. The call graph of an older index reads as incomplete until `ledgerful index` runs once.
+A call of an imported function (`use crate::a::load; load()`, relative TypeScript and JavaScript imports, and Python `from` imports) is linked to the function that the import names, also when other files have one of that name. A name imported from another crate, a parameter and a local variable are no longer linked to a project function of the same name. Callers, blast radius, suggested tests, dead code and the dashboard can change. The call graph of an older index reads as incomplete until `ledgerful index` runs once.
 
 ### Only functions count as untested (0755)
 
-`testGaps` and the untested list of `change-context`, `impact` and `scan --impact` hold only symbols that the test mapping can link (functions, and methods of Rust `impl` blocks). Types, constants, modules and other kinds are gone from it, so the list is shorter and its counts are lower for the same change.
+`testGaps` of `scan --impact` and `testCoverage` of `change-context` and `impact` hold only symbols that the test mapping can link (functions, and methods of Rust `impl` blocks). Types, constants, modules and other kinds are gone from it, so the list is shorter and its counts are lower for the same change. `scan --pr` counts files and does not change.
 
 ### Symbol and test ids of the code graph changed (0759)
 
@@ -113,7 +113,7 @@ A Rust call `x.name()` was linked to the only function or method of that name in
 
 ### Rust logging and telemetry are counted anew (0737)
 
-For Rust, `loggingCoverageDelta` counts each use of `trace!`, `debug!`, `info!`, `warn!` and `error!` once (bare, `tracing::` or `log::`). `telemetryCoverageDelta` counts spans (`span!`, `info_span!` and so on) and `#[instrument]`; it held the same rows as logging before. Uses in `#[test]` functions and `#[cfg(test)]` modules no longer count. A migration marks the stored counts of an existing index as old. Until `ledgerful index --incremental` builds them again, no logging, error handling or telemetry delta is reported, for any language, and `change-context` says that risk reasons may be missing. See the first section for what an older release can still do after the migration.
+For Rust, `loggingCoverageDelta` counts each use of `trace!`, `debug!`, `info!`, `warn!` and `error!` once (bare, `tracing::` or `log::`). `telemetryCoverageDelta` counts spans (`span!`, `info_span!` and so on) and `#[instrument]`; it held the same rows as logging before. Uses in `#[test]` functions and `#[cfg(test)]` modules no longer count. A migration marks the stored counts of an existing index as old. Until `ledgerful index --incremental` builds them again, no logging, error handling or telemetry delta is reported, for any language, and `change-context` says that risk reasons may be missing. "An older release cannot write after the update (schema 64)" says what an older release can still do after the migration.
 
 ### Calls through an imported Rust type are resolved (0731)
 
