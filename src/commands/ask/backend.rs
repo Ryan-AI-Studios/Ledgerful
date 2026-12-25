@@ -294,6 +294,85 @@ pub(crate) fn asks_local_server(config: &Config) -> bool {
     })
 }
 
+/// Who answers `ask` when the command line names no backend and the project
+/// has no provider list, for the surfaces that tell it to a person (0773).
+/// [`resolve_backend`] keeps its `Local` for every service but Gemini, because
+/// the completion call finds the service itself; that name must not be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnswersFrom {
+    /// Switched off for this machine.
+    Off,
+    /// The configured local server.
+    Local,
+    Cloud {
+        provider: Provider,
+        /// Its key and settings are there.
+        ready: bool,
+    },
+    /// No server and no key.
+    Nothing,
+}
+
+pub(crate) fn answers_from(
+    config: &Config,
+    env_reader: &dyn Fn(&str) -> Option<String>,
+    dotenv_reader: &dyn Fn(&str) -> Option<String>,
+) -> AnswersFrom {
+    use crate::local_model::client::{CloudArm, cloud_key_missing, resolve_cloud_arm};
+
+    let gemini_ready = || {
+        crate::config::model::credentials::gemini_api_key_with(
+            config.gemini.api_key.as_deref(),
+            env_reader,
+            dotenv_reader,
+        )
+        .is_some()
+    };
+    let has_local =
+        !crate::local_model::client::configured_local_url(&config.local_model).is_empty();
+    match crate::local_model::egress::machine_answers() {
+        Some(AnswersMode::Off) => return AnswersFrom::Off,
+        Some(AnswersMode::Cloud { provider, .. }) => {
+            let ready = if provider == Provider::Gemini {
+                gemini_ready()
+            } else {
+                !cloud_key_missing(provider, config)
+            };
+            return AnswersFrom::Cloud { provider, ready };
+        }
+        Some(_) if has_local => return AnswersFrom::Local,
+        Some(_) => return AnswersFrom::Nothing,
+        None => {}
+    }
+    if resolve_backend_with(config, None, env_reader, dotenv_reader) == Backend::Gemini {
+        return if gemini_ready() {
+            AnswersFrom::Cloud {
+                provider: Provider::Gemini,
+                ready: true,
+            }
+        } else {
+            AnswersFrom::Nothing
+        };
+    }
+    if has_local {
+        return AnswersFrom::Local;
+    }
+    // No local server: the completion call asks these in this order.
+    let arms = [Provider::OllamaCloud, Provider::OpenRouter]
+        .map(|provider| (provider, resolve_cloud_arm(provider, &config.local_model)));
+    let first = |ready: bool| {
+        arms.iter()
+            .find(|(_, arm)| arm.is_configured() && matches!(arm, CloudArm::Ready(_)) == ready)
+            .map(|(provider, _)| AnswersFrom::Cloud {
+                provider: *provider,
+                ready,
+            })
+    };
+    first(true)
+        .or_else(|| first(false))
+        .unwrap_or(AnswersFrom::Nothing)
+}
+
 pub fn resolve_backend(config: &Config, explicit: Option<Backend>) -> Backend {
     resolve_backend_with(config, explicit, &|name| env::var(name).ok(), &|name| {
         crate::config::model::dotenv_key(name)

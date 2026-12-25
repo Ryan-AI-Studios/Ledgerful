@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ledgerful doctor` and `ledgerful config verify` name the service that answers `ledgerful ask`. With OpenRouter or Ollama Cloud, chosen with `config models` or because only their key is set, both said `Local`; with nothing set up they said `Gemini`, and with answers switched off `Local`. They now say `OpenRouter`, `OllamaCloud`, `None` and `Off`, and tell when the key is missing. Only the report was wrong, not where questions go. In `config verify --json` the row `type` can have these new values. The host shown for a local server no longer includes a user name from its address.
+
 ## [0.2.26] - 2026-12-25
 
 ### Added

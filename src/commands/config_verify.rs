@@ -1,4 +1,4 @@
-use crate::commands::ask::{self, Backend};
+use crate::commands::ask::{self, AnswersFrom};
 use crate::config::machine::{MachineModels, ModelUse};
 use crate::config::model::{Config, Provider};
 use comfy_table::Table;
@@ -607,7 +607,7 @@ impl ConfigSection for BackendSection {
         let env_reader = |name: &str| std::env::var(name).ok();
         let dotenv_reader = |name: &str| crate::config::model::dotenv_key(name);
 
-        let resolved = ask::resolve_backend_with(config, None, &env_reader, &dotenv_reader);
+        let from = ask::answers_from(config, &env_reader, &dotenv_reader);
 
         // Prefer local setting row
         rows.push(ConfigRow::new(
@@ -621,24 +621,28 @@ impl ConfigSection for BackendSection {
             Some("local_model.prefer_local"),
         ));
 
-        match resolved {
-            Backend::Gemini => {
-                let has_key = has_gemini_api_key_with(config, &env_reader, &dotenv_reader);
-                rows.push(ConfigRow::new("type", "Gemini", ValueSource::Auto, None));
-                rows.push(ConfigRow::new(
-                    "api_key_status",
-                    if has_key {
-                        "API key present"
-                    } else {
-                        "API key missing"
-                    },
-                    ValueSource::Auto,
-                    None,
-                ));
-            }
-            Backend::Local | Backend::OllamaCloud | Backend::OpenRouter => {
+        let kind = match from {
+            AnswersFrom::Off => "Off",
+            AnswersFrom::Nothing => "None",
+            AnswersFrom::Local => "Local",
+            AnswersFrom::Cloud { provider, .. } => provider.display_name(),
+        };
+        rows.push(ConfigRow::new("type", kind, ValueSource::Auto, None));
+        match from {
+            AnswersFrom::Cloud { ready, .. } => rows.push(ConfigRow::new(
+                "api_key_status",
+                if ready {
+                    "API key present"
+                } else {
+                    "API key or settings missing"
+                },
+                ValueSource::Auto,
+                None,
+            )),
+            AnswersFrom::Local => rows.push(ConfigRow::new(
+                "base_url",
                 // A machine choice moves the address to `generation_url`.
-                let address = if config.local_model.base_url.is_empty() {
+                if config.local_model.base_url.is_empty() {
                     config
                         .local_model
                         .generation_url
@@ -646,47 +650,19 @@ impl ConfigSection for BackendSection {
                         .unwrap_or_default()
                 } else {
                     config.local_model.base_url.clone()
-                };
-                let base_url =
-                    if crate::local_model::client::has_ollama_cloud_fallback(&config.local_model)
-                        && address.is_empty()
-                    {
-                        "Ollama Cloud fallback".to_string()
-                    } else if address.is_empty() {
-                        "(not configured)".to_string()
-                    } else {
-                        address
-                    };
-
-                rows.push(ConfigRow::new("type", "Local", ValueSource::Auto, None));
-                rows.push(ConfigRow::new(
-                    "base_url",
-                    base_url,
-                    if config.local_model.base_url.is_empty() {
-                        ValueSource::Default
-                    } else {
-                        ValueSource::Explicit
-                    },
-                    Some("local_model.base_url"),
-                ));
-            }
+                },
+                if config.local_model.base_url.is_empty() {
+                    ValueSource::Default
+                } else {
+                    ValueSource::Explicit
+                },
+                Some("local_model.base_url"),
+            )),
+            AnswersFrom::Off | AnswersFrom::Nothing => {}
         }
 
         rows
     }
-}
-
-fn has_gemini_api_key_with(
-    config: &Config,
-    env_reader: &dyn Fn(&str) -> Option<String>,
-    dotenv_reader: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    crate::config::model::credentials::gemini_api_key_with(
-        config.gemini.api_key.as_deref(),
-        env_reader,
-        dotenv_reader,
-    )
-    .is_some()
 }
 
 /// U22: surfaces the resolved timeout values that `ledgerful ask` uses.

@@ -630,10 +630,14 @@ pub(crate) fn format_active_ask_backend_with(
     if let Some((default, backup)) = crate::local_model::client::backup_names() {
         return format!("{default} \u{2192} {backup} (backup)");
     }
+    use crate::commands::ask::{AnswersFrom, answers_from};
+    let from = answers_from(config, env_reader, dotenv_reader);
+    let machine_chose = crate::local_model::egress::machine_answers().is_some();
     // If user configured a provider priority list, show the full chain
     // with model names (TA14 R6). Uses resolve_provider_entries so env var
     // overrides (LEDGERFUL_ASK_MODEL_N) are reflected in the display.
-    if !config.ask.providers.priority.is_empty()
+    if !machine_chose
+        && !config.ask.providers.priority.is_empty()
         && let Ok(entries) = crate::commands::ask::resolve_provider_entries(config, None)
         && !entries.is_empty()
     {
@@ -651,23 +655,22 @@ pub(crate) fn format_active_ask_backend_with(
         return names.join(" → ");
     }
 
-    // Legacy display when no provider priority list is configured.
-    use crate::commands::ask::{Backend, resolve_backend_with};
-    let resolved = resolve_backend_with(config, None, env_reader, dotenv_reader);
-    match resolved {
-        Backend::Gemini => "Gemini (Cloud)".to_string(),
-        Backend::Local | Backend::OllamaCloud | Backend::OpenRouter => {
-            let base_url = config
-                .local_model
-                .generation_url
-                .as_deref()
-                .unwrap_or(&config.local_model.base_url);
-            if base_url.is_empty() {
-                "Local (127.0.0.1)".to_string()
+    match from {
+        AnswersFrom::Off => "Off (this machine's setting)".to_string(),
+        AnswersFrom::Nothing => "None (set one with `ledgerful config models`)".to_string(),
+        AnswersFrom::Cloud { provider, ready } => format!(
+            "{} (Cloud{})",
+            provider.display_name(),
+            if ready {
+                ""
             } else {
-                let host = parse_url_host(base_url).unwrap_or_else(|| "127.0.0.1".to_string());
-                format!("Local ({})", host)
+                ", key or settings missing"
             }
+        ),
+        AnswersFrom::Local => {
+            let url = crate::local_model::client::configured_local_url(&config.local_model);
+            let host = parse_url_host(url).unwrap_or_else(|| "127.0.0.1".to_string());
+            format!("Local ({host})")
         }
     }
 }
@@ -677,7 +680,8 @@ pub(crate) fn parse_url_host(url: &str) -> Option<String> {
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))?;
     let authority = without_scheme.split('/').next()?;
-    let host = authority.split(':').next()?;
+    // Never show credentials that stand before the host.
+    let host = authority.rsplit('@').next()?.split(':').next()?;
     if host.is_empty() {
         None
     } else {
