@@ -2268,11 +2268,15 @@ Signature deltas and runtime usage deltas compare with the same version.
   change.
 - `New environment variable dependency: {name}` means the previous version of a
   changed file did not refer to it. That is judged for each file, so a variable
-  that is new in one changed file and old in another gives both lines. Otherwise the reason is
-  `Undeclared environment variable in a changed file: {name}`, and on
+  that is new in one changed file gives one line, also when another changed file had it.
+  When the file referred to the variable before and every line that refers to it
+  now stood there already, as often (spaces around it aside, but in Python its
+  indentation counts), there is no reason and no weight; `envVarDeps` still
+  lists it. When the change adds or edits such a line, or the previous version is not
+  known, the reason is `Undeclared environment variable in a changed file: {name}`, and on
   prospective runs `Undeclared environment variable: {name}`. A file that reads
-  a variable several times gives one line, one weight and one `envVarDeps`
-  entry for it.
+  a variable several times gives at most one line and one weight, and one
+  `envVarDeps` entry for it.
 - `review` on a range compares each file with the merge base of the range, when
   the file on disk is the one of the range's head (line endings aside).
   `affectedSymbols` then lists the changed names in the order of `topSymbols`,

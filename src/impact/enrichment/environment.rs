@@ -1,11 +1,23 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
 use crate::impact::packet::{ImpactPacket, PreviousContent, primary_changes};
 use crate::index::env_schema::{EnvSchemaExtractor, EnvVarDep};
+use crate::util::fs::read_to_string_with_encoding;
 use miette::{IntoDiagnostic, Result};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use tracing::debug;
 
 pub struct EnvironmentProvider;
+
+/// Whether each of these lines stood there before, and as often. Otherwise the
+/// edit adds or touches one: a comment that became code, a write that became a
+/// read, a lost default.
+fn stood_there(before: &[String], now: &[String]) -> bool {
+    let mut left: Vec<&String> = before.iter().collect();
+    now.iter().all(|line| {
+        let found = left.iter().position(|old| *old == line);
+        found.map(|at| left.swap_remove(at)).is_some()
+    })
+}
 
 impl EnrichmentProvider for EnvironmentProvider {
     fn name(&self) -> &'static str {
@@ -55,23 +67,33 @@ impl EnrichmentProvider for EnvironmentProvider {
                 })
                 .into_diagnostic()?;
 
-            // `None` when the previous version of this file is not known.
             let old_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
-            let previous_names: Option<HashSet<String>> = packet
+            // In Python the indentation can take a read out of its `if`.
+            let python = [old_path, &change.path]
+                .iter()
+                .any(|path| path.extension().is_some_and(|e| e == "py"));
+            let previous = packet
                 .change_basis
                 .files
                 .as_ref()
                 .and_then(|files| files.get(&change.path))
-                .and_then(|basis| match &basis.previous {
-                    PreviousContent::Absent => Some(HashSet::new()),
-                    PreviousContent::Text(content) => Some(
-                        EnvSchemaExtractor::extract_references_from_source(old_path, content)
-                            .into_iter()
-                            .map(|r| r.var_name)
-                            .collect(),
-                    ),
-                    PreviousContent::Unknown => None,
-                });
+                .map(|basis| &basis.previous);
+            // `None` when the previous version of this file is not known.
+            let lines_before = match previous {
+                Some(PreviousContent::Absent) => Some(BTreeMap::new()),
+                Some(PreviousContent::Text(content)) => Some(EnvSchemaExtractor::reference_lines(
+                    old_path, content, python,
+                )),
+                Some(PreviousContent::Unknown) | None => None,
+            };
+            let lines_now = match &lines_before {
+                Some(before) if !before.is_empty() => {
+                    read_to_string_with_encoding(&context.project_root.join(&change.path))
+                        .map(|now| EnvSchemaExtractor::reference_lines(&change.path, &now, python))
+                        .ok()
+                }
+                _ => None,
+            };
 
             // One entry, and so one reason and one weight, per variable and file.
             let mut seen = HashSet::new();
@@ -83,9 +105,17 @@ impl EnrichmentProvider for EnvironmentProvider {
                 }
 
                 if !declared_names.contains(&var_name) {
-                    let is_new = previous_names
-                        .as_ref()
-                        .is_some_and(|names| !names.contains(&var_name));
+                    let before = lines_before.as_ref().map(|lines| lines.get(&var_name));
+                    let is_new = before.is_some_and(|lines| lines.is_none());
+                    // An index behind the file can hold a reference that is gone.
+                    let untouched =
+                        before
+                            .flatten()
+                            .zip(lines_now.as_ref())
+                            .is_some_and(|(before, now)| {
+                                now.get(&var_name)
+                                    .is_none_or(|now| stood_there(before, now))
+                            });
                     let dep = EnvVarDep {
                         var_name,
                         declared: false,
@@ -95,7 +125,9 @@ impl EnrichmentProvider for EnvironmentProvider {
                             change.path.display()
                         ),
                     };
-                    if is_new {
+                    if untouched {
+                        packet.change_basis.kept_env_vars.insert(dep.clone());
+                    } else if is_new {
                         packet.change_basis.new_env_vars.insert(dep.clone());
                     }
                     packet.env_var_deps.push(dep);
@@ -360,14 +392,220 @@ mod tests {
 
         let mut reasons = impact.reasons.clone();
         reasons.sort();
-        assert_eq!(
-            reasons,
-            [
-                "New environment variable dependency: NEW_VAR",
-                "Undeclared environment variable in a changed file: NEW_VAR",
-                "Undeclared environment variable in a changed file: OLD_VAR",
-            ]
-        );
-        assert_eq!(impact.weight, 45);
+        assert_eq!(reasons, ["New environment variable dependency: NEW_VAR",]);
+        assert_eq!(impact.weight, 15);
+        assert_eq!(packet.env_var_deps.len(), 3);
+    }
+
+    /// Every way to refer to a variable, before and now, declared or not, with
+    /// each kind of previous version and mode.
+    #[test]
+    fn only_a_reference_that_is_not_proven_old_is_a_reason() {
+        use crate::impact::analysis::ImpactProvider;
+        use crate::impact::analysis::environment::EnvironmentImpactProvider;
+        use crate::impact::packet::{FileBasis, SymbolComparison};
+        use std::collections::BTreeMap;
+
+        let uses = [
+            r#"env!("VAR")"#,
+            r#"option_env!("VAR")"#,
+            r#"std::env::var("VAR")"#,
+            r#"std::env::var_os("VAR")"#,
+            r#"std::env::var("VAR").unwrap_or_default()"#,
+            r#"std::env::var("VAR").unwrap_or("x".into())"#,
+            r#"std::env::set_var("VAR", "1")"#,
+        ];
+        let source = |used: &str| format!("fn f() {{ let _ = {used}; }}\n");
+        let path = PathBuf::from("lib.rs");
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::model::Config::default();
+
+        for now in uses {
+            std::fs::write(dir.path().join(&path), source(now)).unwrap();
+            let mut previous = vec![
+                (PreviousContent::Absent, "new"),
+                (PreviousContent::Unknown, "unknown"),
+                (PreviousContent::Text(source("1")), "new"),
+                (
+                    PreviousContent::Text(source(r#"std::env::var("OTHER_VAR")"#)),
+                    "new",
+                ),
+                (
+                    PreviousContent::Text(format!("// old: {}", source(now))),
+                    "touched",
+                ),
+                (
+                    PreviousContent::Text(format!("\r\n   {}\r\n", source(now).trim())),
+                    "old",
+                ),
+            ];
+            previous.extend(uses.map(|used| {
+                let truth = if used == now { "old" } else { "touched" };
+                (PreviousContent::Text(source(used)), truth)
+            }));
+
+            for (previous, truth) in previous {
+                for declared in [false, true] {
+                    for mode in ["working_tree", "base_ref", "range", "prospective"] {
+                        let case = format!("{now} after {previous:?}, {declared}, {mode}");
+                        let mut conn = Connection::open_in_memory().unwrap();
+                        get_migrations().to_latest(&mut conn).unwrap();
+                        conn.execute(
+                            "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
+                             VALUES ('lib.rs', 'Rust', 'hash', 1, '2026-01-01T00:00:00Z')",
+                            [],
+                        )
+                        .unwrap();
+                        let file_id = conn.last_insert_rowid();
+                        for found in
+                            EnvSchemaExtractor::extract_references_from_source(&path, &source(now))
+                        {
+                            conn.execute(
+                                "INSERT INTO env_references (file_id, var_name, reference_kind, last_indexed_at)
+                                 VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z')",
+                                rusqlite::params![
+                                    file_id,
+                                    found.var_name,
+                                    found.reference_kind.to_string()
+                                ],
+                            )
+                            .unwrap();
+                        }
+                        if declared {
+                            conn.execute(
+                                "INSERT INTO env_declarations (source_file_id, var_name, source_kind, last_indexed_at)
+                                 VALUES (?1, 'VAR', 'DOTENV_EXAMPLE', '2026-01-01T00:00:00Z')",
+                                [file_id],
+                            )
+                            .unwrap();
+                        }
+                        let storage = StorageManager::init_from_conn(conn);
+                        let context = EnrichmentContext {
+                            storage: &storage,
+                            config: &config,
+                            file_id_map: HashMap::from([(path.clone(), file_id)]),
+                            project_root: dir.path().to_path_buf(),
+                            warnings: Arc::new(Mutex::new(Vec::new())),
+                            deadline: std::time::Instant::now()
+                                + std::time::Duration::from_secs(120),
+                            skip_git_history_enrichment: false,
+                            history_budget: None,
+                            overall_deadline: None,
+                        };
+                        let mut packet = ImpactPacket {
+                            analysis_mode: mode.to_string(),
+                            changes: vec![ChangedFile {
+                                path: path.clone(),
+                                status: "Modified".to_string(),
+                                ..ChangedFile::default()
+                            }],
+                            ..Default::default()
+                        };
+                        packet.change_basis.files = Some(BTreeMap::from([(
+                            path.clone(),
+                            FileBasis {
+                                previous: previous.clone(),
+                                previous_symbols: None,
+                                comparison: SymbolComparison::default(),
+                            },
+                        )]));
+
+                        EnvironmentProvider.enrich(&context, &mut packet).unwrap();
+                        let impact = EnvironmentImpactProvider
+                            .analyze(&packet, &Default::default(), &config)
+                            .unwrap();
+
+                        let label = match (declared, mode, truth) {
+                            (true, ..) => None,
+                            (_, "prospective", _) => Some("Undeclared environment variable"),
+                            (_, _, "old") => None,
+                            (_, _, "new") => Some("New environment variable dependency"),
+                            _ => Some("Undeclared environment variable in a changed file"),
+                        };
+                        let expected: Vec<String> =
+                            label.iter().map(|label| format!("{label}: VAR")).collect();
+                        assert_eq!(impact.reasons, expected, "{case}");
+                        assert_eq!(impact.weight, 15 * expected.len() as u32, "{case}");
+                        assert_eq!(packet.env_var_deps.len(), usize::from(!declared), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_is_left_alone_only_when_it_stood_there_as_often() {
+        let left_alone = |file: &str, before: &str, now: &str, var: &str| {
+            let lines = |text: &str| {
+                let path = std::path::Path::new(file);
+                EnvSchemaExtractor::reference_lines(path, text, file.ends_with(".py"))
+            };
+            let (before, now) = (lines(before), lines(now));
+            let none = Vec::new();
+            stood_there(
+                before.get(var).unwrap_or(&none),
+                now.get(var).unwrap_or(&none),
+            )
+        };
+        let read = r#"let a = std::env::var("VAR");"#;
+        let test_mod = format!("#[cfg(test)]\nmod tests {{\n    {read}\n}}\n");
+        for (before, now, expected) in [
+            (
+                read.to_string(),
+                format!("\r\n    {read}  \r\nother();"),
+                true,
+            ),
+            (read.to_string(), format!("{read}\n{read}"), false),
+            (format!("{read}\n{read}"), read.to_string(), true),
+            (read.to_string(), format!("{read} // now"), false),
+            (format!("// {read}"), read.to_string(), false),
+            // Lines that only mention the name are no references.
+            (
+                format!("{read}\n// VAR one"),
+                format!("{read}\n// VAR two"),
+                true,
+            ),
+            // A test module is not read, so its line does not stand for another.
+            (
+                format!("{read}\n{test_mod}"),
+                format!("{read}\n{read}"),
+                false,
+            ),
+            (read.to_string(), format!("{read}\n{test_mod}"), true),
+            (read.to_string(), String::new(), true),
+        ] {
+            assert_eq!(
+                left_alone("a.rs", &before, &now, "VAR"),
+                expected,
+                "{before} -> {now}"
+            );
+        }
+
+        // Out of its `if`: a different program in Python only.
+        let inside = "if x:\n    a = os.getenv(\"VAR\")  \n";
+        let outside = "if x:\n    pass\na = os.getenv(\"VAR\")\n";
+        assert!(!left_alone("a.py", inside, outside, "VAR"));
+        assert!(left_alone(
+            "a.py",
+            inside,
+            &format!("b = 1\n{inside}"),
+            "VAR"
+        ));
+
+        // `ApiUrl` and `AuthToken` are both stored as `A`.
+        let (url, token) = ("process.env.ApiUrl", "process.env.AuthToken");
+        let with = |used: &str| format!("// A helper\nexport const a = {used};\n");
+        assert!(!left_alone("a.ts", &with(url), &with(token), "A"));
+        assert!(left_alone(
+            "a.ts",
+            &with(url),
+            &format!("{}\nb", with(url)),
+            "A"
+        ));
+
+        // A match over two lines has the text of both.
+        let or = |other: &str| format!("const a = process.env.VAR\n  || {other};\n");
+        assert!(left_alone("a.ts", &or("1"), &or("1"), "VAR"));
+        assert!(!left_alone("a.ts", &or("1"), &or("2"), "VAR"));
     }
 }
