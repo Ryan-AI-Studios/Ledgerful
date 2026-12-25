@@ -550,6 +550,21 @@ fn validate_backend_configured(
                     .is_some();
 
             // With a backup, a missing key is a reason to ask it.
+            // A listed local model can bring the only address there is.
+            let listed_local = backend.is_none()
+                && crate::commands::ask::listed_providers(config).is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry.backend == Provider::Local
+                            && entry
+                                .base_url
+                                .as_deref()
+                                .is_some_and(|url| !url.trim().is_empty())
+                    })
+                });
+            if listed_local {
+                return Ok(());
+            }
+
             if !has_gemini_key && crate::local_model::egress::machine_backup().is_none() {
                 // Without a choice Gemini is only the last resort.
                 return Err(if crate::local_model::egress::machine_answers().is_some() {

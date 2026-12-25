@@ -47,6 +47,7 @@ struct Shared {
     sentinels: Mutex<Vec<usize>>,
     stop: AtomicBool,
     requests: Mutex<Vec<String>>,
+    bodies: Mutex<Vec<String>>,
     /// Accept instant and observed peer-close instant of every accepted
     /// connection, in accept order (same indices as `peers`).
     timings: Mutex<Vec<(Instant, Option<Instant>)>>,
@@ -141,6 +142,7 @@ impl ConnProbe {
             sentinels: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
+            bodies: Mutex::new(Vec::new()),
             timings: Mutex::new(Vec::new()),
             reply,
         });
@@ -164,6 +166,7 @@ impl ConnProbe {
             sentinels: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
+            bodies: Mutex::new(Vec::new()),
             timings: Mutex::new(Vec::new()),
             reply: Reply::Close,
         });
@@ -189,6 +192,16 @@ impl ConnProbe {
     /// [`ConnProbe::settle`].
     pub(crate) fn accepts(&self) -> usize {
         self.settle()
+    }
+
+    /// The bodies, in the order the requests arrived.
+    pub(crate) fn bodies(&self) -> Vec<String> {
+        self.requests();
+        self.shared
+            .bodies
+            .lock()
+            .map(|b| b.clone())
+            .unwrap_or_default()
     }
 
     /// Captured request heads (request line + headers), in arrival order.
@@ -362,8 +375,15 @@ fn handle_conn(mut stream: TcpStream, shared: &Shared, index: usize) {
     while body_len < content_length {
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
-            Ok(n) => body_len += n,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                body_len += n;
+            }
         }
+    }
+    if let Ok(mut bodies) = shared.bodies.lock() {
+        let body = buf.get(head_end + 4..).unwrap_or_default();
+        bodies.push(String::from_utf8_lossy(body).to_string());
     }
     if let Ok(mut requests) = shared.requests.lock() {
         requests.push(head);

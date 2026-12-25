@@ -1075,6 +1075,40 @@
           "unknown"
         ]
       },
+      "AnswersState": {
+        "type": "string",
+        "enum": [
+          "off",
+          "not_set",
+          "local",
+          "cloud",
+          "listed"
+        ]
+      },
+      "AnswersStatus": {
+        "type": "object",
+        "description": "What answers `ledgerful ask` for this project on this computer.",
+        "required": [
+          "state",
+          "key_missing"
+        ],
+        "properties": {
+          "key_missing": {
+            "type": "boolean",
+            "description": "`true` when `state` is `cloud` and its key or settings are missing."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The service, or the services in the order they are asked. Absent for the\nlocal server and when nothing answers."
+          },
+          "state": {
+            "$ref": "#/components/schemas/AnswersState"
+          }
+        }
+      },
       "AttemptKind": {
         "type": "string",
         "enum": [
@@ -1961,6 +1995,14 @@
             "type": "string"
           }
         }
+      },
+      "EmbeddingState": {
+        "type": "string",
+        "enum": [
+          "not_set",
+          "reachable",
+          "unreachable"
+        ]
       },
       "EvidenceKey": {
         "type": "object",
@@ -3213,14 +3255,22 @@
           "pending_transactions",
           "unaudited_drift",
           "embedding_model_reachable",
-          "completion_model_reachable"
+          "completion_model_reachable",
+          "answers",
+          "embedding_state"
         ],
         "properties": {
+          "answers": {
+            "$ref": "#/components/schemas/AnswersStatus"
+          },
           "completion_model_reachable": {
             "type": "boolean"
           },
           "embedding_model_reachable": {
             "type": "boolean"
+          },
+          "embedding_state": {
+            "$ref": "#/components/schemas/EmbeddingState"
           },
           "graph_ready": {
             "type": "boolean"

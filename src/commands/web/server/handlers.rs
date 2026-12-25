@@ -11,12 +11,12 @@ use crate::commands::web::server::middleware::{origin_is_loopback, record_rate_l
 use crate::commands::web::server::startup::open_ledger_connection;
 use crate::commands::web::state::{AppState, RATE_LIMIT_MAX_KEYS, evaluate_handoff_exchange};
 use crate::commands::web::types::{
-    BoundSnapshot, BoundVerificationCommand, BoundVerificationRun, ChangeEvidenceCapability,
-    ChangeResponse, ChangedFileResponse, ChangesListResponse, ChangesQuery, ConfigResponse,
-    EvidenceKey, HotspotResponse, HotspotsQueryParams, LedgerDetailResponse, LedgerEntryResponse,
-    LedgerListQuery, LedgerSearchQuery, ProjectResponse, SessionExchangeRequest,
-    SessionExchangeResponse, SnapshotResponse, StatusResponse, SyncStatusResponse, UserSession,
-    map_hotspots_to_responses,
+    AnswersState, AnswersStatus, BoundSnapshot, BoundVerificationCommand, BoundVerificationRun,
+    ChangeEvidenceCapability, ChangeResponse, ChangedFileResponse, ChangesListResponse,
+    ChangesQuery, ConfigResponse, EmbeddingState, EvidenceKey, HotspotResponse,
+    HotspotsQueryParams, LedgerDetailResponse, LedgerEntryResponse, LedgerListQuery,
+    LedgerSearchQuery, ProjectResponse, SessionExchangeRequest, SessionExchangeResponse,
+    SnapshotResponse, StatusResponse, SyncStatusResponse, UserSession, map_hotspots_to_responses,
 };
 use crate::config::model::Config;
 use crate::git::repo::open_repo;
@@ -290,19 +290,20 @@ fn compute_status(layout: &Layout) -> Result<StatusResponse> {
     let graph_ready = layout.state_subdir().join("ledger.cozo").exists();
     let is_demo = layout.root.join(".ledgerful").join("DEMO_MARKER").exists();
 
+    let embedding_url = crate::embed::client::embedding_endpoint_url(&config.local_model);
+    let embedding_model_reachable = model_reachable(embedding_url);
+    let embedding_state = match embedding_url {
+        None => EmbeddingState::NotSet,
+        Some(_) if embedding_model_reachable => EmbeddingState::Reachable,
+        Some(_) => EmbeddingState::Unreachable,
+    };
+
     Ok(StatusResponse {
         index_ready,
         graph_ready,
         pending_transactions,
         unaudited_drift,
-        embedding_model_reachable: model_reachable(
-            config
-                .local_model
-                .embedding_url
-                .as_deref()
-                .filter(|url| !url.trim().is_empty())
-                .or_else(|| config.local_model.base_url.as_str().non_empty()),
-        ),
+        embedding_model_reachable,
         completion_model_reachable: model_reachable(
             config
                 .local_model
@@ -312,7 +313,42 @@ fn compute_status(layout: &Layout) -> Result<StatusResponse> {
                 .or_else(|| config.local_model.base_url.as_str().non_empty()),
         ),
         is_demo,
+        answers: answers_status(&config, &|name| std::env::var(name).ok(), &|name| {
+            crate::config::model::dotenv_key(name)
+        }),
+        embedding_state,
     })
+}
+
+/// The same answer as `ledgerful doctor` gives, as data (0774).
+fn answers_status(
+    config: &crate::config::model::Config,
+    env_reader: &dyn Fn(&str) -> Option<String>,
+    dotenv_reader: &dyn Fn(&str) -> Option<String>,
+) -> AnswersStatus {
+    use crate::commands::ask::{AnswersFrom, answers_from, listed_name, listed_providers};
+    let status = |state, name: Option<String>| AnswersStatus {
+        state,
+        name,
+        key_missing: false,
+    };
+    if let Some((default, backup)) = crate::local_model::client::backup_names() {
+        return status(AnswersState::Listed, Some(format!("{default}; {backup}")));
+    }
+    if let Some(entries) = listed_providers(config) {
+        let names: Vec<String> = entries.iter().map(|e| listed_name(config, e)).collect();
+        return status(AnswersState::Listed, Some(names.join("; ")));
+    }
+    match answers_from(config, env_reader, dotenv_reader) {
+        AnswersFrom::Off => status(AnswersState::Off, None),
+        AnswersFrom::Nothing => status(AnswersState::NotSet, None),
+        AnswersFrom::Local => status(AnswersState::Local, None),
+        AnswersFrom::Cloud { provider, ready } => AnswersStatus {
+            state: AnswersState::Cloud,
+            name: Some(provider.display_name().to_string()),
+            key_missing: !ready,
+        },
+    }
 }
 
 fn model_reachable(url: Option<&str>) -> bool {
@@ -2120,7 +2156,8 @@ mod no_network_d2_tests {
 /// 0614 PR-3 (D1): the web status probe is origin-authorized before any socket.
 #[cfg(test)]
 mod origin_d1_tests {
-    use super::model_reachable;
+    use super::{answers_status, model_reachable};
+    use crate::commands::web::types::{AnswersState, AnswersStatus};
     use crate::test_support::conn_probe::ConnProbe;
     use crate::test_support::provider_origins::TestProviderOrigins;
 
@@ -2144,6 +2181,75 @@ mod origin_d1_tests {
         };
         let reachable = model_reachable(Some(&url));
         (reachable, probe.accepts())
+    }
+
+    /// 0774: the status says what answers, and does not call "nothing set up"
+    /// or "switched off" unreachable.
+    #[test]
+    #[serial_test::serial(env)]
+    fn status_says_what_answers() {
+        use crate::config::machine::AnswersMode;
+        use crate::config::model::{Config, Provider, ProviderEntry};
+        use crate::local_model::egress::override_answers;
+
+        let _key = TempEnv::remove("OPENROUTER_API_KEY");
+        let none = |_: &str| None;
+        let mut config = Config::default();
+        let state = |config: &Config, mode| {
+            let _mode = override_answers(mode);
+            answers_status(config, &none, &none)
+        };
+        let expected = |state, name: Option<&str>, key_missing| AnswersStatus {
+            state,
+            name: name.map(str::to_string),
+            key_missing,
+        };
+
+        assert_eq!(
+            state(&config, AnswersMode::Off),
+            expected(AnswersState::Off, None, false)
+        );
+        assert_eq!(
+            state(&config, AnswersMode::Local),
+            expected(AnswersState::NotSet, None, false)
+        );
+        let cloud = AnswersMode::Cloud {
+            provider: Provider::OpenRouter,
+            model: None,
+        };
+        assert_eq!(
+            state(&config, cloud),
+            expected(AnswersState::Cloud, Some("OpenRouter"), true)
+        );
+        config.local_model.base_url = "http://127.0.0.1:9".to_string();
+        assert_eq!(
+            state(&config, AnswersMode::Local),
+            expected(AnswersState::Local, None, false)
+        );
+
+        config.ask.providers.priority = [Provider::Local, Provider::Gemini]
+            .map(|backend| ProviderEntry {
+                backend,
+                model: None,
+                timeout_secs: None,
+                api_key_env: None,
+                base_url: None,
+            })
+            .to_vec();
+        // With a local model, a project's list does not send to the cloud (0747).
+        assert_eq!(
+            answers_status(&config, &none, &none),
+            expected(AnswersState::Listed, Some("Local"), false)
+        );
+        config.local_model.base_url.clear();
+        assert_eq!(
+            answers_status(&config, &none, &none),
+            expected(
+                AnswersState::Listed,
+                Some("Local, not set up; Gemini"),
+                false
+            )
+        );
     }
 
     /// DoD-20 (RED): a repository-config URL on an unlisted origin is never probed.

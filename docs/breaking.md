@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A provider list asks only the services it names (0773)
+
+Each entry of a project's `[ask.providers]` list is answered by the service it names, or skipped. Before, without a local server, an entry could be answered by any cloud service whose key was set: a list of only `local` could send a question to the cloud, and an `openrouter` entry could be answered by Gemini. If a list worked only because of that, name the service that has the key. `config verify --json` gives new values in the row `type`: `None`, `Off`, `OpenRouter`, `OllamaCloud`, `Local, not set up`, or the listed services in order. No `schemaVersion` change.
+
 ### An older release cannot write after the update (schema 64)
 
 The first command of the new release upgrades `ledger.db` from schema 63 (0.2.25) to 64. History, signatures and open transactions stay. No command undoes the upgrade. With an older `ledgerful`, reading commands such as `ledger status`, `search` and `hotspots` still work, but `ledger start`, `index`, `scan --impact` and `doctor` stop with `Attempt to migrate a database with a migration number that is too high`. The Git hooks run the `ledgerful` that is first on `PATH`; if that is an older one, commits and pushes are refused with `Blocked by ledger state`. Update every copy that works on the project, including the ones used by an editor or an MCP client. To be able to return, copy the `.ledgerful` folder before the update; with that copy put back, the older release works again, without what was recorded since.

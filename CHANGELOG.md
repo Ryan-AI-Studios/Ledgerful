@@ -6,9 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `GET /api/status` says what answers `ledgerful ask` (`answers`: off, nothing set up, the local server, one cloud service, or several in order, and whether a cloud key is missing) and whether an embedding server is set up (`embedding_state`). With it the dashboard no longer calls a model that was never set up unreachable. The older fields are unchanged.
+
 ### Fixed
 
-- `ledgerful doctor` and `ledgerful config verify` name the service that answers `ledgerful ask`. With OpenRouter or Ollama Cloud, chosen with `config models` or because only their key is set, both said `Local`; with nothing set up they said `Gemini`, and with answers switched off `Local`. They now say `OpenRouter`, `OllamaCloud`, `None` and `Off`, and tell when the key is missing. For those setups only the report was wrong, not where questions go. `config verify` also follows a project's provider list, as `doctor` does. In `config verify --json` the row `type` can have these new values, or the listed services in order, and `api_key_status` can be `API key or settings missing`. The host shown for a local server no longer includes a user name from its address.
+- In a provider list, a cloud entry without its key now says so, instead of `Local model server is not configured`. An empty `model` means the default of the service. A service put in with `LEDGERFUL_ASK_PROVIDER_1` (to `_4`) no longer gets the model, address and key name of the service it replaces. A list whose only `local` entry has its own address works without another setting.
+- `ledgerful doctor` and `ledgerful config verify` name the service that answers `ledgerful ask`. With OpenRouter or Ollama Cloud, chosen with `config models` or because only their key is set, both said `Local`; with nothing set up they said `Gemini`, and with answers switched off `Local`. They now say `OpenRouter`, `OllamaCloud`, `None` and `Off`, and tell when the key is missing. For those setups only the report was wrong, not where questions go. `config verify` also follows a project's provider list, as `doctor` does. In `config verify --json` the row `type` can have these new values, or the listed services in order (a listed local model without an address as `Local, not set up`), and `api_key_status` can be `API key or settings missing`. The host shown for a local server no longer includes a user name from its address.
 - Each entry of a project's `[ask.providers]` list asks only the service it names. Before, without a local server, `local`, `openrouter` and `ollama_cloud` entries could all be answered by any cloud service whose key was set, so a list of only `local` could send a question to the cloud. A listed `local` without an address is now reported and skipped. The `model` of an `openrouter` entry is used, unless `OPENROUTER_MODEL` is set.
 
 ## [0.2.26] - 2026-12-25

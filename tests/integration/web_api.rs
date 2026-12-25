@@ -368,6 +368,10 @@ async fn test_status_returns_json__slow() {
 
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert!(json.get("pending_transactions").is_some());
+    // 0774: snake_case like the other fields of this route.
+    assert!(json["answers"]["state"].is_string());
+    assert!(json["answers"]["key_missing"].is_boolean());
+    assert!(json["embedding_state"].is_string());
     // Non-demo repos must not expose is_demo (skip_serializing_if = false).
     assert!(
         json.get("is_demo").is_none(),
