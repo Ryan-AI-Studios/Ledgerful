@@ -66,7 +66,7 @@ scoop install ledgerful
 
 ### winget
 
-Package accepted on winget (2026-07-30); <!-- lf-floor:I-57 -->community index is live at **0.2.25** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, 2026-12-25). GitHub Release **v0.2.26** is published; do not claim winget 0.2.26 until that directory exists. Open version PR #516757.<!-- /lf-floor:I-57 --> History: 0.2.12 was [#430322](https://github.com/microsoft/winget-pkgs/pull/430322) merged 2026-09-06.
+Package accepted on winget (2026-07-30); <!-- lf-floor:I-57 -->community index is live at **0.2.25** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, checked 2026-12-25). GitHub Release **v0.2.26** is published; do not claim winget 0.2.26 until that directory exists. Open version PR #516757.<!-- /lf-floor:I-57 --> History: 0.2.12 was [#430322](https://github.com/microsoft/winget-pkgs/pull/430322) merged 2026-09-06.
 
 ```powershell
 winget install Ledgerful.Ledgerful

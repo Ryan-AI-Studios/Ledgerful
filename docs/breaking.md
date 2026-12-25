@@ -34,6 +34,14 @@ For a changed `Cargo.toml` or `package.json`, `riskReasons` now names each decla
 
 A Rust function or method is not the target of a call that cannot see it, or that has another number of arguments than it has parameters (`docs/Call-Resolution.md`). A Rust method call named `build`, `close`, `finalize` or `query` on a value of unknown type is `AMBIGUOUS` instead of linked by its name alone. Callers, impact, affected flows, coupling, centrality and dead-code results change. A call graph built by an older release reads as `incomplete`: run `ledgerful index --incremental`, which also reads every Rust file again, once. The post-commit hook does the same when the work fits its time budget. A baseline stored by an older release holds the old links; build the call graph again and store a new one. A library caller that builds `ResolveInput` or `CallEdge` by literal must add `reach` and `args`. No migration and no `schemaVersion` change.
 
+### Plain calls follow their import (0760)
+
+A call of an imported function (`use crate::a::load; load()`, and relative TypeScript, JavaScript and Python imports) is linked to the function that the import names, also when other files have one of that name. A name imported from another crate, a parameter and a local variable are no longer linked to a project function of the same name. Callers, blast radius, suggested tests, dead code and the dashboard can change. The call graph of an older index reads as incomplete until `ledgerful index` runs once.
+
+### Only functions count as untested (0755)
+
+`testGaps` and the untested list of `change-context`, `impact` and `scan --impact` hold only symbols that the test mapping can link (functions, and methods of Rust `impl` blocks). Types, constants, modules and other kinds are gone from it, so the list is shorter and its counts are lower for the same change.
+
 ### Symbol and test ids of the code graph changed (0759)
 
 Ids were `urn:ledgerful:symbol:<qualified name>` and `urn:ledgerful:test:<qualified name>`. They are now `urn:ledgerful:symbol:<file>::<qualified name>` and `urn:ledgerful:test:<file>::<qualified name>`, with the file path relative to the repository. Run once per repository:
@@ -105,7 +113,7 @@ A Rust call `x.name()` was linked to the only function or method of that name in
 
 ### Rust logging and telemetry are counted anew (0737)
 
-For Rust, `loggingCoverageDelta` counts each use of `trace!`, `debug!`, `info!`, `warn!` and `error!` once (bare, `tracing::` or `log::`). `telemetryCoverageDelta` counts spans (`span!`, `info_span!` and so on) and `#[instrument]`; it held the same rows as logging before. Uses in `#[test]` functions and `#[cfg(test)]` modules no longer count. A migration marks the stored counts of an existing index as old. Until `ledgerful index --incremental` builds them again, no logging, error handling or telemetry delta is reported, for any language, and `change-context` says that risk reasons may be missing. An older Ledgerful cannot open the state folder after the migration.
+For Rust, `loggingCoverageDelta` counts each use of `trace!`, `debug!`, `info!`, `warn!` and `error!` once (bare, `tracing::` or `log::`). `telemetryCoverageDelta` counts spans (`span!`, `info_span!` and so on) and `#[instrument]`; it held the same rows as logging before. Uses in `#[test]` functions and `#[cfg(test)]` modules no longer count. A migration marks the stored counts of an existing index as old. Until `ledgerful index --incremental` builds them again, no logging, error handling or telemetry delta is reported, for any language, and `change-context` says that risk reasons may be missing. See the first section for what an older release can still do after the migration.
 
 ### Calls through an imported Rust type are resolved (0731)
 

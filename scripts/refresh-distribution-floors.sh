@@ -333,7 +333,7 @@ lag_clause() {
 
 interior_i57() {
   local index="$1" tag_v="$2" date="$3" prs="$4" latest_ver="$5"
-  printf 'community index is live at **%s** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, %s). GitHub Release **%s** is published%s%s' \
+  printf 'community index is live at **%s** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, checked %s). GitHub Release **%s** is published%s%s' \
     "$index" "$date" "$tag_v" "$(lag_clause "$index" "$latest_ver")" "$(pr_clause "$prs")"
 }
 
@@ -347,19 +347,19 @@ interior_p13() {
   if [[ -n "$prs" ]]; then
     extra="$(pr_clause "$prs")"
   fi
-  printf 'Live at **%s** (manifests %s); GitHub **%s** published%s.%s' \
+  printf 'Live at **%s** (checked %s); GitHub **%s** published%s.%s' \
     "$index" "$date" "$tag_v" "$lag" "$extra"
 }
 
 interior_p191() {
   local index="$1" tag_v="$2" date="$3" prs="$4" latest_ver="$5"
-  printf 'live on winget at **%s** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, %s). GitHub Release **%s** is published%s%s' \
+  printf 'live on winget at **%s** (`microsoft/winget-pkgs` `manifests/l/Ledgerful/Ledgerful`, checked %s). GitHub Release **%s** is published%s%s' \
     "$index" "$date" "$tag_v" "$(lag_clause "$index" "$latest_ver")" "$(pr_clause "$prs")"
 }
 
 interior_p215() {
   local index="$1" _tag="$2" date="$3"
-  printf 'live on winget at **%s**, manifests %s' "$index" "$date"
+  printf 'live on winget at **%s**, checked %s' "$index" "$date"
 }
 
 interior_p217() {
@@ -510,7 +510,7 @@ if [[ "$MODE" == "write" ]]; then
   apply_site "$INSTALL_MD" "I-57" "$I57" 'community index is live at [*][*][^*]+[*][*] [(][^)]+[)][.] GitHub Release [*][*]v[^*]+[*][*] is published; do not claim winget [0-9.]+ until [^.]*[.]'
   apply_site "$PKG_MD" "P-13" "$P13" 'Live at [*][*][^*]+[*][*] [(][^)]+[)]; GitHub [*][*]v[^*]+[*][*] published, index may lag'
   apply_site "$PKG_MD" "P-191" "$P191" 'live on winget at [*][*][^*]+[*][*] [(][^)]+[)][.] GitHub Release [*][*]v[^*]+[*][*] is published; do not claim [a-z0-9. -]+ until [^.]*[.]'
-  apply_site "$PKG_MD" "P-215" "$P215" 'live on winget at [*][*][^*]+[*][*], `winget search` [0-9-]+|live on winget at [*][*][^*]+[*][*], manifests [0-9-]+'
+  apply_site "$PKG_MD" "P-215" "$P215" 'live on winget at [*][*][^*]+[*][*], `winget search` [0-9-]+|live on winget at [*][*][^*]+[*][*], (manifests|checked) [0-9-]+'
   apply_site "$PKG_MD" "P-217" "$P217" 'community index [*][*][^*]+[*][*][.] GitHub Release [*][*]v[^*]+[*][*] published [0-9-]+; do not claim [0-9.]+ live until [^.]*[.]'
   echo "refresh-distribution-floors: write index=${FACT_INDEX} latest=${FACT_TAG_V} date=${FACT_DATE} prs=${FACT_PRS:-none}"
   exit 0
