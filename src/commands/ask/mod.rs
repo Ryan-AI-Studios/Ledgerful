@@ -10,8 +10,8 @@ pub(crate) mod render;
 // Re-export the public API surface so existing `crate::commands::ask::*`
 // import paths keep working after the split.
 pub(crate) use backend::{
-    AnswersFrom, answers_from, asks_local_server, listed_local_address, listed_name,
-    listed_providers,
+    AnswersFrom, answers_from, asks_local_server, listed_cloud_ready, listed_local_address,
+    listed_name, listed_providers,
 };
 pub use backend::{
     AskTimeoutKind, DEFAULT_CLOUD_FALLBACK_TIMEOUT_SECS, DEFAULT_CLOUD_PROVIDER_TIMEOUT_SECS,
@@ -57,7 +57,9 @@ pub(crate) fn finish_printed_ask(stop_reason: Option<&str>) -> miette::Result<()
 // Re-expose private implementation helpers to the submodules that need them.
 pub(crate) use context::gather_semantic_chunks;
 pub(crate) use graph::fetch_kg_bm25;
-pub(crate) use render::{degrade_to_context, execute_ask_with_providers, run_gemini_synthesis};
+pub(crate) use render::{
+    degrade_to_context, entry_config, execute_ask_with_providers, run_gemini_synthesis,
+};
 
 #[cfg(test)]
 mod length_stop_tests {

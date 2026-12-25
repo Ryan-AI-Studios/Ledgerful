@@ -560,8 +560,11 @@ fn validate_backend_configured(
                     .is_some();
 
             // With a backup, a missing key is a reason to ask it.
-            // A listed local model can bring the only address there is.
-            if backend.is_none() && crate::commands::ask::listed_local_address(config) {
+            // An entry of the list can bring the only address or model there is.
+            if backend.is_none()
+                && (crate::commands::ask::listed_local_address(config)
+                    || crate::commands::ask::listed_cloud_ready(config))
+            {
                 return Ok(());
             }
 
@@ -893,5 +896,18 @@ fn ",
             .expect_err("no key and no address")
             .to_string();
         assert!(error.contains("(OpenRouter; Local, not set up)"), "{error}");
+
+        // A cloud entry that brings its own model is set up.
+        config.local_model.ollama_cloud_url = Some("https://ollama.com".to_string());
+        config.local_model.ollama_cloud_api_key = Some("test-key".to_string());
+        config.local_model.ollama_cloud_model = None;
+        config.ask.providers.priority[0].backend = Provider::OllamaCloud;
+        assert!(validate_backend_configured(&config, None, Backend::Gemini).is_err());
+        config.ask.providers.priority[0].model = Some("  ".to_string());
+        assert!(validate_backend_configured(&config, None, Backend::Gemini).is_err());
+        config.ask.providers.priority[0].model = Some("m1".to_string());
+        assert!(validate_backend_configured(&config, None, Backend::Gemini).is_ok());
+        let _forbidden = TempEnv::set("LEDGERFUL_CLOUD_POLICY", "forbidden");
+        assert!(validate_backend_configured(&config, None, Backend::Gemini).is_err());
     }
 }
