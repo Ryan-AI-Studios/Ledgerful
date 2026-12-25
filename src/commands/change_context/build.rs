@@ -801,7 +801,8 @@ pub(crate) fn summarize_affected_flows(
     detail: ChangeContextDetail,
 ) -> AffectedFlowsSummary {
     use crate::impact::enrichment::affected_flows::{
-        AffectedFlowsOpts, AffectedFlowsReport, FLOWS_CAP, compute_affected_flows,
+        AffectedFlowsOpts, AffectedFlowsReport, EditedSymbols, FLOWS_CAP,
+        compute_packet_affected_flows,
     };
 
     let sample_cap = match detail {
@@ -816,7 +817,7 @@ pub(crate) fn summarize_affected_flows(
         let opts = AffectedFlowsOpts {
             head_hash: impact.head_hash.clone(),
         };
-        compute_affected_flows(conn, &impact.changes, impact.blast_radius.as_ref(), &opts)
+        compute_packet_affected_flows(conn, impact, &opts)
             .unwrap_or_else(|_| AffectedFlowsReport::unavailable())
     };
 
@@ -825,64 +826,18 @@ pub(crate) fn summarize_affected_flows(
         let edited = EditedSymbols::of(impact);
         report.flows.sort_by_cached_key(|flow| edited.rank(flow));
         report.flows.truncate(sample_cap);
+        // Nothing to lead with when no function is known to be edited.
+        let order = match report.flows.first().map(|flow| edited.rank(flow)) {
+            Some(0) => ", edited handlers first",
+            Some(1) => ", callers of edited functions first",
+            _ => "",
+        };
         report.notes.push(format!(
-            "{sample_cap} of {} routes shown, edited handlers first; `ledgerful scan --impact --json` lists up to {FLOWS_CAP}.",
+            "{sample_cap} of {} routes shown{order}; `ledgerful scan --impact --json` lists up to {FLOWS_CAP}.",
             report.flow_total
         ));
     }
     report
-}
-
-/// The symbols this change edited, and the functions seen to call them.
-/// Empty when nothing was compared: every route then ranks the same.
-struct EditedSymbols {
-    edited: BTreeSet<(String, String)>,
-    callers: BTreeSet<(String, String)>,
-}
-
-impl EditedSymbols {
-    fn of(impact: &ImpactPacket) -> Self {
-        let path_of = |path: &str| crate::impact::path_class::normalize_path(path);
-        let mut edited = BTreeSet::new();
-        for change in primary_changes(&impact.changes) {
-            let path = path_of(&change.path.to_string_lossy());
-            for symbol in change.symbols.iter().flatten() {
-                if matches!(
-                    impact.symbol_change(change, symbol),
-                    Some(SymbolChange::Modified | SymbolChange::Added)
-                ) {
-                    edited.insert((path.clone(), symbol.name.clone()));
-                }
-            }
-        }
-        let callers = impact
-            .blast_radius
-            .iter()
-            .flat_map(|blast| &blast.edges)
-            .filter(|edge| edited.contains(&(path_of(&edge.to_file), edge.to_symbol.clone())))
-            .map(|edge| (path_of(&edge.from_file), edge.from_symbol.clone()))
-            .collect();
-        Self { edited, callers }
-    }
-
-    /// 0: the handler was edited; 1: it calls an edited function; 2: the rest.
-    fn rank(&self, flow: &crate::impact::enrichment::affected_flows::AffectedFlowEntry) -> u8 {
-        let (Some(file), Some(name)) = (&flow.handler_file, &flow.handler_symbol_name) else {
-            return 2;
-        };
-        let name = name.rsplit([':', '.']).next().unwrap_or(name);
-        let key = (
-            crate::impact::path_class::normalize_path(file),
-            name.to_string(),
-        );
-        if self.edited.contains(&key) {
-            0
-        } else if self.callers.contains(&key) {
-            1
-        } else {
-            2
-        }
-    }
 }
 
 /// True when impact analysis had changed symbols and no caller data at all, so

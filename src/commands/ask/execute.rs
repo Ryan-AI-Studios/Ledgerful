@@ -575,6 +575,17 @@ fn validate_backend_configured(
                     miette::miette!(
                         "No model is set up to answer. Choose one with `ledgerful config models`."
                     )
+                } else if let Some(entries) =
+                    crate::commands::ask::listed_providers(config).filter(|_| backend.is_none())
+                {
+                    let names: Vec<String> = entries
+                        .iter()
+                        .map(|entry| crate::commands::ask::listed_name(config, entry))
+                        .collect();
+                    miette::miette!(
+                        "No model of the project's provider list is set up to answer ({}). Set the missing key or address, or choose a model with `ledgerful config models`.",
+                        names.join("; ")
+                    )
                 } else {
                     miette::miette!(
                         "No model is set up to answer. Choose one with `ledgerful config models`, or set GEMINI_API_KEY."
@@ -857,11 +868,30 @@ fn ",
         assert!(validate_backend_configured(&config, None, Backend::Gemini).is_ok());
         assert!(validate_backend_configured(&config, Some(Backend::Local), Backend::Local).is_ok());
         assert_eq!(context_window(&config, None, Backend::Gemini), 1_111);
+        let gemini = Some(Backend::Gemini);
+        assert_eq!(context_window(&config, gemini, Backend::Gemini), 9_999);
 
         // Without an address there is nothing to ask.
         config.ask.providers.priority[0].base_url = None;
         assert!(
             validate_backend_configured(&config, Some(Backend::Local), Backend::Local).is_err()
         );
+
+        // A list that leads nowhere names its services.
+        config.ask.providers.priority.insert(
+            0,
+            ProviderEntry {
+                backend: Provider::OpenRouter,
+                model: None,
+                timeout_secs: None,
+                api_key_env: None,
+                base_url: None,
+            },
+        );
+        assert_eq!(context_window(&config, None, Backend::Gemini), 9_999);
+        let error = validate_backend_configured(&config, None, Backend::Gemini)
+            .expect_err("no key and no address")
+            .to_string();
+        assert!(error.contains("(OpenRouter; Local, not set up)"), "{error}");
     }
 }

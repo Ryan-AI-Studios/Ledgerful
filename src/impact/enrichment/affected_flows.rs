@@ -8,7 +8,9 @@
 
 use crate::impact::enrichment::blast::{SeedLookup, normalize_path};
 use crate::impact::enrichment::edge_confidence::{ConfidenceClass, confidence_class};
-use crate::impact::packet::{BlastEdge, BlastRadius, ChangedFile};
+use crate::impact::packet::{
+    BlastEdge, BlastRadius, ChangedFile, ImpactPacket, SymbolChange, primary_changes,
+};
 use crate::index::derived_rows::{self, DerivedTable};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -881,11 +883,36 @@ pub fn compute_affected_flows(
     blast: Option<&BlastRadius>,
     opts: &AffectedFlowsOpts,
 ) -> miette::Result<AffectedFlowsReport> {
+    compute_ranked(conn, changes, blast, opts, None)
+}
+
+/// [`compute_affected_flows`] for a whole packet. It knows which functions were
+/// edited: a list cut at [`FLOWS_CAP`] keeps their routes.
+pub(crate) fn compute_packet_affected_flows(
+    conn: &Connection,
+    packet: &ImpactPacket,
+    opts: &AffectedFlowsOpts,
+) -> miette::Result<AffectedFlowsReport> {
+    let edited = EditedSymbols::of(packet);
+    let blast = packet.blast_radius.as_ref();
+    compute_ranked(conn, &packet.changes, blast, opts, Some(&edited))
+}
+
+fn compute_ranked(
+    conn: &Connection,
+    changes: &[ChangedFile],
+    blast: Option<&BlastRadius>,
+    opts: &AffectedFlowsOpts,
+    edited: Option<&EditedSymbols>,
+) -> miette::Result<AffectedFlowsReport> {
     match match_affected_flows_uncapped(conn, changes, blast, opts)? {
         MatchOutcome::Early(report) => Ok(mark_incomplete(conn, report)),
         MatchOutcome::Matched(mut flows) => {
             let flow_total = flows.len();
             let flow_capped = flow_total > FLOWS_CAP;
+            if let Some(edited) = edited.filter(|_| flow_capped) {
+                flows.sort_by_cached_key(|flow| edited.rank(flow));
+            }
             flows.truncate(FLOWS_CAP);
             let flow_count = flows.len();
 
@@ -905,6 +932,58 @@ pub fn compute_affected_flows(
                     notes,
                 },
             ))
+        }
+    }
+}
+
+/// The symbols this change edited, and the functions seen to call them.
+/// Empty when nothing was compared: every route then ranks the same.
+pub(crate) struct EditedSymbols {
+    edited: BTreeSet<(String, String)>,
+    callers: BTreeSet<(String, String)>,
+}
+
+impl EditedSymbols {
+    pub(crate) fn of(impact: &ImpactPacket) -> Self {
+        let path_of = |path: &str| crate::impact::path_class::normalize_path(path);
+        let mut edited = BTreeSet::new();
+        for change in primary_changes(&impact.changes) {
+            let path = path_of(&change.path.to_string_lossy());
+            for symbol in change.symbols.iter().flatten() {
+                if matches!(
+                    impact.symbol_change(change, symbol),
+                    Some(SymbolChange::Modified | SymbolChange::Added)
+                ) {
+                    edited.insert((path.clone(), symbol.name.clone()));
+                }
+            }
+        }
+        let callers = impact
+            .blast_radius
+            .iter()
+            .flat_map(|blast| &blast.edges)
+            .filter(|edge| edited.contains(&(path_of(&edge.to_file), edge.to_symbol.clone())))
+            .map(|edge| (path_of(&edge.from_file), edge.from_symbol.clone()))
+            .collect();
+        Self { edited, callers }
+    }
+
+    /// 0: the handler was edited; 1: it calls an edited function; 2: the rest.
+    pub(crate) fn rank(&self, flow: &AffectedFlowEntry) -> u8 {
+        let (Some(file), Some(name)) = (&flow.handler_file, &flow.handler_symbol_name) else {
+            return 2;
+        };
+        let name = name.rsplit([':', '.']).next().unwrap_or(name);
+        let key = (
+            crate::impact::path_class::normalize_path(file),
+            name.to_string(),
+        );
+        if self.edited.contains(&key) {
+            0
+        } else if self.callers.contains(&key) {
+            1
+        } else {
+            2
         }
     }
 }
@@ -1579,6 +1658,99 @@ mod tests {
         assert_eq!(report.flows.len(), FLOWS_CAP);
         assert_eq!(report.flow_total, 25);
         assert_eq!(report.flow_count, FLOWS_CAP);
+    }
+
+    /// 0776: the cut keeps the route whose handler was edited, then a caller
+    /// of an edited function. All 25 match alike: the file is changed.
+    #[test]
+    fn a_list_cut_at_the_cap_keeps_the_edited_routes() {
+        use crate::impact::packet::{FileBasis, PreviousContent, SymbolComparison, symbol_id};
+        use std::collections::BTreeMap;
+
+        let conn = setup_conn();
+        let file = insert_file(&conn, "src/router.rs");
+        let mut symbols = Vec::new();
+        let mut symbol_changes = BTreeMap::new();
+        for i in 0..25 {
+            let name = format!("h{i:02}");
+            let id = insert_symbol(&conn, file, &name, &format!("crate::{name}"));
+            insert_route(
+                &conn,
+                "GET",
+                &format!("/p{i:02}"),
+                Some(id),
+                Some(&name),
+                file,
+                "Axum",
+                1.0,
+            );
+            let symbol = Symbol {
+                name,
+                kind: SymbolKind::Function,
+                is_public: false,
+                cognitive_complexity: None,
+                cyclomatic_complexity: None,
+                line_start: None,
+                line_end: None,
+                qualified_name: None,
+                byte_start: None,
+                byte_end: None,
+                entrypoint_kind: None,
+                metadata: BTreeMap::new(),
+            };
+            let change = if i == 24 {
+                SymbolChange::Modified
+            } else {
+                SymbolChange::Unchanged
+            };
+            symbol_changes.insert(symbol_id(&symbol), change);
+            symbols.push(symbol);
+        }
+        let mut changed = change_file_only("src/router.rs");
+        changed.symbols = Some(symbols);
+        let mut packet = ImpactPacket {
+            blast_radius: Some(BlastRadius {
+                edges: vec![BlastEdge {
+                    hop: 1,
+                    direction: "caller".into(),
+                    from_symbol: "h23".into(),
+                    from_file: "src/router.rs".into(),
+                    to_symbol: "h24".into(),
+                    to_file: "src/router.rs".into(),
+                    resolution_status: String::new(),
+                    evidence: String::new(),
+                    confidence: None,
+                    expandable: false,
+                    confidence_class: Default::default(),
+                    callee_id: None,
+                }],
+                ..Default::default()
+            }),
+            ..ImpactPacket::default()
+        };
+        packet.change_basis.files = Some(BTreeMap::from([(
+            changed.path.clone(),
+            FileBasis {
+                previous: PreviousContent::Unknown,
+                previous_symbols: None,
+                comparison: SymbolComparison {
+                    symbol_changes,
+                    ..Default::default()
+                },
+            },
+        )]));
+        packet.changes = vec![changed];
+
+        let opts = AffectedFlowsOpts::default();
+        let report = compute_packet_affected_flows(&conn, &packet, &opts).unwrap();
+        let paths: Vec<&str> = report
+            .flows
+            .iter()
+            .map(|flow| flow.path_pattern.as_str())
+            .collect();
+        assert_eq!(paths[..4], ["/p24", "/p23", "/p00", "/p01"]);
+        assert_eq!((paths.len(), report.flow_total), (FLOWS_CAP, 25));
+        assert!(report.flow_capped);
     }
 
     /// Unavailable (probe/load fault) must Err for filter consumers — not
