@@ -279,6 +279,11 @@ impl<'a> Version<'a> {
         }
     }
 
+    fn modules(&self) -> Vec<&Symbol> {
+        let modules = self.symbols.iter();
+        modules.filter(|s| s.kind == SymbolKind::Module).collect()
+    }
+
     fn fingerprint(&self, index: usize) -> Option<Fingerprint> {
         let span = self.spans.get(index)?.clone()?;
         let sym = self.symbols.get(index)?;
@@ -434,18 +439,19 @@ struct Candidate<'a> {
     print: Option<Fingerprint>,
     sym: &'a Symbol,
     /// The inline modules around it, from the outermost.
-    modules: Vec<&'a str>,
+    modules: Vec<&'a Symbol>,
 }
 
 impl<'a> Candidate<'a> {
-    fn of(version: &'a Version, index: usize) -> Self {
+    /// `modules` are all modules of the version.
+    fn of(version: &'a Version, index: usize, modules: &[&'a Symbol]) -> Self {
         let sym = &version.symbols[index];
-        let mut around: Vec<&Symbol> = version
-            .symbols
+        let mut around: Vec<&Symbol> = modules
             .iter()
-            .filter(|m| m.kind == SymbolKind::Module && !std::ptr::eq(*m, sym))
+            .copied()
             .filter(|m| {
-                m.byte_start.is_some()
+                !std::ptr::eq(*m, sym)
+                    && m.byte_start.is_some()
                     && m.byte_start <= sym.byte_start
                     && sym.byte_end.is_some()
                     && m.byte_end >= sym.byte_end
@@ -455,14 +461,65 @@ impl<'a> Candidate<'a> {
         Self {
             print: version.fingerprint(index),
             sym,
-            modules: around.into_iter().map(|m| m.name.as_str()).collect(),
+            modules: around,
         }
     }
+
+    fn module_names(&self) -> impl Iterator<Item = &str> {
+        self.modules.iter().map(|m| m.name.as_str())
+    }
+
+    /// The `cfg` of the modules around it and its own one.
+    fn conditions(&self) -> impl Iterator<Item = Option<&String>> {
+        self.modules
+            .iter()
+            .copied()
+            .chain([self.sym])
+            .map(|s| s.metadata.get("cfg"))
+    }
+
+    /// The text without the visibility of the item.
+    fn bare_text(&self) -> Option<String> {
+        let text = self.print.as_ref()?.text.as_str();
+        Some(if self.sym.is_public {
+            without_visibility(text)
+        } else {
+            text.to_string()
+        })
+    }
+}
+
+/// `text` without its first `pub` or `pub(..)` and the blanks after it.
+fn without_visibility(text: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let found = text.match_indices("pub").find(|(at, found)| {
+        !text[..*at].ends_with(word) && !text[at + found.len()..].starts_with(word)
+    });
+    let Some((at, found)) = found else {
+        return text.to_string();
+    };
+    let rest = text[at + found.len()..].trim_start();
+    let rest = match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+        Some((_, rest)) => rest.trim_start(),
+        None => rest,
+    };
+    format!("{}{rest}", &text[..at])
+}
+
+/// How near two items of one name are to each other.
+#[derive(Clone, Copy)]
+enum Place {
+    /// The same inline module and the same `cfg` conditions.
+    Same,
+    Module,
+    File,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fit {
     Equal,
+    /// Only the visibility differs.
+    SameText,
     SameVisibility,
     /// An exported one goes first, then an internal one, so that lost access is
     /// not missed.
@@ -470,24 +527,26 @@ enum Fit {
 }
 
 /// One name can stand for several items, such as of two inline modules or `cfg`
-/// twins. An item keeps its counterpart in its own module; only what finds none
+/// twins. An item keeps its counterpart in its own place; only what finds none
 /// there can have come from elsewhere in the file.
-const PAIRING: [(bool, Fit); 6] = [
-    (true, Fit::Equal),
-    (true, Fit::SameVisibility),
-    (true, Fit::Any),
-    (false, Fit::Equal),
-    (false, Fit::SameVisibility),
-    (false, Fit::Any),
-];
+const PLACES: [Place; 3] = [Place::Same, Place::Module, Place::File];
+const FITS: [Fit; 4] = [Fit::Equal, Fit::SameText, Fit::SameVisibility, Fit::Any];
 
-fn counterpart(old: &[Candidate], new: &Candidate, same_module: bool, fit: Fit) -> Option<usize> {
-    let find = |fits: &dyn Fn(&Candidate) -> bool| {
-        old.iter()
-            .position(|o| (!same_module || o.modules == new.modules) && fits(o))
+fn counterpart(old: &[Candidate], new: &Candidate, place: Place, fit: Fit) -> Option<usize> {
+    let near = |o: &Candidate| match place {
+        Place::Same => {
+            o.module_names().eq(new.module_names()) && o.conditions().eq(new.conditions())
+        }
+        Place::Module => o.module_names().eq(new.module_names()),
+        Place::File => true,
     };
+    let find = |fits: &dyn Fn(&Candidate) -> bool| old.iter().position(|o| near(o) && fits(o));
     match fit {
         Fit::Equal => find(&|o| new.print.is_some() && o.print == new.print),
+        Fit::SameText => {
+            let text = new.bare_text()?;
+            find(&|o| o.bare_text().as_ref() == Some(&text))
+        }
         Fit::SameVisibility => find(&|o| {
             (o.sym.is_public, o.sym.is_exported()) == (new.sym.is_public, new.sym.is_exported())
         }),
@@ -497,16 +556,18 @@ fn counterpart(old: &[Candidate], new: &Candidate, same_module: bool, fit: Fit) 
     }
 }
 
-/// Match by key, then as in `PAIRING`. A current symbol equal to its previous one
+/// Match by key, then by `PLACES` and `FITS`. A current symbol equal to its previous one
 /// is unchanged; previous ones without a counterpart are missing. A change entry
 /// is left out when the texts cannot be compared.
 fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolComparison {
+    let old_modules = old.modules();
+    let new_modules = new.modules();
     let mut unused: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
     for (index, sym) in old.symbols.iter().enumerate() {
         unused
             .entry(symbol_match_key(sym))
             .or_default()
-            .push(Candidate::of(old, index));
+            .push(Candidate::of(old, index, &old_modules));
     }
     let not_comparable: HashSet<String> = unused
         .iter()
@@ -520,19 +581,21 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
     for (index, sym) in new.symbols.iter().enumerate() {
         let key = symbol_match_key(sym);
         if unused.contains_key(&key) {
-            open.push((key, Candidate::of(new, index)));
+            open.push((key, Candidate::of(new, index, &new_modules)));
         } else {
             added.push((sym, new.fingerprint(index)));
         }
     }
 
     let mut edited = Vec::new();
-    for (same_module, fit) in PAIRING {
+    let passes = PLACES
+        .iter()
+        .flat_map(|p| FITS.iter().map(move |f| (*p, *f)));
+    for (place, fit) in passes {
         let mut without = Vec::new();
         for (key, mine) in open {
             let found = unused.get_mut(&key).and_then(|candidates| {
-                counterpart(candidates, &mine, same_module, fit)
-                    .map(|at| candidates.swap_remove(at).sym)
+                counterpart(candidates, &mine, place, fit).map(|at| candidates.swap_remove(at).sym)
             });
             let Some(old) = found else {
                 without.push((key, mine));
@@ -1020,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn items_of_one_name_are_paired_in_their_module() {
+    fn items_of_one_name_are_paired_in_their_place() {
         let krate = |n: u8| format!("    pub(crate) fn run() -> u8 {{\n        {n}\n    }}");
         let open = |n: u8| format!("    pub fn run() -> u8 {{\n        {n}\n    }}");
         let own = |n: u8| format!("    fn run() -> u8 {{\n        {n}\n    }}");
@@ -1078,6 +1141,61 @@ mod tests {
             reasons.sort_unstable();
             expected.sort_unstable();
             assert_eq!(reasons, expected, "{after}");
+        }
+    }
+
+    #[test]
+    fn cfg_twins_are_paired_by_their_condition() {
+        let gone = ["Public symbol modified: run", "Public symbol removed: run"];
+        let item = |cfg: &str, code: &str| format!("#[cfg({cfg})]\n{code}\n");
+        let public = item("unix", "pub fn run() -> u8 { 1 }");
+        let before = public.clone() + &item("windows", "pub(crate) fn run() -> u8 { 2 }");
+        for body in [2, 22] {
+            let after = item("windows", &format!("pub fn run() -> u8 {{ {body} }}"));
+            assert_eq!(edit("lib.rs", &before, &after), gone, "{after}");
+        }
+        // The twins are modules.
+        let twin = |cfg: &str, code: &str| item(cfg, &format!("mod imp {{\n{code}\n}}"));
+        let before = twin("unix", "    pub fn run() -> u8 { 1 }")
+            + &twin("windows", "    pub(crate) fn run() -> u8 { 2 }");
+        for body in [2, 22] {
+            let after = twin("windows", &format!("    pub fn run() -> u8 {{ {body} }}"));
+            assert_eq!(edit("lib.rs", &before, &after), gone, "{after}");
+        }
+    }
+
+    #[test]
+    fn an_item_of_a_renamed_module_is_known_by_its_text() {
+        let before = "mod a {\n    pub(crate) fn run() -> u8 { 1 }\n}\nmod b {\n    pub fn run() -> u8 { 2 }\n}\n";
+        let after = "mod z {\n    pub fn run() -> u8 { 1 }\n}\nmod b {\n}\n";
+        let reasons = edit("lib.rs", before, after);
+        assert!(
+            reasons.contains(&"Public symbol removed: run".to_string()),
+            "{reasons:?}"
+        );
+        assert!(
+            !reasons.iter().any(|r| r.starts_with("Internal")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_visibility_of_the_item_is_left_out() {
+        for (text, bare) in [
+            ("pub fn f() {}", "fn f() {}"),
+            ("pub(crate) fn f() {}", "fn f() {}"),
+            ("pub (in a::b) fn f() {}", "fn f() {}"),
+            (
+                "#[cfg(unix)]\npub(super) struct S {\n    pub a: u8,",
+                "#[cfg(unix)]\nstruct S {\n    pub a: u8,",
+            ),
+            (
+                "#[doc(publish)]\nfn republic() {}",
+                "#[doc(publish)]\nfn republic() {}",
+            ),
+            ("pub\nfn é() {}", "fn é() {}"),
+        ] {
+            assert_eq!(without_visibility(text), bare);
         }
     }
 
