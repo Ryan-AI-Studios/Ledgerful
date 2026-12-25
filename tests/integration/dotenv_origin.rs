@@ -76,12 +76,16 @@ fn combined(out: &Output) -> String {
 /// `api_key_status` value of `config verify --json --section backend`, or
 /// `None` when the row is absent.
 fn api_key_status(out: &Output) -> Option<String> {
+    backend_row(out, "api_key_status")
+}
+
+fn backend_row(out: &Output, label: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     parsed
         .as_array()?
         .iter()
         .flat_map(|section| section["rows"].as_array().cloned().unwrap_or_default())
-        .find(|row| row["label"] == "api_key_status")
+        .find(|row| row["label"] == label)
         .and_then(|row| row["value"].as_str().map(str::to_string))
 }
 
@@ -134,8 +138,8 @@ fn dotenv_cwd_conflicting_file_ignored() {
     let out = verify_backend(&fx, &nested, None);
     let all = combined(&out);
     assert_eq!(
-        api_key_status(&out).as_deref(),
-        Some("API key missing"),
+        (backend_row(&out, "type").as_deref(), api_key_status(&out)),
+        (Some("None"), None),
         "a non-root .env supplied a key\n{all}"
     );
     assert!(
@@ -164,8 +168,8 @@ fn dotenv_tracked_file_ignored() {
     let out = verify_backend(&fx, &fx.root, None);
     let all = combined(&out);
     assert_eq!(
-        api_key_status(&out).as_deref(),
-        Some("API key missing"),
+        (backend_row(&out, "type").as_deref(), api_key_status(&out)),
+        (Some("None"), None),
         "a tracked .env supplied a key\n{all}"
     );
     assert!(
@@ -307,8 +311,8 @@ fn dotenv_symlink_refused() {
     let out = verify_backend(&fx, &fx.root, None);
     let all = combined(&out);
     assert_eq!(
-        api_key_status(&out).as_deref(),
-        Some("API key missing"),
+        (backend_row(&out, "type").as_deref(), api_key_status(&out)),
+        (Some("None"), None),
         "a symlinked .env supplied a key\n{all}"
     );
 }

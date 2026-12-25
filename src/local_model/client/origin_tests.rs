@@ -2897,3 +2897,165 @@ fn indeterminate_invocation_checkout_denies_host_template() {
         "a template gained host authorization although the invocation checkout is indeterminate"
     );
 }
+
+/// 0773: `doctor` and `config verify` name the service that answers, and
+/// never a cloud service as local.
+#[test]
+#[serial_test::serial(env)]
+fn doctor_and_config_verify_name_the_service_that_answers() {
+    use crate::config::machine::AnswersMode;
+    use crate::config::model::Provider;
+    use crate::local_model::egress::override_answers;
+    let _iso = isolate_cloud_env();
+    let sink = ConnProbe::serve_model();
+    let _origins = loopback_builtins(&sink);
+    let plain = tempfile::tempdir().expect("tempdir");
+    git(plain.path(), &["init", "--quiet"]);
+    let _cwd = CwdGuard::enter(plain.path());
+
+    let surfaces = |config: &crate::config::model::Config| {
+        let rendered = crate::commands::config_verify::render_verify_report(
+            config,
+            true,
+            Some("backend"),
+            true,
+        )
+        .expect("verify");
+        let json: serde_json::Value = serde_json::from_str(&rendered).expect("json");
+        let row = |label: &str| {
+            json[0]["rows"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .find(|row| row["label"] == label)
+                .and_then(|row| row["value"].as_str())
+                .map(str::to_string)
+        };
+        (
+            crate::commands::doctor::format_active_ask_backend(config),
+            row("type").expect("type"),
+            row("api_key_status"),
+        )
+    };
+    let expect = |config: &crate::config::model::Config, doctor: &str, kind: &str, key| {
+        let key: Option<&str> = key;
+        assert_eq!(
+            surfaces(config),
+            (
+                doctor.to_string(),
+                kind.to_string(),
+                key.map(str::to_string)
+            )
+        );
+    };
+    let cloud = |provider| AnswersMode::Cloud {
+        provider,
+        model: None,
+    };
+    let present = Some("API key present");
+    let missing = Some("API key or settings missing");
+    let bare = crate::config::model::Config::default();
+    let mut local = crate::config::model::Config::default();
+    local.local_model.base_url = "http://user:secret@127.0.0.1:8081".to_string();
+
+    // Nothing is set up: no service is named.
+    let none = "None (set one with `ledgerful config models`)";
+    expect(&bare, none, "None", None);
+    expect(&local, "Local (127.0.0.1)", "Local", None);
+
+    // The machine's choice, also over a project with a local server or a list.
+    let mut listed = local.clone();
+    listed.ask.providers.priority = vec![crate::config::model::ProviderEntry {
+        backend: Provider::Gemini,
+        model: None,
+        timeout_secs: None,
+        api_key_env: None,
+        base_url: None,
+    }];
+    for config in [&bare, &local, &listed] {
+        let _off = override_answers(AnswersMode::Off);
+        expect(config, "Off (this machine's setting)", "Off", None);
+    }
+    for config in [&bare, &local, &listed] {
+        let _chosen = override_answers(cloud(Provider::OpenRouter));
+        expect(
+            config,
+            "OpenRouter (Cloud, key or settings missing)",
+            "OpenRouter",
+            missing,
+        );
+    }
+    {
+        let _chosen = override_answers(cloud(Provider::OllamaCloud));
+        expect(
+            &local,
+            "OllamaCloud (Cloud, key or settings missing)",
+            "OllamaCloud",
+            missing,
+        );
+    }
+    {
+        let _chosen = override_answers(cloud(Provider::Gemini));
+        expect(
+            &bare,
+            "Gemini (Cloud, key or settings missing)",
+            "Gemini",
+            missing,
+        );
+    }
+    {
+        let _chosen = override_answers(AnswersMode::Local);
+        expect(&local, "Local (127.0.0.1)", "Local", None);
+        expect(&bare, none, "None", None);
+    }
+
+    // A project list without a machine choice: a local server comes first (0747).
+    assert_eq!(surfaces(&listed).1, "Local");
+    let mut only_listed = listed.clone();
+    only_listed.local_model.base_url.clear();
+    only_listed.ask.providers.priority.insert(
+        0,
+        crate::config::model::ProviderEntry {
+            backend: Provider::OpenRouter,
+            ..only_listed.ask.providers.priority[0].clone()
+        },
+    );
+    expect(
+        &only_listed,
+        "OpenRouter \u{2192} Gemini",
+        "OpenRouter \u{2192} Gemini",
+        None,
+    );
+    {
+        // Gemini also answers where the project prefers a local model.
+        let _key = TempEnv::set("GEMINI_API_KEY", DUMMY_GEMINI_KEY);
+        let mut prefers_local = bare.clone();
+        for prefer in [false, true] {
+            prefers_local.local_model.prefer_local = prefer;
+            expect(&prefers_local, "Gemini (Cloud)", "Gemini", present);
+        }
+    }
+
+    // Only a cloud key: that service answers, so it is not called local.
+    let _key = TempEnv::set("OPENROUTER_API_KEY", DUMMY_OPENROUTER_KEY);
+    expect(&bare, "OpenRouter (Cloud)", "OpenRouter", present);
+    // A list that names only a local model is not answered by the cloud.
+    let mut only_local = bare.clone();
+    only_local.ask.providers.priority = vec![crate::config::model::ProviderEntry {
+        backend: Provider::Local,
+        ..listed.ask.providers.priority[0].clone()
+    }];
+    expect(&only_local, "Local, not set up", "Local, not set up", None);
+    // A configured local server is not replaced by the cloud.
+    expect(&local, "Local (127.0.0.1)", "Local", None);
+    {
+        let _chosen = override_answers(cloud(Provider::OpenRouter));
+        expect(&local, "OpenRouter (Cloud)", "OpenRouter", present);
+    }
+    // Ollama Cloud is asked before OpenRouter.
+    let mut ollama = bare.clone();
+    ollama.local_model.ollama_cloud_url = Some("https://api.ollama.com".to_string());
+    ollama.local_model.ollama_cloud_model = Some("some-model".to_string());
+    ollama.local_model.ollama_cloud_api_key = Some(DUMMY_OLLAMA_KEY.to_string());
+    expect(&ollama, "OllamaCloud (Cloud)", "OllamaCloud", present);
+}

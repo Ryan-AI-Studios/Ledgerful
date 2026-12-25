@@ -100,6 +100,30 @@ pub(crate) fn execute_ask_with_providers(
                     provider_config.timeout_secs = t;
                 }
 
+                // 0773: an entry asks the service it names and no other. The
+                // completion call would take any cloud key it finds.
+                let free = crate::local_model::egress::machine_answers().is_none();
+                if free
+                    && entry.backend == Provider::Local
+                    && !crate::local_model::CloudPolicy::from_env().is_forbidden()
+                    && crate::local_model::client::configured_local_url(&provider_config).is_empty()
+                {
+                    eprintln!(
+                        "{}",
+                        "The project's provider list names a local model, but none is set up. Name one with `ledgerful config models`."
+                            .if_supports_color(Stream::Stderr, |s| s.yellow())
+                    );
+                    continue;
+                }
+                let _only = (free && entry.backend != Provider::Local).then(|| {
+                    crate::local_model::egress::override_answers(
+                        crate::config::machine::AnswersMode::Cloud {
+                            provider: entry.backend,
+                            model: entry.model.clone(),
+                        },
+                    )
+                });
+
                 let max_tokens = provider_config.context_window;
                 let messages = crate::local_model::context::assemble_context(
                     base_system_prompt,
@@ -1076,6 +1100,68 @@ mod origin_d1_tests {
         run_entries(&config, &entries);
         assert_eq!(cloud.accepts(), 0, "the cloud was asked");
         assert!(local.accepts() >= 1, "the local model was not asked");
+    }
+
+    /// 0773: without a local server, each entry still asks only the service it
+    /// names, whatever other cloud keys are set.
+    #[test]
+    #[serial_test::serial(env)]
+    fn an_entry_asks_only_the_service_it_names() {
+        let _iso = isolate();
+        let gemini = ConnProbe::serve_model();
+        let openrouter = ConnProbe::serve_model();
+        let ollama = ConnProbe::serve_model();
+        let _origins = TestProviderOrigins::new()
+            .gemini(&format!("{}/v1beta/models", gemini.url()))
+            .openrouter(&format!("{}/api/v1", openrouter.url()))
+            .ollama_cloud_builtin(&ollama.url());
+        let _gemini_key = TempEnv::set("GEMINI_API_KEY", "gemini-test-not-real");
+        let _openrouter_key = TempEnv::set("OPENROUTER_API_KEY", "sk-or-test-not-real");
+        let mut config = Config::default();
+        config.local_model.ollama_cloud_url = Some(ollama.url());
+        config.local_model.ollama_cloud_model = Some("model:cloud".to_string());
+        config.local_model.ollama_cloud_api_key = Some("test-ollama-key-not-real".to_string());
+        let entry = |backend| ProviderEntry {
+            backend,
+            model: None,
+            timeout_secs: Some(5),
+            api_key_env: None,
+            base_url: None,
+        };
+        let accepts = || (gemini.accepts(), openrouter.accepts(), ollama.accepts());
+
+        run_entries(&config, &[entry(Provider::Local)]);
+        assert_eq!(accepts(), (0, 0, 0), "a local entry asked the cloud");
+
+        let named = ProviderEntry {
+            model: Some("some/listed-model".to_string()),
+            ..entry(Provider::OpenRouter)
+        };
+        run_entries(&config, &[entry(Provider::Local), named]);
+        assert_eq!((gemini.accepts(), ollama.accepts()), (0, 0));
+        assert!(
+            openrouter.accepts() >= 1,
+            "the listed service was not asked"
+        );
+
+        let before = openrouter.accepts();
+        run_entries(&config, &[entry(Provider::OllamaCloud)]);
+        assert!(ollama.accepts() >= 1, "the listed service was not asked");
+        assert_eq!((gemini.accepts(), openrouter.accepts()), (0, before));
+
+        // Without its key an entry is skipped; the next one is asked.
+        config.local_model.ollama_cloud_api_key = None;
+        let ollama_before = ollama.accepts();
+        run_entries(&config, &[entry(Provider::OllamaCloud)]);
+        assert_eq!(accepts(), (0, before, ollama_before));
+        run_entries(
+            &config,
+            &[entry(Provider::OllamaCloud), entry(Provider::OpenRouter)],
+        );
+        assert!(
+            openrouter.accepts() > before,
+            "the next entry was not asked"
+        );
     }
 
     /// R2-P2 (RED): `ask --backend local` with a priority list that has no
