@@ -2231,7 +2231,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   `pub(crate)` or the like to private is `Internal symbol modified`. Only the
   item's own modifier is read, not whether the crate exports it. Items of one
   name in a file are matched within their inline module and `cfg` condition
-  first; which of two such items a reason means is not said.
+  first; which of two such items a reason means is not
+  said. When it is not certain which of them was removed, the reason calls it
+  public.
 - A deleted file gives `Public symbol removed: {name}`, or `Internal symbol
   removed: {name}`, for each such function and method it had, unless another
   changed file gained it.
