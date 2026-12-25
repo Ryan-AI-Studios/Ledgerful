@@ -2154,7 +2154,7 @@ structure, doctor readiness, open ledger work, and a budgeted `readSet`.
 | `status` | string | `ready` \| `empty` \| `not_ready` |
 | `summary` | string | Freeform one-line human/JSON summary (0114+). **Unchanged** by 0173. **0755:** when `doctor.status` is `missing`, `stale` or `error`, it says `doctor health report missing`, `stale` or `unreadable` in place of `doctor.readyForPublish=...` (the text output does the same; the JSON field `doctor.readyForPublish` is unchanged). When changed symbols were found but the index holds no current call graph, it ends with `Callers are unknown: the index has no call graph.` and `nextActions` lists `ledgerful index --analyze-graph`; `status` stays `ready`. **0715:** when the call graph was built and files were indexed again since (or `watch` stored edges without a build), it ends with `Callers may be missing: the call graph is incomplete.`, when symbols changed, `blast.honestyNotes` carries `Callers may be missing: the call graph does not cover every indexed file. ...` (also beside callers that are listed, and in place of `No reverse callers found`), and `nextActions` lists `ledgerful index --incremental`. See **Call graph state (0715)**. |
 | `agentSummary` | object | **0173** structured scannable header. **Coexists** with `summary` — does not replace it. Present on `ready`/`empty`; **omitted** on `not_ready`. Fields: `riskOneLiner`, `changed` (`total`/`code`/`governance`/`contract`), `topSymbols` (≤5), `mustTouchSample` (≤5), `suggestedTestsSample` (≤3, the first of `changeHints.suggestedTests` in its order), `demotedTemporalCount`, `pathMode` (`code`\|`all`), `analysisMode` (`working_tree`\|`base_ref`\|`prospective`). |
-| `riskReasons` | array | When all reasons fit (at most 5 at `detail=minimal`, 20 at `standard`), all of them in the order of the impact report (by text). **0770:** when they do not fit, the kinds take turns: the first reason of each kind, then the second of each, and so on. The kind is the text before the first `: ` (the whole text when there is none), up to an ` in `, so that lines which name a file there are one kind. All lines of an ADR (`Change touches entity governed by ADR {id}`) are one kind. **0771:** kinds that say what the change did go first, ordered by rank and then alphabetically: (1) something is gone or its shape changed: a kind that ends with ` removed`, ` removal` or ` deleted`, `Signature changed`, `Protected path hit` and `WARNING`; (2) what the code offers: kinds that start with `Public symbol`, `Public API`, `Entry point`, `Handler` or `Data model`, `Code outside known symbols changed`, `Private code changed` and `Cross-service change`; (3) every other kind, such as dependencies, SDKs, environment, configuration, CI, deployment and observability, and every `Development dependency` kind, also a removal; (4) what surrounds the change: `Structurally coupled`, `High centrality`, `Change touches entity governed by ADR` and `Stale architectural context`. The circumstances (`High temporal coupling`, `Advisory`, `High volume`, `Moderate volume`, `(escalated due to ...)`) and lines that only count others (`.. and {n} more ..`) take turns only in the places that are left. The list is in the order of choice. Omitted when empty. |
+| `riskReasons` | array | When all reasons fit (at most 5 at `detail=minimal`, 20 at `standard`), all of them in the order of the impact report (by text). **0770:** when they do not fit, the kinds take turns: the first reason of each kind, then the second of each, and so on. The kind is the text before the first `: ` (the whole text when there is none), up to an ` in `, so that lines which name a file there are one kind. All lines of an ADR (`Change touches entity governed by ADR {id}`) are one kind. **0771:** kinds that say what the change did go first, ordered by rank and then alphabetically: (1) something is gone or its shape changed: a kind that ends with ` removed`, ` removal` or ` deleted`, `Signature changed`, `Protected path hit` and `WARNING`; (2) what the code offers: kinds that start with `Public symbol`, `Public API`, `Entry point`, `Handler` or `Data model`, `Code outside known symbols changed`, `Private code changed` and `Cross-service change`; (3) every other kind, such as an added or edited `Internal symbol`, `Internal API`, dependencies, SDKs, environment, configuration, CI, deployment and observability, and every `Development dependency` kind, also a removal; (4) what surrounds the change: `Structurally coupled`, `High centrality`, `Change touches entity governed by ADR` and `Stale architectural context`. The circumstances (`High temporal coupling`, `Advisory`, `High volume`, `Moderate volume`, `(escalated due to ...)`) and lines that only count others (`.. and {n} more ..`) take turns only in the places that are left. The list is in the order of choice. Omitted when empty. |
 | `riskReasonsOmitted` | usize | **0770.** How many reasons `riskReasons` leaves out. Omitted when none. `ledgerful scan --impact` lists all of them. |
 | `readSet` | array | `changed` files, then `blast` files, then `temporal` partners. **0764:** the `blast` entries, and `agentSummary.mustTouchSample`, list files with a direct call to an edited, added or uncompared symbol first and all other files after them, each group by path. Without a comparison with the previous version the order is by path. When the first hop of the blast radius is capped, its `blast.honestyNotes` entry ends with `; N of M callers of edited or uncompared symbols shown`. See `docs/Call-Resolution.md`. |
 | `readSetCapped` / `readSetTotalCandidates` | bool / usize | **Required**; `true` / total when truncated by `--max-files` |
@@ -2223,6 +2223,14 @@ Signature deltas and runtime usage deltas compare with the same version.
   versions were read without syntax errors, or the file was deleted; otherwise
   the reason says
   `in a changed file`.
+- A Rust item with `pub(crate)`, `pub(super)`, `pub(self)` or `pub(in ..)` is
+  never called public. It is told as `Internal symbol ...: {name}`. The first such
+  reason of a file has the weight of a public one, as `Private code changed`
+  has, and each further one half of it. What stops being `pub` is still
+  `Public symbol modified`, also when it is now `pub(crate)`; what goes from
+  `pub(crate)` or the like to private is `Internal symbol modified`. A plain
+  `pub` item among `cfg` twins makes them public. Only the item's own modifier
+  is read, not whether the crate exports it.
 - A deleted file gives the same reason for each public function and method it
   had, unless another changed file gained it.
 - A call that still names a removed function, private ones too, or that names
@@ -2233,7 +2241,8 @@ Signature deltas and runtime usage deltas compare with the same version.
 - `Entry point ...` and `Handler ...` reasons occur only for a symbol that
   carries that mark. Change runs read symbols from the source, which sets none.
 - When the previous version cannot be read or parsed, the reason is
-  `Public symbol in a changed file: {name}`, with the usual weight. A file with no
+  `Public symbol in a changed file: {name}` (`Internal symbol ...` for an internal
+  one), with the usual weight. A file with no
   public symbol then gets no reason from this comparison.
 - `agentSummary.topSymbols` lists changed symbols only: a symbol that holds
   another changed symbol comes last, then public before private, then by path
@@ -2262,7 +2271,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   file names no removed symbols here.
 - The editor note `Public symbol in a changed file` is given for the public
   symbols that a risk reason names. A saved report without risk reasons keeps
-  the note for every public symbol.
+  the note for every public symbol. For an internal Rust symbol it reads
+  `Internal symbol in a changed file`.
 
 `schemaVersion` is unchanged; only values differ.
 
@@ -2402,7 +2412,10 @@ ledgerful scan --impact --json --paths src/foo.rs
   Unscoped `audit` `--timeout` is an overall emit budget (0350).
 - **Risk honesty (0284):** prospective `riskReasons` use
   `Public API present (prospective): {path} ({n} public symbol(s))`
-  (not `Public symbol modified:`). Per-symbol 30×N does not apply.
+  (not `Public symbol modified:`). A Rust file whose only such symbols are
+  `pub(crate)` or the like reads
+  `Internal API present (prospective): {path} ({n} internal symbol(s))`.
+  Per-symbol 30×N does not apply.
   HIGH still possible from protected path / centrality / volume /
   temporal. `schemaVersion` unchanged.
 

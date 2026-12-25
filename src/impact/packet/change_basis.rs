@@ -110,8 +110,11 @@ pub struct FileBasis {
 pub struct SymbolComparison {
     /// A current symbol with no entry here is unknown.
     pub symbol_changes: BTreeMap<SymbolId, SymbolChange>,
-    /// Current symbols that are private now and were public before.
+    /// Current symbols that were public before and are no longer, whether
+    /// private now or narrower, such as `pub(crate)`.
     pub narrowed: BTreeSet<SymbolId>,
+    /// Current symbols that are private now and were `pub(crate)` or the like.
+    pub narrowed_internal: BTreeSet<SymbolId>,
     /// Public symbols, entry points and handlers that are no longer found.
     pub missing: Vec<Symbol>,
     /// Both versions were read without syntax errors, or the file was deleted,

@@ -612,6 +612,47 @@ fn change_context_suggests_the_changed_test_file_first() {
 }
 
 #[test]
+fn change_context_does_not_call_crate_items_public() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    let before = "pub(crate) fn helper() -> u32 {\n    1\n}\n\npub(super) fn gone() {}\n";
+    fs::write(root.join("src/lib.rs"), before).unwrap();
+    git_add_and_commit(root, "first");
+    let after = "pub(crate) fn helper() -> u32 {\n    2\n}\n\npub(crate) fn fresh() {}\n";
+    fs::write(root.join("src/lib.rs"), after).unwrap();
+
+    let layout = Layout::new(root.to_string_lossy().as_ref());
+    layout.ensure_state_dir().unwrap();
+    let storage =
+        StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path()).unwrap();
+    storage.shutdown().unwrap();
+
+    let _guard = DirGuard::new(root);
+    let (stdout, stderr, code) = run_cli_isolated(root, &["change-context", "--json"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let reasons: Vec<&str> = json["riskReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|reason| reason.as_str())
+        .collect();
+    for expected in [
+        "Internal symbol added: fresh",
+        "Internal symbol modified: helper",
+        "Internal symbol removed: gone",
+    ] {
+        assert!(reasons.contains(&expected), "{expected}: {reasons:?}");
+    }
+    assert!(
+        !reasons.iter().any(|reason| reason.starts_with("Public ")),
+        "{reasons:?}"
+    );
+}
+
+#[test]
 #[allow(non_snake_case)]
 fn change_context_lists_callers_of_the_edit_first__slow() {
     let tmp = tempdir().unwrap();

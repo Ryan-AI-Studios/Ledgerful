@@ -39,6 +39,7 @@ impl ImpactProvider for SemanticImpactProvider {
             let reasons_before = reasons.len();
             let weight_mult = _config.impact.get_path_weight(&change.path);
             let comparison = packet.symbol_comparison(change);
+            let mut first_internal = true;
             // Nothing outside the tests of the file was edited.
             if packet.production_unchanged(change) {
                 continue;
@@ -53,8 +54,9 @@ impl ImpactProvider for SemanticImpactProvider {
                 };
                 for sym in &comparison.missing {
                     if sym.is_public {
-                        reasons.push(format!("Public symbol {suffix}: {}", sym.name));
-                        total_weight += (30.0 * weight_mult) as u32;
+                        let (class, weight) = symbol_class(sym.is_exported(), &mut first_internal);
+                        reasons.push(format!("{class} symbol {suffix}: {}", sym.name));
+                        total_weight += (weight * weight_mult) as u32;
                     }
                     if let Some(ref kind) = sym.entrypoint_kind {
                         if kind == "ENTRYPOINT" {
@@ -73,13 +75,20 @@ impl ImpactProvider for SemanticImpactProvider {
                 // File-level continue skips the whole per-symbol loop
                 // (`is_public` and sibling `entrypoint_kind`).
                 if packet.analysis_mode == "prospective" {
-                    let n = symbols.iter().filter(|s| s.is_public).count();
+                    let exported = symbols.iter().filter(|s| s.is_exported()).count();
+                    // Without an exported one, every `is_public` one is internal.
+                    let (class, kind, n) = if exported > 0 {
+                        ("Public", "public", exported)
+                    } else {
+                        let internal = symbols.iter().filter(|s| s.is_public).count();
+                        ("Internal", "internal", internal)
+                    };
                     if n > 0 {
                         let path = crate::impact::path_class::normalize_path(
                             &change.path.to_string_lossy(),
                         );
                         reasons.push(format!(
-                            "Public API present (prospective): {path} ({n} public symbol(s))"
+                            "{class} API present (prospective): {path} ({n} {kind} symbol(s))"
                         ));
                     }
                     continue;
@@ -90,9 +99,14 @@ impl ImpactProvider for SemanticImpactProvider {
                     if state == Some(SymbolChange::Unchanged) {
                         continue;
                     }
-                    // Public before counts too: losing access breaks callers.
-                    let narrowed = comparison.is_some_and(|c| c.narrowed.contains(&symbol_id(sym)));
-                    if sym.is_public || narrowed {
+                    // Access before counts too: losing it breaks callers.
+                    let id = symbol_id(sym);
+                    let public =
+                        sym.is_exported() || comparison.is_some_and(|c| c.narrowed.contains(&id));
+                    let internal = sym.is_public
+                        || comparison.is_some_and(|c| c.narrowed_internal.contains(&id));
+                    if public || internal {
+                        let (class, weight) = symbol_class(public, &mut first_internal);
                         let verb = match (change.status.as_str(), state) {
                             ("Added", _) | (_, Some(SymbolChange::Added)) => Some("added"),
                             ("Deleted", _) => Some("deleted"),
@@ -100,10 +114,10 @@ impl ImpactProvider for SemanticImpactProvider {
                             (_, None) => None,
                         };
                         reasons.push(match verb {
-                            Some(verb) => format!("Public symbol {verb}: {}", sym.name),
-                            None => format!("Public symbol in a changed file: {}", sym.name),
+                            Some(verb) => format!("{class} symbol {verb}: {}", sym.name),
+                            None => format!("{class} symbol in a changed file: {}", sym.name),
                         });
-                        total_weight += (30.0 * weight_mult) as u32;
+                        total_weight += (weight * weight_mult) as u32;
                     }
                     if let Some(ref kind) = sym.entrypoint_kind {
                         let known = state.is_some() || change.status == "Deleted";
@@ -177,6 +191,19 @@ impl ImpactProvider for SemanticImpactProvider {
     }
 }
 
+/// The word of a symbol reason and its weight before the path multiplier. The
+/// first internal one of a file weighs as much as `Private code changed`, so
+/// that an internal edit never ranks below a private one.
+fn symbol_class(public: bool, first_internal: &mut bool) -> (&'static str, f64) {
+    if public {
+        ("Public", 30.0)
+    } else if std::mem::take(first_internal) {
+        ("Internal", 30.0)
+    } else {
+        ("Internal", 15.0)
+    }
+}
+
 #[cfg(test)]
 mod public_symbol_verb_tests {
     use super::*;
@@ -205,6 +232,68 @@ mod public_symbol_verb_tests {
         let mut s = public_sym(name);
         s.is_public = false;
         s
+    }
+
+    fn internal_sym(name: &str) -> Symbol {
+        let mut s = public_sym(name);
+        s.metadata.insert(
+            crate::index::symbols::META_NARROWED_VISIBILITY.to_string(),
+            "true".to_string(),
+        );
+        s
+    }
+
+    #[test]
+    fn internal_symbols_weigh_less_after_the_first_of_each_file() {
+        let mut packet = ImpactPacket::default();
+        packet.changes.push(file_with_symbols(
+            "src/lib.rs",
+            "Added",
+            vec![internal_sym("inner"), internal_sym("other")],
+        ));
+        packet.changes.push(file_with_symbols(
+            "src/next.rs",
+            "Added",
+            vec![internal_sym("far")],
+        ));
+        let impact = SemanticImpactProvider
+            .analyze(&packet, &Rules::default(), &Config::default())
+            .unwrap();
+        assert_eq!(
+            impact.reasons,
+            [
+                "Internal symbol added: inner",
+                "Internal symbol added: other",
+                "Internal symbol added: far",
+            ]
+        );
+        assert_eq!(impact.weight, 30 + 15 + 30);
+    }
+
+    #[test]
+    fn prospective_presence_counts_exported_symbols_first() {
+        let mut packet = prospective_packet();
+        packet.changes.push(file_with_symbols(
+            "src/a.rs",
+            "Modified",
+            vec![public_sym("a"), internal_sym("b")],
+        ));
+        packet.changes.push(file_with_symbols(
+            "src/b.rs",
+            "Modified",
+            vec![internal_sym("c"), internal_sym("d"), private_sym("e")],
+        ));
+        let impact = SemanticImpactProvider
+            .analyze(&packet, &Rules::default(), &Config::default())
+            .unwrap();
+        assert_eq!(
+            impact.reasons,
+            [
+                "Public API present (prospective): src/a.rs (1 public symbol(s))",
+                "Internal API present (prospective): src/b.rs (2 internal symbol(s))",
+            ]
+        );
+        assert_eq!(impact.weight, 0);
     }
 
     fn prospective_packet() -> ImpactPacket {

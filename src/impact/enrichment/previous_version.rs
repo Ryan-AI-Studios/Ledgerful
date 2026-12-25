@@ -481,14 +481,19 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
                 .symbol_changes
                 .insert(symbol_id(sym), SymbolChange::Modified);
         }
-        // The previous symbol this one replaces; a public one for a private
-        // one means that callers lost access.
-        let public_at = candidates.iter().position(|(_, old)| old.is_public);
-        let at = public_at.unwrap_or(0);
+        // The previous symbol this one replaces: an exported one first, then an
+        // internal one, so that lost access is not missed.
+        let at = candidates
+            .iter()
+            .position(|(_, old)| old.is_exported())
+            .or_else(|| candidates.iter().position(|(_, old)| old.is_public))
+            .unwrap_or(0);
         if at < candidates.len() {
-            candidates.swap_remove(at);
-            if !sym.is_public && public_at.is_some() {
+            let (_, old) = candidates.swap_remove(at);
+            if old.is_exported() && !sym.is_exported() {
                 result.narrowed.insert(symbol_id(sym));
+            } else if old.is_public && !sym.is_public {
+                result.narrowed_internal.insert(symbol_id(sym));
             }
         }
     }
@@ -553,7 +558,7 @@ mod tests {
     use crate::impact::analysis::semantic::SemanticImpactProvider;
     use crate::impact::enrichment::signature_delta::SignatureDeltaProvider;
     use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
-    use crate::impact::packet::RiskImpact;
+    use crate::impact::packet::{RiskImpact, RiskLevel};
     use crate::policy::rules::Rules;
     use crate::state::storage::StorageManager;
     use std::collections::HashMap;
@@ -874,6 +879,84 @@ mod tests {
         fs::write(dir.path().join("lib.rs"), base.replace("    2", "    20")).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
         assert_eq!(impact.reasons, vec!["Public symbol modified: run"]);
+    }
+
+    #[test]
+    fn visibility_decides_the_word_and_the_weight() {
+        for (from, to, reason, weight) in [
+            ("pub", "pub(crate)", "Public symbol modified: a", 30),
+            ("pub", "", "Public symbol modified: a", 30),
+            ("pub(crate)", "pub", "Public symbol modified: a", 30),
+            ("", "pub", "Public symbol modified: a", 30),
+            ("pub(crate)", "", "Internal symbol modified: a", 30),
+            ("", "pub(crate)", "Internal symbol modified: a", 30),
+            (
+                "pub(crate)",
+                "pub(super)",
+                "Internal symbol modified: a",
+                30,
+            ),
+        ] {
+            let dir = repo_with(&format!("{from} fn a() {{}}\n"));
+            fs::write(dir.path().join("lib.rs"), format!("{to} fn a() {{}}\n")).unwrap();
+            let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
+            assert_eq!(impact.reasons, vec![reason], "{from} -> {to}");
+            assert_eq!(impact.weight, weight, "{from} -> {to}");
+        }
+    }
+
+    /// Weight and level after `lib.rs` changes from `before` to `after`.
+    fn level(before: &str, after: &str) -> (u32, RiskLevel) {
+        let dir = repo_with(before);
+        fs::write(dir.path().join("lib.rs"), after).unwrap();
+        let mut packet = loaded(dir.path(), "lib.rs", "Modified", None);
+        let weight = score(&packet).weight;
+        packet.finalize_risk_level(weight, false);
+        (weight, packet.risk_level)
+    }
+
+    #[test]
+    fn internal_edits_rank_between_private_and_public_ones() {
+        let two = |visibility: &str| {
+            let before = format!(
+                "{visibility} fn a() -> u8 {{\n    1\n}}\n\n{visibility} fn b() -> u8 {{\n    2\n}}\n"
+            );
+            let after = before.replace("    1", "    10").replace("    2", "    20");
+            level(&before, &after)
+        };
+        assert_eq!(two("pub(crate)"), (45, RiskLevel::Medium));
+        assert_eq!(two("pub"), (60, RiskLevel::High));
+
+        // The same edit beside a public symbol, private and internal.
+        let one = |visibility: &str| {
+            let before = format!("pub fn keep() {{}}\n\n{visibility} fn a() -> u8 {{\n    1\n}}\n");
+            level(&before, &before.replace("    1", "    10"))
+        };
+        assert_eq!(one("pub(crate)"), (30, RiskLevel::Medium));
+        assert!(one("pub(crate)").1 >= one("").1);
+    }
+
+    #[test]
+    fn internal_symbols_are_added_and_removed_under_their_own_name() {
+        let before = "pub(super) fn gone() {}\n";
+        assert_eq!(
+            edit("lib.rs", before, "pub(crate) fn fresh() {}\n"),
+            vec![
+                "Internal symbol removed: gone",
+                "Internal symbol added: fresh",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exported_previous_twin_is_compared_first() {
+        let before = "mod a {\n    pub(crate) fn run() -> u8 {\n        1\n    }\n}\nmod b {\n    pub fn run() -> u8 {\n        2\n    }\n}\n";
+        let after = "mod a {}\nmod b {\n    fn run() -> u8 {\n        3\n    }\n}\n";
+        let reasons = edit("lib.rs", before, after);
+        assert!(
+            reasons.contains(&"Public symbol modified: run".to_string()),
+            "{reasons:?}"
+        );
     }
 
     #[test]

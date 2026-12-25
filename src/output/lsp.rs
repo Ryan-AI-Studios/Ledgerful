@@ -71,7 +71,15 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
                         )),
                         code_description: None,
                         source: Some("Ledgerful".to_string()),
-                        message: format!("Public symbol in a changed file: {}", symbol.name),
+                        message: format!(
+                            "{} symbol in a changed file: {}",
+                            if symbol.is_exported() {
+                                "Public"
+                            } else {
+                                "Internal"
+                            },
+                            symbol.name
+                        ),
                         related_information: None,
                         tags: None,
                         data: None,
@@ -149,16 +157,18 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
     diagnostics_map
 }
 
-/// The reasons of `impact::analysis::semantic` for a current public symbol.
+/// The reasons of `impact::analysis::semantic` for a current symbol. A symbol
+/// that is internal now can be named as public: it was public before.
 fn named_by_a_reason(packet: &ImpactPacket, name: &str) -> bool {
     packet.risk_reasons.iter().any(|reason| {
-        [
-            "Public symbol modified: ",
-            "Public symbol added: ",
-            "Public symbol in a changed file: ",
-        ]
-        .iter()
-        .any(|prefix| reason.strip_prefix(prefix) == Some(name))
+        ["Public symbol ", "Internal symbol "]
+            .iter()
+            .filter_map(|class| reason.strip_prefix(class))
+            .any(|rest| {
+                ["modified: ", "added: ", "in a changed file: "]
+                    .iter()
+                    .any(|verb| rest.strip_prefix(verb) == Some(name))
+            })
     })
 }
 
@@ -293,6 +303,39 @@ mod tests {
                     .iter()
                     .any(|d| d.message == "Public symbol in a changed file: edited"),
                 "no note for {verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_internal_symbol_gets_an_internal_note() {
+        let mut sym = public("edited");
+        sym.metadata.insert(
+            crate::index::symbols::META_NARROWED_VISIBILITY.to_string(),
+            "true".to_string(),
+        );
+        let mut packet = ImpactPacket::default();
+        packet.changes.push(ChangedFile {
+            path: PathBuf::from("src/lib.rs"),
+            status: "Added".to_string(),
+            symbols: Some(vec![sym]),
+            ..ChangedFile::default()
+        });
+        let provided = SemanticImpactProvider
+            .analyze(&packet, &Rules::default(), &Config::default())
+            .unwrap()
+            .reasons;
+        assert_eq!(provided, ["Internal symbol added: edited"]);
+        // The second one is a symbol that was public before.
+        for reasons in [provided, vec!["Public symbol modified: edited".to_string()]] {
+            let reason = reasons.join(", ");
+            packet.risk_reasons = reasons;
+            let map = map_impact_to_diagnostics(&packet);
+            assert!(
+                map[&PathBuf::from("src/lib.rs")]
+                    .iter()
+                    .any(|d| d.message == "Internal symbol in a changed file: edited"),
+                "no note for {reason}"
             );
         }
     }

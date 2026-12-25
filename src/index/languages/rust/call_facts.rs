@@ -3,7 +3,7 @@
 //! written only when it is certain.
 
 use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
-use crate::index::symbols::Symbol;
+use crate::index::symbols::{META_NARROWED_VISIBILITY, Symbol};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tree_sitter::Node;
 
@@ -53,7 +53,7 @@ pub(super) fn record(node: Node<'_>, content: &str, metadata: &mut BTreeMap<Stri
 
 /// The index keeps one row per name and kind of a file, such as of two `cfg`
 /// twins. A fact stays only when all of them have it; the ways to load a module
-/// add up.
+/// add up. A plain `pub` item among `cfg` twins makes them all exported.
 pub(super) fn merge(symbols: &mut [Symbol]) {
     let mut rows: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (i, symbol) in symbols.iter().enumerate() {
@@ -71,6 +71,17 @@ pub(super) fn merge(symbols: &mut [Symbol]) {
             {
                 for i in twins {
                     symbols[*i].metadata.remove(key);
+                }
+            }
+        }
+        // Items without `cfg` that share a name are different items.
+        if twins
+            .iter()
+            .any(|i| symbols[*i].metadata.contains_key("cfg") && symbols[*i].is_exported())
+        {
+            for i in twins {
+                if symbols[*i].metadata.contains_key("cfg") {
+                    symbols[*i].metadata.remove(META_NARROWED_VISIBILITY);
                 }
             }
         }
