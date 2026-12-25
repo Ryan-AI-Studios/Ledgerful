@@ -1,4 +1,5 @@
 use crate::impact::packet::ImpactPacket;
+use crate::impact::temporal::TouchedPaths;
 use crate::index::references::ImportExport;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +59,27 @@ pub struct TestMappingData {
     pub mappings: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// Said when a packet holds no temporal pair. A caller that knows the history
+/// was read, and that no pair applies to the change, removes it.
+pub(crate) const TEMPORAL_MISSING_WARNING: &str =
+    "Temporal coupling data is missing or unavailable; falling back to structural-only prediction.";
+
+/// Files that are usually changed together with a changed file, but were not.
+/// A saved packet can hold pairs that are about another file (before 0780).
+fn add_temporal_predictions(predicted: &mut BTreeSet<PredictedFile>, packet: &ImpactPacket) {
+    let touched = TouchedPaths::of(&packet.changes);
+    predicted.extend(
+        packet
+            .temporal_couplings
+            .iter()
+            .filter_map(|pair| touched.untouched_partner(pair))
+            .map(|path| PredictedFile {
+                path: path.to_path_buf(),
+                reason: PredictionReason::Temporal,
+            }),
+    );
+}
+
 pub struct Predictor;
 
 impl Predictor {
@@ -107,25 +129,10 @@ impl Predictor {
         }
 
         if packet.temporal_couplings.is_empty() && !packet.changes.is_empty() {
-            warnings.push("Temporal coupling data is missing or unavailable; falling back to structural-only prediction.".to_string());
+            warnings.push(TEMPORAL_MISSING_WARNING.to_string());
         }
 
-        for coupling in &packet.temporal_couplings {
-            let a_changed = changed_paths.contains(&coupling.file_a);
-            let b_changed = changed_paths.contains(&coupling.file_b);
-
-            if a_changed && !b_changed {
-                predicted.insert(PredictedFile {
-                    path: coupling.file_b.clone(),
-                    reason: PredictionReason::Temporal,
-                });
-            } else if b_changed && !a_changed {
-                predicted.insert(PredictedFile {
-                    path: coupling.file_a.clone(),
-                    reason: PredictionReason::Temporal,
-                });
-            }
-        }
+        add_temporal_predictions(&mut predicted, packet);
 
         let mut files: Vec<_> = predicted.into_iter().collect();
         files.sort();
@@ -220,25 +227,10 @@ impl Predictor {
         }
 
         if packet.temporal_couplings.is_empty() && !packet.changes.is_empty() {
-            warnings.push("Temporal coupling data is missing or unavailable; falling back to structural-only prediction.".to_string());
+            warnings.push(TEMPORAL_MISSING_WARNING.to_string());
         }
 
-        for coupling in &packet.temporal_couplings {
-            let a_changed = changed_paths.contains(&coupling.file_a);
-            let b_changed = changed_paths.contains(&coupling.file_b);
-
-            if a_changed && !b_changed {
-                predicted.insert(PredictedFile {
-                    path: coupling.file_b.clone(),
-                    reason: PredictionReason::Temporal,
-                });
-            } else if b_changed && !a_changed {
-                predicted.insert(PredictedFile {
-                    path: coupling.file_a.clone(),
-                    reason: PredictionReason::Temporal,
-                });
-            }
-        }
+        add_temporal_predictions(&mut predicted, packet);
 
         let mut files: Vec<_> = predicted.into_iter().collect();
         files.sort();

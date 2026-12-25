@@ -258,9 +258,8 @@ impl CouplingProvider {
 
 /// Change-filter both lists, derive tree paths from the filtered audit pairs,
 /// drop code-mode demotions from the file list, then cap each coupling list.
-/// A pair hits when `path_class::normalize_path` of either side equals the
-/// same normalization of `change.path` or `change.old_path`. Pair spellings
-/// stay as stored. `discarded` is not truncated and is not re-filtered after
+/// A pair hits when the change touches its `file_a` (`TouchedPaths`). Pair
+/// spellings stay as stored. `discarded` is not truncated and is not re-filtered after
 /// the cap.
 pub(crate) fn apply_temporal_presentation(
     mut file_couplings: Vec<crate::impact::packet::TemporalCoupling>,
@@ -274,27 +273,11 @@ pub(crate) fn apply_temporal_presentation(
     Vec<crate::impact::packet::TemporalCoupling>,
     Vec<std::path::PathBuf>,
 ) {
-    let mut change_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for change in changes {
-        let key = crate::impact::path_class::normalize_path(&change.path.to_string_lossy());
-        if !key.is_empty() {
-            change_keys.insert(key);
-        }
-        if let Some(old) = &change.old_path {
-            let key = crate::impact::path_class::normalize_path(&old.to_string_lossy());
-            if !key.is_empty() {
-                change_keys.insert(key);
-            }
-        }
-    }
-    let hits_change = |coupling: &crate::impact::packet::TemporalCoupling| {
-        let file_a = crate::impact::path_class::normalize_path(&coupling.file_a.to_string_lossy());
-        let file_b = crate::impact::path_class::normalize_path(&coupling.file_b.to_string_lossy());
-        (!file_a.is_empty() && change_keys.contains(&file_a))
-            || (!file_b.is_empty() && change_keys.contains(&file_b))
-    };
-    file_couplings.retain(&hits_change);
-    audit_couplings.retain(&hits_change);
+    // Before the limit, so that pairs about other files cannot push out those
+    // that apply.
+    let touched = crate::impact::temporal::TouchedPaths::of(changes);
+    file_couplings.retain(|pair| touched.applies(pair));
+    audit_couplings.retain(|pair| touched.applies(pair));
 
     let engine_trees: std::collections::HashSet<String> = engine_tree_paths
         .iter()
@@ -968,6 +951,22 @@ mod tests {
         );
         assert_eq!(files, vec![kept.clone()]);
         assert_eq!(audit, vec![kept]);
+    }
+
+    #[test]
+    fn pairs_about_other_files_are_dropped_before_the_limit() {
+        let mut pairs: Vec<_> = (0..60)
+            .map(|n| temporal_pair(&format!("src/other{n}.rs"), "src/hub.rs", 0.99))
+            .collect();
+        let own = temporal_pair("src/hub.rs", "src/partner.rs", 0.8);
+        pairs.push(own.clone());
+        let hub = ChangedFile {
+            path: PathBuf::from("src/hub.rs"),
+            ..ChangedFile::default()
+        };
+        let (files, audit, _) = present(pairs, &[hub], "code", 50);
+        assert_eq!(files, vec![own.clone()]);
+        assert_eq!(audit, vec![own]);
     }
 
     #[test]

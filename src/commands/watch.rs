@@ -258,8 +258,8 @@ fn check_temporal_coupling_alerts(batch: &WatchBatch, layout: &Layout, repo_root
         let file_a_str = coupling.file_a.to_string_lossy().to_string();
         let file_b_str = coupling.file_b.to_string_lossy().to_string();
 
-        // Only alert if at least one of the coupled files was changed in this batch
-        if !changed_paths.contains(&file_a_str) && !changed_paths.contains(&file_b_str) {
+        // The score is about the commits of `file_a` (0780).
+        if !changed_paths.contains(&file_a_str) {
             continue;
         }
 
@@ -281,7 +281,7 @@ fn check_temporal_coupling_alerts(batch: &WatchBatch, layout: &Layout, repo_root
         let risk_level = if score > 0.95 { "High" } else { "Medium" };
 
         let suggested_remediation = format!(
-            "High temporal coupling ({:.0}%) between {} and {}. Consider testing both files together and reviewing shared dependencies.",
+            "High temporal coupling ({:.0}%): {} is usually changed together with {}. Consider testing both files together and reviewing shared dependencies.",
             score * 100.0,
             file_a_str,
             file_b_str,
