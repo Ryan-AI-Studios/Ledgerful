@@ -1,4 +1,5 @@
 use crate::impact::packet::{ImpactPacket, RiskLevel};
+use crate::index::symbols::Symbol;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, Position, Range};
@@ -62,7 +63,12 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
         if let Some(symbols) = &file.symbols {
             for symbol in symbols {
                 // If it's a public symbol modification, that's interesting
-                if symbol.is_public && (!judged || named_by_a_reason(packet, &symbol.name)) {
+                let class = if judged {
+                    class_in_reasons(packet, symbol)
+                } else {
+                    Some(visibility_class(symbol))
+                };
+                if let Some(class) = class.filter(|_| symbol.is_public) {
                     diagnostics.push(Diagnostic {
                         range: Range::new(Position::new(0, 0), Position::new(0, 0)),
                         severity: Some(DiagnosticSeverity::INFORMATION),
@@ -71,15 +77,7 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
                         )),
                         code_description: None,
                         source: Some("Ledgerful".to_string()),
-                        message: format!(
-                            "{} symbol in a changed file: {}",
-                            if symbol.is_exported() {
-                                "Public"
-                            } else {
-                                "Internal"
-                            },
-                            symbol.name
-                        ),
+                        message: format!("{class} symbol in a changed file: {}", symbol.name),
                         related_information: None,
                         tags: None,
                         data: None,
@@ -157,19 +155,33 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
     diagnostics_map
 }
 
-/// The reasons of `impact::analysis::semantic` for a current symbol. A symbol
-/// that is internal now can be named as public: it was public before.
-fn named_by_a_reason(packet: &ImpactPacket, name: &str) -> bool {
-    packet.risk_reasons.iter().any(|reason| {
-        ["Public symbol ", "Internal symbol "]
+/// `Public` or `Internal`, as a reason of `impact::analysis::semantic` calls a
+/// current symbol of this name. An item that is internal now can be told as
+/// public, because it was so before. Two items can share a name, so the word that
+/// fits the symbol itself goes first.
+fn class_in_reasons(packet: &ImpactPacket, symbol: &Symbol) -> Option<&'static str> {
+    let own = visibility_class(symbol);
+    let other = if own == "Public" {
+        "Internal"
+    } else {
+        "Public"
+    };
+    [own, other].into_iter().find(|class| {
+        ["modified", "added", "in a changed file"]
             .iter()
-            .filter_map(|class| reason.strip_prefix(class))
-            .any(|rest| {
-                ["modified: ", "added: ", "in a changed file: "]
-                    .iter()
-                    .any(|verb| rest.strip_prefix(verb) == Some(name))
+            .any(|verb| {
+                let reason = format!("{class} symbol {verb}: {}", symbol.name);
+                packet.risk_reasons.contains(&reason)
             })
     })
+}
+
+fn visibility_class(symbol: &Symbol) -> &'static str {
+    if symbol.is_exported() {
+        "Public"
+    } else {
+        "Internal"
+    }
 }
 
 #[cfg(test)]
@@ -182,7 +194,7 @@ mod tests {
         ChangedFile, FileAnalysisStatus, FileBasis, PreviousContent, RiskLevel, SymbolChange,
         SymbolComparison, TemporalCoupling, symbol_id,
     };
-    use crate::index::symbols::{Symbol, SymbolKind};
+    use crate::index::symbols::SymbolKind;
     use crate::policy::rules::Rules;
     use std::collections::BTreeMap;
 
@@ -308,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn an_internal_symbol_gets_an_internal_note() {
+    fn the_note_uses_the_word_of_the_reason() {
         let mut sym = public("edited");
         sym.metadata.insert(
             crate::index::symbols::META_NARROWED_VISIBILITY.to_string(),
@@ -326,16 +338,21 @@ mod tests {
             .unwrap()
             .reasons;
         assert_eq!(provided, ["Internal symbol added: edited"]);
-        // The second one is a symbol that was public before.
-        for reasons in [provided, vec!["Public symbol modified: edited".to_string()]] {
+        // The second one was public before; the last two are different items.
+        let both = ["Public", "Internal"].map(|class| format!("{class} symbol modified: edited"));
+        for (reasons, class) in [
+            (provided, "Internal"),
+            (vec![both[0].clone()], "Public"),
+            (both.to_vec(), "Internal"),
+        ] {
             let reason = reasons.join(", ");
             packet.risk_reasons = reasons;
             let map = map_impact_to_diagnostics(&packet);
             assert!(
                 map[&PathBuf::from("src/lib.rs")]
                     .iter()
-                    .any(|d| d.message == "Internal symbol in a changed file: edited"),
-                "no note for {reason}"
+                    .any(|d| d.message == format!("{class} symbol in a changed file: edited")),
+                "no {class} note for {reason}"
             );
         }
     }

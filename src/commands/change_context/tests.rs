@@ -2438,7 +2438,7 @@ fn risk_reasons_that_do_not_fit_name_the_edit_first() {
     assert_eq!(selected.omitted, Some(4));
 }
 
-/// Sorted by name alone, two internal kinds would take the places of the public
+/// Sorted by name alone, the internal kinds would take the places of the public
 /// ones.
 #[test]
 fn internal_symbols_do_not_push_public_ones_out() {
@@ -2447,6 +2447,7 @@ fn internal_symbols_do_not_push_public_ones_out() {
         "Data model changed",
         "Internal symbol added",
         "Internal symbol modified",
+        "Internal symbol removed",
         "Private code changed",
         "Public symbol added",
         "Public symbol modified",
@@ -2464,7 +2465,7 @@ fn internal_symbols_do_not_push_public_ones_out() {
             "Public symbol modified: 01",
         ]
     );
-    assert_eq!(selected.omitted, Some(2));
+    assert_eq!(selected.omitted, Some(3));
 }
 
 #[test]
@@ -2615,8 +2616,8 @@ fn risk_reason_kinds_have_their_rank() {
             2,
         ),
         ("Public API route change: GET /a", 2),
-        ("Internal symbol removed: a", 1),
-        ("Internal symbol deleted: a", 1),
+        ("Internal symbol removed: a", 3),
+        ("Internal symbol deleted: a", 3),
         ("Internal symbol added: a", 3),
         ("Internal symbol modified: a", 3),
         ("Internal symbol in a changed file: a", 3),

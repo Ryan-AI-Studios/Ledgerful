@@ -468,6 +468,10 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         }
     }
 
+    // One name can stand for several items, such as of two inline modules. Those
+    // of the same visibility are paired first, so that a removed public one is
+    // not taken for an internal one that is still there.
+    let mut narrower_or_wider = Vec::new();
     for (sym, key, mine) in edited {
         if !is_surface(sym) {
             result.private_changed = true;
@@ -481,8 +485,22 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
                 .symbol_changes
                 .insert(symbol_id(sym), SymbolChange::Modified);
         }
-        // The previous symbol this one replaces: an exported one first, then an
-        // internal one, so that lost access is not missed.
+        let same = candidates.iter().position(|(_, old)| {
+            (old.is_public, old.is_exported()) == (sym.is_public, sym.is_exported())
+        });
+        match same {
+            Some(at) => {
+                candidates.swap_remove(at);
+            }
+            None => narrower_or_wider.push((sym, key)),
+        }
+    }
+    // Of the rest an exported one goes first, then an internal one, so that lost
+    // access is not missed.
+    for (sym, key) in narrower_or_wider {
+        let Some(candidates) = unused.get_mut(&key) else {
+            continue;
+        };
         let at = candidates
             .iter()
             .position(|(_, old)| old.is_exported())
@@ -948,14 +966,70 @@ mod tests {
         );
     }
 
+    /// Two items `run`, in the modules `a` and `b`; an empty text is no item.
+    fn two_modules(a: &str, b: &str) -> String {
+        format!("mod a {{\n{a}\n}}\nmod b {{\n{b}\n}}\n")
+    }
+
     #[test]
-    fn an_exported_previous_twin_is_compared_first() {
-        let before = "mod a {\n    pub(crate) fn run() -> u8 {\n        1\n    }\n}\nmod b {\n    pub fn run() -> u8 {\n        2\n    }\n}\n";
-        let after = "mod a {}\nmod b {\n    fn run() -> u8 {\n        3\n    }\n}\n";
-        let reasons = edit("lib.rs", before, after);
-        assert!(
-            reasons.contains(&"Public symbol modified: run".to_string()),
-            "{reasons:?}"
+    fn items_of_one_name_are_paired_by_visibility() {
+        let krate = |n: u8| format!("    pub(crate) fn run() -> u8 {{\n        {n}\n    }}");
+        let open = |n: u8| format!("    pub fn run() -> u8 {{\n        {n}\n    }}");
+        let own = |n: u8| format!("    fn run() -> u8 {{\n        {n}\n    }}");
+        let before = two_modules(&krate(1), &open(2));
+        for (after, mut expected) in [
+            // The public one is removed and the internal one edited.
+            (
+                two_modules(&krate(11), ""),
+                vec![
+                    "Public symbol removed: run",
+                    "Internal symbol modified: run",
+                ],
+            ),
+            // Both bodies are edited.
+            (
+                two_modules(&krate(11), &open(22)),
+                vec![
+                    "Internal symbol modified: run",
+                    "Public symbol modified: run",
+                ],
+            ),
+            // The public one becomes internal as well.
+            (
+                two_modules(&krate(11), &krate(22)),
+                vec![
+                    "Internal symbol modified: run",
+                    "Public symbol modified: run",
+                ],
+            ),
+            // The internal one is removed, the public one is private now.
+            (
+                two_modules("", &own(3)),
+                vec![
+                    "Internal symbol removed: run",
+                    "Public symbol modified: run",
+                ],
+            ),
+        ] {
+            let mut reasons = edit("lib.rs", &before, &after);
+            reasons.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(reasons, expected, "{after}");
+        }
+    }
+
+    #[test]
+    fn an_edited_cfg_twin_does_not_change_the_other() {
+        let before =
+            "#[cfg(unix)]\npub(crate) struct S(u8);\n#[cfg(windows)]\npub(crate) struct S(u16);\n";
+        let after = before.replace("pub(crate) struct S(u16)", "pub struct S(u16)");
+        assert_eq!(
+            edit("lib.rs", before, &after),
+            vec!["Public symbol modified: S"]
+        );
+        assert_eq!(
+            edit("lib.rs", &after, before),
+            vec!["Public symbol modified: S"]
         );
     }
 

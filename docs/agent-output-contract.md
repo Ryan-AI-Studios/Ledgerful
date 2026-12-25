@@ -2228,9 +2228,10 @@ Signature deltas and runtime usage deltas compare with the same version.
   reason of a file has the weight of a public one, as `Private code changed`
   has, and each further one half of it. What stops being `pub` is still
   `Public symbol modified`, also when it is now `pub(crate)`; what goes from
-  `pub(crate)` or the like to private is `Internal symbol modified`. A plain
-  `pub` item among `cfg` twins makes them public. Only the item's own modifier
-  is read, not whether the crate exports it.
+  `pub(crate)` or the like to private is `Internal symbol modified`. Only the
+  item's own modifier is read, not whether the crate exports it. Items of one
+  name in a file are matched with those of the same visibility first; which of
+  two such items a reason means is not said.
 - A deleted file gives the same reason for each public function and method it
   had, unless another changed file gained it.
 - A call that still names a removed function, private ones too, or that names
@@ -2242,8 +2243,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   carries that mark. Change runs read symbols from the source, which sets none.
 - When the previous version cannot be read or parsed, the reason is
   `Public symbol in a changed file: {name}` (`Internal symbol ...` for an internal
-  one), with the usual weight. A file with no
-  public symbol then gets no reason from this comparison.
+  one), with the usual weight. A file with
+  neither a public nor an internal symbol then gets no reason from this comparison.
 - `agentSummary.topSymbols` lists changed symbols only: a symbol that holds
   another changed symbol comes last, then public before private, then by path
   and position, then removed names. It lists other names only when nothing is
@@ -2271,8 +2272,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   file names no removed symbols here.
 - The editor note `Public symbol in a changed file` is given for the public
   symbols that a risk reason names. A saved report without risk reasons keeps
-  the note for every public symbol. For an internal Rust symbol it reads
-  `Internal symbol in a changed file`.
+  the note for every public symbol. For a Rust symbol that the reason calls
+  internal it reads `Internal symbol in a changed file`.
 
 `schemaVersion` is unchanged; only values differ.
 

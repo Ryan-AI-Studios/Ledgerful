@@ -719,28 +719,31 @@ mod tests {
         );
     }
 
+    /// Twins of one name are different items, also when they have a `cfg`.
     #[test]
-    fn a_plain_pub_cfg_twin_wins() {
-        let exported = |content: &str| {
-            visibility(content)
-                .into_iter()
-                .map(|(_, _, exported)| exported)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            exported("#[cfg(unix)]\npub fn f() {}\n#[cfg(windows)]\npub(crate) fn f() {}"),
-            [true, true]
-        );
-        assert_eq!(
-            exported("#[cfg(unix)]\nfn f() {}\n#[cfg(windows)]\npub(crate) fn f() {}"),
-            [false, false]
-        );
-        // Without `cfg` they are two items, such as of two inline modules.
+    fn every_item_keeps_its_own_visibility() {
+        for (content, first, second) in [
+            (
+                "#[cfg(unix)]\npub fn f() {}\n#[cfg(windows)]\npub(crate) fn f() {}",
+                true,
+                false,
+            ),
+            (
+                "#[cfg(test)]\npub fn f() {}\n#[cfg(not(test))]\npub(crate) fn f() {}",
+                true,
+                false,
+            ),
+        ] {
+            let found: Vec<bool> = visibility(content).into_iter().map(|v| v.2).collect();
+            assert_eq!(found, [first, second], "{content}");
+        }
         let found = visibility("mod a { pub fn f() {} }\nmod b { pub(crate) fn f() {} }");
-        assert!(found.contains(&("f".to_string(), true, false)), "{found:?}");
-        // An `impl` block is a row of the same name and kind.
-        let found = visibility("pub(crate) type T = u8;\nimpl T {}");
-        assert!(found.contains(&("T".to_string(), true, false)), "{found:?}");
+        for exported in [true, false] {
+            assert!(
+                found.contains(&("f".to_string(), true, exported)),
+                "{found:?}"
+            );
+        }
     }
 
     #[test]

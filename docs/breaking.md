@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### `pub(crate)` items are no longer called public (0778)
 
-A Rust item with `pub(crate)`, `pub(super)`, `pub(self)` or `pub(in ..)` now reads `Internal symbol ...` (or `Internal API present (prospective)`) instead of `Public symbol ...`, in risk reasons and editor notes. The first such reason of a file weighs as much as a public one and each further one half, so `riskLevel` can be lower than before. An item that stops being `pub` is still a change of a public symbol. A library caller that builds `SymbolComparison` by literal must add `narrowed_internal`. No `schemaVersion` change.
+A Rust item with `pub(crate)`, `pub(super)`, `pub(self)` or `pub(in ..)` now reads `Internal symbol ...` (for `--paths`, `Internal API present (prospective)` when the file has no plain `pub` item) instead of `Public symbol ...`, in risk reasons and editor notes. The first such reason of a file weighs as much as a public one and each further one half, so `riskLevel` can be lower than before. An item that stops being `pub` is still a change of a public symbol. A library caller that builds `SymbolComparison` by literal must add `narrowed_internal`. No `schemaVersion` change.
 
 ### A provider list asks only the services it names (0773)
 
