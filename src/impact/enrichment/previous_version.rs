@@ -1147,6 +1147,10 @@ mod tests {
     #[test]
     fn cfg_twins_are_paired_by_their_condition() {
         let gone = ["Public symbol modified: run", "Public symbol removed: run"];
+        let sorted = |mut reasons: Vec<String>| {
+            reasons.sort_unstable();
+            reasons
+        };
         let item = |cfg: &str, code: &str| format!("#[cfg({cfg})]\n{code}\n");
         let before = [
             item("unix", "pub fn run() -> u8 { 1 }"),
@@ -1155,7 +1159,7 @@ mod tests {
         .concat();
         for body in [2, 22] {
             let after = item("windows", &format!("pub fn run() -> u8 {{ {body} }}"));
-            assert_eq!(edit("lib.rs", &before, &after), gone, "{after}");
+            assert_eq!(sorted(edit("lib.rs", &before, &after)), gone, "{after}");
         }
         // The twins are modules.
         let twin = |cfg: &str, code: &str| item(cfg, &format!("mod imp {{\n{code}\n}}"));
@@ -1166,7 +1170,7 @@ mod tests {
         .concat();
         for body in [2, 22] {
             let after = twin("windows", &format!("    pub fn run() -> u8 {{ {body} }}"));
-            assert_eq!(edit("lib.rs", &before, &after), gone, "{after}");
+            assert_eq!(sorted(edit("lib.rs", &before, &after)), gone, "{after}");
         }
     }
 
