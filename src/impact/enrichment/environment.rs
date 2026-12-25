@@ -4,14 +4,22 @@ use crate::index::env_schema::{EnvSchemaExtractor, EnvVarDep};
 use crate::util::fs::read_to_string_with_encoding;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use tracing::debug;
 
 pub struct EnvironmentProvider;
 
+fn compared(line: &str, python: bool) -> &str {
+    if python { line.trim_end() } else { line.trim() }
+}
+
 /// Whether every line that names `var` stands in the previous version as well,
-/// indentation aside and as often. Otherwise the edit touches one of them: a
-/// comment that became code, a write that became a read, a lost default.
-fn leaves_alone(previous: &str, current: &str, var: &str) -> bool {
+/// and as often. Otherwise the edit touches one of them: a comment that became
+/// code, a write that became a read, a lost default. Indentation counts only in
+/// Python, where it can take a read out of its `if`. No line at all proves
+/// nothing: the extractor cuts some names, `NodeEnv` to `N`.
+fn leaves_alone(path: &Path, previous: &str, current: &str, var: &str) -> bool {
+    let python = path.extension().is_some_and(|e| e == "py");
     let in_word = |c: char| c.is_alphanumeric() || c == '_';
     let names_it = |line: &&str| {
         line.match_indices(var).any(|(at, _)| {
@@ -20,13 +28,15 @@ fn leaves_alone(previous: &str, current: &str, var: &str) -> bool {
     };
     let mut before: HashMap<&str, usize> = HashMap::new();
     for line in previous.lines().filter(names_it) {
-        *before.entry(line.trim()).or_default() += 1;
+        *before.entry(compared(line, python)).or_default() += 1;
     }
-    current.lines().filter(names_it).all(|line| {
-        before
-            .get_mut(line.trim())
-            .is_some_and(|left| left.checked_sub(1).map(|n| *left = n).is_some())
-    })
+    let mut now = current.lines().filter(names_it).peekable();
+    now.peek().is_some()
+        && now.all(|line| {
+            before
+                .get_mut(compared(line, python))
+                .is_some_and(|left| left.checked_sub(1).map(|n| *left = n).is_some())
+        })
 }
 
 impl EnrichmentProvider for EnvironmentProvider {
@@ -120,7 +130,9 @@ impl EnrichmentProvider for EnvironmentProvider {
                         .as_ref()
                         .map(|names| names.contains(&var_name));
                     let untouched = match (previous_text, &current) {
-                        (Some(before), Ok(now)) => leaves_alone(before, now, &var_name),
+                        (Some(before), Ok(now)) => {
+                            leaves_alone(&change.path, before, now, &var_name)
+                        }
                         _ => false,
                     };
                     let dep = EnvVarDep {
@@ -567,10 +579,26 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                leaves_alone(&previous, &current, "VAR"),
+                leaves_alone(Path::new("a.rs"), &previous, &current, "VAR"),
                 expected,
                 "{previous} -> {current}"
             );
         }
+
+        // Out of its `if`: a different program in Python only.
+        let (inside, outside) = (
+            "if x:\n    get(\"VAR\")  \n",
+            "if x:\n    pass\nget(\"VAR\")\n",
+        );
+        for (path, expected) in [("a.py", false), ("a.ts", true)] {
+            assert_eq!(
+                leaves_alone(Path::new(path), inside, outside, "VAR"),
+                expected
+            );
+            assert!(leaves_alone(Path::new(path), inside, inside, "VAR"));
+        }
+        assert!(!leaves_alone(Path::new("a.rs"), "A\nB", "A\nB", "A\nB"));
+        let (old, new) = ("process.env.NodeEnv", "process.env.NextUrl");
+        assert!(!leaves_alone(Path::new("a.ts"), old, new, "N"));
     }
 }
