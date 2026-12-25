@@ -40,7 +40,7 @@ A call of an imported function (`use crate::a::load; load()`, relative TypeScrip
 
 ### Only functions count as untested (0755)
 
-`testGaps` of `scan --impact` and `testCoverage` of `change-context` and `impact` hold only symbols that the test mapping can link (functions, and methods of Rust `impl` blocks). Types, constants, modules and other kinds are gone from it, so the list is shorter and its counts are lower for the same change. `scan --pr` counts files and does not change.
+`testGaps` of `impact` and `scan --impact`, and `testCoverage` of `change-context`, hold only symbols that the test mapping can link (functions, and methods of Rust `impl` blocks). Types, constants, modules and other kinds are gone from it, so the list is shorter and its counts are lower for the same change. `scan --pr` counts files and does not change.
 
 ### Symbol and test ids of the code graph changed (0759)
 
