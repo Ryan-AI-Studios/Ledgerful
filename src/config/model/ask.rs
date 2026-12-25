@@ -65,6 +65,8 @@ pub enum Provider {
     OllamaCloud,
     Gemini,
     Local,
+    /// `openrouter` is the documented name; `open_router` is the older one.
+    #[serde(alias = "openrouter")]
     OpenRouter,
 }
 
@@ -76,7 +78,7 @@ impl Provider {
             "ollama_cloud" => Ok(Self::OllamaCloud),
             "gemini" => Ok(Self::Gemini),
             "local" => Ok(Self::Local),
-            "openrouter" => Ok(Self::OpenRouter),
+            "openrouter" | "open_router" => Ok(Self::OpenRouter),
             _ => Err(format!(
                 "Invalid provider '{}' in {}. Valid values: ollama_cloud, gemini, local, openrouter",
                 s, source
@@ -91,5 +93,28 @@ impl Provider {
             Self::Local => "Local",
             Self::OpenRouter => "OpenRouter",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Provider, ProviderEntry};
+
+    /// 0776: the settings file and the environment take the same names.
+    #[test]
+    fn a_service_has_the_same_names_in_the_file_and_in_the_environment() {
+        for (name, provider) in [
+            ("openrouter", Provider::OpenRouter),
+            ("open_router", Provider::OpenRouter),
+            ("ollama_cloud", Provider::OllamaCloud),
+            ("gemini", Provider::Gemini),
+            ("local", Provider::Local),
+        ] {
+            let entry: ProviderEntry =
+                toml::from_str(&format!("backend = \"{name}\"")).expect("the name is accepted");
+            assert_eq!(entry.backend, provider);
+            assert_eq!(Provider::from_str_fail_fast(name, "test"), Ok(provider));
+        }
+        assert!(toml::from_str::<ProviderEntry>("backend = \"other\"").is_err());
     }
 }
