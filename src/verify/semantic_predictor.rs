@@ -43,7 +43,7 @@ pub fn build_diff_text(packet: &ImpactPacket) -> String {
     for file in &packet.changes {
         items.push(file.path.to_string_lossy().to_string());
         if let Some(ref symbols) = file.symbols {
-            for sym in symbols {
+            for sym in symbols.iter().filter(|s| s.is_indexed()) {
                 items.push(sym.name.clone());
             }
         }

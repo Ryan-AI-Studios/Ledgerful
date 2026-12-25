@@ -335,7 +335,7 @@ fn collect_change_seeds(
             continue;
         };
 
-        for symbol in symbols {
+        for symbol in symbols.iter().filter(|s| s.is_indexed()) {
             seeds.names.insert(symbol.name.clone());
             seeds
                 .name_files
@@ -949,10 +949,11 @@ impl EditedSymbols {
         let mut edited = BTreeSet::new();
         for change in primary_changes(&impact.changes) {
             let now = change.symbols.iter().flatten().filter(|symbol| {
-                matches!(
-                    impact.symbol_change(change, symbol),
-                    Some(SymbolChange::Modified | SymbolChange::Added)
-                )
+                symbol.is_indexed()
+                    && matches!(
+                        impact.symbol_change(change, symbol),
+                        Some(SymbolChange::Modified | SymbolChange::Added)
+                    )
             });
             let gone = impact
                 .symbol_comparison(change)

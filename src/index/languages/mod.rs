@@ -36,6 +36,20 @@ pub fn parse_symbols(path: &Path, content: &str) -> Result<Option<Vec<Symbol>>> 
     }
 }
 
+/// `symbols` of `content` with one symbol for each name of a Rust `pub use`
+/// instead of one for the declaration. Both sides of a comparison need it; the
+/// index keeps the declaration.
+pub(crate) fn split_reexports(path: &Path, content: &str, symbols: Vec<Symbol>) -> Vec<Symbol> {
+    // Some declarations, such as `pub use super::*`, have no symbol yet.
+    if path.extension().is_none_or(|e| e != "rs") || !content.contains("use") {
+        return symbols;
+    }
+    match syntax_facts(path, content) {
+        Some(facts) => rust::reexports::split(symbols, &facts.reexports),
+        None => symbols,
+    }
+}
+
 /// Whether `node` is an item or a statement and nothing more. An attribute in
 /// front of a field or an argument belongs to more than the node after it.
 fn is_whole_rust_item(node: tree_sitter::Node, content: &str) -> bool {
@@ -71,6 +85,8 @@ pub(crate) struct SyntaxFacts {
     /// Byte ranges of the Rust items and statements with an exact `#[cfg(test)]`
     /// of their own, from their first attribute on.
     pub tests: Vec<std::ops::Range<usize>>,
+    /// The Rust `pub use` declarations with their names.
+    pub reexports: Vec<rust::reexports::Reexport>,
 }
 
 /// `None` for a language that is not supported or cannot be parsed at all.
@@ -95,6 +111,7 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
         strings: Vec::new(),
         fronts: std::collections::HashMap::new(),
         tests: Vec::new(),
+        reexports: Vec::new(),
     };
     let mut stack = vec![(tree.root_node(), tree.root_node().start_byte())];
     while let Some((node, front)) = stack.pop() {
@@ -133,6 +150,10 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
             let mut child_front = attributes.take().unwrap_or(start);
             if std::mem::take(&mut only_tests) && is_whole_rust_item(child, content) {
                 facts.tests.push(child_front..end);
+            }
+            if kind == "use_declaration" {
+                let read = rust::reexports::Reexport::read(child, child_front, content);
+                facts.reexports.extend(read);
             }
             if leading && wraps_declaration(node.kind()) {
                 child_front = child_front.min(front);

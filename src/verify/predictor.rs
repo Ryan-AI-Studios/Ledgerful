@@ -275,7 +275,9 @@ impl OutcomePredictor {
             .changes
             .iter()
             .filter_map(|f| f.symbols.as_ref())
-            .flat_map(|symbols| symbols.iter().map(|s| s.name.as_str()))
+            .flatten()
+            .filter(|s| s.is_indexed())
+            .map(|s| s.name.as_str())
             .collect();
         if names.is_empty() {
             return Default::default();
@@ -322,7 +324,7 @@ impl OutcomePredictor {
 
         // Nothing in the index can call a symbol of a new file yet.
         let known_before = primary_changes(&packet.changes).iter().any(|file| {
-            file.status != "Added" && file.symbols.as_ref().is_some_and(|s| !s.is_empty())
+            file.status != "Added" && file.symbols.iter().flatten().any(|s| s.is_indexed())
         });
         if seeds.is_empty() && known_before {
             let warning =
