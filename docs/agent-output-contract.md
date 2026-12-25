@@ -2237,9 +2237,10 @@ Signature deltas and runtime usage deltas compare with the same version.
 - Each name of a Rust `pub use` declaration is a symbol of its own here and is
   compared as if it stood alone, with its path, alias, visibility and
   attributes. The order and layout of a list do not count. `pub use a::*` is
-  called `a::*`. The index has one symbol for the whole declaration, so callers,
-  flows and tests are looked up only for the name that it holds; the others have
-  `notIndexed` in `metadata`.
+  called `a::*`; `pub use self::*`, `super::*` and `crate::*` alone have no
+  symbol and count as code outside known symbols. The index has one symbol for
+  the whole declaration, so callers, flows and tests are looked up only for the
+  name that it holds; the others have `notIndexed` in `metadata`.
 - A deleted file gives `Public symbol removed: {name}`, or `Internal symbol
   removed: {name}`, for each such function and method it had, unless another
   changed file gained it.

@@ -367,7 +367,12 @@ impl<'a> Version<'a> {
     /// The sorted lines that no symbol span holds, so that moved code compares
     /// as equal.
     fn outside(&self) -> Vec<String> {
-        let declarations = self.reexports.iter().map(|r| &r.whole);
+        // `pub use super::*` has no symbol, so it has to stay in here.
+        let held = |whole: &&Range<usize>| {
+            let mut spans = self.spans.iter().flatten();
+            spans.any(|span| whole.contains(&span.start))
+        };
+        let declarations = self.reexports.iter().map(|r| &r.whole).filter(held);
         let spans = self.spans.iter().flatten().chain(declarations).collect();
         let mut lines = self.lines_around(spans, false);
         lines.sort_unstable();
@@ -1507,13 +1512,94 @@ mod tests {
         }
     }
 
+    type Told = Vec<(String, &'static str)>;
+
+    /// The names that a change of `lib.rs` tells, and whether the code outside the
+    /// symbols is the same.
+    fn told_changes(before: &str, after: &str) -> (Told, bool) {
+        let path = Path::new("lib.rs");
+        let read = |text: &str| {
+            let symbols = languages::parse_symbols(path, text).unwrap().unwrap();
+            let facts = languages::syntax_facts(path, text).unwrap();
+            assert!(!facts.has_errors, "{text}");
+            (languages::split_reexports(path, text, symbols), facts)
+        };
+        let ((old, old_facts), (new, new_facts)) = (read(before), read(after));
+        let old = Version::new(before, &old, &old_facts, false);
+        let new = Version::new(after, &new, &new_facts, false);
+        let result = compare_symbols(&old, &new, false);
+        let mut told: Told = Vec::new();
+        for sym in new.symbols {
+            match result.symbol_changes.get(&symbol_id(sym)) {
+                Some(SymbolChange::Unchanged) => {}
+                Some(SymbolChange::Added) => told.push((sym.name.clone(), "added")),
+                _ => told.push((sym.name.clone(), "modified")),
+            }
+        }
+        told.extend(result.missing.iter().map(|s| (s.name.clone(), "removed")));
+        told.sort();
+        (told, old.outside() == new.outside())
+    }
+
+    /// From one re-export to any other, or to none, something is always told.
+    #[test]
+    fn no_change_of_a_reexport_is_silent() {
+        // The texts of one line mean the same.
+        let meanings: &[&[&str]] = &[
+            &[""],
+            &["use a::b;"],
+            &["pub use self::*;"],
+            &["pub use crate::*;"],
+            &["pub use super::*;"],
+            &["pub use super::super::*;"],
+            &["pub use super::{*, b};", "pub use super::{b, *};"],
+            &["pub(crate) use super::*;"],
+            &["#[cfg(unix)]\npub use super::*;"],
+            &["pub use a;", "pub use {a};"],
+            &["pub use ::a;", "pub use ::{a};"],
+            &["pub use a as b;"],
+            &["pub use a::{};"],
+            &["pub use a::{self};"],
+            &["pub use a::*;", "pub use a::{*};"],
+            &["pub use ::a::*;", "pub use ::{a::*};"],
+            &["pub use a::b;", "pub use a::{b};", "pub use {a::{b,},};"],
+            &["pub use ::a::b;", "pub use ::{a::b};", "pub use ::a::{b};"],
+            &["pub use crate::b;", "pub use crate::{b};"],
+            &["pub use super::b;"],
+            &["pub use a::r#b;"],
+            &["pub use a::b as c;"],
+            &["pub use a::b as _;"],
+            &["pub use a::b::{c, d};", "pub use a::{b::{d, c}};"],
+            &["pub(crate) use a::b;", "pub(/* why */ crate) use a::{b};"],
+            &["pub(super) use a::b;"],
+            &["pub(in crate::a) use a::b;"],
+            &[
+                "#[doc(hidden)]\npub use a::b;",
+                "#[doc(/* x */ hidden)]\npub use a::{b};",
+            ],
+            &["#[cfg(unix)]\npub use a::b;"],
+        ];
+        let file = |text: &str| format!("pub fn keep() {{}}\n{text}\npub fn last() {{}}\n");
+        for (i, first) in meanings.iter().enumerate() {
+            for (j, second) in meanings.iter().enumerate() {
+                for (before, after) in first
+                    .iter()
+                    .flat_map(|a| second.iter().map(move |b| (a, b)))
+                {
+                    let (told, same_outside) = told_changes(&file(before), &file(after));
+                    let silent = told.is_empty() && same_outside;
+                    assert_eq!(silent, i == j, "{before}\n->\n{after}\n{told:?}");
+                }
+            }
+        }
+    }
+
     /// Every way to write the same re-exports, crossed with every edit of one of
     /// them. The truth comes from the list of leaves, not from the text.
     #[test]
     fn every_edit_of_reexports_in_every_spelling_tells_the_changed_names() {
         // Attribute, visibility, path and alias.
         type Leaf = (&'static str, &'static str, &'static str, &'static str);
-        type Told = Vec<(String, &'static str)>;
         let name = |leaf: &Leaf| match (leaf.3, leaf.2.rsplit_once("::")) {
             ("", Some((module, "self"))) => module.to_string(),
             ("", Some((_, "*"))) => leaf.2.to_string(),
@@ -1573,31 +1659,6 @@ mod tests {
             }
             text
         };
-        let changes = |before: &str, after: &str| {
-            let path = Path::new("lib.rs");
-            let read = |text: &str| {
-                let symbols = languages::parse_symbols(path, text).unwrap().unwrap();
-                let facts = languages::syntax_facts(path, text).unwrap();
-                assert!(!facts.has_errors, "{text}");
-                (languages::split_reexports(path, text, symbols), facts)
-            };
-            let ((old, old_facts), (new, new_facts)) = (read(before), read(after));
-            let old = Version::new(before, &old, &old_facts, false);
-            let new = Version::new(after, &new, &new_facts, false);
-            let result = compare_symbols(&old, &new, false);
-            let mut told: Told = Vec::new();
-            for sym in new.symbols {
-                match result.symbol_changes.get(&symbol_id(sym)) {
-                    Some(SymbolChange::Unchanged) => {}
-                    Some(SymbolChange::Added) => told.push((sym.name.clone(), "added")),
-                    _ => told.push((sym.name.clone(), "modified")),
-                }
-            }
-            told.extend(result.missing.iter().map(|s| (s.name.clone(), "removed")));
-            told.sort();
-            (told, old.outside() == new.outside())
-        };
-
         let base: [Leaf; 9] = [
             ("", "pub", "a::b", ""),
             ("", "pub", "a::c", "d"),
@@ -1651,7 +1712,7 @@ mod tests {
         for (leaves, expected) in &edits {
             for (from, to) in (0..4).flat_map(|from| (0..4).map(move |to| (from, to))) {
                 let (before, after) = (write(&base, from), write(leaves, to));
-                let (told, same_outside) = changes(&before, &after);
+                let (told, same_outside) = told_changes(&before, &after);
                 let case = format!("before:\n{before}\nafter:\n{after}");
                 assert_eq!(&told, expected, "{case}");
                 assert!(same_outside, "{case}");

@@ -24,20 +24,22 @@ pub(crate) struct ReexportedName {
 }
 
 impl Reexport {
-    /// `None` without a visibility or without a name. `front` is where the first
+    /// `None` without a visibility, without a name and when it is broken. `front` is where the first
     /// attribute of `node` begins.
     pub(crate) fn read(node: Node, front: usize, content: &str) -> Option<Self> {
+        if node.has_error() {
+            return None;
+        }
         let mut cursor = node.walk();
         let visibility = node
             .children(&mut cursor)
             .find(|child| child.kind() == "visibility_modifier")?;
-        let visibility = visibility.utf8_text(content.as_bytes()).ok()?.trim();
         let mut head = String::new();
-        for attribute in attributes(node, content).into_iter().rev() {
-            head.push_str(&attribute.replace('\r', ""));
+        for attribute in attributes(node).into_iter().rev() {
+            head.push_str(&code(attribute, content));
             head.push('\n');
         }
-        head.push_str(visibility);
+        head.push_str(&code(visibility, content));
 
         let mut names = Vec::new();
         let mut open = vec![(node.child_by_field_name("argument")?, String::new())];
@@ -48,7 +50,14 @@ impl Reexport {
             };
             let (path, alias) = match part.kind() {
                 "scoped_use_list" | "use_list" => {
-                    let inner = path_of("path");
+                    let mut inner = path_of("path");
+                    let mut cursor = part.walk();
+                    // `::{a, b}` has no path, but its `::` counts.
+                    if part.child_by_field_name("path").is_none()
+                        && part.children(&mut cursor).any(|child| child.kind() == "::")
+                    {
+                        inner.push_str("::");
+                    }
                     let list = part.child_by_field_name("list").unwrap_or(part);
                     let mut cursor = list.walk();
                     let mut parts: Vec<Node> = list
@@ -89,11 +98,14 @@ pub(crate) fn split(symbols: Vec<Symbol>, reexports: &[Reexport]) -> Vec<Symbol>
     let number = |n: usize| i32::try_from(n).ok();
     let mut found = Vec::with_capacity(symbols.len());
     for symbol in symbols {
-        let declaration = reexports.iter().find(|r| {
-            symbol.metadata.contains_key("reexport")
-                && number(r.declaration.start) == symbol.byte_start
-                && number(r.declaration.end) == symbol.byte_end
-        });
+        let declaration = if symbol.metadata.contains_key("reexport") {
+            reexports.iter().find(|r| {
+                number(r.declaration.start) == symbol.byte_start
+                    && number(r.declaration.end) == symbol.byte_end
+            })
+        } else {
+            None
+        };
         let Some(declaration) = declaration else {
             found.push(symbol);
             continue;
@@ -124,12 +136,12 @@ pub(crate) fn split(symbols: Vec<Symbol>, reexports: &[Reexport]) -> Vec<Symbol>
 }
 
 /// The attributes above `node`, the nearest first.
-fn attributes<'a>(node: Node, content: &'a str) -> Vec<&'a str> {
+fn attributes(node: Node) -> Vec<Node> {
     let mut found = Vec::new();
     let mut previous = node.prev_named_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
-            "attribute_item" => found.extend(sibling.utf8_text(content.as_bytes()).ok()),
+            "attribute_item" => found.push(sibling),
             kind if kind.ends_with("comment") => {}
             _ => break,
         }
@@ -138,7 +150,7 @@ fn attributes<'a>(node: Node, content: &'a str) -> Vec<&'a str> {
     found
 }
 
-/// The text of `node` without blanks and comments.
+/// The text of `node` without comments, and with a blank only between two words.
 fn code(node: Node, content: &str) -> String {
     let mut text = String::new();
     let mut open = vec![node];
@@ -147,7 +159,12 @@ fn code(node: Node, content: &str) -> String {
             continue;
         }
         if part.child_count() == 0 {
-            text.push_str(part.utf8_text(content.as_bytes()).unwrap_or("").trim());
+            let token = part.utf8_text(content.as_bytes()).unwrap_or("");
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            if text.ends_with(word) && token.starts_with(word) {
+                text.push(' ');
+            }
+            text.push_str(&token.replace('\r', ""));
             continue;
         }
         let mut cursor = part.walk();
@@ -162,6 +179,7 @@ fn join(prefix: &str, path: &str) -> String {
     match (prefix, path) {
         ("", _) => path.to_string(),
         (_, "") => prefix.to_string(),
+        _ if prefix.ends_with("::") => format!("{prefix}{path}"),
         _ => format!("{prefix}::{path}"),
     }
 }
@@ -174,6 +192,7 @@ fn name_of(path: &str) -> Option<String> {
     Some(match (last, parts.next()) {
         ("self", Some(module)) => module.to_string(),
         ("*", Some(module)) => format!("{module}::*"),
+        ("*", None) => path.to_string(),
         _ => last.to_string(),
     })
 }
@@ -221,6 +240,25 @@ mod tests {
                     ("g", "#[cfg(unix)]\n#[doc(hidden)]\npub use a::f::g;"),
                 ],
             ),
+            (
+                "pub use ::{a::b, c, d::{e, *}};",
+                vec![
+                    ("b", "pub use ::a::b;"),
+                    ("c", "pub use ::c;"),
+                    ("e", "pub use ::d::e;"),
+                    ("d::*", "pub use ::d::*;"),
+                ],
+            ),
+            ("pub use ::*;", vec![("::*", "pub use ::*;")]),
+            (
+                "#[cfg(/* x */ all(unix, feature = \"a b\"))]\npub(/* y */ in crate::a) use c::d;",
+                vec![(
+                    "d",
+                    "#[cfg(all(unix,feature=\"a b\"))]\npub(in crate::a) use c::d;",
+                )],
+            ),
+            ("pub use a::{b, c d};", vec![]),
+            ("pub use super::*;", vec![("super::*", "pub use super::*;")]),
             ("use a::b;", vec![]),
             ("pub use a::{};", vec![]),
         ] {
