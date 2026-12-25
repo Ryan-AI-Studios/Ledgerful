@@ -936,7 +936,7 @@ fn compute_ranked(
     }
 }
 
-/// The symbols this change edited, and the functions seen to call them.
+/// The symbols this change edited or removed, and the functions seen to call them.
 /// Empty when nothing was compared: every route then ranks the same.
 pub(crate) struct EditedSymbols {
     edited: BTreeSet<(String, String)>,
@@ -948,14 +948,21 @@ impl EditedSymbols {
         let path_of = |path: &str| crate::impact::path_class::normalize_path(path);
         let mut edited = BTreeSet::new();
         for change in primary_changes(&impact.changes) {
-            let path = path_of(&change.path.to_string_lossy());
-            for symbol in change.symbols.iter().flatten() {
-                if matches!(
+            let now = change.symbols.iter().flatten().filter(|symbol| {
+                matches!(
                     impact.symbol_change(change, symbol),
                     Some(SymbolChange::Modified | SymbolChange::Added)
-                ) {
-                    edited.insert((path.clone(), symbol.name.clone()));
-                }
+                )
+            });
+            let gone = impact
+                .symbol_comparison(change)
+                .into_iter()
+                .flat_map(|c| c.removed_callables.iter().chain(&c.moved_callables));
+            let names: Vec<&String> = now.chain(gone).map(|symbol| &symbol.name).collect();
+            // The index can still know a renamed file by its old path.
+            for path in std::iter::once(&change.path).chain(&change.old_path) {
+                let path = path_of(&path.to_string_lossy());
+                edited.extend(names.iter().map(|name| (path.clone(), (*name).clone())));
             }
         }
         let callers = impact
@@ -968,7 +975,7 @@ impl EditedSymbols {
         Self { edited, callers }
     }
 
-    /// 0: the handler was edited; 1: it calls an edited function; 2: the rest.
+    /// 0: the handler was edited or removed; 1: it calls an edited function; 2: the rest.
     pub(crate) fn rank(&self, flow: &AffectedFlowEntry) -> u8 {
         let (Some(file), Some(name)) = (&flow.handler_file, &flow.handler_symbol_name) else {
             return 2;
@@ -1660,16 +1667,31 @@ mod tests {
         assert_eq!(report.flow_count, FLOWS_CAP);
     }
 
-    /// 0776: the cut keeps the route whose handler was edited, then a caller
-    /// of an edited function. All 25 match alike: the file is changed.
+    /// 0776: the cut keeps the routes whose handler was edited or removed, then
+    /// a caller of an edited function. The whole file is changed, so all 25 match.
     #[test]
     fn a_list_cut_at_the_cap_keeps_the_edited_routes() {
+        let paths = capped_paths(None);
+        assert_eq!(paths[..5], ["/p24", "/p22", "/p23", "/p00", "/p01"]);
+    }
+
+    /// The index still knows the renamed file by its old path.
+    #[test]
+    fn a_list_cut_at_the_cap_keeps_the_edited_routes_of_a_renamed_file() {
+        let paths = capped_paths(Some("src/renamed.rs"));
+        assert_eq!(paths[..4], ["/p24", "/p23", "/p00", "/p01"]);
+    }
+
+    /// 25 routes of `src/router.rs`: `h24` edited, `h23` calls it, and `h22`
+    /// removed unless the file is renamed.
+    fn capped_paths(renamed_to: Option<&str>) -> Vec<String> {
         use crate::impact::packet::{FileBasis, PreviousContent, SymbolComparison, symbol_id};
         use std::collections::BTreeMap;
 
         let conn = setup_conn();
         let file = insert_file(&conn, "src/router.rs");
         let mut symbols = Vec::new();
+        let mut removed_callables = Vec::new();
         let mut symbol_changes = BTreeMap::new();
         for i in 0..25 {
             let name = format!("h{i:02}");
@@ -1692,12 +1714,16 @@ mod tests {
                 cyclomatic_complexity: None,
                 line_start: None,
                 line_end: None,
-                qualified_name: None,
+                qualified_name: Some(format!("crate::h{i:02}")),
                 byte_start: None,
                 byte_end: None,
                 entrypoint_kind: None,
                 metadata: BTreeMap::new(),
             };
+            if i == 22 && renamed_to.is_none() {
+                removed_callables.push(symbol);
+                continue;
+            }
             let change = if i == 24 {
                 SymbolChange::Modified
             } else {
@@ -1706,7 +1732,11 @@ mod tests {
             symbol_changes.insert(symbol_id(&symbol), change);
             symbols.push(symbol);
         }
-        let mut changed = change_file_only("src/router.rs");
+        let mut changed = change_file_only(renamed_to.unwrap_or("src/router.rs"));
+        if renamed_to.is_some() {
+            changed.status = "Renamed".to_string();
+            changed.old_path = Some(PathBuf::from("src/router.rs"));
+        }
         changed.symbols = Some(symbols);
         let mut packet = ImpactPacket {
             blast_radius: Some(BlastRadius {
@@ -1735,6 +1765,7 @@ mod tests {
                 previous_symbols: None,
                 comparison: SymbolComparison {
                     symbol_changes,
+                    removed_callables,
                     ..Default::default()
                 },
             },
@@ -1743,14 +1774,13 @@ mod tests {
 
         let opts = AffectedFlowsOpts::default();
         let report = compute_packet_affected_flows(&conn, &packet, &opts).unwrap();
-        let paths: Vec<&str> = report
-            .flows
-            .iter()
-            .map(|flow| flow.path_pattern.as_str())
-            .collect();
-        assert_eq!(paths[..4], ["/p24", "/p23", "/p00", "/p01"]);
-        assert_eq!((paths.len(), report.flow_total), (FLOWS_CAP, 25));
+        assert_eq!((report.flows.len(), report.flow_total), (FLOWS_CAP, 25));
         assert!(report.flow_capped);
+        report
+            .flows
+            .into_iter()
+            .map(|flow| flow.path_pattern)
+            .collect()
     }
 
     /// Unavailable (probe/load fault) must Err for filter consumers — not
