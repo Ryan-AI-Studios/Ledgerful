@@ -3,40 +3,20 @@ use crate::impact::packet::{ImpactPacket, PreviousContent, primary_changes};
 use crate::index::env_schema::{EnvSchemaExtractor, EnvVarDep};
 use crate::util::fs::read_to_string_with_encoding;
 use miette::{IntoDiagnostic, Result};
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
 use tracing::debug;
 
 pub struct EnvironmentProvider;
 
-fn compared(line: &str, python: bool) -> &str {
-    if python { line.trim_end() } else { line.trim() }
-}
-
-/// Whether every line that names `var` stands in the previous version as well,
-/// and as often. Otherwise the edit touches one of them: a comment that became
-/// code, a write that became a read, a lost default. Indentation counts only in
-/// Python, where it can take a read out of its `if`. No line at all proves
-/// nothing: the extractor cuts some names, `NodeEnv` to `N`.
-fn leaves_alone(path: &Path, previous: &str, current: &str, var: &str) -> bool {
-    let python = path.extension().is_some_and(|e| e == "py");
-    let in_word = |c: char| c.is_alphanumeric() || c == '_';
-    let names_it = |line: &&str| {
-        line.match_indices(var).any(|(at, _)| {
-            !line[..at].ends_with(in_word) && !line[at + var.len()..].starts_with(in_word)
-        })
-    };
-    let mut before: HashMap<&str, usize> = HashMap::new();
-    for line in previous.lines().filter(names_it) {
-        *before.entry(compared(line, python)).or_default() += 1;
-    }
-    let mut now = current.lines().filter(names_it).peekable();
-    now.peek().is_some()
-        && now.all(|line| {
-            before
-                .get_mut(compared(line, python))
-                .is_some_and(|left| left.checked_sub(1).map(|n| *left = n).is_some())
-        })
+/// Whether each of these lines stood there before, and as often. Otherwise the
+/// edit adds or touches one: a comment that became code, a write that became a
+/// read, a lost default.
+fn stood_there(before: &[String], now: &[String]) -> bool {
+    let mut left: Vec<&String> = before.iter().collect();
+    now.iter().all(|line| {
+        let found = left.iter().position(|old| *old == line);
+        found.map(|at| left.swap_remove(at)).is_some()
+    })
 }
 
 impl EnrichmentProvider for EnvironmentProvider {
@@ -87,34 +67,33 @@ impl EnrichmentProvider for EnvironmentProvider {
                 })
                 .into_diagnostic()?;
 
-            let current = read_to_string_with_encoding(&context.project_root.join(&change.path));
-            // `None` when the previous version of this file is not known.
             let old_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
-            let previous_names: Option<HashSet<String>> = packet
+            // In Python the indentation can take a read out of its `if`.
+            let python = [old_path, &change.path]
+                .iter()
+                .any(|path| path.extension().is_some_and(|e| e == "py"));
+            let previous = packet
                 .change_basis
                 .files
                 .as_ref()
                 .and_then(|files| files.get(&change.path))
-                .and_then(|basis| match &basis.previous {
-                    PreviousContent::Absent => Some(HashSet::new()),
-                    PreviousContent::Text(content) => Some(
-                        EnvSchemaExtractor::extract_references_from_source(old_path, content)
-                            .into_iter()
-                            .map(|r| r.var_name)
-                            .collect(),
-                    ),
-                    PreviousContent::Unknown => None,
-                });
-
-            let previous_text = packet
-                .change_basis
-                .files
-                .as_ref()
-                .and_then(|files| files.get(&change.path))
-                .and_then(|basis| match &basis.previous {
-                    PreviousContent::Text(content) => Some(content.as_str()),
-                    _ => None,
-                });
+                .map(|basis| &basis.previous);
+            // `None` when the previous version of this file is not known.
+            let lines_before = match previous {
+                Some(PreviousContent::Absent) => Some(BTreeMap::new()),
+                Some(PreviousContent::Text(content)) => Some(EnvSchemaExtractor::reference_lines(
+                    old_path, content, python,
+                )),
+                Some(PreviousContent::Unknown) | None => None,
+            };
+            let lines_now = match &lines_before {
+                Some(before) if !before.is_empty() => {
+                    read_to_string_with_encoding(&context.project_root.join(&change.path))
+                        .map(|now| EnvSchemaExtractor::reference_lines(&change.path, &now, python))
+                        .ok()
+                }
+                _ => None,
+            };
 
             // One entry, and so one reason and one weight, per variable and file.
             let mut seen = HashSet::new();
@@ -126,15 +105,17 @@ impl EnrichmentProvider for EnvironmentProvider {
                 }
 
                 if !declared_names.contains(&var_name) {
-                    let was_there = previous_names
-                        .as_ref()
-                        .map(|names| names.contains(&var_name));
-                    let untouched = match (previous_text, &current) {
-                        (Some(before), Ok(now)) => {
-                            leaves_alone(&change.path, before, now, &var_name)
-                        }
-                        _ => false,
-                    };
+                    let before = lines_before.as_ref().map(|lines| lines.get(&var_name));
+                    let is_new = before.is_some_and(|lines| lines.is_none());
+                    // An index behind the file can hold a reference that is gone.
+                    let untouched =
+                        before
+                            .flatten()
+                            .zip(lines_now.as_ref())
+                            .is_some_and(|(before, now)| {
+                                now.get(&var_name)
+                                    .is_none_or(|now| stood_there(before, now))
+                            });
                     let dep = EnvVarDep {
                         var_name,
                         declared: false,
@@ -144,13 +125,11 @@ impl EnrichmentProvider for EnvironmentProvider {
                             change.path.display()
                         ),
                     };
-                    match was_there {
-                        Some(true) if untouched => {
-                            packet.change_basis.kept_env_vars.insert(dep.clone())
-                        }
-                        Some(false) => packet.change_basis.new_env_vars.insert(dep.clone()),
-                        _ => false,
-                    };
+                    if untouched {
+                        packet.change_basis.kept_env_vars.insert(dep.clone());
+                    } else if is_new {
+                        packet.change_basis.new_env_vars.insert(dep.clone());
+                    }
                     packet.env_var_deps.push(dep);
                 }
             }
@@ -555,50 +534,78 @@ mod tests {
     }
 
     #[test]
-    fn a_line_is_left_alone_only_as_often_as_it_stood_there() {
-        let read = "let a = get(\"VAR\");";
-        for (previous, current, expected) in [
-            (read.to_string(), format!("\n    {read}\nother();"), true),
+    fn a_line_is_left_alone_only_when_it_stood_there_as_often() {
+        let left_alone = |file: &str, before: &str, now: &str, var: &str| {
+            let lines = |text: &str| {
+                let path = std::path::Path::new(file);
+                EnvSchemaExtractor::reference_lines(path, text, file.ends_with(".py"))
+            };
+            let (before, now) = (lines(before), lines(now));
+            let none = Vec::new();
+            stood_there(
+                before.get(var).unwrap_or(&none),
+                now.get(var).unwrap_or(&none),
+            )
+        };
+        let read = r#"let a = std::env::var("VAR");"#;
+        let test_mod = format!("#[cfg(test)]\nmod tests {{\n    {read}\n}}\n");
+        for (before, now, expected) in [
+            (
+                read.to_string(),
+                format!("\r\n    {read}  \r\nother();"),
+                true,
+            ),
             (read.to_string(), format!("{read}\n{read}"), false),
             (format!("{read}\n{read}"), read.to_string(), true),
             (read.to_string(), format!("{read} // now"), false),
+            (format!("// {read}"), read.to_string(), false),
+            // Lines that only mention the name are no references.
             (
-                read.to_string(),
-                format!("{read}\nget(\"VAR_TWO\"); MY_VAR"),
+                format!("{read}\n// VAR one"),
+                format!("{read}\n// VAR two"),
                 true,
             ),
+            // A test module is not read, so its line does not stand for another.
             (
-                read.to_string(),
-                format!("{read}\nget(\"VAR_TWO\", \"VAR\")"),
+                format!("{read}\n{test_mod}"),
+                format!("{read}\n{read}"),
                 false,
             ),
-            (
-                read.to_string(),
-                format!("{read}\nget(\"\u{e9}VAR\")"),
-                true,
-            ),
+            (read.to_string(), format!("{read}\n{test_mod}"), true),
+            (read.to_string(), String::new(), true),
         ] {
             assert_eq!(
-                leaves_alone(Path::new("a.rs"), &previous, &current, "VAR"),
+                left_alone("a.rs", &before, &now, "VAR"),
                 expected,
-                "{previous} -> {current}"
+                "{before} -> {now}"
             );
         }
 
         // Out of its `if`: a different program in Python only.
-        let (inside, outside) = (
-            "if x:\n    get(\"VAR\")  \n",
-            "if x:\n    pass\nget(\"VAR\")\n",
-        );
-        for (path, expected) in [("a.py", false), ("a.ts", true)] {
-            assert_eq!(
-                leaves_alone(Path::new(path), inside, outside, "VAR"),
-                expected
-            );
-            assert!(leaves_alone(Path::new(path), inside, inside, "VAR"));
-        }
-        assert!(!leaves_alone(Path::new("a.rs"), "A\nB", "A\nB", "A\nB"));
-        let (old, new) = ("process.env.NodeEnv", "process.env.NextUrl");
-        assert!(!leaves_alone(Path::new("a.ts"), old, new, "N"));
+        let inside = "if x:\n    a = os.getenv(\"VAR\")  \n";
+        let outside = "if x:\n    pass\na = os.getenv(\"VAR\")\n";
+        assert!(!left_alone("a.py", inside, outside, "VAR"));
+        assert!(left_alone(
+            "a.py",
+            inside,
+            &format!("b = 1\n{inside}"),
+            "VAR"
+        ));
+
+        // `ApiUrl` and `AuthToken` are both stored as `A`.
+        let (url, token) = ("process.env.ApiUrl", "process.env.AuthToken");
+        let with = |used: &str| format!("// A helper\nexport const a = {used};\n");
+        assert!(!left_alone("a.ts", &with(url), &with(token), "A"));
+        assert!(left_alone(
+            "a.ts",
+            &with(url),
+            &format!("{}\nb", with(url)),
+            "A"
+        ));
+
+        // A match over two lines has the text of both.
+        let or = |other: &str| format!("const a = process.env.VAR\n  || {other};\n");
+        assert!(left_alone("a.ts", &or("1"), &or("1"), "VAR"));
+        assert!(!left_alone("a.ts", &or("1"), &or("2"), "VAR"));
     }
 }

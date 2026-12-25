@@ -5,6 +5,9 @@ use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 use tracing::warn;
 
@@ -195,19 +198,23 @@ fn redact_default(var_name: &str, value: &str) -> String {
     HAS_DEFAULT.to_string()
 }
 
+/// A reference and the bytes that its pattern matched.
+type FoundReference = (EnvReference, Range<usize>);
+
 fn collect_env_captures(
     regex: &Regex,
     content: &str,
     kind: EnvReferenceKind,
-    out: &mut Vec<EnvReference>,
+    out: &mut Vec<FoundReference>,
 ) {
     for capture in regex.captures_iter(content) {
-        if let Some(m) = capture.get(1) {
-            out.push(EnvReference {
+        if let (Some(whole), Some(m)) = (capture.get(0), capture.get(1)) {
+            let reference = EnvReference {
                 var_name: m.as_str().to_string(),
                 reference_kind: kind.clone(),
                 confidence: 1.0,
-            });
+            };
+            out.push((reference, whole.range()));
         }
     }
 }
@@ -649,6 +656,54 @@ impl EnvSchemaExtractor {
     }
 
     pub fn extract_references_from_source(path: &Path, content: &str) -> Vec<EnvReference> {
+        Self::find_references(path, content)
+            .1
+            .into_iter()
+            .map(|(reference, _)| reference)
+            .collect()
+    }
+
+    /// The text of the lines that hold each reference, by variable and in order.
+    /// Spaces around a line are left out, but the indentation stays with
+    /// `keep_indentation`.
+    pub(crate) fn reference_lines(
+        path: &Path,
+        content: &str,
+        keep_indentation: bool,
+    ) -> BTreeMap<String, Vec<String>> {
+        let (content, found) = Self::find_references(path, content);
+        // One place counts once, however many patterns match there.
+        let places: BTreeSet<(String, usize, usize)> = found
+            .into_iter()
+            .map(|(reference, at)| {
+                let start = content[..at.start].rfind('\n').map_or(0, |i| i + 1);
+                let end = content[at.end..]
+                    .find('\n')
+                    .map_or(content.len(), |i| at.end + i);
+                (reference.var_name, start, end)
+            })
+            .collect();
+        let mut lines: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (var_name, start, end) in places {
+            let text: Vec<&str> = content[start..end]
+                .lines()
+                .map(|line| {
+                    if keep_indentation {
+                        line.trim_end()
+                    } else {
+                        line.trim()
+                    }
+                })
+                .collect();
+            lines.entry(var_name).or_default().push(text.join("\n"));
+        }
+        lines
+    }
+
+    /// The references with their place in the returned text, which is the
+    /// content without its inline test modules.
+    fn find_references<'c>(path: &Path, content: &'c str) -> (Cow<'c, str>, Vec<FoundReference>) {
+        let mut text = Cow::Borrowed(content);
         let mut result = Vec::new();
         let extension = path
             .extension()
@@ -688,6 +743,7 @@ impl EnvSchemaExtractor {
                     EnvReferenceKind::Write,
                     &mut result,
                 );
+                text = Cow::Owned(content);
             }
             "ts" | "js" | "tsx" | "jsx" => {
                 collect_env_captures(&TS_ENV_DOT, content, EnvReferenceKind::Read, &mut result);
@@ -740,7 +796,7 @@ impl EnvSchemaExtractor {
             }
             _ => {}
         }
-        result
+        (text, result)
     }
 
     pub fn find_undeclared(
