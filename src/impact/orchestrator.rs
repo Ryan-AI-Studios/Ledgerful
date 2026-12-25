@@ -9,6 +9,7 @@ use crate::impact::budget::{
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
 use crate::impact::packet::{ChangedFile, FileAnalysisStatus, ImpactPacket};
 use crate::index::analysis::{AnalysisOutcome, analyze_file};
+use crate::index::languages::split_reexports;
 use crate::state::storage::StorageManager;
 use crate::util::clock::SystemClock;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -516,13 +517,18 @@ pub(crate) fn map_snapshot_to_packet_with_progress(
                 }
             };
 
+            let symbols = match (outcome.symbols, &outcome.content) {
+                (Some(symbols), Some(content)) => Some(split_reexports(&c.path, content, symbols)),
+                (symbols, _) => symbols,
+            };
+
             pb.inc(1);
             ChangedFile {
                 path: c.path,
                 status,
                 old_path,
                 is_staged: c.is_staged,
-                symbols: outcome.symbols,
+                symbols,
                 imports: outcome.imports,
                 runtime_usage: outcome.runtime_usage,
                 analysis_status: outcome.analysis_status,

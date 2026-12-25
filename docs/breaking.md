@@ -22,6 +22,8 @@ This document tracks dependency and project-level compatibility concerns for the
 
 A Rust item with `pub(crate)`, `pub(super)`, `pub(self)` or `pub(in ..)` now reads `Internal symbol ...` (for `--paths`, `Internal API present (prospective)` when the file has no plain `pub` item) instead of `Public symbol ...`, in risk reasons and editor notes. The first such reason of a file weighs as much as a public one and each further one half, so `riskLevel` can be lower than before. An item that stops being `pub` is still a change of a public symbol. A library caller that builds `SymbolComparison` by literal must add `narrowed_internal`. No `schemaVersion` change.
 
+A Rust `pub use` declaration now gives one symbol for each name in `symbols` of a changed file and in the risk reasons, no longer one with the last name; `pub use a::*` is called `a::*`, no longer `a`. `riskLevel` can be higher when a whole list changes and lower when one name is added. The index and `ledgerful symbols` do not change.
+
 ### A provider list asks only the services it names (0773)
 
 Each entry of a project's `[ask.providers]` list is answered by the service it names, or skipped. Before, without a local server, an entry could be answered by any cloud service whose key was set: a list of only `local` could send a question to the cloud, and an `openrouter` entry could be answered by Gemini. If a list worked only because of that, name the service that has the key. `config verify --json` gives new values in the row `type`: `None`, `Off`, `OpenRouter`, `OllamaCloud`, `Local, not set up`, or the listed services in order. No `schemaVersion` change.

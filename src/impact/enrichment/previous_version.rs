@@ -7,6 +7,7 @@ use crate::impact::packet::{
     SymbolComparison, primary_changes, symbol_id, symbol_match_key,
 };
 use crate::index::languages;
+use crate::index::languages::rust::reexports::{Reexport, ReexportedName};
 use crate::index::resolve::{Family, file_family};
 use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
 use crate::index::symbols::{Symbol, SymbolKind};
@@ -67,7 +68,10 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
         if let Some(text) = previous_text
             && (change.symbols.is_some() || unreadable_now || deleted)
         {
-            let parsed = languages::parse_symbols(old_path, text).ok().flatten();
+            let parsed = languages::parse_symbols(old_path, text)
+                .ok()
+                .flatten()
+                .map(|symbols| languages::split_reexports(old_path, text, symbols));
             if comparable && let Some(symbols) = &parsed {
                 comparison = match &change.symbols {
                     Some(current) => compare_with_worktree(
@@ -248,6 +252,7 @@ struct Version<'a> {
     spans: Vec<Option<Range<usize>>>,
     strings: &'a [Range<usize>],
     tests: &'a [Range<usize>],
+    reexports: &'a [Reexport],
     python: bool,
 }
 
@@ -276,6 +281,7 @@ impl<'a> Version<'a> {
             spans,
             strings: &facts.strings,
             tests: &facts.tests,
+            reexports: &facts.reexports,
             python,
         }
     }
@@ -323,8 +329,21 @@ impl<'a> Version<'a> {
     fn fingerprint(&self, index: usize) -> Option<Fingerprint> {
         let span = self.spans.get(index)?.clone()?;
         let sym = self.symbols.get(index)?;
-        Some(Fingerprint {
-            text: self
+        // A name of a `pub use` is compared as if it had a declaration of its
+        // own, not with its neighbours in the list.
+        let own_part = |name: &&ReexportedName| {
+            i32::try_from(name.range.start).ok() == sym.byte_start
+                && i32::try_from(name.range.end).ok() == sym.byte_end
+        };
+        let alone = if sym.metadata.contains_key("reexport") {
+            let mut names = self.reexports.iter().flat_map(|r| &r.names);
+            names.find(own_part)
+        } else {
+            None
+        };
+        let text = match alone {
+            Some(name) => name.alone.clone(),
+            None => self
                 .code_lines(span)
                 .into_iter()
                 .map(|(_, line)| line)
@@ -332,6 +351,9 @@ impl<'a> Version<'a> {
                 .join("\n")
                 .trim_start()
                 .to_string(),
+        };
+        Some(Fingerprint {
+            text,
             is_public: sym.is_public,
             metadata: sym
                 .metadata
@@ -345,7 +367,9 @@ impl<'a> Version<'a> {
     /// The sorted lines that no symbol span holds, so that moved code compares
     /// as equal.
     fn outside(&self) -> Vec<String> {
-        let mut lines = self.lines_around(self.spans.iter().flatten().collect(), false);
+        let declarations = self.reexports.iter().map(|r| &r.whole);
+        let spans = self.spans.iter().flatten().chain(declarations).collect();
+        let mut lines = self.lines_around(spans, false);
         lines.sort_unstable();
         lines
     }
@@ -798,7 +822,9 @@ mod tests {
                 path: PathBuf::from(path),
                 status: status.to_string(),
                 old_path: old_path.map(PathBuf::from),
-                symbols: languages::parse_symbols(Path::new(path), &content).unwrap(),
+                symbols: languages::parse_symbols(Path::new(path), &content)
+                    .unwrap()
+                    .map(|s| languages::split_reexports(Path::new(path), &content, s)),
                 ..ChangedFile::default()
             }],
             ..ImpactPacket::default()
@@ -1474,6 +1500,132 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Each name of a `pub use` list is told by itself.
+    #[test]
+    fn an_edit_of_a_reexport_list_names_only_what_changed() {
+        let module = "mod a {\n    pub fn b() {}\n}\n";
+        for (before, after, mut expected) in [
+            (
+                "pub use a::b;",
+                "pub use z::b;",
+                vec!["Public symbol modified: b"],
+            ),
+            (
+                "pub use a::b;",
+                "pub use a::b as x;",
+                vec!["Public symbol added: x", "Public symbol removed: b"],
+            ),
+            (
+                "pub use a::b;",
+                "pub use a::{b, c};",
+                vec!["Public symbol added: c"],
+            ),
+            (
+                "pub use a::{b, c};",
+                "pub use a::{b, c, d};",
+                vec!["Public symbol added: d"],
+            ),
+            (
+                "pub use a::{b, c};",
+                "pub use a::{d, b, c};",
+                vec!["Public symbol added: d"],
+            ),
+            (
+                "pub use a::{b, c};",
+                "pub use a::{b};",
+                vec!["Public symbol removed: c"],
+            ),
+            ("pub use a::{b, c};", "pub use a::{c, b};", vec![]),
+            (
+                "pub use a::{b, c};",
+                "pub use a::{\n    b,\n    // why\n    c,\n};",
+                vec![],
+            ),
+            ("pub use a::{b, c};", "pub use a::b;\npub use a::c;", vec![]),
+            (
+                "pub use a::{b, c};",
+                "pub(crate) use a::{b, c};",
+                vec!["Public symbol modified: b", "Public symbol modified: c"],
+            ),
+            (
+                "pub use a::{b, c};",
+                "pub use a::b;\npub(crate) use a::c;",
+                vec!["Public symbol modified: c"],
+            ),
+            (
+                "pub use a::{b, c};",
+                "",
+                vec!["Public symbol removed: b", "Public symbol removed: c"],
+            ),
+            (
+                "pub(crate) use a::{b, c};",
+                "pub(crate) use a::{b, c, d};",
+                vec!["Internal symbol added: d"],
+            ),
+            (
+                "pub(crate) use a::{b, c};",
+                "pub use a::{b, c};",
+                vec!["Public symbol modified: b", "Public symbol modified: c"],
+            ),
+            (
+                "#[cfg(unix)]\npub use a::{b, c};\n#[cfg(windows)]\npub use z::b;",
+                "#[cfg(unix)]\npub use a::{b, c, d};\n#[cfg(windows)]\npub use z::b;",
+                vec!["Public symbol added: d"],
+            ),
+            (
+                "#[cfg(unix)]\npub use a::{b, c};\n#[cfg(windows)]\npub(crate) use z::b;",
+                "#[cfg(windows)]\npub(crate) use z::b;",
+                vec!["Public symbol removed: b", "Public symbol removed: c"],
+            ),
+            (
+                "#[cfg(unix)]\npub use a::{b, c};",
+                "#[cfg(windows)]\npub use a::{b, c};",
+                vec!["Public symbol modified: b", "Public symbol modified: c"],
+            ),
+            (
+                "pub use a::*;",
+                "pub use z::*;",
+                vec!["Public symbol added: z::*", "Public symbol removed: a::*"],
+            ),
+            (
+                "pub use a::{self, b as x, c as _};",
+                "pub use a::{self, b as y, c as _};",
+                vec!["Public symbol added: y", "Public symbol removed: x"],
+            ),
+            (
+                "pub use {a::{b, c}, z::b as zb};",
+                "pub use {a::{b, c, d}, z::b as zb};",
+                vec!["Public symbol added: d"],
+            ),
+            // A re-export beside an `impl` of the same name.
+            (
+                "pub use a::T;\nimpl T {\n    fn m() {}\n}",
+                "impl T {\n    fn m() {}\n}",
+                vec!["Public symbol removed: T"],
+            ),
+        ] {
+            let mut reasons = edit(
+                "lib.rs",
+                &format!("{module}{before}\n"),
+                &format!("{module}{after}\n"),
+            );
+            reasons.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(reasons, expected, "{before}\n->\n{after}");
+        }
+        // A list that is no longer re-exported at all.
+        let mut reasons = edit("lib.rs", "pub use a::{b, c};\n", "use a::{b, c};\n");
+        reasons.sort_unstable();
+        assert_eq!(
+            reasons,
+            [
+                "Code outside known symbols changed: lib.rs",
+                "Public symbol removed: b",
+                "Public symbol removed: c"
+            ]
+        );
     }
 
     #[test]
