@@ -352,6 +352,20 @@ pub(crate) fn listed_providers(
         .filter(|entries| !entries.is_empty())
 }
 
+/// The project's list names a local model with its own address, and the list
+/// decides. It can be the only address there is.
+pub(crate) fn listed_local_address(config: &Config) -> bool {
+    listed_providers(config).is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry.backend == Provider::Local
+                && entry
+                    .base_url
+                    .as_deref()
+                    .is_some_and(|url| !url.trim().is_empty())
+        })
+    })
+}
+
 pub(crate) fn answers_from(
     config: &Config,
     env_reader: &dyn Fn(&str) -> Option<String>,

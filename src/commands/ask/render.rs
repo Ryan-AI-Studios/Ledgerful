@@ -195,7 +195,9 @@ pub(crate) fn execute_ask_with_providers(
                         let err_str = if entry.backend != Provider::Local
                             && text == crate::local_model::client::NO_MODEL_CONFIGURED
                         {
-                            "its API key or settings are missing".to_string()
+                            format!(
+                                "{provider_name} is skipped: its API key or settings are missing"
+                            )
                         } else {
                             crate::commands::ask::sanitize_error_for_logging(&text)
                         };
@@ -1161,6 +1163,22 @@ mod origin_d1_tests {
                 .iter()
                 .any(|body| body.contains("some/listed-model")),
             "the model of the entry was not sent"
+        );
+
+        // An empty model means the default, not a model without a name.
+        let sent = openrouter.bodies().len();
+        let unnamed = ProviderEntry {
+            model: Some(String::new()),
+            ..entry(Provider::OpenRouter)
+        };
+        run_entries(&config, &[unnamed]);
+        let bodies = openrouter.bodies();
+        assert!(bodies.len() > sent, "the listed service was not asked");
+        assert!(
+            bodies[sent..]
+                .iter()
+                .all(|body| !body.replace(' ', "").contains("\"model\":\"\"")),
+            "an empty model was sent"
         );
 
         let before = openrouter.accepts();

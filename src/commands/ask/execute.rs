@@ -202,12 +202,7 @@ pub fn execute_ask(opts: ExecuteAskOpts) -> Result<()> {
     };
 
     // Token budget consistency
-    let budget_tokens = match resolved_backend {
-        Backend::Gemini => config.gemini.context_window,
-        Backend::Local | Backend::OllamaCloud | Backend::OpenRouter => {
-            config.local_model.context_window
-        }
-    };
+    let budget_tokens = context_window(&config, backend, resolved_backend);
     let char_limit = (budget_tokens as u64 * 4 * 80 / 100).max(MIN_CONTEXT_CHARS as u64) as usize;
     // `truncate_for_context` never clears `packet.changes`, so computing the
     // diff first sees the same `take(8)` change set as before the reorder.
@@ -528,6 +523,21 @@ fn try_early_ask_routes(
     Ok(false)
 }
 
+/// The window of the model that is asked. A list can lead to the local model
+/// where nothing else names one and the resolved backend reads Gemini.
+fn context_window(config: &Config, backend: Option<Backend>, resolved: Backend) -> usize {
+    let listed_local_only = || {
+        backend.is_none()
+            && crate::commands::ask::listed_providers(config)
+                .is_some_and(|entries| entries.iter().all(|e| e.backend == Provider::Local))
+    };
+    if resolved == Backend::Gemini && !listed_local_only() {
+        config.gemini.context_window
+    } else {
+        config.local_model.context_window
+    }
+}
+
 fn validate_backend_configured(
     config: &Config,
     backend: Option<Backend>,
@@ -551,17 +561,7 @@ fn validate_backend_configured(
 
             // With a backup, a missing key is a reason to ask it.
             // A listed local model can bring the only address there is.
-            let listed_local = backend.is_none()
-                && crate::commands::ask::listed_providers(config).is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry.backend == Provider::Local
-                            && entry
-                                .base_url
-                                .as_deref()
-                                .is_some_and(|url| !url.trim().is_empty())
-                    })
-                });
-            if listed_local {
+            if backend.is_none() && crate::commands::ask::listed_local_address(config) {
                 return Ok(());
             }
 
@@ -584,6 +584,11 @@ fn validate_backend_configured(
         }
         Backend::Local | Backend::OllamaCloud | Backend::OpenRouter => {
             if !crate::local_model::client::is_configured(&config.local_model) {
+                if backend == Some(Backend::Local)
+                    && crate::commands::ask::listed_local_address(config)
+                {
+                    return Ok(());
+                }
                 // 0073: under Forbidden, cloud-only credentials do not count as
                 // configured — return the structured opt-in-bearing error so
                 // MCP clients see cloud_policy_forbidden + ALLOW_CLOUD guidance.
@@ -804,5 +809,59 @@ fn ",
         );
         assert!(err.contains(CLOUD_POLICY_FORBIDDEN_CODE));
         assert!(err.contains(MCP_ALLOW_CLOUD_EGRESS_ENV));
+    }
+
+    /// 0776: a local model that only the project's list names is accepted by
+    /// plain `ask` and by `--backend local`, and the question fits its window.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_local_model_only_in_the_list_is_accepted_and_sizes_the_question() {
+        mod env_guard {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/integration/common/env_guard.rs"
+            ));
+        }
+        use super::{context_window, validate_backend_configured};
+        use crate::commands::ask::Backend;
+        use crate::config::model::{Provider, ProviderEntry};
+        use env_guard::TempEnv;
+
+        let _env: Vec<TempEnv> = [
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OLLAMA_API_KEY",
+            "OLLAMA_CLOUD_API_KEY",
+            "LEDGERFUL_CLOUD_POLICY",
+            "LEDGERFUL_NO_NETWORK",
+            "LEDGERFUL_ASK_PROVIDER_1",
+            "LEDGERFUL_ASK_PROVIDER_2",
+        ]
+        .into_iter()
+        .map(TempEnv::remove)
+        .collect();
+        let mut config = Config::default();
+        config.local_model.base_url.clear();
+        config.local_model.generation_url = None;
+        config.local_model.context_window = 1_111;
+        config.gemini.context_window = 9_999;
+        assert_eq!(context_window(&config, None, Backend::Gemini), 9_999);
+
+        config.ask.providers.priority = vec![ProviderEntry {
+            backend: Provider::Local,
+            model: None,
+            timeout_secs: None,
+            api_key_env: None,
+            base_url: Some("http://127.0.0.1:9".to_string()),
+        }];
+        assert!(validate_backend_configured(&config, None, Backend::Gemini).is_ok());
+        assert!(validate_backend_configured(&config, Some(Backend::Local), Backend::Local).is_ok());
+        assert_eq!(context_window(&config, None, Backend::Gemini), 1_111);
+
+        // Without an address there is nothing to ask.
+        config.ask.providers.priority[0].base_url = None;
+        assert!(
+            validate_backend_configured(&config, Some(Backend::Local), Backend::Local).is_err()
+        );
     }
 }
