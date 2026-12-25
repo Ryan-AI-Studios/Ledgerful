@@ -1024,7 +1024,7 @@ fn mapped_coverage(
         if let Some(old) = &change.old_path {
             paths.insert(normalize_path(old));
         }
-        for symbol in change.symbols.iter().flatten() {
+        for symbol in change.symbols.iter().flatten().filter(|s| s.is_indexed()) {
             let edited = impact.symbol_change(change, symbol) != Some(SymbolChange::Unchanged);
             for seed in lookup.rows(&path, &symbol.name, symbol.qualified_name.as_deref())? {
                 *symbols.entry(seed.symbol_id).or_default() |= edited;

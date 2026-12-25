@@ -340,7 +340,7 @@ pub fn resolve_seeds(packet: &ImpactPacket, conn: &Connection) -> Result<Vec<See
             continue;
         };
         let file_path = normalize_path(&change.path.to_string_lossy());
-        for symbol in symbols {
+        for symbol in symbols.iter().filter(|s| s.is_indexed()) {
             let rows = lookup
                 .rows(&file_path, &symbol.name, symbol.qualified_name.as_deref())
                 .into_diagnostic()?;

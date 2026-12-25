@@ -79,7 +79,17 @@ pub struct Symbol {
 /// `pub(crate)`. Such an item still has `is_public`.
 pub const META_NARROWED_VISIBILITY: &str = "narrowedVisibility";
 
+/// `metadata` key of a name of a Rust `pub use` list that the index has no row
+/// for: its one row for the declaration has another name.
+pub const META_NOT_INDEXED: &str = "notIndexed";
+
 impl Symbol {
+    /// Whether the index can have a row for this symbol. Without one, a row of
+    /// that name belongs to another item, such as the re-exported one.
+    pub fn is_indexed(&self) -> bool {
+        !self.metadata.contains_key(META_NOT_INDEXED)
+    }
+
     /// Public beyond its crate as far as its own modifier says.
     pub fn is_exported(&self) -> bool {
         self.is_public && !self.metadata.contains_key(META_NARROWED_VISIBILITY)

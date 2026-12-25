@@ -2,7 +2,7 @@
 //! whole declaration. To say what a change does to each name, the comparison of
 //! two versions takes the declaration apart.
 
-use crate::index::symbols::Symbol;
+use crate::index::symbols::{META_NOT_INDEXED, Symbol};
 use std::ops::Range;
 use tree_sitter::Node;
 
@@ -98,14 +98,27 @@ pub(crate) fn split(symbols: Vec<Symbol>, reexports: &[Reexport]) -> Vec<Symbol>
             found.push(symbol);
             continue;
         };
-        found.extend(declaration.names.iter().map(|part| Symbol {
-            name: part.name.clone(),
-            byte_start: number(part.range.start),
-            byte_end: number(part.range.end),
-            line_start: number(part.lines.0),
-            line_end: number(part.lines.1),
-            ..symbol.clone()
-        }));
+        let indexed = declaration
+            .names
+            .iter()
+            .rposition(|part| part.name == symbol.name);
+        for (index, part) in declaration.names.iter().enumerate() {
+            let mut own = Symbol {
+                name: part.name.clone(),
+                byte_start: number(part.range.start),
+                byte_end: number(part.range.end),
+                line_start: number(part.lines.0),
+                line_end: number(part.lines.1),
+                ..symbol.clone()
+            };
+            if indexed != Some(index) {
+                own.cognitive_complexity = None;
+                own.cyclomatic_complexity = None;
+                own.metadata
+                    .insert(META_NOT_INDEXED.to_string(), "true".to_string());
+            }
+            found.push(own);
+        }
     }
     found
 }
@@ -241,6 +254,9 @@ mod tests {
         );
         assert_eq!(split[1].metadata.get("cfg").unwrap(), "#[cfg(unix)]");
         assert_eq!(split[0], whole[0]);
+        // The index has the last name of a list only.
+        let indexed: Vec<_> = split.iter().map(|s| s.is_indexed()).collect();
+        assert_eq!(indexed, [true, false, true, true]);
         // Another language and a file without `pub use` stay as they are.
         let other = parse_symbols(Path::new("a.py"), "def f(): pass\n")
             .unwrap()

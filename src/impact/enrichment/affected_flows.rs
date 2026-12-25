@@ -335,7 +335,7 @@ fn collect_change_seeds(
             continue;
         };
 
-        for symbol in symbols {
+        for symbol in symbols.iter().filter(|s| s.is_indexed()) {
             seeds.names.insert(symbol.name.clone());
             seeds
                 .name_files

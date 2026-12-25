@@ -361,6 +361,7 @@ fn unheld(
         .iter()
         .filter_map(|c| c.symbols.as_ref())
         .flatten()
+        .filter(|s| s.is_indexed())
         .filter_map(|s| {
             if by_name {
                 Some(s.name.as_str())

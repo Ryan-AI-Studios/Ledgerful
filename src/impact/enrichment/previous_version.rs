@@ -10,7 +10,7 @@ use crate::index::languages;
 use crate::index::languages::rust::reexports::{Reexport, ReexportedName};
 use crate::index::resolve::{Family, file_family};
 use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
-use crate::index::symbols::{Symbol, SymbolKind};
+use crate::index::symbols::{META_NOT_INDEXED, Symbol, SymbolKind};
 use crate::util::fs::{decode_bytes_with_encoding, read_to_string_with_encoding};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -488,9 +488,14 @@ fn without_comments(line: &str) -> String {
     out
 }
 
-/// Facts that follow from the text of an item and of all others of its name, so
-/// that they change when one of the others does.
-const SHARED_FACTS: [&str; 3] = [META_CALL_SCOPE, META_CALL_PARAMS, META_MOD_FILE];
+/// Facts that follow from the text of an item and of all others of its name or
+/// list, so that they change when one of the others does.
+const SHARED_FACTS: [&str; 4] = [
+    META_CALL_SCOPE,
+    META_CALL_PARAMS,
+    META_MOD_FILE,
+    META_NOT_INDEXED,
+];
 
 #[derive(PartialEq, Eq)]
 struct Fingerprint {
@@ -1498,6 +1503,158 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Every way to write the same re-exports, crossed with every edit of one of
+    /// them. The truth comes from the list of leaves, not from the text.
+    #[test]
+    fn every_edit_of_reexports_in_every_spelling_tells_the_changed_names() {
+        // Attribute, visibility, path and alias.
+        type Leaf = (&'static str, &'static str, &'static str, &'static str);
+        type Told = Vec<(String, &'static str)>;
+        let name = |leaf: &Leaf| match (leaf.3, leaf.2.rsplit_once("::")) {
+            ("", Some((module, "self"))) => module.to_string(),
+            ("", Some((_, "*"))) => leaf.2.to_string(),
+            ("", Some((_, last))) => last.to_string(),
+            (alias, _) => alias.to_string(),
+        };
+        let part = |path: &str, alias: &str| match alias {
+            "" => path.to_string(),
+            _ => format!("{path} as {alias}"),
+        };
+        let write = |leaves: &[Leaf], shape: usize| {
+            let mut groups: Vec<(&str, &str, Vec<Leaf>)> = Vec::new();
+            for leaf in leaves {
+                match groups
+                    .iter_mut()
+                    .find(|g| shape > 0 && (g.0, g.1) == (leaf.0, leaf.1))
+                {
+                    Some(group) => group.2.push(*leaf),
+                    None => groups.push((leaf.0, leaf.1, vec![*leaf])),
+                }
+            }
+            let mut text = "impl T {\n    fn m() {}\n}\n".to_string();
+            for (attribute, visibility, group) in groups {
+                let nested = |leaf: &Leaf| {
+                    let (module, last) = leaf.2.split_once("::").unwrap();
+                    format!("{module}::{{{}}}", part(last, leaf.3))
+                };
+                let list = match shape {
+                    // A declaration for each, one list, many lines, by module.
+                    0 => group.iter().map(nested).collect::<Vec<_>>().join(", "),
+                    1 | 2 => {
+                        let all: Vec<_> = group.iter().map(|l| part(l.2, l.3)).collect();
+                        if shape == 1 {
+                            format!("{{{}}}", all.join(", "))
+                        } else {
+                            format!("{{\n    // why\n    {},\n}}", all.join(",\n    "))
+                        }
+                    }
+                    _ => {
+                        let mut modules: Vec<(&str, Vec<String>)> = Vec::new();
+                        for leaf in &group {
+                            let (module, last) = leaf.2.split_once("::").unwrap();
+                            let last = part(last, leaf.3);
+                            match modules.iter_mut().find(|m| m.0 == module) {
+                                Some(known) => known.1.push(last),
+                                None => modules.push((module, vec![last])),
+                            }
+                        }
+                        let all: Vec<_> = modules
+                            .iter()
+                            .map(|(module, parts)| format!("{module}::{{{}}}", parts.join(", ")))
+                            .collect();
+                        format!("{{{}}}", all.join(", "))
+                    }
+                };
+                text.push_str(&format!("{attribute}{visibility} use {list};\n"));
+            }
+            text
+        };
+        let changes = |before: &str, after: &str| {
+            let path = Path::new("lib.rs");
+            let read = |text: &str| {
+                let symbols = languages::parse_symbols(path, text).unwrap().unwrap();
+                let facts = languages::syntax_facts(path, text).unwrap();
+                assert!(!facts.has_errors, "{text}");
+                (languages::split_reexports(path, text, symbols), facts)
+            };
+            let ((old, old_facts), (new, new_facts)) = (read(before), read(after));
+            let old = Version::new(before, &old, &old_facts, false);
+            let new = Version::new(after, &new, &new_facts, false);
+            let result = compare_symbols(&old, &new, false);
+            let mut told: Told = Vec::new();
+            for sym in new.symbols {
+                match result.symbol_changes.get(&symbol_id(sym)) {
+                    Some(SymbolChange::Unchanged) => {}
+                    Some(SymbolChange::Added) => told.push((sym.name.clone(), "added")),
+                    _ => told.push((sym.name.clone(), "modified")),
+                }
+            }
+            told.extend(result.missing.iter().map(|s| (s.name.clone(), "removed")));
+            told.sort();
+            (told, old.outside() == new.outside())
+        };
+
+        let base: [Leaf; 9] = [
+            ("", "pub", "a::b", ""),
+            ("", "pub", "a::c", "d"),
+            ("", "pub", "a::self", ""),
+            ("", "pub", "a::*", ""),
+            ("", "pub", "a::T", ""),
+            ("", "pub", "a::U", "_"),
+            ("", "pub", "a::W", "_"),
+            ("#[cfg(unix)]\n", "pub", "a::V", ""),
+            ("", "pub(crate)", "z::y", ""),
+        ];
+        let new: Leaf = ("", "pub", "a::new", "");
+        let mut edits: Vec<(Vec<Leaf>, Told)> = Vec::new();
+        let mut reversed = base.to_vec();
+        reversed.reverse();
+        edits.push((base.to_vec(), Vec::new()));
+        edits.push((reversed, Vec::new()));
+        for at in 0..=base.len() {
+            let mut leaves = base.to_vec();
+            leaves.insert(at, new);
+            edits.push((leaves, vec![("new".to_string(), "added")]));
+        }
+        for (at, leaf) in base.iter().enumerate() {
+            let mut gone = base.to_vec();
+            gone.remove(at);
+            edits.push((gone, vec![(name(leaf), "removed")]));
+            let other_path = leaf.2.replace("a::", "q::").replace("z::", "q::");
+            let other_path: &'static str = Box::leak(other_path.into_boxed_str());
+            let narrower = if leaf.1 == "pub" { "pub(crate)" } else { "pub" };
+            for changed in [
+                (leaf.0, leaf.1, other_path, leaf.3),
+                (leaf.0, leaf.1, leaf.2, "other"),
+                (leaf.0, narrower, leaf.2, leaf.3),
+                ("#[cfg(windows)]\n", leaf.1, leaf.2, leaf.3),
+            ] {
+                if changed.3 == "other" && leaf.2 == "a::*" {
+                    continue;
+                }
+                let mut leaves = base.to_vec();
+                leaves[at] = changed;
+                let expected = if name(&changed) == name(leaf) {
+                    vec![(name(leaf), "modified")]
+                } else {
+                    let mut both = vec![(name(leaf), "removed"), (name(&changed), "added")];
+                    both.sort();
+                    both
+                };
+                edits.push((leaves, expected));
+            }
+        }
+        for (leaves, expected) in &edits {
+            for (from, to) in (0..4).flat_map(|from| (0..4).map(move |to| (from, to))) {
+                let (before, after) = (write(&base, from), write(leaves, to));
+                let (told, same_outside) = changes(&before, &after);
+                let case = format!("before:\n{before}\nafter:\n{after}");
+                assert_eq!(&told, expected, "{case}");
+                assert!(same_outside, "{case}");
             }
         }
     }
