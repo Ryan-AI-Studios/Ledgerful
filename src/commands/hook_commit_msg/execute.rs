@@ -57,8 +57,15 @@ pub fn execute_hook_commit_msg(msg_file: &Path) -> Result<()> {
         ));
     }
     let message = fs::read_to_string(msg_file).into_diagnostic()?;
-    let comment = crate::git::local_read::comment_string(repo_root, &ProcessPolicy::default());
-    let raw_commit_msg = without_git_template(&message, &comment).trim().to_string();
+    // Git sets this for its hooks when it opened no editor. It then keeps lines
+    // like `# Notes`, and there is no help text of its own to leave out.
+    let no_editor = std::env::var_os("GIT_EDITOR").is_some_and(|editor| editor == ":");
+    let raw_commit_msg = if no_editor {
+        message.trim().to_string()
+    } else {
+        let comment = crate::git::local_read::comment_string(repo_root, &ProcessPolicy::default());
+        without_git_template(&message, &comment).trim().to_string()
+    };
 
     // Only a merge that Git commits itself hands over MERGE_MSG. A merge
     // finished by `git commit` is an ordinary commit.

@@ -97,6 +97,21 @@ fn verbose_editor_commits_are_recorded__slow() {
     }
 }
 
+/// Git keeps such lines when it opens no editor, so the reason has them too.
+#[test]
+#[allow(non_snake_case)]
+fn comment_like_lines_of_a_message_stay_in_the_reason__slow() {
+    let repo = Repo::new(&[]);
+    stage(&repo, "one");
+    let body = "# Closes #12\n#\n# Notes";
+    repo.git(&["commit", "-q", "-m", "feat: one", "-m", body]);
+    repo.assert_clean();
+    let stored = repo.git(&["log", "-1", "--format=%B"]);
+    assert!(stored.contains(body), "{stored}");
+    let entry = repo.entry("feat: one");
+    assert!(entry.reason.contains(body), "{}", entry.reason);
+}
+
 #[test]
 #[allow(non_snake_case)]
 fn commits_with_another_comment_character_are_recorded__slow() {
