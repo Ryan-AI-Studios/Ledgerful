@@ -38,7 +38,7 @@ Under observe only, commit-msg also does the following. Enforce does not.
   `recover-orphan --promote` does, then goes on with the new commit. If that
   fails, the sidecar is marked promote-failed.
 - **A sidecar whose row is no longer open** (closed by hand, or already
-  recorded) is removed.
+  recorded) is removed. A promote-failed one whose row is missing stays.
 - **A hook row without a sidecar** (for example from an older version) is not linked. It
   is rolled back with a reason that says its commit was not recorded. A
   `Ledger: <uuid>` line still links any row.
@@ -110,8 +110,11 @@ lines that start with `#` or with the configured comment string
 later one, Ledgerful prefers `commentString` where it can read the
 configuration directly). The reason and the draft prompt contain neither
 the diff below the scissors line nor the help text that Git puts at the end of
-the file. **Limit:** with `auto`, the character that Git picks is not worked
-out; `#` is assumed.
+the file. **Limits:** with `auto`, the character that Git picks is not worked
+out; `#` is assumed. When you set `GIT_EDITOR=:` yourself, the help text of a
+commit without a diff stays in the reason. In an editor with `commit.cleanup`
+`scissors`, `whitespace` or `verbatim`, comment lines of your own at the very
+end are left out of the reason.
 
 A commit that failed after commit-msg with exactly the message of HEAD looks
 like HEAD's own entry. The sidecar therefore records the commit that HEAD was

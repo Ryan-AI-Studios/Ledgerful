@@ -112,6 +112,37 @@ fn comment_like_lines_of_a_message_stay_in_the_reason__slow() {
     assert!(entry.reason.contains(body), "{}", entry.reason);
 }
 
+/// A person can set the value that Git uses for "no editor". The diff that
+/// `commit.verbose` adds must not get into the entry then either.
+#[test]
+#[allow(non_snake_case)]
+fn a_diff_never_gets_into_the_reason_when_the_editor_is_a_colon__slow() {
+    let repo = Repo::new(&[]);
+    repo.git(&["config", "commit.verbose", "true"]);
+    keep_the_hook_message(&repo);
+    stage(&repo, "one");
+    let message = repo.tmp.path().join("message");
+    fs::write(&message, "feat: one\n\nwhy one\n").unwrap();
+    let output = repo
+        .command("git", &repo.root)
+        .env("GIT_EDITOR", ":")
+        .args(["commit", "-q", "-e", "-F", message.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = fs::read_to_string(repo.root.join(".ledgerful/state/seen_message")).unwrap();
+    assert!(
+        seen.contains("diff --git"),
+        "the hook gets the diff: {seen}"
+    );
+    repo.assert_clean();
+    assert_eq!(repo.entry("feat: one").reason, "why one");
+}
+
 #[test]
 #[allow(non_snake_case)]
 fn commits_with_another_comment_character_are_recorded__slow() {

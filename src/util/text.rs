@@ -36,7 +36,8 @@ pub fn cut_at_scissors<'a>(msg: &'a str, comment: &str) -> &'a str {
 }
 
 /// The message a person left in an editor: without the scissors part and
-/// without the help text that Git puts at the end. Git drops these lines too.
+/// without the help text that Git puts at the end. With the default cleanup Git
+/// drops all comment lines too.
 pub fn without_git_template<'a>(msg: &'a str, comment: &str) -> &'a str {
     let mut rest = cut_at_scissors(msg, comment).trim_end();
     while !rest.is_empty() {

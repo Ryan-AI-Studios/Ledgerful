@@ -8,7 +8,7 @@ use super::staged::{canonical_entity, capture_staged_snapshot, get_staged_files}
 use crate::commands::helpers::{get_layout, load_ledger_config};
 use crate::commands::hook_sidecar::{CODE_INTENT_NEVER_UNDER_ENFORCE, pending_merge_parents};
 use crate::platform::process_policy::ProcessPolicy;
-use crate::util::text::without_git_template;
+use crate::util::text::{cut_at_scissors, without_git_template};
 use miette::{IntoDiagnostic, Result};
 use std::fs;
 use std::path::Path;
@@ -58,12 +58,14 @@ pub fn execute_hook_commit_msg(msg_file: &Path) -> Result<()> {
     }
     let message = fs::read_to_string(msg_file).into_diagnostic()?;
     // Git sets this for its hooks when it opened no editor. It then keeps lines
-    // like `# Notes`, and there is no help text of its own to leave out.
+    // like `# Notes`, and there is no help text of its own to leave out. A person
+    // can set it too, so a scissors line always cuts: the diff is below it.
     let no_editor = std::env::var_os("GIT_EDITOR").is_some_and(|editor| editor == ":");
-    let raw_commit_msg = if no_editor {
+    let comment = crate::git::local_read::comment_string(repo_root, &ProcessPolicy::default());
+    let has_scissors = cut_at_scissors(&message, &comment).len() < message.len();
+    let raw_commit_msg = if no_editor && !has_scissors {
         message.trim().to_string()
     } else {
-        let comment = crate::git::local_read::comment_string(repo_root, &ProcessPolicy::default());
         without_git_template(&message, &comment).trim().to_string()
     };
 
