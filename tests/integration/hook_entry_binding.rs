@@ -134,6 +134,40 @@ fn a_commit_without_post_commit_is_recorded_by_the_next_one__slow() {
     assert_eq!(repo.count(), before + 3);
 }
 
+/// The sidecar can outlive its row: a person rolled the row back, or
+/// `post-commit` was killed after it had recorded it.
+#[test]
+#[allow(non_snake_case)]
+fn a_sidecar_of_a_closed_row_does_not_stop_later_entries__slow() {
+    for action in ["rollback", "recorded"] {
+        let repo = Repo::new(&[]);
+        without_post_commit(&repo, || commit(&repo, "one"));
+        let left = fs::read(repo.sidecar()).unwrap();
+        if action == "rollback" {
+            let sidecar: serde_json::Value = serde_json::from_slice(&left).unwrap();
+            let tx = sidecar["tx_id"].as_str().unwrap();
+            repo.ledgerful(&["ledger", "rollback", tx, "--reason", "by hand"]);
+        } else {
+            repo.ledgerful(&["ledger", "recover-orphan", "--promote"]);
+        }
+        fs::write(repo.sidecar(), &left).unwrap();
+        assert_eq!(repo.pending(), 0, "{action}");
+
+        // The amend has the message of the sidecar.
+        stage(&repo, "more");
+        repo.git(&["commit", "-q", "--amend", "--no-edit"]);
+        repo.assert_clean();
+        for name in ["two", "three"] {
+            commit(&repo, name);
+            repo.assert_clean();
+            assert_eq!(named(&repo, &format!("feat: {name}")), 1, "{action}");
+        }
+        // The amend has an entry of its own.
+        let one = 1 + usize::from(action == "recorded");
+        assert_eq!(named(&repo, "feat: one"), one, "{action}");
+    }
+}
+
 /// `COMMIT_EDITMSG` still holds the message of the commit before the merge.
 #[test]
 #[allow(non_snake_case)]

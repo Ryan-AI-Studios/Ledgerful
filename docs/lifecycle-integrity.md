@@ -13,8 +13,9 @@ Git has already created the commit when `post-commit` runs. Ledgerful therefore
    (message-hash bind).
 2. Git commit succeeds.
 3. **post-commit promote**. If HEAD has another message than the sidecar,
-   the sidecar goes; under observe a row that the hook started is rolled back
-   with a reason first, and the sidecar stays if that fails.
+   the sidecar goes, unless it is promote-failed; under observe a row that the
+   hook started is rolled back with a reason first, and the sidecar stays if
+   that fails.
    - **OK** → COMMITTED; drop sidecar; `verification_status = Unverified`
      (or `None` if risk was TRIVIAL); `verification_basis = None`.
    - **FAIL under enforce** → keep PENDING + sidecar; set
@@ -36,7 +37,9 @@ Under observe only, commit-msg also does the following. Enforce does not.
   sidecar matches HEAD and is not promote-failed, commit-msg records it as
   `recover-orphan --promote` does, then goes on with the new commit. If that
   fails, the sidecar is marked promote-failed.
-- **A hook row without a sidecar** (left by an older version) is not linked. It
+- **A sidecar whose row is no longer open** (closed by hand, or already
+  recorded) is removed.
+- **A hook row without a sidecar** (for example from an older version) is not linked. It
   is rolled back with a reason that says its commit was not recorded. A
   `Ledger: <uuid>` line still links any row.
 
@@ -105,14 +108,16 @@ line (what an editor commit with `commit.verbose` puts above the diff) and drops
 lines that start with `#` or with the configured comment string
 (`core.commentString`, else `core.commentChar`; when both are set Git takes the
 later one, Ledgerful prefers `commentString` where it can read the
-configuration directly). The reason and the draft prompt contain neither the diff
-below the scissors line nor the help text that Git puts at the end of the file. **Limit:** with `auto`, the character that Git picks is
-not worked out; `#` is assumed.
+configuration directly). The reason and the draft prompt contain neither
+the diff below the scissors line nor the help text that Git puts at the end of
+the file. **Limit:** with `auto`, the character that Git picks is not worked
+out; `#` is assumed.
 
 A commit that failed after commit-msg with exactly the message of HEAD looks
 like HEAD's own entry. The sidecar therefore records the commit that HEAD was
-when it was written: while HEAD is still that commit, the sidecar is stale. A
-sidecar from an older version does not tell, and is taken for HEAD's own entry.
+when it was written: under observe, the sidecar is stale while HEAD is still
+that commit. Enforce does not use this and blocks as for any orphan. A sidecar
+from an older version does not tell, and is taken for HEAD's own entry.
 
 "HEAD-covered" means a COMMITTED or durable `[SKIPPED]` row whose sidecar hash
 matched HEAD at promote time, **or** an explicit promote-fail orphan still

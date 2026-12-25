@@ -46,6 +46,14 @@ pub(super) fn gc_pending_sidecar(args: GcArgs<'_>) -> Result<GcOutcome> {
         match fs::read_to_string(&sidecar_path) {
             Ok(content) => match serde_json::from_str::<PendingHookTx>(&content) {
                 Ok(mut pending) => {
+                    // Nothing is left to record, and it would stop every later entry.
+                    if config.gate.is_observe() && row_is_closed(layout, config, &pending) {
+                        if let Err(e) = fs::remove_file(&sidecar_path) {
+                            tracing::warn!("Failed to remove leftover sidecar: {}", e);
+                        }
+                        return Ok(GcOutcome::Proceed);
+                    }
+
                     let mut head_hash = head_message_hash(repo_root);
                     // A merge never reuses a sidecar: its parents bind it.
                     let edit_hash = (!args.msg_file.ends_with("MERGE_MSG"))
@@ -185,6 +193,20 @@ pub(super) fn gc_pending_sidecar(args: GcArgs<'_>) -> Result<GcOutcome> {
     }
 
     Ok(GcOutcome::Proceed)
+}
+
+/// Whether the row of a sidecar is no longer open: a person closed it, or only
+/// the sidecar was left behind. A promote-failed one without a row is kept.
+fn row_is_closed(layout: &Layout, config: &Config, pending: &PendingHookTx) -> bool {
+    let Ok(mut storage) = StorageManager::init_with_layout(layout) else {
+        return false;
+    };
+    let tx_mgr = TransactionManager::new(&mut storage, layout.root.clone().into(), config.clone());
+    match tx_mgr.get_transaction(&pending.tx_id) {
+        Ok(Some(tx)) => tx.status != "PENDING",
+        Ok(None) => !pending.is_promote_failed(),
+        Err(_) => false,
+    }
 }
 
 /// As `ledger recover-orphan --promote` records it.

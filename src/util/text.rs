@@ -36,20 +36,26 @@ pub fn cut_at_scissors<'a>(msg: &'a str, comment: &str) -> &'a str {
 }
 
 /// The message as a person wrote it: without the scissors part and without the
-/// help text that Git puts at the end of an editor's file. A last line such as
-/// `#12` stays, because `git commit -m` keeps it.
+/// help text that Git puts at the end of an editor's file. `git commit -m` keeps
+/// last lines like `# Notes`, so only a block of several such lines counts, one
+/// of them bare or naming the comment string, as Git's text does in any language.
 pub fn without_git_template<'a>(msg: &'a str, comment: &str) -> &'a str {
-    let mut rest = cut_at_scissors(msg, comment).trim_end();
-    loop {
+    let message = cut_at_scissors(msg, comment).trim_end();
+    let mut rest = message;
+    let (mut lines, mut from_git) = (0, false);
+    while !rest.is_empty() {
         let (before, last) = rest.rsplit_once('\n').unwrap_or(("", rest));
-        let help = last
+        let Some(text) = last
             .strip_prefix(comment)
-            .is_some_and(|text| text.is_empty() || text.starts_with([' ', '\t']));
-        if !help {
-            return rest;
-        }
+            .filter(|text| text.trim_end().is_empty() || text.starts_with([' ', '\t']))
+        else {
+            break;
+        };
+        lines += 1;
+        from_git |= text.trim_end().is_empty() || text.contains(comment);
         rest = before.trim_end();
     }
+    if lines > 1 && from_git { rest } else { message }
 }
 
 /// [`clean_commit_msg`] for a repository whose comment string is `comment`,
@@ -163,7 +169,20 @@ mod tests {
             "feat: x"
         );
         assert_eq!(without_git_template(help, "#"), "");
-        for kept in ["fix: x\n\nCloses\n#12", "fix: x\n\n# heading\ntext"] {
+        // Without the status part, and in another language.
+        let german = "\n; Bitte geben Sie eine Beschreibung ein. Zeilen, die mit\n; ';' beginnen, werden ignoriert.\n";
+        assert_eq!(
+            without_git_template(&format!("feat: x{german}"), ";"),
+            "feat: x"
+        );
+        for kept in [
+            "fix: x\n\nCloses\n#12",
+            "fix: x\n\n# heading\ntext",
+            "fix: x\n\n# Notes",
+            "fix: x\n\n# one\n# two",
+            "# heading",
+            "",
+        ] {
             assert_eq!(without_git_template(kept, "#"), kept);
         }
     }
