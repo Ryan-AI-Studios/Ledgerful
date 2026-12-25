@@ -718,11 +718,15 @@ fn is_circumstance(kind: &str) -> bool {
 }
 
 /// Where a kind comes in a turn: 1 something is gone or changed its shape,
-/// 2 what the code offers, 3 anything else that the change did, 4 what
-/// surrounds the change.
+/// 2 what the code offers, 3 anything else that the change did, such as to an
+/// `Internal symbol`, 4 what surrounds the change.
 pub(crate) fn kind_rank(kind: &str) -> u8 {
     // These carry no weight, so not even a removal goes ahead.
     if kind.starts_with("Development dependency ") {
+        return 3;
+    }
+    // Not even a removal may take the place of a public one.
+    if kind.starts_with("Internal ") {
         return 3;
     }
     let gone = [" removed", " removal", " deleted"];

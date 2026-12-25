@@ -8,6 +8,7 @@ use crate::impact::packet::{
 };
 use crate::index::languages;
 use crate::index::resolve::{Family, file_family};
+use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::{decode_bytes_with_encoding, read_to_string_with_encoding};
 use std::collections::{BTreeMap, HashSet};
@@ -279,6 +280,46 @@ impl<'a> Version<'a> {
         }
     }
 
+    /// What is around each symbol, by its index.
+    fn around(&self) -> Vec<Around<'_>> {
+        let range = |i: usize| Some((self.symbols[i].byte_start?, self.symbols[i].byte_end?));
+        let mut order: Vec<(i32, i32, usize)> = (0..self.symbols.len())
+            .filter_map(|i| range(i).map(|(start, end)| (start, -end, i)))
+            .collect();
+        order.sort_unstable();
+        let mut found = vec![Around::default(); self.symbols.len()];
+        let mut heads: BTreeMap<usize, String> = BTreeMap::new();
+        // The items that are open at the current one, each with its end.
+        let mut open: Vec<(i32, usize)> = Vec::new();
+        for (_, end, i) in order {
+            open.retain(|(outer, _)| *outer >= -end);
+            let mut around = Around::default();
+            if let Some((_, outer)) = open.last() {
+                around = found[*outer].clone();
+                let sym = &self.symbols[*outer];
+                if sym.kind == SymbolKind::Module {
+                    around.modules.push(&sym.name);
+                }
+                let head = heads.entry(*outer).or_insert_with(|| self.head(*outer));
+                around.heads.push(head.clone());
+            }
+            found[i] = around;
+            open.push((-end, i));
+        }
+        found
+    }
+
+    fn head(&self, index: usize) -> String {
+        let text = self.fingerprint(index).map_or(String::new(), |f| f.text);
+        let (attributes, item) = attributes_and_item(&text);
+        let item = item
+            .split(['{', '\n'])
+            .next()
+            .unwrap_or_default()
+            .trim_end();
+        attributes.join("\n") + "\n" + item
+    }
+
     fn fingerprint(&self, index: usize) -> Option<Fingerprint> {
         let span = self.spans.get(index)?.clone()?;
         let sym = self.symbols.get(index)?;
@@ -295,6 +336,7 @@ impl<'a> Version<'a> {
             metadata: sym
                 .metadata
                 .iter()
+                .filter(|(k, _)| !SHARED_FACTS.contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.replace('\r', "")))
                 .collect(),
         })
@@ -422,6 +464,10 @@ fn without_comments(line: &str) -> String {
     out
 }
 
+/// Facts that follow from the text of an item and of all others of its name, so
+/// that they change when one of the others does.
+const SHARED_FACTS: [&str; 3] = [META_CALL_SCOPE, META_CALL_PARAMS, META_MOD_FILE];
+
 #[derive(PartialEq, Eq)]
 struct Fingerprint {
     text: String,
@@ -429,67 +475,216 @@ struct Fingerprint {
     metadata: Vec<(String, String)>,
 }
 
-/// Match by key. A current symbol equal to a not yet used previous one is
-/// unchanged; previous ones beyond the current count are missing. A change
-/// entry is left out when the texts cannot be compared.
+/// The items around a symbol, from the outermost: its inline modules, and the
+/// first line of each item with the attributes above it.
+#[derive(Clone, Default)]
+struct Around<'a> {
+    modules: Vec<&'a str>,
+    heads: Vec<String>,
+}
+
+/// A symbol with what decides its counterpart in the other version.
+struct Candidate<'a> {
+    print: Option<Fingerprint>,
+    sym: &'a Symbol,
+    around: Around<'a>,
+}
+
+impl Candidate<'_> {
+    /// All `cfg` that are written above it.
+    fn conditions(&self) -> Vec<&str> {
+        let text = self.print.as_ref().map_or("", |print| print.text.as_str());
+        let mut attributes = attributes_and_item(text).0;
+        attributes.retain(|a| a.starts_with("#[cfg("));
+        attributes
+    }
+
+    /// The attributes and the item without its visibility.
+    fn bare_text(&self) -> Option<(Vec<&str>, &str)> {
+        let (attributes, item) = attributes_and_item(&self.print.as_ref()?.text);
+        Some((attributes, without_visibility(item)))
+    }
+}
+
+/// The Rust attributes that `text` starts with, and the rest of it.
+fn attributes_and_item(text: &str) -> (Vec<&str>, &str) {
+    let mut attributes = Vec::new();
+    let mut rest = text.trim_start();
+    while rest.starts_with("#[") {
+        let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+        let end = rest.char_indices().find_map(|(at, c)| {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '[' if !quoted => depth += 1,
+                ']' if !quoted => depth -= 1,
+                _ => {}
+            }
+            (depth == 0 && c == ']').then_some(at + 1)
+        });
+        let Some(end) = end else { break };
+        attributes.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    (attributes, rest)
+}
+
+/// `item` without the `pub` or `pub(..)` that it starts with.
+fn without_visibility(item: &str) -> &str {
+    let Some(rest) = item.strip_prefix("pub") else {
+        return item;
+    };
+    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return item;
+    }
+    let rest = rest.trim_start();
+    match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+        Some((_, rest)) => rest.trim_start(),
+        None => rest,
+    }
+}
+
+/// How near two items of one name are to each other.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Inside the same items, such as modules and `impl` blocks, and with the same
+    /// `cfg` conditions on all of them.
+    Same,
+    Module,
+    File,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    Equal,
+    /// Only the visibility differs.
+    SameText,
+    SameVisibility,
+    /// An exported one goes first, then an internal one, so that lost access is
+    /// not missed.
+    Any,
+}
+
+/// One name can stand for several items, such as of two inline modules or `cfg`
+/// twins. An item keeps its counterpart in its own place; only what finds none
+/// there can have come from elsewhere in the file.
+const PLACES: [Place; 3] = [Place::Same, Place::Module, Place::File];
+const FITS: [Fit; 4] = [Fit::Equal, Fit::SameText, Fit::SameVisibility, Fit::Any];
+
+/// The index in `old` of the counterpart of `new`, and whether another one is as
+/// near. Then not even an equal text is proof, as the other one can have got it.
+fn counterpart(
+    old: &[Candidate],
+    new: &Candidate,
+    place: Place,
+    fit: Fit,
+) -> Option<(usize, bool)> {
+    let near = |o: &&Candidate| match place {
+        Place::Same => o.around.heads == new.around.heads && o.conditions() == new.conditions(),
+        Place::Module => o.around.modules == new.around.modules,
+        Place::File => true,
+    };
+    let find = |fits: &dyn Fn(&Candidate) -> bool| old.iter().position(|o| near(&o) && fits(o));
+    let at = match fit {
+        Fit::Equal => find(&|o| new.print.is_some() && o.print == new.print),
+        Fit::SameText => {
+            let text = new.bare_text()?;
+            find(&|o| o.bare_text().as_ref() == Some(&text))
+        }
+        Fit::SameVisibility => find(&|o| {
+            (o.sym.is_public, o.sym.is_exported()) == (new.sym.is_public, new.sym.is_exported())
+        }),
+        Fit::Any => find(&|o| o.sym.is_exported())
+            .or_else(|| find(&|o| o.sym.is_public))
+            .or_else(|| find(&|_| true)),
+    }?;
+    Some((at, old.iter().filter(near).count() > 1))
+}
+
+/// Match by key, then by `PLACES` and `FITS`. A current symbol equal to its previous one
+/// is unchanged; previous ones without a counterpart are missing. A change entry
+/// is left out when the texts cannot be compared.
 fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolComparison {
-    let mut unused: BTreeMap<String, Vec<(Option<Fingerprint>, &Symbol)>> = BTreeMap::new();
+    let mut around_old = old.around();
+    let mut around_new = new.around();
+    let mut unused: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
     for (index, sym) in old.symbols.iter().enumerate() {
         unused
             .entry(symbol_match_key(sym))
             .or_default()
-            .push((old.fingerprint(index), sym));
+            .push(Candidate {
+                print: old.fingerprint(index),
+                sym,
+                around: std::mem::take(&mut around_old[index]),
+            });
     }
-    let known: HashSet<String> = unused.keys().cloned().collect();
+    let not_comparable: HashSet<String> = unused
+        .iter()
+        .filter(|(_, candidates)| candidates.iter().any(|c| c.print.is_none()))
+        .map(|(key, _)| key.clone())
+        .collect();
 
     let mut result = SymbolComparison::default();
     let mut added = Vec::new();
-    let mut edited = Vec::new();
-    // Equal texts are paired first, so that an edited twin cannot take them.
+    let mut open = Vec::new();
     for (index, sym) in new.symbols.iter().enumerate() {
         let key = symbol_match_key(sym);
-        let mine = new.fingerprint(index);
-        if !known.contains(&key) {
-            added.push((sym, mine));
-            continue;
-        }
-        let equal = unused.get_mut(&key).and_then(|candidates| {
-            let at = candidates
-                .iter()
-                .position(|(theirs, _)| mine.is_some() && *theirs == mine)?;
-            Some(candidates.swap_remove(at))
-        });
-        if equal.is_some() {
-            result
-                .symbol_changes
-                .insert(symbol_id(sym), SymbolChange::Unchanged);
+        if unused.contains_key(&key) {
+            let mine = Candidate {
+                print: new.fingerprint(index),
+                sym,
+                around: std::mem::take(&mut around_new[index]),
+            };
+            open.push((key, mine));
         } else {
-            edited.push((sym, key, mine));
+            added.push((sym, new.fingerprint(index)));
         }
     }
 
-    for (sym, key, mine) in edited {
-        if !is_surface(sym) {
+    let mut edited = Vec::new();
+    // Exported ones whose counterpart could be that of another item too.
+    let mut doubtful: BTreeMap<String, Vec<&Symbol>> = BTreeMap::new();
+    let passes = PLACES
+        .iter()
+        .flat_map(|p| FITS.iter().map(move |f| (*p, *f)));
+    for (place, fit) in passes {
+        let mut without = Vec::new();
+        for (key, mine) in open {
+            let found = unused.get_mut(&key).and_then(|candidates| {
+                counterpart(candidates, &mine, place, fit)
+                    .map(|(at, doubt)| (candidates.swap_remove(at).sym, doubt))
+            });
+            let Some((old, doubt)) = found else {
+                without.push((key, mine));
+                continue;
+            };
+            if doubt && old.is_exported() {
+                doubtful.entry(key.clone()).or_default().push(old);
+            }
+            let id = symbol_id(mine.sym);
+            if fit == Fit::Equal {
+                result.symbol_changes.insert(id, SymbolChange::Unchanged);
+                continue;
+            }
+            if old.is_exported() && !mine.sym.is_exported() {
+                result.narrowed.insert(id);
+            } else if old.is_public && !mine.sym.is_public {
+                result.narrowed_internal.insert(id);
+            }
+            edited.push((key, mine));
+        }
+        open = without;
+    }
+    // What is still open is one more item of a known name.
+    for (key, mine) in edited.into_iter().chain(open) {
+        if !is_surface(mine.sym) {
             result.private_changed = true;
         }
-        let Some(candidates) = unused.get_mut(&key) else {
-            continue;
-        };
-        let comparable = mine.is_some() && candidates.iter().all(|(theirs, _)| theirs.is_some());
-        if comparable {
+        if mine.print.is_some() && !not_comparable.contains(&key) {
             result
                 .symbol_changes
-                .insert(symbol_id(sym), SymbolChange::Modified);
-        }
-        // The previous symbol this one replaces; a public one for a private
-        // one means that callers lost access.
-        let public_at = candidates.iter().position(|(_, old)| old.is_public);
-        let at = public_at.unwrap_or(0);
-        if at < candidates.len() {
-            candidates.swap_remove(at);
-            if !sym.is_public && public_at.is_some() {
-                result.narrowed.insert(symbol_id(sym));
-            }
+                .insert(symbol_id(mine.sym), SymbolChange::Modified);
         }
     }
 
@@ -499,8 +694,8 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         let same = renamed
             && mine.is_some()
             && unused.values_mut().any(|candidates| {
-                let at = candidates.iter().position(|(theirs, old)| {
-                    old.kind == sym.kind && old.name == sym.name && *theirs == mine
+                let at = candidates.iter().position(|old| {
+                    old.sym.kind == sym.kind && old.sym.name == sym.name && old.print == mine
                 });
                 at.map(|at| candidates.swap_remove(at)).is_some()
             });
@@ -516,7 +711,7 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
     }
 
     // What is left over has no counterpart.
-    result.private_changed |= unused.values().flatten().any(|(_, old)| !is_surface(old));
+    result.private_changed |= unused.values().flatten().any(|old| !is_surface(old.sym));
     result.missing = old
         .symbols
         .iter()
@@ -524,9 +719,17 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
             is_surface(sym)
                 && unused
                     .get(&symbol_match_key(sym))
-                    .is_some_and(|left| left.iter().any(|(_, old)| std::ptr::eq(*old, *sym)))
+                    .is_some_and(|left| left.iter().any(|old| std::ptr::eq(old.sym, *sym)))
         })
-        .cloned()
+        .map(|sym| {
+            // In doubt it is the exported one that is gone, so that no lost
+            // public item is told as an internal one.
+            let exported = doubtful
+                .get_mut(&symbol_match_key(sym))
+                .filter(|_| !sym.is_exported())
+                .and_then(Vec::pop);
+            exported.unwrap_or(sym).clone()
+        })
         .collect();
     let current: HashSet<String> = new.symbols.iter().map(symbol_match_key).collect();
     result.removed_callables = old
@@ -538,7 +741,7 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
                 && !current.contains(&key)
                 && unused
                     .get(&key)
-                    .is_some_and(|left| left.iter().any(|(_, old)| std::ptr::eq(*old, *sym)))
+                    .is_some_and(|left| left.iter().any(|old| std::ptr::eq(old.sym, *sym)))
         })
         .cloned()
         .collect();
@@ -553,7 +756,7 @@ mod tests {
     use crate::impact::analysis::semantic::SemanticImpactProvider;
     use crate::impact::enrichment::signature_delta::SignatureDeltaProvider;
     use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
-    use crate::impact::packet::RiskImpact;
+    use crate::impact::packet::{RiskImpact, RiskLevel};
     use crate::policy::rules::Rules;
     use crate::state::storage::StorageManager;
     use std::collections::HashMap;
@@ -874,6 +1077,454 @@ mod tests {
         fs::write(dir.path().join("lib.rs"), base.replace("    2", "    20")).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
         assert_eq!(impact.reasons, vec!["Public symbol modified: run"]);
+    }
+
+    #[test]
+    fn visibility_decides_the_word_and_the_weight() {
+        for (from, to, reason, weight) in [
+            ("pub", "pub(crate)", "Public symbol modified: a", 30),
+            ("pub", "", "Public symbol modified: a", 30),
+            ("pub(crate)", "pub", "Public symbol modified: a", 30),
+            ("", "pub", "Public symbol modified: a", 30),
+            ("pub(crate)", "", "Internal symbol modified: a", 30),
+            ("", "pub(crate)", "Internal symbol modified: a", 30),
+            (
+                "pub(crate)",
+                "pub(super)",
+                "Internal symbol modified: a",
+                30,
+            ),
+        ] {
+            let dir = repo_with(&format!("{from} fn a() {{}}\n"));
+            fs::write(dir.path().join("lib.rs"), format!("{to} fn a() {{}}\n")).unwrap();
+            let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
+            assert_eq!(impact.reasons, vec![reason], "{from} -> {to}");
+            assert_eq!(impact.weight, weight, "{from} -> {to}");
+        }
+    }
+
+    /// Weight and level after `lib.rs` changes from `before` to `after`.
+    fn level(before: &str, after: &str) -> (u32, RiskLevel) {
+        let dir = repo_with(before);
+        fs::write(dir.path().join("lib.rs"), after).unwrap();
+        let mut packet = loaded(dir.path(), "lib.rs", "Modified", None);
+        let weight = score(&packet).weight;
+        packet.finalize_risk_level(weight, false);
+        (weight, packet.risk_level)
+    }
+
+    #[test]
+    fn internal_edits_rank_between_private_and_public_ones() {
+        let two = |visibility: &str| {
+            let before = format!(
+                "{visibility} fn a() -> u8 {{\n    1\n}}\n\n{visibility} fn b() -> u8 {{\n    2\n}}\n"
+            );
+            let after = before.replace("    1", "    10").replace("    2", "    20");
+            level(&before, &after)
+        };
+        assert_eq!(two("pub(crate)"), (45, RiskLevel::Medium));
+        assert_eq!(two("pub"), (60, RiskLevel::High));
+
+        // The same edit beside a public symbol, private and internal.
+        let one = |visibility: &str| {
+            let before = format!("pub fn keep() {{}}\n\n{visibility} fn a() -> u8 {{\n    1\n}}\n");
+            level(&before, &before.replace("    1", "    10"))
+        };
+        assert_eq!(one("pub(crate)"), (30, RiskLevel::Medium));
+        assert!(one("pub(crate)").1 >= one("").1);
+    }
+
+    #[test]
+    fn internal_symbols_are_added_and_removed_under_their_own_name() {
+        let before = "pub(super) fn gone() {}\n";
+        assert_eq!(
+            edit("lib.rs", before, "pub(crate) fn fresh() {}\n"),
+            vec![
+                "Internal symbol removed: gone",
+                "Internal symbol added: fresh",
+            ]
+        );
+    }
+
+    /// Two items `run`, in the modules `a` and `b`; an empty text is no item.
+    fn two_modules(a: &str, b: &str) -> String {
+        format!("mod a {{\n{a}\n}}\nmod b {{\n{b}\n}}\n")
+    }
+
+    #[test]
+    fn items_of_one_name_are_paired_in_their_place() {
+        let krate = |n: u8| format!("    pub(crate) fn run() -> u8 {{\n        {n}\n    }}");
+        let open = |n: u8| format!("    pub fn run() -> u8 {{\n        {n}\n    }}");
+        let own = |n: u8| format!("    fn run() -> u8 {{\n        {n}\n    }}");
+        let before = two_modules(&krate(1), &open(2));
+        for (after, mut expected) in [
+            // The public one is removed and the internal one edited.
+            (
+                two_modules(&krate(11), ""),
+                vec![
+                    "Public symbol removed: run",
+                    "Internal symbol modified: run",
+                ],
+            ),
+            // Both bodies are edited.
+            (
+                two_modules(&krate(11), &open(22)),
+                vec![
+                    "Internal symbol modified: run",
+                    "Public symbol modified: run",
+                ],
+            ),
+            // The public one becomes internal as well.
+            (
+                two_modules(&krate(11), &krate(22)),
+                vec![
+                    "Internal symbol modified: run",
+                    "Public symbol modified: run",
+                ],
+            ),
+            // The internal one becomes public, the public one is removed.
+            (
+                two_modules(&open(1), ""),
+                vec!["Public symbol modified: run", "Public symbol removed: run"],
+            ),
+            // The same, but with the text of the removed one.
+            (
+                two_modules(&open(2), ""),
+                vec!["Public symbol modified: run", "Public symbol removed: run"],
+            ),
+            // They change places.
+            (
+                two_modules(&open(2), &krate(1)),
+                vec!["Public symbol modified: run", "Public symbol modified: run"],
+            ),
+            // The internal one is removed, the public one is private now.
+            (
+                two_modules("", &own(3)),
+                vec![
+                    "Internal symbol removed: run",
+                    "Public symbol modified: run",
+                ],
+            ),
+        ] {
+            let mut reasons = edit("lib.rs", &before, &after);
+            reasons.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(reasons, expected, "{after}");
+        }
+    }
+
+    #[test]
+    fn cfg_twins_are_paired_by_their_condition() {
+        let gone = ["Public symbol modified: run", "Public symbol removed: run"];
+        let sorted = |mut reasons: Vec<String>| {
+            reasons.sort_unstable();
+            reasons
+        };
+        let item = |cfg: &str, code: &str| format!("#[cfg({cfg})]\n{code}\n");
+        let before = [
+            item("unix", "pub fn run() -> u8 { 1 }"),
+            item("windows", "pub(crate) fn run() -> u8 { 2 }"),
+        ]
+        .concat();
+        for body in [2, 22] {
+            let after = item("windows", &format!("pub fn run() -> u8 {{ {body} }}"));
+            assert_eq!(sorted(edit("lib.rs", &before, &after)), gone, "{after}");
+        }
+        // The twins are modules.
+        let twin = |cfg: &str, code: &str| item(cfg, &format!("mod imp {{\n{code}\n}}"));
+        let before = [
+            twin("unix", "    pub fn run() -> u8 { 1 }"),
+            twin("windows", "    pub(crate) fn run() -> u8 { 2 }"),
+        ]
+        .concat();
+        for body in [2, 22] {
+            let after = twin("windows", &format!("    pub fn run() -> u8 {{ {body} }}"));
+            assert_eq!(sorted(edit("lib.rs", &before, &after)), gone, "{after}");
+        }
+    }
+
+    #[test]
+    fn an_item_of_a_renamed_module_is_known_by_its_text() {
+        let before = "mod a {\n    pub(crate) fn run() -> u8 { 1 }\n}\nmod b {\n    pub fn run() -> u8 { 2 }\n}\n";
+        let after = "mod z {\n    pub fn run() -> u8 { 1 }\n}\nmod b {\n}\n";
+        let reasons = edit("lib.rs", before, after);
+        assert!(
+            reasons.contains(&"Public symbol removed: run".to_string()),
+            "{reasons:?}"
+        );
+        assert!(
+            !reasons.iter().any(|r| r.starts_with("Internal")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn a_removed_item_is_internal_only_without_doubt() {
+        let sorted = |mut reasons: Vec<String>| {
+            reasons.sort_unstable();
+            reasons
+        };
+        let twins = |head: [&str; 2], inner: [&str; 2]| {
+            let block = |i: usize| format!("{}\n    {}\n}}\n", head[i], inner[i]);
+            [block(0), block(1)]
+        };
+        let (open, krate) = (
+            "pub fn run() -> u8 { 1 }",
+            "pub(crate) fn run() -> u8 { 2 }",
+        );
+        let blocks = twins(
+            ["#[cfg(unix)]\nimpl S {", "#[cfg(windows)]\nimpl S {"],
+            [open, krate],
+        );
+        let stacked = [
+            format!("#[cfg(feature = \"x\")]\n#[cfg(unix)]\n{open}\n"),
+            format!("#[cfg(feature = \"x\")]\n#[cfg(windows)]\n{krate}\n"),
+        ];
+        let reworded = [
+            format!("#[cfg(unix)]\n{open}\n"),
+            format!("#[cfg(windows)]\n{krate}\n"),
+        ];
+        for (before, condition) in [
+            (blocks, "windows"),
+            (stacked, "windows"),
+            (reworded, "not(unix)"),
+        ] {
+            let after = before[1]
+                .replace(
+                    "pub(crate) fn run() -> u8 { 2 }",
+                    "pub fn run() -> u8 { 22 }",
+                )
+                .replace("cfg(windows)", &format!("cfg({condition})"));
+            let reasons = sorted(edit("lib.rs", &before.concat(), &after));
+            assert_eq!(
+                reasons.iter().filter(|r| r.contains("removed")).count(),
+                1,
+                "{reasons:?}"
+            );
+            assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.starts_with("Public symbol removed: ")),
+                "{after}{reasons:?}"
+            );
+        }
+        // The internal twin is known by its condition.
+        let before = [
+            "#[cfg(a)]\n#[cfg(unix)]\n",
+            open,
+            "\n#[cfg(a)]\n#[cfg(windows)]\n",
+            krate,
+            "\n",
+        ]
+        .concat();
+        let after = "#[cfg(a)]\n#[cfg(unix)]\npub fn run() -> u8 { 11 }\n";
+        assert_eq!(
+            sorted(edit("lib.rs", &before, after)),
+            [
+                "Internal symbol removed: run",
+                "Public symbol modified: run"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_untouched_namesake_does_not_take_the_place_of_a_removed_item() {
+        let sorted = |mut reasons: Vec<String>| {
+            reasons.sort_unstable();
+            reasons
+        };
+        let block = |head: &str, code: &str| format!("{head} {{\n    {code}\n}}\n");
+        let open = "pub fn run() -> u8 { 1 }";
+        let krate = "pub(crate) fn run() -> u8 { 1 }";
+        for [first, second] in [
+            ["impl W<u8>", "impl W<u16>"],
+            ["#[cfg(unix)]\nimpl W", "#[cfg(windows)]\nimpl W"],
+            [
+                "#[cfg(a)]\n#[cfg(unix)]\nmod imp",
+                "#[cfg(a)]\n#[cfg(windows)]\nmod imp",
+            ],
+        ] {
+            let before = [block(first, open), block(second, krate)].concat();
+            // Only the public one is deleted.
+            let reasons = sorted(edit("lib.rs", &before, &block(second, krate)));
+            assert!(
+                reasons.len() == 1 && reasons[0].starts_with("Public symbol removed: "),
+                "{first}: {reasons:?}"
+            );
+            // The other one also becomes public, also with another text, or private.
+            for code in [open, "pub fn run() -> u8 { 2 }", "fn run() -> u8 { 2 }"] {
+                let reasons = edit("lib.rs", &before, &block(second, code));
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|r| r.starts_with("Public symbol removed: "))
+                        && !reasons
+                            .iter()
+                            .any(|r| r.starts_with("Internal symbol removed: ")),
+                    "{first}, {code}: {reasons:?}"
+                );
+            }
+        }
+    }
+
+    /// An item `run` with its visibility and body.
+    type Run = (&'static str, u8);
+
+    /// The visibilities of the removed items `run`, and how many of the others are
+    /// unchanged, as the comparison sees it.
+    fn removed_and_unchanged(before: &str, after: &str) -> (Vec<&'static str>, usize) {
+        let path = Path::new("lib.rs");
+        let parse = |text: &str| {
+            let symbols = languages::parse_symbols(path, text).unwrap().unwrap();
+            (symbols, languages::syntax_facts(path, text).unwrap())
+        };
+        let (old, new) = (parse(before), parse(after));
+        let result = compare_symbols(
+            &Version::new(before, &old.0, &old.1, false),
+            &Version::new(after, &new.0, &new.1, false),
+            false,
+        );
+        let is_run = |sym: &&Symbol| is_callable(sym);
+        let mut removed: Vec<&str> = result
+            .missing
+            .iter()
+            .filter(is_run)
+            .map(|s| if s.is_exported() { "pub" } else { "pub(crate)" })
+            .collect();
+        removed.sort_unstable();
+        let unchanged = new.0.iter().filter(is_run).filter(|sym| {
+            result.symbol_changes.get(&symbol_id(sym)) == Some(&SymbolChange::Unchanged)
+        });
+        (removed, unchanged.count())
+    }
+
+    /// Two items of one name go through every combination of place, visibility,
+    /// body, order and removal.
+    #[test]
+    fn no_removed_public_item_is_told_as_internal() {
+        // The heads of the places, and whether they tell the items apart.
+        let places = [
+            (["mod a {", "mod b {"], true),
+            (["impl W<u8> {", "impl W<u16> {"], true),
+            (
+                ["#[cfg(unix)]\nimpl W {", "#[cfg(windows)]\nimpl W {"],
+                true,
+            ),
+            (
+                [
+                    "#[cfg(a)]\n#[cfg(unix)]\nmod imp {",
+                    "#[cfg(a)]\n#[cfg(windows)]\nmod imp {",
+                ],
+                true,
+            ),
+            (["#[cfg(unix)]", "#[cfg(windows)]"], true),
+            (["impl W {", "impl W {"], false),
+        ];
+        let write = |heads: &[&str; 2], items: [Option<Run>; 2], reverse: bool| {
+            let mut parts: Vec<String> = Vec::new();
+            for (head, item) in heads.iter().zip(items) {
+                let Some((visibility, body)) = item else {
+                    continue;
+                };
+                let end = if head.ends_with('{') { "\n}" } else { "" };
+                parts.push(format!(
+                    "{head}\n{visibility} fn run() -> u8 {{ {body} }}{end}\n"
+                ));
+            }
+            if reverse {
+                parts.reverse();
+            }
+            parts.concat()
+        };
+        for (heads, told_apart) in &places {
+            for (visibilities, bodies) in
+                [["pub", "pub(crate)"], ["pub(crate)", "pub"], ["pub", "pub"]]
+                    .iter()
+                    .flat_map(|v| [[1, 1], [1, 2]].map(|b| (v, b)))
+            {
+                let old: [Run; 2] = [0, 1].map(|i| (visibilities[i], bodies[i]));
+                let before = write(heads, old.map(Some), false);
+                let later = |i: usize| {
+                    let kept = ["pub", "pub(crate)", ""]
+                        .into_iter()
+                        .flat_map(move |v| [bodies[i], bodies[1 - i], 3].map(|b| Some((v, b))));
+                    kept.chain([None])
+                };
+                for (first, second) in later(0).flat_map(|f| later(1).map(move |s| (f, s))) {
+                    let new = [first, second];
+                    let mut gone: Vec<&str> = [0, 1]
+                        .into_iter()
+                        .filter(|i| new[*i].is_none())
+                        .map(|i| old[i].0)
+                        .collect();
+                    gone.sort_unstable();
+                    let same = [0, 1].iter().filter(|i| new[**i] == Some(old[**i])).count();
+                    for reverse in [false, true] {
+                        let after = write(heads, new, reverse);
+                        let (removed, unchanged) = removed_and_unchanged(&before, &after);
+                        let case = format!("before:\n{before}\nafter:\n{after}");
+                        if *told_apart {
+                            assert_eq!((&removed, unchanged), (&gone, same), "{case}");
+                        } else {
+                            let public = |all: &[&str]| all.iter().filter(|v| **v == "pub").count();
+                            assert_eq!(removed.len(), gone.len(), "{case}");
+                            assert!(public(&removed) >= public(&gone), "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_visibility_of_the_item_is_left_out() {
+        for (item, bare) in [
+            ("pub fn f() {}", "fn f() {}"),
+            ("pub(crate) fn f() {}", "fn f() {}"),
+            ("pub (in a::b) fn f() {}", "fn f() {}"),
+            (
+                "pub(super) struct S {\n    pub a: u8,",
+                "struct S {\n    pub a: u8,",
+            ),
+            ("pub\nfn é() {}", "fn é() {}"),
+            ("public()", "public()"),
+            ("def run(pub):", "def run(pub):"),
+        ] {
+            assert_eq!(without_visibility(item), bare);
+        }
+        let text = "#[cfg(unix)]\n#[doc(alias = \"pub ]\\\"\")] #[a([1])]\npub fn f() {}";
+        assert_eq!(
+            attributes_and_item(text),
+            (
+                vec!["#[cfg(unix)]", "#[doc(alias = \"pub ]\\\"\")]", "#[a([1])]"],
+                "pub fn f() {}"
+            )
+        );
+        assert_eq!(attributes_and_item("#[open"), (vec![], "#[open"));
+    }
+
+    #[test]
+    fn a_moved_item_beside_its_namesake_is_unchanged() {
+        let item = "    pub fn run() -> u8 {\n        2\n    }";
+        let before = format!("{item}\nmod b {{\n}}\n");
+        let after = format!("mod b {{\n{item}\n}}\n");
+        let reasons = edit("lib.rs", &before, &after);
+        assert!(!reasons.iter().any(|r| r.contains("run")), "{reasons:?}");
+    }
+
+    #[test]
+    fn an_edited_cfg_twin_does_not_change_the_other() {
+        let before =
+            "#[cfg(unix)]\npub(crate) struct S(u8);\n#[cfg(windows)]\npub(crate) struct S(u16);\n";
+        let after = before.replace("pub(crate) struct S(u16)", "pub struct S(u16)");
+        assert_eq!(
+            edit("lib.rs", before, &after),
+            vec!["Public symbol modified: S"]
+        );
+        assert_eq!(
+            edit("lib.rs", &after, before),
+            vec!["Public symbol modified: S"]
+        );
     }
 
     #[test]

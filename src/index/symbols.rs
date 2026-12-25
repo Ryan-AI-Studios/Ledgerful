@@ -74,3 +74,14 @@ pub struct Symbol {
     #[serde(default)]
     pub metadata: std::collections::BTreeMap<String, String>,
 }
+
+/// `metadata` key of a Rust item whose visibility is narrower than `pub`, such as
+/// `pub(crate)`. Such an item still has `is_public`.
+pub const META_NARROWED_VISIBILITY: &str = "narrowedVisibility";
+
+impl Symbol {
+    /// Public beyond its crate as far as its own modifier says.
+    pub fn is_exported(&self) -> bool {
+        self.is_public && !self.metadata.contains_key(META_NARROWED_VISIBILITY)
+    }
+}

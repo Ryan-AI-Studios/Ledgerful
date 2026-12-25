@@ -2438,6 +2438,36 @@ fn risk_reasons_that_do_not_fit_name_the_edit_first() {
     assert_eq!(selected.omitted, Some(4));
 }
 
+/// Sorted by name alone, the internal kinds would take the places of the public
+/// ones.
+#[test]
+fn internal_symbols_do_not_push_public_ones_out() {
+    let mut reasons = numbered("Code outside known symbols changed", 1);
+    for kind in [
+        "Data model changed",
+        "Internal symbol added",
+        "Internal symbol modified",
+        "Internal symbol removed",
+        "Private code changed",
+        "Public symbol added",
+        "Public symbol modified",
+    ] {
+        reasons.extend(numbered(kind, 1));
+    }
+    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    assert_eq!(
+        selected.chosen,
+        [
+            "Code outside known symbols changed: 01",
+            "Data model changed: 01",
+            "Private code changed: 01",
+            "Public symbol added: 01",
+            "Public symbol modified: 01",
+        ]
+    );
+    assert_eq!(selected.omitted, Some(3));
+}
+
 #[test]
 fn risk_reasons_of_only_circumstances_take_turns() {
     let mut reasons = vec!["(escalated due to 2 changed file(s))".to_string()];
@@ -2586,6 +2616,15 @@ fn risk_reason_kinds_have_their_rank() {
             2,
         ),
         ("Public API route change: GET /a", 2),
+        ("Internal symbol removed: a", 3),
+        ("Internal symbol deleted: a", 3),
+        ("Internal symbol added: a", 3),
+        ("Internal symbol modified: a", 3),
+        ("Internal symbol in a changed file: a", 3),
+        (
+            "Internal API present (prospective): a (1 internal symbol(s))",
+            3,
+        ),
         ("Entry point changed: a", 2),
         ("Handler in a changed file: a", 2),
         ("Data model changed: A (struct)", 2),

@@ -90,8 +90,9 @@ the merge base of a `--base-ref` run):
 | New file or new symbol | `Public symbol added: {name}` | yes |
 | Its own text changed | `Public symbol modified: {name}` | yes |
 | Removed from a file that is still there | `Public symbol removed: {name}` | yes |
-| Stopped being public | `Public symbol modified: {name}` | yes |
-| Deleted file | none (its symbols are not read) | none |
+| Stopped being public, also by becoming `pub(crate)` | `Public symbol modified: {name}` | yes |
+| Rust `pub(crate)`, `pub(super)`, `pub(self)` or `pub(in ..)`, also one that becomes private | `Internal symbol ...: {name}`, with the same endings | the first of a file as a public one, each further one half |
+| Deleted file | `Public symbol removed: {name}` (`Internal symbol removed` for an internal one) for each public or internal function and method, unless another changed file gained it | yes |
 | Previous version not readable or not parsed | `Public symbol in a changed file: {name}` | yes |
 | Unchanged, also when moved or in a renamed file | none | none |
 | Only `#[cfg(test)]` items of a Rust file differ | none, also no `Signature changed` | none |
@@ -105,7 +106,8 @@ What counts as a symbol's text, and what is not seen, is described in
 On **prospective** `--paths` (`analysisMode=prospective`), the semantic provider
 emits one file-level
 `Public API present (prospective): {path} ({n} public symbol(s))` at weight 0
-instead (0284). Signature shape risk sits **beside** these reasons with distinct
+instead (0284), or `Internal API present (prospective): {path} ({n} internal symbol(s))`
+when the file has only internal ones. Signature shape risk sits **beside** these reasons with distinct
 wording (`Signature changed: …`).
 
 ## See also

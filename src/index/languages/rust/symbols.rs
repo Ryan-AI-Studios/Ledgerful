@@ -3,7 +3,7 @@ use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
-use crate::index::symbols::{Symbol, SymbolKind};
+use crate::index::symbols::{META_NARROWED_VISIBILITY, Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
 use std::collections::BTreeMap;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
@@ -102,6 +102,15 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                     for child in node.children(&mut cursor) {
                         if child.kind() == "visibility_modifier" {
                             is_public = true;
+                            // `pub(..)` and `crate` reach less far than `pub`.
+                            if child.utf8_text(content.as_bytes()).ok().map(str::trim)
+                                != Some("pub")
+                            {
+                                metadata.insert(
+                                    META_NARROWED_VISIBILITY.to_string(),
+                                    "true".to_string(),
+                                );
+                            }
                         }
                         if child.kind() == "abi"
                             && let Ok(abi_text) = child.utf8_text(content.as_bytes())
@@ -646,6 +655,96 @@ pub(crate) fn cfg_attr_is_exact_test(attr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `(name, is_public, is_exported)` of every symbol of `content`.
+    fn visibility(content: &str) -> Vec<(String, bool, bool)> {
+        let symbols = extract_symbols(content).unwrap().unwrap();
+        symbols
+            .iter()
+            .map(|s| (s.name.clone(), s.is_public, s.is_exported()))
+            .collect()
+    }
+
+    #[test]
+    fn a_narrower_modifier_is_public_but_not_exported() {
+        for modifier in [
+            "pub(crate)",
+            "pub (crate)",
+            "pub(super)",
+            "pub(self)",
+            "pub(in crate::a)",
+        ] {
+            for item in [
+                "fn x() {}",
+                "struct x;",
+                "enum x {}",
+                "trait x {}",
+                "type x = u8;",
+                "mod x {}",
+                "use a::x;",
+            ] {
+                let content = format!("{modifier} {item}");
+                assert_eq!(
+                    visibility(&content),
+                    [("x".to_string(), true, false)],
+                    "{content}"
+                );
+            }
+        }
+        assert_eq!(visibility("pub fn x() {}"), [("x".to_string(), true, true)]);
+        assert_eq!(visibility("pub use a::x;"), [("x".to_string(), true, true)]);
+        assert_eq!(visibility("fn x() {}"), [("x".to_string(), false, false)]);
+    }
+
+    #[test]
+    fn the_visibility_of_a_member_is_not_that_of_its_item() {
+        for content in [
+            "pub struct x { pub(crate) a: u8, pub(super) b: u8 }",
+            "pub struct x(pub(crate) u8);",
+        ] {
+            assert_eq!(
+                visibility(content),
+                [("x".to_string(), true, true)],
+                "{content}"
+            );
+        }
+        let found = visibility("pub mod outer { pub(crate) fn inner() {} }");
+        assert!(
+            found.contains(&("outer".to_string(), true, true)),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&("inner".to_string(), true, false)),
+            "{found:?}"
+        );
+    }
+
+    /// Twins of one name are different items, also when they have a `cfg`.
+    #[test]
+    fn every_item_keeps_its_own_visibility() {
+        for (content, first, second) in [
+            (
+                "#[cfg(unix)]\npub fn f() {}\n#[cfg(windows)]\npub(crate) fn f() {}",
+                true,
+                false,
+            ),
+            (
+                "#[cfg(test)]\npub fn f() {}\n#[cfg(not(test))]\npub(crate) fn f() {}",
+                true,
+                false,
+            ),
+        ] {
+            let found: Vec<bool> = visibility(content).into_iter().map(|v| v.2).collect();
+            assert_eq!(found, [first, second], "{content}");
+        }
+        let found = visibility("mod a { pub fn f() {} }\nmod b { pub(crate) fn f() {} }");
+        for exported in [true, false] {
+            assert!(
+                found.contains(&("f".to_string(), true, exported)),
+                "{found:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_derive_traits_basic() {
