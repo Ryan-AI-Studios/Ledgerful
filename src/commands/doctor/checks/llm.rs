@@ -630,17 +630,11 @@ pub(crate) fn format_active_ask_backend_with(
     if let Some((default, backup)) = crate::local_model::client::backup_names() {
         return format!("{default} \u{2192} {backup} (backup)");
     }
-    use crate::commands::ask::{AnswersFrom, answers_from};
-    let from = answers_from(config, env_reader, dotenv_reader);
-    let machine_chose = crate::local_model::egress::machine_answers().is_some();
+    use crate::commands::ask::{AnswersFrom, answers_from, listed_providers};
     // If user configured a provider priority list, show the full chain
     // with model names (TA14 R6). Uses resolve_provider_entries so env var
     // overrides (LEDGERFUL_ASK_MODEL_N) are reflected in the display.
-    if !machine_chose
-        && !config.ask.providers.priority.is_empty()
-        && let Ok(entries) = crate::commands::ask::resolve_provider_entries(config, None)
-        && !entries.is_empty()
-    {
+    if let Some(entries) = listed_providers(config) {
         let names: Vec<String> = entries
             .iter()
             .map(|e| {
@@ -655,7 +649,7 @@ pub(crate) fn format_active_ask_backend_with(
         return names.join(" → ");
     }
 
-    match from {
+    match answers_from(config, env_reader, dotenv_reader) {
         AnswersFrom::Off => "Off (this machine's setting)".to_string(),
         AnswersFrom::Nothing => "None (set one with `ledgerful config models`)".to_string(),
         AnswersFrom::Cloud { provider, ready } => format!(

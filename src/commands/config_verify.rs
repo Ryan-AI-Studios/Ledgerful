@@ -621,6 +621,17 @@ impl ConfigSection for BackendSection {
             Some("local_model.prefer_local"),
         ));
 
+        if let Some(listed) = ask::listed_providers(config) {
+            let names: Vec<&str> = listed.iter().map(|e| e.backend.display_name()).collect();
+            rows.push(ConfigRow::new(
+                "type",
+                names.join(" \u{2192} "),
+                ValueSource::Auto,
+                None,
+            ));
+            return rows;
+        }
+
         let kind = match from {
             AnswersFrom::Off => "Off",
             AnswersFrom::Nothing => "None",

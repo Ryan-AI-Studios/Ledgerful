@@ -313,6 +313,21 @@ pub(crate) enum AnswersFrom {
     Nothing,
 }
 
+/// The services a project's provider list leads to, in the order `ask` tries
+/// them. `None` without a list, and when the machine's choice decides (0773).
+pub(crate) fn listed_providers(
+    config: &Config,
+) -> Option<Vec<crate::config::model::ProviderEntry>> {
+    if config.ask.providers.priority.is_empty()
+        || crate::local_model::egress::machine_answers().is_some()
+    {
+        return None;
+    }
+    resolve_provider_entries(config, None)
+        .ok()
+        .filter(|entries| !entries.is_empty())
+}
+
 pub(crate) fn answers_from(
     config: &Config,
     env_reader: &dyn Fn(&str) -> Option<String>,
@@ -358,8 +373,12 @@ pub(crate) fn answers_from(
         return AnswersFrom::Local;
     }
     // No local server: the completion call asks these in this order.
-    let arms = [Provider::OllamaCloud, Provider::OpenRouter]
-        .map(|provider| (provider, resolve_cloud_arm(provider, &config.local_model)));
+    let arms = [
+        Provider::OllamaCloud,
+        Provider::OpenRouter,
+        Provider::Gemini,
+    ]
+    .map(|provider| (provider, resolve_cloud_arm(provider, &config.local_model)));
     let first = |ready: bool| {
         arms.iter()
             .find(|(_, arm)| arm.is_configured() && matches!(arm, CloudArm::Ready(_)) == ready)

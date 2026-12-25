@@ -2986,6 +2986,15 @@ fn doctor_and_config_verify_name_the_service_that_answers() {
         );
     }
     {
+        let _chosen = override_answers(cloud(Provider::OllamaCloud));
+        expect(
+            &local,
+            "OllamaCloud (Cloud, key or settings missing)",
+            "OllamaCloud",
+            missing,
+        );
+    }
+    {
         let _chosen = override_answers(cloud(Provider::Gemini));
         expect(
             &bare,
@@ -2998,6 +3007,33 @@ fn doctor_and_config_verify_name_the_service_that_answers() {
         let _chosen = override_answers(AnswersMode::Local);
         expect(&local, "Local (127.0.0.1)", "Local", None);
         expect(&bare, none, "None", None);
+    }
+
+    // A project list without a machine choice: a local server comes first (0747).
+    assert_eq!(surfaces(&listed).1, "Local");
+    let mut only_listed = listed.clone();
+    only_listed.local_model.base_url.clear();
+    only_listed.ask.providers.priority.insert(
+        0,
+        crate::config::model::ProviderEntry {
+            backend: Provider::OpenRouter,
+            ..only_listed.ask.providers.priority[0].clone()
+        },
+    );
+    expect(
+        &only_listed,
+        "OpenRouter \u{2192} Gemini",
+        "OpenRouter \u{2192} Gemini",
+        None,
+    );
+    {
+        // Gemini also answers where the project prefers a local model.
+        let _key = TempEnv::set("GEMINI_API_KEY", DUMMY_GEMINI_KEY);
+        let mut prefers_local = bare.clone();
+        for prefer in [false, true] {
+            prefers_local.local_model.prefer_local = prefer;
+            expect(&prefers_local, "Gemini (Cloud)", "Gemini", present);
+        }
     }
 
     // Only a cloud key: that service answers, so it is not called local.
