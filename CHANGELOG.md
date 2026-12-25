@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.26] - 2026-12-25
+
 ### Added
 
 - A changed `Cargo.toml` or `package.json` now gives one risk reason for each dependency that is added, changed or removed, and one for a new or deleted manifest. Before, a new dependency could read `Minimal changes detected`. Normal and build dependencies also add weight, so `riskLevel` can be higher.
