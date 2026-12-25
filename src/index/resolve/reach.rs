@@ -15,6 +15,7 @@ pub(crate) const META_CALL_SCOPE: &str = "callScope";
 pub(crate) const META_CALL_PARAMS: &str = "callParams";
 /// On `mod name;`, one line for each way it can be loaded: empty for the usual
 /// files, a `#[path]` value, or `?file.rs` when only the end of the path is known.
+/// Two empty lines: the usual files, with more than one declaration of the name.
 pub(crate) const META_MOD_FILE: &str = "modFile";
 
 /// `index_metadata` key and value that say the Rust rows carry these facts.

@@ -18,10 +18,9 @@ struct Row {
     marked: bool,
     /// `#[cfg(test)]` stands on it, such as on a test module.
     test_only: bool,
-    /// `#[cfg(test)] mod name;` without `#[path]`. Module declarations of one
-    /// name share a row: it has the attribute and the lines of the last one and
-    /// the file names (`modFile`) of all. So a last one with a body, which stands
-    /// for a file in tests, is known by its lines.
+    /// `#[cfg(test)] mod name;`, the only declaration of this name in its file and
+    /// without `#[path]`: `modFile` is then empty. Declarations of one name share
+    /// a row that has the attribute of the last and the `modFile` of all.
     loads_test_file: bool,
 }
 
@@ -138,8 +137,7 @@ fn in_test_item(row: &Row, rows: &[Row]) -> bool {
 fn rows_of(conn: &Connection, path: &str) -> Result<Vec<Row>> {
     let mut statement = conn
         .prepare_cached(
-            "SELECT ps.symbol_name, ps.byte_start, ps.byte_end, ps.metadata, ps.symbol_kind,
-                    ps.line_start = ps.line_end
+            "SELECT ps.symbol_name, ps.byte_start, ps.byte_end, ps.metadata, ps.symbol_kind
              FROM project_symbols ps
              JOIN project_files pf ON ps.file_id = pf.id
              WHERE pf.file_path = ?1",
@@ -152,7 +150,6 @@ fn rows_of(conn: &Connection, path: &str) -> Result<Vec<Row>> {
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
             let test_only = metadata["cfg"].as_str().is_some_and(cfg_attr_is_exact_test);
-            let one_line: Option<bool> = row.get(5)?;
             Ok(Row {
                 name: row.get(0)?,
                 kind: row.get(4)?,
@@ -160,9 +157,7 @@ fn rows_of(conn: &Connection, path: &str) -> Result<Vec<Row>> {
                 end: row.get(2)?,
                 marked: metadata["test"] == "true",
                 test_only,
-                loads_test_file: test_only
-                    && one_line == Some(true)
-                    && metadata[META_MOD_FILE] == "",
+                loads_test_file: test_only && metadata[META_MOD_FILE] == "",
             })
         })
         .into_diagnostic()?;
@@ -355,6 +350,7 @@ mod tests {
                 ("#[cfg(test)]\nmod support;", true),
                 ("#[cfg(test)]\npub(crate) mod support;", true),
                 ("#[cfg(test)]\n#[allow(dead_code)]\nmod support;", true),
+                ("#[cfg(test)]\npub(in crate::a)\nmod support;", true),
                 ("", false),
                 ("mod support;", false),
                 ("#[cfg(not(test))]\nmod support;", false),
@@ -379,6 +375,19 @@ mod tests {
                     "mod support;\n#[cfg(test)]\nmod tests {\n    mod support {}\n}",
                     false,
                 ),
+                (
+                    "mod support;\n#[cfg(test)]\nmod tests {\n    #[cfg(test)]\n    mod support {}\n}",
+                    false,
+                ),
+                (
+                    "#[cfg(not(test))]\nmod support;\n#[cfg(test)]\nmod support {}",
+                    false,
+                ),
+                (
+                    "#[cfg(unix)]\nmod support;\n#[cfg(test)]\nmod support;",
+                    false,
+                ),
+                ("#[cfg(test)]\nmod support {}", false),
             ] {
                 assert_eq!(
                     below(file, &[(declaring, content)]),
