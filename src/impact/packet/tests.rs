@@ -133,6 +133,7 @@ fn test_schema_stability_golden() {
             caller_symbol_name: "x".to_string(),
             callee_symbol_name: "y".to_string(),
             caller_file_path: PathBuf::from("x.rs"),
+            caller_is_test: false,
         }],
         // Populated → present in exact-key set; empty/default omits blastRadius.
         blast_radius: Some(BlastRadius {
@@ -3040,6 +3041,7 @@ fn test_public_facade_imports_work() {
         caller_symbol_name: "x".to_string(),
         callee_symbol_name: "y".to_string(),
         caller_file_path: std::path::PathBuf::from("x.rs"),
+        caller_is_test: false,
     };
     let _ = BlastRadius {
         depth_requested: 1,

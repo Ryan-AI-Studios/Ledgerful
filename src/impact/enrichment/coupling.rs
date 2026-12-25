@@ -6,6 +6,7 @@ use crate::impact::enrichment::blast::{
     BlastAugment, BlastCaps, NO_CALLER_NOTE, NO_REMOVED_CALLER_NOTE, compute_blast_with_removed,
     derive_structural_couplings, resolve_seeds, unwired_honesty_notes,
 };
+use crate::impact::enrichment::test_callers::mark_test_callers;
 use crate::impact::enrichment::test_gaps::{TestGapsOpts, populate_test_coverage_and_gaps};
 use crate::impact::enrichment::{
     EnrichmentContext, EnrichmentProvider, previous_version, removed_callers,
@@ -178,8 +179,11 @@ impl CouplingProvider {
                 }
 
                 // Derive structural_couplings from hop-1 (single writer — DoD-10)
-                packet
-                    .set_structural_couplings(derive_structural_couplings(&blast, &seeds, packet));
+                let mut callers = derive_structural_couplings(&blast, &seeds, packet);
+                if let Err(e) = mark_test_callers(conn, &mut callers) {
+                    warn!("could not tell tests from other callers: {e}");
+                }
+                packet.set_structural_couplings(callers);
 
                 // Emit blast whenever there is content or honesty (never hide unbound/thin).
                 if !blast.is_empty_for_serde() {

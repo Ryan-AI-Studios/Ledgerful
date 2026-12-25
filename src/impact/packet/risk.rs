@@ -44,6 +44,9 @@ pub struct StructuralCoupling {
     pub caller_symbol_name: String,
     pub callee_symbol_name: String,
     pub caller_file_path: PathBuf,
+    /// Lives for one run only: it orders the callers that a risk reason names.
+    #[serde(skip)]
+    pub caller_is_test: bool,
 }
 
 impl Eq for StructuralCoupling {}
@@ -60,6 +63,7 @@ impl Ord for StructuralCoupling {
             .cmp(&other.caller_symbol_name)
             .then_with(|| self.callee_symbol_name.cmp(&other.callee_symbol_name))
             .then_with(|| self.caller_file_path.cmp(&other.caller_file_path))
+            .then_with(|| self.caller_is_test.cmp(&other.caller_is_test))
     }
 }
 

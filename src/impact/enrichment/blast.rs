@@ -833,6 +833,7 @@ pub fn derive_structural_couplings(
             caller_symbol_name: e.from_symbol.clone(),
             callee_symbol_name: e.to_symbol.clone(),
             caller_file_path: PathBuf::from(&e.from_file),
+            caller_is_test: false,
         })
         .collect();
     out.sort_unstable();

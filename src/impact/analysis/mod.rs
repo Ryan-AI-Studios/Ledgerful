@@ -150,6 +150,7 @@ mod tests {
                 caller_symbol_name: "A".to_string(),
                 callee_symbol_name: "B".to_string(),
                 caller_file_path: PathBuf::from("src/a.rs"),
+                caller_is_test: false,
             });
 
         let rules = Rules::default();

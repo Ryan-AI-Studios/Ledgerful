@@ -81,7 +81,12 @@ pub(super) fn merge(symbols: &mut [Symbol]) {
             .map(str::to_string)
             .collect();
         if !ways.is_empty() {
-            let ways = ways.into_iter().collect::<Vec<_>>().join("\n");
+            let mut ways = ways.into_iter().collect::<Vec<_>>().join("\n");
+            if ways.is_empty() {
+                // The plain file twice: says the same to a reader of the ways,
+                // and that there is more than one declaration.
+                ways.push('\n');
+            }
             for i in twins {
                 symbols[*i]
                     .metadata
@@ -345,6 +350,8 @@ mod tests {
                 "#[cfg(unix)]\n#[path = \"u.rs\"]\nmod m;\n#[cfg(windows)]\nmod m;",
                 Some("\nu.rs"),
             ),
+            ("mod m;\nmod outer { mod m {} }", Some("\n")),
+            ("#[cfg(unix)]\nmod m;\n#[cfg(windows)]\nmod m;", Some("\n")),
             ("mod m {}", None),
             ("mod outer { mod m; }", Some("?m.rs\n?m/mod.rs")),
         ] {
