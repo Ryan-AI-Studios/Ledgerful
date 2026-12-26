@@ -309,6 +309,7 @@ fn a_script_import_that_is_not_relative_is_followed_by_its_end() {
         ("apps/b/src/lib/api/user.ts", "", &["load"]),
         ("apps/a/src/ui/index.ts", "", &[]),
         ("apps/a/src/ui/draw.ts", "", &["draw"]),
+        ("apps/b/src/draw.ts", "", &["draw"]),
         (
             "apps/a/src/tools.ts",
             "",
@@ -441,6 +442,19 @@ fn an_alias_stands_for_the_source_folder_and_not_for_a_feature() {
             &[],
         ),
         ("test/page.test.ts", "import { price } from '@/utils';", &[]),
+        // The folder `packages` is no source folder of `admin`.
+        ("packages/ui/src/Button.tsx", "", &["Button"]),
+        ("packages/web/src/ui/Button.tsx", "", &["Button"]),
+        (
+            "packages/admin/src/page.tsx",
+            "import { Button } from '@/ui';\nimport { Card } from '@/kit/Card';",
+            &[],
+        ),
+        // `@/` can also stand for the folder that `src` is in.
+        ("packages/admin/kit/Card.tsx", "", &["Card"]),
+        ("packages/web/kit/Card.tsx", "", &["Card"]),
+        ("src/fs/promises.tsx", "", &["Read"]),
+        ("src/read.tsx", "import Read from 'fs/promises';", &[]),
     ];
     for (caller, name, expected) in [
         ("src/cart/page.tsx", "price", "src/utils/index.ts:price"),
@@ -449,9 +463,28 @@ fn an_alias_stands_for_the_source_folder_and_not_for_a_feature() {
         ("web/app/page.tsx", "Tab", "AMBIGUOUS"),
         ("web/app/page.tsx", "only", "web/app/only.ts:only"),
         ("test/page.test.ts", "price", "AMBIGUOUS"),
+        ("packages/admin/src/page.tsx", "Button", "AMBIGUOUS"),
+        (
+            "packages/admin/src/page.tsx",
+            "Card",
+            "packages/admin/kit/Card.tsx:Card",
+        ),
+        ("src/read.tsx", "Read", "UNRESOLVED"),
     ] {
         assert_eq!(call(project, caller, name), expected, "{caller} {name}");
         assert_eq!(tag(project, caller, name), expected, "{caller} {name}");
+    }
+}
+
+#[test]
+fn a_file_of_the_tests_is_no_target_of_other_code() {
+    for helper in ["__tests__/helpers.ts", "spec/helpers.ts", "src/a.test.ts"] {
+        let project: [File; 2] = [(helper, "", &["get"]), ("src/page.ts", "", &[])];
+        assert_eq!(
+            call(&project, "src/page.ts", "get"),
+            "UNRESOLVED",
+            "{helper}"
+        );
     }
 }
 
