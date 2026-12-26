@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::index::entrypoint::{EntrypointKind, SymbolClassification};
 use crate::index::languages::typescript::{select_ts_language, select_ts_query};
-use crate::index::symbols::Symbol;
+use crate::index::symbols::{Symbol, SymbolKind};
 
 /// Detect entry points in TypeScript/JavaScript source code.
 pub fn detect_typescript_entrypoints(
@@ -43,8 +43,10 @@ pub fn detect_typescript_entrypoints(
             continue;
         }
 
-        // Check if this is a route handler
-        if let Some(route) = handler_routes.get(&symbol.name) {
+        // A route that names `getUser` never means a method of that name.
+        if symbol.kind != SymbolKind::Method
+            && let Some(route) = handler_routes.get(&symbol.name)
+        {
             results.push(SymbolClassification {
                 position: Some(position),
                 symbol_name: symbol.name.clone(),
@@ -168,7 +170,6 @@ mod tests {
 
     use super::*;
     use crate::index::entrypoint::EntrypointKind;
-    use crate::index::symbols::{Symbol, SymbolKind};
 
     #[test]
     fn a_function_that_a_route_names_is_a_handler() {
@@ -180,6 +181,7 @@ function loadUser(id) { return { id }; }
 router.get('/users/:id', getUser);
 router.post('/users', requireAuth, createUser);
 cache.get('users', loadUser);
+class Store { getUser() { return 1; } }
 export default router;
 ";
         for file in ["src/users.ts", "src/users.js", "src/server.mjs"] {
@@ -188,6 +190,10 @@ export default router;
             let found = detect_typescript_entrypoints(content, &symbols, file);
             let of = |name: &str| found.iter().find(|f| f.symbol_name == name).unwrap();
             assert_eq!(of("getUser").kind, EntrypointKind::Handler, "{file}");
+            let getters = found.iter().filter(|f| f.symbol_name == "getUser");
+            let kinds: Vec<&str> = getters.map(|f| f.kind.as_str()).collect();
+            assert_eq!(kinds.len(), 2, "{file}");
+            assert_eq!(kinds.iter().filter(|kind| **kind == "HANDLER").count(), 1);
             assert_eq!(of("getUser").evidence, "Route handler: GET /users/:id");
             assert_eq!(of("createUser").kind, EntrypointKind::Handler, "{file}");
             assert_eq!(of("requireAuth").kind, EntrypointKind::Internal, "{file}");
