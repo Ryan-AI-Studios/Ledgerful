@@ -24,7 +24,7 @@ When an item in the tests of a file has the name and kind of an item outside the
 
 ### Calls in Rust macros are read (0793)
 
-Calls in the arguments of `assert!`, `assert_eq!`, `format!`, `println!`, `vec!`, `matches!` and other macros whose arguments are expressions are now in the call graph. `blastRadius`, `structuralCouplings`, `testCoverage` and `hotspots` centrality count more callers, `dead-code` can report fewer functions, and `verify --scope fast` can select more tests. The next `ledgerful index --incremental` builds the graph again. No migration and no `schemaVersion` change.
+Calls in the arguments of `assert!`, `assert_eq!`, `format!`, `println!`, `vec!`, `matches!` and other macros whose arguments are expressions are now in the call graph. `blastRadius`, `structuralCouplings`, `testCoverage` and `hotspots` centrality count more callers, `dead-code` can report fewer functions, and `verify --scope fast` can select more tests. A caller found so gives the reason `Structurally coupled`, so a risk level can rise. The next `ledgerful index --incremental` builds the graph again. No migration and no `schemaVersion` change.
 
 ### Routes and logging of JavaScript files (0792)
 
