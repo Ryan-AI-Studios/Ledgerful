@@ -1,6 +1,7 @@
 use crate::index::observability::{
     ErrorHandlingPattern, LogLevel, LoggingPattern, TelemetryPattern,
 };
+use crate::util::text::shorten;
 use miette::{IntoDiagnostic, Result};
 use std::path::Path;
 use tree_sitter::Parser;
@@ -70,11 +71,7 @@ fn collect_ts_logging_patterns(
                         let line_start = node.start_position().row as i32 + 1;
                         let in_test = is_in_ts_test(node, content);
                         let evidence = node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
-                        let evidence = if evidence.len() > 200 {
-                            format!("{}...", &evidence[..197])
-                        } else {
-                            evidence
-                        };
+                        let evidence = shorten(&evidence, 200);
 
                         patterns.push(LoggingPattern {
                             line_start,
@@ -95,11 +92,7 @@ fn collect_ts_logging_patterns(
                         let line_start = node.start_position().row as i32 + 1;
                         let in_test = is_in_ts_test(node, content);
                         let evidence = node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
-                        let evidence = if evidence.len() > 200 {
-                            format!("{}...", &evidence[..197])
-                        } else {
-                            evidence
-                        };
+                        let evidence = shorten(&evidence, 200);
 
                         patterns.push(LoggingPattern {
                             line_start,
@@ -120,11 +113,7 @@ fn collect_ts_logging_patterns(
                         let line_start = node.start_position().row as i32 + 1;
                         let in_test = is_in_ts_test(node, content);
                         let evidence = node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
-                        let evidence = if evidence.len() > 200 {
-                            format!("{}...", &evidence[..197])
-                        } else {
-                            evidence
-                        };
+                        let evidence = shorten(&evidence, 200);
 
                         patterns.push(LoggingPattern {
                             line_start,
@@ -372,7 +361,7 @@ fn collect_ts_telemetry_patterns(
                         framework: "prom-client".to_string(),
                         in_test,
                         confidence: if in_test { 0.7 } else { 1.0 },
-                        evidence: format!("call: {}", truncate_str(full_text, 200)),
+                        evidence: format!("call: {}", shorten(full_text, 200)),
                     });
                 }
             }
@@ -400,15 +389,6 @@ fn collect_ts_telemetry_patterns(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_ts_telemetry_patterns(child, content, patterns);
-    }
-}
-
-/// Truncate a string to a maximum length, adding "..." if truncated.
-fn truncate_str(s: &str, max_len: usize) -> &str {
-    if s.len() <= max_len {
-        s
-    } else {
-        &s[..max_len.saturating_sub(3)]
     }
 }
 

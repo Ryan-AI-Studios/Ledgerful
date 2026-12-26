@@ -420,7 +420,10 @@ impl MatchCandidate {
         } else {
             // Keep short; cap evidence length for packet size.
             let short = if edge.evidence.len() > 120 {
-                format!("{}…", &edge.evidence[..119])
+                format!(
+                    "{}…",
+                    &edge.evidence[..edge.evidence.floor_char_boundary(119)]
+                )
             } else {
                 edge.evidence.clone()
             };
@@ -682,7 +685,7 @@ fn entry_from_route(route: &RouteRow, cand: MatchCandidate) -> AffectedFlowEntry
                     if e.is_empty() {
                         None
                     } else if e.len() > 120 {
-                        Some(format!("{}…", &e[..119]))
+                        Some(format!("{}…", &e[..e.floor_char_boundary(119)]))
                     } else {
                         Some(e)
                     }
