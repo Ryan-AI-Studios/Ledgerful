@@ -2224,6 +2224,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   would read like an earlier one, for example for a caller of the same name in
   another file, is given only when no other is left. `structuralCouplings` is
   unchanged.
+- **0788:** when caller and callee have the same name, the reason tells the file of the
+  caller: `Structurally coupled: load (src/data.ts) calls load`.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was
   edited, added or removed, or could not be compared, and not when only the
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of

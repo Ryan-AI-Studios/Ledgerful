@@ -14,6 +14,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - In scripts, `page.locator(..).count()` is no longer linked to a function `count` of the project, a function imported from Node such as `relative` of `node:path` no longer to one of the project, and code outside tests no longer to a function of a test file by its name alone
 - A plain call in a script now follows an import from an alias such as `@/lib/api/user`, and a default import when the function has the same name, as a JSX tag did already. Of several files with that path the one nearest to the caller is meant
+- The risk reason `Structurally coupled` tells the file of a caller that has the name of what it calls: `load (src/data.ts) calls load`
 - Environment variables of scripts are now read with their whole name, so `process.env.SystemRoot` is no longer reported as `S`. All names of `const { A, B } = process.env` are read; before, only a list of one name was. `process.env.A === "1"` no longer counts as a write, and `??` counts as a default like `||`
 - `ledgerful index` no longer stops with a panic at a long log call, error, route or Makefile command (more than 200 bytes) with a letter outside ASCII, such as `é`, `漢` or an emoji, where the text is shortened
 - `.mjs`, `.cjs`, `.mts` and `.cts` files are now indexed like `.js` and `.ts` files: functions, calls, imports, complexity, environment variables and tests. `hotspots` leaves out `*.test.*` and `*.spec.*` files of every script extension
