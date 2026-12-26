@@ -1115,14 +1115,14 @@ mod tests {
     fn a_helper_moves_with_the_tests_but_never_into_a_test() {
         let inline = |body: &str| format!("#[cfg(test)]\nmod tests {{\n{body}}}\n");
         let code = "pub(crate) fn setup() {}\n#[test]\nfn t() { setup(); }\n";
-        let test = "#[test]\nfn setup() {}\n";
+        let (inside, named) = (inline(code), inline("#[test]\nfn setup() {}\n"));
         for (before, after, expected) in [
             // From `tests.rs` into the module, and out of it.
-            ([BASE, code], [&inline(code), ""], &[][..]),
-            ([&inline(code), BASE], ["", code], &[][..]),
+            ([BASE, code], [inside.as_str(), ""], &[][..]),
+            ([inside.as_str(), BASE], ["", code], &[][..]),
             (
                 ["pub(crate) fn setup() {}\n", BASE],
-                ["", &inline(test)],
+                ["", named.as_str()],
                 &["setup"][..],
             ),
         ] {
