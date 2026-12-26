@@ -58,7 +58,11 @@ pub(crate) fn is_minified(path: &Path, content: &str) -> bool {
     }
     let strings = string_parts(path, content);
     let in_strings: usize = strings.iter().map(|part| bytes_without_cr(part)).sum();
-    let lines_in_strings: usize = strings.iter().map(|part| part.matches('\n').count()).sum();
+    // Only whole lines: one with a `${..}` or an end of the string has code too.
+    let lines_in_strings: usize = strings
+        .iter()
+        .map(|part| part.matches('\n').count().saturating_sub(1))
+        .sum();
     has_long_lines(
         bytes.saturating_sub(in_strings),
         lines.saturating_sub(lines_in_strings),
@@ -697,6 +701,10 @@ mod tests {
         for page in [page.replace('\n', "\r\n"), page] {
             assert_eq!(count("a.js", &page.repeat(2)), 4);
         }
+        // A line of a template with code in it is a line of code.
+        let row = format!("<tr class='{}'>${{b()}}</tr>\n", "x".repeat(120));
+        let table = format!("{line}\nfunction t(){{ return `{}`; }}\n", row.repeat(100));
+        assert_eq!(count("a.js", &table), 102);
         // Line ends of Windows are no code.
         let near = format!("{}1\n", "b();".repeat(27)).repeat(100);
         assert!(!is_minified(Path::new("a.js"), &near));
