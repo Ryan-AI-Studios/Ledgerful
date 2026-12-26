@@ -18,12 +18,14 @@ pub type FileBindings = HashMap<i64, HashMap<String, BindingInfo>>;
 /// How many `use` declarations of other files are followed behind one import.
 const MAX_RE_EXPORTS: usize = 4;
 
-/// Extensions that a relative script import may leave out, first come first served.
-const SCRIPT_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+/// Extensions that a relative script import may leave out, first come first served:
+/// a source before the file built from it.
+const SCRIPT_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
 /// The modules of Node, which are written with or without `node:`.
-const NODE_MODULES: [&str; 40] = [
+const NODE_MODULES: [&str; 52] = [
     "assert",
+    "assert/strict",
     "async_hooks",
     "buffer",
     "child_process",
@@ -34,30 +36,41 @@ const NODE_MODULES: [&str; 40] = [
     "dgram",
     "diagnostics_channel",
     "dns",
+    "dns/promises",
     "domain",
     "events",
     "fs",
+    "fs/promises",
     "http",
     "http2",
     "https",
     "inspector",
+    "inspector/promises",
     "module",
     "net",
     "os",
     "path",
+    "path/posix",
+    "path/win32",
     "perf_hooks",
     "process",
     "punycode",
     "querystring",
     "readline",
+    "readline/promises",
     "repl",
     "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
     "string_decoder",
     "timers",
+    "timers/promises",
     "tls",
     "tty",
     "url",
     "util",
+    "util/types",
     "v8",
     "vm",
     "wasi",
@@ -227,10 +240,13 @@ impl ImportIndex {
         }
     }
 
-    /// The file that a relative script import of `module` means, if indexed.
+    /// The indexed files that a relative script import of `module` can mean. The
+    /// first is the one meant when all of them exist.
     pub(crate) fn script_files(&self, file_id: i64, module: &str) -> Vec<i64> {
         // A bare specifier is a package, or an alias of a `tsconfig`.
-        if !(module.starts_with("./") || module.starts_with("../")) {
+        let relative =
+            matches!(module, "." | "..") || module.starts_with("./") || module.starts_with("../");
+        if !relative {
             return Vec::new();
         }
         let Some(caller) = self.paths.get(&file_id) else {
@@ -241,7 +257,8 @@ impl ImportIndex {
         };
         // TypeScript writes `x.ts` as `./x.js` and `x.mts` as `./x.mjs`.
         let sources: &[&str] = match base.rsplit_once('.') {
-            Some((_, "js" | "jsx")) => &["ts", "tsx"],
+            Some((_, "js")) => &["ts", "tsx"],
+            Some((_, "jsx")) => &["tsx", "ts"],
             Some((_, "mjs")) => &["mts"],
             Some((_, "cjs")) => &["cts"],
             _ => &[],
@@ -258,15 +275,16 @@ impl ImportIndex {
             .any(|end| caller.ends_with(end));
         let at = if typescript { paths.len() } else { 0 };
         paths.insert(at, base.clone());
-        // `./x` is a file before it is a folder.
-        paths.extend(SCRIPT_EXTENSIONS.map(|extension| format!("{base}.{extension}")));
+        // `./x` is a file before it is a folder; `./` and `..` are folders.
+        if !matches!(module.rsplit('/').next(), Some("" | "." | "..")) {
+            paths.extend(SCRIPT_EXTENSIONS.map(|extension| format!("{base}.{extension}")));
+        }
         paths.extend(
             SCRIPT_EXTENSIONS.map(|extension| in_folder(&base, &["index.", extension].concat())),
         );
         paths
             .iter()
-            .find_map(|path| self.ids.get(path).copied())
-            .into_iter()
+            .filter_map(|path| self.ids.get(path).copied())
             .collect()
     }
 
@@ -860,23 +878,13 @@ fn resolve_script(
     let (module, name) = source.split_once('#').unwrap_or((source, original));
     if module.starts_with('.') {
         let files = index.script_files(input.caller_file_id, module);
-        return pick_in_files(input, index, original, name, &files, "index");
+        let file = files.get(..1)?;
+        return pick_in_files(input, index, original, name, file, "index");
     }
-    let node = is_node_module(module);
-    // With a `baseUrl`, `util` can also be a file of the project.
-    let tail = alias_tail(module).or_else(|| (node == Some(false)).then_some(module));
-    tail.filter(|_| node != Some(true))
-        .and_then(|tail| resolve_alias(input, index, original, name, module, tail))
-        .or_else(|| node.map(|_| unresolved(original)))
-}
-
-/// Whether `module` belongs to Node itself, and if so whether it says it (`node:`).
-fn is_node_module(module: &str) -> Option<bool> {
-    if module.starts_with("node:") {
-        return Some(true);
+    if module.starts_with("node:") || NODE_MODULES.contains(&module) {
+        return Some(unresolved(original));
     }
-    let first = module.split('/').next().unwrap_or(module);
-    NODE_MODULES.contains(&first).then_some(false)
+    resolve_alias(input, index, original, name, module, alias_tail(module)?)
 }
 
 /// The function `name` in a file at the end of the alias, else below the folder at
@@ -961,7 +969,9 @@ pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
     let index = imports.index;
     if module.starts_with('.') {
         let files = index.script_files(input.caller_file_id, module);
-        return pick_in_files(input, index, original, name, &files, "index")
+        return files
+            .get(..1)
+            .and_then(|file| pick_in_files(input, index, original, name, file, "index"))
             .unwrap_or_else(|| unresolved(original));
     }
     alias_tail(module)

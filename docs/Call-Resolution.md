@@ -232,8 +232,8 @@ as another crate.
 **TypeScript and JavaScript.** `import { name } from './module'` (or `../`)
 goes to the function in that file, or below the folder of an `index` file. Of
 several files, the first of these is meant: the path as written, the path with an
-extension (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`) and the
-`index` file of the folder. `./x.js` also leads to `x.ts` or `x.tsx`, `./x.mjs` to
+extension (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) and the
+`index` file of the folder. `./x.js` and `./x.jsx` also lead to `x.ts` or `x.tsx`, `./x.mjs` to
 `x.mts` and `./x.cjs` to `x.cts`: from a TypeScript file before the path as written.
 **Python.** `from module import name` does the same for `module.py` or
 `module/__init__.py`, beside the calling file or (for an absolute module) at the
@@ -247,8 +247,8 @@ In scripts also (0788):
   shares the most folders with the calling file is meant; otherwise the call is
   `AMBIGUOUS`.
 - A default import goes to the function of the same name in that file.
-- An import from a module of Node (`node:path`, or `path` when no file of the project
-  has that end) is `UNRESOLVED`, also when the project has a function of that name.
+- A call of a function imported from a module of Node (`node:path` or `path`) is
+  `UNRESOLVED`, also when the project has a function of that name.
 - Any other package specifier, such as `'react'`, leaves the lookup by name.
 - `expression.name()`, as in `page.locator(..).count()`, goes to a method only, never to a
   plain function.

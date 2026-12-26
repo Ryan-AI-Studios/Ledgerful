@@ -668,17 +668,27 @@ impl IncrementalSyncEngine {
 
         // Module paths from project_files
         let mut file_stmt = conn
-            .prepare("SELECT id, file_path FROM project_files")
+            .prepare(
+                "SELECT id, file_path, COALESCE(parse_status, '') = 'DELETED' FROM project_files",
+            )
             .into_diagnostic()?;
         let file_rows = file_stmt
             .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
             })
             .into_diagnostic()?;
         let mut module_path_by_file = HashMap::new();
         let mut file_paths = Vec::new();
+        let mut gone = HashSet::new();
         for row in file_rows {
-            let (fid, path) = row.into_diagnostic()?;
+            let (fid, path, deleted) = row.into_diagnostic()?;
+            if deleted {
+                gone.insert(fid);
+            }
             if let Some(mp) = derive_module_path(&path, None) {
                 module_path_by_file.insert(fid, mp);
             }
@@ -700,9 +710,13 @@ impl IncrementalSyncEngine {
             .collect();
 
         let bindings_by_file = load_all_file_bindings(conn)?;
+        // As in the call graph builder: no import means a file that is gone.
         let imports = ImportIndex::new(
             repo_path,
-            file_paths.iter().map(|(id, path)| (*id, path.as_str())),
+            file_paths
+                .iter()
+                .filter(|(id, _)| !gone.contains(id))
+                .map(|(id, path)| (*id, path.as_str())),
         );
 
         let rust_facts = RustFacts::new(

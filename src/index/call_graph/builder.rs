@@ -530,9 +530,14 @@ impl<'a> CallGraphBuilder<'a> {
         let bindings_by_file = crate::index::rows::load_all_file_bindings(conn)?;
         let files = file_facts(file_paths.iter().map(|(id, path)| (*id, path.as_str())));
 
+        // No import means a file that is gone, whose row stays: after `x.ts` became
+        // `x.tsx`, `./x` is the new one.
         let imports = ImportIndex::new(
             &self.repo_path,
-            file_paths.iter().map(|(id, path)| (*id, path.as_str())),
+            file_rows
+                .iter()
+                .filter(|(_, _, status, _)| status.as_deref() != Some("DELETED"))
+                .map(|(id, path, _, _)| (*id, path.as_str())),
         );
 
         let rust_facts = RustFacts::new(
