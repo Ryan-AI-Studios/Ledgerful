@@ -35,7 +35,7 @@ WITH paths AS (
            CASE WHEN e.evidence COLLATE BINARY = 'scip:ref' THEN 'scipReference'
                 WHEN length(e.evidence) > instr(e.evidence, ':')
                  AND substr(e.evidence, 1, instr(e.evidence, ':') - 1)
-                     IN ('call_expr', 'method_call', 'trait_dispatch', 'dynamic', 'new_expr', 'new', 'ctor')
+                     IN ('call_expr', 'method_call', 'trait_dispatch', 'dynamic', 'new_expr', 'new', 'ctor', 'jsx')
                 THEN 'nativeCall' ELSE 'unknown' END AS source,
            cf.id IS NULL OR cs.id IS NULL
              OR ((e.resolution_status = 'RESOLVED' OR e.callee_file_id IS NOT NULL OR e.callee_symbol_id IS NOT NULL)

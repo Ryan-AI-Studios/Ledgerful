@@ -19,6 +19,20 @@ const MANIFEST: File = (
 /// What the plain call `name()` of `caller` gives: a `path:function`, or
 /// `AMBIGUOUS` or `UNRESOLVED`.
 fn call(project: &[File], caller: &str, name: &str) -> String {
+    answer(project, caller, name, resolve_callee)
+}
+
+/// The same for the tag `<name />`.
+fn tag(project: &[File], caller: &str, name: &str) -> String {
+    answer(project, caller, name, |input| resolve_tag(&input))
+}
+
+fn answer(
+    project: &[File],
+    caller: &str,
+    name: &str,
+    resolve: impl FnOnce(ResolveInput<'_>) -> ResolveResult,
+) -> String {
     let mut candidates = Vec::new();
     let mut targets = Vec::new();
     let mut bindings = FileBindings::new();
@@ -59,7 +73,7 @@ fn call(project: &[File], caller: &str, name: &str) -> String {
     let (by_bare, by_qualified) = build_resolve_maps(candidates);
     let caller_file_id = project.iter().position(|f| f.0 == caller).unwrap() as i64;
     let empty = HashMap::new();
-    let result = resolve_callee(ResolveInput {
+    let result = resolve(ResolveInput {
         callee_name: name,
         caller_file_id,
         candidates_by_bare_name: &by_bare,
@@ -274,4 +288,70 @@ fn a_python_package_is_taken_over_a_module_of_its_name() {
         ("app.py", "from pkg import load", &[]),
     ];
     assert_eq!(call(project, "app.py", "load"), "pkg/__init__.py:load");
+}
+
+#[test]
+fn a_tag_goes_only_to_what_the_file_declares_or_imports() {
+    let project: &[File] = &[
+        ("src/ui/Link.tsx", "", &["Link", "Own"]),
+        ("src/ui/index.ts", "", &[]),
+        ("src/ui/button.tsx", "", &[]),
+        (
+            "src/other/Button.tsx",
+            "",
+            &["Button", "Card", "Title", "Table"],
+        ),
+        ("lib/ui/Link.tsx", "", &["LibLink"]),
+        (
+            "src/pkg.tsx",
+            "import Link from 'next/link'; import { Button } from 'antd';",
+            &[],
+        ),
+        (
+            "src/rel.tsx",
+            "import { Link } from './ui/Link'; import { Button } from './ui/button';",
+            &[],
+        ),
+        (
+            "src/barrel.tsx",
+            "import { Link as L } from './ui'; import { Own } from '@/ui';",
+            &[],
+        ),
+        (
+            "src/alias.tsx",
+            "import Link from '@/ui/Link'; import { Card } from '@other/Button'; \
+          import { Table } from 'other/Button'; import { Own } from '~/ui/Nope';",
+            &[],
+        ),
+        (
+            "src/own.tsx",
+            "import { Link } from './ui/Link';",
+            &["Link"],
+        ),
+        ("src/none.tsx", "const Title = styled.h1``;", &[]),
+        (
+            "src/scoped.tsx",
+            "import { Button } from '@acme/Button';",
+            &[],
+        ),
+    ];
+    let cases = [
+        // A package, and a value that the index does not hold.
+        ("src/pkg.tsx", "Link", "UNRESOLVED"),
+        ("src/pkg.tsx", "Button", "UNRESOLVED"),
+        ("src/scoped.tsx", "Button", "UNRESOLVED"),
+        ("src/rel.tsx", "Button", "UNRESOLVED"),
+        ("src/none.tsx", "Title", "UNRESOLVED"),
+        ("src/rel.tsx", "Link", "src/ui/Link.tsx:Link"),
+        ("src/barrel.tsx", "L", "src/ui/Link.tsx:Link"),
+        ("src/barrel.tsx", "Own", "src/ui/Link.tsx:Own"),
+        ("src/alias.tsx", "Link", "src/ui/Link.tsx:Link"),
+        ("src/alias.tsx", "Card", "src/other/Button.tsx:Card"),
+        ("src/alias.tsx", "Table", "src/other/Button.tsx:Table"),
+        ("src/alias.tsx", "Own", "UNRESOLVED"),
+        ("src/own.tsx", "Link", "src/own.tsx:Link"),
+    ];
+    for (caller, name, expected) in cases {
+        assert_eq!(tag(project, caller, name), expected, "{caller}: {name}");
+    }
 }

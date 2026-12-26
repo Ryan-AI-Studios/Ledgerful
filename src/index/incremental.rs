@@ -1,15 +1,14 @@
 #[cfg(test)]
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
-use crate::index::call_graph::{CallEdge, CallKind, CallerLookupRow, lookup_caller_id};
+use crate::index::call_graph::{CallEdge, CallerLookupRow, lookup_caller_id, resolve_edge};
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::incoming_calls;
 use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
     FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, RustFacts,
-    build_resolve_maps, file_facts, resolve_callee, resolve_candidate_from_row, rust_method_call,
-    unlinked_call,
+    build_resolve_maps, file_facts, resolve_candidate_from_row, rust_method_call,
 };
 use crate::index::rows::{
     FileIdAllocator, delete_file_index_dependents, get_file_id_by_path, insert_symbol_row,
@@ -498,11 +497,7 @@ impl IncrementalSyncEngine {
                     }),
                     reach: Some(Reach::of(&symbol_maps.rust_facts, call)),
                 };
-                let resolved = if call.call_kind == CallKind::Dynamic {
-                    unlinked_call(&call.callee_name)
-                } else {
-                    resolve_callee(input)
-                };
+                let resolved = resolve_edge(call, input);
                 let resolution_status = resolved.status.as_str();
 
                 tx.execute(
@@ -990,7 +985,7 @@ class B { B() { bOnly(); } void bOnly() {} }
     fn a_call_belongs_to_the_function_it_stands_in() {
         // File, content, and the caller of each callee.
         type Case = (&'static str, &'static str, Calls);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
             (
                 "a.rs",
                 "struct A;\nstruct B;\n\
@@ -1033,6 +1028,7 @@ class B { B() { bOnly(); } void bOnly() {} }
             ("a.js", SCRIPT, SCRIPT_CALLERS),
             ("a.tsx", COMPONENTS, COMPONENT_CALLERS),
             ("a.jsx", COMPONENTS, COMPONENT_CALLERS),
+            ("b.js", COMPONENTS, COMPONENT_CALLERS),
             ("a.ts", SCRIPT, SCRIPT_CALLERS),
             (
                 "a.go",

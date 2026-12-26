@@ -78,8 +78,8 @@ checked for a function with a `cfg` on a parameter or with an attribute that is
 not known to leave the parameters alone. Neither filter applies when two
 declarations that share one index row, such as `cfg` twins, differ.
 
-`ledgerful index --incremental` reads all Rust files once more on an index that
-an older release wrote. `watch` alone does not, and keeps the candidates of the
+`ledgerful index --incremental` reads all Rust and `.js` files once more on an index
+that an older release wrote. `watch` alone does not, and keeps the candidates of the
 files that it has not read again.
 
 `watch` also keeps the calls into a file that it reads again from the files that
@@ -185,11 +185,17 @@ function around it, for a nested function without a row of its own; the row with
 qualified name and kind that the function has in the file, for functions that share one
 row; the last function of the name. When the file has no function of a bare name (a
 handler, a function literal, a lambda), it is the innermost function around the byte,
-else the last symbol of the name. A call outside every indexed function gets no edge.
-Java constructors and methods are matched by qualified name.
+else the last symbol of the name. Any other call outside every
+indexed function gets no edge, such as one in a test callback or in `memo(() => ..)` at
+the top of a file. Java constructors and methods are matched by qualified name.
 
 In `.tsx`, `.jsx` and `.js` files `<Row />` is a call of `Row` and `<ui.Box>` one of
-`ui.Box`; a name with a small first letter is an HTML element. Minified scripts are
+`ui.Box`; a name with a small first letter is an HTML element. A
+tag is linked only to a function that the same file declares or imports: from a
+relative path, or from an alias whose end is the path of the file or of its folder
+(`@/ui/Row`, `@ui/Row`, `ui/Row`). A package (`next/link`, `antd`, also one of the same
+repository), a value such as `const Row = styled.div` or `memo(..)`, and a class
+component have no function to link to, so the tag stays `UNRESOLVED`. Minified scripts are
 not read, and a function in a `.min.js` file is never the target of a call (0785).
 
 Language call extractors receive a `&[Symbol]` slice (real qualified names from the index),

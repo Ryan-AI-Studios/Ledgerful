@@ -11,7 +11,9 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
         return Ok(Vec::new());
     }
     let mut parser = Parser::new();
-    parser.set_language(&language_of(path)).into_diagnostic()?;
+    parser
+        .set_language(&super::select_ts_language(Some(path)))
+        .into_diagnostic()?;
 
     let tree = parser
         .parse(content, None)
@@ -20,15 +22,6 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let mut edges = Vec::new();
     collect_ts_call_edges(tree.root_node(), content, &mut edges, path);
     Ok(edges)
-}
-
-/// The grammar that reads JSX, except for `.ts`, where `<T>x` is a type
-/// assertion. A `.js` file can hold JSX too.
-fn language_of(path: &Path) -> tree_sitter::Language {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("tsx" | "jsx" | "js") => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        _ => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-    }
 }
 
 /// Whether a script was written by a tool that shortens names, so that a call
@@ -300,9 +293,10 @@ fn declares_symbol(block: tree_sitter::Node, name: &str, content: &str) -> bool 
 fn is_arrow_function(value: tree_sitter::Node) -> bool {
     match value.kind() {
         "arrow_function" => true,
-        "parenthesized_expression" | "as_expression" | "satisfies_expression" => {
-            value.named_child(0).is_some_and(is_arrow_function)
-        }
+        "parenthesized_expression"
+        | "as_expression"
+        | "satisfies_expression"
+        | "non_null_expression" => value.named_child(0).is_some_and(is_arrow_function),
         _ => false,
     }
 }

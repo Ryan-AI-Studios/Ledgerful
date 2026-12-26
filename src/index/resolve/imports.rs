@@ -803,6 +803,82 @@ fn resolve_script(
     pick_in_files(input, index, original, name, &files, "index")
 }
 
+/// The function that the JSX tag `<name />` means. A tag names something that the
+/// file declares or imports, so a function elsewhere that only shares the name is
+/// never the answer: names such as `Link` or `Button` often come from a package.
+pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
+    let original = input.callee_name;
+    let pick = |found: Vec<&ResolveCandidate>| match found.as_slice() {
+        [] => unresolved(original),
+        [one] => resolved(one),
+        _ => ambiguous(original),
+    };
+    let mut own = functions(input, original);
+    own.retain(|c| c.file_id == input.caller_file_id);
+    if !own.is_empty() {
+        return pick(own);
+    }
+    let (Some(imports), Some(binding)) = (input.imports, input.caller_bindings.get(original))
+    else {
+        return unresolved(original);
+    };
+    let source = binding.source_path.as_str();
+    // A default import has no name of its own; the function often shares it.
+    let (module, name) = source.split_once('#').unwrap_or((source, original));
+    let index = imports.index;
+    if module.starts_with('.') {
+        let files = index.script_files(input.caller_file_id, module);
+        return pick_in_files(input, index, original, name, &files, "index")
+            .unwrap_or_else(|| unresolved(original));
+    }
+    let Some(tail) = alias_tail(module) else {
+        return unresolved(original);
+    };
+    // A file at the end of the alias, else one in the folder at its end.
+    let all = functions(input, name);
+    for in_folder in [false, true] {
+        let mut found = all.clone();
+        found.retain(|c| {
+            index
+                .paths
+                .get(&c.file_id)
+                .is_some_and(|path| is_at_tail(path, tail, in_folder))
+        });
+        if !found.is_empty() {
+            return pick(found);
+        }
+    }
+    unresolved(original)
+}
+
+/// The path that a specifier of a `tsconfig` alias ends with: `components/Row` of
+/// `@/components/Row`, `@components/Row` and `components/Row`. `None` for a
+/// specifier of one name, such as `antd`, which is a package.
+fn alias_tail(module: &str) -> Option<&str> {
+    let tail = match module.split_once('/') {
+        Some(("@" | "~" | "#" | "", rest)) => rest,
+        _ => module
+            .trim_start_matches(['@', '~', '#'])
+            .split_once('/')
+            .map(|_| module.trim_start_matches(['@', '~', '#']))?,
+    };
+    let tail = tail.trim_end_matches('/');
+    (!tail.is_empty()).then_some(tail)
+}
+
+/// Whether the file `path` is `tail`, written with or without its extension, or
+/// (`in_folder`) lies below a folder `tail`.
+fn is_at_tail(path: &str, tail: &str, in_folder: bool) -> bool {
+    let ends = |path: &str| {
+        path.strip_suffix(tail)
+            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+    };
+    if in_folder {
+        return path.match_indices('/').any(|(at, _)| ends(&path[..at]));
+    }
+    ends(path) || path.rsplit_once('.').is_some_and(|(stem, _)| ends(stem))
+}
+
 /// `from module import name`, stored as `module.name`.
 fn resolve_python(
     input: &ResolveInput<'_>,

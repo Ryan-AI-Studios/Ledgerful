@@ -14,8 +14,8 @@ use crate::index::std_methods::is_std_method;
 use std::collections::{HashMap, HashSet};
 
 mod imports;
-pub(crate) use imports::PathTarget;
 pub use imports::{FileBindings, ImportIndex, Imports};
+pub(crate) use imports::{PathTarget, resolve_tag};
 mod reach;
 pub(crate) use reach::{
     META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
@@ -141,7 +141,7 @@ pub fn file_facts<'a>(files: impl IntoIterator<Item = (i64, &'a str)>) -> FileFa
             let fact = FileFact {
                 family: file_family(path),
                 test_program: in_test_folder(path, &crate_roots),
-                minified: path.ends_with(".min.js"),
+                minified: path.to_ascii_lowercase().ends_with(".min.js"),
             };
             (*id, fact)
         })

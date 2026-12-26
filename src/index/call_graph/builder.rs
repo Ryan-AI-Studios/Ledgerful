@@ -4,9 +4,9 @@ use crate::index::languages;
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
-    FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, RustFacts,
-    build_resolve_maps, file_facts, is_callable_kind, resolve_callee, resolve_candidate_from_row,
-    rust_method_call, unlinked_call,
+    FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
+    RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
+    resolve_candidate_from_row, resolve_tag, rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges};
 use super::state;
-use super::types::{CallGraphStats, CallKind, ResolutionStatus};
+use super::types::{CallEdge, CallGraphStats, CallKind, ResolutionStatus};
 
 /// The columns of a `project_symbols` row that the edges of its file need.
 struct FileSymbolRow {
@@ -148,11 +148,7 @@ impl CallContext {
                 }),
                 reach: Some(Reach::of(&self.rust_facts, call_edge)),
             };
-            let resolved = if call_edge.call_kind == CallKind::Dynamic {
-                unlinked_call(&call_edge.callee_name)
-            } else {
-                resolve_callee(input)
-            };
+            let resolved = resolve_edge(call_edge, input);
 
             let callee_is_public = resolved
                 .callee_symbol_id
@@ -240,6 +236,16 @@ fn innermost<'r>(
         .filter(|&(_, start, end)| start <= at && at < end)
         .min_by_key(|&(row, start, end)| (end - start, std::cmp::Reverse(row.id)))
         .map(|(row, ..)| row)
+}
+
+/// The target of a call: none for a value of the name, and for a JSX tag only a
+/// function that the file declares or imports.
+pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+    match call.call_kind {
+        CallKind::Dynamic => unlinked_call(&call.callee_name),
+        CallKind::Direct if call.evidence.starts_with("jsx:") => resolve_tag(&input),
+        _ => resolve_callee(input),
+    }
 }
 
 /// The indexed function that a call at the byte `at` belongs to, when its
