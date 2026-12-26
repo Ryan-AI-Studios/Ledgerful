@@ -74,7 +74,12 @@ pub(crate) fn query_scoped_test_files(
     }
 }
 
+/// The nextest names of a linked test. None for a test that is not Rust, such as a
+/// script test: nextest cannot run it.
 pub(super) fn mapping_row_names(path: &str, symbol_name: Option<String>) -> Vec<String> {
+    if !path.ends_with(".rs") {
+        return Vec::new();
+    }
     let is_test_file = crate::index::test_mapping::is_test_path(path);
     let stem = is_test_file.then(|| test_file_to_nextest_stem(path));
     let symbol = symbol_name

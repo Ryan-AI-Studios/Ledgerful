@@ -137,6 +137,55 @@ fn a_call_is_not_linked_to_what_it_cannot_reach__slow() {
     assert_eq!(calls(root), EXPECTED);
 }
 
+/// 0787: the row of a deleted file stays, but an import means the file that took
+/// its place.
+#[test]
+fn a_renamed_script_keeps_its_callers() {
+    let tmp = tempdir().unwrap();
+    let root = &nested_repo_root(tmp.path());
+    setup_git_repo(root);
+    write(
+        root,
+        "src/Row.ts",
+        "export function Row() { return null; }\n",
+    );
+    // A second function of the name: the import has to decide.
+    write(
+        root,
+        "src/other.ts",
+        "export function Row() { return 1; }\n",
+    );
+    write(
+        root,
+        "src/App.tsx",
+        "import { Row } from './Row';\n\
+         export function App() { return <Row />; }\nexport function call() { return Row(); }\n",
+    );
+    git_add_and_commit(root, "initial");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+    let callees = || -> Vec<String> {
+        rusqlite::Connection::open(database(root))
+            .unwrap()
+            .prepare(
+                "SELECT s.symbol_name || ' ' || COALESCE(f.file_path, '-') \
+                 FROM structural_edges e \
+                 JOIN project_symbols s ON s.id = e.caller_symbol_id \
+                 LEFT JOIN project_files f ON f.id = e.callee_file_id ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(callees(), ["App src/Row.ts", "call src/Row.ts"]);
+
+    std::fs::rename(root.join("src/Row.ts"), root.join("src/Row.tsx")).unwrap();
+    ledgerful(root, &["index", "--incremental"]);
+    assert_eq!(callees(), ["App src/Row.tsx", "call src/Row.tsx"]);
+}
+
 /// 0785: an older release read `.js` files without JSX, so a function around a
 /// tag could have no row. Such an index reads them once more.
 #[test]
