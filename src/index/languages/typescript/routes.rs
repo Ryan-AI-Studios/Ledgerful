@@ -77,17 +77,17 @@ fn collect_ts_routes(
                         let mut cursor2 = args_node.walk();
                         let args: Vec<tree_sitter::Node> = args_node
                             .children(&mut cursor2)
-                            .filter(|c| c.kind() != "," && c.kind() != "(" && c.kind() != ")")
+                            .filter(|c| !matches!(c.kind(), "," | "(" | ")" | "comment"))
                             .collect();
 
-                        if args.len() >= 2 {
+                        if let [_, .., handler_node] = args[..] {
                             // First argument should be the path (string)
                             let path_node = args[0];
                             let path_text = path_node.utf8_text(content.as_bytes()).unwrap_or("");
                             let path = extract_ts_string_literal(path_text);
 
-                            // Second argument is the handler
-                            let handler_node = args[1];
+                            // The last one is the handler: middleware or options of
+                            // the route stand between it and the path.
                             let handler_text =
                                 handler_node.utf8_text(content.as_bytes()).unwrap_or("");
 
@@ -124,7 +124,6 @@ fn collect_ts_routes(
                                 router_calls: Vec::new(),
                                 arguments: args[1..]
                                     .iter()
-                                    .filter(|n| n.kind() != "comment")
                                     .filter_map(|n| n.utf8_text(content.as_bytes()).ok())
                                     .map(str::to_string)
                                     .collect(),
@@ -198,6 +197,28 @@ mod tests {
         assert_eq!(route.method, "POST");
         assert_eq!(route.handler_name, "createItem");
         assert_eq!(route.route_source, "APP_METHOD");
+    }
+
+    #[test]
+    fn the_handler_is_the_last_argument() {
+        for (arguments, handler) in [
+            ("getUsers", "getUsers"),
+            ("requireAuth, getUsers", "getUsers"),
+            ("requireAuth, audit('x'), getUsers", "getUsers"),
+            ("{ schema }, getUsers", "getUsers"),
+            ("requireAuth, getUsers, // all of them\n", "getUsers"),
+            ("requireAuth, (req, res) => res.end()", "anonymous"),
+        ] {
+            let content = format!("app.get('/users', {arguments});");
+            let routes = extract_routes(Path::new("a.ts"), &content, &[]).unwrap();
+            assert_eq!(routes.len(), 1, "{content}");
+            assert_eq!(routes[0].handler_name, handler, "{content}");
+            assert_eq!(routes[0].path_pattern, "/users", "{content}");
+        }
+        for content in ["app.get('title');", "app.get('title', /* later */);"] {
+            let routes = extract_routes(Path::new("a.ts"), content, &[]).unwrap();
+            assert!(routes.is_empty(), "{content}");
+        }
     }
 
     #[test]

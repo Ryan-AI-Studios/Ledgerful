@@ -30,14 +30,6 @@ const TYPESCRIPT_SYMBOLS_SOURCE: &str = r#"
         (arrow_function) @arrow
     "#;
 
-const TYPESCRIPT_HANDLERS_SOURCE: &str = r#"
-        (call_expression
-          function: (member_expression
-            object: (identifier) @obj
-            property: (property_identifier) @method)
-          arguments: (arguments . (string) @route)) @call
-    "#;
-
 const TYPESCRIPT_TESTS_SOURCE: &str = r#"
         (call_expression
           function: (identifier) @func_name
@@ -90,8 +82,6 @@ queries! {
           name: (identifier) @func_name)
         (attribute_item) @attr
     "#;
-    TYPESCRIPT_HANDLERS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => TYPESCRIPT_HANDLERS_SOURCE;
-    TSX_HANDLERS: tree_sitter_typescript::LANGUAGE_TSX => TYPESCRIPT_HANDLERS_SOURCE;
     TYPESCRIPT_TESTS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => TYPESCRIPT_TESTS_SOURCE;
     TSX_TESTS: tree_sitter_typescript::LANGUAGE_TSX => TYPESCRIPT_TESTS_SOURCE;
     PYTHON_SYMBOLS: tree_sitter_python::LANGUAGE => r#"

@@ -22,6 +22,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 When an item in the tests of a file has the name and kind of an item outside them, both are now in the index (methods, and a `#[cfg(test)]` twin in the same module, still share one row), and `qualifiedName` of the one in the tests is `tests::render`, with the inline modules around it. Before, only the later one was there, as `render`. All other names stay. `ledgerful index --incremental` reads the Rust files again once. No migration and no `schemaVersion` change.
 
+### Handlers of Express and Fastify routes (0791)
+
+The handler of a route is the last argument of `app.get(path, ..)`, not the one after the path, which can be middleware. A function that a route in its own file names gets the kind `HANDLER`; before, no script function ever had it. It counts as an entry point for `ledgerful dead-code` and for how central a function is. Reports name the last argument as `handlerSymbolName`. `affectedFlows` lists the route when an imported handler was edited, and no longer when only imported middleware was; middleware in the file of the route still lists it. Run `ledgerful index --incremental` once after the update. No migration and no `schemaVersion` change.
+
 ### Calls in scripts are linked more strictly (0788)
 
 `expression.name()` in a script is linked to a method only, not to a plain function of that name. The exception is a module loaded in the call, `require('./x').name()`. An imported function of a Node module, and a function of a test file that a file outside tests does not import, are no longer linked by name. Plain calls follow aliases such as `@/lib/x` and default imports. Files in a top-level `__tests__` or `spec` folder count as tests, as in any other place. So `structuralCouplings`, `blastRadius` and the callers in a report lose wrong entries and gain some that were `AMBIGUOUS`. Run `ledgerful index --incremental` once after the update. No migration and no `schemaVersion` change.

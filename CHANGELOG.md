@@ -12,6 +12,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- In Express and Fastify projects the handler of a route is now the last argument: for `router.post('/users', requireAuth, createUser)` it is `createUser`, before it was `requireAuth`
+- A function that a route of its own file names as handler now has the entry point kind `HANDLER` in the index, in `.js` files too, so `ledgerful dead-code` does not name it as unused
 - When several functions of a file have the same name, such as `label` of two types, each now has its own entry point kind. Before, only the first got one and the others counted as internal, so `ledgerful dead-code` could name public functions and tests as unused
 - A Rust test or test helper with the name of a function in the same file no longer replaces that function in the index. Before, the later of the two was kept, so `render` could be reported as a test, with the calls of the test. The one in the tests is now listed as `tests::render`. An impact report also keeps the two apart: a function that is added beside a test of its name is told as added, not as modified
 - Files in a top-level `__tests__` or `spec` folder now count as tests, as they did in any other place
