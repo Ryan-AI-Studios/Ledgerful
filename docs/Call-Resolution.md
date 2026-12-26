@@ -250,16 +250,20 @@ In scripts also (0788):
 
 - An import from an alias (`@/ui/Row`, `@ui/Row`, `ui/Row`) goes to the function in the
   file whose path has that end, else in the folder with that end. `tsconfig.json` is not
-  read. When several files match an alias that starts with `@/` or `~/`, the one that
-  shares the most folders with the calling file is meant; otherwise the call is
-  `AMBIGUOUS`.
+  read. When several match an alias that starts with `@/`, `~/` or `#/`, the one that
+  shares the most folders with the calling file is meant, and a file before a folder;
+  otherwise the call is `AMBIGUOUS`. A package with a path, such as `firebase/auth`,
+  reads like an alias: it is followed when a file of the project ends so.
 - A default import goes to the function of the same name in that file.
 - A call of a function imported from a module of Node (`node:path` or `path`) is
   `UNRESOLVED`, also when the project has a function of that name.
-- Any other package specifier, such as `'react'`, leaves the lookup by name.
-- `expression.name()`, as in `page.locator(..).count()`, goes to a method only, never to a
-  plain function.
-- Without an import, code outside tests is not linked to a function of a test file.
+- Any other package specifier of one name, such as `'react'`, leaves the lookup by name.
+- `require('./module').name()` and `(await import('./module')).name()` go to the function
+  of that module.
+- Any other `expression.name()`, as in `page.locator(..).count()`, goes to a method of a
+  class only: not to a plain function, nor to one held in an object.
+- Without an `import`, code outside tests is not linked to a function of a test file.
+  `const { name } = require(..)` is not read as an import.
 
 **A value of the name (rule 1).** When the name of a plain Rust, TypeScript or
 Python call is a parameter or a local variable there, the call goes to that
