@@ -196,7 +196,7 @@ relative path, or from an alias whose end is the path of the file or of its fold
 (`@/ui/Row`, `@ui/Row`, `ui/Row`). A package (`next/link`, `antd`) is not followed, unless
 its specifier is the end of such a path too, a tag with a dot (`<ui.Box>`) never. A value such as `const Row = styled.div` or `memo(..)`, and a class
 component have no function to link to. Such a tag stays `UNRESOLVED`. Minified scripts are
-not read, and a function in a `.min.js` file is never the target of a call (0785).
+not read, and a function in a `.min.js`, `.min.mjs` or `.min.cjs` file is never the target of a call (0785).
 
 Language call extractors receive a `&[Symbol]` slice (real qualified names from the index),
 but extractors do not yet consume that slice — plumbing is live for a future consumer.
@@ -230,7 +230,11 @@ project has a function of that name. A dependency replaced by `[patch]` counts
 as another crate.
 
 **TypeScript and JavaScript.** `import { name } from './module'` (or `../`)
-goes to the function in that file, or below the folder of an `index` file.
+goes to the function in that file, or below the folder of an `index` file. Of
+several files, the first of these is meant: the path as written, the path with an
+extension (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`) and the
+`index` file of the folder. `./x.js` also leads to `x.ts` or `x.tsx`, `./x.mjs` to
+`x.mts` and `./x.cjs` to `x.cts`: from a TypeScript file before the path as written.
 **Python.** `from module import name` does the same for `module.py` or
 `module/__init__.py`, beside the calling file or (for an absolute module) at the
 top of the repository. A default import, a package specifier such as `'react'`,

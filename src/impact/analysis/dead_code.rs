@@ -2314,7 +2314,28 @@ mod tests {
 
         let config = default_config();
         let lonely = make_symbol("lonely", Some("lonely"), None);
-        for (evidence, expected) in [("call_expr:helper()", None), ("scip:helper", Some(1.0))] {
+        let (native, scip) = ("call_expr:helper()", "scip:helper");
+        for (extension, evidence, expected) in [
+            ("js", native, None),
+            ("js", scip, Some(1.0)),
+            ("jsx", native, None),
+            ("mjs", native, None),
+            ("cjs", native, None),
+            ("cts", native, None),
+            ("cts", scip, Some(1.0)),
+            ("mts", native, Some(1.0)),
+        ] {
+            let other = format!("src/other.{extension}");
+            for (id, path) in [
+                (caller_file_id, format!("src/app.{extension}")),
+                (other_id, other.clone()),
+            ] {
+                conn.execute(
+                    "UPDATE project_files SET file_path = ?1 WHERE id = ?2",
+                    rusqlite::params![path, id],
+                )
+                .unwrap();
+            }
             conn.execute(
                 "UPDATE structural_edges SET evidence = ?1 WHERE caller_file_id = ?2",
                 rusqlite::params![evidence, caller_file_id],
@@ -2323,10 +2344,10 @@ mod tests {
             let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
             assert_eq!(
                 scorer
-                    .reachability_score(&lonely, Path::new("src/other.js"))
+                    .reachability_score(&lonely, Path::new(&other))
                     .unwrap(),
                 expected,
-                "{evidence}"
+                "{extension} {evidence}"
             );
         }
     }

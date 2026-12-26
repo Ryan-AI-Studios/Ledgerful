@@ -113,7 +113,7 @@ pub struct FileFact {
     /// In a `tests`, `benches` or `examples` folder of a crate or of the
     /// repository.
     pub test_program: bool,
-    /// A `.min.js` file: its names are generated, so a call never matches one.
+    /// A `.min.js`, `.min.mjs` or `.min.cjs` file: its names are generated, so a call never matches one.
     pub minified: bool,
 }
 
