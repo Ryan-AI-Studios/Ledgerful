@@ -882,15 +882,15 @@ fn resolve_script(
         let file = files.get(..1)?;
         return pick_in_files(input, index, original, name, file, "index");
     }
-    if module.starts_with("node:") || NODE_MODULES.contains(&module) {
+    if is_node_module(module) {
         return Some(unresolved(original));
     }
     resolve_alias(input, index, original, name, module, alias_tail(module)?)
 }
 
 /// The function `name` in a file at the end of the alias, else below the folder at
-/// its end. Mostly an alias such as `@/` stands for a folder above the caller, the
-/// deepest `src` when there is one; when two others are possible, none is taken.
+/// its end. An alias such as `@/` stands mostly for the `src` of the caller or the
+/// folder it is in; when two other folders are possible, none is taken.
 fn resolve_alias(
     input: &ResolveInput<'_>,
     index: &ImportIndex,
@@ -913,21 +913,28 @@ fn resolve_alias(
     if ["@/", "~/", "#/"].iter().any(|own| module.starts_with(own))
         && let Some(caller) = index.paths.get(&input.caller_file_id)
     {
-        let holds_caller = |root: &str| root.is_empty() || is_below(caller, root);
-        let is_src = |root: &str| root == "src" || root.ends_with("/src");
-        if found.iter().any(|(_, _, root)| holds_caller(root)) {
-            found.retain(|(_, _, root)| holds_caller(root));
-            // A feature of the program can have a folder `utils` of its own.
-            let src = found.iter().map(|(_, _, root)| *root).filter(|r| is_src(r));
-            if let Some(src) = src.max_by_key(|root| root.len()) {
-                found.retain(|(_, _, root)| *root == src);
+        let differ = |found: &[(&ResolveCandidate, bool, &str)]| {
+            found.iter().any(|(_, _, root)| *root != found[0].2)
+        };
+        if differ(&found) {
+            if let Some(src) = source_folder(caller) {
+                // `src`, or the folder it is in: not a feature inside it, which can
+                // have a folder `utils` of its own, nor a folder of packages.
+                let own = [src, parent(src)]
+                    .into_iter()
+                    .find(|own| found.iter().any(|(_, _, root)| root == own));
+                if let Some(own) = own {
+                    found.retain(|(_, _, root)| *root == own);
+                }
+            } else if found.iter().any(|(_, _, root)| holds(root, caller)) {
+                found.retain(|(_, _, root)| holds(root, caller));
+            } else {
+                let near = |c: &ResolveCandidate| shared_folders(caller, path(c));
+                let nearest = found.iter().map(|(c, _, _)| near(c)).max();
+                found.retain(|(c, _, _)| Some(near(c)) == nearest);
             }
-        } else {
-            let near = |c: &ResolveCandidate| shared_folders(caller, path(c));
-            let nearest = found.iter().map(|(c, _, _)| near(c)).max();
-            found.retain(|(c, _, _)| Some(near(c)) == nearest);
         }
-        if found.iter().any(|(_, _, root)| *root != found[0].2) {
+        if differ(&found) {
             return Some(ambiguous(original));
         }
     }
@@ -976,8 +983,9 @@ pub(crate) fn resolve_loaded(input: &ResolveInput<'_>, evidence: &str) -> Option
         .unwrap_or_default();
     methods.retain(|c| c.qualified_name.contains('.') && file.first() == Some(&c.file_id));
     Some(match methods.as_slice() {
+        [] => unresolved(name),
         [one] => resolved(one),
-        _ => unresolved(name),
+        _ => ambiguous(name),
     })
 }
 
@@ -1027,8 +1035,13 @@ pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
             .unwrap_or_else(|| unresolved(original));
     }
     alias_tail(module)
+        .filter(|_| !is_node_module(module))
         .and_then(|tail| resolve_alias(input, index, original, name, module, tail))
         .unwrap_or_else(|| unresolved(original))
+}
+
+fn is_node_module(module: &str) -> bool {
+    module.starts_with("node:") || NODE_MODULES.contains(&module)
 }
 
 /// The path that a specifier of a `tsconfig` alias ends with: `components/Row` of
@@ -1078,10 +1091,24 @@ fn root_before<'a>(path: &'a str, tail: &str, in_folder: bool) -> Option<&'a str
     }
 }
 
-/// Whether the file `path` is in the folder `folder` or deeper.
-fn is_below(path: &str, folder: &str) -> bool {
-    path.strip_prefix(folder)
-        .is_some_and(|rest| rest.starts_with('/'))
+/// The deepest folder `src` that the file `path` is in.
+fn source_folder(path: &str) -> Option<&str> {
+    let mut folder = parent(path);
+    while !folder.is_empty() {
+        if folder == "src" || folder.ends_with("/src") {
+            return Some(folder);
+        }
+        folder = parent(folder);
+    }
+    None
+}
+
+/// Whether the file `path` is in `folder` or deeper; `""` is the repository.
+fn holds(folder: &str, path: &str) -> bool {
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// `from module import name`, stored as `module.name`.
