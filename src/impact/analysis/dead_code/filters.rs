@@ -171,7 +171,17 @@ pub(super) fn is_bin_or_crate_main(symbol: &Symbol, file_path: &Path) -> bool {
     }
     matches!(
         parts.last().copied(),
-        Some("main.rs" | "main.js" | "main.ts" | "main.jsx" | "main.tsx")
+        Some(
+            "main.rs"
+                | "main.js"
+                | "main.ts"
+                | "main.jsx"
+                | "main.tsx"
+                | "main.mjs"
+                | "main.cjs"
+                | "main.mts"
+                | "main.cts"
+        )
     )
 }
 

@@ -6,6 +6,7 @@ mod routes;
 mod symbols;
 
 pub use calls::extract_calls;
+pub(crate) use calls::has_minified_name;
 pub use models::extract_data_models;
 pub use observability::{
     extract_error_handling, extract_logging_patterns, extract_telemetry_patterns,
@@ -46,6 +47,8 @@ app.get('/items', load);
             "src/models/page.tsx",
             "src/models/page.jsx",
             "src/models/page.js",
+            "src/models/page.mjs",
+            "src/models/page.cjs",
         ] {
             // `interface` is no JavaScript, but the grammar takes it.
             let path = Path::new(file);
@@ -99,5 +102,56 @@ app.get('/items', load);
             let chunks = crate::semantic::chunker::AstChunker::chunk_file(path, PAGE).unwrap();
             assert!(chunks.iter().any(|c| c.name == "load"), "{file}");
         }
+    }
+
+    /// A test that leaves out an extension of the index would pass for the wrong
+    /// reason, so this goes through all that count as a script.
+    #[test]
+    fn every_script_extension_is_read_everywhere() {
+        use crate::index::orchestrator::SUPPORTED_EXTENSIONS;
+        let text = "import { b } from './b';\nexport function run() { b(process.env.HOME); }\n";
+        let mut scripts = 0;
+        for extension in SUPPORTED_EXTENSIONS {
+            if !extension.ends_with("ts") && !extension.ends_with("js") && !extension.ends_with('x')
+                || extension.ends_with("xx")
+            {
+                continue;
+            }
+            scripts += 1;
+            let file = format!("src/a.{extension}");
+            let path = Path::new(&file);
+            let language = crate::index::languages::Language::from_extension(extension);
+            assert_eq!(
+                language,
+                Some(crate::index::languages::Language::TypeScript)
+            );
+            let symbols = crate::index::languages::parse_symbols(path, text).unwrap();
+            let symbols = symbols.unwrap();
+            assert!(symbols.iter().any(|s| s.name == "run"), "{file}");
+            let calls = crate::index::languages::extract_calls(path, text, &symbols).unwrap();
+            assert_eq!(calls.len(), 1, "{file}");
+            assert!(
+                extract_import_export(path, text).unwrap().is_some(),
+                "{file}"
+            );
+            assert!(
+                extract_file_bindings(path, text).unwrap().is_some(),
+                "{file}"
+            );
+            assert!(crate::index::topology::is_source_file(&file), "{file}");
+            let test = format!("src/a.test.{extension}");
+            assert!(crate::index::test_mapping::is_test_path(&test), "{test}");
+            assert!(
+                crate::impact::hotspots::is_excluded_hotspot_path(&test),
+                "{test}"
+            );
+            let main = format!("src/index.{extension}");
+            let found = detect_typescript_entrypoints(text, &symbols, &main);
+            assert!(
+                found.iter().any(|f| f.kind == EntrypointKind::Entrypoint),
+                "{main}"
+            );
+        }
+        assert_eq!(scripts, 8);
     }
 }

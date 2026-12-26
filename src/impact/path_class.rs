@@ -243,6 +243,8 @@ fn has_source_extension(norm: &str) -> bool {
             | "jsx"
             | "mjs"
             | "cjs"
+            | "mts"
+            | "cts"
             | "py"
             | "go"
             | "c"

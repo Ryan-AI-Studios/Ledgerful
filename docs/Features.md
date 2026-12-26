@@ -131,8 +131,8 @@ Compiler-grade search and conceptual discovery.
     the native index, and is off by default. Requires a capable per-language indexer (capability
     probe, not PATH alone). Empty probe → `scip.status = unavailable` (not failed). See
     `docs/Call-Resolution.md`.
-*   **Native language matrix**: tree-sitter structural indexing for **Rust**, **TypeScript/JavaScript**,
-    **Python**, **Go**, **C/C++** (single `Language::Cpp` via `tree-sitter-cpp` for `.c`/`.h`/
+*   **Native language matrix**: tree-sitter structural indexing for **Rust**, **TypeScript/JavaScript**
+    (`.ts`/`.tsx`/`.mts`/`.cts`/`.js`/`.jsx`/`.mjs`/`.cjs`), **Python**, **Go**, **C/C++** (single `Language::Cpp` via `tree-sitter-cpp` for `.c`/`.h`/
     `.cpp`/`.cc`/`.cxx`/`.hpp`/`.hh`/`.hxx`/`.h++`), and **Java** (`.java` only via
     `tree-sitter-java`). C/C++ floor: symbols (declarator-aware names), `#include` with stripped
     delimiters, same-file call edges (callee unwrap for templates / members; unique same-file name

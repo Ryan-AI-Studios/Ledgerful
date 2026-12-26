@@ -745,7 +745,7 @@ impl EnvSchemaExtractor {
                 );
                 text = Cow::Owned(content);
             }
-            "ts" | "js" | "tsx" | "jsx" => {
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
                 collect_env_captures(&TS_ENV_DOT, content, EnvReferenceKind::Read, &mut result);
                 collect_env_captures(
                     &TS_ENV_INDEXED,
@@ -836,7 +836,9 @@ struct EnvDeclarationRow {
 }
 
 /// The files that reference extraction reads.
-const REFERENCE_EXTENSIONS: [&str; 6] = ["rs", "ts", "js", "tsx", "jsx", "py"];
+const REFERENCE_EXTENSIONS: [&str; 10] = [
+    "rs", "ts", "js", "tsx", "jsx", "mjs", "cjs", "mts", "cts", "py",
+];
 
 /// Declarations and references parsed outside the write lock (0620, D22);
 /// `example` is `None` when `.env.example` does not exist.

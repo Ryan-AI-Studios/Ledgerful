@@ -22,7 +22,7 @@ const ADJACENT_PER_PREFIX: usize = 3;
 
 /// Source-like extensions used for mostly-added math.
 const SOURCE_EXTS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", //
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "go", "java", //
     "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "h++",
 ];
 
@@ -248,7 +248,7 @@ fn convention_candidates(path: &str) -> Vec<String> {
             }
             out.push(format!("tests/{stem}.rs"));
         }
-        "ts" | "tsx" | "js" | "jsx" => {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
             // src/foo/bar.ts → src/foo/bar.test.ts, src/foo/__tests__/bar.ts
             if !parent.is_empty() {
                 out.push(format!("{parent}/{stem}.test.{ext}"));

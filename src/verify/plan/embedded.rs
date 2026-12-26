@@ -39,6 +39,9 @@ const ROOT_CHILD_SKIP: &[&str] = &["vendor", "deps_src", "third_party"];
 /// Extensions the index maps as source; every other changed path is a
 /// non-code candidate for the embedded lookup.
 const SOURCE_EXTS: &[&str] = crate::index::orchestrator::SUPPORTED_EXTENSIONS;
+/// Indexed too (0787), but still candidates: a Rust test can read such a script by
+/// its path.
+const MODULE_SCRIPT_EXTS: &[&str] = &["mjs", "cjs", "mts", "cts"];
 
 /// How a reference maps to tests.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -142,7 +145,8 @@ fn parent_dir(rel: &str) -> &str {
 pub(crate) fn is_source_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| SOURCE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .map(|e| e.to_ascii_lowercase())
+        .map(|e| SOURCE_EXTS.contains(&e.as_str()) && !MODULE_SCRIPT_EXTS.contains(&e.as_str()))
         .unwrap_or(false)
 }
 
@@ -1967,7 +1971,8 @@ mod tests {
         let mismatches: Vec<_> = crate::index::orchestrator::SUPPORTED_EXTENSIONS
             .iter()
             .chain(crate::index::orchestrator::BINARY_EXTENSIONS.iter())
-            .chain(["md", "json", "mjs", "cjs", "kt", "kts"].iter())
+            .chain(["md", "json", "kt", "kts"].iter())
+            .filter(|ext| !MODULE_SCRIPT_EXTS.contains(ext))
             .filter(|ext| {
                 let path = format!("file.{ext}");
                 is_source_path(Path::new(&path)) != crate::index::topology::is_source_file(&path)

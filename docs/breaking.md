@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### `.mjs`, `.cjs`, `.mts` and `.cts` files are indexed (0787)
+
+These module scripts are now read like `.js` and `.ts` files, so an index of a project that has them grows, and a change in them can show functions, callers and complexity. `ledgerful index --incremental` adds them. The unused-code report judges `.mjs` and `.cjs` files only with SCIP references, as `.js` files. `hotspots` leaves out `*.test.*` and `*.spec.*` files of every script extension; before, `*.test.js` files were listed. Which checks `verify` plans for these files does not change. No migration and no `schemaVersion` change.
+
 ### Files with JSX are read with JSX by every reader (0786)
 
 Complexity, routes, data models, logging, error handling, telemetry, entry points, imports, exports and semantic chunks of `.tsx`, `.jsx` and `.js` files now come from the grammar for JSX. React components can get a complexity and appear in `hotspots`, and a change of a route or model in such a file can appear in `riskReasons`. `ledgerful index --incremental` reads these files again once on an index of an older release; the semantic passages of a file that did not change stay as they were until it changes. Library callers: the TypeScript functions `extract_routes`, `extract_data_models`, `extract_logging_patterns`, `extract_error_handling` and `extract_telemetry_patterns` in `index::languages::typescript` take the path of the file first. No migration and no `schemaVersion` change.

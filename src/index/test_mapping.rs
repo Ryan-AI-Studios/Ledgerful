@@ -485,6 +485,16 @@ fn insert_rows(conn: &rusqlite::Connection, rows: &[TestMappingRow]) -> Result<(
     Ok(())
 }
 
+/// `b.test.ts` or `b.spec.mjs`: a test by its name, in any script extension.
+pub(crate) fn is_script_test_name(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(stem, extension)| {
+        matches!(
+            extension,
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
+        ) && (stem.ends_with(".test") || stem.ends_with(".spec"))
+    })
+}
+
 /// Path-only test-file heuristic (language-independent).
 ///
 /// Works with `language = None`. Includes directory layouts (`tests/`,
@@ -503,16 +513,9 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     }
     if normalized_path.ends_with("_test.rs")
         || normalized_path.ends_with("_tests.rs")
-        || normalized_path.ends_with(".test.ts")
-        || normalized_path.ends_with(".test.tsx")
-        || normalized_path.ends_with(".test.js")
-        || normalized_path.ends_with(".test.jsx")
-        || normalized_path.ends_with(".spec.ts")
-        || normalized_path.ends_with(".spec.tsx")
-        || normalized_path.ends_with(".spec.js")
-        || normalized_path.ends_with(".spec.jsx")
         || normalized_path.ends_with("_test.py")
         || normalized_path.ends_with("_test.go")
+        || is_script_test_name(&normalized_path)
     {
         return true;
     }
@@ -642,7 +645,9 @@ fn extract_imported_names(content: &str, file_path: &str) -> Vec<String> {
         .unwrap_or("");
     match extension {
         "rs" => extract_rust_imported_names(content),
-        "ts" | "tsx" | "js" | "jsx" => extract_typescript_imported_names(content),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            extract_typescript_imported_names(content)
+        }
         "py" => extract_python_imported_names(content),
         _ => Vec::new(),
     }

@@ -127,7 +127,7 @@ pub fn index_service_boundaries(indexer: &mut ProjectIndexer) -> Result<()> {
     // 2. Scan source files for HTTP client call patterns
     // Include go + D2 C/C++ so service-edge scans match other source gates.
     let source_extensions = [
-        "rs", "ts", "tsx", "js", "jsx", "py", "go", //
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "go", //
         "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "h++",
     ];
     let all_files = super::discovery::discover_files(indexer)?;

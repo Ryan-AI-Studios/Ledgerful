@@ -157,7 +157,9 @@ impl AstChunker {
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let raw_chunks = match extension {
             "rs" => Self::chunk_rust(path, content)?,
-            "ts" | "tsx" | "js" | "jsx" => Self::chunk_typescript(path, content)?,
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+                Self::chunk_typescript(path, content)?
+            }
             "py" => Self::chunk_python(path, content)?,
             _ => vec![],
         };

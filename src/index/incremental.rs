@@ -985,7 +985,7 @@ class B { B() { bOnly(); } void bOnly() {} }
     fn a_call_belongs_to_the_function_it_stands_in() {
         // File, content, and the caller of each callee.
         type Case = (&'static str, &'static str, Calls);
-        let cases: [Case; 10] = [
+        let cases: [Case; 14] = [
             (
                 "a.rs",
                 "struct A;\nstruct B;\n\
@@ -1030,6 +1030,10 @@ class B { B() { bOnly(); } void bOnly() {} }
             ("a.jsx", COMPONENTS, COMPONENT_CALLERS),
             ("b.js", COMPONENTS, COMPONENT_CALLERS),
             ("a.ts", SCRIPT, SCRIPT_CALLERS),
+            ("a.mjs", SCRIPT, SCRIPT_CALLERS),
+            ("b.cjs", COMPONENTS, COMPONENT_CALLERS),
+            ("a.mts", SCRIPT, SCRIPT_CALLERS),
+            ("a.cts", SCRIPT, SCRIPT_CALLERS),
             (
                 "a.go",
                 "package a\ntype A struct{}\ntype B struct{}\n\

@@ -37,6 +37,10 @@ pub fn match_changed_files(
             && !file_path.ends_with(".tsx")
             && !file_path.ends_with(".js")
             && !file_path.ends_with(".jsx")
+            && !file_path.ends_with(".mjs")
+            && !file_path.ends_with(".cjs")
+            && !file_path.ends_with(".mts")
+            && !file_path.ends_with(".cts")
         {
             continue;
         }

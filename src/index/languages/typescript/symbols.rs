@@ -201,12 +201,13 @@ pub(crate) fn select_ts_query(
     query_cache::get(if is_tsx(Some(path)) { tsx } else { typescript })
 }
 
-/// Whether the file needs the JSX-aware grammar: all but `.ts`, where `<T>x` is
-/// a type assertion. A `.js` file can hold JSX too (0785).
+/// Whether the file needs the JSX-aware grammar: all but
+/// `.ts`, `.mts` and `.cts`, where `<T>x` is a type assertion. A `.js` file can
+/// hold JSX too (0785).
 fn is_tsx(path: Option<&Path>) -> bool {
     matches!(
         path.and_then(|p| p.extension()).and_then(|e| e.to_str()),
-        Some("tsx" | "jsx" | "js")
+        Some("tsx" | "jsx" | "js" | "mjs" | "cjs")
     )
 }
 

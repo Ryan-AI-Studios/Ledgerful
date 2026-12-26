@@ -189,7 +189,7 @@ else the last symbol of the name. Any other call outside every
 indexed function gets no edge, such as one in a test callback or in `memo(() => ..)` at
 the top of a file. Java constructors and methods are matched by qualified name.
 
-In `.tsx`, `.jsx` and `.js` files `<Row />` is a call of `Row` and `<ui.Box>` one of
+In `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` files `<Row />` is a call of `Row` and `<ui.Box>` one of
 `ui.Box`; a name with a small first letter is an HTML element. A
 tag is linked only to a function that the same file declares or imports: from a
 relative path, or from an alias whose end is the path of the file or of its folder

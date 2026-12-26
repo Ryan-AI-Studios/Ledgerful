@@ -1050,7 +1050,8 @@ impl<'a> ConfidenceScorer<'a> {
                      SELECT e.caller_file_id FROM structural_edges e
                      JOIN project_files f ON f.id = e.caller_file_id
                      WHERE e.callee_symbol_id IS NOT NULL
-                       AND ((f.file_path NOT LIKE '%.js' AND f.file_path NOT LIKE '%.jsx')
+                       AND ((f.file_path NOT LIKE '%.js' AND f.file_path NOT LIKE '%.jsx'
+                             AND f.file_path NOT LIKE '%.mjs' AND f.file_path NOT LIKE '%.cjs')
                             OR e.evidence LIKE 'scip:%')
                    )",
             )

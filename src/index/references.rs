@@ -26,7 +26,9 @@ pub fn extract_import_export(path: &Path, content: &str) -> Result<Option<Import
 
     let mut result = match extension {
         "rs" => extract_rust_import_export(content)?,
-        "ts" | "tsx" | "js" | "jsx" => extract_typescript_import_export(path, content)?,
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            extract_typescript_import_export(path, content)?
+        }
         "py" => extract_python_import_export(content)?,
         "go" => extract_go_import_export(content)?,
         "java" => extract_java_import_export(content)?,
@@ -275,7 +277,9 @@ pub fn extract_file_bindings(path: &Path, content: &str) -> Result<Option<Vec<Fi
 
     let mut bindings = match extension {
         "rs" => extract_rust_bindings(content)?,
-        "ts" | "tsx" | "js" | "jsx" => extract_typescript_bindings(path, content)?,
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            extract_typescript_bindings(path, content)?
+        }
         "py" => extract_python_bindings(content)?,
         _ => return Ok(None),
     };
