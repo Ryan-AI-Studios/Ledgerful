@@ -65,6 +65,7 @@ fn collect_py_call_edges(
                             evidence,
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -88,6 +89,7 @@ fn collect_py_call_edges(
                             evidence,
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -110,6 +112,7 @@ fn collect_py_call_edges(
                             evidence,
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }

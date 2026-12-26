@@ -165,7 +165,7 @@ fn the_commit_hook_keeps_a_fast_graph_complete__slow() {
     let root = tmp.path();
 
     commit_an_edit_and_edit_again(root);
-    assert_eq!(metadata(root, "call_graph_built").as_deref(), Some("7"));
+    assert_eq!(metadata(root, "call_graph_built").as_deref(), Some("8"));
     let packet = change_context(root);
     assert!(!notes(&packet).contains(MISSING), "{packet}");
     assert_eq!(packet["blast"]["mustTouchFileCount"], 1, "{packet}");
@@ -185,7 +185,7 @@ fn the_commit_hook_keeps_the_entry_points_of_a_changed_file__slow() {
         "fn main() {\n    let _edited = 1;\n}\n",
     );
     commit_with_hook(root, "edit main");
-    assert_eq!(metadata(root, "call_graph_built").as_deref(), Some("7"));
+    assert_eq!(metadata(root, "call_graph_built").as_deref(), Some("8"));
     let (kind, line_end): (String, i64) = database(root)
         .query_row(
             "SELECT entrypoint_kind, line_end FROM project_symbols WHERE symbol_name = 'main'",

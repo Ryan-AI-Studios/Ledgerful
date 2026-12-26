@@ -59,6 +59,7 @@ fn collect_ts_call_edges(
                             evidence,
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -81,6 +82,7 @@ fn collect_ts_call_edges(
                             evidence,
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -103,6 +105,7 @@ fn collect_ts_call_edges(
                             evidence,
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -127,6 +130,7 @@ fn collect_ts_call_edges(
                     evidence,
                     self_type: None,
                     args: None,
+                    at: Some(node.start_byte()),
                 });
             }
         }

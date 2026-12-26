@@ -1289,6 +1289,7 @@ mod tests {
                 evidence: "test".to_string(),
                 self_type: None,
                 args: None,
+                at: None,
             }],
         };
 
@@ -1337,6 +1338,7 @@ mod tests {
                     evidence: "test".to_string(),
                     self_type: None,
                     args: None,
+                    at: None,
                 },
                 CallEdge {
                     caller_name: "create_user".to_string(),
@@ -1349,6 +1351,7 @@ mod tests {
                     evidence: "test".to_string(),
                     self_type: None,
                     args: None,
+                    at: None,
                 },
             ],
         };
@@ -1398,6 +1401,7 @@ mod tests {
                     evidence: "test".to_string(),
                     self_type: None,
                     args: None,
+                    at: None,
                 },
                 CallEdge {
                     caller_name: "serve".to_string(),
@@ -1410,6 +1414,7 @@ mod tests {
                     evidence: "test".to_string(),
                     self_type: None,
                     args: None,
+                    at: None,
                 },
             ],
         };

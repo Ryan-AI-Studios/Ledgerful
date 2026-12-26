@@ -153,6 +153,7 @@ pub fn get_all_call_edges_from_storage(
                 evidence: row.get(7)?,
                 self_type: None,
                 args: None,
+                at: None,
             })
         })
         .into_diagnostic()?

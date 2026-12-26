@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A call belongs to the function it stands in (0784)
+
+When several functions of a file had one name, such as `new` of two types, the call graph gave all their calls to the last one. Each call now belongs to the function around it, and the calls of a nested function without a row of its own to the function around that. Callers in `blastRadius`, `structuralCouplings`, risk reasons, affected flows, suggested tests, dead code and the graph can change. Functions that share a qualified name, such as the `from` of two `impl From<..> for T`, still count as one. A call graph built by an older release reads as `incomplete` until `ledgerful index --incremental` runs once. A library caller that builds `CallEdge` by literal must add `at`. No migration and no `schemaVersion` change.
+
 ### `StructuralCoupling` has one more field (0782)
 
 A library caller that builds `StructuralCoupling` by literal must add `caller_is_test`. The field is not written to any output.

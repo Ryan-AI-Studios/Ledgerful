@@ -58,6 +58,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             evidence,
                             self_type: None,
                             args: argument_count(node),
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -78,6 +79,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             evidence,
                             self_type: self_receiver_type(callee, content),
                             args: argument_count(node),
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -102,6 +104,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             evidence,
                             self_type: self_path_type(callee, content),
                             args: argument_count(node),
+                            at: Some(node.start_byte()),
                         });
                     }
                 }
@@ -123,6 +126,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             evidence,
                             self_type: None,
                             args: None,
+                            at: Some(node.start_byte()),
                         });
                     }
                 }

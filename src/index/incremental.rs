@@ -24,6 +24,7 @@ use camino::Utf8PathBuf;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::Connection;
 use serde_json::json;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, warn};
 
@@ -425,7 +426,7 @@ impl IncrementalSyncEngine {
             // Get caller symbols in this file
             let mut caller_stmt = tx
                 .prepare(
-                    "SELECT id, symbol_name, qualified_name, symbol_kind \
+                    "SELECT id, symbol_name, qualified_name, symbol_kind, byte_start, byte_end \
                      FROM project_symbols WHERE file_id = ?1",
                 )
                 .into_diagnostic()?;
@@ -436,6 +437,7 @@ impl IncrementalSyncEngine {
                         symbol_name: row.get(1)?,
                         qualified_name: row.get(2)?,
                         symbol_kind: row.get(3)?,
+                        span: row.get::<_, Option<i64>>(4)?.zip(row.get(5)?),
                     })
                 })
                 .into_diagnostic()?;
@@ -453,8 +455,17 @@ impl IncrementalSyncEngine {
                 continue;
             };
 
+            let written = OnceCell::new();
             for call in &item.calls {
-                let Some(caller_symbol_id) = lookup_caller_id(&call.caller_name, &caller_lookup)
+                let Some(caller_symbol_id) =
+                    lookup_caller_id(&call.caller_name, call.at, &caller_lookup, || {
+                        written.get_or_init(|| {
+                            item.project_symbols
+                                .iter()
+                                .map(CallerLookupRow::written)
+                                .collect::<Vec<_>>()
+                        })
+                    })
                 else {
                     continue;
                 };
@@ -746,11 +757,13 @@ impl IncrementalSyncEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::call_graph::CallGraphBuilder;
     use crate::state::migrations::get_migrations;
     use crate::state::storage::StorageManager;
     use crate::state::storage_cozo::CozoStorage;
     use camino::Utf8PathBuf;
     use rusqlite::Connection;
+    use std::collections::BTreeMap;
     use std::io::Write;
 
     fn in_memory_storage_with_cozo() -> StorageManager {
@@ -969,6 +982,157 @@ class B { B() { bOnly(); } void bOnly() {} }
                 .any(|source| source == "urn:ledgerful:symbol:src/Pair.java::com.example.B.<init>"),
             "cozo source B.<init>; sources={sources:?}"
         );
+    }
+
+    /// 0784: a call belongs to the function it stands in, also when others of
+    /// the file have the same name, for `watch` and for a build.
+    #[test]
+    fn a_call_belongs_to_the_function_it_stands_in() {
+        // File, content, and the caller of each callee.
+        type Case = (&'static str, &'static str, Calls);
+        let cases: [Case; 6] = [
+            (
+                "a.rs",
+                "struct A;\nstruct B;\n\
+                 impl A { fn run(&self) { a_run(); fn inner() { a_inner() } } }\n\
+                 trait T { fn run(&self) { t_run() } }\n\
+                 impl T for B { fn run(&self) { b_run() } }\n\
+                 fn run() { free_run() }\nfn inner() { free_inner() }\n\
+                 impl From<u8> for A { fn from(_: u8) -> A { from_u8() } }\n\
+                 impl From<u16> for A { fn from(_: u16) -> A { from_u16() } }\n\
+                 impl From<u8> for B { fn from(_: u8) -> B { from_b() } }\n",
+                &[
+                    ("a_run", "A.run Function"),
+                    ("a_inner", "A.run Function"),
+                    ("t_run", "T.run Method"),
+                    ("b_run", "B.run Function"),
+                    ("free_run", "run Function"),
+                    ("free_inner", "inner Function"),
+                    ("from_u8", "A.from Function"),
+                    ("from_u16", "A.from Function"),
+                    ("from_b", "B.from Function"),
+                ],
+            ),
+            (
+                "a.py",
+                "class A:\n    def run(self):\n        a_run()\n        def inner():\n            a_inner()\n\
+                 class B:\n    def run(self):\n        b_run()\n\
+                 def run():\n    free_run()\ndef inner():\n    free_inner()\n",
+                &[
+                    ("a_run", "A.run Method"),
+                    ("a_inner", "A.run Method"),
+                    ("b_run", "B.run Method"),
+                    ("free_run", "run Function"),
+                    ("free_inner", "inner Function"),
+                ],
+            ),
+            ("a.ts", SCRIPT, SCRIPT_CALLERS),
+            (
+                "a.go",
+                "package a\ntype A struct{}\ntype B struct{}\n\
+                 func (a A) Run() { a_run() }\nfunc (b *B) Run() { b_run() }\n\
+                 func Run() { free_run() }\n",
+                &[
+                    ("a_run", "A.Run Method"),
+                    ("b_run", "B.Run Method"),
+                    ("free_run", "Run Function"),
+                ],
+            ),
+            (
+                "a.cpp",
+                "struct A { void run() { a_run(); } A() { a_ctor(); } };\n\
+                 struct B { void run(); void run(int x) { b_run_int(); } };\n\
+                 void B::run() { b_run(); }\nvoid run() { free_run(); }\n\
+                 namespace n { void run() { n_run(); } }\n\
+                 class C { public: C() { c_first(); } C(int x) { c_second(); } };\n\
+                 struct S { S() { s_first(); } S(const S&); };\n",
+                &[
+                    ("a_run", "A.run Method"),
+                    ("a_ctor", "A.A Method"),
+                    ("b_run_int", "B.run Method"),
+                    ("b_run", "B.run Method"),
+                    ("free_run", "run Function"),
+                    ("n_run", "run Function"),
+                    ("c_first", "C.C Method"),
+                    ("c_second", "C.C Method"),
+                    ("s_first", "S.S Method"),
+                ],
+            ),
+            (
+                "A.java",
+                "package p;\nclass A { void run() { a_run(); } A() { a_ctor(); } A(int x) { a_ctor2(); } }\n\
+                 class B { void run() { b_run(); } class In { void run() { in_run(); } } }\n",
+                &[
+                    ("a_run", "p.A.run Method"),
+                    ("a_ctor", "p.A.<init> Method"),
+                    ("a_ctor2", "p.A.<init> Method"),
+                    ("b_run", "p.B.run Method"),
+                    ("in_run", "p.B.In.run Method"),
+                ],
+            ),
+        ];
+        for (file, content, expected) in cases {
+            let (_dir, repo_path) = temp_repo_with_file(file, content);
+            let indexer = ProjectIndexer::new(
+                in_memory_storage_without_cozo(),
+                repo_path.clone(),
+                Config::default(),
+            );
+            let mut engine = IncrementalSyncEngine::new(indexer, repo_path.clone());
+            engine
+                .process_batch(&WatchBatch::new(vec![WatchEvent {
+                    path: repo_path.join("src").join(file),
+                    kind: WatchEventKind::Create,
+                }]))
+                .unwrap();
+            let expected: BTreeMap<String, String> = expected
+                .iter()
+                .map(|(callee, caller)| (callee.to_string(), caller.to_string()))
+                .collect();
+            let storage = engine.indexer.storage();
+            assert_eq!(callers(storage.get_connection()), expected, "watch: {file}");
+            CallGraphBuilder::new(storage, repo_path.clone().into_std_path_buf())
+                .build()
+                .unwrap();
+            assert_eq!(callers(storage.get_connection()), expected, "build: {file}");
+        }
+    }
+
+    const SCRIPT: &str = "class A { run() { a_run(); const f = () => { a_arrow(); }; } \
+         constructor() { a_ctor(); } }\n\
+         class B { run() { b_run(); } constructor() { b_ctor(); } }\n\
+         function run() { free_run(); }\nexport const f = () => { free_arrow(); };\n\
+         const o = { run() { o_run(); } };\n";
+    type Calls = &'static [(&'static str, &'static str)];
+    const SCRIPT_CALLERS: Calls = &[
+        ("a_run", "A.run Method"),
+        ("a_arrow", "A.run Method"),
+        ("a_ctor", "A.constructor Method"),
+        ("b_run", "B.run Method"),
+        ("b_ctor", "B.constructor Method"),
+        ("free_run", "run Function"),
+        ("free_arrow", "f Function"),
+        ("o_run", "run Method"),
+    ];
+
+    /// The caller of each callee that has no row, with its kind.
+    fn callers(conn: &Connection) -> BTreeMap<String, String> {
+        conn.prepare(
+            "SELECT e.unresolved_callee, s.qualified_name || ' ' || s.symbol_kind \
+             FROM structural_edges e JOIN project_symbols s ON s.id = e.caller_symbol_id \
+             WHERE e.unresolved_callee IS NOT NULL",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            let callee: String = row.get(0)?;
+            Ok((
+                callee.trim_end_matches(".external").to_string(),
+                row.get(1)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
     }
 
     #[test]

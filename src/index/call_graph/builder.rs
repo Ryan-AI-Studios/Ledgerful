@@ -9,14 +9,16 @@ use crate::index::resolve::{
     rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
+use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::TransactionBehavior;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges};
 use super::state;
@@ -29,6 +31,7 @@ struct FileSymbolRow {
     kind: String,
     is_public: bool,
     qualified_name: String,
+    span: Option<(i64, i64)>,
 }
 
 /// What the calls of one file are resolved against, loaded before the files.
@@ -100,14 +103,20 @@ impl CallContext {
                 symbol_name: row.name.clone(),
                 qualified_name: row.qualified_name.clone(),
                 symbol_kind: row.kind.clone(),
+                span: row.span,
             })
             .collect();
+
+        let written = OnceCell::new();
 
         // Collect edges with their public-ness for sorting/capping
         let mut file_edges: Vec<EdgeRow> = Vec::new();
 
         for call_edge in &calls {
-            let Some(caller_symbol_id) = lookup_caller_id(&call_edge.caller_name, &lookup_rows)
+            let Some(caller_symbol_id) =
+                lookup_caller_id(&call_edge.caller_name, call_edge.at, &lookup_rows, || {
+                    written.get_or_init(|| written_symbols(path, content))
+                })
             else {
                 continue;
             };
@@ -180,36 +189,125 @@ impl CallContext {
     }
 }
 
-/// One `project_symbols` row used to attach a caller. Query order is preserved
-/// so an undotted name still last-wins.
+/// All symbols of a file, also those that share a row.
+fn written_symbols(path: &Path, content: &str) -> Vec<CallerLookupRow> {
+    match languages::parse_symbols(path, content) {
+        Ok(symbols) => symbols
+            .unwrap_or_default()
+            .iter()
+            .map(|symbol| CallerLookupRow::written(&symbol_to_project_symbol(symbol, 0, "")))
+            .collect(),
+        Err(error) => {
+            debug!(path = %path.display(), %error, "symbols could not be read again");
+            Vec::new()
+        }
+    }
+}
+
+/// A symbol that a call can belong to: a `project_symbols` row, or a symbol as
+/// the file has it, with the id 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CallerLookupRow {
     pub id: i64,
     pub symbol_name: String,
     pub qualified_name: String,
     pub symbol_kind: String,
+    /// `byte_start` and `byte_end`, the end exclusive.
+    pub span: Option<(i64, i64)>,
 }
 
-/// Dotted names match `qualified_name` on a callable kind only.
-/// Undotted names match `symbol_name` with no kind filter. Last row wins.
-pub(crate) fn lookup_caller_id(caller_name: &str, symbols: &[CallerLookupRow]) -> Option<i64> {
-    if caller_name.contains('.') {
-        let mut found = None;
-        for row in symbols {
-            if row.qualified_name == caller_name && is_callable_kind(&row.symbol_kind) {
-                found = Some(row.id);
-            }
+impl CallerLookupRow {
+    pub(crate) fn written(symbol: &ProjectSymbol) -> Self {
+        Self {
+            id: 0,
+            symbol_name: symbol.symbol_name.clone(),
+            qualified_name: symbol.qualified_name.clone(),
+            symbol_kind: symbol.symbol_kind.clone(),
+            span: symbol
+                .byte_start
+                .map(i64::from)
+                .zip(symbol.byte_end.map(i64::from)),
         }
-        found
-    } else {
-        let mut found = None;
-        for row in symbols {
-            if row.symbol_name == caller_name {
-                found = Some(row.id);
-            }
-        }
-        found
     }
+}
+
+/// The smallest of `rows` around the byte `at`; of equal ones the last.
+fn innermost<'r>(
+    rows: impl Iterator<Item = &'r CallerLookupRow>,
+    at: i64,
+) -> Option<&'r CallerLookupRow> {
+    rows.filter_map(|row| row.span.map(|(start, end)| (row, start, end)))
+        .filter(|&(_, start, end)| start <= at && at < end)
+        .min_by_key(|&(row, start, end)| (end - start, std::cmp::Reverse(row.id)))
+        .map(|(row, ..)| row)
+}
+
+/// The indexed function that a call at the byte `at` belongs to, when its
+/// enclosing function is called `caller_name`.
+///
+/// Dotted names match `qualified_name`, undotted ones `symbol_name`, both on a
+/// callable kind: a C++ class has the name of its constructors. Only without a
+/// function of that name, an undotted one takes the last symbol of the name.
+/// Several functions of a file can have it (`new` of two types), so the
+/// position decides:
+/// 1. the innermost function of the name around the call;
+/// 2. the innermost function around it, when the one of that name is nested in
+///    it and not indexed;
+/// 3. the row with the qualified name of the function in `written`, all symbols
+///    of the file: functions with one qualified name share a row, which has the
+///    position of the last;
+/// 4. the last function of the name.
+pub(crate) fn lookup_caller_id<'w>(
+    caller_name: &str,
+    at: Option<usize>,
+    rows: &[CallerLookupRow],
+    written: impl FnOnce() -> &'w [CallerLookupRow],
+) -> Option<i64> {
+    let dotted = caller_name.contains('.');
+    let is_named = |row: &&CallerLookupRow| {
+        if dotted {
+            row.qualified_name == caller_name
+        } else {
+            row.symbol_name == caller_name
+        }
+    };
+    let named: Vec<&CallerLookupRow> = rows
+        .iter()
+        .filter(|row| is_callable_kind(&row.symbol_kind))
+        .filter(is_named)
+        .collect();
+    if named.is_empty() && !dotted {
+        return rows.iter().rfind(is_named).map(|row| row.id);
+    }
+    let last = named.last()?.id;
+    let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
+        return Some(last);
+    };
+    if let Some(row) = innermost(named.iter().copied(), at) {
+        return Some(row.id);
+    }
+    if dotted {
+        return Some(last);
+    }
+    let functions = rows.iter().filter(|row| is_callable_kind(&row.symbol_kind));
+    if let Some(row) = innermost(functions, at) {
+        return Some(row.id);
+    }
+    if named.len() == 1 {
+        return Some(last);
+    }
+    let own = innermost(
+        written()
+            .iter()
+            .filter(|symbol| symbol.symbol_name == caller_name),
+        at,
+    );
+    let shared = own.and_then(|own| {
+        named.iter().rev().find(|row| {
+            row.qualified_name == own.qualified_name && row.symbol_kind == own.symbol_kind
+        })
+    });
+    Some(shared.map_or(last, |row| row.id))
 }
 
 pub struct CallGraphBuilder<'a> {
@@ -309,13 +407,22 @@ impl<'a> CallGraphBuilder<'a> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, file_id, symbol_name, symbol_kind, is_public, qualified_name, \
-                        metadata \
+                        metadata, byte_start, byte_end \
                  FROM project_symbols",
             )
             .into_diagnostic()?;
 
         #[allow(clippy::type_complexity)]
-        let symbol_rows: Vec<(i64, i64, String, String, bool, String, Option<String>)> = stmt
+        let symbol_rows: Vec<(
+            i64,
+            i64,
+            String,
+            String,
+            bool,
+            String,
+            Option<String>,
+            Option<(i64, i64)>,
+        )> = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -325,6 +432,7 @@ impl<'a> CallGraphBuilder<'a> {
                     row.get::<_, i32>(4)? != 0,
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<i64>>(7)?.zip(row.get(8)?),
                 ))
             })
             .into_diagnostic()?
@@ -361,7 +469,7 @@ impl<'a> CallGraphBuilder<'a> {
         // symbol_id -> is_public (edge-cap priority)
         let mut symbol_id_to_public: HashMap<i64, bool> = HashMap::new();
 
-        for (sym_id, file_id, name, kind, is_public, qn, _) in &symbol_rows {
+        for (sym_id, file_id, name, kind, is_public, qn, _, span) in &symbol_rows {
             symbols_by_file
                 .entry(*file_id)
                 .or_default()
@@ -371,6 +479,7 @@ impl<'a> CallGraphBuilder<'a> {
                     kind: kind.clone(),
                     is_public: *is_public,
                     qualified_name: qn.clone(),
+                    span: *span,
                 });
             symbol_id_to_public.insert(*sym_id, *is_public);
             resolve_candidates.push(resolve_candidate_from_row(
@@ -590,7 +699,12 @@ mod tests {
             symbol_name: name.to_string(),
             qualified_name: qualified.to_string(),
             symbol_kind: kind.to_string(),
+            span: None,
         }
+    }
+
+    fn by_name(name: &str, rows: &[CallerLookupRow]) -> Option<i64> {
+        lookup_caller_id(name, None, rows, || &[])
     }
 
     #[test]
@@ -599,37 +713,34 @@ mod tests {
             row(1, "<init>", "com.example.A.<init>", "Method"),
             row(2, "<init>", "com.example.B.<init>", "Method"),
         ];
-        assert_eq!(lookup_caller_id("com.example.A.<init>", &symbols), Some(1));
-        assert_eq!(lookup_caller_id("com.example.B.<init>", &symbols), Some(2));
-        assert_eq!(
-            lookup_caller_id("com.example.Missing.<init>", &symbols),
-            None
-        );
+        assert_eq!(by_name("com.example.A.<init>", &symbols), Some(1));
+        assert_eq!(by_name("com.example.B.<init>", &symbols), Some(2));
+        assert_eq!(by_name("com.example.Missing.<init>", &symbols), None);
     }
 
     #[test]
     fn lookup_caller_id_dotted_requires_callable_kind() {
         let class_only = vec![row(7, "Inner", "com.example.User.Inner", "Class")];
-        assert_eq!(
-            lookup_caller_id("com.example.User.Inner", &class_only),
-            None
-        );
+        assert_eq!(by_name("com.example.User.Inner", &class_only), None);
         let both = vec![
             row(7, "Inner", "com.example.User.Inner", "Class"),
             row(8, "Inner", "com.example.User.Inner", "Method"),
         ];
-        assert_eq!(lookup_caller_id("com.example.User.Inner", &both), Some(8));
+        assert_eq!(by_name("com.example.User.Inner", &both), Some(8));
     }
 
     #[test]
-    fn lookup_caller_id_undotted_last_wins_without_kind_filter() {
+    fn lookup_caller_id_undotted_last_function_wins() {
         let symbols = vec![
             row(3, "save", "com.example.A.save", "Class"),
             row(4, "save", "com.example.B.save", "Method"),
             row(5, "only", "com.example.Only", "Method"),
+            row(6, "save", "save", "Struct"),
+            row(7, "Kind", "Kind", "Enum"),
         ];
-        assert_eq!(lookup_caller_id("save", &symbols), Some(4));
-        assert_eq!(lookup_caller_id("only", &symbols), Some(5));
-        assert_eq!(lookup_caller_id("missing", &symbols), None);
+        assert_eq!(by_name("save", &symbols), Some(4));
+        assert_eq!(by_name("only", &symbols), Some(5));
+        assert_eq!(by_name("Kind", &symbols), Some(7));
+        assert_eq!(by_name("missing", &symbols), None);
     }
 }

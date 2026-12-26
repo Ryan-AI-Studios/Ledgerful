@@ -468,3 +468,77 @@ fn a_private_import_of_a_moved_function_hides_no_outside_caller__slow() {
         }
     }
 }
+
+/// 0784: of two methods with one name in a file, only the one that still makes
+/// the call is told.
+#[test]
+#[allow(non_snake_case)]
+fn a_caller_is_told_from_its_namesake_in_the_same_file__slow() {
+    let users = |a: &str, b: &str| {
+        format!(
+            "pub struct A;\npub struct B;\n\n\
+             impl A {{\n    pub fn run(&self) {{\n        {a}\n    }}\n}}\n\n\
+             impl B {{\n    pub fn run(&self) {{\n        {b}\n    }}\n}}\n"
+        )
+    };
+    const CALL: &str = "crate::a::helper();";
+    for (a, b) in [("", CALL), (CALL, "")] {
+        let tmp = tempdir().unwrap();
+        let root = nested_repo_root(tmp.path());
+        start(&root);
+        write(&root, "src/user.rs", &users(CALL, CALL));
+        write(&root, "src/twin.rs", "pub fn own() {}\n");
+        for path in ["app/user.py", "web/user.ts"] {
+            fs::remove_file(root.join(path)).unwrap();
+        }
+        git_add_and_commit(&root, "two namesakes");
+        ledgerful(&root, &["init"]);
+        ledgerful(&root, &["index", "--analyze-graph"]);
+        write(&root, "src/a.rs", "pub fn stays() {}\n");
+        write(&root, "src/user.rs", &users(a, b));
+        let packet = json(&root, &["scan", "--impact", "--json"]);
+        let calls: Vec<String> = removed_calls(&packet)
+            .into_iter()
+            .filter(|call| call.ends_with("helper"))
+            .collect();
+        assert_eq!(calls, ["run -> helper"], "{packet}");
+    }
+}
+
+/// 0784: SCIP gives a call outside every function to the type around it.
+#[test]
+#[allow(non_snake_case)]
+fn a_type_that_makes_the_call_is_still_told__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    start(&root);
+    let user =
+        "pub struct Limits;\n\nimpl Limits {\n    pub const N: () = crate::a::helper();\n}\n";
+    write(&root, "src/user.rs", user);
+    git_add_and_commit(&root, "a constant");
+    ledgerful(&root, &["init"]);
+    ledgerful(&root, &["index", "--analyze-graph"]);
+    let added = rusqlite::Connection::open(root.join(".ledgerful/state/ledger.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, \
+             callee_file_id, call_kind, resolution_status, confidence, evidence) \
+             SELECT s.id, s.file_id, t.id, t.file_id, 'DIRECT', 'RESOLVED', 1.0, 'scip:helper' \
+             FROM project_symbols s, project_symbols t \
+             JOIN project_files f ON f.id = t.file_id \
+             WHERE s.id = (SELECT MAX(id) FROM project_symbols WHERE qualified_name = 'Limits') \
+             AND t.symbol_name = 'helper' AND f.file_path = 'src/a.rs'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    write(&root, "src/a.rs", "pub fn stays() {}\n");
+    write(
+        &root,
+        "src/user.rs",
+        &format!("{user}\npub fn more() {{}}\n"),
+    );
+    let packet = json(&root, &["scan", "--impact", "--json"]);
+    let calls = removed_calls(&packet);
+    assert!(calls.contains(&"Limits -> helper".to_string()), "{packet}");
+}

@@ -129,6 +129,7 @@ impl CoverageProvider {
                     evidence: "".to_string(),
                     self_type: None,
                     args: None,
+                    at: None,
                 })
             })
             .into_diagnostic()?
