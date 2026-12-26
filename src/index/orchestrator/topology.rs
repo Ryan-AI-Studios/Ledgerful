@@ -267,39 +267,45 @@ fn resolve_service_for_path(file_path: &str, service_map: &[(String, String)]) -
     best.map(|(_, n)| n.to_string())
 }
 
+/// What a row of `project_symbols` tells the detectors.
+struct SymbolRow {
+    id: i64,
+    name: String,
+    kind: String,
+    is_public: bool,
+    metadata: Option<String>,
+    byte_start: Option<i32>,
+}
+
 /// Indexing a file again resets the entry points of its symbols. Every call graph
 /// build runs this first (0715): reachability starts from the entry points.
 pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats> {
     let conn = indexer.storage.get_connection();
-    let mut stmt = conn.prepare("SELECT id, file_id, symbol_name, symbol_kind, is_public, metadata FROM project_symbols ORDER BY file_id").into_diagnostic()?;
-    let rows: Vec<(i64, i64, String, String, bool, Option<String>)> = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get::<_, i32>(4)? != 0,
-                row.get(5)?,
-            ))
-        })
-        .into_diagnostic()?
-        .collect::<Result<Vec<_>, _>>()
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, file_id, symbol_name, symbol_kind, is_public, metadata, byte_start \
+             FROM project_symbols ORDER BY file_id",
+        )
         .into_diagnostic()?;
-    drop(stmt);
-
-    #[allow(clippy::type_complexity)]
-    let mut file_symbols: HashMap<i64, Vec<(i64, String, String, bool, Option<String>)>> =
-        HashMap::new();
-    for (id, file_id, name, kind, is_public, metadata) in &rows {
-        file_symbols.entry(*file_id).or_default().push((
-            *id,
-            name.clone(),
-            kind.clone(),
-            *is_public,
-            metadata.clone(),
-        ));
+    let rows = stmt
+        .query_map([], |row| {
+            let symbol = SymbolRow {
+                id: row.get(0)?,
+                name: row.get(2)?,
+                kind: row.get(3)?,
+                is_public: row.get::<_, i32>(4)? != 0,
+                metadata: row.get(5)?,
+                byte_start: row.get(6)?,
+            };
+            Ok((row.get::<_, i64>(1)?, symbol))
+        })
+        .into_diagnostic()?;
+    let mut file_symbols: HashMap<i64, Vec<SymbolRow>> = HashMap::new();
+    for row in rows {
+        let (file_id, symbol) = row.into_diagnostic()?;
+        file_symbols.entry(file_id).or_default().push(symbol);
     }
+    drop(stmt);
 
     let mut path_stmt = conn
         .prepare("SELECT id, file_path, language FROM project_files")
@@ -344,25 +350,26 @@ pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats>
             let mut unknown = Vec::new();
             let mut ids = Vec::new();
             let mut sym_vec: Vec<crate::index::symbols::Symbol> = Vec::new();
-            for (position, (id, name, kind, is_public, metadata)) in symbols.iter().enumerate() {
-                let Some(parsed_kind) = crate::index::symbols::SymbolKind::parse(kind) else {
+            for (position, row) in symbols.iter().enumerate() {
+                let Some(parsed_kind) = crate::index::symbols::SymbolKind::parse(&row.kind) else {
                     unknown.push(position);
                     continue;
                 };
-                ids.push(*id);
+                ids.push(row.id);
                 sym_vec.push(crate::index::symbols::Symbol {
-                    name: name.clone(),
+                    name: row.name.clone(),
                     kind: parsed_kind,
-                    is_public: *is_public,
+                    is_public: row.is_public,
                     cognitive_complexity: None,
                     cyclomatic_complexity: None,
                     line_start: None,
                     line_end: None,
                     qualified_name: None,
-                    byte_start: None,
+                    byte_start: row.byte_start,
                     byte_end: None,
                     entrypoint_kind: None,
-                    metadata: metadata
+                    metadata: row
+                        .metadata
                         .as_ref()
                         .and_then(|m| serde_json::from_str(m).ok())
                         .unwrap_or_default(),
@@ -383,9 +390,9 @@ pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats>
             let Some((unknown, ids, classifications)) = found else {
                 return Ok(());
             };
-            for (_, name, kind, _, _) in unknown.iter().filter_map(|at| symbols.get(*at)) {
+            for row in unknown.iter().filter_map(|at| symbols.get(*at)) {
                 // Warns about the unknown kind.
-                symbol_kind_for_entrypoint(kind, name, file_path);
+                symbol_kind_for_entrypoint(&row.kind, &row.name, file_path);
             }
             for class in classifications {
                 let db_id = class

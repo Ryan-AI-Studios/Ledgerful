@@ -356,4 +356,18 @@ fn a_report_names_the_test_beside_the_function_of_its_name__slow() {
         .filter_map(|reason| reason.as_str()?.strip_prefix("Structurally coupled: "))
         .collect();
     assert_eq!(coupled, ["tests::render calls render"], "{stdout}");
+
+    // Without the function: its test has the bare name in the new text.
+    let without = user(1).split_once('\n').unwrap().1.to_string();
+    write(root, "src/user.rs", &without);
+    let (stdout, stderr, code) = run_cli_isolated(root, &["scan", "--impact", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let callers: Vec<&str> = report["blastRadius"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|edge| edge["fromSymbol"].as_str())
+        .collect();
+    assert_eq!(callers, ["tests::render"], "{stdout}");
 }
