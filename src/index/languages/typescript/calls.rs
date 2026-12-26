@@ -50,46 +50,62 @@ pub(crate) fn is_minified(path: &Path, content: &str) -> bool {
     if !is_script || content.len() <= 10_000 {
         return false;
     }
-    let lines = content.lines().count().max(1);
-    let has_long_lines = |bytes: usize| bytes / lines > 110;
-    let bytes = content.len() - content.matches('\r').count();
-    if !has_long_lines(bytes) || content.len() > MAX_PARSED {
-        return has_long_lines(bytes);
+    let has_long_lines = |bytes: usize, lines: usize| bytes / lines.max(1) > 110;
+    let bytes = bytes_without_cr(content);
+    let lines = content.lines().count();
+    if !has_long_lines(bytes, lines) || content.len() > MAX_PARSED {
+        return has_long_lines(bytes, lines);
     }
-    has_long_lines(bytes.saturating_sub(bytes_in_strings(path, content)))
+    let strings = string_parts(path, content);
+    let in_strings: usize = strings.iter().map(|part| bytes_without_cr(part)).sum();
+    // Only whole lines: one with a `${..}` or an end of the string has code too.
+    let lines_in_strings: usize = strings
+        .iter()
+        .map(|part| part.matches('\n').count().saturating_sub(1))
+        .sum();
+    has_long_lines(
+        bytes.saturating_sub(in_strings),
+        lines.saturating_sub(lines_in_strings),
+    )
 }
 
-/// The bytes of a script that stand in strings, without the code of `${..}`.
-fn bytes_in_strings(path: &Path, content: &str) -> usize {
+fn bytes_without_cr(text: &str) -> usize {
+    text.len() - text.matches('\r').count()
+}
+
+/// The strings of a script, those in backticks in parts around each `${..}`.
+/// No byte is in two parts.
+fn string_parts<'a>(path: &Path, content: &'a str) -> Vec<&'a str> {
     let mut parser = Parser::new();
-    if parser
-        .set_language(&super::select_ts_language(Some(path)))
-        .is_err()
-    {
-        return 0;
+    let language = super::select_ts_language(Some(path));
+    if parser.set_language(&language).is_err() {
+        return Vec::new();
     }
     let Some(tree) = parser.parse(content, None) else {
-        return 0;
+        return Vec::new();
     };
-    // Without recursion: a shortened script can nest deeper than the stack.
-    let (mut inside, mut outside) = (0, 0);
+    let mut parts = Vec::new();
     let mut cursor = tree.walk();
-    loop {
-        let node = cursor.node();
+    // Without recursion: a shortened script can nest deeper than the stack.
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
         match node.kind() {
-            "string" | "template_string" => inside += node.byte_range().len(),
-            "template_substitution" => outside += node.byte_range().len(),
-            _ => {}
-        }
-        if node.kind() != "string" && cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return inside.saturating_sub(outside);
+            "string" => parts.push(&content[node.byte_range()]),
+            "template_string" => {
+                let mut start = node.start_byte();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "template_substitution" {
+                        parts.push(&content[start..child.start_byte()]);
+                        start = child.end_byte();
+                        nodes.push(child);
+                    }
+                }
+                parts.push(&content[start..node.end_byte()]);
             }
+            _ => nodes.extend(node.children(&mut cursor)),
         }
     }
+    parts
 }
 
 fn collect_ts_call_edges(
@@ -678,6 +694,17 @@ mod tests {
         }
         let code = "b() + ".repeat(5_000);
         assert_eq!(count("a.js", &format!("x = `a${{{code}1}}`;")), 0);
+        // The lines of a string are no lines of code.
+        let css = format!("{}\n", "a { color: red } ".repeat(10)).repeat(500);
+        assert_eq!(count("a.js", &format!("{long}\nx = `{css}`;\n")), 0);
+        let page = format!("{line}\nx = `{css}`;\ny = \"{}\";\n", data.repeat(10));
+        for page in [page.replace('\n', "\r\n"), page] {
+            assert_eq!(count("a.js", &page.repeat(2)), 4);
+        }
+        // A line of a template with code in it is a line of code.
+        let row = format!("<tr class='{}'>${{b()}}</tr>\n", "x".repeat(120));
+        let table = format!("{line}\nfunction t(){{ return `{}`; }}\n", row.repeat(100));
+        assert_eq!(count("a.js", &table), 102);
         // Line ends of Windows are no code.
         let near = format!("{}1\n", "b();".repeat(27)).repeat(100);
         assert!(!is_minified(Path::new("a.js"), &near));
