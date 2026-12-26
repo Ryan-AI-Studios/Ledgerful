@@ -9,8 +9,10 @@ use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, resolved, unresolved};
 use crate::index::bindings::BindingInfo;
 use crate::index::module_path::expand_rooted_callee;
+use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// file_id → bound name → binding.
 pub type FileBindings = HashMap<i64, HashMap<String, BindingInfo>>;
@@ -23,7 +25,7 @@ const MAX_RE_EXPORTS: usize = 4;
 const SCRIPT_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
 /// The modules of Node, which are written with or without `node:`.
-const NODE_MODULES: [&str; 52] = [
+const NODE_MODULES: [&str; 51] = [
     "assert",
     "assert/strict",
     "async_hooks",
@@ -31,7 +33,6 @@ const NODE_MODULES: [&str; 52] = [
     "child_process",
     "cluster",
     "console",
-    "constants",
     "crypto",
     "dgram",
     "diagnostics_channel",
@@ -898,35 +899,53 @@ fn resolve_alias(
     module: &str,
     tail: &str,
 ) -> Option<ResolveResult> {
+    let path = |c: &ResolveCandidate| index.paths.get(&c.file_id).map_or("", String::as_str);
     let all = functions(input, name);
-    for in_folder in [false, true] {
-        let mut found = all.clone();
-        found.retain(|c| {
-            index
-                .paths
-                .get(&c.file_id)
-                .is_some_and(|path| !is_mock(path) && is_at_tail(path, tail, in_folder))
-        });
-        if found.len() > 1
-            && ["@/", "~/", "#/"].iter().any(|own| module.starts_with(own))
-            && let Some(caller) = index.paths.get(&input.caller_file_id)
-        {
-            let near = |c: &&ResolveCandidate| {
-                index
-                    .paths
-                    .get(&c.file_id)
-                    .map_or(0, |path| shared_folders(caller, path))
-            };
-            let nearest = found.iter().map(near).max();
-            found.retain(|c| Some(near(c)) == nearest);
-        }
-        match found.as_slice() {
-            [] => {}
-            [one] => return Some(resolved(one)),
-            _ => return Some(ambiguous(original)),
-        }
+    let mut found: Vec<(&ResolveCandidate, bool)> = [false, true]
+        .into_iter()
+        .flat_map(|in_folder| all.iter().map(move |c| (*c, in_folder)))
+        .filter(|(c, in_folder)| !is_mock(path(c)) && is_at_tail(path(c), tail, *in_folder))
+        .collect();
+    if ["@/", "~/", "#/"].iter().any(|own| module.starts_with(own))
+        && let Some(caller) = index.paths.get(&input.caller_file_id)
+    {
+        let near = |c: &ResolveCandidate| shared_folders(caller, path(c));
+        let nearest = found.iter().map(|(c, _)| near(c)).max();
+        found.retain(|(c, _)| Some(near(c)) == nearest);
     }
-    None
+    // The file `ui/Row.ts` before the folder `ui/Row`.
+    if found.iter().any(|(_, in_folder)| !in_folder) {
+        found.retain(|(_, in_folder)| !in_folder);
+    }
+    match found.as_slice() {
+        [] => None,
+        [(one, _)] => Some(resolved(one)),
+        _ => Some(ambiguous(original)),
+    }
+}
+
+/// `require('./module').name(..)` and `(await import('./module')).name(..)`.
+static LOADED_MODULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^method_call:(?:require\(|\(\s*await\s+import\()\s*['"`]([^'"`]+)['"`]\s*\)\s*\)?\s*\??\.\s*([\w$]+)"#,
+    )
+    .unwrap()
+});
+
+/// The function of a module that a script loads in the call itself. `None` when
+/// the call is another one, or nothing says which file the module is.
+pub(crate) fn resolve_loaded(input: &ResolveInput<'_>, evidence: &str) -> Option<ResolveResult> {
+    if input.family(input.caller_file_id) != Some(Family::Script) {
+        return None;
+    }
+    let call = LOADED_MODULE.captures(evidence)?;
+    let (module, name) = (call.get(1)?.as_str(), call.get(2)?.as_str());
+    if name != input.callee_name {
+        return None;
+    }
+    let source = format!("{module}#{name}");
+    resolve_script(input, input.imports?.index, name, &source)
+        .or_else(|| module.starts_with('.').then(|| unresolved(name)))
 }
 
 /// How many folders two paths have in common, from the top.
