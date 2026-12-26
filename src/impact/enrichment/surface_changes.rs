@@ -82,7 +82,7 @@ fn compare(
             parses(new_path, &current)
         } else {
             // The symbol comparison has parsed both versions, but it reads
-            // `.tsx` with another grammar than the extractors do.
+            // `.tsx` with another grammar than the route and model extractors do.
             basis.comparison.removal_proven
                 && (!is_tsx(old_path) || parses(old_path, previous))
                 && (!is_tsx(new_path) || parses(new_path, &current))

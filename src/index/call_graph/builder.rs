@@ -4,9 +4,9 @@ use crate::index::languages;
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
-    FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, RustFacts,
-    build_resolve_maps, file_facts, is_callable_kind, resolve_callee, resolve_candidate_from_row,
-    rust_method_call, unlinked_call,
+    FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
+    RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
+    resolve_candidate_from_row, resolve_tag, rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges};
 use super::state;
-use super::types::{CallGraphStats, CallKind, ResolutionStatus};
+use super::types::{CallEdge, CallGraphStats, CallKind, ResolutionStatus};
 
 /// The columns of a `project_symbols` row that the edges of its file need.
 struct FileSymbolRow {
@@ -148,11 +148,7 @@ impl CallContext {
                 }),
                 reach: Some(Reach::of(&self.rust_facts, call_edge)),
             };
-            let resolved = if call_edge.call_kind == CallKind::Dynamic {
-                unlinked_call(&call_edge.callee_name)
-            } else {
-                resolve_callee(input)
-            };
+            let resolved = resolve_edge(call_edge, input);
 
             let callee_is_public = resolved
                 .callee_symbol_id
@@ -242,12 +238,25 @@ fn innermost<'r>(
         .map(|(row, ..)| row)
 }
 
+/// The target of a call: none for a value of the name, and for a JSX tag only a
+/// function that the file declares or imports.
+pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+    match call.call_kind {
+        CallKind::Dynamic => unlinked_call(&call.callee_name),
+        CallKind::Direct if call.evidence.starts_with("jsx:") => resolve_tag(&input),
+        // `<UI.Box />`: nothing says which `UI` it is.
+        _ if call.evidence.starts_with("jsx:") => unlinked_call(&call.callee_name),
+        _ => resolve_callee(input),
+    }
+}
+
 /// The indexed function that a call at the byte `at` belongs to, when its
 /// enclosing function is called `caller_name`.
 ///
 /// Dotted names match `qualified_name`, undotted ones `symbol_name`, both on a
-/// callable kind: a C++ class has the name of its constructors. Only without a
-/// function of that name, an undotted one takes the last symbol of the name.
+/// callable kind: a C++ class has the name of its constructors. When the file has
+/// no function of an undotted name (a closure, a handler inside a component), the
+/// innermost function around the call is taken, else the last symbol of the name.
 /// Several functions of a file can have it (`new` of two types), so the
 /// position decides:
 /// 1. the innermost function of the name around the call;
@@ -276,11 +285,21 @@ pub(crate) fn lookup_caller_id<'w>(
         .filter(|row| is_callable_kind(&row.symbol_kind))
         .filter(is_named)
         .collect();
+    let at = at.and_then(|at| i64::try_from(at).ok());
+    let around = |at| {
+        innermost(
+            rows.iter().filter(|row| is_callable_kind(&row.symbol_kind)),
+            at,
+        )
+    };
     if named.is_empty() && !dotted {
-        return rows.iter().rfind(is_named).map(|row| row.id);
+        return at
+            .and_then(around)
+            .or_else(|| rows.iter().rfind(is_named))
+            .map(|row| row.id);
     }
     let last = named.last()?.id;
-    let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
+    let Some(at) = at else {
         return Some(last);
     };
     if let Some(row) = innermost(named.iter().copied(), at) {
@@ -289,8 +308,7 @@ pub(crate) fn lookup_caller_id<'w>(
     if dotted {
         return Some(last);
     }
-    let functions = rows.iter().filter(|row| is_callable_kind(&row.symbol_kind));
-    if let Some(row) = innermost(functions, at) {
+    if let Some(row) = around(at) {
         return Some(row.id);
     }
     if named.len() == 1 {

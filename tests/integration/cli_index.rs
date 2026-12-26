@@ -1147,7 +1147,7 @@ mod dependency_evidence {
                 "INSERT INTO structural_edges(caller_symbol_id, caller_file_id, callee_symbol_id,
                 callee_file_id, call_kind, resolution_status, evidence) VALUES
                 (?1, ?2, ?3, ?2, 'DIRECT', 'RESOLVED', 'call_expr:private source text'),
-                (?1, ?2, ?3, ?2, 'DIRECT', 'RESOLVED', 'call_expr:distinct private text')",
+                (?1, ?2, ?3, ?2, 'DIRECT', 'RESOLVED', 'jsx:distinct private text')",
                 rusqlite::params![caller, file, target],
             )
             .unwrap();

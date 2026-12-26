@@ -136,3 +136,50 @@ fn a_call_is_not_linked_to_what_it_cannot_reach__slow() {
     drop(engine);
     assert_eq!(calls(root), EXPECTED);
 }
+
+/// 0785: an older release read `.js` files without JSX, so a function around a
+/// tag could have no row. Such an index reads them once more.
+#[test]
+fn an_older_index_reads_scripts_with_jsx_again() {
+    let tmp = tempdir().unwrap();
+    let root = &nested_repo_root(tmp.path());
+    setup_git_repo(root);
+    let page = "export function Row() { return null; }\n\
+                export function Page() {\n  return <div>it's <Row /><Ui.Box /><Link /></div>;\n}\n";
+    write(root, "src/page.js", page);
+    // No file says that these are the `Ui.Box` and `Link` of the page.
+    let other = "export class Ui { Box() {} }\nexport function Link() {}\n";
+    write(root, "src/other.js", other);
+    git_add_and_commit(root, "initial");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+    let callers = || -> Vec<String> {
+        rusqlite::Connection::open(database(root))
+            .unwrap()
+            .prepare(
+                "SELECT s.symbol_name FROM structural_edges e \
+                 JOIN project_symbols s ON s.id = e.caller_symbol_id \
+                 JOIN project_symbols t ON t.id = e.callee_symbol_id \
+                 WHERE t.symbol_name IN ('Row', 'Box', 'Link')",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(callers(), ["Page"]);
+
+    rusqlite::Connection::open(database(root))
+        .unwrap()
+        .execute_batch(
+            "DELETE FROM structural_edges; \
+             UPDATE project_symbols SET symbol_name = 'gone', qualified_name = 'gone' \
+             WHERE symbol_name = 'Page'; \
+             DELETE FROM index_metadata WHERE key = 'js_symbol_facts'; \
+             UPDATE index_metadata SET value = '8' WHERE key = 'call_graph_built';",
+        )
+        .unwrap();
+    ledgerful(root, &["index", "--incremental"]);
+    assert_eq!(callers(), ["Page"]);
+}

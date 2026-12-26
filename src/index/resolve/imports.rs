@@ -803,6 +803,96 @@ fn resolve_script(
     pick_in_files(input, index, original, name, &files, "index")
 }
 
+/// The function that the JSX tag `<name />` means. A tag names something that the
+/// file declares or imports, so a function elsewhere that only shares the name is
+/// never the answer: names such as `Link` or `Button` often come from a package.
+pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
+    let original = input.callee_name;
+    let pick = |found: Vec<&ResolveCandidate>| match found.as_slice() {
+        [] => unresolved(original),
+        [one] => resolved(one),
+        _ => ambiguous(original),
+    };
+    let mut own = functions(input, original);
+    own.retain(|c| c.file_id == input.caller_file_id);
+    if !own.is_empty() {
+        return pick(own);
+    }
+    let (Some(imports), Some(binding)) = (input.imports, input.caller_bindings.get(original))
+    else {
+        return unresolved(original);
+    };
+    let source = binding.source_path.as_str();
+    // A default import has no name of its own; the function often shares it.
+    let (module, name) = source.split_once('#').unwrap_or((source, original));
+    let index = imports.index;
+    if module.starts_with('.') {
+        let files = index.script_files(input.caller_file_id, module);
+        return pick_in_files(input, index, original, name, &files, "index")
+            .unwrap_or_else(|| unresolved(original));
+    }
+    let Some(tail) = alias_tail(module) else {
+        return unresolved(original);
+    };
+    // A file at the end of the alias, else one in the folder at its end.
+    let all = functions(input, name);
+    for in_folder in [false, true] {
+        let mut found = all.clone();
+        found.retain(|c| {
+            index
+                .paths
+                .get(&c.file_id)
+                .is_some_and(|path| !is_mock(path) && is_at_tail(path, tail, in_folder))
+        });
+        if !found.is_empty() {
+            return pick(found);
+        }
+    }
+    unresolved(original)
+}
+
+/// The path that a specifier of a `tsconfig` alias ends with: `components/Row` of
+/// `@/components/Row`, `@components/Row` and `components/Row`. `None` for a
+/// specifier of one name, such as `antd`, which is a package. A package with a
+/// path, such as `next/link`, reads the same; no file of a project should end so.
+fn alias_tail(module: &str) -> Option<&str> {
+    let (first, rest) = module.split_once('/')?;
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    let tail = match first {
+        "@" | "~" | "#" | "" => rest,
+        _ => module
+            .trim_start_matches(['@', '~', '#'])
+            .trim_end_matches('/'),
+    };
+    // TypeScript imports `Row.tsx` as `Row.js`.
+    Some(match tail.rsplit_once('.') {
+        Some((stem, extension)) if SCRIPT_EXTENSIONS.contains(&extension) => stem,
+        _ => tail,
+    })
+}
+
+/// Jest keeps stand-ins of packages in `__mocks__`, under the package's own path.
+fn is_mock(path: &str) -> bool {
+    path.split('/').any(|folder| folder == "__mocks__")
+}
+
+/// Whether the file `path` without its extension is `tail`, or (`in_folder`)
+/// lies below a folder `tail`.
+fn is_at_tail(path: &str, tail: &str, in_folder: bool) -> bool {
+    let ends = |path: &str| {
+        path.strip_suffix(tail)
+            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+    };
+    if in_folder {
+        path.match_indices('/').any(|(at, _)| ends(&path[..at]))
+    } else {
+        path.rsplit_once('.').is_some_and(|(stem, _)| ends(stem))
+    }
+}
+
 /// `from module import name`, stored as `module.name`.
 fn resolve_python(
     input: &ResolveInput<'_>,

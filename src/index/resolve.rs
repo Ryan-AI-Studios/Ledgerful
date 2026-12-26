@@ -14,8 +14,8 @@ use crate::index::std_methods::is_std_method;
 use std::collections::{HashMap, HashSet};
 
 mod imports;
-pub(crate) use imports::PathTarget;
 pub use imports::{FileBindings, ImportIndex, Imports};
+pub(crate) use imports::{PathTarget, resolve_tag};
 mod reach;
 pub(crate) use reach::{
     META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
@@ -112,6 +112,8 @@ pub struct FileFact {
     /// In a `tests`, `benches` or `examples` folder of a crate or of the
     /// repository.
     pub test_program: bool,
+    /// A `.min.js` file: its names are generated, so a call never matches one.
+    pub minified: bool,
 }
 
 /// file_id → [`FileFact`].
@@ -139,6 +141,7 @@ pub fn file_facts<'a>(files: impl IntoIterator<Item = (i64, &'a str)>) -> FileFa
             let fact = FileFact {
                 family: file_family(path),
                 test_program: in_test_folder(path, &crate_roots),
+                minified: path.to_ascii_lowercase().ends_with(".min.js"),
             };
             (*id, fact)
         })
@@ -282,14 +285,19 @@ impl ResolveInput<'_> {
         (caller != callee).then_some((caller, callee))
     }
 
+    fn minified(&self, file_id: i64) -> bool {
+        self.files.get(&file_id).is_some_and(|f| f.minified)
+    }
+
     /// The candidates that can be a call target: callables of the caller's
-    /// language that the call can reach.
+    /// language that the call can reach, except those of minified files.
     fn callable<'c>(&self, candidates: &'c [ResolveCandidate]) -> Vec<&'c ResolveCandidate> {
         candidates
             .iter()
             .filter(|c| {
                 is_callable_kind(&c.symbol_kind)
                     && self.other_language(c).is_none()
+                    && !self.minified(c.file_id)
                     && self
                         .reach
                         .is_none_or(|reach| reach.allows(c, self.caller_file_id))
@@ -1034,6 +1042,7 @@ mod tests {
             (50, "native/n.c"),
             (60, "web/d.ts"),
             (70, "tools/e.py"),
+            (80, "web/lib.min.js"),
         ]);
         let bindings: HashMap<String, BindingInfo> = bound
             .iter()
@@ -1112,6 +1121,16 @@ mod tests {
         let c = cand(4, 50, "stop", "stop", "Function");
         let r = run_in_files("stop", 50, vec![c], &[]);
         assert_eq!(r.callee_symbol_id, Some(4));
+    }
+
+    #[test]
+    fn a_name_in_a_minified_file_is_never_the_target() {
+        let vendored = cand(1, 80, "append", "ty.append", "Method");
+        let r = run_in_files("rows.append", 30, vec![vendored.clone()], &[]);
+        assert_eq!(r.callee_symbol_id, None);
+        let own = cand(2, 60, "append", "List.append", "Method");
+        let r = run_in_files("append", 30, vec![vendored, own], &[]);
+        assert_eq!(r.callee_symbol_id, Some(2));
     }
 
     #[test]

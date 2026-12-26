@@ -391,7 +391,7 @@ fn seed_dead_code_fixture(symbol_count: usize) {
     }
 
     conn.execute(
-        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '8')",
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '9')",
         [],
     )
     .unwrap();

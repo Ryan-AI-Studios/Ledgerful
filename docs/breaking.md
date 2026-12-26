@@ -18,9 +18,13 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Calls of React and JavaScript files and in handlers are read (0785)
+
+The call graph now holds the calls of `.js` and `.jsx` files and of `.tsx` files with JSX, `<Row />` as a call of the function `Row` that the file declares or imports (evidence `jsx:Row`), and the calls in handlers, function literals and lambdas that have no row of their own, for the function around them. A minified script gives no calls (`.min.js`, or a `.js` file of more than 10,000 bytes with more than 110 bytes to a line), and no call is linked to a function of a `.min.js` file. Changes in such projects can show callers, and a higher `riskLevel`, where nothing was told before. The unused-code report still says nothing about `.js` and `.jsx` functions without edges from SCIP, because `module.exports` and `require` are not followed. Functions in `.js` files are read with JSX as well, so a component that had no entry can get one. A call graph built by an older release reads as `incomplete` until `ledgerful index --incremental` runs once; that run reads all `.js` files again. A library caller that builds `FileFact` by literal must add `minified`. No migration and no `schemaVersion` change.
+
 ### A call belongs to the function it stands in (0784)
 
-When several functions of a file had one name, such as `new` of two types, the call graph gave all their calls to the last one. Each call now belongs to the function around it, and the calls of a nested function without a row of its own to the function around that. Callers in `blastRadius`, `structuralCouplings`, risk reasons, affected flows, suggested tests, dead code and the graph can change. Functions that share a qualified name, such as the `from` of two `impl From<..> for T`, still count as one. A call graph built by an older release reads as `incomplete` until `ledgerful index --incremental` runs once. A library caller that builds `CallEdge` by literal must add `at`. No migration and no `schemaVersion` change.
+When several functions of a file had one name, such as `new` of two types, the call graph gave all their calls to the last one. Each call now belongs to the function around it. Callers in `blastRadius`, `structuralCouplings`, risk reasons, affected flows, suggested tests, dead code and the graph can change. Functions that share a qualified name, such as the `from` of two `impl From<..> for T`, still count as one. A call graph built by an older release reads as `incomplete` until `ledgerful index --incremental` runs once. A library caller that builds `CallEdge` by literal must add `at`. No migration and no `schemaVersion` change.
 
 ### `StructuralCoupling` has one more field (0782)
 

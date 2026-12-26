@@ -1,15 +1,14 @@
 #[cfg(test)]
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
-use crate::index::call_graph::{CallEdge, CallKind, CallerLookupRow, lookup_caller_id};
+use crate::index::call_graph::{CallEdge, CallerLookupRow, lookup_caller_id, resolve_edge};
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::incoming_calls;
 use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
     FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, RustFacts,
-    build_resolve_maps, file_facts, resolve_callee, resolve_candidate_from_row, rust_method_call,
-    unlinked_call,
+    build_resolve_maps, file_facts, resolve_candidate_from_row, rust_method_call,
 };
 use crate::index::rows::{
     FileIdAllocator, delete_file_index_dependents, get_file_id_by_path, insert_symbol_row,
@@ -498,11 +497,7 @@ impl IncrementalSyncEngine {
                     }),
                     reach: Some(Reach::of(&symbol_maps.rust_facts, call)),
                 };
-                let resolved = if call.call_kind == CallKind::Dynamic {
-                    unlinked_call(&call.callee_name)
-                } else {
-                    resolve_callee(input)
-                };
+                let resolved = resolve_edge(call, input);
                 let resolution_status = resolved.status.as_str();
 
                 tx.execute(
@@ -990,7 +985,7 @@ class B { B() { bOnly(); } void bOnly() {} }
     fn a_call_belongs_to_the_function_it_stands_in() {
         // File, content, and the caller of each callee.
         type Case = (&'static str, &'static str, Calls);
-        let cases: [Case; 6] = [
+        let cases: [Case; 10] = [
             (
                 "a.rs",
                 "struct A;\nstruct B;\n\
@@ -1000,7 +995,8 @@ class B { B() { bOnly(); } void bOnly() {} }
                  fn run() { free_run() }\nfn inner() { free_inner() }\n\
                  impl From<u8> for A { fn from(_: u8) -> A { from_u8() } }\n\
                  impl From<u16> for A { fn from(_: u16) -> A { from_u16() } }\n\
-                 impl From<u8> for B { fn from(_: u8) -> B { from_b() } }\n",
+                 impl From<u8> for B { fn from(_: u8) -> B { from_b() } }\n\
+                 fn outer() { fn only() { only_here() } only(); }\n",
                 &[
                     ("a_run", "A.run Function"),
                     ("a_inner", "A.run Function"),
@@ -1011,31 +1007,39 @@ class B { B() { bOnly(); } void bOnly() {} }
                     ("from_u8", "A.from Function"),
                     ("from_u16", "A.from Function"),
                     ("from_b", "B.from Function"),
+                    ("only_here", "only Function"),
                 ],
             ),
             (
                 "a.py",
                 "class A:\n    def run(self):\n        a_run()\n        def inner():\n            a_inner()\n\
                  class B:\n    def run(self):\n        b_run()\n\
-                 def run():\n    free_run()\ndef inner():\n    free_inner()\n",
+                 def run():\n    free_run()\ndef inner():\n    free_inner()\n\
+                 def wrap():\n    def only():\n        only_here()\n    return only\n",
                 &[
                     ("a_run", "A.run Method"),
                     ("a_inner", "A.run Method"),
                     ("b_run", "B.run Method"),
                     ("free_run", "run Function"),
                     ("free_inner", "inner Function"),
+                    ("only_here", "only Function"),
                 ],
             ),
+            ("a.js", SCRIPT, SCRIPT_CALLERS),
+            ("a.tsx", COMPONENTS, COMPONENT_CALLERS),
+            ("a.jsx", COMPONENTS, COMPONENT_CALLERS),
+            ("b.js", COMPONENTS, COMPONENT_CALLERS),
             ("a.ts", SCRIPT, SCRIPT_CALLERS),
             (
                 "a.go",
                 "package a\ntype A struct{}\ntype B struct{}\n\
                  func (a A) Run() { a_run() }\nfunc (b *B) Run() { b_run() }\n\
-                 func Run() { free_run() }\n",
+                 func Run() { free_run(); _ = func() { literal() } }\n",
                 &[
                     ("a_run", "A.Run Method"),
                     ("b_run", "B.Run Method"),
                     ("free_run", "Run Function"),
+                    ("literal", "Run Function"),
                 ],
             ),
             (
@@ -1045,7 +1049,8 @@ class B { B() { bOnly(); } void bOnly() {} }
                  void B::run() { b_run(); }\nvoid run() { free_run(); }\n\
                  namespace n { void run() { n_run(); } }\n\
                  class C { public: C() { c_first(); } C(int x) { c_second(); } };\n\
-                 struct S { S() { s_first(); } S(const S&); };\n",
+                 struct S { S() { s_first(); } S(const S&); };\n\
+                 void lam() { auto f = [] { in_lambda(); }; }\n",
                 &[
                     ("a_run", "A.run Method"),
                     ("a_ctor", "A.A Method"),
@@ -1056,6 +1061,7 @@ class B { B() { bOnly(); } void bOnly() {} }
                     ("c_first", "C.C Method"),
                     ("c_second", "C.C Method"),
                     ("s_first", "S.S Method"),
+                    ("in_lambda", "lam Function"),
                 ],
             ),
             (
@@ -1113,6 +1119,26 @@ class B { B() { bOnly(); } void bOnly() {} }
         ("free_run", "run Function"),
         ("free_arrow", "f Function"),
         ("o_run", "run Method"),
+    ];
+
+    const COMPONENTS: &str = "export function Page({ items, Slot }) {\n  prepare();\n  \
+         const onPress = () => { pressed(); };\n  return (\n    <View onPress={onPress}>\n      \
+         {items.map((item) => <Row key={item.id} label={format(item)} />)}\n      \
+         <Slot />\n      <Text>it's fine</Text>\n      <div />\n    </View>\n  );\n}\n\
+         export const Side = () => <Menu.Item onClick={() => clicked()} />;\n\
+         function after() { last(); }\n";
+    const COMPONENT_CALLERS: Calls = &[
+        ("prepare", "Page Function"),
+        ("pressed", "onPress Function"),
+        ("View", "Page Function"),
+        ("items.map", "Page Function"),
+        ("Row", "Page Function"),
+        ("format", "Page Function"),
+        ("Slot", "Page Function"),
+        ("Text", "Page Function"),
+        ("Menu.Item", "Side Function"),
+        ("clicked", "Side Function"),
+        ("last", "after Function"),
     ];
 
     /// The caller of each callee that has no row, with its kind.
