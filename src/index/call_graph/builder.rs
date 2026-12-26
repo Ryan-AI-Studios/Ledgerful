@@ -133,7 +133,9 @@ impl CallContext {
                 .get(&file_id)
                 .unwrap_or(&empty_bindings);
             let caller_module = self.module_path_by_file.get(&file_id);
-            let modules = modules_around(&lookup_rows, call_edge.at);
+            let modules = modules_around(&lookup_rows, call_edge.at, || {
+                written.get_or_init(|| written_symbols(path, content))
+            });
             let input = ResolveInput {
                 callee_name: &call_edge.callee_name,
                 caller_file_id: file_id,
@@ -242,14 +244,20 @@ fn innermost<'r>(
 
 /// The inline modules around the byte `at`, `a::tests`. Empty when no function of
 /// the file has the name of its module before its own, as nothing needs them then.
-pub(crate) fn modules_around(rows: &[CallerLookupRow], at: Option<usize>) -> String {
+///
+/// `written` gives all symbols of the file: two modules `tests` share a row.
+pub(crate) fn modules_around<'w>(
+    rows: &[CallerLookupRow],
+    at: Option<usize>,
+    written: impl FnOnce() -> &'w [CallerLookupRow],
+) -> String {
     let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
         return String::new();
     };
     if !rows.iter().any(|row| row.qualified_name.contains("::")) {
         return String::new();
     }
-    let mut around: Vec<(i64, &str)> = rows
+    let mut around: Vec<(i64, &str)> = written()
         .iter()
         .filter(|row| row.symbol_kind == "Module")
         .filter_map(|row| Some((row.span?, row.symbol_name.as_str())))

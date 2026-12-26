@@ -20,7 +20,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         .map(|symbol| symbol.name.as_str())
         .collect();
 
-    for symbol in symbols {
+    for (position, symbol) in symbols.iter().enumerate() {
         // Check for #[test] or #[tokio::test]
         if attr_map
             .get(&symbol.name)
@@ -28,6 +28,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             && (symbol.metadata.contains_key("test") || !marked.contains(symbol.name.as_str()))
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Test,
                 confidence: 1.0,
@@ -43,6 +44,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             .is_some_and(|abi| abi.contains("\"C\""))
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Ffi,
                 confidence: 1.0,
@@ -54,6 +56,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         // Check for proc-macros
         if symbol.metadata.contains_key("macro") {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Macro,
                 confidence: 1.0,
@@ -67,6 +70,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             && (abi.contains("\"C\"") || abi.contains("\"system\""))
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Ffi,
                 confidence: 1.0,
@@ -82,6 +86,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             && !crate::index::languages::rust::symbols::cfg_attr_is_exact_test(cfg)
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 0.8,
@@ -93,6 +98,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         // Check for re-exports
         if symbol.metadata.contains_key("reexport") {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 1.0,
@@ -112,6 +118,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
                 .any(|a| a == "tokio::main" || a == "actix_web::main")
         }) {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 1.0,
@@ -127,6 +134,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             .is_some_and(|attrs| attrs.iter().any(|a| is_rust_handler_attr(a)))
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Handler,
                 confidence: 1.0,
@@ -143,6 +151,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             .is_some_and(|attrs| attrs.iter().any(|a| is_foreign_export_attr(a)))
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 1.0,
@@ -154,6 +163,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         // Check for fn main()
         if symbol.name == "main" && !symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 1.0,
@@ -166,6 +176,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         // Public function — will be classified later based on whether entrypoints exist
         if symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 0.7,
@@ -176,6 +187,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
 
         // Internal function
         results.push(SymbolClassification {
+            position: Some(position),
             symbol_name: symbol.name.clone(),
             kind: EntrypointKind::Internal,
             confidence: 1.0,
@@ -285,7 +297,11 @@ pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
                         if fc.kind() == "identifier"
                             && let Ok(name) = fc.utf8_text(content.as_bytes())
                         {
-                            attr_map.insert(name.to_string(), pending_attrs.clone());
+                            // A namesake must not take them away.
+                            attr_map
+                                .entry(name.to_string())
+                                .or_default()
+                                .extend(pending_attrs.iter().cloned());
                         }
                     }
                     pending_attrs.clear();

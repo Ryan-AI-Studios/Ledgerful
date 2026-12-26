@@ -23,10 +23,11 @@ pub fn detect_python_entrypoints(
     // Parse decorators via tree-sitter
     let decorator_map = parse_python_decorators(content);
 
-    for symbol in symbols {
+    for (position, symbol) in symbols.iter().enumerate() {
         // Check if function is a test
         if symbol.name.starts_with("test_") || symbol.name.ends_with("_test") {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Test,
                 confidence: 0.9,
@@ -40,6 +41,7 @@ pub fn detect_python_entrypoints(
             && decorators.iter().any(|d| is_python_handler_decorator(d))
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Handler,
                 confidence: 0.9,
@@ -51,6 +53,7 @@ pub fn detect_python_entrypoints(
         // Check for entrypoint indicators
         if has_main_block && symbol.name == "main" {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 0.9,
@@ -62,6 +65,7 @@ pub fn detect_python_entrypoints(
         // FastAPI/Flask app creation
         if (has_fastapi || has_flask) && symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 0.8,
@@ -77,6 +81,7 @@ pub fn detect_python_entrypoints(
         // Public function in a file with __main__ block
         if symbol.is_public && has_main_block {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 0.7,
@@ -88,6 +93,7 @@ pub fn detect_python_entrypoints(
         // Public function without entry point context
         if symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 0.7,
@@ -97,6 +103,7 @@ pub fn detect_python_entrypoints(
         }
 
         results.push(SymbolClassification {
+            position: Some(position),
             symbol_name: symbol.name.clone(),
             kind: EntrypointKind::Internal,
             confidence: 1.0,
@@ -108,6 +115,7 @@ pub fn detect_python_entrypoints(
     // add a module-level entrypoint marker
     if has_main_block && !results.iter().any(|r| r.kind == EntrypointKind::Entrypoint) {
         results.push(SymbolClassification {
+            position: None,
             symbol_name: format!("{}.__main__", file_name.trim_end_matches(".py")),
             kind: EntrypointKind::Entrypoint,
             confidence: 0.8,

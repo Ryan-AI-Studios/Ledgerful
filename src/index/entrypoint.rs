@@ -62,6 +62,9 @@ pub struct EntrypointStats {
 
 /// Result of classifying a single symbol's entrypoint kind.
 pub struct SymbolClassification {
+    /// Its place in the list of symbols that was classified. A name alone can stand
+    /// for several, such as `new` of two types. `None` for the file as a whole.
+    pub position: Option<usize>,
     pub symbol_name: String,
     pub kind: EntrypointKind,
     pub confidence: f64,
