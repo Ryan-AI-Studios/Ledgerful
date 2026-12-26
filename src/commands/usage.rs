@@ -1126,10 +1126,12 @@ mod tests {
             anonymous_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
             last_sent_at: None,
         };
+        // The clock can move on to the next second in between.
+        let earliest = window_start_iso();
         let payload_no_last = build_payload(&config_no_last, &conn).expect("payload should build");
-        let expected_preview = window_start_iso();
-        assert_eq!(
-            payload_no_last.window_start, expected_preview,
+        let latest = window_start_iso();
+        assert!(
+            (earliest..=latest).contains(&payload_no_last.window_start),
             "with no last_sent_at, window_start should be 7-day preview"
         );
 
