@@ -12,6 +12,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- When several functions of a file have the same name, such as `label` of two types, each now has its own entry point kind. Before, only the first got one and the others counted as internal, so `ledgerful dead-code` could name public functions and tests as unused
+- A Rust test or test helper with the name of a function in the same file no longer replaces that function in the index. Before, the later of the two was kept, so `render` could be reported as a test, with the calls of the test. The one in the tests is now listed as `tests::render`. An impact report also keeps the two apart: a function that is added beside a test of its name is told as added, not as modified
 - Files in a top-level `__tests__` or `spec` folder now count as tests, as they did in any other place
 - In scripts, `page.locator(..).count()` is no longer linked to a function `count` of the project, a function imported from Node such as `relative` of `node:path` no longer to one of the project, and code outside tests no longer to a function of a test file by its name alone
 - A plain call in a script now follows an import from an alias such as `@/lib/api/user`, and a default import when the function has the same name, as a JSX tag did already. Of several files with an alias such as `@/` the one in the caller's own project is meant, first in its `src` folder; when that leaves two folders or only other projects, the call stays ambiguous

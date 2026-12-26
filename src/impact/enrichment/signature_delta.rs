@@ -6,7 +6,9 @@
 //! `Command::new("git")` (0088 §2.3).
 
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
-use crate::impact::packet::{ImpactPacket, SignatureDelta, primary_changes, symbol_match_key};
+use crate::impact::packet::{
+    ImpactPacket, SignatureDelta, counterpart_key, primary_changes, symbol_match_key,
+};
 use crate::index::signature::{
     METADATA_SIGNATURE, METADATA_SIGNATURE_SHAPE, SymbolSignature, classify_signature_change,
 };
@@ -52,7 +54,7 @@ impl EnrichmentProvider for SignatureDeltaProvider {
     }
 }
 
-/// Match symbols by `(kind, qualified_name || name)`. Unmatched = add/delete, not
+/// Match symbols by `counterpart_key`. Unmatched = add/delete, not
 /// a signature change.
 ///
 /// When a match key is **ambiguous** (multiple previous or current symbols share
@@ -62,24 +64,24 @@ fn diff_signatures(
     previous: &[Symbol],
     current: &[Symbol],
 ) -> Vec<SignatureDelta> {
-    let mut prev_by_key: HashMap<String, Vec<&Symbol>> = HashMap::new();
+    let mut prev_by_key: HashMap<_, Vec<&Symbol>> = HashMap::new();
     for p in previous {
-        prev_by_key.entry(symbol_match_key(p)).or_default().push(p);
+        prev_by_key.entry(counterpart_key(p)).or_default().push(p);
     }
-    let mut curr_by_key: HashMap<String, Vec<&Symbol>> = HashMap::new();
+    let mut curr_by_key: HashMap<_, Vec<&Symbol>> = HashMap::new();
     for c in current {
-        curr_by_key.entry(symbol_match_key(c)).or_default().push(c);
+        curr_by_key.entry(counterpart_key(c)).or_default().push(c);
     }
 
     let mut deltas = Vec::new();
     // Deterministic iteration over keys present on the current side.
-    let mut keys: Vec<&String> = curr_by_key.keys().collect();
+    let mut keys: Vec<_> = curr_by_key.keys().collect();
     keys.sort();
     for key in keys {
-        let Some(curr_syms) = curr_by_key.get(key.as_str()) else {
+        let Some(curr_syms) = curr_by_key.get(key) else {
             continue;
         };
-        let Some(prev_syms) = prev_by_key.get(key.as_str()) else {
+        let Some(prev_syms) = prev_by_key.get(key) else {
             // Added symbol — not a signature change.
             continue;
         };
@@ -98,7 +100,7 @@ fn diff_signatures(
         if let Some(class) = classify_signature_change(&prev_sig, &curr_sig) {
             deltas.push(SignatureDelta {
                 file_path: file_path.to_string(),
-                symbol_name: key.clone(),
+                symbol_name: symbol_match_key(curr),
                 previous_signature: prev_sig.text,
                 current_signature: curr_sig.text,
                 change_class: class.as_str().to_string(),
@@ -380,6 +382,24 @@ mod tests {
         let curr = vec![sym("new", parts_u64.clone()), sym("new", parts_u64)];
         // Both sides have two Function:new keys → ambiguous → no deltas.
         assert!(diff_signatures("src/a.rs", &prev, &curr).is_empty());
+    }
+
+    /// 0783: the signature of a test is not that of the function of its name.
+    #[test]
+    fn a_test_left_alone_is_no_new_signature() {
+        let read = |text: &str| {
+            let path = std::path::Path::new("a.rs");
+            crate::index::languages::parse_symbols(path, text)
+                .unwrap()
+                .unwrap()
+        };
+        let test = "#[cfg(test)]\nmod tests {\n#[test]\nfn f() {}\n}\n";
+        let both = |params: &str| read(&format!("pub fn f({params}) {{}}\n{test}"));
+        let old = both("a: u8");
+        assert!(diff_signatures("a.rs", &old, &read(test)).is_empty());
+        let deltas = diff_signatures("a.rs", &old, &both("a: u16"));
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].symbol_name, "Function:f");
     }
 
     #[test]

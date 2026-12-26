@@ -189,6 +189,14 @@ else the last symbol of the name. Any other call outside every
 indexed function gets no edge, such as one in a test callback or in `memo(() => ..)` at
 the top of a file. Java constructors and methods are matched by qualified name.
 
+The index keeps one row per name and kind of a file. A Rust item in the tests of a file
+that has the name of an item outside them has the qualified name `tests::render`, with
+the inline modules around it (0783). A plain call, or one with `self::`, goes to such a
+function only from inside its module; every other call goes to the one outside the tests,
+and a path from another file never leads to the one in the tests. Methods, and a
+`#[cfg(test)]` twin in the same module, still share one row: that of the item outside
+the tests.
+
 In `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` files `<Row />` is a call of `Row` and `<ui.Box>` one of
 `ui.Box`; a name with a small first letter is an HTML element. A
 tag is linked only to a function that the same file declares or imports: from a

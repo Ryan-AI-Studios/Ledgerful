@@ -70,6 +70,7 @@ impl Project {
             facts: &self.facts,
             args,
             method,
+            modules: "",
         };
         reach.allows(&candidate, caller_id)
     }
@@ -247,6 +248,7 @@ fn a_row_without_facts_stays() {
         facts: &facts,
         args: Some(9),
         method: true,
+        modules: "",
     };
     assert!(reach.allows(&candidate, 2));
 }

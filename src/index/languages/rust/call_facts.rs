@@ -97,7 +97,7 @@ pub(super) fn merge(symbols: &mut [Symbol]) {
 }
 
 /// The texts of the attributes above `node`.
-fn attributes<'a>(node: Node<'_>, content: &'a str) -> Vec<&'a str> {
+pub(super) fn attributes<'a>(node: Node<'_>, content: &'a str) -> Vec<&'a str> {
     let mut found = Vec::new();
     let mut previous = node.prev_named_sibling();
     while let Some(sibling) = previous {

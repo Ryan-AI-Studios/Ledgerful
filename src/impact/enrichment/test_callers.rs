@@ -10,6 +10,7 @@ use rusqlite::Connection;
 use std::collections::HashMap;
 
 struct Row {
+    /// As a report tells it.
     name: String,
     kind: String,
     start: Option<i64>,
@@ -136,12 +137,13 @@ fn in_test_item(row: &Row, rows: &[Row]) -> bool {
 
 fn rows_of(conn: &Connection, path: &str) -> Result<Vec<Row>> {
     let mut statement = conn
-        .prepare_cached(
-            "SELECT ps.symbol_name, ps.byte_start, ps.byte_end, ps.metadata, ps.symbol_kind
+        .prepare_cached(&format!(
+            "SELECT {}, ps.byte_start, ps.byte_end, ps.metadata, ps.symbol_kind
              FROM project_symbols ps
              JOIN project_files pf ON ps.file_id = pf.id
              WHERE pf.file_path = ?1",
-        )
+            super::blast::told_name("ps")
+        ))
         .into_diagnostic()?;
     let rows = statement
         .query_map([path], |row| {

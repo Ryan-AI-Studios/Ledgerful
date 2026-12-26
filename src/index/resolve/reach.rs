@@ -20,7 +20,7 @@ pub(crate) const META_MOD_FILE: &str = "modFile";
 
 /// `index_metadata` key and value that say the Rust rows carry these facts.
 pub(crate) const RUST_FACTS_KEY: &str = "rust_call_facts";
-pub(crate) const RUST_FACTS: &str = "1";
+pub(crate) const RUST_FACTS: &str = "2";
 
 #[derive(Debug, Default)]
 struct Declared {
@@ -50,14 +50,17 @@ pub struct Reach<'a> {
     pub args: Option<usize>,
     /// Written `receiver.name(..)`, so `self` is not among the arguments.
     pub method: bool,
+    /// The inline modules of the file around the call, `a::tests`.
+    pub modules: &'a str,
 }
 
 impl<'a> Reach<'a> {
-    pub fn of(facts: &'a RustFacts, call: &CallEdge) -> Self {
+    pub fn of(facts: &'a RustFacts, call: &CallEdge, modules: &'a str) -> Self {
         Self {
             facts,
             args: call.args,
             method: call.call_kind == CallKind::MethodCall,
+            modules,
         }
     }
 

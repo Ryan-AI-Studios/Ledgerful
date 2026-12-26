@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::index::entrypoint::{EntrypointKind, SymbolClassification};
+use crate::index::entrypoint::{EntrypointKind, Marks, SymbolClassification, marks_of};
 use crate::index::symbols::Symbol;
 
 /// Detect entry points in Rust source code.
@@ -12,13 +12,12 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
     // First pass: detect attributes and main function via tree-sitter
     let attr_map = parse_rust_attributes(content);
 
-    for symbol in symbols {
+    for (position, symbol) in symbols.iter().enumerate() {
+        let attrs = marks_of(&attr_map, symbol);
         // Check for #[test] or #[tokio::test]
-        if attr_map
-            .get(&symbol.name)
-            .is_some_and(|attrs| attrs.iter().any(|a| a == "test" || a == "tokio::test"))
-        {
+        if attrs.iter().any(|a| a == "test" || a == "tokio::test") {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Test,
                 confidence: 1.0,
@@ -34,6 +33,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             .is_some_and(|abi| abi.contains("\"C\""))
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Ffi,
                 confidence: 1.0,
@@ -45,6 +45,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         // Check for proc-macros
         if symbol.metadata.contains_key("macro") {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Macro,
                 confidence: 1.0,
@@ -58,6 +59,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             && (abi.contains("\"C\"") || abi.contains("\"system\""))
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Ffi,
                 confidence: 1.0,
@@ -73,6 +75,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
             && !crate::index::languages::rust::symbols::cfg_attr_is_exact_test(cfg)
         {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 0.8,
@@ -84,6 +87,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         // Check for re-exports
         if symbol.metadata.contains_key("reexport") {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 1.0,
@@ -97,12 +101,12 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         }
 
         // Check for #[tokio::main] or #[actix_web::main] — these are ENTRYPOINT
-        if attr_map.get(&symbol.name).is_some_and(|attrs| {
-            attrs
-                .iter()
-                .any(|a| a == "tokio::main" || a == "actix_web::main")
-        }) {
+        if attrs
+            .iter()
+            .any(|a| a == "tokio::main" || a == "actix_web::main")
+        {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 1.0,
@@ -113,11 +117,9 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         }
 
         // Check for HTTP handler attributes
-        if attr_map
-            .get(&symbol.name)
-            .is_some_and(|attrs| attrs.iter().any(|a| is_rust_handler_attr(a)))
-        {
+        if attrs.iter().any(|a| is_rust_handler_attr(a)) {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Handler,
                 confidence: 1.0,
@@ -129,11 +131,9 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
 
         // A caller in another language is not linked (0753), so the export
         // itself says that the function is used.
-        if attr_map
-            .get(&symbol.name)
-            .is_some_and(|attrs| attrs.iter().any(|a| is_foreign_export_attr(a)))
-        {
+        if attrs.iter().any(|a| is_foreign_export_attr(a)) {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 1.0,
@@ -145,6 +145,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         // Check for fn main()
         if symbol.name == "main" && !symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 1.0,
@@ -157,6 +158,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         // Public function — will be classified later based on whether entrypoints exist
         if symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 0.7,
@@ -167,6 +169,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
 
         // Internal function
         results.push(SymbolClassification {
+            position: Some(position),
             symbol_name: symbol.name.clone(),
             kind: EntrypointKind::Internal,
             confidence: 1.0,
@@ -222,7 +225,7 @@ pub fn is_rust_handler_attr(attr: &str) -> bool {
 }
 
 /// Parse Rust source to extract a map of function name -> list of attribute paths.
-pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
+pub(crate) fn parse_rust_attributes(content: &str) -> Marks {
     use crate::index::query_cache;
     use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
@@ -246,14 +249,10 @@ pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
-    let mut attr_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut attr_map = Marks::new();
 
     // Walk the tree manually to find function_items with their attribute items
-    fn walk_tree(
-        node: tree_sitter::Node,
-        content: &str,
-        attr_map: &mut HashMap<String, Vec<String>>,
-    ) {
+    fn walk_tree(node: tree_sitter::Node, content: &str, attr_map: &mut Marks) {
         let mut pending_attrs: Vec<String> = Vec::new();
 
         for i in 0..node.child_count() {
@@ -276,7 +275,10 @@ pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
                         if fc.kind() == "identifier"
                             && let Ok(name) = fc.utf8_text(content.as_bytes())
                         {
-                            attr_map.insert(name.to_string(), pending_attrs.clone());
+                            attr_map
+                                .entry(name.to_string())
+                                .or_default()
+                                .push((child.start_byte(), pending_attrs.clone()));
                         }
                     }
                     pending_attrs.clear();

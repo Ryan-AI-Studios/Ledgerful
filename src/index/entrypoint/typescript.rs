@@ -31,10 +31,11 @@ pub fn detect_typescript_entrypoints(
     let test_names = parse_typescript_tests(Path::new(file_path), content);
     let has_default_export = content.contains("export default");
 
-    for symbol in symbols {
+    for (position, symbol) in symbols.iter().enumerate() {
         // Check if this is a test symbol
         if test_names.contains(&symbol.name) {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Test,
                 confidence: 0.9,
@@ -46,6 +47,7 @@ pub fn detect_typescript_entrypoints(
         // Check if this is a route handler
         if let Some(route) = handler_routes.get(&symbol.name) {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Handler,
                 confidence: 0.9,
@@ -57,6 +59,7 @@ pub fn detect_typescript_entrypoints(
         // Check if this is an entry point (from entry file name or default export)
         if is_entry_file && symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 0.8,
@@ -67,6 +70,7 @@ pub fn detect_typescript_entrypoints(
 
         if has_default_export && symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 0.7,
@@ -78,6 +82,7 @@ pub fn detect_typescript_entrypoints(
         // Public function in non-entry file
         if symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 0.7,
@@ -87,6 +92,7 @@ pub fn detect_typescript_entrypoints(
         }
 
         results.push(SymbolClassification {
+            position: Some(position),
             symbol_name: symbol.name.clone(),
             kind: EntrypointKind::Internal,
             confidence: 1.0,
