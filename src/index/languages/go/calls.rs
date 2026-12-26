@@ -14,15 +14,20 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let imports = collect_imports(tree.root_node(), content);
     let import_aliases: HashSet<String> = imports.iter().map(|(alias, _)| alias.clone()).collect();
 
     let mut edges = Vec::new();
-    collect_go_call_edges(path, tree.root_node(), content, &import_aliases, &mut edges);
+    collect_go_call_edges(
+        path,
+        tree.root_node(),
+        &mut Vec::new(),
+        content,
+        &import_aliases,
+        &mut edges,
+    );
 
     // Deterministic order for stable index output
     edges.sort_by(|a, b| {
@@ -35,15 +40,18 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     Ok(edges)
 }
 
-fn collect_go_call_edges(
+/// `above` holds the nodes above `node`, the root first; see
+/// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
+fn collect_go_call_edges<'t>(
     path: &Path,
-    node: tree_sitter::Node,
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
     import_aliases: &HashSet<String>,
     edges: &mut Vec<CallEdge>,
 ) {
     if node.kind() == "call_expression" {
-        let caller_name = find_enclosing_function(node, content);
+        let caller_name = find_enclosing_function(node, above, content);
         let function_node = node.child_by_field_name("function");
 
         if let Some(callee) = function_node {
@@ -125,10 +133,12 @@ fn collect_go_call_edges(
         }
     }
 
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_go_call_edges(path, child, content, import_aliases, edges);
+        collect_go_call_edges(path, child, above, content, import_aliases, edges);
     }
+    above.pop();
 }
 
 #[cfg(test)]

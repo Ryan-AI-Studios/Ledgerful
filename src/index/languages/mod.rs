@@ -107,7 +107,7 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
     };
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
-    let tree = parser.parse(content, None)?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content).ok()?;
 
     let mut facts = SyntaxFacts {
         has_errors: tree.root_node().has_error(),

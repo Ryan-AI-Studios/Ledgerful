@@ -4,6 +4,7 @@ use super::common::{
 use crate::index::observability::{
     ErrorHandlingPattern, LogLevel, LoggingPattern, TelemetryPattern,
 };
+use crate::index::syntax_tree::nodes_above;
 use crate::util::text::shorten;
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser};
@@ -22,9 +23,7 @@ pub fn extract_logging_patterns(content: &str) -> Result<Vec<LoggingPattern>> {
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let imports = collect_imports(tree.root_node(), content);
     let has_zap = imports
@@ -35,6 +34,7 @@ pub fn extract_logging_patterns(content: &str) -> Result<Vec<LoggingPattern>> {
     let mut patterns = Vec::new();
     collect_go_logging(
         tree.root_node(),
+        &mut Vec::new(),
         content,
         has_zap,
         has_zerolog,
@@ -51,8 +51,10 @@ pub fn extract_logging_patterns(content: &str) -> Result<Vec<LoggingPattern>> {
     Ok(patterns)
 }
 
-fn collect_go_logging(
-    node: Node,
+/// `above` holds the nodes above `node`, the root first.
+fn collect_go_logging<'t>(
+    node: Node<'t>,
+    above: &mut Vec<Node<'t>>,
     content: &str,
     has_zap: bool,
     has_zerolog: bool,
@@ -79,7 +81,7 @@ fn collect_go_logging(
             for &(method, level) in SLOG_METHODS {
                 if field == method && method != "Default" {
                     let line_start = node.start_position().row as i32 + 1;
-                    let in_test = is_in_go_test(node, content);
+                    let in_test = is_in_go_test(node, above, content);
                     let evidence = shorten(&node_text(node, content), 200);
                     patterns.push(LoggingPattern {
                         line_start,
@@ -110,7 +112,7 @@ fn collect_go_logging(
                     || operand.contains("zap.S()"))
             {
                 let line_start = node.start_position().row as i32 + 1;
-                let in_test = is_in_go_test(node, content);
+                let in_test = is_in_go_test(node, above, content);
                 patterns.push(LoggingPattern {
                     line_start,
                     level: Some(level),
@@ -125,7 +127,7 @@ fn collect_go_logging(
                 && (operand == "log" || operand == "zerolog" || operand.starts_with("zerolog."))
             {
                 let line_start = node.start_position().row as i32 + 1;
-                let in_test = is_in_go_test(node, content);
+                let in_test = is_in_go_test(node, above, content);
                 patterns.push(LoggingPattern {
                     line_start,
                     level: Some(level),
@@ -138,10 +140,12 @@ fn collect_go_logging(
         }
     }
 
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_go_logging(child, content, has_zap, has_zerolog, patterns);
+        collect_go_logging(child, above, content, has_zap, has_zerolog, patterns);
     }
+    above.pop();
 }
 
 pub fn extract_error_handling(content: &str) -> Result<Vec<ErrorHandlingPattern>> {
@@ -149,12 +153,10 @@ pub fn extract_error_handling(content: &str) -> Result<Vec<ErrorHandlingPattern>
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
-    collect_go_error_handling(tree.root_node(), content, &mut patterns);
+    collect_go_error_handling(tree.root_node(), &mut Vec::new(), content, &mut patterns);
     patterns.truncate(1000);
     // Deterministic order for stable index output
     patterns.sort_by(|a, b| {
@@ -166,7 +168,12 @@ pub fn extract_error_handling(content: &str) -> Result<Vec<ErrorHandlingPattern>
     Ok(patterns)
 }
 
-fn collect_go_error_handling(node: Node, content: &str, patterns: &mut Vec<ErrorHandlingPattern>) {
+fn collect_go_error_handling<'t>(
+    node: Node<'t>,
+    above: &mut Vec<Node<'t>>,
+    content: &str,
+    patterns: &mut Vec<ErrorHandlingPattern>,
+) {
     if node.kind() == "call_expression"
         && let Some(function) = node.child_by_field_name("function")
     {
@@ -182,7 +189,7 @@ fn collect_go_error_handling(node: Node, content: &str, patterns: &mut Vec<Error
         // errors.Is / errors.As
         if pkg == "errors" && (method == "Is" || method == "As") {
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_go_test(node, content);
+            let in_test = is_in_go_test(node, above, content);
             patterns.push(ErrorHandlingPattern {
                 line_start,
                 level: Some(LogLevel::Info),
@@ -198,7 +205,7 @@ fn collect_go_error_handling(node: Node, content: &str, patterns: &mut Vec<Error
             let call_text = node_text(node, content);
             if call_text.contains("%w") {
                 let line_start = node.start_position().row as i32 + 1;
-                let in_test = is_in_go_test(node, content);
+                let in_test = is_in_go_test(node, above, content);
                 patterns.push(ErrorHandlingPattern {
                     line_start,
                     level: Some(LogLevel::Warn),
@@ -211,10 +218,12 @@ fn collect_go_error_handling(node: Node, content: &str, patterns: &mut Vec<Error
         }
     }
 
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_go_error_handling(child, content, patterns);
+        collect_go_error_handling(child, above, content, patterns);
     }
+    above.pop();
 }
 
 pub fn extract_telemetry_patterns(content: &str) -> Result<Vec<TelemetryPattern>> {
@@ -224,9 +233,7 @@ pub fn extract_telemetry_patterns(content: &str) -> Result<Vec<TelemetryPattern>
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
     let mut stack = vec![tree.root_node()];
@@ -239,7 +246,7 @@ pub fn extract_telemetry_patterns(content: &str) -> Result<Vec<TelemetryPattern>
                     line_start,
                     level: Some(LogLevel::Trace),
                     framework: "opentelemetry".to_string(),
-                    in_test: is_in_go_test(node, content),
+                    in_test: is_in_go_test(node, &nodes_above(tree.root_node(), node), content),
                     confidence: 0.8,
                     evidence: "import: opentelemetry".to_string(),
                 });

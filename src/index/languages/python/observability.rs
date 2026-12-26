@@ -19,20 +19,20 @@ pub fn extract_logging_patterns(content: &str) -> Result<Vec<LoggingPattern>> {
     let language = tree_sitter_python::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Python content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
-    collect_py_logging_patterns(tree.root_node(), content, &mut patterns);
+    collect_py_logging_patterns(tree.root_node(), &mut Vec::new(), content, &mut patterns);
 
     // Cap at 1000 patterns per file
     patterns.truncate(1000);
     Ok(patterns)
 }
 
-fn collect_py_logging_patterns(
-    node: tree_sitter::Node,
+/// `above` holds the nodes above `node`, the root first.
+fn collect_py_logging_patterns<'t>(
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
     patterns: &mut Vec<LoggingPattern>,
 ) {
@@ -50,7 +50,7 @@ fn collect_py_logging_patterns(
                         for &(method, level) in PY_LOGGING_METHODS {
                             if method_name == method {
                                 let line_start = node.start_position().row as i32 + 1;
-                                let in_test = is_in_py_test(node, content);
+                                let in_test = is_in_py_test(node, above, content);
                                 let evidence =
                                     node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
                                 let evidence = shorten(&evidence, 200);
@@ -70,7 +70,7 @@ fn collect_py_logging_patterns(
                         for &(method, level) in PY_LOGGING_METHODS {
                             if method_name == method {
                                 let line_start = node.start_position().row as i32 + 1;
-                                let in_test = is_in_py_test(node, content);
+                                let in_test = is_in_py_test(node, above, content);
                                 let evidence =
                                     node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
                                 let evidence = shorten(&evidence, 200);
@@ -96,7 +96,7 @@ fn collect_py_logging_patterns(
                         .to_string();
                     if name == "print" {
                         let line_start = node.start_position().row as i32 + 1;
-                        let in_test = is_in_py_test(node, content);
+                        let in_test = is_in_py_test(node, above, content);
                         let evidence = node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
                         let evidence = shorten(&evidence, 200);
 
@@ -116,10 +116,12 @@ fn collect_py_logging_patterns(
     }
 
     // Recurse into children
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_py_logging_patterns(child, content, patterns);
+        collect_py_logging_patterns(child, above, content, patterns);
     }
+    above.pop();
 }
 
 /// Extract the object name from a Python attribute node (e.g. logging.info -> "logging").
@@ -143,9 +145,8 @@ fn extract_py_attribute_object(node: tree_sitter::Node, content: &str) -> String
 }
 
 /// Walk up the tree to check if the node is inside a function starting with test_.
-fn is_in_py_test(node: tree_sitter::Node, content: &str) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+fn is_in_py_test(_node: tree_sitter::Node, above: &[tree_sitter::Node], content: &str) -> bool {
+    for parent in above.iter().rev() {
         if parent.kind() == "function_definition" {
             // Check if the function name starts with "test_"
             if let Some(name_node) = parent.child_by_field_name("name") {
@@ -155,7 +156,6 @@ fn is_in_py_test(node: tree_sitter::Node, content: &str) -> bool {
                 }
             }
         }
-        current = parent.parent();
     }
     false
 }
@@ -165,20 +165,20 @@ pub fn extract_error_handling(content: &str) -> Result<Vec<ErrorHandlingPattern>
     let language = tree_sitter_python::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Python content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
-    collect_py_error_handling(tree.root_node(), content, &mut patterns);
+    collect_py_error_handling(tree.root_node(), &mut Vec::new(), content, &mut patterns);
 
     // Cap at 1000 patterns per file
     patterns.truncate(1000);
     Ok(patterns)
 }
 
-fn collect_py_error_handling(
-    node: tree_sitter::Node,
+/// `above` holds the nodes above `node`, the root first.
+fn collect_py_error_handling<'t>(
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
     patterns: &mut Vec<ErrorHandlingPattern>,
 ) {
@@ -188,7 +188,7 @@ fn collect_py_error_handling(
         "try_statement" => {
             // try/except/finally blocks
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_py_test(node, content);
+            let in_test = is_in_py_test(node, above, content);
             patterns.push(ErrorHandlingPattern {
                 line_start,
                 level: Some(LogLevel::Info),
@@ -200,7 +200,7 @@ fn collect_py_error_handling(
         }
         "raise_statement" => {
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_py_test(node, content);
+            let in_test = is_in_py_test(node, above, content);
             patterns.push(ErrorHandlingPattern {
                 line_start,
                 level: Some(LogLevel::Warn),
@@ -212,7 +212,7 @@ fn collect_py_error_handling(
         }
         "assert_statement" => {
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_py_test(node, content);
+            let in_test = is_in_py_test(node, above, content);
             patterns.push(ErrorHandlingPattern {
                 line_start,
                 level: Some(LogLevel::Info),
@@ -226,10 +226,12 @@ fn collect_py_error_handling(
     }
 
     // Recurse into children
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_py_error_handling(child, content, patterns);
+        collect_py_error_handling(child, above, content, patterns);
     }
+    above.pop();
 }
 
 pub fn extract_telemetry_patterns(content: &str) -> Result<Vec<TelemetryPattern>> {
@@ -237,12 +239,10 @@ pub fn extract_telemetry_patterns(content: &str) -> Result<Vec<TelemetryPattern>
     let language = tree_sitter_python::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Python content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
-    collect_py_telemetry_patterns(tree.root_node(), content, &mut patterns);
+    collect_py_telemetry_patterns(tree.root_node(), &mut Vec::new(), content, &mut patterns);
 
     // Also do line-based heuristic matching for telemetry.* patterns
     for (line_idx, line) in content.lines().enumerate() {
@@ -272,8 +272,10 @@ pub fn extract_telemetry_patterns(content: &str) -> Result<Vec<TelemetryPattern>
     Ok(patterns)
 }
 
-fn collect_py_telemetry_patterns(
-    node: tree_sitter::Node,
+/// `above` holds the nodes above `node`, the root first.
+fn collect_py_telemetry_patterns<'t>(
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
     patterns: &mut Vec<TelemetryPattern>,
 ) {
@@ -285,7 +287,7 @@ fn collect_py_telemetry_patterns(
         if decorator_text.contains("start_as_current_span") || decorator_text.contains("start_span")
         {
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_py_test(node, content);
+            let in_test = is_in_py_test(node, above, content);
             patterns.push(TelemetryPattern {
                 line_start,
                 level: Some(LogLevel::Trace),
@@ -302,7 +304,7 @@ fn collect_py_telemetry_patterns(
         let import_text = node.utf8_text(content.as_bytes()).unwrap_or("");
         if import_text.contains("opentelemetry") {
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_py_test(node, content);
+            let in_test = is_in_py_test(node, above, content);
             patterns.push(TelemetryPattern {
                 line_start,
                 level: Some(LogLevel::Trace),
@@ -330,7 +332,7 @@ fn collect_py_telemetry_patterns(
                 || obj_name == "Summary"
             {
                 let line_start = node.start_position().row as i32 + 1;
-                let in_test = is_in_py_test(node, content);
+                let in_test = is_in_py_test(node, above, content);
                 patterns.push(TelemetryPattern {
                     line_start,
                     level: Some(LogLevel::Trace),
@@ -346,7 +348,7 @@ fn collect_py_telemetry_patterns(
                 && (method_name == "start_as_current_span" || method_name == "start_span")
             {
                 let line_start = node.start_position().row as i32 + 1;
-                let in_test = is_in_py_test(node, content);
+                let in_test = is_in_py_test(node, above, content);
                 patterns.push(TelemetryPattern {
                     line_start,
                     level: Some(LogLevel::Trace),
@@ -360,10 +362,12 @@ fn collect_py_telemetry_patterns(
     }
 
     // Recurse into children
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_py_telemetry_patterns(child, content, patterns);
+        collect_py_telemetry_patterns(child, above, content, patterns);
     }
+    above.pop();
 }
 
 #[cfg(test)]

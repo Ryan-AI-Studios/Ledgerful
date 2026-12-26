@@ -3,6 +3,7 @@ use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
+use crate::index::syntax_tree::nodes_above;
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
@@ -11,9 +12,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let language = tree_sitter_python::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Python content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let query = query_cache::get(&query_cache::PYTHON_SYMBOLS)?;
     let mut cursor = QueryCursor::new();
@@ -51,9 +50,12 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         // Methods: function_definition nested under class_definition without an
         // intervening function_definition (nested defs stay free Functions).
         let mut qualified_name = None;
+        let above = symbol_node
+            .map(|node| nodes_above(tree.root_node(), node))
+            .unwrap_or_default();
         if kind == SymbolKind::Function
             && let Some(node) = symbol_node
-            && let Some(class_name) = enclosing_class_name(node, content)
+            && let Some(class_name) = enclosing_class_name(node, &above, content)
         {
             kind = SymbolKind::Method;
             qualified_name = Some(format!("{class_name}.{name}"));
@@ -74,7 +76,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         let mut metadata = std::collections::BTreeMap::new();
         if matches!(kind, SymbolKind::Function | SymbolKind::Method)
             && let Some(node) = symbol_node
-            && let Some(sig) = extract_python_signature(node, content, &name)
+            && let Some(sig) = extract_python_signature(node, &above, &name, content)
         {
             write_signature_metadata(&mut metadata, &sig);
         }
@@ -113,9 +115,12 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
 
 /// Walk parents of a `function_definition`. If a `class_definition` is found
 /// before another `function_definition`, return the class name.
-fn enclosing_class_name(function_node: Node<'_>, content: &str) -> Option<String> {
-    let mut current = function_node.parent();
-    while let Some(parent) = current {
+fn enclosing_class_name(
+    _function_node: Node<'_>,
+    above: &[Node<'_>],
+    content: &str,
+) -> Option<String> {
+    for parent in above.iter().rev() {
         match parent.kind() {
             "function_definition" => return None,
             "class_definition" => {
@@ -132,7 +137,6 @@ fn enclosing_class_name(function_node: Node<'_>, content: &str) -> Option<String
             }
             _ => {}
         }
-        current = parent.parent();
     }
     None
 }
@@ -140,8 +144,9 @@ fn enclosing_class_name(function_node: Node<'_>, content: &str) -> Option<String
 /// Extract a normalized signature from a Python `function_definition`.
 fn extract_python_signature(
     node: Node<'_>,
-    content: &str,
+    above: &[Node<'_>],
     name: &str,
+    content: &str,
 ) -> Option<crate::index::signature::SymbolSignature> {
     let (params, mut modifiers) = extract_python_params(node, content);
     // `async` is an anonymous token child (optional('async')), not a field.
@@ -149,7 +154,7 @@ fn extract_python_signature(
         modifiers.insert(0, "async".to_string());
     }
     // Binding decorators live on parent `decorated_definition`, not on the fn node.
-    for deco in binding_decorators(node, content) {
+    for deco in binding_decorators(node, above, content) {
         if !modifiers.iter().any(|m| m == &deco) {
             modifiers.push(deco);
         }
@@ -191,9 +196,9 @@ fn has_async_modifier(node: Node<'_>, content: &str) -> bool {
 /// `@abc.abstractmethod` hits. Other decorators (routes, pytest, wraps) are
 /// deliberately ignored — they are not calling-contract and would false-positive
 /// Shape. See docs/Signature-Diff.md and 0091 §2.6b.
-fn binding_decorators(function_node: Node<'_>, content: &str) -> Vec<String> {
+fn binding_decorators(_function_node: Node<'_>, above: &[Node<'_>], content: &str) -> Vec<String> {
     const ALLOW: &[&str] = &["staticmethod", "classmethod", "property", "abstractmethod"];
-    let Some(parent) = function_node.parent() else {
+    let Some(parent) = above.last() else {
         return Vec::new();
     };
     if parent.kind() != "decorated_definition" {

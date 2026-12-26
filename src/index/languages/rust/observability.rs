@@ -25,9 +25,7 @@ pub fn extract_observability(content: &str) -> Result<RustObservability> {
     let language = tree_sitter_rust::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut walker = Walker {
         content,

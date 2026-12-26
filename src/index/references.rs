@@ -50,9 +50,7 @@ fn extract_rust_import_export(content: &str) -> Result<ImportExport> {
     let mut parser = Parser::new();
     let language = tree_sitter_rust::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let import_query = query_cache::get(&query_cache::RUST_IMPORTS)?;
     let export_query = query_cache::get(&query_cache::RUST_EXPORTS)?;
@@ -67,9 +65,7 @@ fn extract_typescript_import_export(path: &Path, content: &str) -> Result<Import
     let mut parser = Parser::new();
     let language = select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let import_query = select_ts_query(
         path,
@@ -105,9 +101,7 @@ fn extract_python_import_export(content: &str) -> Result<ImportExport> {
     let mut parser = Parser::new();
     let language = tree_sitter_python::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Python content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let import_query = query_cache::get(&query_cache::PYTHON_IMPORTS)?;
     let export_query = query_cache::get(&query_cache::PYTHON_EXPORTS)?;
@@ -127,9 +121,7 @@ fn extract_go_import_export(content: &str) -> Result<ImportExport> {
     let mut parser = Parser::new();
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let import_query = query_cache::get(&query_cache::GO_IMPORTS)?;
 
@@ -156,9 +148,7 @@ fn extract_cpp_import_export(content: &str) -> Result<ImportExport> {
     let mut parser = Parser::new();
     let language = tree_sitter_cpp::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse C/C++ content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let import_query = query_cache::get(&query_cache::CPP_INCLUDES)?;
 
@@ -183,9 +173,7 @@ fn extract_java_import_export(content: &str) -> Result<ImportExport> {
     let mut parser = Parser::new();
     let language = tree_sitter_java::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Java content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let root = tree.root_node();
     let mut imported_from = Vec::new();
@@ -312,9 +300,7 @@ fn extract_rust_bindings(content: &str) -> Result<Vec<FileBinding>> {
     let mut parser = Parser::new();
     let language = tree_sitter_rust::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Rust content for bindings"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut bindings = Vec::new();
     walk_rust_bindings(tree.root_node(), content, &mut bindings);
@@ -544,9 +530,7 @@ fn extract_typescript_bindings(path: &Path, content: &str) -> Result<Vec<FileBin
     let mut parser = Parser::new();
     let language = select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content for bindings"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut bindings = Vec::new();
     walk_ts_bindings(tree.root_node(), content, &mut bindings);
@@ -655,9 +639,7 @@ fn extract_python_bindings(content: &str) -> Result<Vec<FileBinding>> {
     let mut parser = Parser::new();
     let language = tree_sitter_python::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Python content for bindings"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut bindings = Vec::new();
     walk_py_bindings(tree.root_node(), content, &mut bindings);

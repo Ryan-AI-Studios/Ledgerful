@@ -23,9 +23,7 @@ pub fn extract_routes(
     let language = super::select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let is_fastify = detect_fastify(content);
     let mut routes = Vec::new();

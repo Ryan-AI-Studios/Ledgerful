@@ -14,9 +14,7 @@ pub fn extract_data_models(
     let language = tree_sitter_cpp::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse C/C++ content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut models = Vec::new();
     collect_cpp_models(tree.root_node(), content, &mut models);

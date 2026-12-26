@@ -16,6 +16,15 @@ struct TypeInfo {
     ctor_count: usize,
 }
 
+/// What every call of one file is read with.
+struct JavaFile<'a> {
+    path: &'a Path,
+    content: &'a str,
+    package: &'a str,
+    method_counts: &'a HashMap<String, usize>,
+    types: &'a [TypeInfo],
+}
+
 enum CreationTypeKey {
     Simple(String),
     Scoped(Vec<String>),
@@ -26,9 +35,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let language = tree_sitter_java::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Java content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let root = tree.root_node();
     let package = package_name(root, content);
@@ -45,15 +52,14 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     );
 
     let mut edges = Vec::new();
-    collect_edges(
+    let file = JavaFile {
         path,
-        root,
         content,
-        &package,
-        &method_counts,
-        &types,
-        &mut edges,
-    );
+        package: &package,
+        method_counts: &method_counts,
+        types: &types,
+    };
+    collect_edges(&file, root, &mut Vec::new(), &mut edges);
 
     edges.sort_by(|a, b| {
         a.caller_name
@@ -115,7 +121,7 @@ fn walk_inventory_children(
 ) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if skip_anonymous_or_enum_constant_body(child) {
+        if skip_anonymous_or_enum_constant_body(node, child) {
             continue;
         }
         collect_inventory(child, content, package, enclosing, method_counts, types);
@@ -139,51 +145,41 @@ fn count_constructors(type_node: Node) -> usize {
     count
 }
 
-fn collect_edges(
-    path: &Path,
-    node: Node,
-    content: &str,
-    package: &str,
-    method_counts: &HashMap<String, usize>,
-    types: &[TypeInfo],
+/// `above` holds the nodes above `node`, the root first; see
+/// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
+fn collect_edges<'t>(
+    file: &JavaFile,
+    node: Node<'t>,
+    above: &mut Vec<Node<'t>>,
     edges: &mut Vec<CallEdge>,
 ) {
-    match node.kind() {
-        "method_invocation" => {
-            if let Some(edge) = method_invocation_edge(path, node, content, package, method_counts)
-            {
-                edges.push(edge);
-            }
-        }
-        "object_creation_expression" => {
-            if let Some(edge) = object_creation_edge(path, node, content, package, types) {
-                edges.push(edge);
-            }
-        }
-        "explicit_constructor_invocation" => {
-            if let Some(edge) = explicit_ctor_edge(path, node, content, package) {
-                edges.push(edge);
-            }
-        }
-        _ => {}
-    }
+    let edge = match node.kind() {
+        "method_invocation" => method_invocation_edge(file, node, above),
+        "object_creation_expression" => object_creation_edge(file, node, above),
+        "explicit_constructor_invocation" => explicit_ctor_edge(file, node, above),
+        _ => None,
+    };
+    edges.extend(edge);
 
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if skip_anonymous_or_enum_constant_body(child) {
+        if skip_anonymous_or_enum_constant_body(node, child) {
             continue;
         }
-        collect_edges(path, child, content, package, method_counts, types, edges);
+        collect_edges(file, child, above, edges);
     }
+    above.pop();
 }
 
-fn method_invocation_edge(
-    path: &Path,
-    node: Node,
-    content: &str,
-    package: &str,
-    method_counts: &HashMap<String, usize>,
-) -> Option<CallEdge> {
+fn method_invocation_edge(file: &JavaFile, node: Node, above: &[Node]) -> Option<CallEdge> {
+    let JavaFile {
+        path,
+        content,
+        package,
+        method_counts,
+        ..
+    } = *file;
     let name = field_text(node, "name", content);
     if name.is_empty() {
         return None;
@@ -205,7 +201,7 @@ fn method_invocation_edge(
         }
     };
     Some(CallEdge {
-        caller_name: enclosing_caller(node, content, package),
+        caller_name: enclosing_caller(node, above, package, content),
         caller_file: path.to_path_buf(),
         callee_name,
         callee_file: None,
@@ -338,13 +334,14 @@ fn creation_last_segment(key: &CreationTypeKey) -> String {
     }
 }
 
-fn object_creation_edge(
-    path: &Path,
-    node: Node,
-    content: &str,
-    package: &str,
-    types: &[TypeInfo],
-) -> Option<CallEdge> {
+fn object_creation_edge(file: &JavaFile, node: Node, above: &[Node]) -> Option<CallEdge> {
+    let JavaFile {
+        path,
+        content,
+        package,
+        types,
+        ..
+    } = *file;
     let type_node = creation_type_node(node)?;
     let key = creation_type_key(type_node, content)?;
     let last = creation_last_segment(&key);
@@ -365,7 +362,7 @@ fn object_creation_edge(
         (format!("new.{last}"), ResolutionStatus::Unresolved)
     };
     Some(CallEdge {
-        caller_name: enclosing_caller(node, content, package),
+        caller_name: enclosing_caller(node, above, package, content),
         caller_file: path.to_path_buf(),
         callee_name,
         callee_file: None,
@@ -379,7 +376,13 @@ fn object_creation_edge(
     })
 }
 
-fn explicit_ctor_edge(path: &Path, node: Node, content: &str, package: &str) -> Option<CallEdge> {
+fn explicit_ctor_edge(file: &JavaFile, node: Node, above: &[Node]) -> Option<CallEdge> {
+    let JavaFile {
+        path,
+        content,
+        package,
+        ..
+    } = *file;
     let ctor = node.child_by_field_name("constructor")?;
     let which = match ctor.kind() {
         "this" => "this",
@@ -387,7 +390,7 @@ fn explicit_ctor_edge(path: &Path, node: Node, content: &str, package: &str) -> 
         _ => return None,
     };
     Some(CallEdge {
-        caller_name: enclosing_caller(node, content, package),
+        caller_name: enclosing_caller(node, above, package, content),
         caller_file: path.to_path_buf(),
         callee_name: format!("ctor.{which}"),
         callee_file: None,
@@ -401,11 +404,10 @@ fn explicit_ctor_edge(path: &Path, node: Node, content: &str, package: &str) -> 
     })
 }
 
-fn enclosing_caller(node: Node, content: &str, package: &str) -> String {
+fn enclosing_caller(_node: Node, above: &[Node], package: &str, content: &str) -> String {
     let mut name: Option<String> = None;
     let mut types_inner_first: Vec<String> = Vec::new();
-    let mut current = node.parent();
-    while let Some(parent) = current {
+    for &parent in above.iter().rev() {
         match parent.kind() {
             "method_declaration" if name.is_none() => {
                 let method = field_text(parent, "name", content);
@@ -424,7 +426,6 @@ fn enclosing_caller(node: Node, content: &str, package: &str) -> String {
             }
             _ => {}
         }
-        current = parent.parent();
     }
     let Some(name) = name else {
         return "<file>".to_string();

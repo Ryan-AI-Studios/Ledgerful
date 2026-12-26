@@ -1,7 +1,7 @@
 use crate::index::languages::typescript;
 use crate::index::query_cache;
 use crate::index::symbols::SymbolKind;
-use miette::{IntoDiagnostic, Result, miette};
+use miette::{IntoDiagnostic, Result};
 use std::path::Path;
 use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
@@ -187,9 +187,7 @@ impl AstChunker {
         let language = tree_sitter_rust::LANGUAGE;
         parser.set_language(&language.into()).into_diagnostic()?;
 
-        let tree = parser
-            .parse(content, None)
-            .ok_or_else(|| miette!("Failed to parse Rust content"))?;
+        let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
         let mut chunks = Vec::new();
 
@@ -277,9 +275,7 @@ impl AstChunker {
         let language = typescript::select_ts_language(Some(path));
         parser.set_language(&language).into_diagnostic()?;
 
-        let tree = parser
-            .parse(content, None)
-            .ok_or_else(|| miette!("Failed to parse TypeScript content"))?;
+        let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
         let query = typescript::select_ts_query(
             path,
@@ -372,9 +368,7 @@ impl AstChunker {
         let language = tree_sitter_python::LANGUAGE;
         parser.set_language(&language.into()).into_diagnostic()?;
 
-        let tree = parser
-            .parse(content, None)
-            .ok_or_else(|| miette!("Failed to parse Python content"))?;
+        let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
         let query = query_cache::get(&query_cache::PYTHON_CHUNKS)?;
         let mut cursor = QueryCursor::new();

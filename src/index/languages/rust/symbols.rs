@@ -5,6 +5,7 @@ use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{META_NARROWED_VISIBILITY, Symbol, SymbolKind};
+use crate::index::syntax_tree::nodes_above;
 use miette::{IntoDiagnostic, Result};
 use std::collections::BTreeMap;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
@@ -14,9 +15,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let language = tree_sitter_rust::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let query = query_cache::get(&query_cache::RUST_SYMBOLS)?;
     let mut cursor = QueryCursor::new();
@@ -34,6 +33,8 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         // for every later symbol.
         let mut exact_test_stored = false;
         let mut symbol_node: Option<tree_sitter::Node> = None;
+        // The nodes above `symbol_node`.
+        let mut above = Vec::new();
         let mut skip = false;
         for capture in m.captures() {
             let capture_name = query.capture_names()[capture.index as usize];
@@ -48,6 +49,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                 "symbol" => {
                     let node = capture.node;
                     symbol_node = Some(node);
+                    above = nodes_above(tree.root_node(), node);
                     match node.kind() {
                         "function_item" => kind = SymbolKind::Function,
                         // Trait method declarations (no default body). Same fields as
@@ -122,7 +124,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                     }
 
                     // Check preceding siblings for attributes
-                    if let Some(parent) = node.parent() {
+                    if let Some(parent) = above.last() {
                         let mut pcursor = parent.walk();
                         let siblings: Vec<tree_sitter::Node> =
                             parent.children(&mut pcursor).collect();
@@ -223,7 +225,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
             let line_start = Some((node.start_position().row + 1) as i32);
             let line_end = Some((node.end_position().row + 1) as i32);
 
-            call_facts::record(node, content, &mut metadata);
+            call_facts::record(node, &above, content, &mut metadata);
 
             // Populate signature metadata for free functions and trait method decls.
             if matches!(node.kind(), "function_item" | "function_signature_item")
@@ -244,14 +246,15 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                 // Codex R2 P3: qualify + promote trait defaults so same-name
                 // methods do not collide as unqualified Functions.
                 let qualified_name = match node.kind() {
-                    "function_signature_item" => qualify_trait_method(node, content, &name),
+                    "function_signature_item" => qualify_trait_method(node, &above, &name, content),
                     "function_item" => {
-                        if let Some(qn) = qualify_impl_method(node, content, &name) {
-                            if let Some(trait_name) = impl_trait_base_name(node, content) {
+                        if let Some(qn) = qualify_impl_method(node, &above, &name, content) {
+                            if let Some(trait_name) = impl_trait_base_name(node, &above, content) {
                                 metadata.insert("impl_trait".to_string(), trait_name);
                             }
                             Some(qn)
-                        } else if let Some(qn) = qualify_trait_method(node, content, &name) {
+                        } else if let Some(qn) = qualify_trait_method(node, &above, &name, content)
+                        {
                             kind = SymbolKind::Method;
                             Some(qn)
                         } else {
@@ -261,7 +264,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                     _ => None,
                 };
 
-                let place = Place::of(node, content, metadata.contains_key("test"));
+                let place = Place::of(node, &above, content, metadata.contains_key("test"));
                 place.mark(&mut metadata);
                 places.push(place);
                 symbols.push(Symbol {
@@ -413,12 +416,12 @@ fn node_text_owned(node: Node<'_>, content: &str) -> Option<String> {
 /// Nested local `fn`s inside a default trait method body are **not**
 /// qualified (stop at an intervening `function_item`).
 pub(super) fn qualify_trait_method(
-    node: Node<'_>,
-    content: &str,
+    _node: Node<'_>,
+    above: &[Node<'_>],
     method_name: &str,
+    content: &str,
 ) -> Option<String> {
-    let mut current = node.parent();
-    while let Some(n) = current {
+    for n in above.iter().rev() {
         if n.kind() == "trait_item" {
             let trait_name = n
                 .child_by_field_name("name")
@@ -432,7 +435,6 @@ pub(super) fn qualify_trait_method(
         if matches!(n.kind(), "source_file" | "mod_item") {
             return None;
         }
-        current = n.parent();
     }
     None
 }
@@ -447,11 +449,12 @@ pub(super) fn qualify_trait_method(
 /// Codex 0088 P2: walking past an intervening `function_item` mislabeled
 /// `impl Foo { fn bar() { fn helper() {} } }` as `Foo.helper`.
 pub(super) fn qualify_impl_method(
-    node: Node<'_>,
-    content: &str,
+    _node: Node<'_>,
+    above: &[Node<'_>],
     method_name: &str,
+    content: &str,
 ) -> Option<String> {
-    let impl_item = enclosing_direct_impl_item(node)?;
+    let impl_item = enclosing_direct_impl_item(above)?;
     let type_node = impl_item.child_by_field_name("type")?;
     let type_name = first_type_identifier(type_node, content)?;
     Some(format!("{type_name}.{method_name}"))
@@ -459,9 +462,8 @@ pub(super) fn qualify_impl_method(
 
 /// Same ancestor walk as [`qualify_impl_method`]: only a *direct* impl method
 /// (not a nested local `fn`) yields `Some`.
-fn enclosing_direct_impl_item<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    let mut current = node.parent();
-    while let Some(n) = current {
+fn enclosing_direct_impl_item<'tree>(above: &[Node<'tree>]) -> Option<Node<'tree>> {
+    for &n in above.iter().rev() {
         if n.kind() == "impl_item" {
             return Some(n);
         }
@@ -472,7 +474,6 @@ fn enclosing_direct_impl_item<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
         if matches!(n.kind(), "source_file" | "mod_item" | "trait_item") {
             return None;
         }
-        current = n.parent();
     }
     None
 }
@@ -480,8 +481,8 @@ fn enclosing_direct_impl_item<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
 /// Unqualified trait ident on `impl Trait for Type` methods (`Display`, not
 /// `std::fmt::Display`). Inherent impls, trait declarations, nested locals,
 /// and negative `impl !Trait` return `None`.
-fn impl_trait_base_name(node: Node<'_>, content: &str) -> Option<String> {
-    let impl_item = enclosing_direct_impl_item(node)?;
+fn impl_trait_base_name(_node: Node<'_>, above: &[Node<'_>], content: &str) -> Option<String> {
+    let impl_item = enclosing_direct_impl_item(above)?;
     if impl_item_is_negative(impl_item) {
         return None;
     }

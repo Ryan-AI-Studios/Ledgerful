@@ -24,6 +24,7 @@ pub fn execute_daemon(_interval_ms: u64) -> Result<()> {
     // 2. Build constrained tokio runtime
     let rt = Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_stack_size(crate::index::syntax_tree::STACK_BYTES)
         .enable_all()
         .build()
         .into_diagnostic()?;

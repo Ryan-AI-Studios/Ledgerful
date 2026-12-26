@@ -13,9 +13,7 @@ pub fn extract_data_models(
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut models = Vec::new();
     collect_go_data_models(tree.root_node(), content, &mut models);

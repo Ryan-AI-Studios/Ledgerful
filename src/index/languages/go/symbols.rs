@@ -4,6 +4,7 @@ use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
+use crate::index::syntax_tree::nodes_above;
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
 
@@ -12,9 +13,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut symbols = Vec::new();
 
@@ -91,13 +90,14 @@ fn extract_via_query(
             if name.is_empty() {
                 continue;
             }
-            if top_level_only && is_nested_in_function_scope(capture.node) {
+            let above = nodes_above(tree.root_node(), capture.node);
+            if top_level_only && is_nested_in_function_scope(capture.node, &above) {
                 continue;
             }
-            let decl = capture.node.parent().unwrap_or(capture.node);
+            let decl = above.last().copied().unwrap_or(capture.node);
 
             // Prefer the enclosing declaration node for line/byte ranges
-            let span_node = find_declaration_ancestor(capture.node).unwrap_or(decl);
+            let span_node = find_declaration_ancestor(capture.node, &above).unwrap_or(decl);
 
             let mut metadata = std::collections::BTreeMap::new();
             if matches!(
@@ -128,21 +128,19 @@ fn extract_via_query(
 }
 
 /// True when `node` is nested inside a function, method, or func literal body.
-fn is_nested_in_function_scope(node: tree_sitter::Node) -> bool {
-    let mut current = node.parent();
-    while let Some(n) = current {
+fn is_nested_in_function_scope(_node: Node, above: &[Node]) -> bool {
+    for n in above.iter().rev() {
         match n.kind() {
             "function_declaration" | "method_declaration" | "func_literal" => return true,
             "source_file" => return false,
-            _ => current = n.parent(),
+            _ => {}
         }
     }
     false
 }
 
-fn find_declaration_ancestor(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
-    let mut current = Some(node);
-    while let Some(n) = current {
+fn find_declaration_ancestor<'t>(node: Node<'t>, above: &[Node<'t>]) -> Option<Node<'t>> {
+    for &n in std::iter::once(&node).chain(above.iter().rev()) {
         match n.kind() {
             "function_declaration"
             | "method_declaration"
@@ -152,7 +150,7 @@ fn find_declaration_ancestor(node: tree_sitter::Node) -> Option<tree_sitter::Nod
             | "type_spec"
             | "const_spec"
             | "var_spec" => return Some(n),
-            _ => current = n.parent(),
+            _ => {}
         }
     }
     None

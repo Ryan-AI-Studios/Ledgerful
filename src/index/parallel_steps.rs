@@ -7,6 +7,7 @@
 //! a thread that waits for it.
 
 use crate::index::content_cache::{CheckedSource, load_checked_source};
+use crate::index::syntax_tree::{self, STACK_BYTES};
 use crate::index::worker_pool::WorkerPool;
 use miette::Result;
 use rayon::prelude::*;
@@ -19,8 +20,6 @@ use tracing::debug;
 const PORTION: usize = 64;
 /// Fewer files than this stay on the calling thread.
 const MIN_PARALLEL: usize = 8;
-/// The walkers recurse; the thread that runs the commands has this much.
-const STACK_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -100,6 +99,11 @@ pub(crate) fn extract_checked<T>(
     match load_checked_source(cache, file_path, indexed_hash, repo_path) {
         CheckedSource::Text(content) => match extract(Path::new(file_path), content.as_ref()) {
             Ok(extracted) => FileOutcome::Extracted(extracted),
+            // Not `Failed`: a later run reads it no better, so the rows of the
+            // other files are still replaced.
+            Err(e) if syntax_tree::is_too_deep(&e) => {
+                FileOutcome::Unreadable(std::io::Error::other(e.to_string()))
+            }
             Err(e) => FileOutcome::Failed(e),
         },
         CheckedSource::Changed => FileOutcome::Changed,

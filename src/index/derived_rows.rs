@@ -291,16 +291,25 @@ pub(crate) fn derive_file_rows(
         return rows;
     }
     let symbols = lean_symbols(symbols);
-    rows.models = crate::index::languages::extract_data_models(file, content, &symbols)
-        .inspect_err(|e| warn!("Data model extraction failed for {path}: {e}"))
-        .ok();
-    rows.patterns = crate::index::observability::file_patterns(file, content)
-        .inspect_err(|e| warn!("Observability extraction failed for {path}: {e}"))
-        .ok();
-    rows.routes = crate::index::languages::extract_routes(file, content, &symbols)
-        .inspect_err(|e| warn!("Route extraction failed for {path}: {e}"))
-        .ok();
+    let models = crate::index::languages::extract_data_models(file, content, &symbols);
+    rows.models = built_rows("Data model", path, models);
+    let patterns = crate::index::observability::file_patterns(file, content);
+    rows.patterns = built_rows("Observability", path, patterns);
+    let routes = crate::index::languages::extract_routes(file, content, &symbols);
+    rows.routes = built_rows("Route", path, routes);
     rows
+}
+
+/// `None` leaves the table marked as missing rows. A file that is nested too
+/// deeply has none, now and after any other run.
+fn built_rows<T>(what: &str, path: &str, found: Result<Vec<T>>) -> Option<Vec<T>> {
+    match found {
+        Ok(rows) => Some(rows),
+        Err(e) => {
+            warn!("{what} extraction failed for {path}: {e}");
+            crate::index::syntax_tree::is_too_deep(&e).then(Vec::new)
+        }
+    }
 }
 
 /// Above these, a run derives nothing and the marks stay: the commit hook has

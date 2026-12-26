@@ -11,21 +11,27 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let language = tree_sitter_rust::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let tree = parse_with_macros(&mut parser, content, &tree).unwrap_or(tree);
     let mut edges = Vec::new();
-    collect_call_edges(path, tree.root_node(), content, &mut edges);
+    collect_call_edges(path, tree.root_node(), &mut Vec::new(), content, &mut edges);
     Ok(edges)
 }
 
-fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<CallEdge>) {
+/// `above` holds the nodes above `node`, the root first; see
+/// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
+fn collect_call_edges<'t>(
+    path: &Path,
+    node: Node<'t>,
+    above: &mut Vec<Node<'t>>,
+    content: &str,
+    edges: &mut Vec<CallEdge>,
+) {
     let kind = node.kind();
 
     if kind == "call_expression" {
-        let caller_name = find_enclosing_function(node, content);
+        let caller_name = find_enclosing_function(node, above, content);
         // Type arguments do not change what is called: `x.get::<T>()` is read
         // as `x.get()`, and `size_of::<T>()` as `size_of()`.
         let callee_node = node.child(0).map(|callee| match callee.kind() {
@@ -43,12 +49,12 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                         let evidence = format!("call_expr:{}()", name);
                         // A call of a parameter or a local variable is kept
                         // for its name and never linked.
-                        let (call_kind, resolution_status) = if bound_by_value(node, &name, content)
-                        {
-                            (CallKind::Dynamic, ResolutionStatus::Unresolved)
-                        } else {
-                            (CallKind::Direct, ResolutionStatus::Resolved)
-                        };
+                        let (call_kind, resolution_status) =
+                            if bound_by_value(node, above, &name, content) {
+                                (CallKind::Dynamic, ResolutionStatus::Unresolved)
+                            } else {
+                                (CallKind::Direct, ResolutionStatus::Resolved)
+                            };
                         edges.push(CallEdge {
                             caller_name,
                             caller_file: path.to_path_buf(),
@@ -79,7 +85,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::MethodCall.default_confidence(),
                             evidence,
-                            self_type: self_receiver_type(callee, content),
+                            self_type: self_receiver_type(callee, above, content),
                             args: argument_count(node),
                             at: Some(node.start_byte()),
                         });
@@ -104,7 +110,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
                             resolution_status: ResolutionStatus::Resolved,
                             confidence: CallKind::Direct.default_confidence(),
                             evidence,
-                            self_type: self_path_type(callee, content),
+                            self_type: self_path_type(callee, above, content),
                             args: argument_count(node),
                             at: Some(node.start_byte()),
                         });
@@ -136,10 +142,12 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
         }
     }
 
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_call_edges(path, child, content, edges);
+        collect_call_edges(path, child, above, content, edges);
     }
+    above.pop();
 }
 
 /// The number of arguments of a call as written; `None` when a `cfg` or a
@@ -163,7 +171,7 @@ fn argument_count(call: Node) -> Option<usize> {
 
 /// Whether a parameter or a local variable of this name is in scope at `call`.
 /// A nested `fn` is a function, and it sees no local of the function around it.
-fn bound_by_value(call: Node, name: &str, content: &str) -> bool {
+fn bound_by_value(call: Node, above: &[Node], name: &str, content: &str) -> bool {
     let binds = |node: Node, field: &str| {
         node.child_by_field_name(field)
             .is_some_and(|pattern| pattern_binds(pattern, name, content))
@@ -175,7 +183,7 @@ fn bound_by_value(call: Node, name: &str, content: &str) -> bool {
         })
     };
     let mut child = call;
-    while let Some(node) = child.parent() {
+    for &node in above.iter().rev() {
         let came_from = |field: &str| node.child_by_field_name(field) == Some(child);
         let bound = match node.kind() {
             "block" => {
@@ -279,39 +287,37 @@ fn dotted_path(node: Node, content: &str) -> String {
     })
 }
 
-/// The type of `self` in `self.name(..)`.
-fn self_receiver_type(callee: Node, content: &str) -> Option<String> {
+/// The type of `self` in `self.name(..)`. `callee` is below the call, and
+/// `above` holds the nodes above the call: what lies between them is no
+/// function, so it says nothing about `self`.
+fn self_receiver_type(callee: Node, above: &[Node], content: &str) -> Option<String> {
     if callee.child_by_field_name("value")?.kind() != "self" {
         return None;
     }
-    enclosing_self_type(callee, content)
+    enclosing_self_type(above, content)
 }
 
 /// The type of `Self` in `Self::name(..)`. A longer path such as
 /// `Self::Assoc::name` has none.
-fn self_path_type(callee: Node, content: &str) -> Option<String> {
+fn self_path_type(callee: Node, above: &[Node], content: &str) -> Option<String> {
     let path = callee.child_by_field_name("path")?;
     if path.utf8_text(content.as_bytes()).ok()? != "Self" {
         return None;
     }
-    enclosing_self_type(callee, content)
+    enclosing_self_type(above, content)
 }
 
-/// The type or trait of the method that holds `node`, qualified as its symbol
-/// is. A closure belongs to the method around it; a nested `fn` has none.
-fn enclosing_self_type(node: Node, content: &str) -> Option<String> {
-    let mut current = node.parent();
-    while let Some(node) = current {
-        if node.kind() == "function_item" {
-            let name = node.child_by_field_name("name")?;
-            let name = name.utf8_text(content.as_bytes()).ok()?;
-            let qualified = qualify_impl_method(node, content, name)
-                .or_else(|| qualify_trait_method(node, content, name))?;
-            return qualified.rsplit_once('.').map(|(t, _)| t.to_string());
-        }
-        current = node.parent();
-    }
-    None
+/// The type or trait of the method that holds the nodes `above`, qualified as
+/// its symbol is. A closure belongs to the method around it; a nested `fn` has
+/// none.
+fn enclosing_self_type(above: &[Node], content: &str) -> Option<String> {
+    let at = above.iter().rposition(|n| n.kind() == "function_item")?;
+    let (outer, function) = (&above[..at], above[at]);
+    let name = function.child_by_field_name("name")?;
+    let name = name.utf8_text(content.as_bytes()).ok()?;
+    let qualified = qualify_impl_method(function, outer, name, content)
+        .or_else(|| qualify_trait_method(function, outer, name, content))?;
+    qualified.rsplit_once('.').map(|(t, _)| t.to_string())
 }
 
 fn extract_method_call_name(node: Node, content: &str) -> String {
@@ -328,9 +334,8 @@ fn extract_method_call_name(node: Node, content: &str) -> String {
     last_ident
 }
 
-fn find_enclosing_function(node: Node, content: &str) -> String {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+fn find_enclosing_function(_node: Node, above: &[Node], content: &str) -> String {
+    for parent in above.iter().rev() {
         if parent.kind() == "function_item" || parent.kind() == "impl_item" {
             let mut cursor = parent.walk();
             for child in parent.children(&mut cursor) {
@@ -342,7 +347,6 @@ fn find_enclosing_function(node: Node, content: &str) -> String {
                 }
             }
         }
-        current = parent.parent();
     }
     "<module>".to_string()
 }

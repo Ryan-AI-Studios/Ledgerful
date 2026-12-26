@@ -107,9 +107,8 @@ pub fn extract_selector_operand(node: Node, content: &str) -> String {
 
 /// Walk up the tree looking for an enclosing function_declaration / method_declaration /
 /// func_literal and return a display name.
-pub fn find_enclosing_function(node: Node, content: &str) -> String {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+pub fn find_enclosing_function(_node: Node, above: &[Node], content: &str) -> String {
+    for parent in above.iter().rev() {
         match parent.kind() {
             "function_declaration" | "method_declaration" => {
                 if let Some(name_node) = parent.child_by_field_name("name") {
@@ -119,15 +118,13 @@ pub fn find_enclosing_function(node: Node, content: &str) -> String {
             "func_literal" => return "<func_literal>".to_string(),
             _ => {}
         }
-        current = parent.parent();
     }
     "<package>".to_string()
 }
 
 /// True if the node is inside a function named like a Go test (`Test*`, `Benchmark*`, `Example*`).
-pub fn is_in_go_test(node: Node, content: &str) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+pub fn is_in_go_test(_node: Node, above: &[Node], content: &str) -> bool {
+    for parent in above.iter().rev() {
         if parent.kind() == "function_declaration"
             && let Some(name_node) = parent.child_by_field_name("name")
         {
@@ -139,7 +136,6 @@ pub fn is_in_go_test(node: Node, content: &str) -> bool {
                 return true;
             }
         }
-        current = parent.parent();
     }
     false
 }

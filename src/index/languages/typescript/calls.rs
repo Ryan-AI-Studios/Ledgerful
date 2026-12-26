@@ -15,12 +15,10 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
         .set_language(&super::select_ts_language(Some(path)))
         .into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut edges = Vec::new();
-    collect_ts_call_edges(tree.root_node(), content, &mut edges, path);
+    collect_ts_call_edges(tree.root_node(), &mut Vec::new(), content, &mut edges, path);
     Ok(edges)
 }
 
@@ -81,7 +79,7 @@ fn string_parts<'a>(path: &Path, content: &'a str) -> Vec<&'a str> {
     if parser.set_language(&language).is_err() {
         return Vec::new();
     }
-    let Some(tree) = parser.parse(content, None) else {
+    let Ok(tree) = crate::index::syntax_tree::parse(&mut parser, content) else {
         return Vec::new();
     };
     let mut parts = Vec::new();
@@ -108,8 +106,11 @@ fn string_parts<'a>(path: &Path, content: &'a str) -> Vec<&'a str> {
     parts
 }
 
-fn collect_ts_call_edges(
-    node: tree_sitter::Node,
+/// `above` holds the nodes above `node`, the root first; see
+/// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
+fn collect_ts_call_edges<'t>(
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
     edges: &mut Vec<CallEdge>,
     path: &Path,
@@ -117,7 +118,7 @@ fn collect_ts_call_edges(
     let kind = node.kind();
 
     if kind == "call_expression" {
-        let caller_name = find_ts_enclosing_function(node, content);
+        let caller_name = find_ts_enclosing_function(node, above, content);
         let callee_node = node.child(0);
         if let Some(callee) = callee_node {
             match callee.kind() {
@@ -130,12 +131,12 @@ fn collect_ts_call_edges(
                         let evidence = format!("call_expr:{name}()");
                         // A call of a parameter or a local variable is kept
                         // for its name and never linked.
-                        let (call_kind, resolution_status) = if bound_by_value(node, &name, content)
-                        {
-                            (CallKind::Dynamic, ResolutionStatus::Unresolved)
-                        } else {
-                            (CallKind::Direct, ResolutionStatus::Resolved)
-                        };
+                        let (call_kind, resolution_status) =
+                            if bound_by_value(node, above, &name, content) {
+                                (CallKind::Dynamic, ResolutionStatus::Unresolved)
+                            } else {
+                                (CallKind::Direct, ResolutionStatus::Resolved)
+                            };
                         edges.push(CallEdge {
                             caller_name,
                             caller_file: path.to_path_buf(),
@@ -200,7 +201,7 @@ fn collect_ts_call_edges(
             }
         }
     } else if kind == "new_expression" {
-        let caller_name = find_ts_enclosing_function(node, content);
+        let caller_name = find_ts_enclosing_function(node, above, content);
         // new_expression has a "constructor" named field for the type identifier.
         let ctor_node = node.child_by_field_name("constructor");
         if let Some(ctor) = ctor_node {
@@ -232,7 +233,7 @@ fn collect_ts_call_edges(
                 .ok()
                 .filter(|name| !name.starts_with(|c: char| c.is_ascii_lowercase()))
                 .map(|name| {
-                    let kind = if bound_by_value(node, name, content) {
+                    let kind = if bound_by_value(node, above, name, content) {
                         CallKind::Dynamic
                     } else {
                         CallKind::Direct
@@ -247,7 +248,7 @@ fn collect_ts_call_edges(
         };
         if let Some((name, call_kind)) = component.filter(|(name, _)| !name.is_empty()) {
             edges.push(CallEdge {
-                caller_name: find_ts_enclosing_function(node, content),
+                caller_name: find_ts_enclosing_function(node, above, content),
                 caller_file: path.to_path_buf(),
                 evidence: format!("jsx:{name}"),
                 callee_name: name,
@@ -267,19 +268,25 @@ fn collect_ts_call_edges(
     }
 
     // Recurse into children
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_ts_call_edges(child, content, edges, path);
+        collect_ts_call_edges(child, above, content, edges, path);
     }
+    above.pop();
 }
 
 /// Whether an enclosing function has a parameter or a local of this name. A
 /// `const` of the module itself is not one, and neither is a local function
 /// that the index has as a symbol.
-fn bound_by_value(call: tree_sitter::Node, name: &str, content: &str) -> bool {
+fn bound_by_value(
+    _call: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    name: &str,
+    content: &str,
+) -> bool {
     let mut local = false;
-    let mut child = call;
-    while let Some(node) = child.parent() {
+    for &node in above.iter().rev() {
         let binds = |field: &str| {
             node.child_by_field_name(field)
                 .is_some_and(|pattern| pattern_binds(pattern, name, content))
@@ -324,16 +331,20 @@ fn bound_by_value(call: tree_sitter::Node, name: &str, content: &str) -> bool {
                     });
                 if local
                     || parameter
-                    || node
-                        .child_by_field_name("body")
-                        .is_some_and(|body| declares_var(body, name, content))
+                    || node.child_by_field_name("body").is_some_and(|body| {
+                        // Most bodies have no `var`, and reading the whole of
+                        // one for every call is slow.
+                        content
+                            .get(body.byte_range())
+                            .is_some_and(|text| text.contains("var"))
+                            && declares_var(body, name, content)
+                    })
                 {
                     return true;
                 }
             }
             _ => {}
         }
-        child = node;
     }
     false
 }
@@ -437,9 +448,12 @@ fn pattern_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
 }
 
 /// Walk up to find the nearest enclosing function/arrow function and return its name.
-fn find_ts_enclosing_function(node: tree_sitter::Node, content: &str) -> String {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+fn find_ts_enclosing_function(
+    _node: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    content: &str,
+) -> String {
+    for (at, parent) in above.iter().enumerate().rev() {
         match parent.kind() {
             "function_declaration" | "function_expression" | "method_definition" => {
                 // Find the name identifier
@@ -455,7 +469,7 @@ fn find_ts_enclosing_function(node: tree_sitter::Node, content: &str) -> String 
             }
             "arrow_function" => {
                 // Arrow functions may not have a name; try the variable binding.
-                if let Some(var_parent) = parent.parent()
+                if let Some(var_parent) = above[..at].last()
                     && var_parent.kind() == "variable_declarator"
                 {
                     let mut cursor = var_parent.walk();
@@ -472,7 +486,6 @@ fn find_ts_enclosing_function(node: tree_sitter::Node, content: &str) -> String 
             }
             _ => {}
         }
-        current = parent.parent();
     }
     "<module>".to_string()
 }

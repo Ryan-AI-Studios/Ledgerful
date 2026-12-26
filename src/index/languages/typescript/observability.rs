@@ -39,20 +39,20 @@ pub fn extract_logging_patterns(path: &Path, content: &str) -> Result<Vec<Loggin
     let language = super::select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
-    collect_ts_logging_patterns(tree.root_node(), content, &mut patterns);
+    collect_ts_logging_patterns(tree.root_node(), &mut Vec::new(), content, &mut patterns);
 
     // Cap at 1000 patterns per file
     patterns.truncate(1000);
     Ok(patterns)
 }
 
-fn collect_ts_logging_patterns(
-    node: tree_sitter::Node,
+/// `above` holds the nodes above `node`, the root first.
+fn collect_ts_logging_patterns<'t>(
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
     patterns: &mut Vec<LoggingPattern>,
 ) {
@@ -69,7 +69,7 @@ fn collect_ts_logging_patterns(
                 for &(method, level) in CONSOLE_METHODS {
                     if method_name == method {
                         let line_start = node.start_position().row as i32 + 1;
-                        let in_test = is_in_ts_test(node, content);
+                        let in_test = is_in_ts_test(node, above, content);
                         let evidence = node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
                         let evidence = shorten(&evidence, 200);
 
@@ -90,7 +90,7 @@ fn collect_ts_logging_patterns(
                 for &(method, level) in LOGGER_METHODS {
                     if method_name == method {
                         let line_start = node.start_position().row as i32 + 1;
-                        let in_test = is_in_ts_test(node, content);
+                        let in_test = is_in_ts_test(node, above, content);
                         let evidence = node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
                         let evidence = shorten(&evidence, 200);
 
@@ -111,7 +111,7 @@ fn collect_ts_logging_patterns(
                 for &(method, level) in WINSTON_METHODS {
                     if method_name == method {
                         let line_start = node.start_position().row as i32 + 1;
-                        let in_test = is_in_ts_test(node, content);
+                        let in_test = is_in_ts_test(node, above, content);
                         let evidence = node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
                         let evidence = shorten(&evidence, 200);
 
@@ -131,27 +131,29 @@ fn collect_ts_logging_patterns(
     }
 
     // Recurse into children
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_ts_logging_patterns(child, content, patterns);
+        collect_ts_logging_patterns(child, above, content, patterns);
     }
+    above.pop();
 }
 
 /// Walk up the tree to check if the node is inside a test block
 /// (describe, it, or test call).
-fn is_in_ts_test(node: tree_sitter::Node, content: &str) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+fn is_in_ts_test(_node: tree_sitter::Node, above: &[tree_sitter::Node], content: &str) -> bool {
+    for parent in above.iter().rev() {
         if parent.kind() == "call_expression" {
             // Check if the callee is describe, it, or test
             if let Some(callee) = parent.child(0) {
-                let callee_text = callee.utf8_text(content.as_bytes()).unwrap_or("");
-                if callee_text.starts_with("describe")
-                    || callee_text.starts_with("it(")
-                    || callee_text.starts_with("test(")
-                    || callee_text == "describe"
-                    || callee_text == "it"
-                    || callee_text == "test"
+                // Bytes, not `utf8_text`: that reads the whole callee, which
+                // in a chain of calls is all of it, for each call above.
+                let callee_text = content.as_bytes().get(callee.byte_range()).unwrap_or(b"");
+                if callee_text.starts_with(b"describe")
+                    || callee_text.starts_with(b"it(")
+                    || callee_text.starts_with(b"test(")
+                    || callee_text == b"it"
+                    || callee_text == b"test"
                 {
                     return true;
                 }
@@ -164,7 +166,6 @@ fn is_in_ts_test(node: tree_sitter::Node, content: &str) -> bool {
                 }
             }
         }
-        current = parent.parent();
     }
     false
 }
@@ -174,20 +175,20 @@ pub fn extract_error_handling(path: &Path, content: &str) -> Result<Vec<ErrorHan
     let language = super::select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
-    collect_ts_error_handling(tree.root_node(), content, &mut patterns);
+    collect_ts_error_handling(tree.root_node(), &mut Vec::new(), content, &mut patterns);
 
     // Cap at 1000 patterns per file
     patterns.truncate(1000);
     Ok(patterns)
 }
 
-fn collect_ts_error_handling(
-    node: tree_sitter::Node,
+/// `above` holds the nodes above `node`, the root first.
+fn collect_ts_error_handling<'t>(
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
     patterns: &mut Vec<ErrorHandlingPattern>,
 ) {
@@ -197,7 +198,7 @@ fn collect_ts_error_handling(
         "try_statement" => {
             // try/catch/finally blocks
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_ts_test(node, content);
+            let in_test = is_in_ts_test(node, above, content);
             patterns.push(ErrorHandlingPattern {
                 line_start,
                 level: Some(LogLevel::Info),
@@ -209,7 +210,7 @@ fn collect_ts_error_handling(
         }
         "throw_statement" => {
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_ts_test(node, content);
+            let in_test = is_in_ts_test(node, above, content);
             patterns.push(ErrorHandlingPattern {
                 line_start,
                 level: Some(LogLevel::Warn),
@@ -228,7 +229,7 @@ fn collect_ts_error_handling(
                 let method_name = extract_ts_member_name(callee, content);
                 if method_name == "catch" {
                     let line_start = node.start_position().row as i32 + 1;
-                    let in_test = is_in_ts_test(node, content);
+                    let in_test = is_in_ts_test(node, above, content);
                     patterns.push(ErrorHandlingPattern {
                         line_start,
                         level: Some(LogLevel::Info),
@@ -242,7 +243,7 @@ fn collect_ts_error_handling(
                 let obj_name = extract_ts_object_name(callee, content);
                 if obj_name == "Promise" && method_name == "reject" {
                     let line_start = node.start_position().row as i32 + 1;
-                    let in_test = is_in_ts_test(node, content);
+                    let in_test = is_in_ts_test(node, above, content);
                     patterns.push(ErrorHandlingPattern {
                         line_start,
                         level: Some(LogLevel::Warn),
@@ -258,10 +259,12 @@ fn collect_ts_error_handling(
     }
 
     // Recurse into children
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_ts_error_handling(child, content, patterns);
+        collect_ts_error_handling(child, above, content, patterns);
     }
+    above.pop();
 }
 
 pub fn extract_telemetry_patterns(path: &Path, content: &str) -> Result<Vec<TelemetryPattern>> {
@@ -269,12 +272,10 @@ pub fn extract_telemetry_patterns(path: &Path, content: &str) -> Result<Vec<Tele
     let language = super::select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
-    collect_ts_telemetry_patterns(tree.root_node(), content, &mut patterns);
+    collect_ts_telemetry_patterns(tree.root_node(), &mut Vec::new(), content, &mut patterns);
 
     // Also do line-based heuristic matching for telemetry.* patterns
     for (line_idx, line) in content.lines().enumerate() {
@@ -314,8 +315,10 @@ fn is_in_ts_test_from_line(line: &str) -> bool {
         || lower.contains("it.skip(")
 }
 
-fn collect_ts_telemetry_patterns(
-    node: tree_sitter::Node,
+/// `above` holds the nodes above `node`, the root first.
+fn collect_ts_telemetry_patterns<'t>(
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
     patterns: &mut Vec<TelemetryPattern>,
 ) {
@@ -326,7 +329,7 @@ fn collect_ts_telemetry_patterns(
         let decorator_text = node.utf8_text(content.as_bytes()).unwrap_or("");
         if decorator_text.contains("@Trace") || decorator_text.contains("@trace") {
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_ts_test(node, content);
+            let in_test = is_in_ts_test(node, above, content);
             patterns.push(TelemetryPattern {
                 line_start,
                 level: Some(LogLevel::Trace),
@@ -354,7 +357,7 @@ fn collect_ts_telemetry_patterns(
                 let full_text = node.utf8_text(content.as_bytes()).unwrap_or("");
                 if full_text.contains("prom") || full_text.contains("Prom") {
                     let line_start = node.start_position().row as i32 + 1;
-                    let in_test = is_in_ts_test(node, content);
+                    let in_test = is_in_ts_test(node, above, content);
                     patterns.push(TelemetryPattern {
                         line_start,
                         level: Some(LogLevel::Trace),
@@ -373,7 +376,7 @@ fn collect_ts_telemetry_patterns(
         let import_text = node.utf8_text(content.as_bytes()).unwrap_or("");
         if import_text.contains("opentelemetry") || import_text.contains("@opentelemetry") {
             let line_start = node.start_position().row as i32 + 1;
-            let in_test = is_in_ts_test(node, content);
+            let in_test = is_in_ts_test(node, above, content);
             patterns.push(TelemetryPattern {
                 line_start,
                 level: Some(LogLevel::Trace),
@@ -386,10 +389,12 @@ fn collect_ts_telemetry_patterns(
     }
 
     // Recurse into children
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_ts_telemetry_patterns(child, content, patterns);
+        collect_ts_telemetry_patterns(child, above, content, patterns);
     }
+    above.pop();
 }
 
 #[cfg(test)]

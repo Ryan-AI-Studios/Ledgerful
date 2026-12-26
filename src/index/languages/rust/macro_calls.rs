@@ -65,7 +65,7 @@ pub(super) fn parse_with_macros(parser: &mut Parser, content: &str, tree: &Tree)
         if macros.is_empty() {
             return None;
         }
-        let read = parser.parse(with_calls(content, &macros), None)?;
+        let read = crate::index::syntax_tree::parse(parser, with_calls(content, &macros)).ok()?;
         if !read.root_node().has_error() {
             return Some(read);
         }

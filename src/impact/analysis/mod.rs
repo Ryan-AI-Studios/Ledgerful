@@ -10,6 +10,7 @@ pub mod git;
 pub mod manifests;
 pub mod semantic;
 pub mod temporal;
+pub mod unread;
 
 /// Trait for modular impact analysis and risk scoring components.
 pub trait ImpactProvider: Send + Sync {
@@ -35,6 +36,7 @@ impl Default for AnalysisRegistry {
         registry.register(Box::new(temporal::TemporalImpactProvider));
         registry.register(Box::new(environment::EnvironmentImpactProvider));
         registry.register(Box::new(dead_code::DeadCodeImpactProvider));
+        registry.register(Box::new(unread::UnreadImpactProvider));
         registry
     }
 }

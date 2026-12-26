@@ -17,11 +17,10 @@ pub(super) struct Place {
 
 impl Place {
     /// `is_test` says that the item itself is a `#[test]`.
-    pub(super) fn of(node: Node<'_>, content: &str, is_test: bool) -> Self {
+    pub(super) fn of(node: Node<'_>, above: &[Node<'_>], content: &str, is_test: bool) -> Self {
         let mut modules = Vec::new();
         let mut test = is_test || is_test_only(node, content);
-        let mut above = node.parent();
-        while let Some(item) = above {
+        for &item in above.iter().rev() {
             if item.kind() == "mod_item"
                 && let Some(name) = item.child_by_field_name("name")
             {
@@ -29,7 +28,6 @@ impl Place {
             }
             test |= matches!(item.kind(), "mod_item" | "impl_item" | "function_item")
                 && is_test_only(item, content);
-            above = item.parent();
         }
         modules.reverse();
         Self {

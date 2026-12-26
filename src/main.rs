@@ -339,9 +339,9 @@ fn main() {
         entry()
     } else {
         // Windows debug builds with many clap subcommands can overflow the
-        // default 1 MiB stack. Run the application on a larger stack.
+        // default 1 MiB stack. The extractors need a larger one still.
         std::thread::Builder::new()
-            .stack_size(4 * 1024 * 1024)
+            .stack_size(ledgerful::index::syntax_tree::STACK_BYTES)
             .spawn(entry)
             .expect("Failed to spawn main thread")
             .join()
