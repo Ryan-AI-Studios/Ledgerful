@@ -7,7 +7,7 @@ use crate::impact::budget::{
     stage_slug_for_provider,
 };
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
-use crate::impact::packet::{ChangedFile, FileAnalysisStatus, ImpactPacket};
+use crate::impact::packet::{AnalysisStatus, ChangedFile, FileAnalysisStatus, ImpactPacket};
 use crate::index::analysis::{AnalysisOutcome, analyze_file};
 use crate::index::languages::split_reexports;
 use crate::state::storage::StorageManager;
@@ -489,6 +489,7 @@ pub(crate) fn map_snapshot_to_packet_with_progress(
         pb
     };
 
+    let mut nothing_to_read = std::collections::BTreeSet::new();
     packet.changes = snapshot
         .changes
         .into_iter()
@@ -517,6 +518,12 @@ pub(crate) fn map_snapshot_to_packet_with_progress(
                 }
             };
 
+            if outcome.analysis_status.symbols == AnalysisStatus::ReadFailed
+                && !base_dir.join(&c.path).is_file()
+            {
+                nothing_to_read.insert(c.path.clone());
+            }
+
             let symbols = match (outcome.symbols, &outcome.content) {
                 (Some(symbols), Some(content)) => Some(split_reexports(&c.path, content, symbols)),
                 (symbols, _) => symbols,
@@ -539,6 +546,7 @@ pub(crate) fn map_snapshot_to_packet_with_progress(
             }
         })
         .collect();
+    packet.change_basis.nothing_to_read = nothing_to_read;
 
     pb.finish_with_message("Symbol extraction complete.");
     Ok(packet)

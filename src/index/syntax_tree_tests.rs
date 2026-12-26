@@ -145,7 +145,7 @@ fn read_at_and_over_the_limit(file: &'static str) {
                 assert!(errors.is_empty(), "{file} {shape} {n}: {errors:?}");
                 assert!(found > 0, "{file} {shape} {n}");
             }
-            assert!(most_levels(file, "sum") >= 1_000, "{file}");
+            assert!(most_levels(file, "sum") >= 5_000, "{file}");
             for shape in ["sum", "paren", "call", "block"] {
                 let (found, errors) = read_all(file, &source(file, shape, 20_000));
                 assert_eq!(found, 0, "{file} {shape}");
@@ -272,4 +272,95 @@ fn an_index_reads_the_files_beside_a_deep_one() {
         (routes.total_routes, routes.files_skipped, routes.partial),
         (1, 1, false)
     );
+}
+
+/// `body` in a function of the language of `file`.
+fn in_function(file: &str, body: &str) -> String {
+    match file.rsplit('.').next().unwrap_or_default() {
+        "rs" => format!("pub fn a(x: X) {{ {body} }}\n"),
+        "py" => format!("def a(x):\n    {body}\n"),
+        "go" => format!("package p\nfunc a(x X) {{ {body} }}\n"),
+        "java" => format!("class A {{ void a(X x) {{ {body} }} }}\n"),
+        "cpp" => format!("void a(X x) {{ {body} }}\n"),
+        _ => format!("function a(x) {{ {body} }}\n"),
+    }
+}
+
+/// `count` calls are read from `content`, all made by `caller`.
+fn assert_calls(file: &str, content: &str, count: usize, caller: &str) {
+    let calls = on_deep_stack(|| languages::extract_calls(Path::new(file), content, &[]))
+        .expect("spawn")
+        .expect("calls");
+    assert_eq!(calls.len(), count, "{file}");
+    assert!(
+        calls.iter().all(|call| call.caller_name == caller),
+        "{file}"
+    );
+}
+
+/// A long chain and a long sum of calls, each as deep as it is long. A reader
+/// that looks for the nodes above a call from the root each time needs minutes.
+fn read_long_expressions(file: &str, caller: &str) {
+    let started = std::time::Instant::now();
+    let semicolon = if file.ends_with(".py") { "" } else { ";" };
+    let chain = format!("x{}{semicolon}", ".b()".repeat(3_000));
+    assert_calls(file, &in_function(file, &chain), 3_000, caller);
+    let terms: Vec<String> = (0..1_500).map(|i| format!("g({i}) + g({i})")).collect();
+    let sum = format!("x = {}{semicolon}", terms.join(" + "));
+    assert_calls(file, &in_function(file, &sum), 3_000, caller);
+    assert!(started.elapsed().as_secs() < 60, "{file}");
+}
+
+#[test]
+fn long_rust_expressions_are_read() {
+    read_long_expressions("long.rs", "a");
+}
+
+#[test]
+fn long_typescript_expressions_are_read() {
+    read_long_expressions("long.ts", "a");
+}
+
+#[test]
+fn long_python_expressions_are_read() {
+    read_long_expressions("long.py", "a");
+}
+
+#[test]
+fn long_go_expressions_are_read() {
+    read_long_expressions("long.go", "a");
+}
+
+#[test]
+fn long_java_expressions_are_read() {
+    read_long_expressions("Long.java", "A.a");
+}
+
+#[test]
+fn long_cpp_expressions_are_read() {
+    read_long_expressions("long.cpp", "a");
+}
+
+#[test]
+fn many_else_if_branches_are_read() {
+    for (file, caller) in [
+        ("long.rs", "a"),
+        ("long.ts", "a"),
+        ("long.go", "a"),
+        ("Long.java", "A.a"),
+        ("long.cpp", "a"),
+    ] {
+        let test = match file.rsplit('.').next() {
+            Some("rs" | "go") => "g()",
+            _ => "(g())",
+        };
+        let branch = format!("if {test} {{}}");
+        let body = vec![branch; 2_500].join(" else ");
+        assert_calls(file, &in_function(file, &body), 2_500, caller);
+    }
+    let body = format!(
+        "if g():\n        pass\n{}",
+        "    elif g():\n        pass\n".repeat(2_499)
+    );
+    assert_calls("long.py", &in_function("long.py", &body), 2_500, "a");
 }

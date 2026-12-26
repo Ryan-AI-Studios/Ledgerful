@@ -28,6 +28,9 @@ pub struct ChangeBasis {
     pub surfaces: Option<BTreeMap<PathBuf, SurfaceChanges>>,
     /// Every changed `Cargo.toml` and `package.json`. `None` until compared.
     pub manifests: Option<Vec<ManifestChange>>,
+    /// Changed paths with no file on disk to read, such as a planned path or a
+    /// directory. Not reading them says nothing about the code.
+    pub nothing_to_read: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
