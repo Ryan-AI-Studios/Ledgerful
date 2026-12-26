@@ -1137,7 +1137,7 @@ class B { B() { bOnly(); } void bOnly() {} }
     type Calls = &'static [(&'static str, &'static str)];
     const SCRIPT_CALLERS: Calls = &[
         ("a_run", "A.run Method"),
-        ("a_arrow", "A.run Method"),
+        ("a_arrow", "A::run::f Function"),
         ("a_ctor", "A.constructor Method"),
         ("b_run", "B.run Method"),
         ("b_ctor", "B.constructor Method"),
