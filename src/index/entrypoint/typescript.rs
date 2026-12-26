@@ -43,8 +43,8 @@ pub fn detect_typescript_entrypoints(
             continue;
         }
 
-        // A route that names `getUser` never means a method of that name.
-        if symbol.kind != SymbolKind::Method
+        // A route that names `getUser` never means a method or type of that name.
+        if symbol.kind == SymbolKind::Function
             && let Some(route) = handler_routes.get(&symbol.name)
         {
             results.push(SymbolClassification {
@@ -182,6 +182,7 @@ router.get('/users/:id', getUser);
 router.post('/users', requireAuth, createUser);
 cache.get('users', loadUser);
 class Store { getUser() { return 1; } }
+class createUser {}
 export default router;
 ";
         for file in ["src/users.ts", "src/users.js", "src/server.mjs"] {
@@ -195,7 +196,10 @@ export default router;
             assert_eq!(kinds.len(), 2, "{file}");
             assert_eq!(kinds.iter().filter(|kind| **kind == "HANDLER").count(), 1);
             assert_eq!(of("getUser").evidence, "Route handler: GET /users/:id");
-            assert_eq!(of("createUser").kind, EntrypointKind::Handler, "{file}");
+            let made = found.iter().filter(|f| f.symbol_name == "createUser");
+            let kinds: Vec<&str> = made.map(|f| f.kind.as_str()).collect();
+            assert_eq!(kinds.len(), 2, "{file}");
+            assert_eq!(kinds.iter().filter(|kind| **kind == "HANDLER").count(), 1);
             assert_eq!(of("requireAuth").kind, EntrypointKind::Internal, "{file}");
             assert_eq!(of("loadUser").kind, EntrypointKind::Internal, "{file}");
         }
