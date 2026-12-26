@@ -22,7 +22,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
-use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges};
+use super::file_uses::{FileUse, FileUseCollector};
+use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges, insert_file_uses};
 use super::state;
 use super::types::{CallEdge, CallGraphStats, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 
@@ -56,12 +57,19 @@ enum FileCalls {
     /// Read, but there is nothing to attach a call to.
     NoSymbols,
     Failed(miette::Report),
-    Edges(Vec<EdgeRow>),
+    /// The edges, and the uses outside any function (0798).
+    Rows(Vec<EdgeRow>, Vec<FileUse>),
 }
 
 impl CallContext {
-    /// The edges of one file, those over the cap marked.
-    fn file_edges(&self, file_id: i64, file_path: &str, content: &str) -> Result<Vec<EdgeRow>> {
+    /// The edges of one file, those over the cap marked, and what it uses
+    /// outside any function.
+    fn file_rows(
+        &self,
+        file_id: i64,
+        file_path: &str,
+        content: &str,
+    ) -> Result<(Vec<EdgeRow>, Vec<FileUse>)> {
         let path = Path::new(file_path);
         let file_symbols = self
             .symbols_by_file
@@ -115,20 +123,16 @@ impl CallContext {
         // Collect edges with their public-ness for sorting/capping
         let mut file_edges: Vec<EdgeRow> = Vec::new();
         let mut linked = HashSet::new();
+        let mut uses = FileUseCollector::new(file_id, file_path, content);
 
         for call_edge in &calls {
-            let Some(caller_symbol_id) =
+            let caller =
                 lookup_caller_id(&call_edge.caller_name, call_edge.at, &lookup_rows, || {
                     written.get_or_init(|| written_symbols(path, content))
-                })
-            else {
+                });
+            if caller.is_none() && !uses.takes(call_edge) {
                 continue;
-            };
-            let caller_is_public = self
-                .symbol_id_to_public
-                .get(&caller_symbol_id)
-                .copied()
-                .unwrap_or(false);
+            }
 
             let empty_bindings = HashMap::new();
             let caller_bindings = self
@@ -155,6 +159,15 @@ impl CallContext {
                 }),
                 reach: Some(Reach::of(&self.rust_facts, call_edge, &around)),
             };
+            let Some(caller_symbol_id) = caller else {
+                uses.add(call_edge, input, &lookup_rows);
+                continue;
+            };
+            let caller_is_public = self
+                .symbol_id_to_public
+                .get(&caller_symbol_id)
+                .copied()
+                .unwrap_or(false);
             let resolved = resolve_edge(call_edge, input);
             if !keeps_row(call_edge, caller_symbol_id, &resolved, &mut linked) {
                 continue;
@@ -203,7 +216,7 @@ impl CallContext {
                 edge.resolution_status = ResolutionStatus::Capped.as_str().to_string();
             }
         }
-        Ok(file_edges)
+        Ok((file_edges, uses.into_rows()))
     }
 }
 
@@ -633,6 +646,7 @@ impl<'a> CallGraphBuilder<'a> {
         let mut files_processed = 0usize;
         let mut files_skipped = 0usize;
         let mut edges: Vec<EdgeRow> = Vec::new();
+        let mut uses: Vec<FileUse> = Vec::new();
 
         let context = CallContext {
             symbols_by_file,
@@ -662,14 +676,14 @@ impl<'a> CallGraphBuilder<'a> {
                 if !has_symbols {
                     return FileCalls::NoSymbols;
                 }
-                match context.file_edges(*file_id, file_path, content.as_ref()) {
-                    Ok(file_edges) => FileCalls::Edges(file_edges),
+                match context.file_rows(*file_id, file_path, content.as_ref()) {
+                    Ok((file_edges, file_uses)) => FileCalls::Rows(file_edges, file_uses),
                     Err(e) => FileCalls::Failed(e),
                 }
             },
             |(_, file_path, parse_status, _), outcome| {
-                let file_edges = match outcome {
-                    FileCalls::Edges(file_edges) => file_edges,
+                let (file_edges, file_uses) = match outcome {
+                    FileCalls::Rows(file_edges, file_uses) => (file_edges, file_uses),
                     FileCalls::NoSymbols => return Ok(()),
                     FileCalls::Unreadable(e) => {
                         if parse_status.as_deref() != Some("DELETED")
@@ -711,6 +725,7 @@ impl<'a> CallGraphBuilder<'a> {
                     }
                 }
                 edges.extend(file_edges);
+                uses.extend(file_uses);
                 Ok(())
             },
         )?;
@@ -733,6 +748,7 @@ impl<'a> CallGraphBuilder<'a> {
         if has_symbols {
             clear_native_structural_edges(&tx)?;
             insert_edges(&tx, &edges)?;
+            insert_file_uses(&tx, &uses)?;
         } else {
             info!("No project symbols indexed; skipping call graph.");
         }

@@ -241,10 +241,30 @@ Such an edge is stored only with a sure target, and no name without one is store
 
 A function has one edge to a target: where it also calls it, the call is that edge.
 `watch` deletes such an edge when its target goes away or becomes less visible. It
-does not add one when a target appears later; the next `index` does. Left out: names
-outside any function (constants of a module, `Deno.test(..)` blocks), functions named
-only in attributes (`#[serde(default = "f")]`, `value_parser = f`), and methods that a
-foreign trait or interface asks for.
+does not add one when a target appears later; the next `index` does. Left out: functions
+named only in attributes (`#[serde(default = "f")]`, `value_parser = f`), and methods
+that a foreign trait or interface asks for.
+
+### Uses outside any function (0798)
+
+A call or a name with no function around it, such as the value of a constant, a
+`Deno.test(..)` block, `app.use(limiter)` or the last line of a script, is a use by the
+file. It is stored in the table `file_uses`, one row for each file and function, with
+the line and the evidence; a call wins over a name. A callback that the index has as a
+function or a test of its own keeps its own edges.
+
+Only a sure target is stored. A name follows the rules above. A call without a path,
+`new X()` included, goes only to what the file declares or imports, never to the only
+function of that name in the project; a method call of a value is stored only when the
+resolver is sure of it. There is no row for a function that the same file defines inside
+another function, also inside a callback. What a script or module only gives out
+(`export default { a }`, `module.exports = { a }`) is no use.
+
+`dead-code` takes such a function and what it calls as reachable. A change of it names
+the file in the reason `Structurally coupled: <file> uses <function>`, in
+`structuralCouplings` and in the files of `blastRadius` to look at; there is no edge in
+`blastRadius`, which needs a calling symbol. `ask` lists the file as a caller. The rows
+of a file go with the file, and the rows to a function go with the function.
 
 Language call extractors receive a `&[Symbol]` slice (real qualified names from the index),
 but extractors do not yet consume that slice — plumbing is live for a future consumer.

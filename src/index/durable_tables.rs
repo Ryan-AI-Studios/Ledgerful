@@ -17,10 +17,11 @@ pub(crate) const MIXED_TABLES: [&str; 1] = ["project_files"];
 pub(crate) const REBUILT_TABLES: [&str; 3] = ["project_symbols", "file_bindings", "index_metadata"];
 
 /// Cleared by the repair; refilled by a later `ledgerful index` pass.
-pub(crate) const CLEARED_TABLES: [&str; 12] = [
+pub(crate) const CLEARED_TABLES: [&str; 13] = [
     "project_docs",
     "project_topology",
     "structural_edges",
+    "file_uses",
     "api_routes",
     "data_models",
     "symbol_centrality",

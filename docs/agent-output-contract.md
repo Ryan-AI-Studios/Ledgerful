@@ -2236,6 +2236,10 @@ Signature deltas and runtime usage deltas compare with the same version.
   fields, and it is the `qualifiedName` of its symbol. When a namesake comes or goes and
   the name changes between `help` and `one::help`, the function is not told as removed
   or added for that.
+- **0798:** a file that calls or names a function outside any function is told as
+  `Structurally coupled: src/a.ts uses load`, with the weight of another caller. In
+  `structuralCouplings` its `callerSymbolName` is the path of the file, the same as
+  `callerFilePath`. It has no edge in `blastRadius`; the file is in `mustTouchFiles`.
 - **0788:** when caller and callee have the same name, the reason tells the file of the
   caller: `Structurally coupled: load (src/data.ts) calls load`.
 - **0797:** a function that hands another one over by name, such as `map(load)`, and

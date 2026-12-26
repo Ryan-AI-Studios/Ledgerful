@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### What a file uses outside any function is a use (0798)
+
+A call or a function name with no function around it (a constant, a test block, the last line of a script) is now stored in a new table `file_uses`, in Rust, TypeScript, JavaScript and Python. `dead-code` names fewer functions, and a change of such a function lists the file: the reason `Structurally coupled: <file> uses <function>`, an entry of `structuralCouplings` whose `callerSymbolName` is the path of the file and equal to `callerFilePath`, and the file in `blastRadius.mustTouchFiles` and in the read set. Risk levels can rise. A migration adds the table; an index from before has no rows in it until `ledgerful index --incremental` builds the call graph again. No `schemaVersion` change.
+
 ### A function handed over by name is a use of it (0797)
 
 A name that stands as a value in a function, as in `.map_err(map_ureq)`, `xSync: Some(sync)`, `list.map(toEntry)` or `onClose={close}`, is now in the call graph, in Rust, TypeScript, JavaScript and Python: from the function around it to the function named. It is stored only with a sure target (the file declares or imports the name, or a Rust path names one function), and not when a call of the same function is there already. `blastRadius`, `structuralCouplings` and centrality list more of them, `dead-code` names fewer functions, and risk levels can rise. The reason reads `Structurally coupled: {caller} uses {callee}` when the caller does not call it, `ask` says `uses`, an edge has the evidence `value:<name>`, and `relationships` gives the provenance `nativeUse`. `ledgerful index --incremental` builds the graph again once. No migration and no `schemaVersion` change.

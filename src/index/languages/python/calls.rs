@@ -135,9 +135,12 @@ fn collect_py_value_edges(
     content: &str,
     edges: &mut Vec<CallEdge>,
 ) {
+    // In an annotation `A | B` reads like an operator.
+    if node.kind() == "type" {
+        return;
+    }
     if node.kind() == "identifier"
         && is_value_position(node)
-        && is_in_function(node)
         && let Ok(name) = node.utf8_text(content.as_bytes())
         && !bound_by_value(node, name, content)
     {
@@ -209,23 +212,21 @@ fn is_value_position(mut node: tree_sitter::Node) -> bool {
     false
 }
 
-/// A value outside any function is left out, and so is one in an annotation,
-/// where `A | B` reads like an operator.
-fn is_in_function(node: tree_sitter::Node) -> bool {
-    let mut around = std::iter::successors(node.parent(), tree_sitter::Node::parent);
-    let mut inside = false;
-    around.all(|p| {
-        inside |= p.kind() == "function_definition";
-        p.kind() != "type"
-    }) && inside
-}
-
 /// Whether an enclosing function, lambda or comprehension binds `name` as a
 /// value.
 fn bound_by_value(call: tree_sitter::Node, name: &str, content: &str) -> bool {
     let mut child = call;
     while let Some(node) = child.parent() {
         match node.kind() {
+            // Outside a function too, where nothing else says what a loop binds.
+            "for_statement"
+                if node.child_by_field_name("body") == Some(child)
+                    && node
+                        .child_by_field_name("left")
+                        .is_some_and(|left| target_binds(left, name, content)) =>
+            {
+                return true;
+            }
             "function_definition" | "lambda" if node.child_by_field_name("body") == Some(child) => {
                 let mut scope = Scope::default();
                 scope.read(child, name, content);
@@ -440,6 +441,23 @@ mod tests {
         }
     }
 
+    /// 0798: outside a function a value is read by the same rules.
+    #[test]
+    fn a_value_outside_any_function_is_read() {
+        for (content, expected) in [
+            ("handlers = [f]\n", &["f"][..]),
+            ("class C(Base):\n    h = f\n", &["f"]),
+            (
+                "app.add_url_rule(path, view_func=index)\n",
+                &["path", "index"],
+            ),
+            ("x: A | B = None\n", &[]),
+            ("for f in all():\n    g(f)\n", &[]),
+        ] {
+            assert_eq!(values(content), expected, "{content}");
+        }
+    }
+
     #[test]
     fn a_name_that_is_no_value_of_a_function_is_not_read() {
         for content in [
@@ -448,10 +466,9 @@ mod tests {
             "def run():\n    [g(f) for f in all()]\n",
             "def run():\n    a.f\n    f.g()\n    f[0]\n    if f:\n        pass\n",
             "def run():\n    x: A | B = 1\n",
-            "@dec\ndef run():\n    pass\nclass C(Base):\n    h = f\n",
+            "@dec\ndef run():\n    pass\nclass C(Base):\n    pass\n",
             "def run():\n    import f\n    from m import g\n    class D(Base):\n        pass\n",
             "def run():\n    g(name=1)\n",
-            "handlers = [f]\n",
         ] {
             assert_eq!(values(content), Vec::<String>::new(), "{content}");
         }

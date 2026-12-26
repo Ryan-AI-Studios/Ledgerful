@@ -8,6 +8,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- What a file calls or names outside any function, such as the value of a constant, a `Deno.test(..)` block or the last line of a script, now counts as used by the file (Rust, TypeScript, JavaScript and Python). `dead-code` no longer names such a function, or what it calls, as unused, and a change of it lists the file: `Structurally coupled: <file> uses <function>`. Only a sure target counts
 - `GET /api/status` says what answers `ledgerful ask` (`answers`: off, nothing set up, the local server, one cloud service, or several in order, and whether a cloud key is missing) and whether an embedding server is set up (`embedding_state`). With it the dashboard no longer calls a model that was never set up unreachable. The older fields are unchanged.
 
 ### Fixed

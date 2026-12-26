@@ -78,7 +78,10 @@ impl ImpactProvider for DependencyImpactProvider {
                 String::new()
             };
             let blast = packet.blast_radius.as_ref();
-            let verb = if blast.is_some_and(|blast| only_by_name(blast, coupling)) {
+            // A file calls or names it; "uses" is right for both.
+            let verb = if coupling.is_file_use()
+                || blast.is_some_and(|blast| only_by_name(blast, coupling))
+            {
                 "uses"
             } else {
                 "calls"

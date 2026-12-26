@@ -1,3 +1,4 @@
+use super::file_uses::{FileUse, INSERT_FILE_USE};
 use miette::IntoDiagnostic;
 
 /// Internal struct for accumulating edge rows before the insert.
@@ -44,11 +45,33 @@ pub(crate) fn insert_edges(
     Ok(())
 }
 
+pub(crate) fn insert_file_uses(
+    tx: &rusqlite::Transaction<'_>,
+    uses: &[FileUse],
+) -> miette::Result<()> {
+    let mut insert = tx.prepare(INSERT_FILE_USE).into_diagnostic()?;
+    for used in uses {
+        insert
+            .execute(rusqlite::params![
+                used.file_id,
+                used.callee_symbol_id,
+                used.is_call,
+                used.line,
+                used.evidence,
+            ])
+            .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+/// The rows of the native graph: all but the SCIP edges. Uses of files are
+/// native only.
 pub(crate) fn clear_native_structural_edges(tx: &rusqlite::Transaction<'_>) -> miette::Result<()> {
     tx.execute(
         "DELETE FROM structural_edges WHERE evidence NOT LIKE 'scip:%'",
         [],
     )
     .into_diagnostic()?;
+    tx.execute("DELETE FROM file_uses", []).into_diagnostic()?;
     Ok(())
 }

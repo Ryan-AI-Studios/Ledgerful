@@ -21,6 +21,11 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     collect_ts_call_edges(tree.root_node(), content, &mut edges, path);
     // After all calls: a call is enough where a function also names its target.
     collect_ts_value_edges(tree.root_node(), content, &mut edges, path);
+    // What the file only gives out is no use of it (0798).
+    let given = super::given_out::name_starts(tree.root_node(), content);
+    edges.retain(|edge| {
+        !edge.evidence.starts_with(VALUE_EVIDENCE) || edge.at.is_none_or(|at| !given.contains(&at))
+    });
     Ok(edges)
 }
 
@@ -273,8 +278,8 @@ fn collect_ts_call_edges(
     }
 }
 
-/// The names that stand as a value in a function, such as `toEntry` of
-/// `list.map(toEntry)` (0797). Which of them are functions is for the resolver.
+/// The names that stand as a value, such as `toEntry` of `list.map(toEntry)`
+/// (0797), also outside any function (0798). Which of them are functions is for the resolver.
 fn collect_ts_value_edges(
     node: tree_sitter::Node,
     content: &str,
@@ -283,7 +288,6 @@ fn collect_ts_value_edges(
 ) {
     if matches!(node.kind(), "identifier" | "shorthand_property_identifier")
         && is_value_position(node)
-        && is_in_function(node)
         && let Ok(name) = node.utf8_text(content.as_bytes())
         && !bound_by_value(node, name, content)
     {
@@ -348,22 +352,6 @@ fn is_value_position(mut node: tree_sitter::Node) -> bool {
     false
 }
 
-/// A value outside any function, such as in a `Deno.test(..)` block, is left
-/// out; one in an arrow function of such a block has no caller either.
-fn is_in_function(node: tree_sitter::Node) -> bool {
-    std::iter::successors(node.parent(), tree_sitter::Node::parent).any(|p| {
-        matches!(
-            p.kind(),
-            "function_declaration"
-                | "function_expression"
-                | "generator_function"
-                | "generator_function_declaration"
-                | "arrow_function"
-                | "method_definition"
-        )
-    })
-}
-
 /// Whether an enclosing function has a parameter or a local of this name. A
 /// `const` of the module itself is not one, and neither is a local function
 /// that the index has as a symbol.
@@ -426,7 +414,8 @@ fn bound_by_value(call: tree_sitter::Node, name: &str, content: &str) -> bool {
         }
         child = node;
     }
-    false
+    // A local of a block outside any function.
+    local
 }
 
 /// Whether a statement right in `block` declares `name` as a function that the
@@ -674,6 +663,31 @@ mod tests {
         }
     }
 
+    /// 0798: outside a function a value is read by the same rules; what the
+    /// file gives out is none.
+    #[test]
+    fn a_value_outside_any_function_is_read() {
+        for (content, expected) in [
+            ("const list = [f]; register(g);", &["f", "g"][..]),
+            ("Deno.test('x', () => { g(f); });", &["f"]),
+            (
+                "app.use(limiter); export const x = { a };",
+                &["limiter", "a"],
+            ),
+            ("export default withAuth(handler);", &["handler"]),
+            (
+                "module.exports = { a, b: c }; exports.d = d; module.exports.e = e;",
+                &[],
+            ),
+            ("exports = module.exports = f;", &[]),
+            ("export default { a };\nexport default [b];", &[]),
+            // A local of a block is no function of the file.
+            ("if (x) { const f = make(); g(f); }", &[]),
+        ] {
+            assert_eq!(values(content), expected, "{content}");
+        }
+    }
+
     #[test]
     fn a_name_that_is_no_value_of_a_function_is_not_read() {
         for content in [
@@ -685,7 +699,6 @@ mod tests {
             "function run() { a.f; f.g(); typeof f; !f; if (f) {} f(); }",
             "function run() { let x: typeof f; x = 1 as unknown as G; }",
             "import { f } from './f';\nexport { g };\nexport default h;",
-            "const list = [f]; register(g);",
         ] {
             assert_eq!(values(content), Vec::<String>::new(), "{content}");
         }
