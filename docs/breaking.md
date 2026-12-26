@@ -24,7 +24,7 @@ When an item in the tests of a file has the name and kind of an item outside the
 
 ### Handlers of Express and Fastify routes (0791)
 
-The handler of a route is the last argument of `app.get(path, ..)`, not the one after the path, which can be middleware. A function that a route in its own file names gets the kind `HANDLER`; before, no script function ever had it. An edit of one adds the reason `Handler changed: <name>` and 15 points, so a risk level can rise. Files that did not change keep the old values until a full `ledgerful index`. No migration and no `schemaVersion` change.
+The handler of a route is the last argument of `app.get(path, ..)`, not the one after the path, which can be middleware. A function that a route in its own file names gets the kind `HANDLER`; before, no script function ever had it. It counts as an entry point for `ledgerful dead-code` and for how central a function is. Reports name the last argument as `handlerSymbolName`. Files that did not change keep the old values until a full `ledgerful index`. No migration and no `schemaVersion` change.
 
 ### Calls in scripts are linked more strictly (0788)
 
