@@ -1369,6 +1369,9 @@ SUCCESS lines, and stale-index banners are off under `--json`.
 ledgerful dead-code --json --threshold 0.75 --limit 50
 ```
 
+`findings` holds the `limit` findings with the highest confidence, strongest first;
+`truncated` says whether there are more.
+
 ### Call graph state (0715)
 
 The state covers the native call graph only, not SCIP edges.
