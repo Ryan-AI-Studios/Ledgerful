@@ -1,7 +1,9 @@
 #[cfg(test)]
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
-use crate::index::call_graph::{CallEdge, CallerLookupRow, lookup_caller_id, resolve_edge};
+use crate::index::call_graph::{
+    CallEdge, CallerLookupRow, lookup_caller_id, modules_around, resolve_edge,
+};
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::incoming_calls;
 use crate::index::module_path::derive_module_path;
@@ -481,6 +483,7 @@ impl IncrementalSyncEngine {
                     .get(&file_id)
                     .unwrap_or(&empty_bindings);
                 let caller_module = symbol_maps.module_path_by_file.get(&file_id);
+                let modules = modules_around(&caller_lookup, call.at);
                 let input = ResolveInput {
                     callee_name: &call.callee_name,
                     caller_file_id: file_id,
@@ -495,7 +498,7 @@ impl IncrementalSyncEngine {
                         index: &symbol_maps.imports,
                         bindings: &symbol_maps.bindings_by_file,
                     }),
-                    reach: Some(Reach::of(&symbol_maps.rust_facts, call)),
+                    reach: Some(Reach::of(&symbol_maps.rust_facts, call, &modules)),
                 };
                 let resolved = resolve_edge(call, input);
                 let resolution_status = resolved.status.as_str();

@@ -386,9 +386,16 @@ pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats>
                 symbol_kind_for_entrypoint(kind, name, file_path);
             }
             for class in classifications {
-                let db_id = symbols
-                    .iter()
-                    .find(|(_, name, _, _, _)| name == &class.symbol_name)
+                // Of a function and its test with one name, the mark says which.
+                let is_test = class.kind == EntrypointKind::Test;
+                let named = || {
+                    symbols
+                        .iter()
+                        .filter(|(_, name, _, _, _)| name == &class.symbol_name)
+                };
+                let db_id = named()
+                    .find(|(_, _, _, _, metadata)| has_test_mark(metadata.as_deref()) == is_test)
+                    .or_else(|| named().next())
                     .map(|(id, _, _, _, _)| *id);
                 if let Some(id) = db_id {
                     match class.kind {
@@ -427,6 +434,11 @@ pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats>
     }
     tx.commit().into_diagnostic()?;
     Ok(stats)
+}
+
+/// Whether the metadata of a Rust function says that it is a `#[test]`.
+fn has_test_mark(metadata: Option<&str>) -> bool {
+    metadata.is_some_and(|text| text.contains("\"test\":"))
 }
 
 pub fn preview_inferred_services(

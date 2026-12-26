@@ -137,6 +137,69 @@ fn a_call_is_not_linked_to_what_it_cannot_reach__slow() {
     assert_eq!(calls(root), EXPECTED);
 }
 
+/// 0783: a test with the name of the function it tests has a row of its own, and
+/// each call goes to the one of its module.
+#[test]
+fn a_function_and_its_test_with_one_name_are_two() {
+    let tmp = tempdir().unwrap();
+    let root = &nested_repo_root(tmp.path());
+    setup_git_repo(root);
+    let user = "pub fn render() -> u8 { price() }\n\
+                fn price() -> u8 { 1 }\n\
+                pub fn page() -> u8 { render() }\n\
+                #[cfg(test)]\nmod tests {\n    use super::*;\n    \
+                fn price() -> u8 { 2 }\n    \
+                #[test]\n    fn render() { assert_eq!(super::render(), price()); }\n}\n";
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod user;\npub mod other;\n");
+    write(root, "src/user.rs", user);
+    write(
+        root,
+        "src/other.rs",
+        "use crate::user::render;\npub fn show() -> u8 { render() }\n",
+    );
+    git_add_and_commit(root, "initial");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index", "--analyze-graph"]);
+    let read = |sql: &str| -> Vec<String> {
+        rusqlite::Connection::open(database(root))
+            .unwrap()
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let linked = || {
+        read(
+            "SELECT s.qualified_name || ' -> ' || COALESCE(c.qualified_name, '?') \
+             FROM structural_edges e JOIN project_symbols s ON s.id = e.caller_symbol_id \
+             LEFT JOIN project_symbols c ON c.id = e.callee_symbol_id \
+             WHERE e.unresolved_callee IS NULL ORDER BY 1",
+        )
+    };
+    let expected = [
+        "page -> render",
+        "render -> price",
+        "show -> render",
+        "tests::render -> render",
+        "tests::render -> tests::price",
+    ];
+    assert_eq!(linked(), expected);
+    let tests = "SELECT qualified_name FROM project_symbols WHERE entrypoint_kind = 'TEST'";
+    assert_eq!(read(tests), ["tests::render"]);
+
+    // The same after a run that reads only the changed file.
+    write(root, "src/user.rs", &format!("{user}// a remark\n"));
+    ledgerful(root, &["index", "--incremental"]);
+    assert_eq!(linked(), expected);
+}
+
 /// 0787: the row of a deleted file stays, but an import means the file that took
 /// its place.
 #[test]

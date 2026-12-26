@@ -133,6 +133,7 @@ impl CallContext {
                 .get(&file_id)
                 .unwrap_or(&empty_bindings);
             let caller_module = self.module_path_by_file.get(&file_id);
+            let modules = modules_around(&lookup_rows, call_edge.at);
             let input = ResolveInput {
                 callee_name: &call_edge.callee_name,
                 caller_file_id: file_id,
@@ -147,7 +148,7 @@ impl CallContext {
                     index: &self.imports,
                     bindings: &self.bindings_by_file,
                 }),
-                reach: Some(Reach::of(&self.rust_facts, call_edge)),
+                reach: Some(Reach::of(&self.rust_facts, call_edge, &modules)),
             };
             let resolved = resolve_edge(call_edge, input);
 
@@ -237,6 +238,27 @@ fn innermost<'r>(
         .filter(|&(_, start, end)| start <= at && at < end)
         .min_by_key(|&(row, start, end)| (end - start, std::cmp::Reverse(row.id)))
         .map(|(row, ..)| row)
+}
+
+/// The inline modules around the byte `at`, `a::tests`. Empty when no function of
+/// the file has the name of its module before its own, as nothing needs them then.
+pub(crate) fn modules_around(rows: &[CallerLookupRow], at: Option<usize>) -> String {
+    let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
+        return String::new();
+    };
+    if !rows.iter().any(|row| row.qualified_name.contains("::")) {
+        return String::new();
+    }
+    let mut around: Vec<(i64, &str)> = rows
+        .iter()
+        .filter(|row| row.symbol_kind == "Module")
+        .filter_map(|row| Some((row.span?, row.symbol_name.as_str())))
+        .filter(|((start, end), _)| *start <= at && at < *end)
+        .map(|((start, _), name)| (start, name))
+        .collect();
+    around.sort_unstable();
+    let names: Vec<&str> = around.into_iter().map(|(_, name)| name).collect();
+    names.join("::")
 }
 
 /// The target of a call: none for a value of the name, for a JSX tag only a

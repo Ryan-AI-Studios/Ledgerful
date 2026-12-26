@@ -1,4 +1,5 @@
 use super::call_facts;
+use super::test_twins::{self, Place};
 use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
@@ -22,6 +23,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     let mut symbols = Vec::new();
+    let mut places = Vec::new();
 
     while let Some(m) = matches.next() {
         let mut name = String::new();
@@ -259,6 +261,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                     _ => None,
                 };
 
+                places.push(Place::of(node, content, metadata.contains_key("test")));
                 symbols.push(Symbol {
                     name,
                     kind,
@@ -277,6 +280,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         }
     }
 
+    test_twins::separate(&mut symbols, &places);
     call_facts::merge(&mut symbols);
     Ok(Some(symbols))
 }

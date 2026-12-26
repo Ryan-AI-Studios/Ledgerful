@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::index::entrypoint::{EntrypointKind, SymbolClassification};
 use crate::index::symbols::Symbol;
@@ -12,11 +12,20 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
     // First pass: detect attributes and main function via tree-sitter
     let attr_map = parse_rust_attributes(content);
 
+    // The attributes go by name. A function and its test can share one (0783): then
+    // only the one with the mark of the index is the test.
+    let marked: HashSet<&str> = symbols
+        .iter()
+        .filter(|symbol| symbol.metadata.contains_key("test"))
+        .map(|symbol| symbol.name.as_str())
+        .collect();
+
     for symbol in symbols {
         // Check for #[test] or #[tokio::test]
         if attr_map
             .get(&symbol.name)
             .is_some_and(|attrs| attrs.iter().any(|a| a == "test" || a == "tokio::test"))
+            && (symbol.metadata.contains_key("test") || !marked.contains(symbol.name.as_str()))
         {
             results.push(SymbolClassification {
                 symbol_name: symbol.name.clone(),

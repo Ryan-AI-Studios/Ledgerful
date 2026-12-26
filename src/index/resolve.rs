@@ -302,6 +302,8 @@ impl ResolveInput<'_> {
                 is_callable_kind(&c.symbol_kind)
                     && self.other_language(c).is_none()
                     && !self.minified(c.file_id)
+                    // `tests::render`, see `resolve_own_module`.
+                    && !c.qualified_name.contains("::")
                     && self
                         .reach
                         .is_none_or(|reach| reach.allows(c, self.caller_file_id))
@@ -453,10 +455,37 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
     Some(pick_by_name(input.caller_file_id, name, matches))
 }
 
+/// A function of the inline test module around the call that shares its name with
+/// a function outside the tests, and so has the name of the module before its own
+/// (0783). Of several modules around the call, the innermost.
+fn resolve_own_module(input: &ResolveInput<'_>, name: &str) -> Option<ResolveResult> {
+    let around = input.reach?.modules;
+    if around.is_empty() {
+        return None;
+    }
+    input
+        .candidates_by_bare_name
+        .get(name)?
+        .iter()
+        .filter(|c| c.file_id == input.caller_file_id && is_callable_kind(&c.symbol_kind))
+        .filter_map(|c| Some((c, c.qualified_name.rsplit_once("::")?.0)))
+        .filter(|(_, module)| {
+            around
+                .strip_prefix(module)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
+        .max_by_key(|(_, module)| module.len())
+        .map(|(c, _)| resolved(c))
+}
+
 /// Every call that is not a Rust method call.
 fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     let normalized = normalize_callee_name(original);
     let multi_segment = normalized.contains('.');
+
+    if !multi_segment && let Some(result) = resolve_own_module(input, original) {
+        return result;
+    }
 
     // A plain call follows its import (0760).
     if !multi_segment && let Some(result) = imports::resolve_import(input, original) {
