@@ -878,9 +878,9 @@ fn v1_and_v2_expectations_never_upgrade_or_downgrade() {
 fn registered_schema_allows_one_version_per_key_without_migration() {
     let mut conn = Connection::open_in_memory().unwrap();
     let migration_count = get_migrations_count();
-    // m57 corresponds to schema 61; m58 adds change-evidence storage and m59
-    // changes observability marks only. No migration is added for version 2.
-    assert_eq!(migration_count, 64);
+    // m57 corresponds to schema 61; m58 adds change-evidence storage, m59
+    // changes observability marks and m60 adds `file_uses` only. No migration is added for version 2.
+    assert_eq!(migration_count, 65);
     get_migrations().to_latest(&mut conn).unwrap();
     assert_eq!(get_migrations_count(), migration_count);
     let user_version: i64 = conn
