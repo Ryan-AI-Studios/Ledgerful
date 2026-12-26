@@ -326,10 +326,10 @@ fn bound_by_value(
             "list_comprehension"
             | "set_comprehension"
             | "dictionary_comprehension"
-            | "generator_expression" => {
-                if scopes.of(node, name).value {
-                    return true;
-                }
+            | "generator_expression"
+                if scopes.of(node, name).value =>
+            {
+                return true;
             }
             _ => {}
         }

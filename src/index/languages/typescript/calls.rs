@@ -528,10 +528,10 @@ fn bound_by_value(
             | "generator_function"
             | "generator_function_declaration"
             | "arrow_function"
-            | "method_definition" => {
-                if local || scopes.bound(node, name).value {
-                    return true;
-                }
+            | "method_definition"
+                if local || scopes.bound(node, name).value =>
+            {
+                return true;
             }
             _ => {}
         }
