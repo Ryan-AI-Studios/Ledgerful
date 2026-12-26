@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### A Rust test no longer replaces the function of its name (0783)
 
-When an item in the tests of a file has the name and kind of an item outside them, both are now in the index, and `qualifiedName` of the one in the tests is `tests::render`, with the inline modules around it. Before, only the later one was there, as `render`. All other names stay. `ledgerful index --incremental` reads the Rust files again once. No migration and no `schemaVersion` change.
+When an item in the tests of a file has the name and kind of an item outside them, both are now in the index (methods, and a `#[cfg(test)]` twin in the same module, still share one row), and `qualifiedName` of the one in the tests is `tests::render`, with the inline modules around it. Before, only the later one was there, as `render`. All other names stay. `ledgerful index --incremental` reads the Rust files again once. No migration and no `schemaVersion` change.
 
 ### Calls in scripts are linked more strictly (0788)
 

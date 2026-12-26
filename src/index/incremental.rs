@@ -457,16 +457,19 @@ impl IncrementalSyncEngine {
             };
 
             let written = OnceCell::new();
+            let all_written = || {
+                written
+                    .get_or_init(|| {
+                        item.project_symbols
+                            .iter()
+                            .map(CallerLookupRow::written)
+                            .collect::<Vec<_>>()
+                    })
+                    .as_slice()
+            };
             for call in &item.calls {
                 let Some(caller_symbol_id) =
-                    lookup_caller_id(&call.caller_name, call.at, &caller_lookup, || {
-                        written.get_or_init(|| {
-                            item.project_symbols
-                                .iter()
-                                .map(CallerLookupRow::written)
-                                .collect::<Vec<_>>()
-                        })
-                    })
+                    lookup_caller_id(&call.caller_name, call.at, &caller_lookup, all_written)
                 else {
                     continue;
                 };
@@ -483,7 +486,7 @@ impl IncrementalSyncEngine {
                     .get(&file_id)
                     .unwrap_or(&empty_bindings);
                 let caller_module = symbol_maps.module_path_by_file.get(&file_id);
-                let modules = modules_around(&caller_lookup, call.at);
+                let modules = modules_around(&caller_lookup, call.at, all_written);
                 let input = ResolveInput {
                     callee_name: &call.callee_name,
                     caller_file_id: file_id,

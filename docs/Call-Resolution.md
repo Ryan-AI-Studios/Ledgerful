@@ -191,8 +191,9 @@ the top of a file. Java constructors and methods are matched by qualified name.
 
 The index keeps one row per name and kind of a file. A Rust item in the tests of a file
 that has the name of an item outside them has the qualified name `tests::render`, with
-the inline modules around it (0783). A plain call goes to such a function only from
-inside its module; every other call goes to the one outside the tests. Methods, and a
+the inline modules around it (0783). A plain call, or one with `self::`, goes to such a
+function only from inside its module; every other call goes to the one outside the tests,
+also one whose path names the test module from another file. Methods, and a
 `#[cfg(test)]` twin in the same module, still share one row: that of the item outside
 the tests.
 

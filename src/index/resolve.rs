@@ -483,7 +483,10 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     let normalized = normalize_callee_name(original);
     let multi_segment = normalized.contains('.');
 
-    if !multi_segment && let Some(result) = resolve_own_module(input, original) {
+    let own = original.strip_prefix("self::").unwrap_or(original);
+    if !own.contains([':', '.'])
+        && let Some(result) = resolve_own_module(input, own)
+    {
         return result;
     }
 

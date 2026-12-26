@@ -342,12 +342,14 @@ pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats>
 
             // Positions of the symbols that are left out, to warn about in order.
             let mut unknown = Vec::new();
+            let mut ids = Vec::new();
             let mut sym_vec: Vec<crate::index::symbols::Symbol> = Vec::new();
-            for (position, (_, name, kind, is_public, metadata)) in symbols.iter().enumerate() {
+            for (position, (id, name, kind, is_public, metadata)) in symbols.iter().enumerate() {
                 let Some(parsed_kind) = crate::index::symbols::SymbolKind::parse(kind) else {
                     unknown.push(position);
                     continue;
                 };
+                ids.push(*id);
                 sym_vec.push(crate::index::symbols::Symbol {
                     name: name.clone(),
                     kind: parsed_kind,
@@ -375,10 +377,10 @@ pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats>
                 Some("Python") => detect_python_entrypoints(&content, &sym_vec, file_path),
                 _ => Vec::new(),
             };
-            Some((unknown, classifications))
+            Some((unknown, ids, classifications))
         },
         |&(symbols, file_path, _), found| {
-            let Some((unknown, classifications)) = found else {
+            let Some((unknown, ids, classifications)) = found else {
                 return Ok(());
             };
             for (_, name, kind, _, _) in unknown.iter().filter_map(|at| symbols.get(*at)) {
@@ -386,17 +388,10 @@ pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats>
                 symbol_kind_for_entrypoint(kind, name, file_path);
             }
             for class in classifications {
-                // Of a function and its test with one name, the mark says which.
-                let is_test = class.kind == EntrypointKind::Test;
-                let named = || {
-                    symbols
-                        .iter()
-                        .filter(|(_, name, _, _, _)| name == &class.symbol_name)
-                };
-                let db_id = named()
-                    .find(|(_, _, _, _, metadata)| has_test_mark(metadata.as_deref()) == is_test)
-                    .or_else(|| named().next())
-                    .map(|(id, _, _, _, _)| *id);
+                let db_id = class
+                    .position
+                    .and_then(|position| ids.get(position))
+                    .copied();
                 if let Some(id) = db_id {
                     match class.kind {
                         EntrypointKind::Entrypoint => stats.entrypoints += 1,
@@ -434,11 +429,6 @@ pub fn classify_entrypoints(indexer: &ProjectIndexer) -> Result<EntrypointStats>
     }
     tx.commit().into_diagnostic()?;
     Ok(stats)
-}
-
-/// Whether the metadata of a Rust function says that it is a `#[test]`.
-fn has_test_mark(metadata: Option<&str>) -> bool {
-    metadata.is_some_and(|text| text.contains("\"test\":"))
 }
 
 pub fn preview_inferred_services(

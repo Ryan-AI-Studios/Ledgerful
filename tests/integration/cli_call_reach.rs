@@ -149,6 +149,7 @@ fn a_function_and_its_test_with_one_name_are_two() {
                 pub fn page() -> u8 { render() }\n\
                 #[cfg(test)]\nmod tests {\n    use super::*;\n    \
                 fn price() -> u8 { 2 }\n    \
+                fn own() -> u8 { self::price() }\n    \
                 #[test]\n    fn render() { let one = crate::user::render(); price(); }\n}\n";
     write(
         root,
@@ -160,7 +161,12 @@ fn a_function_and_its_test_with_one_name_are_two() {
     write(
         root,
         "src/other.rs",
-        "use crate::user::render;\npub fn show() -> u8 { render() }\n",
+        "use crate::user::render;\npub fn show() -> u8 { render() }\n\
+         mod a {\n#[cfg(test)]\nmod tests {\nfn load() {}\nfn in_a() { load() }\n}\n}\n\
+         mod b {\n#[cfg(test)]\nmod tests {\nfn load() {}\nfn in_b() { load() }\n}\n}\n\
+         pub fn load() {}\n\
+         pub struct A;\nimpl A { pub fn label() {} }\n\
+         pub struct B;\nimpl B { pub fn label() {} }\n",
     );
     git_add_and_commit(root, "initial");
     ledgerful(root, &["init"]);
@@ -183,7 +189,24 @@ fn a_function_and_its_test_with_one_name_are_two() {
              WHERE e.unresolved_callee IS NULL ORDER BY 1",
         )
     };
+    // Each of several namesakes has its own kind.
+    assert_eq!(
+        read(
+            "SELECT qualified_name || ' ' || entrypoint_kind FROM project_symbols \
+             WHERE symbol_name IN ('load', 'label') ORDER BY 1"
+        ),
+        [
+            "A.label PUBLIC_API",
+            "B.label PUBLIC_API",
+            "a::tests::load INTERNAL",
+            "b::tests::load INTERNAL",
+            "load PUBLIC_API",
+        ]
+    );
     let expected = [
+        "in_a -> a::tests::load",
+        "in_b -> b::tests::load",
+        "own -> tests::price",
         "page -> render",
         "render -> price",
         "show -> render",
