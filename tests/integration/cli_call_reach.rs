@@ -145,8 +145,11 @@ fn an_older_index_reads_scripts_with_jsx_again() {
     let root = &nested_repo_root(tmp.path());
     setup_git_repo(root);
     let page = "export function Row() { return null; }\n\
-                export function Page() {\n  return <div>it's <Row /></div>;\n}\n";
+                export function Page() {\n  return <div>it's <Row /><Ui.Box /><Link /></div>;\n}\n";
     write(root, "src/page.js", page);
+    // No file says that these are the `Ui.Box` and `Link` of the page.
+    let other = "export class Ui { Box() {} }\nexport function Link() {}\n";
+    write(root, "src/other.js", other);
     git_add_and_commit(root, "initial");
     ledgerful(root, &["init"]);
     ledgerful(root, &["index"]);
@@ -157,7 +160,7 @@ fn an_older_index_reads_scripts_with_jsx_again() {
                 "SELECT s.symbol_name FROM structural_edges e \
                  JOIN project_symbols s ON s.id = e.caller_symbol_id \
                  JOIN project_symbols t ON t.id = e.callee_symbol_id \
-                 WHERE t.symbol_name = 'Row'",
+                 WHERE t.symbol_name IN ('Row', 'Box', 'Link')",
             )
             .unwrap()
             .query_map([], |row| row.get(0))

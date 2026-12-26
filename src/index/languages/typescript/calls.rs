@@ -29,6 +29,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
 /// than 110 bytes to a line.
 fn is_minified(path: &Path, content: &str) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = name.to_ascii_lowercase();
     name.ends_with(".min.js")
         || (name.ends_with(".js")
             && content.len() > 10_000
@@ -296,7 +297,9 @@ fn is_arrow_function(value: tree_sitter::Node) -> bool {
         "parenthesized_expression"
         | "as_expression"
         | "satisfies_expression"
-        | "non_null_expression" => value.named_child(0).is_some_and(is_arrow_function),
+        | "non_null_expression"
+        | "type_assertion"
+        | "await_expression" => value.named_child(0).is_some_and(is_arrow_function),
         _ => false,
     }
 }

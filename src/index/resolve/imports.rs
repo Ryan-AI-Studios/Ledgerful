@@ -842,7 +842,7 @@ pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
             index
                 .paths
                 .get(&c.file_id)
-                .is_some_and(|path| is_at_tail(path, tail, in_folder))
+                .is_some_and(|path| !is_mock(path) && is_at_tail(path, tail, in_folder))
         });
         if !found.is_empty() {
             return pick(found);
@@ -853,30 +853,44 @@ pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
 
 /// The path that a specifier of a `tsconfig` alias ends with: `components/Row` of
 /// `@/components/Row`, `@components/Row` and `components/Row`. `None` for a
-/// specifier of one name, such as `antd`, which is a package.
+/// specifier of one name, such as `antd`, which is a package. A package with a
+/// path, such as `next/link`, reads the same; no file of a project should end so.
 fn alias_tail(module: &str) -> Option<&str> {
-    let tail = match module.split_once('/') {
-        Some(("@" | "~" | "#" | "", rest)) => rest,
+    let (first, rest) = module.split_once('/')?;
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    let tail = match first {
+        "@" | "~" | "#" | "" => rest,
         _ => module
             .trim_start_matches(['@', '~', '#'])
-            .split_once('/')
-            .map(|_| module.trim_start_matches(['@', '~', '#']))?,
+            .trim_end_matches('/'),
     };
-    let tail = tail.trim_end_matches('/');
-    (!tail.is_empty()).then_some(tail)
+    // TypeScript imports `Row.tsx` as `Row.js`.
+    Some(match tail.rsplit_once('.') {
+        Some((stem, extension)) if SCRIPT_EXTENSIONS.contains(&extension) => stem,
+        _ => tail,
+    })
 }
 
-/// Whether the file `path` is `tail`, written with or without its extension, or
-/// (`in_folder`) lies below a folder `tail`.
+/// Jest keeps stand-ins of packages in `__mocks__`, under the package's own path.
+fn is_mock(path: &str) -> bool {
+    path.split('/').any(|folder| folder == "__mocks__")
+}
+
+/// Whether the file `path` without its extension is `tail`, or (`in_folder`)
+/// lies below a folder `tail`.
 fn is_at_tail(path: &str, tail: &str, in_folder: bool) -> bool {
     let ends = |path: &str| {
         path.strip_suffix(tail)
             .is_some_and(|before| before.is_empty() || before.ends_with('/'))
     };
     if in_folder {
-        return path.match_indices('/').any(|(at, _)| ends(&path[..at]));
+        path.match_indices('/').any(|(at, _)| ends(&path[..at]))
+    } else {
+        path.rsplit_once('.').is_some_and(|(stem, _)| ends(stem))
     }
-    ends(path) || path.rsplit_once('.').is_some_and(|(stem, _)| ends(stem))
 }
 
 /// `from module import name`, stored as `module.name`.

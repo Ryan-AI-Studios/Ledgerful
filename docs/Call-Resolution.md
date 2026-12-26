@@ -193,9 +193,9 @@ In `.tsx`, `.jsx` and `.js` files `<Row />` is a call of `Row` and `<ui.Box>` on
 `ui.Box`; a name with a small first letter is an HTML element. A
 tag is linked only to a function that the same file declares or imports: from a
 relative path, or from an alias whose end is the path of the file or of its folder
-(`@/ui/Row`, `@ui/Row`, `ui/Row`). A package (`next/link`, `antd`, also one of the same
-repository), a value such as `const Row = styled.div` or `memo(..)`, and a class
-component have no function to link to, so the tag stays `UNRESOLVED`. Minified scripts are
+(`@/ui/Row`, `@ui/Row`, `ui/Row`). A package (`next/link`, `antd`) is not followed, unless
+its specifier is the end of such a path too, a tag with a dot (`<ui.Box>`) never. A value such as `const Row = styled.div` or `memo(..)`, and a class
+component have no function to link to. Such a tag stays `UNRESOLVED`. Minified scripts are
 not read, and a function in a `.min.js` file is never the target of a call (0785).
 
 Language call extractors receive a `&[Symbol]` slice (real qualified names from the index),

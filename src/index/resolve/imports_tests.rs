@@ -293,6 +293,9 @@ fn a_python_package_is_taken_over_a_module_of_its_name() {
 #[test]
 fn a_tag_goes_only_to_what_the_file_declares_or_imports() {
     let project: &[File] = &[
+        ("packages/acme/ui/Panel.tsx", "", &["Panel"]),
+        ("__mocks__/next/link.js", "", &["Link"]),
+        ("src/js.tsx", "import { Link } from '@/ui/Link.js';", &[]),
         ("src/ui/Link.tsx", "", &["Link", "Own"]),
         ("src/ui/index.ts", "", &[]),
         ("src/ui/button.tsx", "", &[]),
@@ -331,7 +334,7 @@ fn a_tag_goes_only_to_what_the_file_declares_or_imports() {
         ("src/none.tsx", "const Title = styled.h1``;", &[]),
         (
             "src/scoped.tsx",
-            "import { Button } from '@acme/Button';",
+            "import { Button } from '@acme/Button'; import { Panel } from '@acme/ui';",
             &[],
         ),
     ];
@@ -349,6 +352,13 @@ fn a_tag_goes_only_to_what_the_file_declares_or_imports() {
         ("src/alias.tsx", "Card", "src/other/Button.tsx:Card"),
         ("src/alias.tsx", "Table", "src/other/Button.tsx:Table"),
         ("src/alias.tsx", "Own", "UNRESOLVED"),
+        ("src/js.tsx", "Link", "src/ui/Link.tsx:Link"),
+        // A package of the same repository links when its files lie so.
+        (
+            "src/scoped.tsx",
+            "Panel",
+            "packages/acme/ui/Panel.tsx:Panel",
+        ),
         ("src/own.tsx", "Link", "src/own.tsx:Link"),
     ];
     for (caller, name, expected) in cases {

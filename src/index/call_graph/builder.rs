@@ -244,6 +244,8 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
     match call.call_kind {
         CallKind::Dynamic => unlinked_call(&call.callee_name),
         CallKind::Direct if call.evidence.starts_with("jsx:") => resolve_tag(&input),
+        // `<UI.Box />`: nothing says which `UI` it is.
+        _ if call.evidence.starts_with("jsx:") => unlinked_call(&call.callee_name),
         _ => resolve_callee(input),
     }
 }
