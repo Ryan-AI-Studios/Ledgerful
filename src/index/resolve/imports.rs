@@ -889,8 +889,8 @@ fn resolve_script(
 }
 
 /// The function `name` in a file at the end of the alias, else below the folder at
-/// its end. Mostly an alias such as `@/` stands for a folder of the same program:
-/// of several files the one nearest to the caller is meant.
+/// its end. Mostly an alias such as `@/` stands for a folder above the caller, the
+/// deepest `src` when there is one; when two others are possible, none is taken.
 fn resolve_alias(
     input: &ResolveInput<'_>,
     index: &ImportIndex,
@@ -901,25 +901,43 @@ fn resolve_alias(
 ) -> Option<ResolveResult> {
     let path = |c: &ResolveCandidate| index.paths.get(&c.file_id).map_or("", String::as_str);
     let all = functions(input, name);
-    let mut found: Vec<(&ResolveCandidate, bool)> = [false, true]
-        .into_iter()
-        .flat_map(|in_folder| all.iter().map(move |c| (*c, in_folder)))
-        .filter(|(c, in_folder)| !is_mock(path(c)) && is_at_tail(path(c), tail, *in_folder))
-        .collect();
+    // Each with the folder that the alias would stand for.
+    let mut found: Vec<(&ResolveCandidate, bool, &str)> = Vec::new();
+    for in_folder in [false, true] {
+        for c in all.iter().copied().filter(|c| !is_mock(path(c))) {
+            if let Some(root) = root_before(path(c), tail, in_folder) {
+                found.push((c, in_folder, root));
+            }
+        }
+    }
     if ["@/", "~/", "#/"].iter().any(|own| module.starts_with(own))
         && let Some(caller) = index.paths.get(&input.caller_file_id)
     {
-        let near = |c: &ResolveCandidate| shared_folders(caller, path(c));
-        let nearest = found.iter().map(|(c, _)| near(c)).max();
-        found.retain(|(c, _)| Some(near(c)) == nearest);
+        let holds_caller = |root: &str| root.is_empty() || is_below(caller, root);
+        let is_src = |root: &str| root == "src" || root.ends_with("/src");
+        if found.iter().any(|(_, _, root)| holds_caller(root)) {
+            found.retain(|(_, _, root)| holds_caller(root));
+            // A feature of the program can have a folder `utils` of its own.
+            let src = found.iter().map(|(_, _, root)| *root).filter(|r| is_src(r));
+            if let Some(src) = src.max_by_key(|root| root.len()) {
+                found.retain(|(_, _, root)| *root == src);
+            }
+        } else {
+            let near = |c: &ResolveCandidate| shared_folders(caller, path(c));
+            let nearest = found.iter().map(|(c, _, _)| near(c)).max();
+            found.retain(|(c, _, _)| Some(near(c)) == nearest);
+        }
+        if found.iter().any(|(_, _, root)| *root != found[0].2) {
+            return Some(ambiguous(original));
+        }
     }
     // The file `ui/Row.ts` before the folder `ui/Row`.
-    if found.iter().any(|(_, in_folder)| !in_folder) {
-        found.retain(|(_, in_folder)| !in_folder);
+    if found.iter().any(|(_, in_folder, _)| !in_folder) {
+        found.retain(|(_, in_folder, _)| !in_folder);
     }
     match found.as_slice() {
         [] => None,
-        [(one, _)] => Some(resolved(one)),
+        [(one, _, _)] => Some(resolved(one)),
         _ => Some(ambiguous(original)),
     }
 }
@@ -943,9 +961,24 @@ pub(crate) fn resolve_loaded(input: &ResolveInput<'_>, evidence: &str) -> Option
     if name != input.callee_name {
         return None;
     }
+    let index = input.imports?.index;
     let source = format!("{module}#{name}");
-    resolve_script(input, input.imports?.index, name, &source)
-        .or_else(|| module.starts_with('.').then(|| unresolved(name)))
+    let found = resolve_script(input, index, name, &source);
+    if found.is_some() || !module.starts_with('.') {
+        return found;
+    }
+    // `module.exports = new Logger()`: a method of that file.
+    let file = index.script_files(input.caller_file_id, module);
+    let mut methods = input
+        .candidates_by_bare_name
+        .get(name)
+        .map(|all| input.callable(all))
+        .unwrap_or_default();
+    methods.retain(|c| c.qualified_name.contains('.') && file.first() == Some(&c.file_id));
+    Some(match methods.as_slice() {
+        [one] => resolved(one),
+        _ => unresolved(name),
+    })
 }
 
 /// How many folders two paths have in common, from the top.
@@ -1026,18 +1059,29 @@ fn is_mock(path: &str) -> bool {
     path.split('/').any(|folder| folder == "__mocks__")
 }
 
-/// Whether the file `path` without its extension is `tail`, or (`in_folder`)
-/// lies below a folder `tail`.
-fn is_at_tail(path: &str, tail: &str, in_folder: bool) -> bool {
-    let ends = |path: &str| {
-        path.strip_suffix(tail)
-            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+/// The folder that is left of `path` before `tail`, when the file without its
+/// extension ends so, or (`in_folder`) one of its folders does.
+fn root_before<'a>(path: &'a str, tail: &str, in_folder: bool) -> Option<&'a str> {
+    let before = |path: &'a str| {
+        let root = path.strip_suffix(tail)?;
+        if root.is_empty() {
+            Some(root)
+        } else {
+            root.strip_suffix('/')
+        }
     };
     if in_folder {
-        path.match_indices('/').any(|(at, _)| ends(&path[..at]))
+        path.match_indices('/')
+            .find_map(|(at, _)| before(&path[..at]))
     } else {
-        path.rsplit_once('.').is_some_and(|(stem, _)| ends(stem))
+        before(path.rsplit_once('.')?.0)
     }
+}
+
+/// Whether the file `path` is in the folder `folder` or deeper.
+fn is_below(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// `from module import name`, stored as `module.name`.
