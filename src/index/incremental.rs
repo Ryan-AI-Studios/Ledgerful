@@ -1043,7 +1043,9 @@ class B { B() { bOnly(); } void bOnly() {} }
                 "struct A { void run() { a_run(); } A() { a_ctor(); } };\n\
                  struct B { void run(); void run(int x) { b_run_int(); } };\n\
                  void B::run() { b_run(); }\nvoid run() { free_run(); }\n\
-                 namespace n { void run() { n_run(); } }\n",
+                 namespace n { void run() { n_run(); } }\n\
+                 class C { public: C() { c_first(); } C(int x) { c_second(); } };\n\
+                 struct S { S() { s_first(); } S(const S&); };\n",
                 &[
                     ("a_run", "A.run Method"),
                     ("a_ctor", "A.A Method"),
@@ -1051,6 +1053,9 @@ class B { B() { bOnly(); } void bOnly() {} }
                     ("b_run", "B.run Method"),
                     ("free_run", "run Function"),
                     ("n_run", "run Function"),
+                    ("c_first", "C.C Method"),
+                    ("c_second", "C.C Method"),
+                    ("s_first", "S.S Method"),
                 ],
             ),
             (

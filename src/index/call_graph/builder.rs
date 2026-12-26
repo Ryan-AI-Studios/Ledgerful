@@ -245,16 +245,18 @@ fn innermost<'r>(
 /// The indexed function that a call at the byte `at` belongs to, when its
 /// enclosing function is called `caller_name`.
 ///
-/// Dotted names match `qualified_name` on a callable kind only. Undotted names
-/// match `symbol_name` with no kind filter, and several functions of a file can
-/// have that name (`new` of two types), so the position decides:
-/// 1. the innermost row of the name around the call;
+/// Dotted names match `qualified_name`, undotted ones `symbol_name`, both on a
+/// callable kind: a C++ class has the name of its constructors. Only without a
+/// function of that name, an undotted one takes the last symbol of the name.
+/// Several functions of a file can have it (`new` of two types), so the
+/// position decides:
+/// 1. the innermost function of the name around the call;
 /// 2. the innermost function around it, when the one of that name is nested in
 ///    it and not indexed;
 /// 3. the row with the qualified name of the function in `written`, all symbols
 ///    of the file: functions with one qualified name share a row, which has the
 ///    position of the last;
-/// 4. the last row of the name.
+/// 4. the last function of the name.
 pub(crate) fn lookup_caller_id<'w>(
     caller_name: &str,
     at: Option<usize>,
@@ -262,16 +264,21 @@ pub(crate) fn lookup_caller_id<'w>(
     written: impl FnOnce() -> &'w [CallerLookupRow],
 ) -> Option<i64> {
     let dotted = caller_name.contains('.');
+    let is_named = |row: &&CallerLookupRow| {
+        if dotted {
+            row.qualified_name == caller_name
+        } else {
+            row.symbol_name == caller_name
+        }
+    };
     let named: Vec<&CallerLookupRow> = rows
         .iter()
-        .filter(|row| {
-            if dotted {
-                row.qualified_name == caller_name && is_callable_kind(&row.symbol_kind)
-            } else {
-                row.symbol_name == caller_name
-            }
-        })
+        .filter(|row| is_callable_kind(&row.symbol_kind))
+        .filter(is_named)
         .collect();
+    if named.is_empty() && !dotted {
+        return rows.iter().filter(is_named).next_back().map(|row| row.id);
+    }
     let last = named.last()?.id;
     let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
         return Some(last);
@@ -723,14 +730,17 @@ mod tests {
     }
 
     #[test]
-    fn lookup_caller_id_undotted_last_wins_without_kind_filter() {
+    fn lookup_caller_id_undotted_last_function_wins() {
         let symbols = vec![
             row(3, "save", "com.example.A.save", "Class"),
             row(4, "save", "com.example.B.save", "Method"),
             row(5, "only", "com.example.Only", "Method"),
+            row(6, "save", "save", "Struct"),
+            row(7, "Kind", "Kind", "Enum"),
         ];
         assert_eq!(by_name("save", &symbols), Some(4));
         assert_eq!(by_name("only", &symbols), Some(5));
+        assert_eq!(by_name("Kind", &symbols), Some(7));
         assert_eq!(by_name("missing", &symbols), None);
     }
 }
