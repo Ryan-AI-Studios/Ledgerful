@@ -18,9 +18,9 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
-### Calls of React, JavaScript and nested functions are read (0785)
+### Calls of React and JavaScript files and in handlers are read (0785)
 
-The call graph now holds the calls of `.js` and `.jsx` files and of `.tsx` files with JSX, `<Row />` as a call of `Row` (evidence `jsx:Row`), and the calls of nested functions, closures and lambdas that have no row of their own, for the function around them. A minified script gives no calls (`.min.js`, or a `.js` file of more than 10,000 bytes with more than 110 bytes to a line). Changes in such projects can show callers, and a higher `riskLevel`, where nothing was told before. The unused-code report still says nothing about `.js` and `.jsx` functions without edges from SCIP, because `module.exports` and `require` are not followed. A call graph built by an older release reads as `incomplete` until `ledgerful index --incremental` runs once. No migration and no `schemaVersion` change.
+The call graph now holds the calls of `.js` and `.jsx` files and of `.tsx` files with JSX, `<Row />` as a call of `Row` (evidence `jsx:Row`), and the calls in handlers, function literals and lambdas that have no row of their own, for the function around them. A minified script gives no calls (`.min.js`, or a `.js` file of more than 10,000 bytes with more than 110 bytes to a line). Changes in such projects can show callers, and a higher `riskLevel`, where nothing was told before. The unused-code report still says nothing about `.js` and `.jsx` functions without edges from SCIP, because `module.exports` and `require` are not followed. A call graph built by an older release reads as `incomplete` until `ledgerful index --incremental` runs once. No migration and no `schemaVersion` change.
 
 ### A call belongs to the function it stands in (0784)
 

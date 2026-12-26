@@ -1012,8 +1012,7 @@ class B { B() { bOnly(); } void bOnly() {} }
                     ("from_u8", "A.from Function"),
                     ("from_u16", "A.from Function"),
                     ("from_b", "B.from Function"),
-                    ("only_here", "outer Function"),
-                    ("only", "outer Function"),
+                    ("only_here", "only Function"),
                 ],
             ),
             (
@@ -1028,7 +1027,7 @@ class B { B() { bOnly(); } void bOnly() {} }
                     ("b_run", "B.run Method"),
                     ("free_run", "run Function"),
                     ("free_inner", "inner Function"),
-                    ("only_here", "wrap Function"),
+                    ("only_here", "only Function"),
                 ],
             ),
             ("a.js", SCRIPT, SCRIPT_CALLERS),
