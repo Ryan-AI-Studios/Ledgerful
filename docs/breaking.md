@@ -24,7 +24,7 @@ When an item in the tests of a file has the name and kind of an item outside the
 
 ### Routes and logging of JavaScript files (0792)
 
-Routes, logging, error handling and telemetry of `.js`, `.jsx`, `.mjs` and `.cjs` files are read as those of `.ts` files are. `endpoints`, `affectedFlows` and `observability` get entries for them, and a change of such a file can have the reasons `Public API route change`, `Handler changed` and those for logging, so a risk level can rise. Run a full `ledgerful index` once after the update. Data models of these files are still not read (`notWired: javascript`). No migration and no `schemaVersion` change.
+Routes, logging, error handling and telemetry of `.js`, `.jsx`, `.mjs` and `.cjs` files are read as those of `.ts` files are. `endpoints`, `affectedFlows` and `observability` get entries for them, and a change of such a file can have the reasons `Public API route change`, `Public API removal` and those for logging, so a risk level can rise. Run `ledgerful index --incremental` once after the update. Data models of these files are still not read (`notWired: javascript`). No migration and no `schemaVersion` change.
 
 ### Handlers of Express and Fastify routes (0791)
 
