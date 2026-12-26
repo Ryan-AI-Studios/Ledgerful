@@ -1,7 +1,7 @@
 use crate::index::bindings::BindingInfo;
 use crate::index::content_cache::load_indexed_source;
 use crate::index::languages;
-use crate::index::nesting::{Holder, Item, Nesting};
+use crate::index::nesting::{Holder, Item, Nesting, type_of_method};
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
@@ -228,7 +228,7 @@ impl CallerLookupRow {
         Some(Item {
             holder,
             name: &self.symbol_name,
-            qualified_name: &self.qualified_name,
+            type_name: type_of_method(&self.symbol_name, &self.qualified_name, &self.symbol_kind),
             span: self.span?,
         })
     }
