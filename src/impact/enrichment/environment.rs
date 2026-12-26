@@ -150,6 +150,7 @@ mod tests {
 
     #[test]
     fn enrich_detects_undeclared_env_var() {
+        let dir = tempfile::tempdir().unwrap();
         let mut conn = Connection::open_in_memory().unwrap();
         get_migrations().to_latest(&mut conn).unwrap();
         conn.execute(
@@ -175,7 +176,7 @@ mod tests {
             storage: &storage,
             config: &config,
             file_id_map,
-            project_root: PathBuf::new(),
+            project_root: dir.path().to_path_buf(),
             warnings: Arc::new(Mutex::new(Vec::new())),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
             skip_git_history_enrichment: false,
@@ -212,6 +213,8 @@ mod tests {
         use crate::impact::analysis::ImpactProvider;
         use crate::impact::analysis::environment::EnvironmentImpactProvider;
 
+        // Not this repository, whose own src/main.rs would be read.
+        let dir = tempfile::tempdir().unwrap();
         let mut conn = Connection::open_in_memory().unwrap();
         get_migrations().to_latest(&mut conn).unwrap();
         conn.execute(
@@ -236,7 +239,7 @@ mod tests {
             storage: &storage,
             config: &config,
             file_id_map: HashMap::from([(PathBuf::from("src/main.rs"), file_id)]),
-            project_root: PathBuf::new(),
+            project_root: dir.path().to_path_buf(),
             warnings: Arc::new(Mutex::new(Vec::new())),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
             skip_git_history_enrichment: false,
