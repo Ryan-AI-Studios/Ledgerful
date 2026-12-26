@@ -183,7 +183,8 @@ name of the enclosing function and the byte where the call starts. `lookup_calle
 takes, in this order: the innermost function of that name around the byte; the innermost
 function around it, for a nested function without a row of its own; the row with the
 qualified name and kind that the function has in the file, for functions that share one
-row; the last function of the name. A call whose enclosing function has a name that no
+row; the last function of the name. When the file has no function of the name, the last
+symbol of the name is taken. A call whose enclosing function has a name that no
 symbol of the file has gets no edge. Java constructors and methods are matched by
 qualified name.
 

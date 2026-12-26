@@ -504,3 +504,41 @@ fn a_caller_is_told_from_its_namesake_in_the_same_file__slow() {
         assert_eq!(calls, ["run -> helper"], "{packet}");
     }
 }
+
+/// 0784: SCIP gives a call outside every function to the type around it.
+#[test]
+#[allow(non_snake_case)]
+fn a_type_that_makes_the_call_is_still_told__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    start(&root);
+    let user =
+        "pub struct Limits;\n\nimpl Limits {\n    pub const N: () = crate::a::helper();\n}\n";
+    write(&root, "src/user.rs", user);
+    git_add_and_commit(&root, "a constant");
+    ledgerful(&root, &["init"]);
+    ledgerful(&root, &["index", "--analyze-graph"]);
+    let added = rusqlite::Connection::open(root.join(".ledgerful/state/ledger.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, \
+             callee_file_id, call_kind, resolution_status, confidence, evidence) \
+             SELECT s.id, s.file_id, t.id, t.file_id, 'DIRECT', 'RESOLVED', 1.0, 'scip:helper' \
+             FROM project_symbols s, project_symbols t \
+             JOIN project_files f ON f.id = t.file_id \
+             WHERE s.id = (SELECT MAX(id) FROM project_symbols WHERE qualified_name = 'Limits') \
+             AND t.symbol_name = 'helper' AND f.file_path = 'src/a.rs'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    write(&root, "src/a.rs", "pub fn stays() {}\n");
+    write(
+        &root,
+        "src/user.rs",
+        &format!("{user}\npub fn more() {{}}\n"),
+    );
+    let packet = json(&root, &["scan", "--impact", "--json"]);
+    let calls = removed_calls(&packet);
+    assert!(calls.contains(&"Limits -> helper".to_string()), "{packet}");
+}
