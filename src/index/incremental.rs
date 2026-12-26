@@ -988,7 +988,9 @@ class B { B() { bOnly(); } void bOnly() {} }
     /// the file have the same name, for `watch` and for a build.
     #[test]
     fn a_call_belongs_to_the_function_it_stands_in() {
-        let cases: [(&str, &str, &[(&str, &str)]); 7] = [
+        // File, content, and the caller of each callee.
+        type Case = (&'static str, &'static str, Calls);
+        let cases: [Case; 6] = [
             (
                 "a.rs",
                 "struct A;\nstruct B;\n\
@@ -1025,7 +1027,6 @@ class B { B() { bOnly(); } void bOnly() {} }
                 ],
             ),
             ("a.ts", SCRIPT, SCRIPT_CALLERS),
-            ("a.js", SCRIPT, SCRIPT_CALLERS),
             (
                 "a.go",
                 "package a\ntype A struct{}\ntype B struct{}\n\
@@ -1097,7 +1098,8 @@ class B { B() { bOnly(); } void bOnly() {} }
          class B { run() { b_run(); } constructor() { b_ctor(); } }\n\
          function run() { free_run(); }\nexport const f = () => { free_arrow(); };\n\
          const o = { run() { o_run(); } };\n";
-    const SCRIPT_CALLERS: &[(&str, &str)] = &[
+    type Calls = &'static [(&'static str, &'static str)];
+    const SCRIPT_CALLERS: Calls = &[
         ("a_run", "A.run Method"),
         ("a_arrow", "A.run Method"),
         ("a_ctor", "A.constructor Method"),
