@@ -22,6 +22,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 When an item in the tests of a file has the name and kind of an item outside them, both are now in the index, and `qualifiedName` of the one in the tests is `tests::render`, with the inline modules around it. Before, only the later one was there, as `render`. All other names stay. `ledgerful index --incremental` reads the Rust files again once. No migration and no `schemaVersion` change.
 
+### Calls in Rust macros are read (0793)
+
+Calls in the arguments of `assert!`, `assert_eq!`, `format!`, `println!`, `vec!`, `matches!` and other macros whose arguments are expressions are now in the call graph. `blastRadius`, `structuralCouplings`, `testCoverage` and `hotspots` centrality count more callers, `dead-code` can report fewer functions, and `verify --scope fast` can select more tests. The next `ledgerful index --incremental` builds the graph again. No migration and no `schemaVersion` change.
+
 ### Routes and logging of JavaScript files (0792)
 
 Routes, logging, error handling and telemetry of `.js`, `.jsx`, `.mjs` and `.cjs` files are read as those of `.ts` files are. `endpoints`, `affectedFlows` and `observability` get entries for them, and a change of such a file can have the reasons `Public API route change`, `Handler changed` and those for logging, so a risk level can rise. Run a full `ledgerful index` once after the update. Data models of these files are still not read (`notWired: javascript`). No migration and no `schemaVersion` change.

@@ -106,10 +106,14 @@ fn collect(node: Node<'_>, content: &str, macros: &mut Vec<ReadMacro>) {
 
 /// The name before the `!` right before a list of tokens.
 fn macro_name<'a>(tokens: Node<'_>, content: &'a str) -> Option<&'a str> {
-    let before = content[..tokens.start_byte()].trim_end().strip_suffix('!')?;
+    let before = content[..tokens.start_byte()]
+        .trim_end()
+        .strip_suffix('!')?;
     let start = before
         .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .map_or(0, |at| at + before[at..].chars().next().map_or(1, char::len_utf8));
+        .map_or(0, |at| {
+            at + before[at..].chars().next().map_or(1, char::len_utf8)
+        });
     (start < before.len()).then(|| &before[start..])
 }
 
@@ -189,25 +193,52 @@ mod tests {
         for (body, expected) in [
             ("assert_eq!(load(), 1);", &["f>load"][..]),
             ("assert!(a.is_on(), \"{}\", why());", &["f>is_on", "f>why"]),
-            ("std::assert_eq!(super::load(), T::new());", &["f>super.load", "f>T.new"]),
+            (
+                "std::assert_eq!(super::load(), T::new());",
+                &["f>super.load", "f>T.new"],
+            ),
             ("let a = vec![one(), two()];", &["f>one", "f>two"]),
             ("let a = vec![one(); count()];", &["f>one", "f>count"]),
             ("let a = vec![one()].len();", &["f>len", "f>one"]),
-            ("println!(\"{a} {b}\", a = one(), b = two(),);", &["f>one", "f>two"]),
+            (
+                "println!(\"{a} {b}\", a = one(), b = two(),);",
+                &["f>one", "f>two"],
+            ),
             ("write!(out, \"{}\", one())?;", &["f>one"]),
-            ("assert_eq!(format!(\"{}\", one()), vec![two()]);", &["f>one", "f>two"]),
-            ("assert!(matches!(load(), Some(x) if x > size()));", &["f>load"]),
-            ("assert!(matches!(load(), T { a: [_, ..], .. }), \"é\");", &["f>load"]),
-            ("assert!(all().iter().all(|x| check(x)));", &["f>all", "f>iter", "f>all", "f>check"]),
+            (
+                "assert_eq!(format!(\"{}\", one()), vec![two()]);",
+                &["f>one", "f>two"],
+            ),
+            (
+                "assert!(matches!(load(), Some(x) if x > size()));",
+                &["f>load"],
+            ),
+            (
+                "assert!(matches!(load(), T { a: [_, ..], .. }), \"é\");",
+                &["f>load"],
+            ),
+            (
+                "assert!(all().iter().all(|x| check(x)));",
+                &["f>all", "f>iter", "f>all", "f>check"],
+            ),
             ("panic!(\"é {}\", why()); next();", &["f>why", "f>next"]),
-            ("assert_eq!(\n    load(),\n    1,\n);\nnext()", &["f>load", "f>next"]),
+            (
+                "assert_eq!(\n    load(),\n    1,\n);\nnext()",
+                &["f>load", "f>next"],
+            ),
             // Not an expression, or not known to be one.
             ("json!({ \"a\": load() }); next();", &["f>next"]),
             ("select! { x = load() => {} } next();", &["f>next"]),
             ("vec!{ load() }; next();", &["f>next"]),
             // One that does not read as a call takes no other with it.
-            ("panic!(why() => 1); assert!(load()); next();", &["f>load", "f>next"]),
-            ("println!(\"load()\"); /* assert!(load()) */ next();", &["f>next"]),
+            (
+                "panic!(why() => 1); assert!(load()); next();",
+                &["f>load", "f>next"],
+            ),
+            (
+                "println!(\"load()\"); /* assert!(load()) */ next();",
+                &["f>next"],
+            ),
         ] {
             let content = format!("fn f() {{ {body} }}\nfn g() {{ h(); }}\n");
             let mut found = calls(&content);
@@ -224,14 +255,21 @@ mod tests {
         use crate::index::call_graph::CallKind;
         let content = "fn f(load: F) { assert_eq!(load(), other()); }";
         let calls = extract_calls(Path::new("a.rs"), content, &[]).unwrap();
-        let kinds: Vec<_> = calls.iter().map(|c| (c.callee_name.as_str(), c.call_kind)).collect();
-        assert_eq!(kinds, [("load", CallKind::Dynamic), ("other", CallKind::Direct)]);
+        let kinds: Vec<_> = calls
+            .iter()
+            .map(|c| (c.callee_name.as_str(), c.call_kind.clone()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [("load", CallKind::Dynamic), ("other", CallKind::Direct)]
+        );
         assert_eq!(calls[0].at, content.find("load()"));
     }
 
     #[test]
     fn a_macro_in_a_macro_of_the_file_stays_unread() {
-        let content = "macro_rules! m { ($a:expr) => { assert!(load($a)) }; }\nfn f() { m!(one()); two(); }";
+        let content =
+            "macro_rules! m { ($a:expr) => { assert!(load($a)) }; }\nfn f() { m!(one()); two(); }";
         assert_eq!(calls(content), ["f>two"]);
     }
 }
