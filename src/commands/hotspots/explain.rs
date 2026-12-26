@@ -286,7 +286,7 @@ pub(super) fn not_in_window_human(days: Option<u64>, commits: usize) -> String {
 }
 
 pub(super) fn short_commit_id(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    &id[..id.floor_char_boundary(8)]
 }
 
 fn explained_commit(repo: &gix::Repository, id: String) -> ExplainedCommit {

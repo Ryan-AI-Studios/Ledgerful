@@ -82,9 +82,38 @@ pub fn clean_commit_msg_with(msg: &str, comment: &str) -> String {
     result.join("\n")
 }
 
+/// `text`, cut at a character boundary and ended with `...` when it has more than
+/// `max` bytes. A plain byte slice panics inside a letter such as `é` (0789).
+pub(crate) fn shorten(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let end = text.floor_char_boundary(max.saturating_sub(3));
+    format!("{}...", &text[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shorten_never_cuts_inside_a_letter() {
+        for letter in ["a", "é", "漢", "🦀"] {
+            for before in 0..8 {
+                let text = format!("{}{}", "x".repeat(before), letter.repeat(60));
+                for max in 0..=text.len() + 1 {
+                    let short = shorten(&text, max);
+                    if text.len() <= max {
+                        assert_eq!(short, text);
+                    } else {
+                        let kept = short.strip_suffix("...").unwrap();
+                        assert!(text.starts_with(kept));
+                        assert!(short.len() <= max.max(3), "{max}: {}", short.len());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn clean_strips_comment_lines() {

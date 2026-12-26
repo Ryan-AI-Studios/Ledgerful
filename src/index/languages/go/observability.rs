@@ -1,10 +1,10 @@
 use super::common::{
     collect_imports, extract_selector_field, extract_selector_operand, is_in_go_test, node_text,
-    truncate_evidence,
 };
 use crate::index::observability::{
     ErrorHandlingPattern, LogLevel, LoggingPattern, TelemetryPattern,
 };
+use crate::util::text::shorten;
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser};
 
@@ -80,7 +80,7 @@ fn collect_go_logging(
                 if field == method && method != "Default" {
                     let line_start = node.start_position().row as i32 + 1;
                     let in_test = is_in_go_test(node, content);
-                    let evidence = truncate_evidence(&node_text(node, content), 200);
+                    let evidence = shorten(&node_text(node, content), 200);
                     patterns.push(LoggingPattern {
                         line_start,
                         level: Some(level),
@@ -117,7 +117,7 @@ fn collect_go_logging(
                     framework: "zap".to_string(),
                     in_test,
                     confidence: if in_test { 0.7 } else { 0.9 },
-                    evidence: truncate_evidence(&node_text(node, content), 200),
+                    evidence: shorten(&node_text(node, content), 200),
                 });
             }
             // zerolog package is often imported as "log" — require zerolog import path.
@@ -132,7 +132,7 @@ fn collect_go_logging(
                     framework: "zerolog".to_string(),
                     in_test,
                     confidence: if in_test { 0.6 } else { 0.8 },
-                    evidence: truncate_evidence(&node_text(node, content), 200),
+                    evidence: shorten(&node_text(node, content), 200),
                 });
             }
         }
@@ -205,7 +205,7 @@ fn collect_go_error_handling(node: Node, content: &str, patterns: &mut Vec<Error
                     framework: "fmt".to_string(),
                     in_test,
                     confidence: if in_test { 0.7 } else { 1.0 },
-                    evidence: truncate_evidence(&call_text, 200),
+                    evidence: shorten(&call_text, 200),
                 });
             }
         }

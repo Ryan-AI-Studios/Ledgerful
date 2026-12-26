@@ -1,6 +1,7 @@
-use super::common::{find_enclosing_function, node_text, truncate_evidence, unwrap_callee_name};
+use super::common::{find_enclosing_function, node_text, unwrap_callee_name};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::symbols::{Symbol, SymbolKind};
+use crate::util::text::shorten;
 use miette::{IntoDiagnostic, Result};
 use std::collections::HashMap;
 use std::path::Path;
@@ -70,7 +71,7 @@ fn collect_cpp_call_edges(
                     Some(1) => ResolutionStatus::Resolved,
                     _ => ResolutionStatus::Unresolved,
                 };
-                let full = truncate_evidence(&node_text(function_node, content), 120);
+                let full = shorten(&node_text(function_node, content), 120);
                 let confidence = if resolution_status == ResolutionStatus::Resolved {
                     call_kind.default_confidence()
                 } else {

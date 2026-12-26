@@ -307,3 +307,52 @@ pub fn extract_telemetry_patterns(path: &Path, content: &str) -> Result<Vec<Tele
         _ => Ok(Vec::new()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0789: evidence is cut to a length, and a cut inside a letter stopped the
+    /// whole index run.
+    #[test]
+    fn a_long_text_with_letters_outside_ascii_is_read() {
+        // File, content with `@` for the long text, and the rows it gives.
+        let cases = [
+            (
+                "a.ts",
+                "console.log('@');\nlogger.info('@');\nprom.Counter('@');\n\
+                 try { f(); } catch (e) { throw new Error('@'); }\n",
+                3,
+            ),
+            (
+                "a.py",
+                "import logging\ndef f():\n    logging.info('@')\n    logger.info('@')\n    print('@')\n",
+                3,
+            ),
+            (
+                "a.go",
+                "package a\nimport (\"log/slog\"; \"errors\"; \"net/http\"; \"go.uber.org/zap\")\n\
+                 func F() {\n slog.Info(\"@\")\n zap.L().Info(\"@\")\n errors.Is(e, G(\"@\"))\n\
+                 http.HandleFunc(\"/@\", F)\n}\n",
+                3,
+            ),
+            ("a.cpp", "void g() {}\nvoid f() { make(\"@\").run(); }\n", 1),
+        ];
+        for (file, content, at_least) in cases {
+            for letter in ["é", "漢", "🦀"] {
+                for before in 0..4 {
+                    let long = format!("{}{}", "x".repeat(before), letter.repeat(100));
+                    let content = content.replace('@', &long);
+                    let path = Path::new(file);
+                    let symbols = parse_symbols(path, &content).unwrap().unwrap();
+                    let rows = extract_logging_patterns(path, &content).unwrap().len()
+                        + extract_error_handling(path, &content).unwrap().len()
+                        + extract_telemetry_patterns(path, &content).unwrap().len()
+                        + extract_routes(path, &content, &symbols).unwrap().len()
+                        + extract_calls(path, &content, &symbols).unwrap().len();
+                    assert!(rows >= at_least, "{file}: {rows}");
+                }
+            }
+        }
+    }
+}

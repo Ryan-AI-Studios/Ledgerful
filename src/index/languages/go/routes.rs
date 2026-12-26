@@ -1,8 +1,7 @@
-use super::common::{
-    extract_selector_field, extract_selector_operand, node_text, truncate_evidence,
-};
+use super::common::{extract_selector_field, extract_selector_operand, node_text};
 use crate::index::routes::ExtractedRoute;
 use crate::index::symbols::Symbol;
+use crate::util::text::shorten;
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser};
 
@@ -189,7 +188,7 @@ fn extract_nethttp_route(
         .unwrap_or_else(|| "<unknown>".to_string());
 
     let is_dynamic = path.contains('{') || path.contains('*') || path.contains(':');
-    let evidence = truncate_evidence(
+    let evidence = shorten(
         &format!("{operand}.{field}(\"{pattern_raw}\", {handler})"),
         200,
     );
@@ -266,7 +265,7 @@ fn extract_gin_route(
     };
 
     let is_dynamic = path.contains(':') || path.contains('*') || path.contains('{');
-    let evidence = truncate_evidence(
+    let evidence = shorten(
         &format!("{operand}.{method_field}(\"{path}\", {handler})"),
         200,
     );

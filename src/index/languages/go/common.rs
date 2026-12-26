@@ -105,15 +105,6 @@ pub fn extract_selector_operand(node: Node, content: &str) -> String {
     String::new()
 }
 
-/// Truncate evidence strings to a reasonable length.
-pub fn truncate_evidence(text: &str, max: usize) -> String {
-    if text.len() > max {
-        format!("{}...", &text[..max.saturating_sub(3)])
-    } else {
-        text.to_string()
-    }
-}
-
 /// Walk up the tree looking for an enclosing function_declaration / method_declaration /
 /// func_literal and return a display name.
 pub fn find_enclosing_function(node: Node, content: &str) -> String {

@@ -1,4 +1,5 @@
 use super::ParsedCIGate;
+use crate::util::text::shorten;
 
 pub fn parse_makefile(content: &str) -> Vec<ParsedCIGate> {
     let mut gates = Vec::new();
@@ -60,11 +61,7 @@ pub fn extract_makefile_steps(content: &str, target: &str) -> String {
             if line.starts_with('\t') || (line.starts_with("    ") && !line.trim().is_empty()) {
                 let cmd = line.trim();
                 if !cmd.is_empty() && !cmd.starts_with('#') {
-                    if cmd.len() > 200 {
-                        steps.push(format!("{}...", &cmd[..197]));
-                    } else {
-                        steps.push(cmd.to_string());
-                    }
+                    steps.push(shorten(cmd, 200));
                 }
             } else if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('\t') {
                 break;
@@ -75,4 +72,17 @@ pub fn extract_makefile_steps(content: &str, target: &str) -> String {
         steps.truncate(20);
     }
     steps.join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_command_with_letters_outside_ascii_is_read() {
+        for before in 0..4 {
+            let text = format!("test:\n\techo {}{}\n", "x".repeat(before), "漢".repeat(80));
+            assert!(extract_makefile_steps(&text, "test").contains("..."));
+        }
+    }
 }

@@ -1,6 +1,7 @@
 use crate::index::observability::{
     ErrorHandlingPattern, LogLevel, LoggingPattern, TelemetryPattern,
 };
+use crate::util::text::shorten;
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::Parser;
 
@@ -52,11 +53,7 @@ fn collect_py_logging_patterns(
                                 let in_test = is_in_py_test(node, content);
                                 let evidence =
                                     node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
-                                let evidence = if evidence.len() > 200 {
-                                    format!("{}...", &evidence[..197])
-                                } else {
-                                    evidence
-                                };
+                                let evidence = shorten(&evidence, 200);
 
                                 patterns.push(LoggingPattern {
                                     line_start,
@@ -76,11 +73,7 @@ fn collect_py_logging_patterns(
                                 let in_test = is_in_py_test(node, content);
                                 let evidence =
                                     node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
-                                let evidence = if evidence.len() > 200 {
-                                    format!("{}...", &evidence[..197])
-                                } else {
-                                    evidence
-                                };
+                                let evidence = shorten(&evidence, 200);
 
                                 patterns.push(LoggingPattern {
                                     line_start,
@@ -105,11 +98,7 @@ fn collect_py_logging_patterns(
                         let line_start = node.start_position().row as i32 + 1;
                         let in_test = is_in_py_test(node, content);
                         let evidence = node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
-                        let evidence = if evidence.len() > 200 {
-                            format!("{}...", &evidence[..197])
-                        } else {
-                            evidence
-                        };
+                        let evidence = shorten(&evidence, 200);
 
                         patterns.push(LoggingPattern {
                             line_start,

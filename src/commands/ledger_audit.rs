@@ -1297,7 +1297,11 @@ fn print_audit_entry_list_from_audit(entries: &[AuditEntry]) -> Result<()> {
             );
         }
         if let Some(sig) = &entry.signature {
-            let display_sig = if sig.len() > 16 { &sig[..16] } else { sig };
+            let display_sig = if sig.len() > 16 {
+                &sig[..sig.floor_char_boundary(16)]
+            } else {
+                sig
+            };
             println!(
                 "  Sig:     {}...",
                 display_sig
