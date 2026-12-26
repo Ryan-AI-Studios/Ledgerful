@@ -13,15 +13,6 @@ pub fn is_public_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('_')
 }
 
-/// Truncate evidence strings to a reasonable length.
-pub fn truncate_evidence(text: &str, max: usize) -> String {
-    if text.len() > max {
-        format!("{}...", &text[..max.saturating_sub(3)])
-    } else {
-        text.to_string()
-    }
-}
-
 /// Walk a C/C++ declarator (or any nested shape) for the leaf name.
 ///
 /// **Load-bearing:** `function_definition` and `type_definition` have **no**

@@ -148,7 +148,7 @@ fn scan_logs_with_embeddings(
                 let excerpt = chunk.join("\n");
                 let first_line = chunk.first().map(|s| s.to_string()).unwrap_or_default();
                 let key = if first_line.len() > 80 {
-                    first_line[..80].to_string()
+                    first_line[..first_line.floor_char_boundary(80)].to_string()
                 } else {
                     first_line
                 };
@@ -241,7 +241,7 @@ fn scan_logs_keyword(
                 let excerpt = excerpt_lines.join("\n");
 
                 let key = if line.len() > 80 {
-                    line[..80].to_string()
+                    line[..line.floor_char_boundary(80)].to_string()
                 } else {
                     line.to_string()
                 };
@@ -263,7 +263,7 @@ fn scan_logs_keyword(
         };
 
         let signal_label = if key.len() > 80 {
-            format!("{}...", &key[..77])
+            format!("{}...", &key[..key.floor_char_boundary(77)])
         } else {
             key
         };
@@ -319,6 +319,18 @@ mod tests {
         assert!(result.iter().all(|s| s.signal_type == "log_anomaly"));
         assert!(result.iter().any(|s| s.excerpt.contains("ERROR")));
         assert!(result.iter().any(|s| s.excerpt.contains("FATAL")));
+    }
+
+    #[test]
+    fn a_long_line_with_letters_outside_ascii_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("test.log");
+        for before in 0..4 {
+            let line = format!("ERROR: {}{}", "x".repeat(before), "漢".repeat(60));
+            std::fs::write(&log_path, line).unwrap();
+            let config = test_config(vec![log_path.to_string_lossy().to_string()]);
+            assert_eq!(scan_logs(&config, None, None).unwrap().len(), 1);
+        }
     }
 
     #[test]
