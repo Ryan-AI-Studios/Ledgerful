@@ -87,12 +87,10 @@ impl EnrichmentProvider for EnvironmentProvider {
                 Some(PreviousContent::Unknown) | None => None,
             };
             let lines_now = match &lines_before {
-                Some(before) if !before.is_empty() => {
-                    read_to_string_with_encoding(&context.project_root.join(&change.path))
-                        .map(|now| EnvSchemaExtractor::reference_lines(&change.path, &now, python))
-                        .ok()
-                }
-                _ => None,
+                Some(_) => read_to_string_with_encoding(&context.project_root.join(&change.path))
+                    .map(|now| EnvSchemaExtractor::reference_lines(&change.path, &now, python))
+                    .ok(),
+                None => None,
             };
 
             // One entry, and so one reason and one weight, per variable and file.
@@ -107,15 +105,15 @@ impl EnrichmentProvider for EnvironmentProvider {
                 if !declared_names.contains(&var_name) {
                     let before = lines_before.as_ref().map(|lines| lines.get(&var_name));
                     let is_new = before.is_some_and(|lines| lines.is_none());
-                    // An index behind the file can hold a reference that is gone.
-                    let untouched =
-                        before
-                            .flatten()
-                            .zip(lines_now.as_ref())
-                            .is_some_and(|(before, now)| {
-                                now.get(&var_name)
-                                    .is_none_or(|now| stood_there(before, now))
-                            });
+                    // An index behind the file, or one of an older version, can
+                    // hold a reference that the file does not have.
+                    let untouched = lines_now.as_ref().is_some_and(|now| {
+                        now.get(&var_name).is_none_or(|now| {
+                            before
+                                .flatten()
+                                .is_some_and(|before| stood_there(before, now))
+                        })
+                    });
                     let dep = EnvVarDep {
                         var_name,
                         declared: false,
@@ -152,6 +150,7 @@ mod tests {
 
     #[test]
     fn enrich_detects_undeclared_env_var() {
+        let dir = tempfile::tempdir().unwrap();
         let mut conn = Connection::open_in_memory().unwrap();
         get_migrations().to_latest(&mut conn).unwrap();
         conn.execute(
@@ -177,7 +176,7 @@ mod tests {
             storage: &storage,
             config: &config,
             file_id_map,
-            project_root: PathBuf::new(),
+            project_root: dir.path().to_path_buf(),
             warnings: Arc::new(Mutex::new(Vec::new())),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
             skip_git_history_enrichment: false,
@@ -214,6 +213,8 @@ mod tests {
         use crate::impact::analysis::ImpactProvider;
         use crate::impact::analysis::environment::EnvironmentImpactProvider;
 
+        // Not this repository, whose own src/main.rs would be read.
+        let dir = tempfile::tempdir().unwrap();
         let mut conn = Connection::open_in_memory().unwrap();
         get_migrations().to_latest(&mut conn).unwrap();
         conn.execute(
@@ -238,7 +239,7 @@ mod tests {
             storage: &storage,
             config: &config,
             file_id_map: HashMap::from([(PathBuf::from("src/main.rs"), file_id)]),
-            project_root: PathBuf::new(),
+            project_root: dir.path().to_path_buf(),
             warnings: Arc::new(Mutex::new(Vec::new())),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
             skip_git_history_enrichment: false,
@@ -328,6 +329,11 @@ mod tests {
         .unwrap();
         git(&["add", "lib.rs", "other.rs"]);
         git(&["commit", "-m", "base", "--no-gpg-sign"]);
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "fn a() { std::env::var(\"OLD_VAR\").ok(); }\nfn c() { std::env::var(\"NEW_VAR\").ok(); }\n",
+        )
+        .unwrap();
 
         let mut conn = Connection::open_in_memory().unwrap();
         get_migrations().to_latest(&mut conn).unwrap();
@@ -348,6 +354,8 @@ mod tests {
         for (file_id, name) in [
             (file_id, "OLD_VAR"),
             (file_id, "NEW_VAR"),
+            // From an older index: the file never named it.
+            (file_id, "NEW"),
             (other_id, "NEW_VAR"),
         ] {
             conn.execute(
@@ -394,7 +402,7 @@ mod tests {
         reasons.sort();
         assert_eq!(reasons, ["New environment variable dependency: NEW_VAR",]);
         assert_eq!(impact.weight, 15);
-        assert_eq!(packet.env_var_deps.len(), 3);
+        assert_eq!(packet.env_var_deps.len(), 4);
     }
 
     /// Every way to refer to a variable, before and now, declared or not, with
@@ -592,16 +600,15 @@ mod tests {
             "VAR"
         ));
 
-        // `ApiUrl` and `AuthToken` are both stored as `A`.
-        let (url, token) = ("process.env.ApiUrl", "process.env.AuthToken");
-        let with = |used: &str| format!("// A helper\nexport const a = {used};\n");
-        assert!(!left_alone("a.ts", &with(url), &with(token), "A"));
+        // A list of names: the line of the name counts.
+        let list = |names: &str| format!("const {{\n{names}\n}} = process.env;\n");
         assert!(left_alone(
             "a.ts",
-            &with(url),
-            &format!("{}\nb", with(url)),
-            "A"
+            &list("VAR,"),
+            &list("VAR,\nNEW,"),
+            "VAR"
         ));
+        assert!(!left_alone("a.ts", &list("VAR,"), &list("VAR: b,"), "VAR"));
 
         // A match over two lines has the text of both.
         let or = |other: &str| format!("const a = process.env.VAR\n  || {other};\n");

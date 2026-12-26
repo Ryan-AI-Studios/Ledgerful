@@ -12,6 +12,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Environment variables of scripts are now read with their whole name, so `process.env.SystemRoot` is no longer reported as `S`. All names of `const { A, B = "x" } = process.env` are read, also with templates, objects or functions as defaults and with a type behind the list; before, only a list of one name was. `process.env.A === "1"` no longer counts as a write, and `??` counts as a default like `||`
 - `ledgerful index` no longer stops with a panic in a file with a `fetch`, `axios`, `requests` or similar call behind a letter whose small form has another length, such as `İ`
 - Indexing documents no longer runs without end when a short paragraph with a letter outside ASCII stands before one that is longer than a chunk. Some short paragraphs in other letters gave dozens of almost equal chunks there
 - `ledgerful index` no longer stops with a panic at a long log call, metric, error, route or Makefile command (more than 200 bytes) with a letter outside ASCII, such as `é`, `漢` or an emoji, where the text is shortened
