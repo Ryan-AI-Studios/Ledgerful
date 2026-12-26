@@ -190,7 +190,7 @@ Java constructors and methods are matched by qualified name.
 
 In `.tsx`, `.jsx` and `.js` files `<Row />` is a call of `Row` and `<ui.Box>` one of
 `ui.Box`; a name with a small first letter is an HTML element. Minified scripts are
-not read (0785).
+not read, and a function in a `.min.js` file is never the target of a call (0785).
 
 Language call extractors receive a `&[Symbol]` slice (real qualified names from the index),
 but extractors do not yet consume that slice — plumbing is live for a future consumer.

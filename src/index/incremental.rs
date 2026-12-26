@@ -1038,7 +1038,7 @@ class B { B() { bOnly(); } void bOnly() {} }
                 "a.go",
                 "package a\ntype A struct{}\ntype B struct{}\n\
                  func (a A) Run() { a_run() }\nfunc (b *B) Run() { b_run() }\n\
-                 func Run() { free_run(); go func() { literal() }() }\n",
+                 func Run() { free_run(); _ = func() { literal() } }\n",
                 &[
                     ("a_run", "A.Run Method"),
                     ("b_run", "B.Run Method"),
@@ -1133,7 +1133,7 @@ class B { B() { bOnly(); } void bOnly() {} }
          function after() { last(); }\n";
     const COMPONENT_CALLERS: Calls = &[
         ("prepare", "Page Function"),
-        ("pressed", "Page Function"),
+        ("pressed", "onPress Function"),
         ("View", "Page Function"),
         ("items.map", "Page Function"),
         ("Row", "Page Function"),
