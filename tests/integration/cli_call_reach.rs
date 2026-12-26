@@ -137,6 +137,47 @@ fn a_call_is_not_linked_to_what_it_cannot_reach__slow() {
     assert_eq!(calls(root), EXPECTED);
 }
 
+/// 0790: an older release cut the names of environment variables in scripts and
+/// missed lists of them. Such an index reads its scripts once more.
+#[test]
+fn an_older_index_reads_environment_variables_again() {
+    let tmp = tempdir().unwrap();
+    let root = &nested_repo_root(tmp.path());
+    setup_git_repo(root);
+    write(
+        root,
+        "src/a.ts",
+        "const { ONE, TWO } = process.env;\nexport const root = process.env.SystemRoot;\n",
+    );
+    git_add_and_commit(root, "initial");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+    let names = || -> Vec<String> {
+        rusqlite::Connection::open(database(root))
+            .unwrap()
+            .prepare("SELECT DISTINCT var_name FROM env_references ORDER BY var_name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let all = ["ONE", "SystemRoot", "TWO"];
+    assert_eq!(names(), all);
+
+    rusqlite::Connection::open(database(root))
+        .unwrap()
+        .execute_batch(
+            "DELETE FROM env_references WHERE var_name IN ('ONE', 'TWO'); \
+             UPDATE env_references SET var_name = 'S'; \
+             DELETE FROM index_metadata WHERE key = 'script_facts';",
+        )
+        .unwrap();
+    assert_eq!(names(), ["S"]);
+    ledgerful(root, &["index", "--incremental"]);
+    assert_eq!(names(), all);
+}
+
 /// 0785: an older release read `.js` files without JSX, so a function around a
 /// tag could have no row. Such an index reads them once more.
 #[test]

@@ -592,16 +592,15 @@ mod tests {
             "VAR"
         ));
 
-        // `ApiUrl` and `AuthToken` are both stored as `A`.
-        let (url, token) = ("process.env.ApiUrl", "process.env.AuthToken");
-        let with = |used: &str| format!("// A helper\nexport const a = {used};\n");
-        assert!(!left_alone("a.ts", &with(url), &with(token), "A"));
+        // A list of names: the line of the name counts.
+        let list = |names: &str| format!("const {{\n{names}\n}} = process.env;\n");
         assert!(left_alone(
             "a.ts",
-            &with(url),
-            &format!("{}\nb", with(url)),
-            "A"
+            &list("VAR,"),
+            &list("VAR,\nNEW,"),
+            "VAR"
         ));
+        assert!(!left_alone("a.ts", &list("VAR,"), &list("VAR: b,"), "VAR"));
 
         // A match over two lines has the text of both.
         let or = |other: &str| format!("const a = process.env.VAR\n  || {other};\n");

@@ -746,32 +746,24 @@ impl EnvSchemaExtractor {
                 text = Cow::Owned(content);
             }
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
-                collect_env_captures(&TS_ENV_DOT, content, EnvReferenceKind::Read, &mut result);
-                collect_env_captures(
-                    &TS_ENV_INDEXED,
-                    content,
-                    EnvReferenceKind::Read,
-                    &mut result,
+                result.extend(
+                    script_env_vars(content)
+                        .into_iter()
+                        .map(|(name, kind, at)| {
+                            let reference = EnvReference {
+                                var_name: name.to_string(),
+                                reference_kind: match kind {
+                                    ScriptEnvUse::Read => EnvReferenceKind::Read,
+                                    ScriptEnvUse::ReadWithDefault => {
+                                        EnvReferenceKind::ReadWithDefault
+                                    }
+                                    ScriptEnvUse::Write => EnvReferenceKind::Write,
+                                },
+                                confidence: 1.0,
+                            };
+                            (reference, at)
+                        }),
                 );
-                collect_env_captures(
-                    &TS_IMPORT_META_ENV,
-                    content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &TS_ENV_DESTRUCTURING,
-                    content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &TS_ENV_DEFAULT,
-                    content,
-                    EnvReferenceKind::ReadWithDefault,
-                    &mut result,
-                );
-                collect_env_captures(&TS_SET_ENV, content, EnvReferenceKind::Write, &mut result);
             }
             "py" => {
                 collect_env_captures(&PY_ENV_GET, content, EnvReferenceKind::Read, &mut result);

@@ -78,7 +78,7 @@ checked for a function with a `cfg` on a parameter or with an attribute that is
 not known to leave the parameters alone. Neither filter applies when two
 declarations that share one index row, such as `cfg` twins, differ.
 
-`ledgerful index --incremental` reads all Rust, `.js`, `.jsx` and `.tsx` files once more on an index
+`ledgerful index --incremental` reads all Rust, `.js`, `.jsx`, `.ts` and `.tsx` files once more on an index
 that an older release wrote. `watch` alone does not, and keeps the candidates of the
 files that it has not read again.
 

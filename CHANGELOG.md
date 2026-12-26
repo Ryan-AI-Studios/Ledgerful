@@ -12,6 +12,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Environment variables of scripts are now read with their whole name, so `process.env.SystemRoot` is no longer reported as `S`. All names of `const { A, B } = process.env` are read; before, only a list of one name was. `process.env.A === "1"` no longer counts as a write, and `??` counts as a default like `||`
 - `ledgerful index` no longer stops with a panic at a long log call, error, route or Makefile command (more than 200 bytes) with a letter outside ASCII, such as `é`, `漢` or an emoji, where the text is shortened
 - `.mjs`, `.cjs`, `.mts` and `.cts` files are now indexed like `.js` and `.ts` files: functions, calls, imports, complexity, environment variables and tests
 - Files with JSX are now read as such everywhere. Before, a React component in a `.tsx`, `.jsx` or `.js` file often had no complexity, and entry points, imports, exports and search passages after a piece of JSX could be missing, in `.tsx` files also routes, data models, logging, error handling and telemetry
