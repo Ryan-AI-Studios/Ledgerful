@@ -497,7 +497,11 @@ mod tests {
             .collect();
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(unique.len(), all.len(), "a table is listed twice");
-        assert_eq!(all.len(), 59, "59 named tables (spec §2a)");
+        assert_eq!(
+            all.len(),
+            60,
+            "59 named tables (spec §2a) and file_uses (0798)"
+        );
     }
 
     #[test]
@@ -619,7 +623,7 @@ mod tests {
         assert_eq!(from_full_index, expected);
         assert_eq!(
             crate::index::orchestrator::lifecycle::CLEARED_BY_FULL_INDEX.len(),
-            15
+            16
         );
     }
 

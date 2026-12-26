@@ -852,7 +852,7 @@ mod tests {
             format!("\"{data}\""),
             format!("'{data}\\'{data}'"),
             format!("`{data}\n\"{data}`"),
-            format!("`{data}${{y + `{data}`}}`"),
+            format!("`{data}${{1 + `{data}`}}`"),
         ] {
             assert_eq!(count("a.js", &format!("{line}\nx = {string};\n")), 2);
             assert_eq!(count("a.js", &format!("x = {string};{long}")), 0);
