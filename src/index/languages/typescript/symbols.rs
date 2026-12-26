@@ -191,6 +191,16 @@ pub(crate) fn select_ts_language(path: Option<&Path>) -> tree_sitter::Language {
     }
 }
 
+/// The query for the grammar of [`select_ts_language`]: one text is compiled for
+/// each of the two grammars.
+pub(crate) fn select_ts_query(
+    path: &Path,
+    typescript: &'static query_cache::CachedQuery,
+    tsx: &'static query_cache::CachedQuery,
+) -> Result<&'static tree_sitter::Query> {
+    query_cache::get(if is_tsx(Some(path)) { tsx } else { typescript })
+}
+
 /// Whether the file needs the JSX-aware grammar: all but `.ts`, where `<T>x` is
 /// a type assertion. A `.js` file can hold JSX too (0785).
 fn is_tsx(path: Option<&Path>) -> bool {

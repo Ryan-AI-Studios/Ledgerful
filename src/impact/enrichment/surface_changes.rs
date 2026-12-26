@@ -81,11 +81,8 @@ fn compare(
         } else if basis.previous == PreviousContent::Absent {
             parses(new_path, &current)
         } else {
-            // The symbol comparison has parsed both versions, but it reads
-            // `.tsx` with another grammar than the route and model extractors do.
+            // The symbol comparison has parsed both versions.
             basis.comparison.removal_proven
-                && (!is_tsx(old_path) || parses(old_path, previous))
-                && (!is_tsx(new_path) || parses(new_path, &current))
         };
         if !readable {
             continue;
@@ -155,18 +152,9 @@ fn has_extractors(path: &Path) -> bool {
     )
 }
 
-fn is_tsx(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "tsx")
-}
-
 /// Whether the grammar of the extractors reads `text` without errors.
 fn parses(path: &Path, text: &str) -> bool {
-    let path = if is_tsx(path) {
-        path.with_extension("ts")
-    } else {
-        path.to_path_buf()
-    };
-    languages::syntax_facts(&path, text).is_some_and(|facts| !facts.has_errors)
+    languages::syntax_facts(path, text).is_some_and(|facts| !facts.has_errors)
 }
 
 fn is_handler_kind(_: &ChangedFile, sym: &Symbol) -> bool {

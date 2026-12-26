@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::index::entrypoint::{EntrypointKind, SymbolClassification};
+use crate::index::languages::typescript::{select_ts_language, select_ts_query};
 use crate::index::symbols::Symbol;
 
 /// Detect entry points in TypeScript/JavaScript source code.
@@ -37,8 +39,8 @@ pub fn detect_typescript_entrypoints(
     let is_entry_file = entry_file_names.contains(&file_name.as_str());
 
     // Parse route handlers and test blocks via tree-sitter
-    let handler_routes = parse_typescript_handlers(content);
-    let test_names = parse_typescript_tests(content);
+    let handler_routes = parse_typescript_handlers(Path::new(file_path), content);
+    let test_names = parse_typescript_tests(Path::new(file_path), content);
     let has_default_export = content.contains("export default");
 
     for symbol in symbols {
@@ -107,14 +109,14 @@ pub fn detect_typescript_entrypoints(
     results
 }
 
-pub fn parse_typescript_handlers(content: &str) -> HashMap<String, String> {
+pub fn parse_typescript_handlers(path: &Path, content: &str) -> HashMap<String, String> {
     use crate::index::query_cache;
     use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
     let mut handlers: HashMap<String, String> = HashMap::new();
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    if parser.set_language(&language.into()).is_err() {
+    let language = select_ts_language(Some(path));
+    if parser.set_language(&language).is_err() {
         return handlers;
     }
 
@@ -124,7 +126,11 @@ pub fn parse_typescript_handlers(content: &str) -> HashMap<String, String> {
     };
 
     // Look for call expressions like app.get("/path", handler) or router.post(...)
-    let query = match query_cache::get(&query_cache::TYPESCRIPT_HANDLERS) {
+    let query = match select_ts_query(
+        path,
+        &query_cache::TYPESCRIPT_HANDLERS,
+        &query_cache::TSX_HANDLERS,
+    ) {
         Ok(q) => q,
         Err(_) => return handlers,
     };
@@ -179,14 +185,14 @@ pub fn parse_typescript_handlers(content: &str) -> HashMap<String, String> {
     handlers
 }
 
-pub fn parse_typescript_tests(content: &str) -> Vec<String> {
+pub fn parse_typescript_tests(path: &Path, content: &str) -> Vec<String> {
     use crate::index::query_cache;
     use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
     let mut test_names = Vec::new();
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    if parser.set_language(&language.into()).is_err() {
+    let language = select_ts_language(Some(path));
+    if parser.set_language(&language).is_err() {
         return test_names;
     }
 
@@ -196,7 +202,11 @@ pub fn parse_typescript_tests(content: &str) -> Vec<String> {
     };
 
     // Find describe() and it() and test() calls
-    let query = match query_cache::get(&query_cache::TYPESCRIPT_TESTS) {
+    let query = match select_ts_query(
+        path,
+        &query_cache::TYPESCRIPT_TESTS,
+        &query_cache::TSX_TESTS,
+    ) {
         Ok(q) => q,
         Err(_) => return test_names,
     };

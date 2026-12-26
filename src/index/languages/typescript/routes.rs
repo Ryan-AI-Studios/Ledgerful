@@ -1,6 +1,7 @@
 use crate::index::routes::ExtractedRoute;
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
+use std::path::Path;
 use tree_sitter::Parser;
 
 use super::common::{extract_ts_member_name, extract_ts_object_name};
@@ -13,10 +14,14 @@ const EXPRESS_APP_NAMES: &[&str] = &["app", "router", "Router"];
 /// Common variable names for Fastify instances.
 const FASTIFY_APP_NAMES: &[&str] = &["fastify", "app"];
 
-pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<ExtractedRoute>> {
+pub fn extract_routes(
+    path: &Path,
+    content: &str,
+    _symbols: &[Symbol],
+) -> Result<Vec<ExtractedRoute>> {
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    parser.set_language(&language.into()).into_diagnostic()?;
+    let language = super::select_ts_language(Some(path));
+    parser.set_language(&language).into_diagnostic()?;
 
     let tree = parser
         .parse(content, None)
@@ -164,7 +169,7 @@ mod tests {
             app.get("/api/users", getUsers);
         "#;
 
-        let routes = extract_routes(content, &[]).unwrap();
+        let routes = extract_routes(Path::new("a.ts"), content, &[]).unwrap();
         let route = routes
             .iter()
             .find(|r| r.path_pattern == "/api/users" && r.framework == "express")
@@ -185,7 +190,7 @@ mod tests {
             router.post("/items", createItem);
         "#;
 
-        let routes = extract_routes(content, &[]).unwrap();
+        let routes = extract_routes(Path::new("a.ts"), content, &[]).unwrap();
         let route = routes
             .iter()
             .find(|r| r.path_pattern == "/items" && r.framework == "express")
@@ -204,7 +209,7 @@ mod tests {
             fastify.get("/health", healthCheck);
         "#;
 
-        let routes = extract_routes(content, &[]).unwrap();
+        let routes = extract_routes(Path::new("a.ts"), content, &[]).unwrap();
         let route = routes
             .iter()
             .find(|r| r.path_pattern == "/health" && r.framework == "fastify")

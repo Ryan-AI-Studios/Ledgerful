@@ -176,7 +176,7 @@ fn an_older_index_reads_scripts_with_jsx_again() {
             "DELETE FROM structural_edges; \
              UPDATE project_symbols SET symbol_name = 'gone', qualified_name = 'gone' \
              WHERE symbol_name = 'Page'; \
-             DELETE FROM index_metadata WHERE key = 'js_symbol_facts'; \
+             DELETE FROM index_metadata WHERE key = 'script_facts'; \
              UPDATE index_metadata SET value = '8' WHERE key = 'call_graph_built';",
         )
         .unwrap();

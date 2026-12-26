@@ -1,26 +1,32 @@
 use crate::index::data_models::{ExtractedModel, ModelKind};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
+use std::path::Path;
 use tree_sitter::Parser;
 
 /// Directories that conventionally indicate data model definitions in TypeScript projects.
 const TS_MODEL_DIRS: &[&str] = &["models/", "types/", "schemas/", "interfaces/"];
 
 pub fn extract_data_models(
+    path: &Path,
     content: &str,
-    file_path: &str,
     _symbols: &[Symbol],
 ) -> Result<Vec<ExtractedModel>> {
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    parser.set_language(&language.into()).into_diagnostic()?;
+    let language = super::select_ts_language(Some(path));
+    parser.set_language(&language).into_diagnostic()?;
 
     let tree = parser
         .parse(content, None)
         .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
 
     let mut models = Vec::new();
-    collect_ts_data_models(tree.root_node(), content, file_path, &mut models);
+    collect_ts_data_models(
+        tree.root_node(),
+        content,
+        &path.to_string_lossy(),
+        &mut models,
+    );
     Ok(models)
 }
 
@@ -137,7 +143,7 @@ mod tests {
             }
         "#;
 
-        let models = extract_data_models(content, "src/models/user.ts", &[]).unwrap();
+        let models = extract_data_models(Path::new("src/models/user.ts"), content, &[]).unwrap();
         let model = models
             .iter()
             .find(|m| m.model_name == "User")
@@ -160,7 +166,8 @@ mod tests {
             }
         "#;
 
-        let models = extract_data_models(content, "src/entities/user.entity.ts", &[]).unwrap();
+        let models =
+            extract_data_models(Path::new("src/entities/user.entity.ts"), content, &[]).unwrap();
         let model = models
             .iter()
             .find(|m| m.model_name == "User")
@@ -179,7 +186,7 @@ mod tests {
             }
         "#;
 
-        let models = extract_data_models(content, "src/db/user.model.ts", &[]).unwrap();
+        let models = extract_data_models(Path::new("src/db/user.model.ts"), content, &[]).unwrap();
         let model = models
             .iter()
             .find(|m| m.model_name == "User")
@@ -198,7 +205,7 @@ mod tests {
             }
         "#;
 
-        let models = extract_data_models(content, "src/config/options.ts", &[]).unwrap();
+        let models = extract_data_models(Path::new("src/config/options.ts"), content, &[]).unwrap();
         assert!(
             models.iter().all(|m| m.model_name != "ConfigOptions"),
             "interface in non-model dir should NOT be a data model"
