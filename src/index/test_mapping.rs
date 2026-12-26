@@ -1110,9 +1110,11 @@ end_of_record
             (
                 "scripts/a.test.mjs",
                 "import { join } from \"node:path\";\n",
-                "test_join",
+                "test_paths",
             ),
-            ("tests/b.rs", "use demo::join;\n", "test_join"),
+            ("tests/b.rs", "use demo::join;\n", "test_paths"),
+            ("scripts/c.test.mjs", "", "test_join"),
+            ("tests/d.rs", "", "test_join"),
         ] {
             let file = repo.path().join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1144,13 +1146,13 @@ end_of_record
             rows,
             [
                 "scripts/a.test.mjs lib/join.mjs IMPORT",
-                "scripts/a.test.mjs lib/join.mjs NAMING_CONVENTION",
                 "scripts/a.test.mjs native/join.c IMPORT",
-                "scripts/a.test.mjs native/join.c NAMING_CONVENTION",
+                "scripts/c.test.mjs lib/join.mjs NAMING_CONVENTION",
+                "scripts/c.test.mjs native/join.c NAMING_CONVENTION",
                 "tests/b.rs native/join.c IMPORT",
-                "tests/b.rs native/join.c NAMING_CONVENTION",
                 "tests/b.rs src/join.rs IMPORT",
-                "tests/b.rs src/join.rs NAMING_CONVENTION",
+                "tests/d.rs native/join.c NAMING_CONVENTION",
+                "tests/d.rs src/join.rs NAMING_CONVENTION",
             ]
         );
     }
