@@ -39,6 +39,8 @@ static SCRIPT_ENV_ASSIGNED: LazyLock<Regex> =
 /// The start of `const {`, `({` or `, {`: names to take out of a value.
 static SCRIPT_LIST_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:\b(?:const|let|var)|[(,])\s*\{").unwrap());
+/// What follows the last dot of a file such as `lib/process.env.js`.
+const FILE_ENDINGS: [&str; 9] = ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "json"];
 /// How far before `= process.env` its list of names may start.
 const MAX_LIST_BYTES: usize = 8_000;
 
@@ -52,13 +54,19 @@ pub fn script_env_vars(content: &str) -> Vec<(&str, ScriptEnvUse, Range<usize>)>
         };
         let rest = &content[whole.end()..];
         // `process.env.hasOwnProperty(..)` is no variable, nor is the file
-        // `./process.env.js`.
-        let path = content[..whole.start()].ends_with('/');
+        // `./process.env.js`. `a/process.env.B` is a division.
+        let before = &content[..whole.start()];
+        let path = ["./", "//"].iter().any(|end| before.ends_with(end))
+            || (before.ends_with('/') && FILE_ENDINGS.contains(&name.as_str()));
         if capture.get(1).is_some() && (path || rest.starts_with('(')) {
             continue;
         }
         found.push((name.as_str(), ScriptEnvUse::Read, whole.range()));
-        let next = rest.trim_start();
+        // The `!` of TypeScript, as in `process.env.A! || b`, but not `!=`.
+        let next = match rest.strip_prefix('!') {
+            Some(after) if !after.starts_with('=') => after.trim_start(),
+            _ => rest.trim_start(),
+        };
         let operator = whole.end() + (rest.len() - next.len());
         if next.starts_with("||") || next.starts_with("??") {
             let at = whole.start()..operator + 2;
@@ -75,7 +83,7 @@ pub fn script_env_vars(content: &str) -> Vec<(&str, ScriptEnvUse, Range<usize>)>
     }
     for assigned in SCRIPT_ENV_ASSIGNED.find_iter(content) {
         // `= process.env.NAME` takes a variable apart, not the environment.
-        let rest = &content[assigned.end()..];
+        let rest = content[assigned.end()..].trim_start();
         if ["?.", ".", "["].iter().any(|next| rest.starts_with(next)) {
             continue;
         }
@@ -116,9 +124,23 @@ fn destructured_names(text: &str) -> Option<Vec<(&str, bool, Range<usize>)>> {
     let assigns =
         |mark: &Mark| mark.byte == b'=' && text.as_bytes().get(mark.at + 1) != Some(&b'>');
     if let Some((first, kind)) = marks[close + 1..].split_first() {
-        let ends = |mark: &Mark| mark.depth == 0 && (mark.byte == b';' || assigns(mark));
-        if first.byte != b':' || kind.iter().any(ends) {
+        if first.byte != b':' {
             return None;
+        }
+        // The `<` that are open: a comma in `Record<string, string>` is of the
+        // type, any other starts the next parameter.
+        let mut generics = 0_usize;
+        for mark in kind.iter().filter(|mark| mark.depth == 0) {
+            match mark.byte {
+                b'<' => generics += 1,
+                b'>' if !text[..mark.at].ends_with('=') => {
+                    generics = generics.saturating_sub(1);
+                }
+                b',' if generics == 0 => return None,
+                b';' => return None,
+                _ if assigns(mark) => return None,
+                _ => {}
+            }
         }
     }
     let names = marks[1..close]
@@ -143,8 +165,25 @@ fn destructured_names(text: &str) -> Option<Vec<(&str, bool, Range<usize>)>> {
     Some(names.collect())
 }
 
-/// A byte of code: not in a comment, a string or a template. Of a string only its
-/// first quote is one.
+/// Where the regular expression that starts at `start` ends, on the same line.
+fn regex_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut in_class = false;
+    let mut at = start + 1;
+    loop {
+        match *bytes.get(at)? {
+            b'\n' => return None,
+            b'\\' => at += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'/' if !in_class => return Some(at + 1),
+            _ => {}
+        }
+        at += 1;
+    }
+}
+
+/// A byte of code: not in a comment, a string or a template. Of a string or a
+/// regular expression only its first byte is one.
 struct Mark {
     at: usize,
     byte: u8,
@@ -182,6 +221,21 @@ fn code_marks(text: &str) -> Option<Vec<Mark>> {
         }
         if byte == b'/' && next == Some(&b'*') {
             at += 2 + text[at + 2..].find("*/")? + 2;
+            continue;
+        }
+        let operand_next = marks.last().is_some_and(|mark: &Mark| {
+            matches!(
+                mark.byte,
+                b'(' | b'[' | b'{' | b',' | b';' | b'=' | b':' | b'?' | b'!' | b'&' | b'|'
+            )
+        });
+        if byte == b'/'
+            && operand_next
+            && let Some(end) = regex_end(bytes, at)
+        {
+            let depth = open.len();
+            marks.push(Mark { at, byte, depth });
+            at = end;
             continue;
         }
         if matches!(byte, b')' | b']' | b'}') {
@@ -269,6 +323,8 @@ mod tests {
             ("process.env.A || b", &["A:rd"]),
             ("process.env.A\n  ?? b", &["A:rd"]),
             ("process.env['A'] ?? b", &["A:rd"]),
+            ("process.env.A! || b", &["A:rd"]),
+            ("process.env.A!== b", &["A:r"]),
             ("process.env.A ??= b", &["A:rdw"]),
             ("process.env.A &&= b", &["A:rw"]),
             ("process.env.A && b", &["A:r"]),
@@ -279,7 +335,9 @@ mod tests {
             ("process.environment.A", &[]),
             ("myprocess.env.A", &[]),
             ("import c from './process.env.js'", &[]),
+            ("import c from 'lib/process.env.js'", &[]),
             ("process?.env.A", &["A:r"]),
+            ("a=t/process.env.SCALE", &["SCALE:r"]),
             ("process.env.GR\u{d6}SSE", &["GR\u{d6}SSE:r"]),
         ] {
             assert_eq!(uses(text), expected, "{text}");
@@ -352,6 +410,28 @@ mod tests {
                 "function f({ A, B }: Env = process.env) {}",
                 &["A:r", "B:r"],
             ),
+            // Another parameter before the environment names nothing.
+            (
+                "function f({ a, b }: Options, env: NodeJS.ProcessEnv = process.env) {}",
+                &[],
+            ),
+            ("function f(a: A, { b }: Flags, env = process.env) {}", &[]),
+            ("function f({ a }: M<A, B>, env = process.env) {}", &[]),
+            ("function f({ a }, env = process.env) {}", &[]),
+            (
+                "const { A }: Record<string, () => Map<B, C>> = process.env",
+                &["A:r"],
+            ),
+            // A quote or a bracket in a regular expression opens nothing.
+            (
+                "const { Q = s.replace(/'/g, \"\"), B } = process.env",
+                &["Q:rd", "B:r"],
+            ),
+            (
+                "const { R = /[{/]\\/}/, B } = process.env",
+                &["R:rd", "B:r"],
+            ),
+            ("const { N = a / 2 / b, B } = process.env", &["N:rd", "B:r"]),
             ("const x = 1, { A } = process.env", &["A:r"]),
             ("const { A, B } = process?.env", &["A:r", "B:r"]),
             // A letter outside ASCII belongs to the name.
@@ -363,6 +443,7 @@ mod tests {
             ("const { A } = process.env.B", &["B:r"]),
             ("const { A } = process.env[name]", &[]),
             ("const { A } = process.env?.B", &["B:r"]),
+            ("const { length } = process.env\n  .B", &[]),
             ("if (a) { b } else { c = process.env }", &[]),
         ] {
             assert_eq!(uses(text), expected, "{text}");
