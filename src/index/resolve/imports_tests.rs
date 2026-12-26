@@ -394,6 +394,62 @@ fn a_script_import_that_is_not_relative_is_followed_by_its_end() {
     }
 }
 
+/// Two apps: one has the module as a file, the other as a folder.
+#[test]
+fn the_nearest_one_is_meant_whether_file_or_folder() {
+    let own = "import { load } from '@/lib/api';";
+    let project: &[File] = &[
+        ("apps/web/src/lib/api/index.ts", "", &["load"]),
+        ("apps/admin/src/lib/api.ts", "", &["load"]),
+        ("apps/both/src/lib/api.ts", "", &["load"]),
+        ("apps/both/src/lib/api/more.ts", "", &["load"]),
+        ("apps/web/src/page.ts", own, &[]),
+        ("apps/admin/src/page.ts", own, &[]),
+        ("apps/both/src/page.ts", own, &[]),
+        ("apps/other/src/page.ts", own, &[]),
+    ];
+    for (caller, expected) in [
+        ("apps/web/src/page.ts", "apps/web/src/lib/api/index.ts:load"),
+        ("apps/admin/src/page.ts", "apps/admin/src/lib/api.ts:load"),
+        ("apps/both/src/page.ts", "apps/both/src/lib/api.ts:load"),
+        ("apps/other/src/page.ts", "AMBIGUOUS"),
+    ] {
+        assert_eq!(call(project, caller, "load"), expected, "{caller}");
+        assert_eq!(tag(project, caller, "load"), expected, "{caller}");
+    }
+}
+
+/// Each call of a script as the builder of the graph links it.
+#[test]
+fn a_call_of_an_expression_goes_to_a_method_or_the_module_loaded_there() {
+    let project = |text: &'static str| -> Vec<File> {
+        vec![
+            ("src/fmt.js", "", &["form", "count", "Page.count"]),
+            ("src/other.js", "", &["form", "join"]),
+            ("src/page.js", text, &[]),
+        ]
+    };
+    for (text, expected) in [
+        ("require('./fmt').form(1);", "src/fmt.js:form"),
+        ("(await import('./fmt.js')).form(1);", "src/fmt.js:form"),
+        ("(await import(\"./other\"))?.form(1);", "src/other.js:form"),
+        ("require('./fmt').join();", "UNRESOLVED"),
+        ("require('node:path').join('a');", "UNRESOLVED"),
+        ("require(name).join();", "UNRESOLVED"),
+        ("page.locator('a').count();", "src/fmt.js:Page.count"),
+        ("page.locator('a').form();", "UNRESOLVED"),
+    ] {
+        let path = Path::new("src/page.js");
+        let calls = crate::index::languages::extract_calls(path, text, &[]).unwrap();
+        // The outermost call comes first.
+        let edge = &calls[0];
+        let found = answer(&project(text), "src/page.js", &edge.callee_name, |input| {
+            crate::index::call_graph::resolve_edge(edge, input)
+        });
+        assert_eq!(found, expected, "{text}");
+    }
+}
+
 #[test]
 fn a_python_from_import_names_the_module() {
     let project: &[File] = &[

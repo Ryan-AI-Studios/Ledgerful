@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 mod imports;
 pub use imports::{FileBindings, ImportIndex, Imports};
-pub(crate) use imports::{PathTarget, resolve_tag};
+pub(crate) use imports::{PathTarget, resolve_loaded, resolve_tag};
 mod reach;
 pub(crate) use reach::{
     META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
