@@ -251,11 +251,12 @@ In scripts also (0788):
 
 - An import from an alias (`@/ui/Row`, `@ui/Row`, `ui/Row`) goes to the function in the
   file whose path has that end, else in the folder with that end. `tsconfig.json` is not
-  read. When several match an alias that starts with `@/`, `~/` or `#/`, the alias stands
-  for the `src` folder of the calling file or the folder that `src` is in. For a file
-  outside `src` it stands for the only folder above the file that fits, else for the one
-  that shares the most folders with it. Within that folder a file goes before a folder.
-  When two folders are possible the call is `AMBIGUOUS`. A package with a path, such as `firebase/auth`,
+  read. When several match an alias that starts with `@/`, `~/` or `#/`, only the calling
+  file's own project counts: the folder that its `src` is in, or the nearest one with a
+  `package.json`, `tsconfig.json` or `jsconfig.json`. The alias stands for the `src` of
+  that project, else for the project's folder, else for the only other folder in it that
+  fits. When two folders are possible, or only other projects have a match, the call is
+  `AMBIGUOUS`. A file goes before a folder of the same name beside it. A package with a path, such as `firebase/auth`,
   reads like an alias: it is followed when a file of the project ends so.
 - A default import goes to the function of the same name in that file.
 - A call of a function imported from a module of Node (`node:path` or `path`) is
