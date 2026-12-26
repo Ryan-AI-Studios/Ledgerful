@@ -138,7 +138,7 @@ mod tests {
             // The methods of a type of the same name.
             (
                 "impl S {\nfn new() {}\n}\n#[cfg(test)]\nmod tests {\nimpl S {\nfn new() {}\n}\n}",
-                vec!["S.new @ 2"],
+                vec!["S @ 1", "S.new @ 2", "tests::S @ 6"],
             ),
             // Without a namesake outside the tests, every name stays.
             (
