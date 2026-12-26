@@ -309,7 +309,7 @@ fn a_report_names_the_test_beside_the_function_of_its_name__slow() {
         format!(
             "pub fn render() -> u8 {{ {price} }}\n\
              #[cfg(test)]\nmod tests {{\n    \
-             #[test]\n    fn render() {{ assert_eq!(super::render(), 1); }}\n}}\n"
+             #[test]\n    fn render() {{ let one = crate::user::render(); assert_eq!(one, 1); }}\n}}\n"
         )
     };
     write(
