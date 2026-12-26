@@ -13,7 +13,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Environment variables of scripts are now read with their whole name, so `process.env.SystemRoot` is no longer reported as `S`. All names of `const { A, B } = process.env` are read; before, only a list of one name was. `process.env.A === "1"` no longer counts as a write, and `??` counts as a default like `||`
-- `ledgerful index` no longer stops with a panic at a long log call, error, route or Makefile command (more than 200 bytes) with a letter outside ASCII, such as `é`, `漢` or an emoji, where the text is shortened
+- `ledgerful index` no longer stops with a panic in a file with a `fetch`, `axios`, `requests` or similar call behind a letter whose small form has another length, such as `İ`
+- Indexing documents no longer runs without end when a short paragraph with a letter outside ASCII stands before one that is longer than a chunk. Some short paragraphs in other letters gave dozens of almost equal chunks there
+- `ledgerful index` no longer stops with a panic at a long log call, metric, error, route or Makefile command (more than 200 bytes) with a letter outside ASCII, such as `é`, `漢` or an emoji, where the text is shortened
 - `.mjs`, `.cjs`, `.mts` and `.cts` files are now indexed like `.js` and `.ts` files: functions, calls, imports, complexity, environment variables and tests. `hotspots` leaves out `*.test.*` and `*.spec.*` files of every script extension
 - A test is no longer linked to a function of another language (C and C++ aside) that only shares a name. Before, a script test that imports `join` from `node:path` counted as a test of every Rust function `join`, so `verify --scope fast` could select tests by the name of a script
 - A script import such as `./x` or `./x.js` now means one file when several, such as `x.ts` and `x.js`, exist beside each other; before, their calls could stay without a target
