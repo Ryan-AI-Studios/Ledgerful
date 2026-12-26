@@ -443,10 +443,9 @@ impl<'a> CurrentSources<'a> {
         let Some(Some((change, text))) = self.read.get(&call.file) else {
             return true;
         };
-        let is_function = |s: &Symbol| matches!(s.kind, SymbolKind::Function | SymbolKind::Method);
-        let is_caller = |s: &Symbol| {
-            is_function(s) && s.qualified_name.as_ref().unwrap_or(&s.name) == &call.caller_qualified
-        };
+        // Of any kind: SCIP gives a call outside every function to its class.
+        let is_caller =
+            |s: &Symbol| s.qualified_name.as_ref().unwrap_or(&s.name) == &call.caller_qualified;
         // Without the caller itself, for example after its type got another
         // name, any function of its name.
         let present = change.symbols.iter().flatten().any(is_caller);
@@ -454,7 +453,12 @@ impl<'a> CurrentSources<'a> {
             .symbols
             .iter()
             .flatten()
-            .filter(|s| is_caller(s) || (!present && is_function(s) && s.name == call.caller_name))
+            .filter(|s| {
+                is_caller(s)
+                    || (!present
+                        && s.name == call.caller_name
+                        && matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+            })
             .any(|s| {
                 let span = s.byte_start.zip(s.byte_end).and_then(|(start, end)| {
                     text.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)

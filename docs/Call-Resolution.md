@@ -183,7 +183,9 @@ name of the enclosing function and the byte where the call starts. `lookup_calle
 takes, in this order: the innermost function of that name around the byte; the innermost
 function around it, for a nested function without a row of its own; the row with the
 qualified name and kind that the function has in the file, for functions that share one
-row; the last function of the name. A call outside every indexed function gets no edge.
+row; the last function of the name. When the file has no function of a bare name (a
+handler, a function literal, a lambda), it is the innermost function around the byte,
+else the last symbol of the name. A call outside every indexed function gets no edge.
 Java constructors and methods are matched by qualified name.
 
 In `.tsx`, `.jsx` and `.js` files `<Row />` is a call of `Row` and `<ui.Box>` one of
