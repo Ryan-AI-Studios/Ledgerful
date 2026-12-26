@@ -16,7 +16,8 @@ use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::TransactionBehavior;
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -119,6 +120,7 @@ impl CallContext {
 
         let written = OnceCell::new();
         let nesting = OnceCell::new();
+        let callers = CallerIndex::new(&lookup_rows);
 
         // Collect edges with their public-ness for sorting/capping
         let mut file_edges: Vec<EdgeRow> = Vec::new();
@@ -126,10 +128,9 @@ impl CallContext {
         let mut uses = FileUseCollector::new(file_id, file_path, content);
 
         for call_edge in &calls {
-            let caller =
-                lookup_caller_id(&call_edge.caller_name, call_edge.at, &lookup_rows, || {
-                    written.get_or_init(|| written_symbols(path, content))
-                });
+            let caller = lookup_caller_id(&call_edge.caller_name, call_edge.at, &callers, || {
+                written.get_or_init(|| written_symbols(path, content))
+            });
             if caller.is_none() && !uses.takes(call_edge) {
                 continue;
             }
@@ -140,7 +141,7 @@ impl CallContext {
                 .get(&file_id)
                 .unwrap_or(&empty_bindings);
             let caller_module = self.module_path_by_file.get(&file_id);
-            let around = around_call(&lookup_rows, call_edge.at, &nesting, || {
+            let around = around_call(&callers, call_edge.at, &nesting, || {
                 written.get_or_init(|| written_symbols(path, content))
             });
             let input = ResolveInput {
@@ -276,15 +277,136 @@ impl CallerLookupRow {
     }
 }
 
-/// The smallest of `rows` around the byte `at`; of equal ones the last.
-fn innermost<'r>(
+/// The smallest of some rows around each byte, read once for many questions.
+struct Spans<'r> {
+    /// Where the answer changes, in order, with the row from there on.
+    steps: Vec<(i64, Option<&'r CallerLookupRow>)>,
+}
+
+impl<'r> Spans<'r> {
+    /// Of rows of one size the highest id wins, and of one id the first.
+    fn new(rows: &[&'r CallerLookupRow]) -> Self {
+        let mut changes = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if let Some((start, end)) = row.span
+                && start < end
+            {
+                changes.push((start, true, i));
+                changes.push((end, false, i));
+            }
+        }
+        changes.sort_unstable_by_key(|&(at, ..)| at);
+        let mut open = BTreeSet::new();
+        let mut steps = Vec::new();
+        let mut changes = changes.into_iter().peekable();
+        while let Some(&(at, ..)) = changes.peek() {
+            while let Some((_, opens, i)) = changes.next_if(|change| change.0 == at) {
+                let (start, end) = rows[i].span.unwrap_or_default();
+                let key = (end - start, Reverse(rows[i].id), i);
+                if opens {
+                    open.insert(key);
+                } else {
+                    open.remove(&key);
+                }
+            }
+            steps.push((at, open.first().map(|&(_, _, i)| rows[i])));
+        }
+        Self { steps }
+    }
+
+    fn around(&self, at: i64) -> Option<&'r CallerLookupRow> {
+        let after = self.steps.partition_point(|step| step.0 <= at);
+        self.steps[..after].last().and_then(|step| step.1)
+    }
+}
+
+/// The rows of each name, in their order.
+fn by_key<'r>(
     rows: impl Iterator<Item = &'r CallerLookupRow>,
-    at: i64,
-) -> Option<&'r CallerLookupRow> {
-    rows.filter_map(|row| row.span.map(|(start, end)| (row, start, end)))
-        .filter(|&(_, start, end)| start <= at && at < end)
-        .min_by_key(|&(row, start, end)| (end - start, std::cmp::Reverse(row.id)))
-        .map(|(row, ..)| row)
+    key: impl Fn(&'r CallerLookupRow) -> &'r str,
+) -> HashMap<&'r str, Vec<&'r CallerLookupRow>> {
+    let mut groups: HashMap<&'r str, Vec<&'r CallerLookupRow>> = HashMap::new();
+    for row in rows {
+        groups.entry(key(row)).or_default().push(row);
+    }
+    groups
+}
+
+/// The functions of one name in a file.
+struct Namesakes<'r> {
+    /// The id of the last.
+    last: i64,
+    count: usize,
+    spans: Spans<'r>,
+}
+
+fn namesakes<'r>(
+    groups: HashMap<&'r str, Vec<&'r CallerLookupRow>>,
+) -> HashMap<&'r str, Namesakes<'r>> {
+    groups
+        .into_iter()
+        .filter_map(|(name, rows)| {
+            let found = Namesakes {
+                last: rows.last()?.id,
+                count: rows.len(),
+                spans: Spans::new(&rows),
+            };
+            Some((name, found))
+        })
+        .collect()
+}
+
+/// The rows of one file by what is asked of them for each call, so that a long
+/// file is not read again for each.
+pub(crate) struct CallerIndex<'r, 'w> {
+    /// Functions by `symbol_name`.
+    by_name: HashMap<&'r str, Namesakes<'r>>,
+    /// Functions by `qualified_name`.
+    by_qualified: HashMap<&'r str, Namesakes<'r>>,
+    functions: Spans<'r>,
+    /// The id of the last row of each `symbol_name`, of any kind.
+    last_of_name: HashMap<&'r str, i64>,
+    /// The id of the last function of a name, qualified name and kind.
+    last_alike: HashMap<(&'r str, &'r str, &'r str), i64>,
+    /// Whether a qualified name has `::`.
+    namespaced: bool,
+    /// All symbols of the file by name, read when first asked.
+    written: OnceCell<HashMap<&'w str, Spans<'w>>>,
+}
+
+impl<'r> CallerIndex<'r, '_> {
+    pub(crate) fn new(rows: &'r [CallerLookupRow]) -> Self {
+        let functions: Vec<&CallerLookupRow> = rows
+            .iter()
+            .filter(|row| is_callable_kind(&row.symbol_kind))
+            .collect();
+        Self {
+            by_name: namesakes(by_key(functions.iter().copied(), |row| {
+                row.symbol_name.as_str()
+            })),
+            by_qualified: namesakes(by_key(functions.iter().copied(), |row| {
+                row.qualified_name.as_str()
+            })),
+            last_of_name: rows
+                .iter()
+                .map(|row| (row.symbol_name.as_str(), row.id))
+                .collect(),
+            last_alike: functions
+                .iter()
+                .map(|row| {
+                    let key = (
+                        row.symbol_name.as_str(),
+                        row.qualified_name.as_str(),
+                        row.symbol_kind.as_str(),
+                    );
+                    (key, row.id)
+                })
+                .collect(),
+            namespaced: rows.iter().any(|row| row.qualified_name.contains("::")),
+            functions: Spans::new(&functions),
+            written: OnceCell::new(),
+        }
+    }
 }
 
 /// What is around the byte `at`. Empty when no function of the file has the
@@ -293,7 +415,7 @@ fn innermost<'r>(
 /// `written` gives all symbols of the file: two modules `tests` share a row.
 /// `nesting` keeps what is read from them for the other calls of the file.
 pub(crate) fn around_call<'w>(
-    rows: &[CallerLookupRow],
+    callers: &CallerIndex<'_, '_>,
     at: Option<usize>,
     nesting: &OnceCell<Nesting<'w>>,
     written: impl FnOnce() -> &'w [CallerLookupRow],
@@ -301,7 +423,7 @@ pub(crate) fn around_call<'w>(
     let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
         return Around::default();
     };
-    if !rows.iter().any(|row| row.qualified_name.contains("::")) {
+    if !callers.namespaced {
         return Around::default();
     }
     nesting
@@ -362,63 +484,59 @@ pub(crate) fn keeps_row(
 pub(crate) fn lookup_caller_id<'w>(
     caller_name: &str,
     at: Option<usize>,
-    rows: &[CallerLookupRow],
+    callers: &CallerIndex<'_, 'w>,
     written: impl FnOnce() -> &'w [CallerLookupRow],
 ) -> Option<i64> {
     let dotted = caller_name.contains('.');
-    let is_named = |row: &&CallerLookupRow| {
-        if dotted {
-            row.qualified_name == caller_name
-        } else {
-            row.symbol_name == caller_name
-        }
+    let named = if dotted {
+        callers.by_qualified.get(caller_name)
+    } else {
+        callers.by_name.get(caller_name)
     };
-    let named: Vec<&CallerLookupRow> = rows
-        .iter()
-        .filter(|row| is_callable_kind(&row.symbol_kind))
-        .filter(is_named)
-        .collect();
     let at = at.and_then(|at| i64::try_from(at).ok());
-    let around = |at| {
-        innermost(
-            rows.iter().filter(|row| is_callable_kind(&row.symbol_kind)),
-            at,
-        )
-    };
-    if named.is_empty() && !dotted {
+    let around = |at| callers.functions.around(at).map(|row| row.id);
+    let Some(named) = named else {
+        if dotted {
+            return None;
+        }
         return at
             .and_then(around)
-            .or_else(|| rows.iter().rfind(is_named))
-            .map(|row| row.id);
-    }
-    let last = named.last()?.id;
+            .or_else(|| callers.last_of_name.get(caller_name).copied());
+    };
+    let last = named.last;
     let Some(at) = at else {
         return Some(last);
     };
-    if let Some(row) = innermost(named.iter().copied(), at) {
+    if let Some(row) = named.spans.around(at) {
         return Some(row.id);
     }
     if dotted {
         return Some(last);
     }
-    if let Some(row) = around(at) {
-        return Some(row.id);
+    if let Some(id) = around(at) {
+        return Some(id);
     }
-    if named.len() == 1 {
+    if named.count == 1 {
         return Some(last);
     }
-    let own = innermost(
-        written()
-            .iter()
-            .filter(|symbol| symbol.symbol_name == caller_name),
-        at,
-    );
-    let shared = own.and_then(|own| {
-        named.iter().rev().find(|row| {
-            row.qualified_name == own.qualified_name && row.symbol_kind == own.symbol_kind
+    let own = callers
+        .written
+        .get_or_init(|| {
+            by_key(written().iter(), |symbol| symbol.symbol_name.as_str())
+                .into_iter()
+                .map(|(name, symbols)| (name, Spans::new(&symbols)))
+                .collect()
         })
+        .get(caller_name)
+        .and_then(|symbols| symbols.around(at));
+    let shared = own.and_then(|own| {
+        callers.last_alike.get(&(
+            caller_name,
+            own.qualified_name.as_str(),
+            own.symbol_kind.as_str(),
+        ))
     });
-    Some(shared.map_or(last, |row| row.id))
+    Some(shared.copied().unwrap_or(last))
 }
 
 pub struct CallGraphBuilder<'a> {
@@ -823,7 +941,46 @@ mod tests {
     }
 
     fn by_name(name: &str, rows: &[CallerLookupRow]) -> Option<i64> {
-        lookup_caller_id(name, None, rows, || &[])
+        lookup_caller_id(name, None, &CallerIndex::new(rows), || &[])
+    }
+
+    #[test]
+    fn spans_give_the_smallest_row_around_a_byte() {
+        // Nested, crossing, equal, empty and missing spans, and one id twice.
+        let spans = [
+            (1, Some((0, 20))),
+            (2, Some((2, 8))),
+            (3, Some((2, 8))),
+            (4, Some((5, 12))),
+            (5, Some((12, 12))),
+            (6, None),
+            (0, Some((14, 18))),
+            (0, Some((14, 18))),
+            (7, Some((18, 25))),
+        ];
+        let rows: Vec<CallerLookupRow> = spans
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, span))| CallerLookupRow {
+                span,
+                ..row(id, &i.to_string(), "", "Function")
+            })
+            .collect();
+        let all: Vec<&CallerLookupRow> = rows.iter().collect();
+        let found = Spans::new(&all);
+        for at in -1..27 {
+            let expected = rows
+                .iter()
+                .filter_map(|row| row.span.map(|(start, end)| (row, start, end)))
+                .filter(|&(_, start, end)| start <= at && at < end)
+                .min_by_key(|&(row, start, end)| (end - start, Reverse(row.id)))
+                .map(|(row, ..)| &row.symbol_name);
+            assert_eq!(
+                found.around(at).map(|row| &row.symbol_name),
+                expected,
+                "{at}"
+            );
+        }
     }
 
     #[test]

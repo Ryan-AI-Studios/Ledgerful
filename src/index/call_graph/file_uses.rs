@@ -80,13 +80,12 @@ impl<'c> FileUseCollector<'c> {
         let Some(callee_symbol_id) = resolved.callee_symbol_id else {
             return;
         };
-        if self.seen.contains(&callee_symbol_id)
+        if !self.seen.insert(callee_symbol_id)
             || (resolved.callee_file_id == Some(self.file_id)
                 && self.is_inside_function(callee_symbol_id, symbols))
         {
             return;
         }
-        self.seen.insert(callee_symbol_id);
         self.rows.push(FileUse {
             file_id: self.file_id,
             callee_symbol_id,
