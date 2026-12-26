@@ -391,8 +391,8 @@ fn seed_dead_code_fixture(symbol_count: usize) {
     }
 
     conn.execute(
-        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', '9')",
-        [],
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('call_graph_built', ?1)",
+        [ledgerful::index::call_graph::RESOLVE_RULES],
     )
     .unwrap();
 
