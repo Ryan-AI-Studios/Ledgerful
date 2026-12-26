@@ -342,9 +342,9 @@ fn internal() {}
 
     // Insert three symbols: main, helper, internal
     for (qualified, name) in [
-        ("crate::main", "main"),
-        ("crate::helper", "helper"),
-        ("crate::internal", "internal"),
+        ("main", "main"),
+        ("helper", "helper"),
+        ("internal", "internal"),
     ] {
         conn.execute(
                 "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, is_public, confidence, last_indexed_at)

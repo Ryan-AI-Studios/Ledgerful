@@ -149,7 +149,7 @@ fn a_function_and_its_test_with_one_name_are_two() {
                 pub fn page() -> u8 { render() }\n\
                 #[cfg(test)]\nmod tests {\n    use super::*;\n    \
                 fn price() -> u8 { 2 }\n    \
-                #[test]\n    fn render() { assert_eq!(super::render(), price()); }\n}\n";
+                #[test]\n    fn render() { let one = crate::user::render(); price(); }\n}\n";
     write(
         root,
         "Cargo.toml",
