@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 mod python;
 mod rust;
-mod typescript;
+pub(crate) mod typescript;
 
 pub use python::detect_python_entrypoints;
 pub use rust::detect_rust_entrypoints;
