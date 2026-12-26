@@ -419,6 +419,42 @@ fn the_nearest_one_is_meant_whether_file_or_folder() {
     }
 }
 
+/// A folder deeper in the program can have the same path as the alias.
+#[test]
+fn an_alias_stands_for_the_source_folder_and_not_for_a_feature() {
+    let project: &[File] = &[
+        ("src/utils/index.ts", "", &["price"]),
+        ("src/cart/utils/index.ts", "", &["price"]),
+        ("src/ui/Row.tsx", "", &["Row"]),
+        ("src/cart/ui/Row.tsx", "", &["Row"]),
+        ("web/ui/Tab.tsx", "", &["Tab"]),
+        ("web/app/ui/Tab.tsx", "", &["Tab"]),
+        ("web/app/only.ts", "", &["only"]),
+        (
+            "src/cart/page.tsx",
+            "import { price } from '@/utils';\nimport { Row } from '@/ui/Row';",
+            &[],
+        ),
+        (
+            "web/app/page.tsx",
+            "import { Tab } from '@/ui/Tab';\nimport { only } from '@/only';",
+            &[],
+        ),
+        ("test/page.test.ts", "import { price } from '@/utils';", &[]),
+    ];
+    for (caller, name, expected) in [
+        ("src/cart/page.tsx", "price", "src/utils/index.ts:price"),
+        ("src/cart/page.tsx", "Row", "src/ui/Row.tsx:Row"),
+        // Without `src` either folder can be meant.
+        ("web/app/page.tsx", "Tab", "AMBIGUOUS"),
+        ("web/app/page.tsx", "only", "web/app/only.ts:only"),
+        ("test/page.test.ts", "price", "AMBIGUOUS"),
+    ] {
+        assert_eq!(call(project, caller, name), expected, "{caller} {name}");
+        assert_eq!(tag(project, caller, name), expected, "{caller} {name}");
+    }
+}
+
 /// Each call of a script as the builder of the graph links it.
 #[test]
 fn a_call_of_an_expression_goes_to_a_method_or_the_module_loaded_there() {
@@ -426,6 +462,8 @@ fn a_call_of_an_expression_goes_to_a_method_or_the_module_loaded_there() {
         vec![
             ("src/fmt.js", "", &["form", "count", "Page.count"]),
             ("src/other.js", "", &["form", "join"]),
+            ("src/log.js", "", &["Logger.info"]),
+            ("src/more.js", "", &["Other.info"]),
             ("src/page.js", text, &[]),
         ]
     };
@@ -434,6 +472,8 @@ fn a_call_of_an_expression_goes_to_a_method_or_the_module_loaded_there() {
         ("(await import('./fmt.js')).form(1);", "src/fmt.js:form"),
         ("(await import(\"./other\"))?.form(1);", "src/other.js:form"),
         ("require('./fmt').join();", "UNRESOLVED"),
+        ("require('./log').info('a');", "src/log.js:Logger.info"),
+        ("require('./fmt').info('a');", "UNRESOLVED"),
         ("require('node:path').join('a');", "UNRESOLVED"),
         ("require(name).join();", "UNRESOLVED"),
         ("page.locator('a').count();", "src/fmt.js:Page.count"),
