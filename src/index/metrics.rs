@@ -167,7 +167,7 @@ impl NativeComplexityScorer {
             }
 
             for child in current.children(&mut cursor) {
-                if skip_nested_complexity_child(node, child, language) {
+                if skip_nested_complexity_child(current, child, language) {
                     continue;
                 }
                 stack.push(child);
