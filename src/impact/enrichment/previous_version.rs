@@ -4,7 +4,7 @@
 use crate::git::blob::read_blob_at;
 use crate::impact::packet::{
     AnalysisStatus, ChangedFile, FileBasis, ImpactPacket, PreviousContent, SymbolChange,
-    SymbolComparison, primary_changes, symbol_id, symbol_match_key,
+    SymbolComparison, counterpart_key, primary_changes, symbol_id,
 };
 use crate::index::languages;
 use crate::index::languages::rust::reexports::Reexport;
@@ -133,7 +133,7 @@ fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>)
             let known = comparison.and_then(|c| c.symbol_changes.get(&symbol_id(sym)));
             // Without a comparison it may be new here.
             if change.status == "Added" || matches!(known, None | Some(SymbolChange::Added)) {
-                gained.insert((language(&change.path), symbol_match_key(sym)));
+                gained.insert((language(&change.path), counterpart_key(sym)));
             }
         }
     }
@@ -142,7 +142,13 @@ fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>)
             continue;
         };
         let family = language(&change.path);
-        let moved = |sym: &Symbol| gained.contains(&(family, symbol_match_key(sym)));
+        // The test of a function is not where it went. One that leaves the tests
+        // of a file can go to a file that is a test module as a whole.
+        let moved = |sym: &Symbol| {
+            let (key, test) = counterpart_key(sym);
+            gained.contains(&(family, (key.clone(), false)))
+                || (test && gained.contains(&(family, (key, true))))
+        };
         let (there, gone): (Vec<Symbol>, Vec<Symbol>) =
             std::mem::take(&mut basis.comparison.removed_callables)
                 .into_iter()
@@ -605,16 +611,26 @@ const FITS: [Fit; 4] = [Fit::Equal, Fit::SameText, Fit::SameVisibility, Fit::Any
 
 /// The index in `old` of the counterpart of `new`, and whether another one is as
 /// near. Then not even an equal text is proof, as the other one can have got it.
+///
+/// With `crossing`, one of the two exists only in tests, as when a helper got a
+/// `#[cfg(test)]` or was moved into the test module. What others could use is
+/// gone if it is only in another module now: there it is just a test of its name.
 fn counterpart(
     old: &[Candidate],
     new: &Candidate,
+    crossing: bool,
     place: Place,
     fit: Fit,
 ) -> Option<(usize, bool)> {
-    let near = |o: &&Candidate| match place {
-        Place::Same => o.around.heads == new.around.heads && o.conditions() == new.conditions(),
-        Place::Module => o.around.modules == new.around.modules,
-        Place::File => true,
+    let near = |o: &&Candidate| {
+        (o.sym.is_in_tests() != new.sym.is_in_tests()) == crossing
+            && match place {
+                Place::Same => {
+                    o.around.heads == new.around.heads && o.conditions() == new.conditions()
+                }
+                Place::Module => o.around.modules == new.around.modules,
+                Place::File => !crossing || !(is_surface(o.sym) || is_surface(new.sym)),
+            }
     };
     let find = |fits: &dyn Fn(&Candidate) -> bool| old.iter().position(|o| near(&o) && fits(o));
     let at = match fit {
@@ -642,7 +658,7 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
     let mut unused: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
     for (index, sym) in old.symbols.iter().enumerate() {
         unused
-            .entry(symbol_match_key(sym))
+            .entry(counterpart_key(sym).0)
             .or_default()
             .push(Candidate {
                 print: old.fingerprint(index),
@@ -656,11 +672,13 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         .map(|(key, _)| key.clone())
         .collect();
 
+    let known: HashSet<(String, bool)> = old.symbols.iter().map(counterpart_key).collect();
+
     let mut result = SymbolComparison::default();
     let mut added = Vec::new();
     let mut open = Vec::new();
     for (index, sym) in new.symbols.iter().enumerate() {
-        let key = symbol_match_key(sym);
+        let key = counterpart_key(sym).0;
         if unused.contains_key(&key) {
             let mine = Candidate {
                 print: new.fingerprint(index),
@@ -675,15 +693,17 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
 
     let mut edited = Vec::new();
     // Exported ones whose counterpart could be that of another item too.
-    let mut doubtful: BTreeMap<String, Vec<&Symbol>> = BTreeMap::new();
-    let passes = PLACES
-        .iter()
-        .flat_map(|p| FITS.iter().map(move |f| (*p, *f)));
-    for (place, fit) in passes {
+    let mut doubtful: BTreeMap<(String, bool), Vec<&Symbol>> = BTreeMap::new();
+    let passes = [false, true].into_iter().flat_map(|crossing| {
+        PLACES
+            .iter()
+            .flat_map(move |p| FITS.iter().map(move |f| (crossing, *p, *f)))
+    });
+    for (crossing, place, fit) in passes {
         let mut without = Vec::new();
         for (key, mine) in open {
             let found = unused.get_mut(&key).and_then(|candidates| {
-                counterpart(candidates, &mine, place, fit)
+                counterpart(candidates, &mine, crossing, place, fit)
                     .map(|(at, doubt)| (candidates.swap_remove(at).sym, doubt))
             });
             let Some((old, doubt)) = found else {
@@ -691,7 +711,7 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
                 continue;
             };
             if doubt && old.is_exported() {
-                doubtful.entry(key.clone()).or_default().push(old);
+                doubtful.entry(counterpart_key(old)).or_default().push(old);
             }
             let id = symbol_id(mine.sym);
             if fit == Fit::Equal {
@@ -707,8 +727,13 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         }
         open = without;
     }
-    // What is still open is one more item of a known name.
-    for (key, mine) in edited.into_iter().chain(open) {
+    // What is still open is one more item of a known name, or the first one that is
+    // not a test, or is one.
+    let (more, first): (Vec<_>, Vec<_>) = open
+        .into_iter()
+        .partition(|(key, mine)| known.contains(&(key.clone(), mine.sym.is_in_tests())));
+    added.extend(first.into_iter().map(|(_, mine)| (mine.sym, mine.print)));
+    for (key, mine) in edited.into_iter().chain(more) {
         if !is_surface(mine.sym) {
             result.private_changed = true;
         }
@@ -749,29 +774,29 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         .filter(|sym| {
             is_surface(sym)
                 && unused
-                    .get(&symbol_match_key(sym))
+                    .get(&counterpart_key(sym).0)
                     .is_some_and(|left| left.iter().any(|old| std::ptr::eq(old.sym, *sym)))
         })
         .map(|sym| {
             // In doubt it is the exported one that is gone, so that no lost
             // public item is told as an internal one.
             let exported = doubtful
-                .get_mut(&symbol_match_key(sym))
+                .get_mut(&counterpart_key(sym))
                 .filter(|_| !sym.is_exported())
                 .and_then(Vec::pop);
             exported.unwrap_or(sym).clone()
         })
         .collect();
-    let current: HashSet<String> = new.symbols.iter().map(symbol_match_key).collect();
+    let current: HashSet<(String, bool)> = new.symbols.iter().map(counterpart_key).collect();
     result.removed_callables = old
         .symbols
         .iter()
         .filter(|sym| {
-            let key = symbol_match_key(sym);
+            let key = counterpart_key(sym);
             is_callable(sym)
                 && !current.contains(&key)
                 && unused
-                    .get(&key)
+                    .get(&key.0)
                     .is_some_and(|left| left.iter().any(|old| std::ptr::eq(old.sym, *sym)))
         })
         .cloned()
@@ -1536,6 +1561,62 @@ mod tests {
         told.extend(result.missing.iter().map(|s| (s.name.clone(), "removed")));
         told.sort();
         (told, old.outside() == new.outside())
+    }
+
+    /// 0783: a function comes, goes or changes beside a test of its name, in both
+    /// orders of the two.
+    #[test]
+    fn a_test_never_stands_for_the_function_of_its_name() {
+        const TEST: &str = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn f() { a(1); }\n}\n";
+        const EDITED: &str = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn f() { a(2); }\n}\n";
+        const HELPER: &str = "#[cfg(test)]\nmod tests {\n    fn f() { a(3); }\n}\n";
+        const F: &str = "pub fn f() { a(3); }\n";
+        const G: &str = "pub fn g() { a(3); }\n";
+        const PRIVATE: &str = "fn f() { a(3); }\n";
+        type Case = (
+            [&'static str; 2],
+            [&'static str; 2],
+            &'static [(&'static str, &'static str)],
+        );
+        let cases: &[Case] = &[
+            ([F, TEST], ["", TEST], &[("f", "removed")]),
+            ([F, TEST], [G, TEST], &[("f", "removed"), ("g", "added")]),
+            (["", TEST], [F, TEST], &[("f", "added")]),
+            ([F, TEST], [F, EDITED], &[("f", "modified")]),
+            ([F, TEST], [F, ""], &[]),
+            ([F, ""], [F, TEST], &[("f", "added")]),
+            (
+                [F, TEST],
+                ["", EDITED],
+                &[("f", "modified"), ("f", "removed")],
+            ),
+            // The test is new, and the function is gone.
+            ([F, ""], ["", TEST], &[("f", "modified"), ("f", "removed")]),
+            // Moved into the tests: nobody else could use a private one.
+            ([PRIVATE, ""], ["", HELPER], &[("f", "modified")]),
+            (
+                [F, ""],
+                ["#[cfg(test)]\npub fn f() { a(3); }\n", ""],
+                &[("f", "modified")],
+            ),
+        ];
+        for (before, after, expected) in cases {
+            let expected: Told = expected.iter().map(|(n, w)| (n.to_string(), *w)).collect();
+            for reverse in [false, true] {
+                let text = |parts: &[&str; 2]| {
+                    let [first, second] = if reverse {
+                        [parts[1], parts[0]]
+                    } else {
+                        *parts
+                    };
+                    format!("{first}{second}")
+                };
+                let (before, after) = (text(before), text(after));
+                let mut told = told_changes(&before, &after).0;
+                told.retain(|(name, _)| name != "tests");
+                assert_eq!(told, expected, "{before}\n->\n{after}");
+            }
+        }
     }
 
     /// From one re-export to any other, or to none, exactly the names are told

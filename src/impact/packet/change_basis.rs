@@ -192,6 +192,26 @@ pub(crate) fn symbol_match_key(sym: &Symbol) -> String {
     format!("{:?}:{}", sym.kind, name)
 }
 
+/// What a symbol has in common with its counterpart in another version: kind and
+/// name, and whether it exists only in tests. A test that has the name of the
+/// function it tests is `tests::render` only as long as that one exists, so the
+/// modules in front of the name do not count.
+pub(crate) fn counterpart_key(sym: &Symbol) -> (String, bool) {
+    let test = sym.is_in_tests();
+    let twin = test
+        && sym
+            .qualified_name
+            .as_ref()
+            .and_then(|qualified| qualified.strip_suffix(sym.name.as_str()))
+            .is_some_and(|front| front.ends_with("::"));
+    let key = if twin {
+        format!("{:?}:{}", sym.kind, sym.name)
+    } else {
+        symbol_match_key(sym)
+    };
+    (key, test)
+}
+
 pub(crate) fn symbol_id(sym: &Symbol) -> SymbolId {
     (symbol_match_key(sym), sym.byte_start)
 }
