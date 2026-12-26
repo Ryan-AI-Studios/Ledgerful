@@ -152,20 +152,14 @@ fn split_at_paragraphs(text: &str, max_tokens: usize, overlap_tokens: usize) -> 
             (remaining, remaining.len())
         };
 
-        result.push(chunk.to_string());
-
-        // Apply overlap: rewind `consumed - overlap_chars` to include overlap text
-        let overlap_chars = (overlap_tokens * 4).min(consumed);
-        let mut advance = if consumed > overlap_chars {
-            consumed - overlap_chars
-        } else {
-            1
-        };
-        // Ensure advance falls on a valid char boundary and never zero
-        advance = remaining.floor_char_boundary(advance);
-        if advance == 0 {
-            advance = remaining.floor_char_boundary(1);
+        if !chunk.trim().is_empty() {
+            result.push(chunk.to_string());
         }
+
+        // The next chunk starts before the end of this one, by at most half of what
+        // was read: a short paragraph must not hold the text back, nor stop it.
+        let overlap = (overlap_tokens * 4).min(consumed / 2);
+        let advance = remaining.ceil_char_boundary((consumed - overlap).max(1));
         remaining = &remaining[advance..];
     }
 
@@ -284,6 +278,26 @@ mod tests {
                 "Chunk should be within budget: {}",
                 chunk.token_count
             );
+        }
+    }
+
+    /// A short paragraph before one that is over the budget: with a letter of
+    /// several bytes the loop did not end, with others it gave a chunk per letter.
+    #[test]
+    fn a_short_paragraph_does_not_hold_back_a_long_one() {
+        for letter in ["a", "é", "漢", "🦀", "aé"] {
+            for (short, overlap) in [(0, 64), (1, 64), (3, 64), (70, 64), (1, 0), (1, 1000)] {
+                let long = letter.repeat(3000);
+                let text = format!("{}\n\n{long}", letter.repeat(short));
+                let subs = split_at_paragraphs(&text, 100, overlap);
+                let case = format!("{letter} {short} {overlap}: {} chunks", subs.len());
+                assert!(subs.iter().all(|sub| estimate_tokens(sub) <= 100), "{case}");
+                assert!(subs.iter().all(|sub| !sub.trim().is_empty()), "{case}");
+                // At most twice the text, and some for the short paragraph.
+                assert!(subs.len() <= 2 * text.len() / 390 + 10, "{case}");
+                let read: usize = subs.iter().map(String::len).sum();
+                assert!(read >= long.len(), "{case}");
+            }
         }
     }
 
