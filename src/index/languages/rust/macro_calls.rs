@@ -41,6 +41,9 @@ const EXPRESSION_MACROS: &[&str] = &[
 /// Of these only the first argument is an expression; a pattern follows.
 const PATTERN_MACROS: &[&str] = &["assert_matches", "debug_assert_matches", "matches"];
 
+/// How often a file is parsed again without the macros that do not read as calls.
+const MAX_ROUNDS: usize = 5;
+
 /// A macro that is read as a call: the bytes from its `!` to its last bracket.
 struct ReadMacro {
     bang: usize,
@@ -58,7 +61,7 @@ pub(super) fn parse_with_macros(parser: &mut Parser, content: &str, tree: &Tree)
     }
     let mut macros = Vec::new();
     collect(tree.root_node(), content, &mut macros);
-    for _ in 0..2 {
+    for _ in 0..MAX_ROUNDS {
         if macros.is_empty() {
             return None;
         }
@@ -68,11 +71,18 @@ pub(super) fn parse_with_macros(parser: &mut Parser, content: &str, tree: &Tree)
         }
         let mut errors = Vec::new();
         collect_errors(read.root_node(), &mut errors);
+        let before = macros.len();
         macros.retain(|m| {
             errors
                 .iter()
                 .all(|(start, end)| *end < m.bang || m.close < *start)
         });
+        if macros.len() == before {
+            // The parser found the error beside the macro that made it.
+            let at = errors.first().map_or(0, |(start, _)| *start);
+            let nearest = macros.partition_point(|m| m.bang <= at).saturating_sub(1);
+            macros.remove(nearest);
+        }
     }
     None
 }
@@ -126,13 +136,23 @@ impl ReadMacro {
             return None;
         }
         let mut edits = Vec::new();
+        // Inside `load::<A, B>()` or `<T as Tr<A, B>>::load()`.
+        let mut generics = 0_usize;
+        let mut before = "";
         let mut cursor = tokens.walk();
         for token in tokens.children(&mut cursor) {
             let text = &content[token.byte_range()];
+            match text {
+                "<" if generics > 0 || matches!(before, "" | "::") => generics += 1,
+                ">" => generics = generics.saturating_sub(1),
+                ">>" => generics = generics.saturating_sub(2),
+                _ => {}
+            }
+            before = text;
             // `vec![0; n]`
             if text == ";" {
                 edits.push((token.start_byte(), token.end_byte(), b','));
-            } else if has_pattern && text == "," {
+            } else if has_pattern && generics == 0 && text == "," {
                 edits.push((token.start_byte(), close, b' '));
                 break;
             }
@@ -153,9 +173,13 @@ fn with_calls(content: &str, macros: &[ReadMacro]) -> Vec<u8> {
         bytes[read.open] = b'(';
         bytes[read.close] = b')';
     }
-    // A pattern can hold brackets of a macro inside it, so this comes last.
-    for (start, end, byte) in macros.iter().flat_map(|read| &read.edits) {
-        bytes[*start..*end].fill(*byte);
+    // A pattern can hold a macro, so the blanks come last.
+    for blank in [false, true] {
+        for (start, end, byte) in macros.iter().flat_map(|read| &read.edits) {
+            if (*byte == b' ') == blank {
+                bytes[*start..*end].fill(*byte);
+            }
+        }
     }
     bytes
 }
@@ -215,6 +239,31 @@ mod tests {
             ),
             (
                 "assert!(matches!(load(), T { a: [_, ..], .. }), \"é\");",
+                &["f>load"],
+            ),
+            (
+                "assert!(matches!(load::<A, Vec<Vec<B>>>(), Some(_)) && other());",
+                &["f>load", "f>other"],
+            ),
+            (
+                "assert!(matches!(<T as Tr<A, B>>::load(), Some(_)) && other());",
+                &["f>T.load", "f>other"],
+            ),
+            (
+                "assert_eq!(matches!(a.collect::<Map<_, _>>().len(), 0), true); assert_eq!(load(), 1);",
+                &["f>collect", "f>len", "f>load"],
+            ),
+            // The error stands beside the macro here.
+            (
+                "assert_eq!(matches!(a as Map<A, B>, _), true); assert_eq!(load(), 1);",
+                &["f>load"],
+            ),
+            (
+                "assert!(matches!(load(), Some(x) if x == vec![0; 2]) && other());",
+                &["f>load", "f>other"],
+            ),
+            (
+                "assert_matches!(load(), Some(_), \"{}\", why());",
                 &["f>load"],
             ),
             (

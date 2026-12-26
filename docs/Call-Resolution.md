@@ -281,8 +281,8 @@ none of its outer function's. TypeScript: a parameter, or a `const`, `let` or
 assignment in an enclosing function, except a `global` name or a nested `def`.
 Calls in the arguments of a Rust macro are read when the arguments are expressions
 (0793): assertions, `print`, `format` and `write` macros, `vec`, `dbg`, `panic`, `todo`,
-`unreachable`, `join`, and `anyhow`, `bail`, `ensure`, `miette` and `prop_assert`; of
-`matches!` the first argument. Any other macro, such as `json!`, `select!` or one of the
+`unimplemented`, `unreachable`, `join`, and `anyhow`, `bail`, `ensure`, `miette` and
+`prop_assert`; of `matches!` and `assert_matches!` only the first argument. Any other macro, such as `json!`, `select!` or one of the
 project, is not read, nor is one that does not parse as a call.
 
 The import does not decide, and the lookup by name below stays, when:
