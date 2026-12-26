@@ -20,7 +20,7 @@ pub(crate) use symbols::{select_ts_language, select_ts_query};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::entrypoint::typescript::{parse_typescript_handlers, parse_typescript_tests};
+    use crate::index::entrypoint::typescript::parse_typescript_tests;
     use crate::index::entrypoint::{EntrypointKind, detect_typescript_entrypoints};
     use crate::index::metrics::NativeComplexityScorer;
     use crate::index::references::{extract_file_bindings, extract_import_export};
@@ -94,8 +94,6 @@ it('late', () => { prom.Counter('x'); });
                 !extract_error_handling(path, PAGE).unwrap().is_empty(),
                 "{file}"
             );
-            let handlers = parse_typescript_handlers(path, PAGE);
-            assert!(handlers.contains_key("app_get"), "{file}");
             assert_eq!(parse_typescript_tests(path, PAGE), ["it"], "{file}");
             assert_eq!(
                 extract_telemetry_patterns(path, PAGE).unwrap().len(),

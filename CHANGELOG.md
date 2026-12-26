@@ -12,6 +12,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- In Express and Fastify projects the handler of a route is now the last argument: for `router.post('/users', requireAuth, createUser)` it is `createUser`, before it was `requireAuth`
+- A function that a route of its own file names as handler now counts as a handler, in `.js` files too. A change of it adds the risk reason `Handler changed`, as in Rust and Python projects already
 - A Rust test or test helper with the name of a function in the same file no longer replaces that function in the index. Before, the later of the two was kept, so `render` could be reported as a test, with the calls of the test. The one in the tests is now listed as `tests::render`
 - In scripts, `page.locator(..).count()` is no longer linked to a function `count` of the project, a function imported from Node such as `relative` of `node:path` no longer to one of the project, and code outside tests no longer to a function of a test file by its name alone
 - A plain call in a script now follows an import from an alias such as `@/lib/api/user`, and a default import when the function has the same name, as a JSX tag did already. Of several files with that path the one nearest to the caller is meant

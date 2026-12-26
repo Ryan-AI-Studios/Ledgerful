@@ -26,8 +26,7 @@ pub fn detect_typescript_entrypoints(
             )
     });
 
-    // Parse route handlers and test blocks via tree-sitter
-    let handler_routes = parse_typescript_handlers(Path::new(file_path), content);
+    let handler_routes = route_handlers(Path::new(file_path), content);
     let test_names = parse_typescript_tests(Path::new(file_path), content);
     let has_default_export = content.contains("export default");
 
@@ -97,79 +96,17 @@ pub fn detect_typescript_entrypoints(
     results
 }
 
-pub fn parse_typescript_handlers(path: &Path, content: &str) -> HashMap<String, String> {
-    use crate::index::query_cache;
-    use tree_sitter::{Parser, QueryCursor, StreamingIterator};
-
-    let mut handlers: HashMap<String, String> = HashMap::new();
-    let mut parser = Parser::new();
-    let language = select_ts_language(Some(path));
-    if parser.set_language(&language).is_err() {
-        return handlers;
-    }
-
-    let tree = match parser.parse(content, None) {
-        Some(t) => t,
-        None => return handlers,
-    };
-
-    // Look for call expressions like app.get("/path", handler) or router.post(...)
-    let query = match select_ts_query(
-        path,
-        &query_cache::TYPESCRIPT_HANDLERS,
-        &query_cache::TSX_HANDLERS,
-    ) {
-        Ok(q) => q,
-        Err(_) => return handlers,
-    };
-
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
-
-    let http_methods = ["get", "post", "put", "delete", "patch"];
-    let handler_objects = ["app", "router"];
-
-    while let Some(m) = matches.next() {
-        let mut obj_name = String::new();
-        let mut method_name = String::new();
-        let mut route = String::new();
-
-        for capture in m.captures() {
-            let name = query.capture_names()[capture.index as usize];
-            match name {
-                "obj" => {
-                    obj_name = capture
-                        .node
-                        .utf8_text(content.as_bytes())
-                        .unwrap_or("")
-                        .to_string();
-                }
-                "method" => {
-                    method_name = capture
-                        .node
-                        .utf8_text(content.as_bytes())
-                        .unwrap_or("")
-                        .to_string();
-                }
-                "route" => {
-                    route = capture
-                        .node
-                        .utf8_text(content.as_bytes())
-                        .unwrap_or("")
-                        .to_string();
-                }
-                _ => {}
-            }
-        }
-
-        if handler_objects.contains(&obj_name.as_str())
-            && http_methods.contains(&method_name.as_str())
-        {
-            let handler_name = format!("{} {}", method_name.to_uppercase(), route);
-            handlers.insert(format!("{}_{}", obj_name, method_name), handler_name);
+/// The functions that routes of this file name as their handler, with the route.
+fn route_handlers(path: &Path, content: &str) -> HashMap<String, String> {
+    let routes = crate::index::languages::typescript::extract_routes(path, content, &[]);
+    let mut handlers = HashMap::new();
+    for route in routes.unwrap_or_default() {
+        if !route.is_dynamic {
+            handlers
+                .entry(route.handler_name)
+                .or_insert_with(|| format!("{} {}", route.method, route.path_pattern));
         }
     }
-
     handlers
 }
 
@@ -226,6 +163,31 @@ mod tests {
     use super::*;
     use crate::index::entrypoint::EntrypointKind;
     use crate::index::symbols::{Symbol, SymbolKind};
+
+    #[test]
+    fn a_function_that_a_route_names_is_a_handler() {
+        let content = "const router = Router();
+async function getUser(req, res) { res.json(loadUser(req.params.id)); }
+const createUser = async (req, res) => { res.end(); };
+function requireAuth(req, res, next) { next(); }
+function loadUser(id) { return { id }; }
+router.get('/users/:id', getUser);
+router.post('/users', requireAuth, createUser);
+cache.get('users', loadUser);
+export default router;
+";
+        for file in ["src/users.ts", "src/users.js", "src/server.mjs"] {
+            let symbols = crate::index::languages::parse_symbols(Path::new(file), content);
+            let symbols = symbols.unwrap().unwrap();
+            let found = detect_typescript_entrypoints(content, &symbols, file);
+            let of = |name: &str| found.iter().find(|f| f.symbol_name == name).unwrap();
+            assert_eq!(of("getUser").kind, EntrypointKind::Handler, "{file}");
+            assert_eq!(of("getUser").evidence, "Route handler: GET /users/:id");
+            assert_eq!(of("createUser").kind, EntrypointKind::Handler, "{file}");
+            assert_eq!(of("requireAuth").kind, EntrypointKind::Internal, "{file}");
+            assert_eq!(of("loadUser").kind, EntrypointKind::Internal, "{file}");
+        }
+    }
 
     #[test]
     fn test_typescript_entry_file() {
