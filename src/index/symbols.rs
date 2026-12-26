@@ -83,7 +83,20 @@ pub const META_NARROWED_VISIBILITY: &str = "narrowedVisibility";
 /// for: its one row for the declaration has another name.
 pub const META_NOT_INDEXED: &str = "notIndexed";
 
+/// `metadata` key of a Rust item that exists only in test builds.
+pub const META_IN_TESTS: &str = "inTests";
+
 impl Symbol {
+    /// A `#[test]`, or an item under a `#[cfg(test)]` of its file. Known for Rust.
+    pub fn is_in_tests(&self) -> bool {
+        self.metadata.contains_key(META_IN_TESTS)
+    }
+
+    /// A Rust function with `#[test]`, not a helper of the tests.
+    pub fn is_test_function(&self) -> bool {
+        self.metadata.get("test").is_some_and(|test| test == "true")
+    }
+
     /// Whether the index can have a row for this symbol. Without one, a row of
     /// that name belongs to another item, such as the re-exported one.
     pub fn is_indexed(&self) -> bool {

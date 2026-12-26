@@ -483,7 +483,11 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     let normalized = normalize_callee_name(original);
     let multi_segment = normalized.contains('.');
 
-    if !multi_segment && let Some(result) = resolve_own_module(input, original) {
+    // `self::f()`; a method call on `self` is no path and was answered before.
+    let own = normalized.strip_prefix("self.").unwrap_or(&normalized);
+    if !own.contains('.')
+        && let Some(result) = resolve_own_module(input, own)
+    {
         return result;
     }
 

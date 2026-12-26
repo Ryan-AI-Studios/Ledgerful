@@ -2,8 +2,8 @@
 //! row per name and kind of a file, so the two need two names.
 
 use super::symbols::cfg_attr_is_exact_test;
-use crate::index::symbols::{Symbol, SymbolKind};
-use std::collections::HashMap;
+use crate::index::symbols::{META_IN_TESTS, Symbol, SymbolKind};
+use std::collections::{BTreeMap, HashMap};
 use tree_sitter::Node;
 
 /// Where an item stands.
@@ -37,6 +37,13 @@ impl Place {
             test,
         }
     }
+
+    /// Tell [`Symbol::is_in_tests`] about it.
+    pub(super) fn mark(&self, metadata: &mut BTreeMap<String, String>) {
+        if self.test {
+            metadata.insert(META_IN_TESTS.to_string(), "true".to_string());
+        }
+    }
 }
 
 fn is_test_only(node: Node<'_>, content: &str) -> bool {
@@ -60,6 +67,12 @@ pub(super) fn separate(symbols: &mut [Symbol], places: &[Place]) {
             .push(i);
     }
     for twins in rows.into_values() {
+        // Modules with an item of that name outside the tests.
+        let taken: Vec<&str> = twins
+            .iter()
+            .filter(|i| !places[**i].test)
+            .map(|i| places[*i].modules.as_str())
+            .collect();
         let Some(own) = twins.iter().copied().rfind(|i| !places[*i].test) else {
             continue;
         };
@@ -70,7 +83,7 @@ pub(super) fn separate(symbols: &mut [Symbol], places: &[Place]) {
             if symbol.qualified_name.is_none()
                 && symbol.kind != SymbolKind::Module
                 && !modules.is_empty()
-                && *modules != places[own].modules
+                && !taken.contains(&modules.as_str())
             {
                 symbol.qualified_name = Some(format!("{modules}::{}", symbol.name));
             } else {
@@ -134,6 +147,11 @@ mod tests {
             (
                 "#[cfg(test)]\nfn f() {}\n#[cfg(not(test))]\nfn f() {}",
                 vec!["f @ 4"],
+            ),
+            // The same beside a namesake outside that module.
+            (
+                "mod x {\n#[cfg(not(test))]\nfn f() {}\n#[cfg(test)]\nfn f() {}\n}\nfn f() {}",
+                vec!["f @ 7"],
             ),
             // The methods of a type of the same name.
             (
