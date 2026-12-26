@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::index::entrypoint::{EntrypointKind, SymbolClassification};
 use crate::index::languages::typescript::{select_ts_language, select_ts_query};
-use crate::index::symbols::Symbol;
+use crate::index::symbols::{Symbol, SymbolKind};
 
 /// Detect entry points in TypeScript/JavaScript source code.
 pub fn detect_typescript_entrypoints(
@@ -30,10 +30,11 @@ pub fn detect_typescript_entrypoints(
     let test_names = parse_typescript_tests(Path::new(file_path), content);
     let has_default_export = content.contains("export default");
 
-    for symbol in symbols {
+    for (position, symbol) in symbols.iter().enumerate() {
         // Check if this is a test symbol
         if test_names.contains(&symbol.name) {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Test,
                 confidence: 0.9,
@@ -42,9 +43,12 @@ pub fn detect_typescript_entrypoints(
             continue;
         }
 
-        // Check if this is a route handler
-        if let Some(route) = handler_routes.get(&symbol.name) {
+        // A route that names `getUser` never means a method or type of that name.
+        if symbol.kind == SymbolKind::Function
+            && let Some(route) = handler_routes.get(&symbol.name)
+        {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Handler,
                 confidence: 0.9,
@@ -56,6 +60,7 @@ pub fn detect_typescript_entrypoints(
         // Check if this is an entry point (from entry file name or default export)
         if is_entry_file && symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 0.8,
@@ -66,6 +71,7 @@ pub fn detect_typescript_entrypoints(
 
         if has_default_export && symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::Entrypoint,
                 confidence: 0.7,
@@ -77,6 +83,7 @@ pub fn detect_typescript_entrypoints(
         // Public function in non-entry file
         if symbol.is_public {
             results.push(SymbolClassification {
+                position: Some(position),
                 symbol_name: symbol.name.clone(),
                 kind: EntrypointKind::PublicApi,
                 confidence: 0.7,
@@ -86,6 +93,7 @@ pub fn detect_typescript_entrypoints(
         }
 
         results.push(SymbolClassification {
+            position: Some(position),
             symbol_name: symbol.name.clone(),
             kind: EntrypointKind::Internal,
             confidence: 1.0,
@@ -162,7 +170,6 @@ mod tests {
 
     use super::*;
     use crate::index::entrypoint::EntrypointKind;
-    use crate::index::symbols::{Symbol, SymbolKind};
 
     #[test]
     fn a_function_that_a_route_names_is_a_handler() {
@@ -174,6 +181,8 @@ function loadUser(id) { return { id }; }
 router.get('/users/:id', getUser);
 router.post('/users', requireAuth, createUser);
 cache.get('users', loadUser);
+class Store { getUser() { return 1; } }
+class createUser {}
 export default router;
 ";
         for file in ["src/users.ts", "src/users.js", "src/server.mjs"] {
@@ -182,8 +191,15 @@ export default router;
             let found = detect_typescript_entrypoints(content, &symbols, file);
             let of = |name: &str| found.iter().find(|f| f.symbol_name == name).unwrap();
             assert_eq!(of("getUser").kind, EntrypointKind::Handler, "{file}");
+            let getters = found.iter().filter(|f| f.symbol_name == "getUser");
+            let kinds: Vec<&str> = getters.map(|f| f.kind.as_str()).collect();
+            assert_eq!(kinds.len(), 2, "{file}");
+            assert_eq!(kinds.iter().filter(|kind| **kind == "HANDLER").count(), 1);
             assert_eq!(of("getUser").evidence, "Route handler: GET /users/:id");
-            assert_eq!(of("createUser").kind, EntrypointKind::Handler, "{file}");
+            let made = found.iter().filter(|f| f.symbol_name == "createUser");
+            let kinds: Vec<&str> = made.map(|f| f.kind.as_str()).collect();
+            assert_eq!(kinds.len(), 2, "{file}");
+            assert_eq!(kinds.iter().filter(|kind| **kind == "HANDLER").count(), 1);
             assert_eq!(of("requireAuth").kind, EntrypointKind::Internal, "{file}");
             assert_eq!(of("loadUser").kind, EntrypointKind::Internal, "{file}");
         }

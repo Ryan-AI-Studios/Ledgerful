@@ -191,8 +191,9 @@ the top of a file. Java constructors and methods are matched by qualified name.
 
 The index keeps one row per name and kind of a file. A Rust item in the tests of a file
 that has the name of an item outside them has the qualified name `tests::render`, with
-the inline modules around it (0783). A plain call goes to such a function only from
-inside its module; every other call goes to the one outside the tests. Methods, and a
+the inline modules around it (0783). A plain call, or one with `self::`, goes to such a
+function only from inside its module; every other call goes to the one outside the tests,
+and a path from another file never leads to the one in the tests. Methods, and a
 `#[cfg(test)]` twin in the same module, still share one row: that of the item outside
 the tests.
 
@@ -250,10 +251,12 @@ In scripts also (0788):
 
 - An import from an alias (`@/ui/Row`, `@ui/Row`, `ui/Row`) goes to the function in the
   file whose path has that end, else in the folder with that end. `tsconfig.json` is not
-  read. When several match an alias that starts with `@/`, `~/` or `#/`, the alias stands
-  for the deepest `src` folder above the calling file, else for the only other folder
-  above it that fits, else for the one that shares the most folders with it; there a file
-  goes before a folder. Otherwise the call is `AMBIGUOUS`. A package with a path, such as `firebase/auth`,
+  read. When several match an alias that starts with `@/`, `~/` or `#/`, only the calling
+  file's own project counts: the folder that its `src` is in, or the nearest one with a
+  `package.json`, `tsconfig.json` or `jsconfig.json`. The alias stands for the `src` of
+  that project, else for the project's folder, else for the only other folder in it that
+  fits. When two folders are possible, or only other projects have a match, the call is
+  `AMBIGUOUS`. A file goes before a folder of the same name beside it. A package with a path, such as `firebase/auth`,
   reads like an alias: it is followed when a file of the project ends so.
 - A default import goes to the function of the same name in that file.
 - A call of a function imported from a module of Node (`node:path` or `path`) is

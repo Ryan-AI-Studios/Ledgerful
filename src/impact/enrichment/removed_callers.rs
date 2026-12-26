@@ -4,7 +4,7 @@
 //! it. A newer one has only the calls, with the name as written, so such a call
 //! counts only when what was written says which function it means.
 
-use crate::impact::enrichment::blast::{RawEdge, normalize_path};
+use crate::impact::enrichment::blast::{RawEdge, in_tests, normalize_path};
 use crate::impact::enrichment::previous_version::{blank_out, disk_holds};
 use crate::impact::packet::{ChangedFile, ImpactPacket, primary_changes};
 use crate::index::languages;
@@ -16,7 +16,7 @@ use crate::index::std_methods::is_std_method;
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::read_to_string_with_encoding;
 use miette::{IntoDiagnostic, Result};
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -41,6 +41,8 @@ struct Target {
     name: String,
     qualified: Option<String>,
     method: bool,
+    /// It existed only in tests.
+    test: bool,
     /// Another changed file gained one like it: only a call whose path or
     /// import names the old file counts.
     moved: bool,
@@ -81,12 +83,17 @@ struct Call {
     confidence: f64,
 }
 
-const SELECT_CALLS: &str = "SELECT se.caller_symbol_id, ps.symbol_name, ps.qualified_name,
+fn select_calls() -> String {
+    let caller = super::blast::told_name("ps");
+    format!(
+        "SELECT se.caller_symbol_id, {caller}, ps.qualified_name,
         se.caller_file_id, pf.file_path, IFNULL(se.unresolved_callee, ''), se.call_kind,
         se.resolution_status, IFNULL(se.evidence, ''), se.confidence
     FROM structural_edges se
     JOIN project_symbols ps ON se.caller_symbol_id = ps.id
-    JOIN project_files pf ON se.caller_file_id = pf.id";
+    JOIN project_files pf ON se.caller_file_id = pf.id"
+    )
+}
 
 fn to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
     Ok(Call {
@@ -141,22 +148,25 @@ pub(crate) fn find(
             .collect();
     }
 
-    // The rows of the removed functions that an older index still has.
+    // The rows of the removed functions that an older index still has. In a newer
+    // one, a test of the same name can have the row.
     let mut gone: BTreeMap<i64, usize> = BTreeMap::new();
     {
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT ps.id FROM project_symbols ps
                  JOIN project_files pf ON ps.file_id = pf.id
                  WHERE pf.file_path = ?1 AND ps.symbol_name = ?2 AND ps.qualified_name = ?3
-                   AND ps.symbol_kind IN ('Function', 'Method')",
-            )
+                   AND ps.symbol_kind IN ('Function', 'Method')
+                   AND {} = ?4",
+                in_tests("ps")
+            ))
             .into_diagnostic()?;
         for (index, target) in targets.iter_mut().enumerate() {
             for path in [&target.path, &target.new_path] {
                 let rows = stmt
                     .query_map(
-                        [path.as_str(), &target.name, target.qualified_or_name()],
+                        params![path, target.name, target.qualified_or_name(), target.test],
                         |row| row.get::<_, i64>(0),
                     )
                     .into_diagnostic()?;
@@ -194,7 +204,10 @@ pub(crate) fn find(
 
     let mut listed: Vec<(Call, usize)> = Vec::new();
     let mut bound = conn
-        .prepare(&format!("{SELECT_CALLS} WHERE se.callee_symbol_id = ?1"))
+        .prepare(&format!(
+            "{} WHERE se.callee_symbol_id = ?1",
+            select_calls()
+        ))
         .into_diagnostic()?;
     for (&symbol_id, &index) in &gone {
         for call in bound.query_map([symbol_id], to_call).into_diagnostic()? {
@@ -234,10 +247,11 @@ pub(crate) fn find(
             // One read of the calls without a target; a `DYNAMIC` one is a value.
             let mut unbound = conn
                 .prepare(&format!(
-                    "{SELECT_CALLS}
+                    "{}
                      WHERE se.callee_symbol_id IS NULL AND se.unresolved_callee IS NOT NULL
                        AND se.call_kind <> 'DYNAMIC'
-                     ORDER BY se.id"
+                     ORDER BY se.id",
+                    select_calls()
                 ))
                 .into_diagnostic()?;
             for call in unbound.query_map([], to_call).into_diagnostic()? {
@@ -336,6 +350,7 @@ fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {
                     name: sym.name.clone(),
                     qualified,
                     method,
+                    test: sym.is_in_tests(),
                     moved,
                     held: false,
                     files: Vec::new(),
@@ -447,7 +462,9 @@ impl<'a> CurrentSources<'a> {
         let is_caller =
             |s: &Symbol| s.qualified_name.as_ref().unwrap_or(&s.name) == &call.caller_qualified;
         // Without the caller itself, for example after its type got another
-        // name, any function of its name.
+        // name, any function of its name. A test is `tests::render` only as long
+        // as there is a `render` outside the tests.
+        let bare = call.caller_name.rsplit("::").next();
         let present = change.symbols.iter().flatten().any(is_caller);
         change
             .symbols
@@ -456,7 +473,7 @@ impl<'a> CurrentSources<'a> {
             .filter(|s| {
                 is_caller(s)
                     || (!present
-                        && s.name == call.caller_name
+                        && Some(s.name.as_str()) == bare
                         && matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
             })
             .any(|s| {
@@ -1107,6 +1124,7 @@ mod tests {
             name: name.to_string(),
             qualified: qualified.map(str::to_string),
             method: qualified.is_some(),
+            test: false,
             moved: false,
             held: false,
             family: Some(Family::Rust),
