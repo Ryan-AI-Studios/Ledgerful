@@ -12,9 +12,7 @@ pub fn extract_calls(path: &Path, content: &str, symbols: &[Symbol]) -> Result<V
     let language = tree_sitter_cpp::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse C/C++ content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     // Same-file callable name multiplicity for D5 resolution (Function / Method only).
     // Resolved only when exactly one local definition shares the name; overloads

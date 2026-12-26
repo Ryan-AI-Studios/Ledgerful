@@ -322,6 +322,7 @@ impl WorkerPool {
             let tx = tx.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("ledgerful-parse-{index}"))
+                .stack_size(crate::index::syntax_tree::STACK_BYTES)
                 .spawn(move || worker_loop(&shared, &admission, &tx));
             match spawned {
                 Ok(handle) => stream.workers.push(handle),

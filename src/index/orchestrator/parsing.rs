@@ -27,6 +27,12 @@ pub fn index_file(
     let relative = path.strip_prefix(&indexer.repo_path).unwrap_or(path);
     let outcome = analyze_file(relative.as_std_path(), indexer.repo_path.as_std_path());
 
+    if outcome.analysis_status.symbols == crate::impact::packet::AnalysisStatus::ExtractionFailed {
+        for warning in &outcome.analysis_warnings {
+            warn!("{warning}");
+        }
+    }
+
     let now = chrono::Utc::now().to_rfc3339();
     let meta = fs::metadata(path).ok();
     let mut pf = ProjectFile {

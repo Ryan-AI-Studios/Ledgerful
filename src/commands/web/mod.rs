@@ -136,6 +136,7 @@ fn start_web(args: WebStartArgs) -> Result<()> {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(crate::index::syntax_tree::STACK_BYTES)
         .enable_all()
         .build()
         .into_diagnostic()?;
@@ -398,6 +399,7 @@ fn run_server_blocking(args: WebStartArgs, layout: Layout, origin: StateDirOrigi
             .with_change_evidence(origin, args.disable_change_evidence),
     );
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(crate::index::syntax_tree::STACK_BYTES)
         .enable_all()
         .build()
     {

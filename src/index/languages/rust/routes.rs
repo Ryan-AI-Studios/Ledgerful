@@ -15,9 +15,7 @@ pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<Extracte
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
     let root = tree.root_node();
 
     let handler_info = collect_handler_info(root, content);

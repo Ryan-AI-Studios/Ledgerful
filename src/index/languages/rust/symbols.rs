@@ -14,9 +14,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let language = tree_sitter_rust::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let query = query_cache::get(&query_cache::RUST_SYMBOLS)?;
     let mut cursor = QueryCursor::new();

@@ -166,9 +166,8 @@ pub(crate) fn parse_python_decorators(content: &str) -> Marks {
         return dec_map;
     }
 
-    let tree = match parser.parse(content, None) {
-        Some(t) => t,
-        None => return dec_map,
+    let Ok(tree) = crate::index::syntax_tree::parse(&mut parser, content) else {
+        return dec_map;
     };
 
     // Find decorated definitions

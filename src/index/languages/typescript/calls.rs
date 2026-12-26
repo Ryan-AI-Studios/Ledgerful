@@ -15,9 +15,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
         .set_language(&super::select_ts_language(Some(path)))
         .into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut edges = Vec::new();
     collect_ts_call_edges(tree.root_node(), content, &mut edges, path);
@@ -68,7 +66,7 @@ fn bytes_in_strings(path: &Path, content: &str) -> usize {
     {
         return 0;
     }
-    let Some(tree) = parser.parse(content, None) else {
+    let Ok(tree) = crate::index::syntax_tree::parse(&mut parser, content) else {
         return 0;
     };
     // Without recursion: a shortened script can nest deeper than the stack.

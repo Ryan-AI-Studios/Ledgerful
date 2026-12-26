@@ -26,9 +26,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let language = tree_sitter_java::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Java content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let root = tree.root_node();
     let package = package_name(root, content);

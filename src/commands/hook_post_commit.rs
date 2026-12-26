@@ -110,6 +110,7 @@ fn run_hook(layout: &crate::state::layout::Layout, mode: HookMode) -> Result<()>
     let (done_tx, done_rx) = mpsc::channel();
     let spawned = thread::Builder::new()
         .name("post-commit-worker".to_string())
+        .stack_size(crate::index::syntax_tree::STACK_BYTES)
         .spawn(move || {
             let budget = post_commit_walk_budget(&layout_for_worker, deadline);
             let outcome = record_hotspot_trends_with_budget(&repo_root, &db_path, &budget);

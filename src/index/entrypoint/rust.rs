@@ -235,9 +235,8 @@ pub(crate) fn parse_rust_attributes(content: &str) -> Marks {
         return HashMap::new();
     }
 
-    let tree = match parser.parse(content, None) {
-        Some(t) => t,
-        None => return HashMap::new(),
+    let Ok(tree) = crate::index::syntax_tree::parse(&mut parser, content) else {
+        return HashMap::new();
     };
 
     // Query for function_item nodes and their preceding attributes

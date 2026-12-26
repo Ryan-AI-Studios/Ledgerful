@@ -369,9 +369,7 @@ impl ComplexityScorer for NativeComplexityScorer {
             .set_language(&ts_language)
             .map_err(|e| miette::miette!("TS language error: {e}"))?;
 
-        let tree = parser
-            .parse(source, None)
-            .ok_or_else(|| miette::miette!("Failed to parse source"))?;
+        let tree = crate::index::syntax_tree::parse(&mut parser, source)?;
         let root = tree.root_node();
         let ast_incomplete = root.has_error();
 

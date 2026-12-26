@@ -9,9 +9,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let language = tree_sitter_python::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Python content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut edges = Vec::new();
     collect_py_call_edges(path, tree.root_node(), content, &mut edges);

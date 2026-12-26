@@ -22,9 +22,7 @@ pub fn extract_logging_patterns(content: &str) -> Result<Vec<LoggingPattern>> {
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let imports = collect_imports(tree.root_node(), content);
     let has_zap = imports
@@ -149,9 +147,7 @@ pub fn extract_error_handling(content: &str) -> Result<Vec<ErrorHandlingPattern>
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
     collect_go_error_handling(tree.root_node(), content, &mut patterns);
@@ -224,9 +220,7 @@ pub fn extract_telemetry_patterns(content: &str) -> Result<Vec<TelemetryPattern>
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
     let mut stack = vec![tree.root_node()];

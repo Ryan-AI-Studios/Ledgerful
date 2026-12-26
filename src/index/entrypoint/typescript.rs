@@ -129,9 +129,8 @@ pub fn parse_typescript_tests(path: &Path, content: &str) -> Vec<String> {
         return test_names;
     }
 
-    let tree = match parser.parse(content, None) {
-        Some(t) => t,
-        None => return test_names,
+    let Ok(tree) = crate::index::syntax_tree::parse(&mut parser, content) else {
+        return test_names;
     };
 
     // Find describe() and it() and test() calls

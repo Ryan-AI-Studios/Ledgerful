@@ -39,9 +39,7 @@ pub fn extract_logging_patterns(path: &Path, content: &str) -> Result<Vec<Loggin
     let language = super::select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
     collect_ts_logging_patterns(tree.root_node(), content, &mut patterns);
@@ -174,9 +172,7 @@ pub fn extract_error_handling(path: &Path, content: &str) -> Result<Vec<ErrorHan
     let language = super::select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
     collect_ts_error_handling(tree.root_node(), content, &mut patterns);
@@ -269,9 +265,7 @@ pub fn extract_telemetry_patterns(path: &Path, content: &str) -> Result<Vec<Tele
     let language = super::select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut patterns = Vec::new();
     collect_ts_telemetry_patterns(tree.root_node(), content, &mut patterns);

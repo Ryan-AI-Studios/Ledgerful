@@ -1,0 +1,275 @@
+//! 0795: a file that is nested too deeply is refused, not walked.
+
+use super::*;
+use crate::config::model::Config;
+use crate::index::entrypoint::typescript::parse_typescript_tests;
+use crate::index::entrypoint::{
+    detect_python_entrypoints, detect_rust_entrypoints, detect_typescript_entrypoints,
+};
+use crate::index::languages::{self, Language};
+use crate::index::metrics::{ComplexityScorer, NativeComplexityScorer};
+use crate::index::observability::file_patterns;
+use crate::index::orchestrator::ProjectIndexer;
+use crate::index::references::{extract_file_bindings, extract_import_export};
+use crate::semantic::chunker::AstChunker;
+use crate::state::storage::StorageManager;
+use camino::{Utf8Path, Utf8PathBuf};
+use std::path::Path;
+
+fn parser_of(file: &str) -> Parser {
+    let path = Path::new(file);
+    let language: tree_sitter::Language = match path.extension().and_then(|e| e.to_str()) {
+        Some("rs") => tree_sitter_rust::LANGUAGE.into(),
+        Some("py") => tree_sitter_python::LANGUAGE.into(),
+        Some("go") => tree_sitter_go::LANGUAGE.into(),
+        Some("java") => tree_sitter_java::LANGUAGE.into(),
+        Some("cpp") => tree_sitter_cpp::LANGUAGE.into(),
+        _ => languages::typescript::select_ts_language(Some(path)),
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&language).expect("grammar");
+    parser
+}
+
+/// A function around `n` levels of `shape`.
+fn source(file: &str, shape: &str, n: usize) -> String {
+    let nested = |open: &str, inner: &str, close: &str, n: usize| {
+        format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+    };
+    let extension = file.rsplit('.').next().unwrap_or_default();
+    if shape == "block" && extension != "py" {
+        let block = nested("{", "", "}", n);
+        return match extension {
+            "rs" => format!("pub fn a() {{ {block} }}\n"),
+            "go" => format!("package a\nfunc A() {{ {block} }}\n"),
+            "java" => format!("class A {{ void a() {{ {block} }} }}\n"),
+            "cpp" => format!("void a() {{ {block} }}\n"),
+            _ => format!("function a() {{ {block} }}\n"),
+        };
+    }
+    let value = match shape {
+        "sum" => format!("1{}", "+1".repeat(n)),
+        "paren" => nested("(", "1", ")", n),
+        "call" => nested("f(", "1", ")", n),
+        // Every walker goes to the full depth; few calls, because each looks
+        // up all the nodes above it.
+        "calls_outside" => {
+            let calls = n.min(100);
+            let inner = nested("(", "1", ")", n - calls);
+            nested("f(", &inner, ")", calls)
+        }
+        _ => nested("[", "", "]", n),
+    };
+    match extension {
+        "rs" => format!("pub fn a() -> u64 {{ {value} }}\n"),
+        "py" => format!("def a():\n    return {value}\n"),
+        "go" => format!("package a\nfunc A() int {{ return {value} }}\n"),
+        "java" => format!("class A {{ int a() {{ return {value}; }} }}\n"),
+        "cpp" => format!("int a() {{ return {value}; }}\n"),
+        _ => format!("function a() {{ return {value}; }}\n"),
+    }
+}
+
+/// The greatest `n` of `shape` that is read.
+fn most_levels(file: &str, shape: &str) -> usize {
+    let mut parser = parser_of(file);
+    // Each level adds a node or more, so the second is refused.
+    let (mut read, mut refused) = (1, MAX_DEPTH + 1);
+    while refused - read > 1 {
+        let middle = (read + refused) / 2;
+        match parse(&mut parser, source(file, shape, middle)) {
+            Ok(_) => read = middle,
+            Err(_) => refused = middle,
+        }
+    }
+    read
+}
+
+/// Every reader of source text; the errors of those that give one.
+fn read_all(file: &str, content: &str) -> (usize, Vec<miette::Report>) {
+    let path = Path::new(file);
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let parsed = languages::parse_symbols(path, content);
+    let symbols = match &parsed {
+        Ok(Some(symbols)) => symbols.as_slice(),
+        _ => &[],
+    };
+    let found = symbols.len();
+    let language = Language::from_extension(extension).expect("language");
+    let scorer = NativeComplexityScorer::new();
+    let mut errors: Vec<miette::Report> = [
+        languages::extract_calls(path, content, symbols).err(),
+        languages::extract_routes(path, content, symbols).err(),
+        languages::extract_data_models(path, content, symbols).err(),
+        languages::extract_logging_patterns(path, content).err(),
+        languages::extract_error_handling(path, content).err(),
+        languages::extract_telemetry_patterns(path, content).err(),
+        file_patterns(path, content).err(),
+        extract_import_export(path, content).err(),
+        extract_file_bindings(path, content).err(),
+        scorer
+            .score_file(Utf8Path::new(file), content, language)
+            .err(),
+        AstChunker::chunk_file(path, content).err(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    languages::syntax_facts(path, content);
+    match extension {
+        "rs" => {
+            detect_rust_entrypoints(content, symbols);
+        }
+        "py" => {
+            detect_python_entrypoints(content, symbols, file);
+        }
+        "ts" | "js" => {
+            detect_typescript_entrypoints(content, symbols, file);
+            parse_typescript_tests(path, content);
+        }
+        _ => {}
+    }
+    errors.extend(parsed.err());
+    (found, errors)
+}
+
+/// Read the deepest files that are accepted, and far deeper ones, on the stack
+/// that production gives the extractors.
+fn read_at_and_over_the_limit(file: &'static str) {
+    let thread = std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            for shape in ["sum", "paren", "calls_outside", "block"] {
+                let n = most_levels(file, shape);
+                let (found, errors) = read_all(file, &source(file, shape, n));
+                assert!(errors.is_empty(), "{file} {shape} {n}: {errors:?}");
+                assert!(found > 0, "{file} {shape} {n}");
+            }
+            assert!(most_levels(file, "sum") >= 1_000, "{file}");
+            for shape in ["sum", "paren", "call", "block"] {
+                let (found, errors) = read_all(file, &source(file, shape, 20_000));
+                assert_eq!(found, 0, "{file} {shape}");
+                assert!(!errors.is_empty(), "{file} {shape}");
+                assert!(errors.iter().all(is_too_deep), "{file} {shape}: {errors:?}");
+            }
+        })
+        .expect("spawn");
+    thread.join().expect("join");
+}
+
+#[test]
+fn deep_rust_is_refused() {
+    read_at_and_over_the_limit("deep.rs");
+}
+
+#[test]
+fn deep_typescript_is_refused() {
+    read_at_and_over_the_limit("deep.ts");
+}
+
+#[test]
+fn deep_javascript_is_refused() {
+    read_at_and_over_the_limit("deep.js");
+}
+
+#[test]
+fn deep_python_is_refused() {
+    read_at_and_over_the_limit("deep.py");
+}
+
+#[test]
+fn deep_go_is_refused() {
+    read_at_and_over_the_limit("deep.go");
+}
+
+#[test]
+fn deep_java_is_refused() {
+    read_at_and_over_the_limit("Deep.java");
+}
+
+#[test]
+fn deep_cpp_is_refused() {
+    read_at_and_over_the_limit("deep.cpp");
+}
+
+/// The depth of the deepest node, counted another way.
+fn depth_of(tree: &Tree) -> usize {
+    let mut deepest = 0;
+    let mut nodes = vec![(tree.root_node(), 0)];
+    while let Some((node, depth)) = nodes.pop() {
+        deepest = deepest.max(depth);
+        let mut cursor = node.walk();
+        nodes.extend(node.children(&mut cursor).map(|child| (child, depth + 1)));
+    }
+    deepest
+}
+
+#[test]
+fn the_limit_is_the_depth_of_the_deepest_node() {
+    let mut parser = parser_of("a.js");
+    let small = parser.parse(source("a.js", "sum", 10), None).expect("tree");
+    // One term more is one level more.
+    let at_limit = 10 + MAX_DEPTH - depth_of(&small);
+    for (n, depth) in [
+        (at_limit - 1, MAX_DEPTH - 1),
+        (at_limit, MAX_DEPTH),
+        (at_limit + 1, MAX_DEPTH + 1),
+    ] {
+        let text = source("a.js", "sum", n);
+        let tree = parser.parse(&text, None).expect("tree");
+        assert_eq!(depth_of(&tree), depth);
+        let refused = parse(&mut parser, &text).err();
+        assert_eq!(refused, (depth > MAX_DEPTH).then_some(NoTree::TooDeep));
+    }
+}
+
+#[test]
+fn broken_syntax_still_gives_a_tree() {
+    let mut parser = parser_of("a.rs");
+    let tree = parse(&mut parser, "fn a( {{ let = ;").expect("tree");
+    assert!(tree.root_node().has_error());
+}
+
+#[test]
+fn an_index_reads_the_files_beside_a_deep_one() {
+    let repo = tempfile::tempdir().expect("repo");
+    std::fs::create_dir_all(repo.path().join("src")).expect("mkdir");
+    std::fs::write(
+        repo.path().join("src/deep.ts"),
+        source("deep.ts", "sum", 20_000),
+    )
+    .expect("deep");
+    std::fs::write(
+        repo.path().join("src/ok.ts"),
+        "function getUsers(req, res) {}\napp.get('/users', getUsers);\n",
+    )
+    .expect("ok");
+    let state = tempfile::tempdir().expect("state");
+    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 root");
+    let storage = StorageManager::init(&state.path().join("ledger.db")).expect("storage");
+    let mut indexer = ProjectIndexer::new(storage, root, Config::default());
+    indexer.full_index().expect("full index");
+
+    let of = |file: &str| -> (String, i64) {
+        indexer
+            .storage()
+            .get_connection()
+            .query_row(
+                "SELECT parse_status, \
+                 (SELECT COUNT(*) FROM project_symbols WHERE file_id = project_files.id) \
+                 FROM project_files WHERE file_path = ?1",
+                [file],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("file row")
+    };
+    assert_eq!(of("src/deep.ts"), ("PARSE_FAILED".to_string(), 0));
+    assert_eq!(of("src/ok.ts"), ("OK".to_string(), 1));
+
+    // The deep file does not keep the routes of the others from being written.
+    let routes = indexer.extract_routes().expect("routes");
+    assert_eq!(
+        (routes.total_routes, routes.files_skipped, routes.partial),
+        (1, 1, false)
+    );
+}

@@ -11,9 +11,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let language = tree_sitter_rust::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let tree = parse_with_macros(&mut parser, content, &tree).unwrap_or(tree);
     let mut edges = Vec::new();

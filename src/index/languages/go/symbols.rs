@@ -12,9 +12,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let language = tree_sitter_go::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Go content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut symbols = Vec::new();
 

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info};
 
+use crate::index::syntax_tree::on_deep_stack;
 use crate::watch::WatchError;
 use crate::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
 use crate::watch::filters::EventFilter;
@@ -66,7 +67,12 @@ impl Watcher {
 
                     if !watch_events.is_empty() {
                         let batch = WatchBatch::new(watch_events);
-                        (callback.lock())(batch);
+                        let guard = callback.lock();
+                        // The debouncer thread is too small for the extractors.
+                        let run: &WatchCallback = &guard;
+                        if let Err(e) = on_deep_stack(move || run(batch)) {
+                            error!("Watcher could not start a thread for a batch: {e}");
+                        }
                     }
                 }
                 Err(errors) => {

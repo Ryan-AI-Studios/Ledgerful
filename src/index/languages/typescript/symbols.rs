@@ -18,9 +18,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
     let language: tree_sitter::Language = select_ts_language(path);
     parser.set_language(&language).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let query = query_cache::get(if is_tsx(path) {
         &query_cache::TSX_SYMBOLS

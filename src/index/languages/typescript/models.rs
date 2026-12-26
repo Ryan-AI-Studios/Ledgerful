@@ -16,9 +16,7 @@ pub fn extract_data_models(
     let language = super::select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut models = Vec::new();
     collect_ts_data_models(

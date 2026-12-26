@@ -22,9 +22,7 @@ pub fn extract_data_models(
     let language = tree_sitter_rust::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let clap_only = clap_or_error_only_names(tree.root_node(), content);
     let mut models = Vec::new();

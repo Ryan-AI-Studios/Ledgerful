@@ -17,9 +17,12 @@ impl CodeTokenizer {
             return Vec::new();
         }
 
-        let Some(tree) = parser.parse(code, None) else {
-            tracing::warn!("code_tokenizer: failed to parse code");
-            return Vec::new();
+        let tree = match crate::index::syntax_tree::parse(&mut parser, code) {
+            Ok(tree) => tree,
+            Err(err) => {
+                tracing::warn!("code_tokenizer: failed to parse code: {err}");
+                return Vec::new();
+            }
         };
         let mut tokens = HashSet::new();
 
@@ -30,25 +33,27 @@ impl CodeTokenizer {
         result
     }
 
+    /// Without recursion: tantivy calls tokenizers on threads of its own.
     #[allow(clippy::collapsible_if)]
-    fn traverse_nodes(&self, node: tree_sitter::Node, source: &str, tokens: &mut HashSet<String>) {
-        // We only care about identifiers and related tokens
-        let kind = node.kind();
-        if kind == "identifier"
-            || kind == "type_identifier"
-            || kind == "field_identifier"
-            || kind == "function_item"
-        {
-            if let Ok(text) = node.utf8_text(source.as_bytes()) {
-                if text.len() > 1 {
-                    tokens.insert(text.to_string());
+    fn traverse_nodes(&self, root: tree_sitter::Node, source: &str, tokens: &mut HashSet<String>) {
+        let mut nodes = vec![root];
+        while let Some(node) = nodes.pop() {
+            // We only care about identifiers and related tokens
+            let kind = node.kind();
+            if kind == "identifier"
+                || kind == "type_identifier"
+                || kind == "field_identifier"
+                || kind == "function_item"
+            {
+                if let Ok(text) = node.utf8_text(source.as_bytes()) {
+                    if text.len() > 1 {
+                        tokens.insert(text.to_string());
+                    }
                 }
             }
-        }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.traverse_nodes(child, source, tokens);
+            let mut cursor = node.walk();
+            nodes.extend(node.children(&mut cursor));
         }
     }
 }

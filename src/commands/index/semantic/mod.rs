@@ -337,6 +337,7 @@ pub(crate) fn execute_semantic_index(
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(parse_threads)
+        .stack_size(crate::index::syntax_tree::STACK_BYTES)
         .build()
         .map_err(|e| miette::miette!("Failed to build Rayon thread pool: {}", e))?;
 
