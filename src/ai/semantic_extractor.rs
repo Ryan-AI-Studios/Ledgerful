@@ -690,7 +690,8 @@ fn chunk_content(content: &str, max_chars: usize, overlap_chars: usize) -> Vec<S
         let next_start = end.saturating_sub(overlap_chars);
         let mut next_start = content.floor_char_boundary(next_start);
         if next_start <= start {
-            next_start = content.floor_char_boundary(start + 1);
+            // Up, not down: down would be `start` again, for ever.
+            next_start = content.ceil_char_boundary(start + 1);
         }
         if next_start >= content.len() {
             break;
@@ -896,6 +897,16 @@ mod tests {
         let result = parse_llm_response(&response, Path::new("test.rs"), 0);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("nodes"));
+    }
+
+    #[test]
+    fn chunks_end_also_when_the_overlap_is_longer_than_a_chunk() {
+        for letter in ["a", "é", "漢", "🦀"] {
+            let text = letter.repeat(50);
+            let chunks = chunk_content(&text, 10, 20);
+            assert!(chunks.len() <= 50, "{letter}: {}", chunks.len());
+            assert!(text.ends_with(chunks.last().unwrap().as_str()));
+        }
     }
 
     #[test]

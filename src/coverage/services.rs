@@ -344,8 +344,8 @@ pub fn detect_http_client_calls(file_path: &str, content: &str) -> Vec<HttpClien
 
 /// Attempts to extract the first string literal argument from a call pattern.
 fn extract_url_arg(content: &str, pattern: &str) -> Option<String> {
-    let lower = content.to_lowercase();
-    let pos = lower.find(pattern)?;
+    // Same length as `content`, unlike `to_lowercase`: `İ` gets longer there.
+    let pos = content.to_ascii_lowercase().find(pattern)?;
     let after = &content[pos + pattern.len()..];
     // Look for a string literal (quoted)
     let after_trimmed = after.trim_start();
@@ -763,6 +763,21 @@ mod tests {
 
     fn wrap_routes(routes: Vec<ApiRoute>) -> Vec<ApiRouteSource> {
         routes.into_iter().map(ApiRouteSource::from_route).collect()
+    }
+
+    /// Lower case letters can be longer or shorter than the capital ones, so a
+    /// place in a lowered copy is no place in the text.
+    #[test]
+    fn the_url_of_a_call_is_found_behind_letters_that_change_length() {
+        for letter in ["a", "İ", "ẞ", "K", "Ⱥ", "漢"] {
+            for count in 0..6 {
+                let before = letter.repeat(count);
+                let text = format!("const s = \"{before}\";\nFetch(\"/é/{letter}\");");
+                let calls = detect_http_client_calls("a.ts", &text);
+                assert_eq!(calls.len(), 1, "{text}");
+                assert_eq!(calls[0].target_pattern, format!("/é/{letter}"), "{text}");
+            }
+        }
     }
 
     #[test]
