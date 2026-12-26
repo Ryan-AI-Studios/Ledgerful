@@ -240,7 +240,7 @@ pub fn execute_dead_code_with_prompt(
 
     if json {
         scorer.precompute()?;
-        // Honest truncation: scan_repo short-circuits at its arg, so overfetch
+        // Honest truncation: scan_repo returns at most its arg, so overfetch
         // limit+1 and compare length (cannot infer from len == limit alone).
         let scan_cap = limit.saturating_add(1).max(1);
         let mut all_findings = scorer.scan_repo(scan_cap)?;
@@ -279,9 +279,8 @@ pub fn execute_dead_code_with_prompt(
     // `--prune` is active, silently truncating the candidate list would hide
     // qualifying symbols from the prune loop (M2 from Claude cross-review), so
     // we only truncate the display copy and let the prune loop see every
-    // qualifying finding the scorer returned. The scorer itself already
-    // short-circuits at `limit` for performance; when pruning we ask for a
-    // larger ceiling so the loop is not artificially capped by the display
+    // qualifying finding the scorer returned. The scorer itself returns at
+    // most `limit` findings; when pruning we ask for a larger ceiling so the loop is not artificially capped by the display
     // limit.
     let mut display_findings = all_findings.clone();
     display_findings.sort_by(|a, b| {
@@ -307,7 +306,7 @@ pub fn execute_dead_code_with_prompt(
     if prune {
         // When pruning, re-scan with a larger ceiling so the display `--limit`
         // does not artificially cap the prune candidate set. The scorer
-        // short-circuits at its `limit` argument, so we only pay for a second
+        // returns at most `limit` findings, so we only pay for a second
         // scan when the first one actually hit the cap
         // (`all_findings.len() >= limit`); otherwise the first scan already
         // returned every qualifying symbol and we reuse it (perf note from
@@ -1582,7 +1581,7 @@ mod tests {
 
     #[test]
     fn truncated_flag_from_overfetch_honesty() {
-        // scan_repo short-circuits at its arg — honest truncated requires
+        // scan_repo returns at most its arg — honest truncated requires
         // overfetch (limit+1) then len > limit (C2).
         let limit = 2usize;
         let overfetch_len = 3usize; // would come from scan_repo(limit + 1)

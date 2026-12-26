@@ -2840,6 +2840,45 @@ mod tests {
         assert_eq!(forward, expected, "path-first three findings");
     }
 
+    /// 0794: the strongest finding is kept, also when its file comes last.
+    #[test]
+    fn scan_repo_limit_keeps_the_highest_confidence() {
+        let (storage, _cozo) = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        seed_rs_edge_and_mapping(conn);
+        for i in 0..5 {
+            let file_id = insert_project_file(conn, &format!("src/dead_{i}.rs"));
+            insert_project_symbol(
+                conn,
+                file_id,
+                &format!("unused_{i}"),
+                "Function",
+                Some(10),
+                Some(40),
+                None,
+            );
+            // Only the last one is without a test.
+            if i < 4 {
+                conn.execute(
+                    "INSERT INTO test_mapping (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id, mapping_kind, last_indexed_at)
+                     SELECT m.id, m.file_id, s.id, s.file_id, 'IMPORT', '2026-01-01'
+                     FROM project_symbols s, project_symbols m WHERE s.file_id = ?1 AND m.symbol_name = 'entry_main'",
+                    [file_id],
+                )
+                .unwrap();
+            }
+        }
+        let mut config = default_config();
+        config.confidence_threshold = 0.1;
+        let repo = tempfile::tempdir().unwrap();
+        let scorer = ConfidenceScorer::new(&storage, &config, repo.path(), false);
+        let all = scorer.scan_repo(50).unwrap();
+        assert!(all.iter().any(|f| f.symbol_name == "unused_0"));
+        let first = scorer.scan_repo(1).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].symbol_name, "unused_4");
+    }
+
     /// 0619 (Codex round 1, P2): two same-named methods on different types in
     /// one file, inserted forward or reversed. `entry_main` calls `Live::run`
     /// only. Runs the CLI path (`precompute()` then `scan_repo(1)`) and returns

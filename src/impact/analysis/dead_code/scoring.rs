@@ -224,7 +224,9 @@ impl<'a> ConfidenceScorer<'a> {
         Ok(explanation)
     }
 
-    /// Full-repo scan (used by the standalone `dead-code` command).
+    /// Full-repo scan (used by the standalone `dead-code` command): the `limit`
+    /// findings with the highest confidence. Every symbol is scored, as the
+    /// strongest finding can be in the last file; call `precompute` before.
     pub fn scan_repo(&self, limit: usize) -> Result<Vec<DeadCodeFinding>> {
         let start = std::time::Instant::now();
         let symbols = self.get_all_symbols()?;
@@ -250,12 +252,11 @@ impl<'a> ConfidenceScorer<'a> {
             let ranges = range_map.get(&key).map(Vec::as_slice).unwrap_or(empty);
             if let Some(finding) = self.score_symbol_inner(symbol, file_path, true, ranges)? {
                 findings.push(finding);
-                if findings.len() >= limit {
-                    break;
-                }
             }
         }
-        findings.sort_unstable();
+        // Stable: symbols of one name in one file stay in the order of the file.
+        findings.sort();
+        findings.truncate(limit);
         debug!(
             total_symbols,
             scanned,

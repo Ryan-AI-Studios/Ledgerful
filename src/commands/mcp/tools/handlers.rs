@@ -440,13 +440,14 @@ pub(super) fn dead_code_response(
     limit: usize,
 ) -> miette::Result<Value> {
     use crate::index::call_graph::{CallGraphState, call_graph_state};
-    let scorer = crate::impact::analysis::dead_code::ConfidenceScorer::new(
+    let mut scorer = crate::impact::analysis::dead_code::ConfidenceScorer::new(
         storage,
         &config.dead_code,
         root,
         false,
     )
     .with_path_include(true, true);
+    scorer.precompute()?;
 
     let state = match call_graph_state(storage.get_connection())? {
         CallGraphState::Complete => None,

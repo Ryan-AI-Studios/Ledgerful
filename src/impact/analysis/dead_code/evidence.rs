@@ -1368,8 +1368,8 @@ impl<'a> ConfidenceScorer<'a> {
                            pf.file_path",
             )
             .into_diagnostic()?;
-        // 0619: `scan_repo` stops at `--limit` while walking these rows, so
-        // they come in a total semantic order (file, span, then the unique
+        // 0619: `scan_repo` keeps this order between equal findings when it
+        // cuts at `--limit`, so the rows come in a total semantic order (file, span, then the unique
         // (qualified_name, kind) within a file), not row-id order.
         let rows = stmt
             .query_map([], |row| {
