@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### Calls in scripts are linked more strictly (0788)
 
-`expression.name()` in a script is linked to a method only, not to a plain function of that name. An imported function of a Node module, and a function of a test file that a file outside tests does not import, are no longer linked by name. Plain calls follow aliases such as `@/lib/x` and default imports. So `structuralCouplings`, `blastRadius` and the callers in a report lose wrong entries and gain some that were `AMBIGUOUS`. Run `ledgerful index --incremental` once after the update. No migration and no `schemaVersion` change.
+`expression.name()` in a script is linked to a method only, not to a plain function of that name. The exception is a module loaded in the call, `require('./x').name()`. An imported function of a Node module, and a function of a test file that a file outside tests does not import, are no longer linked by name. Plain calls follow aliases such as `@/lib/x` and default imports. Files in a top-level `__tests__` or `spec` folder count as tests, as in any other place. So `structuralCouplings`, `blastRadius` and the callers in a report lose wrong entries and gain some that were `AMBIGUOUS`. Run `ledgerful index --incremental` once after the update. No migration and no `schemaVersion` change.
 
 ### `.mjs`, `.cjs`, `.mts` and `.cts` files are indexed (0787)
 

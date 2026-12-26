@@ -462,7 +462,7 @@ fn an_alias_stands_for_the_source_folder_and_not_for_a_feature() {
         // Without `src` either folder can be meant.
         ("web/app/page.tsx", "Tab", "AMBIGUOUS"),
         ("web/app/page.tsx", "only", "web/app/only.ts:only"),
-        ("test/page.test.ts", "price", "AMBIGUOUS"),
+        ("test/page.test.ts", "price", "src/utils/index.ts:price"),
         ("packages/admin/src/page.tsx", "Button", "AMBIGUOUS"),
         (
             "packages/admin/src/page.tsx",
@@ -474,6 +474,65 @@ fn an_alias_stands_for_the_source_folder_and_not_for_a_feature() {
         assert_eq!(call(project, caller, name), expected, "{caller} {name}");
         assert_eq!(tag(project, caller, name), expected, "{caller} {name}");
     }
+}
+
+/// The project of a file is the folder with its `package.json` or `tsconfig.json`.
+#[test]
+fn an_alias_stays_in_the_project_of_the_caller() {
+    let own = "import { Row } from '@/ui';";
+    let base: Vec<File> = vec![
+        ("package.json", "{}", &[]),
+        ("packages/ui/package.json", "{}", &[]),
+        ("packages/ui/src/Row.tsx", "", &["Row"]),
+        ("packages/web/package.json", "{}", &[]),
+        ("packages/web/src/ui/Row.tsx", "", &["Row"]),
+        ("packages/admin/package.json", "{}", &[]),
+    ];
+    let callers = [
+        "packages/admin/src/page.tsx",
+        "packages/admin/src/cart/page.tsx",
+        "packages/admin/tests/page.test.tsx",
+        "packages/admin/app/page.tsx",
+    ];
+    // Where the caller's project has it, and whether that is found.
+    for (file, linked) in [
+        (None, false),
+        (Some("packages/admin/src/ui/Row.tsx"), true),
+        (Some("packages/admin/src/ui.tsx"), true),
+        (Some("packages/admin/ui/Row.tsx"), true),
+        (Some("packages/admin/lib/ui/Row.tsx"), true),
+        (Some("packages/zoo/src/ui/Row.tsx"), false),
+        (Some("ui/Row.tsx"), false),
+    ] {
+        for caller in callers {
+            for tests_config in [false, true] {
+                let mut project = base.clone();
+                project.push((caller, own, &[]));
+                if tests_config {
+                    project.push(("packages/admin/tests/tsconfig.json", "{}", &[]));
+                    project.push(("packages/admin/src/cart/package.json", "{}", &[]));
+                }
+                project.extend(file.map(|file| (file, "", &["Row"][..])));
+                let expected = match file {
+                    Some(file) if linked => format!("{file}:Row"),
+                    _ => "AMBIGUOUS".to_string(),
+                };
+                assert_eq!(call(&project, caller, "Row"), expected, "{caller} {file:?}");
+                assert_eq!(tag(&project, caller, "Row"), expected, "{caller} {file:?}");
+            }
+        }
+    }
+}
+
+/// Without `@/` nothing says which folder is meant.
+#[test]
+fn a_file_goes_before_a_folder_only_beside_it() {
+    let project: &[File] = &[
+        ("apps/a/src/ui/Row.tsx", "", &["Row"]),
+        ("apps/b/src/ui/Row/index.tsx", "", &["Row"]),
+        ("apps/b/src/page.tsx", "import { Row } from 'ui/Row';", &[]),
+    ];
+    assert_eq!(call(project, "apps/b/src/page.tsx", "Row"), "AMBIGUOUS");
 }
 
 #[test]
