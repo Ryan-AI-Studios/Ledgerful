@@ -143,7 +143,7 @@ impl ReadMacro {
         for token in tokens.children(&mut cursor) {
             let text = &content[token.byte_range()];
             match text {
-                "<" if generics > 0 || matches!(before, "" | "::") => generics += 1,
+                "<" if generics > 0 || !is_value_end(before) => generics += 1,
                 ">" => generics = generics.saturating_sub(1),
                 ">>" => generics = generics.saturating_sub(2),
                 _ => {}
@@ -164,6 +164,11 @@ impl ReadMacro {
             edits,
         })
     }
+}
+
+/// Whether a value can end with `token`, so that `<` after it compares.
+fn is_value_end(token: &str) -> bool {
+    token.ends_with(|c: char| c.is_alphanumeric() || "_)]}\"'?".contains(c))
 }
 
 fn with_calls(content: &str, macros: &[ReadMacro]) -> Vec<u8> {
@@ -252,6 +257,10 @@ mod tests {
             (
                 "assert_eq!(matches!(a.collect::<Map<_, _>>().len(), 0), true); assert_eq!(load(), 1);",
                 &["f>collect", "f>len", "f>load"],
+            ),
+            (
+                "assert!(matches!(size() < 2, true) && other());",
+                &["f>size", "f>other"],
             ),
             // The error stands beside the macro here.
             (
