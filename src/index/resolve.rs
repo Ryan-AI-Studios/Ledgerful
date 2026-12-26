@@ -12,11 +12,12 @@ use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::languages::typescript::has_minified_name;
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
 use crate::index::std_methods::is_std_method;
+use crate::index::test_mapping::is_test_path;
 use std::collections::{HashMap, HashSet};
 
 mod imports;
 pub use imports::{FileBindings, ImportIndex, Imports};
-pub(crate) use imports::{PathTarget, resolve_tag};
+pub(crate) use imports::{PathTarget, resolve_loaded, resolve_tag};
 mod reach;
 pub(crate) use reach::{
     META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
@@ -111,7 +112,7 @@ pub fn file_family(path: &str) -> Option<Family> {
 pub struct FileFact {
     pub family: Option<Family>,
     /// In a `tests`, `benches` or `examples` folder of a crate or of the
-    /// repository.
+    /// repository, or a script that is a test by its path.
     pub test_program: bool,
     /// A `.min.js`, `.min.mjs` or `.min.cjs` file: its names are generated, so a call never matches one.
     pub minified: bool,
@@ -139,9 +140,11 @@ pub fn file_facts<'a>(files: impl IntoIterator<Item = (i64, &'a str)>) -> FileFa
     files
         .iter()
         .map(|(id, path)| {
+            let family = file_family(path);
             let fact = FileFact {
-                family: file_family(path),
-                test_program: in_test_folder(path, &crate_roots),
+                family,
+                test_program: in_test_folder(path, &crate_roots)
+                    || (family == Some(Family::Script) && is_test_path(path)),
                 minified: has_minified_name(path),
             };
             (*id, fact)
@@ -315,11 +318,19 @@ impl ResolveInput<'_> {
     /// file only when a `use` or `mod` of the calling file names it, or when the
     /// file has a glob import (key `*`), and then no test program. Without one,
     /// `name` is a closure, a parameter or a macro's function.
+    ///
+    /// A script can reach other files in ways that are not followed, so there only
+    /// the tests are left out (0788).
     fn retain_plain_targets(&self, name: &str, matches: &mut Vec<&ResolveCandidate>) {
-        if self.family(self.caller_file_id) != Some(Family::Rust) {
-            return;
-        }
         let bound = self.caller_bindings.contains_key(name);
+        match self.family(self.caller_file_id) {
+            Some(Family::Rust) => {}
+            Some(Family::Script) => {
+                matches.retain(|c| bound || c.file_id == self.caller_file_id || self.reaches(c));
+                return;
+            }
+            _ => return,
+        }
         let glob = self.caller_bindings.contains_key("*");
         matches.retain(|c| {
             !c.qualified_name.contains('.')
@@ -419,6 +430,27 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
     } else {
         result
     }
+}
+
+/// `expression.name(..)` in a script, where nothing says what the expression is:
+/// it reaches a method, never a plain function that shares the name, such as a
+/// `count` of the project for `page.getByRole(..).count()` (0788). `None` for
+/// every other call.
+pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveResult> {
+    let name = input.callee_name;
+    if input.family(input.caller_file_id) != Some(Family::Script) || name.contains('.') {
+        return None;
+    }
+    let candidates = input
+        .candidates_by_bare_name
+        .get(name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut matches = input.callable(candidates);
+    matches.retain(|c| {
+        c.qualified_name.contains('.') && (c.file_id == input.caller_file_id || input.reaches(c))
+    });
+    Some(pick_by_name(input.caller_file_id, name, matches))
 }
 
 /// Every call that is not a Rust method call.
@@ -1122,6 +1154,54 @@ mod tests {
         let c = cand(4, 50, "stop", "stop", "Function");
         let r = run_in_files("stop", 50, vec![c], &[]);
         assert_eq!(r.callee_symbol_id, Some(4));
+    }
+
+    /// 0788: `text.split(..).at(-1)` is no call of a function `at`.
+    #[test]
+    fn a_method_of_an_expression_in_a_script_is_never_a_plain_function() {
+        let answer = |name: &str, caller_file_id: i64, functions: &[(i64, &str)]| {
+            let (by_bare, by_qn) = maps(
+                functions
+                    .iter()
+                    .enumerate()
+                    .map(|(id, (file_id, qn))| {
+                        let bare = qn.rsplit('.').next().unwrap();
+                        cand(id as i64, *file_id, bare, qn, "Function")
+                    })
+                    .collect(),
+            );
+            let files = file_facts([
+                (10, "src/a.rs"),
+                (20, "web/a.ts"),
+                (30, "web/b.ts"),
+                (40, "web/b.test.ts"),
+            ]);
+            resolve_script_method(&ResolveInput {
+                callee_name: name,
+                caller_file_id,
+                candidates_by_bare_name: &by_bare,
+                candidates_by_qualified: &by_qn,
+                caller_module_path: None,
+                caller_bindings: &empty_bindings(),
+                module_path_by_file: &empty_modules(),
+                rust_method_call: None,
+                files: &files,
+                imports: None,
+                reach: None,
+            })
+            .map(|found| found.callee_symbol_id)
+        };
+        assert_eq!(answer("at", 20, &[(30, "at")]), Some(None));
+        assert_eq!(answer("at", 20, &[(20, "at")]), Some(None));
+        assert_eq!(
+            answer("at", 20, &[(30, "at"), (30, "List.at")]),
+            Some(Some(1))
+        );
+        assert_eq!(answer("at", 20, &[(40, "List.at")]), Some(None));
+        assert_eq!(answer("at", 40, &[(40, "List.at")]), Some(Some(0)));
+        // The other rules stay for these.
+        assert_eq!(answer("list.at", 20, &[(30, "at")]), None);
+        assert_eq!(answer("at", 10, &[(10, "at")]), None);
     }
 
     #[test]

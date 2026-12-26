@@ -299,6 +299,289 @@ fn a_relative_script_import_means_one_file() {
     }
 }
 
+/// 0788: an alias of a `tsconfig`, a module of Node, a default import and names
+/// that no import explains.
+#[test]
+fn a_script_import_that_is_not_relative_is_followed_by_its_end() {
+    let project: &[File] = &[
+        ("apps/a/src/lib/api/user.ts", "", &["load", "save"]),
+        ("apps/a/src/lib/mock/user.ts", "", &["load", "save"]),
+        ("apps/b/src/lib/api/user.ts", "", &["load"]),
+        ("apps/a/src/ui/index.ts", "", &[]),
+        ("apps/a/src/ui/draw.ts", "", &["draw"]),
+        ("apps/b/src/draw.ts", "", &["draw"]),
+        (
+            "apps/a/src/tools.ts",
+            "",
+            &["relative", "assert", "inspect", "only"],
+        ),
+        ("apps/a/src/util.ts", "", &["format", "inspect"]),
+        ("apps/a/src/tools.test.ts", "", &["get", "only_in_test"]),
+        (
+            "apps/a/src/page.ts",
+            "import { load, save as store } from '@/lib/api/user';\n\
+             import { load as fake } from '@/lib/mock/user.js';\n\
+             import { draw } from '@/ui';\nimport { only } from '@acme/other';",
+            &[],
+        ),
+        (
+            "apps/b/src/page.ts",
+            "import { load } from '@/lib/api/user';",
+            &[],
+        ),
+        (
+            "apps/c/src/page.ts",
+            "import { load } from '@/lib/api/user';",
+            &[],
+        ),
+        (
+            "apps/a/src/node.mjs",
+            "import { relative } from 'node:path';\nimport assert from 'assert';\n\
+             import { format } from 'util';\nimport { inspect } from 'node:util';",
+            &[],
+        ),
+        (
+            "apps/a/src/default.ts",
+            "import draw from './ui/draw';",
+            &[],
+        ),
+        ("apps/a/src/none.ts", "", &[]),
+        ("apps/a/src/none.test.ts", "", &[]),
+    ];
+    for (caller, name, expected) in [
+        (
+            "apps/a/src/page.ts",
+            "load",
+            "apps/a/src/lib/api/user.ts:load",
+        ),
+        (
+            "apps/a/src/page.ts",
+            "store",
+            "apps/a/src/lib/api/user.ts:save",
+        ),
+        (
+            "apps/a/src/page.ts",
+            "fake",
+            "apps/a/src/lib/mock/user.ts:load",
+        ),
+        ("apps/a/src/page.ts", "draw", "apps/a/src/ui/draw.ts:draw"),
+        // Nothing says that this package is not in the project.
+        ("apps/a/src/page.ts", "only", "apps/a/src/tools.ts:only"),
+        (
+            "apps/b/src/page.ts",
+            "load",
+            "apps/b/src/lib/api/user.ts:load",
+        ),
+        ("apps/c/src/page.ts", "load", "AMBIGUOUS"),
+        ("apps/a/src/node.mjs", "relative", "UNRESOLVED"),
+        ("apps/a/src/node.mjs", "assert", "UNRESOLVED"),
+        ("apps/a/src/node.mjs", "format", "UNRESOLVED"),
+        ("apps/a/src/node.mjs", "inspect", "UNRESOLVED"),
+        (
+            "apps/a/src/default.ts",
+            "draw",
+            "apps/a/src/ui/draw.ts:draw",
+        ),
+        // Without an import: the only one of the name, but not one of a test.
+        ("apps/a/src/none.ts", "only", "apps/a/src/tools.ts:only"),
+        ("apps/a/src/none.ts", "get", "UNRESOLVED"),
+        (
+            "apps/a/src/none.test.ts",
+            "get",
+            "apps/a/src/tools.test.ts:get",
+        ),
+    ] {
+        assert_eq!(call(project, caller, name), expected, "{caller} {name}");
+    }
+}
+
+/// Two apps: one has the module as a file, the other as a folder.
+#[test]
+fn the_nearest_one_is_meant_whether_file_or_folder() {
+    let own = "import { load } from '@/lib/api';";
+    let project: &[File] = &[
+        ("apps/web/src/lib/api/index.ts", "", &["load"]),
+        ("apps/admin/src/lib/api.ts", "", &["load"]),
+        ("apps/both/src/lib/api.ts", "", &["load"]),
+        ("apps/both/src/lib/api/more.ts", "", &["load"]),
+        ("apps/web/src/page.ts", own, &[]),
+        ("apps/admin/src/page.ts", own, &[]),
+        ("apps/both/src/page.ts", own, &[]),
+        ("apps/other/src/page.ts", own, &[]),
+    ];
+    for (caller, expected) in [
+        ("apps/web/src/page.ts", "apps/web/src/lib/api/index.ts:load"),
+        ("apps/admin/src/page.ts", "apps/admin/src/lib/api.ts:load"),
+        ("apps/both/src/page.ts", "apps/both/src/lib/api.ts:load"),
+        ("apps/other/src/page.ts", "AMBIGUOUS"),
+    ] {
+        assert_eq!(call(project, caller, "load"), expected, "{caller}");
+        assert_eq!(tag(project, caller, "load"), expected, "{caller}");
+    }
+}
+
+/// A folder deeper in the program can have the same path as the alias.
+#[test]
+fn an_alias_stands_for_the_source_folder_and_not_for_a_feature() {
+    let project: &[File] = &[
+        ("src/utils/index.ts", "", &["price"]),
+        ("src/cart/utils/index.ts", "", &["price"]),
+        ("src/ui/Row.tsx", "", &["Row"]),
+        ("src/cart/ui/Row.tsx", "", &["Row"]),
+        ("web/ui/Tab.tsx", "", &["Tab"]),
+        ("web/app/ui/Tab.tsx", "", &["Tab"]),
+        ("web/app/only.ts", "", &["only"]),
+        (
+            "src/cart/page.tsx",
+            "import { price } from '@/utils';\nimport { Row } from '@/ui/Row';",
+            &[],
+        ),
+        (
+            "web/app/page.tsx",
+            "import { Tab } from '@/ui/Tab';\nimport { only } from '@/only';",
+            &[],
+        ),
+        ("test/page.test.ts", "import { price } from '@/utils';", &[]),
+        // The folder `packages` is no source folder of `admin`.
+        ("packages/ui/src/Button.tsx", "", &["Button"]),
+        ("packages/web/src/ui/Button.tsx", "", &["Button"]),
+        (
+            "packages/admin/src/page.tsx",
+            "import { Button } from '@/ui';\nimport { Card } from '@/kit/Card';",
+            &[],
+        ),
+        // `@/` can also stand for the folder that `src` is in.
+        ("packages/admin/kit/Card.tsx", "", &["Card"]),
+        ("packages/web/kit/Card.tsx", "", &["Card"]),
+        ("src/fs/promises.tsx", "", &["Read"]),
+        ("src/read.tsx", "import Read from 'fs/promises';", &[]),
+    ];
+    for (caller, name, expected) in [
+        ("src/cart/page.tsx", "price", "src/utils/index.ts:price"),
+        ("src/cart/page.tsx", "Row", "src/ui/Row.tsx:Row"),
+        // Without `src` either folder can be meant.
+        ("web/app/page.tsx", "Tab", "AMBIGUOUS"),
+        ("web/app/page.tsx", "only", "web/app/only.ts:only"),
+        ("test/page.test.ts", "price", "src/utils/index.ts:price"),
+        ("packages/admin/src/page.tsx", "Button", "AMBIGUOUS"),
+        (
+            "packages/admin/src/page.tsx",
+            "Card",
+            "packages/admin/kit/Card.tsx:Card",
+        ),
+        ("src/read.tsx", "Read", "UNRESOLVED"),
+    ] {
+        assert_eq!(call(project, caller, name), expected, "{caller} {name}");
+        assert_eq!(tag(project, caller, name), expected, "{caller} {name}");
+    }
+}
+
+/// The project of a file is the folder with its `package.json` or `tsconfig.json`.
+#[test]
+fn an_alias_stays_in_the_project_of_the_caller() {
+    let own = "import { Row } from '@/ui';";
+    let base: Vec<File> = vec![
+        ("package.json", "{}", &[]),
+        ("packages/ui/package.json", "{}", &[]),
+        ("packages/ui/src/Row.tsx", "", &["Row"]),
+        ("packages/web/package.json", "{}", &[]),
+        ("packages/web/src/ui/Row.tsx", "", &["Row"]),
+        ("packages/admin/package.json", "{}", &[]),
+    ];
+    let callers = [
+        "packages/admin/src/page.tsx",
+        "packages/admin/src/cart/page.tsx",
+        "packages/admin/tests/page.test.tsx",
+        "packages/admin/app/page.tsx",
+    ];
+    // Where the caller's project has it, and whether that is found.
+    for (file, linked) in [
+        (None, false),
+        (Some("packages/admin/src/ui/Row.tsx"), true),
+        (Some("packages/admin/src/ui.tsx"), true),
+        (Some("packages/admin/ui/Row.tsx"), true),
+        (Some("packages/admin/lib/ui/Row.tsx"), true),
+        (Some("packages/zoo/src/ui/Row.tsx"), false),
+        (Some("ui/Row.tsx"), false),
+    ] {
+        for caller in callers {
+            for tests_config in [false, true] {
+                let mut project = base.clone();
+                project.push((caller, own, &[]));
+                if tests_config {
+                    project.push(("packages/admin/tests/tsconfig.json", "{}", &[]));
+                    project.push(("packages/admin/src/cart/package.json", "{}", &[]));
+                }
+                project.extend(file.map(|file| (file, "", &["Row"][..])));
+                let expected = match file {
+                    Some(file) if linked => format!("{file}:Row"),
+                    _ => "AMBIGUOUS".to_string(),
+                };
+                assert_eq!(call(&project, caller, "Row"), expected, "{caller} {file:?}");
+                assert_eq!(tag(&project, caller, "Row"), expected, "{caller} {file:?}");
+            }
+        }
+    }
+}
+
+/// Without `@/` nothing says which folder is meant.
+#[test]
+fn a_file_goes_before_a_folder_only_beside_it() {
+    let project: &[File] = &[
+        ("apps/a/src/ui/Row.tsx", "", &["Row"]),
+        ("apps/b/src/ui/Row/index.tsx", "", &["Row"]),
+        ("apps/b/src/page.tsx", "import { Row } from 'ui/Row';", &[]),
+    ];
+    assert_eq!(call(project, "apps/b/src/page.tsx", "Row"), "AMBIGUOUS");
+}
+
+#[test]
+fn a_file_of_the_tests_is_no_target_of_other_code() {
+    for helper in ["__tests__/helpers.ts", "spec/helpers.ts", "src/a.test.ts"] {
+        let project: [File; 2] = [(helper, "", &["get"]), ("src/page.ts", "", &[])];
+        assert_eq!(
+            call(&project, "src/page.ts", "get"),
+            "UNRESOLVED",
+            "{helper}"
+        );
+    }
+}
+
+/// Each call of a script as the builder of the graph links it.
+#[test]
+fn a_call_of_an_expression_goes_to_a_method_or_the_module_loaded_there() {
+    let project = |text: &'static str| -> Vec<File> {
+        vec![
+            ("src/fmt.js", "", &["form", "count", "Page.count"]),
+            ("src/other.js", "", &["form", "join"]),
+            ("src/log.js", "", &["Logger.info"]),
+            ("src/more.js", "", &["Other.info"]),
+            ("src/page.js", text, &[]),
+        ]
+    };
+    for (text, expected) in [
+        ("require('./fmt').form(1);", "src/fmt.js:form"),
+        ("(await import('./fmt.js')).form(1);", "src/fmt.js:form"),
+        ("(await import(\"./other\"))?.form(1);", "src/other.js:form"),
+        ("require('./fmt').join();", "UNRESOLVED"),
+        ("require('./log').info('a');", "src/log.js:Logger.info"),
+        ("require('./fmt').info('a');", "UNRESOLVED"),
+        ("require('node:path').join('a');", "UNRESOLVED"),
+        ("require(name).join();", "UNRESOLVED"),
+        ("page.locator('a').count();", "src/fmt.js:Page.count"),
+        ("page.locator('a').form();", "UNRESOLVED"),
+    ] {
+        let path = Path::new("src/page.js");
+        let calls = crate::index::languages::extract_calls(path, text, &[]).unwrap();
+        // The outermost call comes first.
+        let edge = &calls[0];
+        let found = answer(&project(text), "src/page.js", &edge.callee_name, |input| {
+            crate::index::call_graph::resolve_edge(edge, input)
+        });
+        assert_eq!(found, expected, "{text}");
+    }
+}
+
 #[test]
 fn a_python_from_import_names_the_module() {
     let project: &[File] = &[

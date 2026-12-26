@@ -6,7 +6,8 @@ use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
     RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row, resolve_tag, rust_method_call, unlinked_call,
+    resolve_candidate_from_row, resolve_loaded, resolve_script_method, resolve_tag,
+    rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -238,14 +239,20 @@ fn innermost<'r>(
         .map(|(row, ..)| row)
 }
 
-/// The target of a call: none for a value of the name, and for a JSX tag only a
-/// function that the file declares or imports.
+/// The target of a call: none for a value of the name, for a JSX tag only a
+/// function that the file declares or imports, and for `x().name()` in a script
+/// only a method.
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     match call.call_kind {
         CallKind::Dynamic => unlinked_call(&call.callee_name),
         CallKind::Direct if call.evidence.starts_with("jsx:") => resolve_tag(&input),
         // `<UI.Box />`: nothing says which `UI` it is.
         _ if call.evidence.starts_with("jsx:") => unlinked_call(&call.callee_name),
+        CallKind::MethodCall if call.evidence.starts_with("method_call:") => {
+            resolve_loaded(&input, &call.evidence)
+                .or_else(|| resolve_script_method(&input))
+                .unwrap_or_else(|| resolve_callee(input))
+        }
         _ => resolve_callee(input),
     }
 }

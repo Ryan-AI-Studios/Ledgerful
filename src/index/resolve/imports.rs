@@ -9,8 +9,10 @@ use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, resolved, unresolved};
 use crate::index::bindings::BindingInfo;
 use crate::index::module_path::expand_rooted_callee;
+use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// file_id → bound name → binding.
 pub type FileBindings = HashMap<i64, HashMap<String, BindingInfo>>;
@@ -21,6 +23,61 @@ const MAX_RE_EXPORTS: usize = 4;
 /// Extensions that a relative script import may leave out, first come first served:
 /// a source before the file built from it.
 const SCRIPT_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// The modules of Node, which are written with or without `node:`.
+const NODE_MODULES: [&str; 51] = [
+    "assert",
+    "assert/strict",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "dns/promises",
+    "domain",
+    "events",
+    "fs",
+    "fs/promises",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "inspector/promises",
+    "module",
+    "net",
+    "os",
+    "path",
+    "path/posix",
+    "path/win32",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "readline/promises",
+    "repl",
+    "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "string_decoder",
+    "timers",
+    "timers/promises",
+    "tls",
+    "tty",
+    "url",
+    "util",
+    "util/types",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
 
 /// Where each indexed file stands, for imports.
 #[derive(Debug, Clone, Default)]
@@ -33,6 +90,9 @@ pub struct ImportIndex {
     /// file_id → folder of its Cargo package.
     package_of: HashMap<i64, String>,
     packages: HashMap<String, Package>,
+    /// Folder of a JavaScript project → whether it has a `package.json`; the others
+    /// have a `tsconfig.json` or `jsconfig.json`.
+    script_projects: HashMap<String, bool>,
 }
 
 /// What [`ResolveInput`] needs to follow an import.
@@ -93,7 +153,7 @@ struct Found<'a> {
 
 impl ImportIndex {
     /// `files` are all indexed files. The `Cargo.toml` files above the Rust
-    /// ones are read from `repo_root`.
+    /// ones, and the project files above the scripts, are read from `repo_root`.
     pub fn new<'a>(repo_root: &Path, files: impl IntoIterator<Item = (i64, &'a str)>) -> Self {
         Self::with_manifests(files, |path| {
             std::fs::read_to_string(repo_root.join(path)).ok()
@@ -112,14 +172,27 @@ impl ImportIndex {
             index.paths.insert(id, path);
         }
 
-        let mut folders: HashSet<String> = HashSet::new();
-        for path in index.paths.values().filter(|path| path.ends_with(".rs")) {
-            let mut folder = parent(path);
-            while folders.insert(folder.to_string()) && !folder.is_empty() {
-                folder = parent(folder);
+        let folders_above = |family: Family| {
+            let mut folders: HashSet<String> = HashSet::new();
+            let paths = index.paths.values();
+            for path in paths.filter(|path| super::file_family(path) == Some(family)) {
+                let mut folder = parent(path);
+                while folders.insert(folder.to_string()) && !folder.is_empty() {
+                    folder = parent(folder);
+                }
             }
-        }
-        let manifests: HashMap<String, toml::Table> = folders
+            folders
+        };
+        let script_projects = folders_above(Family::Script)
+            .into_iter()
+            .filter_map(|folder| {
+                let has = |name: &str| read(&in_folder(&folder, name)).is_some();
+                let package = has("package.json");
+                (package || has("tsconfig.json") || has("jsconfig.json"))
+                    .then_some((folder, package))
+            })
+            .collect();
+        let manifests: HashMap<String, toml::Table> = folders_above(Family::Rust)
             .into_iter()
             .filter_map(|folder| {
                 let table = read(&in_folder(&folder, "Cargo.toml"))?
@@ -128,6 +201,7 @@ impl ImportIndex {
                 Some((folder, table))
             })
             .collect();
+        index.script_projects = script_projects;
         index.packages = packages(&manifests);
 
         for (id, path) in &index.paths {
@@ -160,6 +234,58 @@ impl ImportIndex {
             files.sort_unstable();
         }
         index
+    }
+
+    /// The folders that `@/` can belong to, the nearest first: the one that the
+    /// caller's `src` is in, and those with a project file, up to the package.
+    fn projects_of<'p>(&self, caller: &'p str) -> Vec<&'p str> {
+        let mut home = source_folder(caller).map(parent);
+        let mut projects = Vec::new();
+        let mut folder = parent(caller);
+        loop {
+            let package = self.script_projects.get(folder);
+            let is_home = home == Some(folder);
+            if package.is_some() || is_home {
+                projects.push(folder);
+            }
+            if is_home {
+                home = None;
+            }
+            // `src/esm/package.json` can only tell the kind of the modules.
+            if folder.is_empty() || (home.is_none() && package == Some(&true)) {
+                break;
+            }
+            folder = parent(folder);
+        }
+        if projects.is_empty() {
+            projects.push("");
+        }
+        projects
+    }
+
+    /// Of the functions behind `@/` and the like, keep those of the caller's own
+    /// project. `src` goes first, then the project's folder, then any other folder
+    /// in it. All stay when none is there.
+    fn keep_own_root(&self, caller: &str, found: &mut Vec<(&ResolveCandidate, bool, &str)>) {
+        for project in self.projects_of(caller) {
+            let src = in_folder(project, "src");
+            let has = |root: &str| found.iter().any(|f| f.2 == root);
+            // `web/app` when both `web/app/ui` and `web/ui` exist: either can be meant.
+            let unsure =
+                |root: &str| root != project && holds(project, root) && holds(root, caller);
+            if has(&src) {
+                found.retain(|f| f.2 == src);
+                return;
+            }
+            if has(project) && (holds(&src, caller) || !found.iter().any(|f| unsure(f.2))) {
+                found.retain(|f| f.2 == project);
+                return;
+            }
+            if found.iter().any(|f| holds(project, f.2)) {
+                found.retain(|f| f.2 == project || holds(project, f.2));
+                return;
+            }
+        }
     }
 
     /// Where the path of a `use`, or of a call written like one, leads.
@@ -810,17 +936,112 @@ fn pick_in_files(
     }
 }
 
-/// `import { name } from './module'`, stored as `./module#name`.
+/// `import { name } from './module'`, stored as `./module#name`, or from an alias
+/// of a `tsconfig`.
 fn resolve_script(
     input: &ResolveInput<'_>,
     index: &ImportIndex,
     original: &str,
     source: &str,
 ) -> Option<ResolveResult> {
-    let (module, name) = source.split_once('#')?;
-    let files = index.script_files(input.caller_file_id, module);
-    let file = files.get(..1)?;
-    pick_in_files(input, index, original, name, file, "index")
+    // A default import has no name of its own; the function often shares it.
+    let (module, name) = source.split_once('#').unwrap_or((source, original));
+    if module.starts_with('.') {
+        let files = index.script_files(input.caller_file_id, module);
+        let file = files.get(..1)?;
+        return pick_in_files(input, index, original, name, file, "index");
+    }
+    if is_node_module(module) {
+        return Some(unresolved(original));
+    }
+    resolve_alias(input, index, original, name, module, alias_tail(module)?)
+}
+
+/// The function `name` in a file at the end of the alias, else below the folder at
+/// its end. An alias such as `@/` stands for a folder of the caller's own project,
+/// see [`ImportIndex::keep_own_root`]; when two are possible, none is taken.
+fn resolve_alias(
+    input: &ResolveInput<'_>,
+    index: &ImportIndex,
+    original: &str,
+    name: &str,
+    module: &str,
+    tail: &str,
+) -> Option<ResolveResult> {
+    let path = |c: &ResolveCandidate| index.paths.get(&c.file_id).map_or("", String::as_str);
+    let all = functions(input, name);
+    // Each with the folder that the alias would stand for.
+    let mut found: Vec<(&ResolveCandidate, bool, &str)> = Vec::new();
+    for in_folder in [false, true] {
+        for c in all.iter().copied().filter(|c| !is_mock(path(c))) {
+            if let Some(root) = root_before(path(c), tail, in_folder) {
+                found.push((c, in_folder, root));
+            }
+        }
+    }
+    if ["@/", "~/", "#/"].iter().any(|own| module.starts_with(own))
+        && let Some(caller) = index.paths.get(&input.caller_file_id)
+    {
+        if roots_differ(&found) {
+            index.keep_own_root(caller, &mut found);
+        }
+        if roots_differ(&found) {
+            return Some(ambiguous(original));
+        }
+    }
+    // The file `ui/Row.ts` before the folder `ui/Row` beside it.
+    let files: Vec<&str> = found.iter().filter(|f| !f.1).map(|f| f.2).collect();
+    found.retain(|(_, in_folder, root)| !in_folder || !files.contains(root));
+    match found.as_slice() {
+        [] => None,
+        [(one, _, _)] => Some(resolved(one)),
+        _ => Some(ambiguous(original)),
+    }
+}
+
+/// `require('./module').name(..)` and `(await import('./module')).name(..)`.
+static LOADED_MODULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^method_call:(?:require\(|\(\s*await\s+import\()\s*['"`]([^'"`]+)['"`]\s*\)\s*\)?\s*\??\.\s*([\w$]+)"#,
+    )
+    .unwrap()
+});
+
+/// The function of a module that a script loads in the call itself. `None` when
+/// the call is another one, or nothing says which file the module is.
+pub(crate) fn resolve_loaded(input: &ResolveInput<'_>, evidence: &str) -> Option<ResolveResult> {
+    if input.family(input.caller_file_id) != Some(Family::Script) {
+        return None;
+    }
+    let call = LOADED_MODULE.captures(evidence)?;
+    let (module, name) = (call.get(1)?.as_str(), call.get(2)?.as_str());
+    if name != input.callee_name {
+        return None;
+    }
+    let index = input.imports?.index;
+    let source = format!("{module}#{name}");
+    let found = resolve_script(input, index, name, &source);
+    if found.is_some() || !module.starts_with('.') {
+        return found;
+    }
+    // `module.exports = new Logger()`: a method of that file.
+    let file = index.script_files(input.caller_file_id, module);
+    let mut methods = input
+        .candidates_by_bare_name
+        .get(name)
+        .map(|all| input.callable(all))
+        .unwrap_or_default();
+    methods.retain(|c| c.qualified_name.contains('.') && file.first() == Some(&c.file_id));
+    Some(match methods.as_slice() {
+        [] => unresolved(name),
+        [one] => resolved(one),
+        _ => ambiguous(name),
+    })
+}
+
+/// Whether an alias would stand for more than one folder.
+fn roots_differ(found: &[(&ResolveCandidate, bool, &str)]) -> bool {
+    found.iter().any(|f| f.2 != found[0].2)
 }
 
 /// The function that the JSX tag `<name />` means. A tag names something that the
@@ -853,24 +1074,14 @@ pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
             .and_then(|file| pick_in_files(input, index, original, name, file, "index"))
             .unwrap_or_else(|| unresolved(original));
     }
-    let Some(tail) = alias_tail(module) else {
-        return unresolved(original);
-    };
-    // A file at the end of the alias, else one in the folder at its end.
-    let all = functions(input, name);
-    for in_folder in [false, true] {
-        let mut found = all.clone();
-        found.retain(|c| {
-            index
-                .paths
-                .get(&c.file_id)
-                .is_some_and(|path| !is_mock(path) && is_at_tail(path, tail, in_folder))
-        });
-        if !found.is_empty() {
-            return pick(found);
-        }
-    }
-    unresolved(original)
+    alias_tail(module)
+        .filter(|_| !is_node_module(module))
+        .and_then(|tail| resolve_alias(input, index, original, name, module, tail))
+        .unwrap_or_else(|| unresolved(original))
+}
+
+fn is_node_module(module: &str) -> bool {
+    module.starts_with("node:") || NODE_MODULES.contains(&module)
 }
 
 /// The path that a specifier of a `tsconfig` alias ends with: `components/Row` of
@@ -901,18 +1112,43 @@ fn is_mock(path: &str) -> bool {
     path.split('/').any(|folder| folder == "__mocks__")
 }
 
-/// Whether the file `path` without its extension is `tail`, or (`in_folder`)
-/// lies below a folder `tail`.
-fn is_at_tail(path: &str, tail: &str, in_folder: bool) -> bool {
-    let ends = |path: &str| {
-        path.strip_suffix(tail)
-            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+/// The folder that is left of `path` before `tail`, when the file without its
+/// extension ends so, or (`in_folder`) one of its folders does.
+fn root_before<'a>(path: &'a str, tail: &str, in_folder: bool) -> Option<&'a str> {
+    let before = |path: &'a str| {
+        let root = path.strip_suffix(tail)?;
+        if root.is_empty() {
+            Some(root)
+        } else {
+            root.strip_suffix('/')
+        }
     };
     if in_folder {
-        path.match_indices('/').any(|(at, _)| ends(&path[..at]))
+        path.match_indices('/')
+            .find_map(|(at, _)| before(&path[..at]))
     } else {
-        path.rsplit_once('.').is_some_and(|(stem, _)| ends(stem))
+        before(path.rsplit_once('.')?.0)
     }
+}
+
+/// The deepest folder `src` that the file `path` is in.
+fn source_folder(path: &str) -> Option<&str> {
+    let mut folder = parent(path);
+    while !folder.is_empty() {
+        if folder == "src" || folder.ends_with("/src") {
+            return Some(folder);
+        }
+        folder = parent(folder);
+    }
+    None
+}
+
+/// Whether the file `path` is in `folder` or deeper; `""` is the repository.
+fn holds(folder: &str, path: &str) -> bool {
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// `from module import name`, stored as `module.name`.
