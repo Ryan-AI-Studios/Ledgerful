@@ -751,9 +751,38 @@ fn functions<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<&'a ResolveCandida
     matches
 }
 
+/// The function that a name stands for where it is handed over (0797): what the
+/// file declares or imports, as for a JSX tag, or the one function that a Rust
+/// path names. A function that only shares the name is never the answer.
+pub(crate) fn resolve_value(input: ResolveInput<'_>) -> ResolveResult {
+    let original = input.callee_name;
+    // Only Rust gives a path here.
+    if original.contains('.') {
+        return super::resolve_callee(input);
+    }
+    if let Some(reach) = input.reach
+        && let Some(result) = super::resolve_own_module(&input, original, &reach.around.scope)
+    {
+        return result;
+    }
+    // A bare name is never a method, so `save` of an object literal is not one.
+    let mut own = functions(&input, original);
+    own.retain(|c| c.file_id == input.caller_file_id && c.symbol_kind == "Function");
+    match own.as_slice() {
+        [] => resolve_import(&input, original, false).unwrap_or_else(|| unresolved(original)),
+        [one] => resolved(one),
+        _ => ambiguous(original),
+    }
+}
+
 /// The answer for the plain call `name(..)` when an import of the calling file
-/// decides it.
-pub(super) fn resolve_import(input: &ResolveInput<'_>, name: &str) -> Option<ResolveResult> {
+/// decides it. With `by_name`, a Rust `use` that leads to no function can still
+/// take the only one of the name.
+pub(super) fn resolve_import(
+    input: &ResolveInput<'_>,
+    name: &str,
+    by_name: bool,
+) -> Option<ResolveResult> {
     let imports = input.imports?;
     let binding = input.caller_bindings.get(name)?;
     // A function of the calling file is another reading of the name; the
@@ -770,7 +799,7 @@ pub(super) fn resolve_import(input: &ResolveInput<'_>, name: &str) -> Option<Res
         input.family(input.caller_file_id)?,
         binding.binding_kind.as_str(),
     ) {
-        (Family::Rust, "use") => resolve_rust(input, imports, name, source),
+        (Family::Rust, "use") => resolve_rust(input, imports, name, source, by_name),
         (Family::Script, "import") => resolve_script(input, imports.index, name, source),
         (Family::Python, "from_import") => resolve_python(input, imports.index, name, source),
         _ => None,
@@ -782,6 +811,7 @@ fn resolve_rust(
     imports: Imports<'_>,
     original: &str,
     source: &str,
+    by_name: bool,
 ) -> Option<ResolveResult> {
     let (name, modules) =
         match imports
@@ -801,7 +831,7 @@ fn resolve_rust(
     match found.functions.as_slice() {
         [one] => return Some(resolved(one)),
         [_, ..] => return Some(ambiguous(original)),
-        [] if found.external => return Some(unresolved(original)),
+        [] if found.external || !by_name => return Some(unresolved(original)),
         [] => {}
     }
 

@@ -1,4 +1,4 @@
-use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
+use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
 use std::path::Path;
@@ -19,6 +19,8 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
 
     let mut edges = Vec::new();
     collect_ts_call_edges(tree.root_node(), content, &mut edges, path);
+    // After all calls: a call is enough where a function also names its target.
+    collect_ts_value_edges(tree.root_node(), content, &mut edges, path);
     Ok(edges)
 }
 
@@ -269,6 +271,97 @@ fn collect_ts_call_edges(
     for child in node.children(&mut cursor) {
         collect_ts_call_edges(child, content, edges, path);
     }
+}
+
+/// The names that stand as a value in a function, such as `toEntry` of
+/// `list.map(toEntry)` (0797). Which of them are functions is for the resolver.
+fn collect_ts_value_edges(
+    node: tree_sitter::Node,
+    content: &str,
+    edges: &mut Vec<CallEdge>,
+    path: &Path,
+) {
+    if matches!(node.kind(), "identifier" | "shorthand_property_identifier")
+        && is_value_position(node)
+        && is_in_function(node)
+        && let Ok(name) = node.utf8_text(content.as_bytes())
+        && !bound_by_value(node, name, content)
+    {
+        edges.push(CallEdge {
+            caller_name: find_ts_enclosing_function(node, content),
+            caller_file: path.to_path_buf(),
+            callee_name: name.to_string(),
+            callee_file: None,
+            call_kind: CallKind::Direct,
+            resolution_status: ResolutionStatus::Resolved,
+            confidence: CallKind::Direct.default_confidence(),
+            evidence: format!("{VALUE_EVIDENCE}{name}"),
+            self_type: None,
+            args: None,
+            at: Some(node.start_byte()),
+        });
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_ts_value_edges(child, content, edges, path);
+    }
+}
+
+/// Whether the expression `node` is handed on: an argument, a property, an
+/// item, what is assigned or returned, an operand. A place that is not listed,
+/// such as a type, a pattern or an export, is not one.
+fn is_value_position(mut node: tree_sitter::Node) -> bool {
+    while let Some(parent) = node.parent() {
+        let is = |field: &str| parent.child_by_field_name(field) == Some(node);
+        match parent.kind() {
+            // `(f)`, `f as T` and `f!` stand where the whole stands.
+            "parenthesized_expression"
+            | "non_null_expression"
+            | "type_assertion"
+            | "await_expression" => {}
+            "as_expression" | "satisfies_expression" if parent.named_child(0) == Some(node) => {}
+            // An object holds a bare name only as `{ name }`.
+            "arguments" | "array" | "object" | "return_statement" | "yield_expression" => {
+                return true;
+            }
+            "pair"
+            | "variable_declarator"
+            | "public_field_definition"
+            | "field_definition"
+            | "required_parameter"
+            | "optional_parameter" => return is("value"),
+            "assignment_expression"
+            | "augmented_assignment_expression"
+            | "assignment_pattern"
+            | "object_assignment_pattern" => return is("right"),
+            "binary_expression" => return is("left") || is("right"),
+            "ternary_expression" => return is("consequence") || is("alternative"),
+            "arrow_function" => return is("body"),
+            "jsx_expression" => {
+                return parent.parent().is_some_and(|p| p.kind() == "jsx_attribute");
+            }
+            _ => return false,
+        }
+        node = parent;
+    }
+    false
+}
+
+/// A value outside any function, such as in a `Deno.test(..)` block, is left
+/// out; one in an arrow function of such a block has no caller either.
+fn is_in_function(node: tree_sitter::Node) -> bool {
+    std::iter::successors(node.parent(), tree_sitter::Node::parent).any(|p| {
+        matches!(
+            p.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration"
+                | "arrow_function"
+                | "method_definition"
+        )
+    })
 }
 
 /// Whether an enclosing function has a parameter or a local of this name. A
@@ -524,6 +617,77 @@ mod tests {
             "function run(load: F) { const load2 = 1; { const load = async () => {}; load(); } }",
         ] {
             assert_eq!(load_calls(content), [CallKind::Direct], "{content}");
+        }
+    }
+
+    /// What `content` hands over by name, in the order of the text.
+    fn values(content: &str) -> Vec<String> {
+        extract_calls(Path::new("test.tsx"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.evidence.strip_prefix("value:").map(str::to_string))
+            .collect()
+    }
+
+    /// 0797: every place where a function can be handed over by name.
+    #[test]
+    fn a_name_that_stands_as_a_value_is_read() {
+        for (content, expected) in [
+            (
+                "function run() { g(f, ...h); new Set(k); }",
+                &["f", "k"][..],
+            ),
+            (
+                "function run() { return { a: f, b, [c]: 1 }; }",
+                &["f", "b"],
+            ),
+            (
+                "function run() { const a = [f]; let x; x = g; x ||= h; }",
+                &["f", "g", "h"],
+            ),
+            (
+                "function run({ a = f } = {}) { const [b = g] = c(); }",
+                &["f", "g"],
+            ),
+            ("const run = () => f;", &["f"]),
+            (
+                "function run() { if (a) { return f; } return x() ? g : h || k; }",
+                &["f", "g", "h", "k"],
+            ),
+            (
+                "async function run() { a((f), g as any, h!, await k, m satisfies F); }",
+                &["f", "g", "h", "k", "m"],
+            ),
+            (
+                "function Page() { return <Row onClose={close} x=\"a\">{child}</Row>; }",
+                &["close"],
+            ),
+            (
+                "function run() { addEventListener(\"click\", invalidate); }",
+                &["invalidate"],
+            ),
+            // A local function is a symbol of the index, so it is meant.
+            ("function run() { function f() {} g(f); }", &["f"]),
+            ("function run() { g(f); } function other(f) {}", &["f"]),
+        ] {
+            assert_eq!(values(content), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_no_value_of_a_function_is_not_read() {
+        for content in [
+            "function run(f) { g(f); }",
+            "function run() { const f = make(); g(f); }",
+            "function run({ f }: P) { g(f); }",
+            "function run() { items.map(f => g(f)); }",
+            "function run() { try {} catch (f) { g(f); } }",
+            "function run() { a.f; f.g(); typeof f; !f; if (f) {} f(); }",
+            "function run() { let x: typeof f; x = 1 as unknown as G; }",
+            "import { f } from './f';\nexport { g };\nexport default h;",
+            "const list = [f]; register(g);",
+        ] {
+            assert_eq!(values(content), Vec::<String>::new(), "{content}");
         }
     }
 

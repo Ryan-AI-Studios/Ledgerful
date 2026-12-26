@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 mod imports;
 pub use imports::{FileBindings, ImportIndex, Imports};
-pub(crate) use imports::{PathTarget, resolve_loaded, resolve_tag};
+pub(crate) use imports::{PathTarget, resolve_loaded, resolve_tag, resolve_value};
 mod reach;
 pub use reach::{Around, Reach, RustFacts};
 pub(crate) use reach::{
@@ -514,7 +514,7 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     }
 
     // A plain call follows its import (0760).
-    if !multi_segment && let Some(result) = imports::resolve_import(input, original) {
+    if !multi_segment && let Some(result) = imports::resolve_import(input, original, true) {
         return result;
     }
 

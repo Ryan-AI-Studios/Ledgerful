@@ -53,6 +53,10 @@ impl ResolutionStatus {
     }
 }
 
+/// The start of the evidence of a function that is handed over by name and not
+/// called there (0797). Such a row is stored only with a target.
+pub(crate) const VALUE_EVIDENCE: &str = "value:";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallEdge {
     pub caller_name: String,

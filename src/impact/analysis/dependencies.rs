@@ -1,10 +1,34 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, RiskImpact};
+use crate::impact::enrichment::removed_callers::REMOVED_EVIDENCE;
+use crate::impact::packet::{BlastRadius, ImpactPacket, RiskImpact, StructuralCoupling};
 use crate::impact::temporal::TouchedPaths;
+use crate::index::call_graph::VALUE_EVIDENCE;
 use crate::policy::rules::Rules;
 use miette::Result;
 use std::collections::BTreeSet;
+use std::path::Path;
+
+/// Whether every edge behind the coupling is a function handed over by name,
+/// so the caller does not call it there (0797).
+fn only_by_name(blast: &BlastRadius, coupling: &StructuralCoupling) -> bool {
+    let mut edges = blast
+        .edges
+        .iter()
+        .filter(|e| {
+            e.hop == 1
+                && e.from_symbol == coupling.caller_symbol_name
+                && e.to_symbol == coupling.callee_symbol_name
+                && Path::new(&e.from_file) == coupling.caller_file_path
+        })
+        .peekable();
+    edges.peek().is_some()
+        && edges.all(|e| {
+            e.evidence
+                .trim_start_matches(REMOVED_EVIDENCE)
+                .starts_with(VALUE_EVIDENCE)
+        })
+}
 
 fn model_weight(kind: &str, weight_mult: f64) -> u32 {
     let weight = if kind == "GENERATED" { 20 } else { 35 };
@@ -53,8 +77,14 @@ impl ImpactProvider for DependencyImpactProvider {
             } else {
                 String::new()
             };
+            let blast = packet.blast_radius.as_ref();
+            let verb = if blast.is_some_and(|blast| only_by_name(blast, coupling)) {
+                "uses"
+            } else {
+                "calls"
+            };
             reasons.push(format!(
-                "Structurally coupled: {caller}{place} calls {callee}"
+                "Structurally coupled: {caller}{place} {verb} {callee}"
             ));
         }
         total_weight += structural_weight;

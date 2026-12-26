@@ -119,7 +119,9 @@ fn symbol_links(conn: &Connection, id: i64, side: Side) -> rusqlite::Result<Vec<
     };
     let sql = format!(
         "SELECT cf.file_path, c.qualified_name, df.file_path, d.qualified_name,
-                MIN(IFNULL(e.evidence, '') LIKE 'scip:%')
+                MAX(IFNULL(e.evidence, '') NOT LIKE 'scip:%'
+                    AND IFNULL(e.evidence, '') NOT LIKE 'value:%'),
+                MAX(IFNULL(e.evidence, '') LIKE 'value:%')
          FROM structural_edges e
          JOIN project_symbols c ON c.id = e.caller_symbol_id
          JOIN project_files cf ON cf.id = c.file_id
@@ -140,11 +142,14 @@ fn symbol_links(conn: &Connection, id: i64, side: Side) -> rusqlite::Result<Vec<
         let caller: String = row.get(1)?;
         let callee_path: String = row.get(2)?;
         let callee: String = row.get(3)?;
-        // A link known only from SCIP may be a use that is not a call.
+        // A function handed over by name is used and not called. A link known
+        // only from SCIP may be a use that is not a call.
         let relation = if row.get::<_, bool>(4)? {
-            "references"
-        } else {
             "calls"
+        } else if row.get::<_, bool>(5)? {
+            "uses"
+        } else {
+            "references"
         };
         Ok(format!(
             "- {}: {} {relation} {}: {}\n",

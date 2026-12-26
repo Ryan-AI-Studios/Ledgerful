@@ -36,7 +36,9 @@ WITH paths AS (
                 WHEN length(e.evidence) > instr(e.evidence, ':')
                  AND substr(e.evidence, 1, instr(e.evidence, ':') - 1)
                      IN ('call_expr', 'method_call', 'trait_dispatch', 'dynamic', 'new_expr', 'new', 'ctor', 'jsx')
-                THEN 'nativeCall' ELSE 'unknown' END AS source,
+                THEN 'nativeCall'
+                WHEN length(e.evidence) > 6 AND substr(e.evidence, 1, 6) = 'value:'
+                THEN 'nativeUse' ELSE 'unknown' END AS source,
            cf.id IS NULL OR cs.id IS NULL
              OR ((e.resolution_status = 'RESOLVED' OR e.callee_file_id IS NOT NULL OR e.callee_symbol_id IS NOT NULL)
                   AND (df.id IS NULL OR ds.id IS NULL)) AS dangling,

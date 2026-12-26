@@ -1,4 +1,4 @@
-use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
+use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
 use std::path::Path;
@@ -13,6 +13,8 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
 
     let mut edges = Vec::new();
     collect_py_call_edges(path, tree.root_node(), content, &mut edges);
+    // After all calls: a call is enough where a function also names its target.
+    collect_py_value_edges(path, tree.root_node(), content, &mut edges);
     Ok(edges)
 }
 
@@ -123,6 +125,99 @@ fn collect_py_call_edges(
     for child in node.children(&mut cursor) {
         collect_py_call_edges(path, child, content, edges);
     }
+}
+
+/// The names that stand as a value in a function, such as `parse` of
+/// `map(parse, rows)` (0797). Which of them are functions is for the resolver.
+fn collect_py_value_edges(
+    path: &Path,
+    node: tree_sitter::Node,
+    content: &str,
+    edges: &mut Vec<CallEdge>,
+) {
+    if node.kind() == "identifier"
+        && is_value_position(node)
+        && is_in_function(node)
+        && let Ok(name) = node.utf8_text(content.as_bytes())
+        && !bound_by_value(node, name, content)
+    {
+        edges.push(CallEdge {
+            caller_name: find_py_enclosing_function(node, content),
+            caller_file: path.to_path_buf(),
+            callee_name: name.to_string(),
+            callee_file: None,
+            call_kind: CallKind::Direct,
+            resolution_status: ResolutionStatus::Resolved,
+            confidence: CallKind::Direct.default_confidence(),
+            evidence: format!("{VALUE_EVIDENCE}{name}"),
+            self_type: None,
+            args: None,
+            at: Some(node.start_byte()),
+        });
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_py_value_edges(path, child, content, edges);
+    }
+}
+
+/// Whether the expression `node` is handed on: an argument, an item, what is
+/// assigned or returned, an operand. A place that is not listed, such as a
+/// pattern, a decorator or a base class, is not one.
+fn is_value_position(mut node: tree_sitter::Node) -> bool {
+    while let Some(parent) = node.parent() {
+        let is = |field: &str| parent.child_by_field_name(field) == Some(node);
+        match parent.kind() {
+            // `(f)`, `await f` and `return a, b` stand where the whole stands.
+            "parenthesized_expression" | "await" | "expression_list" => {}
+            "argument_list" => {
+                return parent
+                    .parent()
+                    .is_none_or(|p| p.kind() != "class_definition");
+            }
+            "list"
+            | "tuple"
+            | "set"
+            | "return_statement"
+            | "yield"
+            | "boolean_operator"
+            | "binary_operator"
+            | "comparison_operator" => return true,
+            "keyword_argument"
+            | "default_parameter"
+            | "typed_default_parameter"
+            | "named_expression"
+            | "pair" => return is("value"),
+            "assignment" | "augmented_assignment" => return is("right"),
+            "lambda" | "list_comprehension" | "set_comprehension" | "generator_expression" => {
+                return is("body");
+            }
+            // `a if condition else b`
+            "conditional_expression" => {
+                let mut cursor = parent.walk();
+                let condition = parent
+                    .named_children(&mut cursor)
+                    .filter(|c| !c.is_extra())
+                    .nth(1);
+                return condition != Some(node);
+            }
+            _ => return false,
+        }
+        node = parent;
+    }
+    false
+}
+
+/// A value outside any function is left out, and so is one in an annotation,
+/// where `A | B` reads like an operator.
+fn is_in_function(node: tree_sitter::Node) -> bool {
+    let mut around = std::iter::successors(node.parent(), tree_sitter::Node::parent);
+    let mut inside = false;
+    around.all(|p| {
+        inside |= p.kind() == "function_definition";
+        p.kind() != "type"
+    }) && inside
 }
 
 /// Whether an enclosing function, lambda or comprehension binds `name` as a
@@ -309,6 +404,56 @@ mod tests {
             "def other(load):\n    pass\ndef run():\n    load()\n",
         ] {
             assert_eq!(load_calls(content), [CallKind::Direct], "{content}");
+        }
+    }
+
+    /// What `content` hands over by name, in the order of the text.
+    fn values(content: &str) -> Vec<String> {
+        extract_calls(Path::new("test.py"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.evidence.strip_prefix("value:").map(str::to_string))
+            .collect()
+    }
+
+    /// 0797: every place where a function can be handed over by name.
+    #[test]
+    fn a_name_that_stands_as_a_value_is_read() {
+        for (content, expected) in [
+            ("def run():\n    g(f, key=h, *a)\n", &["f", "h"][..]),
+            (
+                "def run():\n    x = {\"k\": f}\n    y = [g, (h, i), {j}]\n",
+                &["f", "g", "h", "i", "j"],
+            ),
+            (
+                "def run(a=f):\n    b = g\n    b += h\n    if (n := k):\n        return m, o\n",
+                &["f", "g", "h", "k", "m", "o"],
+            ),
+            ("def run():\n    return x if c else y\n", &["x", "y"]),
+            ("def run():\n    return lambda: f\n", &["f"]),
+            (
+                "def run():\n    z = a or b\n    w = c + d\n",
+                &["a", "b", "c", "d"],
+            ),
+        ] {
+            assert_eq!(values(content), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_no_value_of_a_function_is_not_read() {
+        for content in [
+            "def run(f):\n    g(f)\n",
+            "def run():\n    f = make()\n    g(f)\n",
+            "def run():\n    [g(f) for f in all()]\n",
+            "def run():\n    a.f\n    f.g()\n    f[0]\n    if f:\n        pass\n",
+            "def run():\n    x: A | B = 1\n",
+            "@dec\ndef run():\n    pass\nclass C(Base):\n    h = f\n",
+            "def run():\n    import f\n    from m import g\n    class D(Base):\n        pass\n",
+            "def run():\n    g(name=1)\n",
+            "handlers = [f]\n",
+        ] {
+            assert_eq!(values(content), Vec::<String>::new(), "{content}");
         }
     }
 

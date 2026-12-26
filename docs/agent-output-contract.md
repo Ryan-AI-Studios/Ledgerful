@@ -1578,7 +1578,7 @@ This CLI-only mode reports stored dependency evidence and bounded worktree input
 | `schemaVersion`, `kind` | `1`, `"dependencyEvidence"` |
 | `native` | `state`, nullable `assessedHead` and `indexedHead`, and sorted `reasons`. `stale` records proven differences, including dirty bytes on the same HEAD. `indexInputsMatch` requires a nonempty, complete and stable source inventory, matching decoded hashes and matching HEAD. `unknown` covers incomplete observations. |
 | `languages[]` | Sorted by stable language identifier. Rows include `nativeParser` (`source`, `documentation`, `unsupported`), nullable `indexedFiles` and `scipToolchain`, `rootMarkers`, `generationEligibility`, `capability` and nullable `setupHint`. `other` records a visible unrecognized extension outside the known binary set. |
-| `relationships` | `observed`, `partial` or `unknown`. Nullable `totalRows`, `byCallerLanguage`, `byProvenanceAndResolution`, `totalWitnesses` and `truncated`. Row counts precede witness grouping and truncation. Up to 100 sorted `witnesses` carry nullable caller/callee files and symbol names, `kind`, `resolution`, `provenance` and `equivalentRows`. Provenance is `nativeCall`, `scipReference` or `unknown`. |
+| `relationships` | `observed`, `partial` or `unknown`. Nullable `totalRows`, `byCallerLanguage`, `byProvenanceAndResolution`, `totalWitnesses` and `truncated`. Row counts precede witness grouping and truncation. Up to 100 sorted `witnesses` carry nullable caller/callee files and symbol names, `kind`, `resolution`, `provenance` and `equivalentRows`. Provenance is `nativeCall`, `nativeUse` (**0797**: a function handed over by name, not called there), `scipReference` or `unknown`. |
 | `scipArtifact` | `state`, `sourceFreshness` (always `unknown`) and sorted `reasons`. State is `notChecked`, `unregistered`, `matchesRegisteredBytes`, `changedSinceRegistration` or `unknown`. The registered digest applies to the exact supplied path string. |
 | `limitations[]` | `crossLanguageUnqualified`, `ignoredOrUnseenFiles`, `importsAliasesReExportsUnqualified`, `retainedScipRowsUnattributed` in lexical order. |
 
@@ -2238,6 +2238,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   or added for that.
 - **0788:** when caller and callee have the same name, the reason tells the file of the
   caller: `Structurally coupled: load (src/data.ts) calls load`.
+- **0797:** a function that hands another one over by name, such as `map(load)`, and
+  does not call it, is told as `Structurally coupled: {caller} uses {callee}`. Its
+  edges in `blastRadius` have the evidence `value:<name>`.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was
   edited, added or removed, or could not be compared, and not when only the
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of

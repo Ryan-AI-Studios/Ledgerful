@@ -7,7 +7,7 @@ use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     Around, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
     RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row, resolve_loaded, resolve_script_method, resolve_tag,
+    resolve_candidate_from_row, resolve_loaded, resolve_script_method, resolve_tag, resolve_value,
     rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
@@ -16,7 +16,7 @@ use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::TransactionBehavior;
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges};
 use super::state;
-use super::types::{CallEdge, CallGraphStats, CallKind, ResolutionStatus};
+use super::types::{CallEdge, CallGraphStats, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 
 /// The columns of a `project_symbols` row that the edges of its file need.
 struct FileSymbolRow {
@@ -114,6 +114,7 @@ impl CallContext {
 
         // Collect edges with their public-ness for sorting/capping
         let mut file_edges: Vec<EdgeRow> = Vec::new();
+        let mut linked = HashSet::new();
 
         for call_edge in &calls {
             let Some(caller_symbol_id) =
@@ -155,6 +156,9 @@ impl CallContext {
                 reach: Some(Reach::of(&self.rust_facts, call_edge, &around)),
             };
             let resolved = resolve_edge(call_edge, input);
+            if !keeps_row(call_edge, caller_symbol_id, &resolved, &mut linked) {
+                continue;
+            }
 
             let callee_is_public = resolved
                 .callee_symbol_id
@@ -180,8 +184,20 @@ impl CallContext {
 
         // 5. Edge cap: if > 50,000 edges per file, sort by public priority first
         if file_edges.len() > EDGE_CAP_PER_FILE {
-            // Sort: public-caller or public-callee first (true > false)
-            file_edges.sort_by_key(|b| std::cmp::Reverse(b.public_priority));
+            // Calls first, so that a value never pushes one over the cap; then
+            // public-caller or public-callee first (true > false).
+            file_edges.sort_by_key(|b| {
+                (
+                    b.evidence.starts_with(VALUE_EVIDENCE),
+                    std::cmp::Reverse(b.public_priority),
+                )
+            });
+            // A value over the cap gets no row: each one is a sure link.
+            let calls = file_edges
+                .iter()
+                .filter(|e| !e.evidence.starts_with(VALUE_EVIDENCE))
+                .count();
+            file_edges.truncate(calls.max(EDGE_CAP_PER_FILE));
             // Keep all edges but mark overflow as CAPPED
             for edge in file_edges.iter_mut().skip(EDGE_CAP_PER_FILE) {
                 edge.resolution_status = ResolutionStatus::Capped.as_str().to_string();
@@ -286,6 +302,7 @@ pub(crate) fn around_call<'w>(
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     match call.call_kind {
         CallKind::Dynamic => unlinked_call(&call.callee_name),
+        CallKind::Direct if call.evidence.starts_with(VALUE_EVIDENCE) => resolve_value(input),
         CallKind::Direct if call.evidence.starts_with("jsx:") => resolve_tag(&input),
         // `<UI.Box />`: nothing says which `UI` it is.
         _ if call.evidence.starts_with("jsx:") => unlinked_call(&call.callee_name),
@@ -296,6 +313,21 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
         }
         _ => resolve_callee(input),
     }
+}
+
+/// Whether the row of `call` is written. A function handed over by name has a
+/// row only with a target that the caller has no other row of. The calls of a
+/// file come before its values, so `linked` holds them by then.
+pub(crate) fn keeps_row(
+    call: &CallEdge,
+    caller_symbol_id: i64,
+    resolved: &ResolveResult,
+    linked: &mut HashSet<(i64, i64)>,
+) -> bool {
+    let new = resolved
+        .callee_symbol_id
+        .is_some_and(|callee| linked.insert((caller_symbol_id, callee)));
+    new || !call.evidence.starts_with(VALUE_EVIDENCE)
 }
 
 /// The indexed function that a call at the byte `at` belongs to, when its

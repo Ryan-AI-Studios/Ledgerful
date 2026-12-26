@@ -1,6 +1,6 @@
 use super::macro_calls::{is_macro_name, parse_with_macros};
 use super::symbols::{qualify_impl_method, qualify_trait_method};
-use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
+use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
 use std::path::Path;
@@ -16,6 +16,8 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let tree = parse_with_macros(&mut parser, content, &tree).unwrap_or(tree);
     let mut edges = Vec::new();
     collect_call_edges(path, tree.root_node(), content, &mut edges);
+    // After all calls: a call is enough where a function also names its target.
+    collect_value_edges(path, tree.root_node(), content, &mut edges);
     Ok(edges)
 }
 
@@ -138,6 +140,81 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
     for child in node.children(&mut cursor) {
         collect_call_edges(path, child, content, edges);
     }
+}
+
+/// The names and paths that stand as a value in a function, such as the `f` of
+/// `map_err(f)` (0797). Which of them are functions is for the resolver.
+fn collect_value_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<CallEdge>) {
+    if matches!(node.kind(), "identifier" | "scoped_identifier")
+        && is_value_position(node)
+        && is_in_function(node)
+        && let Some(edge) = value_edge(path, node, content)
+    {
+        edges.push(edge);
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_value_edges(path, child, content, edges);
+    }
+}
+
+/// `None` for a parameter or a local variable.
+fn value_edge(path: &Path, node: Node, content: &str) -> Option<CallEdge> {
+    let text = node.utf8_text(content.as_bytes()).ok()?;
+    if node.kind() == "identifier" && bound_by_value(node, text, content) {
+        return None;
+    }
+    Some(CallEdge {
+        caller_name: find_enclosing_function(node, content),
+        caller_file: path.to_path_buf(),
+        callee_name: dotted_path(node, content),
+        callee_file: None,
+        call_kind: CallKind::Direct,
+        resolution_status: ResolutionStatus::Resolved,
+        confidence: CallKind::Direct.default_confidence(),
+        evidence: format!("{VALUE_EVIDENCE}{text}"),
+        self_type: self_path_type(node, content),
+        args: None,
+        at: Some(node.start_byte()),
+    })
+}
+
+/// Whether the expression `node` is handed on: an argument, a field, an item,
+/// what is assigned or returned, an operand. A place that is not listed, such
+/// as a pattern or the tokens of a macro, is not one.
+fn is_value_position(mut node: Node) -> bool {
+    while let Some(parent) = node.parent() {
+        let is = |field: &str| parent.child_by_field_name(field) == Some(node);
+        match parent.kind() {
+            // `&f`, `(f)`, `f as T` and `f::<T>` stand where the whole stands.
+            "parenthesized_expression" | "reference_expression" => {}
+            "type_cast_expression" if is("value") => {}
+            "generic_function" if is("function") => {}
+            "arguments"
+            | "tuple_expression"
+            | "shorthand_field_initializer"
+            | "return_expression"
+            | "break_expression"
+            | "yield_expression"
+            // Only the last expression of a block stands in it without a `;`.
+            | "block" => return true,
+            "array_expression" => return !is("length"),
+            "field_initializer" | "let_declaration" | "const_item" | "static_item"
+            | "match_arm" => return is("value"),
+            "assignment_expression" => return is("right"),
+            "binary_expression" => return is("left") || is("right"),
+            "closure_expression" => return is("body"),
+            _ => return false,
+        }
+        node = parent;
+    }
+    false
+}
+
+/// A value outside any function, such as in a `const` of a module, is left out.
+fn is_in_function(node: Node) -> bool {
+    std::iter::successors(node.parent(), Node::parent).any(|p| p.kind() == "function_item")
 }
 
 /// The number of arguments of a call as written; `None` when a `cfg` or a
@@ -398,6 +475,72 @@ mod tests {
         }
     }
 
+    /// What `content` hands over by name, in the order of the text.
+    fn values(content: &str) -> Vec<String> {
+        extract_calls(Path::new("test.rs"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.evidence.strip_prefix("value:").map(str::to_string))
+            .collect()
+    }
+
+    /// 0797: every place where a function can be handed over by name.
+    #[test]
+    fn a_name_that_stands_as_a_value_is_read() {
+        for (content, expected) in [
+            ("fn run() { x.map_err(f); }", &["f"][..]),
+            ("fn run() { S { a: f, b }; }", &["f", "b"]),
+            ("fn run() { g((f, h), [k; N]); }", &["f", "h", "k"]),
+            (
+                "fn run() { let a = f; const B: F = h; static C: F = k; x.y = m; }",
+                &["f", "h", "k", "m"],
+            ),
+            ("fn run() -> F { if x { return f; } g }", &["f", "g"]),
+            (
+                "fn run() { a(&f); b((h)); c(k as fn()); d(m::<u8>); }",
+                &["f", "h", "k", "m"],
+            ),
+            ("fn run() { let x = f == g; }", &["f", "g"]),
+            (
+                "fn run() { let v = match n() { 0 => f, _ => { h } }; }",
+                &["f", "h"],
+            ),
+            ("fn run() { let c = || f; }", &["f"]),
+            (
+                "fn run() { assert_eq!(f, g); vec![h]; println!(\"{}\", k); }",
+                &["f", "g", "h", "k"],
+            ),
+            (
+                "fn run() { a(module::f, Type::<u8>::g, Self::h); }",
+                &["module::f", "Type::<u8>::g", "Self::h"],
+            ),
+            // Before the `let` the name is still the function.
+            ("fn run() { g(f); let f = 1; }", &["f"]),
+        ] {
+            assert_eq!(values(content), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_no_value_of_a_function_is_not_read() {
+        for content in [
+            "fn run(f: F) { g(f); }",
+            "fn run() { let f = make(); g(f); }",
+            "fn run() { g(|f| h(f)); }",
+            "fn run() { for f in all() { g(f); } }",
+            "fn run() { if let Some(f) = find() { g(f); } }",
+            "fn run() { match find() { Some(f) => g(f), None => {} } }",
+            "fn run() { x.f; y.f(); S::new(); f(); }",
+            "fn run() { json!(f); other! { f } }",
+            "fn run() { use a::f; let v: Vec<f>; }",
+            "#[attr(f)]\nfn run() {}",
+            "const T: &[F] = &[f, g];",
+            "fn run() { if f {} while f {} for x in f {} }",
+        ] {
+            assert_eq!(values(content), Vec::<String>::new(), "{content}");
+        }
+    }
+
     #[test]
     fn scoped_identifier_stores_dotted_qn_form() {
         // Foo::new() → callee Foo.new (not bare "new") for QN resolution.
@@ -455,6 +598,7 @@ impl<T> Holder<T> {
         let edges = extract_calls(Path::new("test.rs"), content, &[]).unwrap();
         let seen: Vec<(&str, CallKind, Option<&str>)> = edges
             .iter()
+            .filter(|e| !e.evidence.starts_with("value:"))
             .map(|e| {
                 (
                     e.callee_name.as_str(),
@@ -498,6 +642,7 @@ fn run() {
         let edges = extract_calls(Path::new("test.rs"), content, &[]).unwrap();
         let counts: Vec<(&str, Option<usize>)> = edges
             .iter()
+            .filter(|e| !e.evidence.starts_with("value:"))
             .map(|e| (e.callee_name.as_str(), e.args))
             .collect();
         assert_eq!(

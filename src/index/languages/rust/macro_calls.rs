@@ -210,6 +210,7 @@ mod tests {
     /// `caller>callee` of every call, in the order of the text.
     fn calls(content: &str) -> Vec<String> {
         let mut calls = extract_calls(Path::new("a.rs"), content, &[]).unwrap();
+        calls.retain(|call| !call.evidence.starts_with("value:"));
         calls.sort_by_key(|call| call.at);
         calls
             .iter()
