@@ -4,13 +4,14 @@
 use crate::git::blob::read_blob_at;
 use crate::impact::packet::{
     AnalysisStatus, ChangedFile, FileBasis, ImpactPacket, PreviousContent, SymbolChange,
-    SymbolComparison, counterpart_key, primary_changes, symbol_id,
+    SymbolComparison, counterpart_key, is_test_twin, primary_changes, symbol_id,
 };
 use crate::index::languages;
 use crate::index::languages::rust::reexports::Reexport;
 use crate::index::resolve::{Family, file_family};
 use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
 use crate::index::symbols::{Symbol, SymbolKind};
+use crate::index::test_mapping::is_test_path;
 use crate::util::fs::{decode_bytes_with_encoding, read_to_string_with_encoding};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -134,7 +135,8 @@ fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>)
             // Without a comparison it may be new here.
             if change.status == "Added" || matches!(known, None | Some(SymbolChange::Added)) {
                 let key = counterpart_key(sym).0;
-                gained.insert((language(&change.path), key, sym.is_test_function()));
+                let test = sym.is_test_function() || is_test_twin(sym);
+                gained.insert((language(&change.path), key, test));
             }
         }
     }
@@ -143,10 +145,15 @@ fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>)
             continue;
         };
         let family = language(&change.path);
-        // A `#[test]` is not where a function went, but a helper of the tests can
-        // be. A file can be a test module as a whole, and its items do not tell.
+        // A `#[test]` is not where a function went, nor is a helper beside another
+        // function of the name, unless it comes from the tests itself. Any other
+        // helper can be: a file can be a test module as a whole, and its items do
+        // not tell.
+        let old_path = change.old_path.as_ref().unwrap_or(&change.path);
+        let of_tests = is_test_path(&old_path.to_string_lossy());
         let moved = |sym: &Symbol| {
             let (key, test) = counterpart_key(sym);
+            let test = test || of_tests;
             gained.contains(&(family, key.clone(), false))
                 || (test && gained.contains(&(family, key, true)))
         };
@@ -1114,20 +1121,21 @@ mod tests {
     #[test]
     fn a_helper_moves_with_the_tests_but_never_into_a_test() {
         let inline = |body: &str| format!("#[cfg(test)]\nmod tests {{\n{body}}}\n");
+        let product = "pub(crate) fn setup() {}\n";
+        let beside = format!("{product}{}", inline("fn setup() {}\n"));
         let code = "pub(crate) fn setup() {}\n#[test]\nfn t() { setup(); }\n";
         let (inside, named) = (inline(code), inline("#[test]\nfn setup() {}\n"));
         for (before, after, expected) in [
             // From `tests.rs` into the module, and out of it.
             ([BASE, code], [inside.as_str(), ""], &[][..]),
             ([inside.as_str(), BASE], ["", code], &[][..]),
-            (
-                ["pub(crate) fn setup() {}\n", BASE],
-                ["", named.as_str()],
-                &["setup"][..],
-            ),
+            ([product, BASE], ["", named.as_str()], &["setup"][..]),
+            // The other file has a function of the name already.
+            ([product, product], ["", beside.as_str()], &["setup"][..]),
+            ([product, product], [beside.as_str(), ""], &[][..]),
         ] {
             let dir = tempdir().unwrap();
-            let files = ["a.rs", "b.rs"];
+            let files = ["a.rs", "tests.rs"];
             let write = |texts: [&str; 2]| {
                 for (file, text) in files.iter().zip(texts) {
                     fs::write(dir.path().join(file), text).unwrap();
@@ -1140,11 +1148,11 @@ mod tests {
             git(dir.path(), &["commit", "-m", "base", "--no-gpg-sign"]);
             write(after);
             let mut packet = packet_for(dir.path(), "a.rs", "Modified", None);
-            let other = packet_for(dir.path(), "b.rs", "Modified", None);
+            let other = packet_for(dir.path(), "tests.rs", "Modified", None);
             packet.changes.extend(other.changes);
             load(dir.path(), &mut packet);
             let mut gone = removed(&packet, "a.rs");
-            gone.extend(removed(&packet, "b.rs"));
+            gone.extend(removed(&packet, "tests.rs"));
             gone.retain(|name| matches!(name.as_str(), "setup" | "t"));
             assert_eq!(gone, expected, "{before:?} -> {after:?}");
         }
