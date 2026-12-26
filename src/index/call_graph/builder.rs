@@ -277,7 +277,7 @@ pub(crate) fn lookup_caller_id<'w>(
         .filter(is_named)
         .collect();
     if named.is_empty() && !dotted {
-        return rows.iter().filter(is_named).next_back().map(|row| row.id);
+        return rows.iter().rfind(is_named).map(|row| row.id);
     }
     let last = named.last()?.id;
     let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
