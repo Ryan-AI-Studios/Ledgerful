@@ -2225,7 +2225,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   unchanged.
 - **0783:** a Rust item of the tests with the name of an item outside them in the same
   file is told as `tests::render` in `Structurally coupled`, `structuralCouplings` and
-  the edges of `blastRadius`. Before, the index kept only the later of the two.
+  the edges of `blastRadius`. Before, the index kept only the later of the two. When
+  versions are compared, such a test never stands for the function: one that was
+  removed or added beside it is `Public symbol removed` or `added`, not `modified`.
 - **0788:** when caller and callee have the same name, the reason tells the file of the
   caller: `Structurally coupled: load (src/data.ts) calls load`.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was

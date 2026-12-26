@@ -2,8 +2,8 @@
 //! row per name and kind of a file, so the two need two names.
 
 use super::symbols::cfg_attr_is_exact_test;
-use crate::index::symbols::{Symbol, SymbolKind};
-use std::collections::HashMap;
+use crate::index::symbols::{META_IN_TESTS, Symbol, SymbolKind};
+use std::collections::{BTreeMap, HashMap};
 use tree_sitter::Node;
 
 /// Where an item stands.
@@ -35,6 +35,13 @@ impl Place {
         Self {
             modules: modules.join("::"),
             test,
+        }
+    }
+
+    /// Tell [`Symbol::is_in_tests`] about it.
+    pub(super) fn mark(&self, metadata: &mut BTreeMap<String, String>) {
+        if self.test {
+            metadata.insert(META_IN_TESTS.to_string(), "true".to_string());
         }
     }
 }

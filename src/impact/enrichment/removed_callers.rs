@@ -4,7 +4,7 @@
 //! it. A newer one has only the calls, with the name as written, so such a call
 //! counts only when what was written says which function it means.
 
-use crate::impact::enrichment::blast::{RawEdge, normalize_path};
+use crate::impact::enrichment::blast::{RawEdge, in_tests, normalize_path};
 use crate::impact::enrichment::previous_version::{blank_out, disk_holds};
 use crate::impact::packet::{ChangedFile, ImpactPacket, primary_changes};
 use crate::index::languages;
@@ -16,7 +16,7 @@ use crate::index::std_methods::is_std_method;
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::read_to_string_with_encoding;
 use miette::{IntoDiagnostic, Result};
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -41,6 +41,8 @@ struct Target {
     name: String,
     qualified: Option<String>,
     method: bool,
+    /// It existed only in tests.
+    test: bool,
     /// Another changed file gained one like it: only a call whose path or
     /// import names the old file counts.
     moved: bool,
@@ -146,22 +148,25 @@ pub(crate) fn find(
             .collect();
     }
 
-    // The rows of the removed functions that an older index still has.
+    // The rows of the removed functions that an older index still has. In a newer
+    // one, a test of the same name can have the row.
     let mut gone: BTreeMap<i64, usize> = BTreeMap::new();
     {
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT ps.id FROM project_symbols ps
                  JOIN project_files pf ON ps.file_id = pf.id
                  WHERE pf.file_path = ?1 AND ps.symbol_name = ?2 AND ps.qualified_name = ?3
-                   AND ps.symbol_kind IN ('Function', 'Method')",
-            )
+                   AND ps.symbol_kind IN ('Function', 'Method')
+                   AND {} = ?4",
+                in_tests("ps")
+            ))
             .into_diagnostic()?;
         for (index, target) in targets.iter_mut().enumerate() {
             for path in [&target.path, &target.new_path] {
                 let rows = stmt
                     .query_map(
-                        [path.as_str(), &target.name, target.qualified_or_name()],
+                        params![path, target.name, target.qualified_or_name(), target.test],
                         |row| row.get::<_, i64>(0),
                     )
                     .into_diagnostic()?;
@@ -345,6 +350,7 @@ fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {
                     name: sym.name.clone(),
                     qualified,
                     method,
+                    test: sym.is_in_tests(),
                     moved,
                     held: false,
                     files: Vec::new(),
@@ -1118,6 +1124,7 @@ mod tests {
             name: name.to_string(),
             qualified: qualified.map(str::to_string),
             method: qualified.is_some(),
+            test: false,
             moved: false,
             held: false,
             family: Some(Family::Rust),

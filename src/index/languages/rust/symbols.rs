@@ -261,7 +261,9 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                     _ => None,
                 };
 
-                places.push(Place::of(node, content, metadata.contains_key("test")));
+                let place = Place::of(node, content, metadata.contains_key("test"));
+                place.mark(&mut metadata);
+                places.push(place);
                 symbols.push(Symbol {
                     name,
                     kind,
