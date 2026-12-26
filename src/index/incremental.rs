@@ -1020,7 +1020,7 @@ class B { B() { bOnly(); } void bOnly() {} }
                  fn outer() { fn only() { only_here() } only(); }\n",
                 &[
                     ("a_run", "A.run Function"),
-                    ("a_inner", "A.run Function"),
+                    ("a_inner", "A::run::inner Function"),
                     ("t_run", "T.run Method"),
                     ("b_run", "B.run Function"),
                     ("free_run", "run Function"),
@@ -1039,7 +1039,7 @@ class B { B() { bOnly(); } void bOnly() {} }
                  def wrap():\n    def only():\n        only_here()\n    return only\n",
                 &[
                     ("a_run", "A.run Method"),
-                    ("a_inner", "A.run Method"),
+                    ("a_inner", "A::run::inner Function"),
                     ("b_run", "B.run Method"),
                     ("free_run", "run Function"),
                     ("free_inner", "inner Function"),
