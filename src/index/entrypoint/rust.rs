@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use crate::index::entrypoint::{EntrypointKind, SymbolClassification};
+use crate::index::entrypoint::{EntrypointKind, Marks, SymbolClassification, marks_of};
 use crate::index::symbols::Symbol;
 
 /// Detect entry points in Rust source code.
@@ -12,21 +12,10 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
     // First pass: detect attributes and main function via tree-sitter
     let attr_map = parse_rust_attributes(content);
 
-    // The attributes go by name. A function and its test can share one (0783): then
-    // only the one with the mark of the index is the test.
-    let marked: HashSet<&str> = symbols
-        .iter()
-        .filter(|symbol| symbol.metadata.contains_key("test"))
-        .map(|symbol| symbol.name.as_str())
-        .collect();
-
     for (position, symbol) in symbols.iter().enumerate() {
+        let attrs = marks_of(&attr_map, symbol);
         // Check for #[test] or #[tokio::test]
-        if attr_map
-            .get(&symbol.name)
-            .is_some_and(|attrs| attrs.iter().any(|a| a == "test" || a == "tokio::test"))
-            && (symbol.metadata.contains_key("test") || !marked.contains(symbol.name.as_str()))
-        {
+        if attrs.iter().any(|a| a == "test" || a == "tokio::test") {
             results.push(SymbolClassification {
                 position: Some(position),
                 symbol_name: symbol.name.clone(),
@@ -112,11 +101,10 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         }
 
         // Check for #[tokio::main] or #[actix_web::main] — these are ENTRYPOINT
-        if attr_map.get(&symbol.name).is_some_and(|attrs| {
-            attrs
-                .iter()
-                .any(|a| a == "tokio::main" || a == "actix_web::main")
-        }) {
+        if attrs
+            .iter()
+            .any(|a| a == "tokio::main" || a == "actix_web::main")
+        {
             results.push(SymbolClassification {
                 position: Some(position),
                 symbol_name: symbol.name.clone(),
@@ -129,10 +117,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
         }
 
         // Check for HTTP handler attributes
-        if attr_map
-            .get(&symbol.name)
-            .is_some_and(|attrs| attrs.iter().any(|a| is_rust_handler_attr(a)))
-        {
+        if attrs.iter().any(|a| is_rust_handler_attr(a)) {
             results.push(SymbolClassification {
                 position: Some(position),
                 symbol_name: symbol.name.clone(),
@@ -146,10 +131,7 @@ pub fn detect_rust_entrypoints(content: &str, symbols: &[Symbol]) -> Vec<SymbolC
 
         // A caller in another language is not linked (0753), so the export
         // itself says that the function is used.
-        if attr_map
-            .get(&symbol.name)
-            .is_some_and(|attrs| attrs.iter().any(|a| is_foreign_export_attr(a)))
-        {
+        if attrs.iter().any(|a| is_foreign_export_attr(a)) {
             results.push(SymbolClassification {
                 position: Some(position),
                 symbol_name: symbol.name.clone(),
@@ -243,7 +225,7 @@ pub fn is_rust_handler_attr(attr: &str) -> bool {
 }
 
 /// Parse Rust source to extract a map of function name -> list of attribute paths.
-pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
+pub(crate) fn parse_rust_attributes(content: &str) -> Marks {
     use crate::index::query_cache;
     use tree_sitter::{Parser, QueryCursor, StreamingIterator};
 
@@ -267,14 +249,10 @@ pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
-    let mut attr_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut attr_map = Marks::new();
 
     // Walk the tree manually to find function_items with their attribute items
-    fn walk_tree(
-        node: tree_sitter::Node,
-        content: &str,
-        attr_map: &mut HashMap<String, Vec<String>>,
-    ) {
+    fn walk_tree(node: tree_sitter::Node, content: &str, attr_map: &mut Marks) {
         let mut pending_attrs: Vec<String> = Vec::new();
 
         for i in 0..node.child_count() {
@@ -297,11 +275,10 @@ pub fn parse_rust_attributes(content: &str) -> HashMap<String, Vec<String>> {
                         if fc.kind() == "identifier"
                             && let Ok(name) = fc.utf8_text(content.as_bytes())
                         {
-                            // A namesake must not take them away.
                             attr_map
                                 .entry(name.to_string())
                                 .or_default()
-                                .extend(pending_attrs.iter().cloned());
+                                .push((child.start_byte(), pending_attrs.clone()));
                         }
                     }
                     pending_attrs.clear();

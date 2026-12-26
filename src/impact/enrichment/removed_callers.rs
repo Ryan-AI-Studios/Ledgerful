@@ -81,12 +81,17 @@ struct Call {
     confidence: f64,
 }
 
-const SELECT_CALLS: &str = "SELECT se.caller_symbol_id, ps.symbol_name, ps.qualified_name,
+fn select_calls() -> String {
+    let caller = super::blast::told_name("ps");
+    format!(
+        "SELECT se.caller_symbol_id, {caller}, ps.qualified_name,
         se.caller_file_id, pf.file_path, IFNULL(se.unresolved_callee, ''), se.call_kind,
         se.resolution_status, IFNULL(se.evidence, ''), se.confidence
     FROM structural_edges se
     JOIN project_symbols ps ON se.caller_symbol_id = ps.id
-    JOIN project_files pf ON se.caller_file_id = pf.id";
+    JOIN project_files pf ON se.caller_file_id = pf.id"
+    )
+}
 
 fn to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
     Ok(Call {
@@ -194,7 +199,10 @@ pub(crate) fn find(
 
     let mut listed: Vec<(Call, usize)> = Vec::new();
     let mut bound = conn
-        .prepare(&format!("{SELECT_CALLS} WHERE se.callee_symbol_id = ?1"))
+        .prepare(&format!(
+            "{} WHERE se.callee_symbol_id = ?1",
+            select_calls()
+        ))
         .into_diagnostic()?;
     for (&symbol_id, &index) in &gone {
         for call in bound.query_map([symbol_id], to_call).into_diagnostic()? {
@@ -234,10 +242,11 @@ pub(crate) fn find(
             // One read of the calls without a target; a `DYNAMIC` one is a value.
             let mut unbound = conn
                 .prepare(&format!(
-                    "{SELECT_CALLS}
+                    "{}
                      WHERE se.callee_symbol_id IS NULL AND se.unresolved_callee IS NOT NULL
                        AND se.call_kind <> 'DYNAMIC'
-                     ORDER BY se.id"
+                     ORDER BY se.id",
+                    select_calls()
                 ))
                 .into_diagnostic()?;
             for call in unbound.query_map([], to_call).into_diagnostic()? {
@@ -447,7 +456,9 @@ impl<'a> CurrentSources<'a> {
         let is_caller =
             |s: &Symbol| s.qualified_name.as_ref().unwrap_or(&s.name) == &call.caller_qualified;
         // Without the caller itself, for example after its type got another
-        // name, any function of its name.
+        // name, any function of its name. A test is `tests::render` only as long
+        // as there is a `render` outside the tests.
+        let bare = call.caller_name.rsplit("::").next();
         let present = change.symbols.iter().flatten().any(is_caller);
         change
             .symbols
@@ -456,7 +467,7 @@ impl<'a> CurrentSources<'a> {
             .filter(|s| {
                 is_caller(s)
                     || (!present
-                        && s.name == call.caller_name
+                        && Some(s.name.as_str()) == bare
                         && matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
             })
             .any(|s| {
