@@ -247,7 +247,7 @@ mod tests {
             ),
             (
                 "assert!(matches!(<T as Tr<A, B>>::load(), Some(_)) && other());",
-                &["f>T.load", "f>other"],
+                &["f><T as Tr<A, B>>.load", "f>other"],
             ),
             (
                 "assert_eq!(matches!(a.collect::<Map<_, _>>().len(), 0), true); assert_eq!(load(), 1);",
