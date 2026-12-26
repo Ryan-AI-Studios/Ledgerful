@@ -45,9 +45,16 @@ impl ImpactProvider for DependencyImpactProvider {
         // Cap at 2 to avoid weight explosion
         for coupling in first.into_iter().chain(repeated).take(2) {
             structural_weight += weight_per_caller;
+            let (caller, callee) = (&coupling.caller_symbol_name, &coupling.callee_symbol_name);
+            // Two functions of one name would read as one that calls itself (0788).
+            let place = if caller == callee {
+                let path = coupling.caller_file_path.to_string_lossy();
+                format!(" ({})", path.replace('\\', "/"))
+            } else {
+                String::new()
+            };
             reasons.push(format!(
-                "Structurally coupled: {} calls {}",
-                coupling.caller_symbol_name, coupling.callee_symbol_name
+                "Structurally coupled: {caller}{place} calls {callee}"
             ));
         }
         total_weight += structural_weight;
@@ -208,6 +215,27 @@ mod tests {
             assert_eq!(impact.reasons, expected, "{callers:?}");
             assert_eq!(impact.weight, 15 * told.len() as u32);
         }
+    }
+
+    #[test]
+    fn a_caller_with_the_name_of_what_it_calls_is_told_with_its_file() {
+        use crate::impact::packet::StructuralCoupling;
+        let packet = ImpactPacket {
+            structural_couplings: vec![StructuralCoupling {
+                caller_symbol_name: "load".to_string(),
+                callee_symbol_name: "load".to_string(),
+                caller_file_path: PathBuf::from("src").join("data.ts"),
+                caller_is_test: false,
+            }],
+            ..ImpactPacket::default()
+        };
+        let impact = DependencyImpactProvider
+            .analyze(&packet, &Rules::default(), &Config::default())
+            .expect("analyze");
+        assert_eq!(
+            impact.reasons,
+            ["Structurally coupled: load (src/data.ts) calls load"]
+        );
     }
 
     fn named(name: &str) -> Service {
