@@ -31,6 +31,7 @@ pub fn extract_calls(path: &Path, content: &str, symbols: &[Symbol]) -> Result<V
     collect_cpp_call_edges(
         path,
         tree.root_node(),
+        &mut Vec::new(),
         content,
         &local_callable_counts,
         &mut edges,
@@ -46,15 +47,18 @@ pub fn extract_calls(path: &Path, content: &str, symbols: &[Symbol]) -> Result<V
     Ok(edges)
 }
 
-fn collect_cpp_call_edges(
+/// `above` holds the nodes above `node`, the root first; see
+/// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
+fn collect_cpp_call_edges<'t>(
     path: &Path,
-    node: tree_sitter::Node,
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
     local_callable_counts: &HashMap<String, usize>,
     edges: &mut Vec<CallEdge>,
 ) {
     if node.kind() == "call_expression" {
-        let caller_name = find_enclosing_function(node, content);
+        let caller_name = find_enclosing_function(node, above, content);
         if let Some(function_node) = node.child_by_field_name("function") {
             let call_kind = match function_node.kind() {
                 "field_expression" => CallKind::MethodCall,
@@ -92,10 +96,12 @@ fn collect_cpp_call_edges(
         }
     }
 
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_cpp_call_edges(path, child, content, local_callable_counts, edges);
+        collect_cpp_call_edges(path, child, above, content, local_callable_counts, edges);
     }
+    above.pop();
 }
 
 #[cfg(test)]

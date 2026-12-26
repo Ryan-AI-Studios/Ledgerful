@@ -14,7 +14,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut symbols = Vec::new();
-    collect_cpp_symbols(tree.root_node(), content, &mut symbols);
+    collect_cpp_symbols(tree.root_node(), &mut Vec::new(), content, &mut symbols);
 
     // Deterministic order for stable index output
     symbols.sort_by(|a, b| {
@@ -32,10 +32,18 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     Ok(Some(symbols))
 }
 
-fn collect_cpp_symbols(node: Node, content: &str, symbols: &mut Vec<Symbol>) {
+/// `above` holds the nodes above `node`, the root first.
+fn collect_cpp_symbols<'t>(
+    node: Node<'t>,
+    above: &mut Vec<Node<'t>>,
+    content: &str,
+    symbols: &mut Vec<Symbol>,
+) {
     match node.kind() {
         "function_definition" => {
-            push_function_like(node, content, symbols, /*prefer_method_if_type*/ true);
+            push_function_like(
+                node, above, content, symbols, /*prefer_method_if_type*/ true,
+            );
         }
         // In-class method prototypes (no body) are declaration / field_declaration,
         // not function_definition — see tree-sitter-cpp grammar dump.
@@ -43,7 +51,9 @@ fn collect_cpp_symbols(node: Node, content: &str, symbols: &mut Vec<Symbol>) {
             if let Some(decl) = node.child_by_field_name("declarator")
                 && is_function_like_declarator(decl)
             {
-                push_function_like(node, content, symbols, /*prefer_method_if_type*/ true);
+                push_function_like(
+                    node, above, content, symbols, /*prefer_method_if_type*/ true,
+                );
             }
         }
         "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
@@ -77,7 +87,7 @@ fn collect_cpp_symbols(node: Node, content: &str, symbols: &mut Vec<Symbol>) {
         }
         "type_definition" => {
             // typedef — also no `name` field; reuse declarator helper (0165-D).
-            if !is_nested_in_function_scope(node)
+            if !is_nested_in_function_scope(node, above)
                 && let Some(decl) = node.child_by_field_name("declarator")
                 && let Some(name) = cpp_declarator_name(decl, content)
             {
@@ -122,14 +132,17 @@ fn collect_cpp_symbols(node: Node, content: &str, symbols: &mut Vec<Symbol>) {
         _ => {}
     }
 
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_cpp_symbols(child, content, symbols);
+        collect_cpp_symbols(child, above, content, symbols);
     }
+    above.pop();
 }
 
 fn push_function_like(
     node: Node,
+    above: &[Node],
     content: &str,
     symbols: &mut Vec<Symbol>,
     prefer_method_if_type: bool,
@@ -141,7 +154,7 @@ fn push_function_like(
         return;
     };
 
-    let type_enclosing = enclosing_type_name(node, content);
+    let type_enclosing = enclosing_type_name(node, above, content);
     let is_method =
         (prefer_method_if_type && type_enclosing.is_some()) || is_qualified_declarator(decl);
     let kind = if is_method {

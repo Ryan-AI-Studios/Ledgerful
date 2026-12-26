@@ -218,22 +218,20 @@ pub fn unwrap_callee_name(node: Node, content: &str) -> Option<String> {
 }
 
 /// True when `node` is nested inside a function_definition or lambda body.
-pub fn is_nested_in_function_scope(node: Node) -> bool {
-    let mut current = node.parent();
-    while let Some(n) = current {
+pub fn is_nested_in_function_scope(_node: Node, above: &[Node]) -> bool {
+    for n in above.iter().rev() {
         match n.kind() {
             "function_definition" | "lambda_expression" => return true,
             "translation_unit" => return false,
-            _ => current = n.parent(),
+            _ => {}
         }
     }
     false
 }
 
 /// True when `node` is nested under a class/struct/union body (method floor).
-pub fn enclosing_type_name(node: Node, content: &str) -> Option<String> {
-    let mut current = node.parent();
-    while let Some(n) = current {
+pub fn enclosing_type_name(_node: Node, above: &[Node], content: &str) -> Option<String> {
+    for n in above.iter().rev() {
         match n.kind() {
             "class_specifier" | "struct_specifier" | "union_specifier" => {
                 if let Some(name_node) = n.child_by_field_name("name") {
@@ -246,15 +244,13 @@ pub fn enclosing_type_name(node: Node, content: &str) -> Option<String> {
             "translation_unit" => return None,
             _ => {}
         }
-        current = n.parent();
     }
     None
 }
 
 /// Walk up looking for an enclosing function_definition / lambda and return a display name.
-pub fn find_enclosing_function(node: Node, content: &str) -> String {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+pub fn find_enclosing_function(_node: Node, above: &[Node], content: &str) -> String {
+    for parent in above.iter().rev() {
         match parent.kind() {
             "function_definition" => {
                 if let Some(decl) = parent.child_by_field_name("declarator")
@@ -267,7 +263,6 @@ pub fn find_enclosing_function(node: Node, content: &str) -> String {
             "lambda_expression" => return "lambda".to_string(),
             _ => {}
         }
-        current = parent.parent();
     }
     "<tu>".to_string()
 }

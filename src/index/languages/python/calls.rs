@@ -1,6 +1,7 @@
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
+use std::collections::HashMap;
 use std::path::Path;
 use tree_sitter::Parser;
 
@@ -12,22 +13,44 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut edges = Vec::new();
-    collect_py_call_edges(path, tree.root_node(), content, &mut edges);
+    collect_py_call_edges(
+        path,
+        tree.root_node(),
+        &mut Vec::new(),
+        content,
+        &mut Scopes::new(),
+        &mut edges,
+    );
     // After all calls: a call is enough where a function also names its target.
-    collect_py_value_edges(path, tree.root_node(), content, &mut edges);
+    collect_py_value_edges(
+        path,
+        tree.root_node(),
+        &mut Vec::new(),
+        content,
+        &mut Scopes::new(),
+        &mut edges,
+    );
     Ok(edges)
 }
 
-fn collect_py_call_edges(
+/// What each function body says of each name that was called in it: reading a
+/// long body again for every call is slow.
+type Scopes = HashMap<(usize, String), Scope>;
+
+/// `above` holds the nodes above `node`, the root first; see
+/// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
+fn collect_py_call_edges<'t>(
     path: &Path,
-    node: tree_sitter::Node,
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
+    scopes: &mut Scopes,
     edges: &mut Vec<CallEdge>,
 ) {
     let kind = node.kind();
 
     if kind == "call" {
-        let caller_name = find_py_enclosing_function(node, content);
+        let caller_name = find_py_enclosing_function(node, above, content);
         // In Python tree-sitter, a call node's first child is the function being called.
         let callee_node = node.child(0);
         if let Some(callee) = callee_node {
@@ -41,7 +64,8 @@ fn collect_py_call_edges(
                         // Check if this is a known dynamic-dispatch pattern like getattr()
                         // A parameter or local variable of the name is a
                         // value: the call is never linked.
-                        let call_kind = if name == "getattr" || bound_by_value(node, &name, content)
+                        let call_kind = if name == "getattr"
+                            || bound_by_value(node, above, &name, content, scopes)
                         {
                             CallKind::Dynamic
                         } else {
@@ -121,28 +145,32 @@ fn collect_py_call_edges(
     }
 
     // Recurse into children
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_py_call_edges(path, child, content, edges);
+        collect_py_call_edges(path, child, above, content, scopes, edges);
     }
+    above.pop();
 }
 
 /// The names that stand as a value in a function, such as `parse` of
 /// `map(parse, rows)` (0797). Which of them are functions is for the resolver.
-fn collect_py_value_edges(
+fn collect_py_value_edges<'t>(
     path: &Path,
-    node: tree_sitter::Node,
+    node: tree_sitter::Node<'t>,
+    above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
+    scopes: &mut Scopes,
     edges: &mut Vec<CallEdge>,
 ) {
     if node.kind() == "identifier"
-        && is_value_position(node)
-        && is_in_function(node)
+        && is_value_position(node, above)
+        && is_in_function(node, above)
         && let Ok(name) = node.utf8_text(content.as_bytes())
-        && !bound_by_value(node, name, content)
+        && !bound_by_value(node, above, name, content, scopes)
     {
         edges.push(CallEdge {
-            caller_name: find_py_enclosing_function(node, content),
+            caller_name: find_py_enclosing_function(node, above, content),
             caller_file: path.to_path_buf(),
             callee_name: name.to_string(),
             callee_file: None,
@@ -156,24 +184,26 @@ fn collect_py_value_edges(
         });
     }
 
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_py_value_edges(path, child, content, edges);
+        collect_py_value_edges(path, child, above, content, scopes, edges);
     }
+    above.pop();
 }
 
 /// Whether the expression `node` is handed on: an argument, an item, what is
 /// assigned or returned, an operand. A place that is not listed, such as a
 /// pattern, a decorator or a base class, is not one.
-fn is_value_position(mut node: tree_sitter::Node) -> bool {
-    while let Some(parent) = node.parent() {
+fn is_value_position<'t>(mut node: tree_sitter::Node<'t>, above: &[tree_sitter::Node<'t>]) -> bool {
+    for (at, &parent) in above.iter().enumerate().rev() {
         let is = |field: &str| parent.child_by_field_name(field) == Some(node);
         match parent.kind() {
             // `(f)`, `await f` and `return a, b` stand where the whole stands.
             "parenthesized_expression" | "await" | "expression_list" => {}
             "argument_list" => {
-                return parent
-                    .parent()
+                return above[..at]
+                    .last()
                     .is_none_or(|p| p.kind() != "class_definition");
             }
             "list"
@@ -211,10 +241,9 @@ fn is_value_position(mut node: tree_sitter::Node) -> bool {
 
 /// A value outside any function is left out, and so is one in an annotation,
 /// where `A | B` reads like an operator.
-fn is_in_function(node: tree_sitter::Node) -> bool {
-    let mut around = std::iter::successors(node.parent(), tree_sitter::Node::parent);
+fn is_in_function(_node: tree_sitter::Node, above: &[tree_sitter::Node]) -> bool {
     let mut inside = false;
-    around.all(|p| {
+    above.iter().all(|p| {
         inside |= p.kind() == "function_definition";
         p.kind() != "type"
     }) && inside
@@ -222,13 +251,24 @@ fn is_in_function(node: tree_sitter::Node) -> bool {
 
 /// Whether an enclosing function, lambda or comprehension binds `name` as a
 /// value.
-fn bound_by_value(call: tree_sitter::Node, name: &str, content: &str) -> bool {
+fn bound_by_value(
+    call: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    name: &str,
+    content: &str,
+    scopes: &mut Scopes,
+) -> bool {
     let mut child = call;
-    while let Some(node) = child.parent() {
+    for &node in above.iter().rev() {
         match node.kind() {
             "function_definition" | "lambda" if node.child_by_field_name("body") == Some(child) => {
-                let mut scope = Scope::default();
-                scope.read(child, name, content);
+                let scope = *scopes
+                    .entry((child.id(), name.to_string()))
+                    .or_insert_with(|| {
+                        let mut scope = Scope::default();
+                        scope.read(child, name, content);
+                        scope
+                    });
                 // `global` names the module's, and a `def` is a function.
                 if scope.global || scope.function {
                     return false;
@@ -263,7 +303,7 @@ fn bound_by_value(call: tree_sitter::Node, name: &str, content: &str) -> bool {
 }
 
 /// What the body of one function says of a name.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Scope {
     global: bool,
     nonlocal: bool,
@@ -339,9 +379,12 @@ fn parameters_bind(parameters: tree_sitter::Node, name: &str, content: &str) -> 
 }
 
 /// Walk up the tree to find the nearest enclosing function_definition and return its name.
-fn find_py_enclosing_function(node: tree_sitter::Node, content: &str) -> String {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+fn find_py_enclosing_function(
+    _node: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    content: &str,
+) -> String {
+    for parent in above.iter().rev() {
         if parent.kind() == "function_definition" {
             let mut cursor = parent.walk();
             for child in parent.children(&mut cursor) {
@@ -353,7 +396,6 @@ fn find_py_enclosing_function(node: tree_sitter::Node, content: &str) -> String 
                 }
             }
         }
-        current = parent.parent();
     }
     "<module>".to_string()
 }
