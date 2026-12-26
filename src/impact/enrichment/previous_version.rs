@@ -133,7 +133,8 @@ fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>)
             let known = comparison.and_then(|c| c.symbol_changes.get(&symbol_id(sym)));
             // Without a comparison it may be new here.
             if change.status == "Added" || matches!(known, None | Some(SymbolChange::Added)) {
-                gained.insert((language(&change.path), counterpart_key(sym)));
+                let key = counterpart_key(sym).0;
+                gained.insert((language(&change.path), key, sym.is_test_function()));
             }
         }
     }
@@ -142,12 +143,12 @@ fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>)
             continue;
         };
         let family = language(&change.path);
-        // The test of a function is not where it went. One that leaves the tests
-        // of a file can go to a file that is a test module as a whole.
+        // A `#[test]` is not where a function went, but a helper of the tests can
+        // be. A file can be a test module as a whole, and its items do not tell.
         let moved = |sym: &Symbol| {
             let (key, test) = counterpart_key(sym);
-            gained.contains(&(family, (key.clone(), false)))
-                || (test && gained.contains(&(family, (key, true))))
+            gained.contains(&(family, key.clone(), false))
+                || (test && gained.contains(&(family, key, true)))
         };
         let (there, gone): (Vec<Symbol>, Vec<Symbol>) =
             std::mem::take(&mut basis.comparison.removed_callables)
@@ -614,7 +615,8 @@ const FITS: [Fit; 4] = [Fit::Equal, Fit::SameText, Fit::SameVisibility, Fit::Any
 ///
 /// With `crossing`, one of the two exists only in tests, as when a helper got a
 /// `#[cfg(test)]` or was moved into the test module. What others could use is
-/// gone if it is only in another module now: there it is just a test of its name.
+/// gone if it is only in another module now, and a `#[test]` there is just a test
+/// of its name.
 fn counterpart(
     old: &[Candidate],
     new: &Candidate,
@@ -629,7 +631,11 @@ fn counterpart(
                     o.around.heads == new.around.heads && o.conditions() == new.conditions()
                 }
                 Place::Module => o.around.modules == new.around.modules,
-                Place::File => !crossing || !(is_surface(o.sym) || is_surface(new.sym)),
+                Place::File => {
+                    !crossing
+                        || !(is_surface(o.sym) || is_surface(new.sym))
+                            && o.sym.is_test_function() == new.sym.is_test_function()
+                }
             }
     };
     let find = |fits: &dyn Fn(&Candidate) -> bool| old.iter().position(|o| near(&o) && fits(o));
@@ -1101,6 +1107,47 @@ mod tests {
                 "Public symbol removed: gamma",
             ]
         );
+    }
+
+    /// 0783: test code moves between a file of its own and an inline module, or a
+    /// function goes while a test of its name comes in another file.
+    #[test]
+    fn a_helper_moves_with_the_tests_but_never_into_a_test() {
+        let inline = |body: &str| format!("#[cfg(test)]\nmod tests {{\n{body}}}\n");
+        let code = "pub(crate) fn setup() {}\n#[test]\nfn t() { setup(); }\n";
+        let test = "#[test]\nfn setup() {}\n";
+        for (before, after, expected) in [
+            // From `tests.rs` into the module, and out of it.
+            ([BASE, code], [&inline(code), ""], &[][..]),
+            ([&inline(code), BASE], ["", code], &[][..]),
+            (
+                ["pub(crate) fn setup() {}\n", BASE],
+                ["", &inline(test)],
+                &["setup"][..],
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let files = ["a.rs", "b.rs"];
+            let write = |texts: [&str; 2]| {
+                for (file, text) in files.iter().zip(texts) {
+                    fs::write(dir.path().join(file), text).unwrap();
+                }
+            };
+            write(before);
+            git(dir.path(), &["init", "-b", "main"]);
+            git(dir.path(), &["config", "core.autocrlf", "false"]);
+            git(dir.path(), &["add", "."]);
+            git(dir.path(), &["commit", "-m", "base", "--no-gpg-sign"]);
+            write(after);
+            let mut packet = packet_for(dir.path(), "a.rs", "Modified", None);
+            let other = packet_for(dir.path(), "b.rs", "Modified", None);
+            packet.changes.extend(other.changes);
+            load(dir.path(), &mut packet);
+            let mut gone = removed(&packet, "a.rs");
+            gone.extend(removed(&packet, "b.rs"));
+            gone.retain(|name| matches!(name.as_str(), "setup" | "t"));
+            assert_eq!(gone, expected, "{before:?} -> {after:?}");
+        }
     }
 
     #[test]
@@ -1594,6 +1641,7 @@ mod tests {
             ([F, ""], ["", TEST], &[("f", "added"), ("f", "removed")]),
             // Moved into the tests: nobody else could use a private one.
             ([PRIVATE, ""], ["", HELPER], &[("f", "modified")]),
+            ([PRIVATE, ""], ["", TEST], &[("f", "added")]),
             (
                 [F, ""],
                 ["#[cfg(test)]\npub fn f() { a(3); }\n", ""],
