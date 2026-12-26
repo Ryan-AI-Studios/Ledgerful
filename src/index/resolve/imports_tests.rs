@@ -277,11 +277,16 @@ fn a_relative_script_import_means_one_file() {
         ("a.mts", "./x.mjs", &["x.mjs", "x.mts", "x.ts"], "x.mts"),
         ("a.ts", "./x.mjs", &["x.mjs", "x.ts", "x.cts"], "x.mjs"),
         ("a.cts", "./x.cjs", &["x.cjs", "x.cts"], "x.cts"),
+        ("a.mts", "./x", &["x.mjs", "x.mts"], "x.mts"),
+        ("a.tsx", "./x.jsx", &["x.jsx", "x.ts", "x.tsx"], "x.tsx"),
         ("a.mjs", "./x.mjs", &["x.mjs", "x.mts"], "x.mjs"),
         ("a.js", "./x.js", &["x.ts", "x.js"], "x.js"),
         ("a.js", "./x.js", &["x.ts", "y.js"], "x.ts"),
         ("a.ts", "./x.ts", &["x.js", "x.ts"], "x.ts"),
         ("a.ts", "./x.test", &["x.ts", "x.test.ts"], "x.test.ts"),
+        ("x/a.ts", "./", &["x.ts", "x/index.ts"], "x/index.ts"),
+        ("x/a.ts", ".", &["x.ts", "x/index.ts"], "x/index.ts"),
+        ("x/y/a.ts", "..", &["x.ts", "x/index.ts"], "x/index.ts"),
     ] {
         let import: &'static str = format!("import {{ load }} from '{module}';").leak();
         let mut project: Vec<File> = files.iter().map(|path| (*path, "", LOAD)).collect();

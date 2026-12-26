@@ -232,8 +232,8 @@ as another crate.
 **TypeScript and JavaScript.** `import { name } from './module'` (or `../`)
 goes to the function in that file, or below the folder of an `index` file. Of
 several files, the first of these is meant: the path as written, the path with an
-extension (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`) and the
-`index` file of the folder. `./x.js` also leads to `x.ts` or `x.tsx`, `./x.mjs` to
+extension (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) and the
+`index` file of the folder. `./x.js` and `./x.jsx` also lead to `x.ts` or `x.tsx`, `./x.mjs` to
 `x.mts` and `./x.cjs` to `x.cts`: from a TypeScript file before the path as written.
 **Python.** `from module import name` does the same for `module.py` or
 `module/__init__.py`, beside the calling file or (for an absolute module) at the
