@@ -998,8 +998,8 @@ fn dead_code_result_names_the_call_graph_state() {
     crate::index::call_graph::set_build_ms(conn, 1).expect("duration");
     assert!(note(&blocks()).starts_with("callGraphState: incomplete."));
     conn.execute(
-        "INSERT INTO index_metadata (key, value) VALUES ('call_graph_built', '9')",
-        [],
+        "INSERT INTO index_metadata (key, value) VALUES ('call_graph_built', ?1)",
+        [crate::index::call_graph::RESOLVE_RULES],
     )
     .expect("built");
     assert_eq!(blocks().len(), 1);
