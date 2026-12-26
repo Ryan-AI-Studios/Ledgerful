@@ -1038,9 +1038,10 @@ mod tests {
         let fx = fixture();
         fx.write("src/new.rs", "pub fn new_fn() {}\n");
         fx.conn()
-            .execute_batch(
+            .execute(
                 "INSERT OR REPLACE INTO index_metadata (key, value) \
-                 VALUES ('call_graph_built', '9'), ('call_graph_build_ms', '5')",
+                 VALUES ('call_graph_built', ?1), ('call_graph_build_ms', '5')",
+                [crate::index::call_graph::RESOLVE_RULES],
             )
             .expect("call graph state");
         let before = full_snapshot(&fx.conn());

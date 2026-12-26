@@ -4,6 +4,7 @@ use miette::Result;
 mod call_facts;
 pub mod calls;
 pub mod common;
+mod macro_calls;
 pub mod models;
 pub mod observability;
 pub(crate) mod reexports;

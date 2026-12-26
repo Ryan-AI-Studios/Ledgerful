@@ -1,3 +1,4 @@
+use super::macro_calls::{is_macro_name, parse_with_macros};
 use super::symbols::{qualify_impl_method, qualify_trait_method};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::symbols::Symbol;
@@ -14,6 +15,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
         .parse(content, None)
         .ok_or_else(|| miette::miette!("Failed to parse Rust content"))?;
 
+    let tree = parse_with_macros(&mut parser, content, &tree).unwrap_or(tree);
     let mut edges = Vec::new();
     collect_call_edges(path, tree.root_node(), content, &mut edges);
     Ok(edges)
@@ -30,7 +32,7 @@ fn collect_call_edges(path: &Path, node: Node, content: &str, edges: &mut Vec<Ca
             "generic_function" => callee.child_by_field_name("function").unwrap_or(callee),
             _ => callee,
         });
-        if let Some(callee) = callee_node {
+        if let Some(callee) = callee_node.filter(|c| !is_macro_name(content, c.end_byte())) {
             match callee.kind() {
                 "identifier" => {
                     let name = callee
