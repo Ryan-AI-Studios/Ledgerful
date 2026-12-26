@@ -12,6 +12,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Express and Fastify routes, logging, error handling and telemetry are now read from `.js`, `.jsx`, `.mjs` and `.cjs` files too, so `endpoints`, `affectedFlows` and the risk reasons cover projects in plain JavaScript. Scripts shortened by a tool, such as `.min.js`, are left out, and data models are still read from TypeScript only
 - In Express and Fastify projects the handler of a route is now the last argument: for `router.post('/users', requireAuth, createUser)` it is `createUser`, before it was `requireAuth`
 - A function that a route of its own file names as handler now counts as a handler, in `.js` files too. A change of it adds the risk reason `Handler changed`, as in Rust and Python projects already
 - A Rust test or test helper with the name of a function in the same file no longer replaces that function in the index. Before, the later of the two was kept, so `render` could be reported as a test, with the calls of the test. The one in the tests is now listed as `tests::render`

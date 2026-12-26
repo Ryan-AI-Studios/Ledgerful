@@ -35,7 +35,7 @@ pub(crate) fn has_minified_name(path: &str) -> bool {
 /// Whether a script was written by a tool that shortens names, so that a call
 /// says nothing: `.min.js`, or a `.js`, `.mjs` or `.cjs` file of more than 10,000
 /// bytes with more than 110 bytes to a line.
-fn is_minified(path: &Path, content: &str) -> bool {
+pub(crate) fn is_minified(path: &Path, content: &str) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let name = name.to_ascii_lowercase();
     has_minified_name(&name)

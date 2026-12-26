@@ -98,7 +98,7 @@ pub fn detect_typescript_entrypoints(
 
 /// The functions that routes of this file name as their handler, with the route.
 fn route_handlers(path: &Path, content: &str) -> HashMap<String, String> {
-    let routes = crate::index::languages::typescript::extract_routes(path, content, &[]);
+    let routes = crate::index::languages::extract_routes(path, content, &[]);
     let mut handlers = HashMap::new();
     for route in routes.unwrap_or_default() {
         if !route.is_dynamic {

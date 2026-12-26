@@ -22,6 +22,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 When an item in the tests of a file has the name and kind of an item outside them, both are now in the index, and `qualifiedName` of the one in the tests is `tests::render`, with the inline modules around it. Before, only the later one was there, as `render`. All other names stay. `ledgerful index --incremental` reads the Rust files again once. No migration and no `schemaVersion` change.
 
+### Routes and logging of JavaScript files (0792)
+
+Routes, logging, error handling and telemetry of `.js`, `.jsx`, `.mjs` and `.cjs` files are read as those of `.ts` files are. `endpoints`, `affectedFlows` and `observability` get entries for them, and a change of such a file can have the reasons `Public API route change`, `Handler changed` and those for logging, so a risk level can rise. Run a full `ledgerful index` once after the update. Data models of these files are still not read (`notWired: javascript`). No migration and no `schemaVersion` change.
+
 ### Handlers of Express and Fastify routes (0791)
 
 The handler of a route is the last argument of `app.get(path, ..)`, not the one after the path, which can be middleware. A function that a route in its own file names gets the kind `HANDLER`; before, no script function ever had it. An edit of one adds the reason `Handler changed: <name>` and 15 points, so a risk level can rise. Files that did not change keep the old values until a full `ledgerful index`. No migration and no `schemaVersion` change.
