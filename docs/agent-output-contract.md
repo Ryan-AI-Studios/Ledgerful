@@ -2219,11 +2219,13 @@ Signature deltas and runtime usage deltas compare with the same version.
   functions in a Rust item under `#[cfg(test)]` or in the files of a module that is
   declared by `#[cfg(test)] mod x;` (not one placed by `#[path]`, or declared
   twice). When a file has several functions with the name of the caller, it counts
-  as a test only if all of them do; of free functions with one name in one file the
-  index keeps only the last. Before, the first two by name were told. A reason that
+  as a test only if all of them do. Before, the first two by name were told. A reason that
   would read like an earlier one, for example for a caller of the same name in
   another file, is given only when no other is left. `structuralCouplings` is
   unchanged.
+- **0783:** a Rust item of the tests with the name of an item outside them in the same
+  file is told as `tests::render` in `Structurally coupled`, `structuralCouplings` and
+  the edges of `blastRadius`. Before, the index kept only the later of the two.
 - **0788:** when caller and callee have the same name, the reason tells the file of the
   caller: `Structurally coupled: load (src/data.ts) calls load`.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was

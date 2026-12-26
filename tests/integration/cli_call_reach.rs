@@ -295,3 +295,42 @@ fn an_older_index_reads_scripts_with_jsx_again() {
     ledgerful(root, &["index", "--incremental"]);
     assert_eq!(callers(), ["Page"]);
 }
+
+/// 0783: a report tells the test and the function of one name apart.
+#[test]
+#[allow(non_snake_case)]
+fn a_report_names_the_test_beside_the_function_of_its_name__slow() {
+    let tmp = tempdir().unwrap();
+    let root = &nested_repo_root(tmp.path());
+    setup_git_repo(root);
+    // The synthetic home of the child processes lives inside the repository.
+    write(root, ".git/info/exclude", "home/\n.ledgerful/\n");
+    let user = |price: u8| {
+        format!(
+            "pub fn render() -> u8 {{ {price} }}\n\
+             #[cfg(test)]\nmod tests {{\n    \
+             #[test]\n    fn render() {{ assert_eq!(super::render(), 1); }}\n}}\n"
+        )
+    };
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod user;\n");
+    write(root, "src/user.rs", &user(1));
+    git_add_and_commit(root, "initial");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index", "--analyze-graph"]);
+    write(root, "src/user.rs", &user(2));
+    let (stdout, stderr, code) = run_cli_isolated(root, &["scan", "--impact", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let coupled: Vec<&str> = report["riskReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|reason| reason.as_str()?.strip_prefix("Structurally coupled: "))
+        .collect();
+    assert_eq!(coupled, ["tests::render calls render"], "{stdout}");
+}

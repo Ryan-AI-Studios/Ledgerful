@@ -329,6 +329,17 @@ impl<'c> SeedLookup<'c> {
     }
 }
 
+/// SQL for the name that a report gives the symbol of `table`: its bare name, but
+/// `tests::render` for a Rust item of the tests with a namesake outside them
+/// (0783). A path from `crate::` is no such name.
+pub(super) fn told_name(table: &str) -> String {
+    format!(
+        "CASE WHEN {table}.qualified_name LIKE '%::' || {table}.symbol_name
+                   AND {table}.qualified_name NOT LIKE 'crate::%'
+              THEN {table}.qualified_name ELSE {table}.symbol_name END"
+    )
+}
+
 /// Resolve seed symbols from the impact packet against the index
 /// (see [`SeedLookup::rows`]).
 pub fn resolve_seeds(packet: &ImpactPacket, conn: &Connection) -> Result<Vec<Seed>> {
@@ -414,8 +425,8 @@ fn query_callers_of(
     };
 
     let sql = format!(
-        "SELECT se.caller_symbol_id, ps_caller.symbol_name, pf_caller.file_path,
-                se.callee_symbol_id, ps_callee.symbol_name, pf_callee.file_path,
+        "SELECT se.caller_symbol_id, {caller}, pf_caller.file_path,
+                se.callee_symbol_id, {callee}, pf_callee.file_path,
                 se.resolution_status, IFNULL(se.evidence, ''), se.confidence
          FROM structural_edges se
          JOIN project_symbols ps_caller ON se.caller_symbol_id = ps_caller.id
@@ -424,7 +435,9 @@ fn query_callers_of(
          JOIN project_files pf_callee ON se.callee_file_id = pf_callee.id
          WHERE se.callee_symbol_id IN ({placeholders})
            AND se.callee_symbol_id IS NOT NULL
-           {conf_filter}"
+           {conf_filter}",
+        caller = told_name("ps_caller"),
+        callee = told_name("ps_callee"),
     );
 
     let mut stmt = conn.prepare(&sql).into_diagnostic()?;
