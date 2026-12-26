@@ -1,6 +1,7 @@
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
+use std::collections::HashMap;
 use std::path::Path;
 use tree_sitter::Parser;
 
@@ -18,9 +19,12 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut edges = Vec::new();
-    collect_ts_call_edges(tree.root_node(), &mut Vec::new(), content, &mut edges, path);
+    let mut scopes = Scopes::new(content);
+    let root = tree.root_node();
+    let above = &mut Vec::new();
+    collect_ts_call_edges(root, above, content, &mut scopes, &mut edges, path);
     // After all calls: a call is enough where a function also names its target.
-    collect_ts_value_edges(tree.root_node(), &mut Vec::new(), content, &mut edges, path);
+    collect_ts_value_edges(root, above, content, &mut scopes, &mut edges, path);
     Ok(edges)
 }
 
@@ -114,6 +118,7 @@ fn collect_ts_call_edges<'t>(
     node: tree_sitter::Node<'t>,
     above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
+    scopes: &mut Scopes,
     edges: &mut Vec<CallEdge>,
     path: &Path,
 ) {
@@ -134,7 +139,7 @@ fn collect_ts_call_edges<'t>(
                         // A call of a parameter or a local variable is kept
                         // for its name and never linked.
                         let (call_kind, resolution_status) =
-                            if bound_by_value(node, above, &name, content) {
+                            if bound_by_value(node, above, &name, scopes) {
                                 (CallKind::Dynamic, ResolutionStatus::Unresolved)
                             } else {
                                 (CallKind::Direct, ResolutionStatus::Resolved)
@@ -235,7 +240,7 @@ fn collect_ts_call_edges<'t>(
                 .ok()
                 .filter(|name| !name.starts_with(|c: char| c.is_ascii_lowercase()))
                 .map(|name| {
-                    let kind = if bound_by_value(node, above, name, content) {
+                    let kind = if bound_by_value(node, above, name, scopes) {
                         CallKind::Dynamic
                     } else {
                         CallKind::Direct
@@ -273,7 +278,7 @@ fn collect_ts_call_edges<'t>(
     above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_ts_call_edges(child, above, content, edges, path);
+        collect_ts_call_edges(child, above, content, scopes, edges, path);
     }
     above.pop();
 }
@@ -284,6 +289,7 @@ fn collect_ts_value_edges<'t>(
     node: tree_sitter::Node<'t>,
     above: &mut Vec<tree_sitter::Node<'t>>,
     content: &str,
+    scopes: &mut Scopes,
     edges: &mut Vec<CallEdge>,
     path: &Path,
 ) {
@@ -291,7 +297,7 @@ fn collect_ts_value_edges<'t>(
         && is_value_position(node, above)
         && is_in_function(node, above)
         && let Ok(name) = node.utf8_text(content.as_bytes())
-        && !bound_by_value(node, above, name, content)
+        && !bound_by_value(node, above, name, scopes)
     {
         edges.push(CallEdge {
             caller_name: find_ts_enclosing_function(node, above, content),
@@ -311,7 +317,7 @@ fn collect_ts_value_edges<'t>(
     above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_ts_value_edges(child, above, content, edges, path);
+        collect_ts_value_edges(child, above, content, scopes, edges, path);
     }
     above.pop();
 }
@@ -374,6 +380,127 @@ fn is_in_function(_node: tree_sitter::Node, above: &[tree_sitter::Node]) -> bool
     })
 }
 
+/// What a scope says of one name.
+#[derive(Debug, Default, Clone, Copy)]
+struct Bound {
+    /// A parameter or a local of the name.
+    value: bool,
+    /// A function of the name that the index has as a symbol.
+    symbol: bool,
+}
+
+/// What each scope of a file binds, read when first asked: reading a long block
+/// or body again for every name is slow.
+struct Scopes<'c> {
+    content: &'c str,
+    /// By the id of the scope node.
+    read: HashMap<usize, HashMap<&'c str, Bound>>,
+}
+
+impl<'c> Scopes<'c> {
+    fn new(content: &'c str) -> Self {
+        Self {
+            content,
+            read: HashMap::new(),
+        }
+    }
+
+    fn bound(&mut self, scope: tree_sitter::Node, name: &str) -> Bound {
+        let content = self.content;
+        self.read
+            .entry(scope.id())
+            .or_insert_with(|| read_scope(scope, content))
+            .get(name)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+/// The names that the scope `node` binds itself.
+fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str, Bound> {
+    let mut values = Vec::new();
+    let mut symbols = Vec::new();
+    let field = |name| node.child_by_field_name(name);
+    match node.kind() {
+        "statement_block" => {
+            let mut cursor = node.walk();
+            for statement in node.named_children(&mut cursor) {
+                declaration_names(statement, content, &mut values);
+                symbol_names(statement, content, &mut symbols);
+            }
+        }
+        "switch_body" => {
+            let mut cursor = node.walk();
+            for case in node.named_children(&mut cursor) {
+                let mut cursor = case.walk();
+                for statement in case.named_children(&mut cursor) {
+                    declaration_names(statement, content, &mut values);
+                }
+            }
+        }
+        "for_statement" => {
+            if let Some(initializer) = field("initializer") {
+                declaration_names(initializer, content, &mut values);
+            }
+        }
+        // `for (x of ..)` without `const` or `let` declares nothing.
+        "for_in_statement" => {
+            if field("kind").is_some()
+                && let Some(left) = field("left")
+            {
+                pattern_names(left, content, &mut values);
+            }
+        }
+        "catch_clause" => {
+            if let Some(parameter) = field("parameter") {
+                pattern_names(parameter, content, &mut values);
+            }
+        }
+        "function_declaration"
+        | "function_expression"
+        | "generator_function"
+        | "generator_function_declaration"
+        | "arrow_function"
+        | "method_definition" => {
+            if let Some(parameter) = field("parameter") {
+                pattern_names(parameter, content, &mut values);
+            }
+            if let Some(list) = field("parameters") {
+                let mut cursor = list.walk();
+                for p in list.named_children(&mut cursor) {
+                    if let Some(x) = p
+                        .child_by_field_name("pattern")
+                        .or_else(|| p.child_by_field_name("name"))
+                    {
+                        pattern_names(x, content, &mut values);
+                    }
+                }
+            }
+            if let Some(body) = field("body") {
+                let mut vars = Vec::new();
+                var_names(body, content, &mut vars);
+                // Only a body that says `var` can declare one.
+                if !vars.is_empty()
+                    && content
+                        .get(body.byte_range())
+                        .is_some_and(|text| text.contains("var"))
+                {
+                    values.append(&mut vars);
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut read: HashMap<&'c str, Bound> = HashMap::new();
+    for name in values {
+        read.entry(name).or_default().value = true;
+    }
+    for name in symbols {
+        read.entry(name).or_default().symbol = true;
+    }
+    read
+}
+
 /// Whether an enclosing function has a parameter or a local of this name. A
 /// `const` of the module itself is not one, and neither is a local function
 /// that the index has as a symbol.
@@ -381,63 +508,28 @@ fn bound_by_value(
     _call: tree_sitter::Node,
     above: &[tree_sitter::Node],
     name: &str,
-    content: &str,
+    scopes: &mut Scopes,
 ) -> bool {
     let mut local = false;
     for &node in above.iter().rev() {
-        let binds = |field: &str| {
-            node.child_by_field_name(field)
-                .is_some_and(|pattern| pattern_binds(pattern, name, content))
-        };
         match node.kind() {
             "statement_block" => {
-                if !local && declares_symbol(node, name, content) {
+                let found = scopes.bound(node, name);
+                if !local && found.symbol {
                     return false;
                 }
-                local |= declares(node, name, content);
+                local |= found.value;
             }
-            "switch_body" => {
-                let mut cursor = node.walk();
-                for case in node.named_children(&mut cursor) {
-                    local |= declares(case, name, content);
-                }
+            "switch_body" | "for_statement" | "for_in_statement" | "catch_clause" => {
+                local |= scopes.bound(node, name).value;
             }
-            "for_statement" => {
-                local |= node
-                    .child_by_field_name("initializer")
-                    .is_some_and(|d| declaration_binds(d, name, content));
-            }
-            // `for (x of ..)` without `const` or `let` declares nothing.
-            "for_in_statement" => {
-                local |= node.child_by_field_name("kind").is_some() && binds("left");
-            }
-            "catch_clause" => local |= binds("parameter"),
             "function_declaration"
             | "function_expression"
             | "generator_function"
             | "generator_function_declaration"
             | "arrow_function"
             | "method_definition" => {
-                let parameter = binds("parameter")
-                    || node.child_by_field_name("parameters").is_some_and(|list| {
-                        let mut cursor = list.walk();
-                        list.named_children(&mut cursor).any(|p| {
-                            p.child_by_field_name("pattern")
-                                .or_else(|| p.child_by_field_name("name"))
-                                .is_some_and(|x| pattern_binds(x, name, content))
-                        })
-                    });
-                if local
-                    || parameter
-                    || node.child_by_field_name("body").is_some_and(|body| {
-                        // Most bodies have no `var`, and reading the whole of
-                        // one for every call is slow.
-                        content
-                            .get(body.byte_range())
-                            .is_some_and(|text| text.contains("var"))
-                            && declares_var(body, name, content)
-                    })
-                {
+                if local || scopes.bound(node, name).value {
                     return true;
                 }
             }
@@ -447,29 +539,28 @@ fn bound_by_value(
     false
 }
 
-/// Whether a statement right in `block` declares `name` as a function that the
-/// index has as a symbol: `function name() {}` or `const name = () => ..`.
-fn declares_symbol(block: tree_sitter::Node, name: &str, content: &str) -> bool {
-    let is_name = |n: tree_sitter::Node| {
+/// Add the name of a statement that declares a function that the index has as a
+/// symbol: `function name() {}` or `const name = () => ..`.
+fn symbol_names<'c>(statement: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
+    let name_of = |n: tree_sitter::Node| {
         n.child_by_field_name("name")
-            .is_some_and(|x| x.utf8_text(content.as_bytes()) == Ok(name))
+            .and_then(|x| x.utf8_text(content.as_bytes()).ok())
     };
-    let mut cursor = block.walk();
-    block
-        .named_children(&mut cursor)
-        .any(|statement| match statement.kind() {
-            "function_declaration" => is_name(statement),
-            "lexical_declaration" | "variable_declaration" => {
-                let mut cursor = statement.walk();
-                statement.named_children(&mut cursor).any(|declarator| {
-                    is_name(declarator)
-                        && declarator
-                            .child_by_field_name("value")
-                            .is_some_and(is_arrow_function)
-                })
+    match statement.kind() {
+        "function_declaration" => names.extend(name_of(statement)),
+        "lexical_declaration" | "variable_declaration" => {
+            let mut cursor = statement.walk();
+            for declarator in statement.named_children(&mut cursor) {
+                if declarator
+                    .child_by_field_name("value")
+                    .is_some_and(is_arrow_function)
+                {
+                    names.extend(name_of(declarator));
+                }
             }
-            _ => false,
-        })
+        }
+        _ => {}
+    }
 }
 
 fn is_arrow_function(value: tree_sitter::Node) -> bool {
@@ -485,63 +576,65 @@ fn is_arrow_function(value: tree_sitter::Node) -> bool {
     }
 }
 
-/// Whether a statement right in `block` declares `name`.
-fn declares(block: tree_sitter::Node, name: &str, content: &str) -> bool {
-    let mut cursor = block.walk();
-    block
-        .named_children(&mut cursor)
-        .any(|s| declaration_binds(s, name, content))
-}
-
-fn declaration_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
-    let named = |n: tree_sitter::Node| {
-        n.child_by_field_name("name")
-            .is_some_and(|x| pattern_binds(x, name, content))
+/// Add the names that the statement `node` declares.
+fn declaration_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
+    let mut named = |n: tree_sitter::Node| {
+        if let Some(x) = n.child_by_field_name("name") {
+            pattern_names(x, content, names);
+        }
     };
     match node.kind() {
         "lexical_declaration" | "variable_declaration" => {
             let mut cursor = node.walk();
-            node.named_children(&mut cursor).any(named)
+            for declarator in node.named_children(&mut cursor) {
+                named(declarator);
+            }
         }
         "function_declaration" | "generator_function_declaration" => named(node),
-        _ => false,
+        _ => {}
     }
 }
 
 /// A `var` belongs to its whole function, from any block of it.
-fn declares_var(node: tree_sitter::Node, name: &str, content: &str) -> bool {
+fn var_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
     match node.kind() {
-        "variable_declaration" => return declaration_binds(node, name, content),
+        "variable_declaration" => return declaration_names(node, content, names),
         "function_declaration"
         | "function_expression"
         | "generator_function"
         | "generator_function_declaration"
         | "arrow_function"
-        | "method_definition" => return false,
+        | "method_definition" => return,
         _ => {}
     }
     let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .any(|c| declares_var(c, name, content))
+    for child in node.named_children(&mut cursor) {
+        var_names(child, content, names);
+    }
 }
 
-fn pattern_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
+fn pattern_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
     match node.kind() {
         "identifier" | "shorthand_property_identifier_pattern" => {
-            node.utf8_text(content.as_bytes()) == Ok(name)
+            names.extend(node.utf8_text(content.as_bytes()).ok());
         }
-        "pair_pattern" => node
-            .child_by_field_name("value")
-            .is_some_and(|v| pattern_binds(v, name, content)),
-        "assignment_pattern" | "object_assignment_pattern" => node
-            .child_by_field_name("left")
-            .is_some_and(|l| pattern_binds(l, name, content)),
+        "pair_pattern" => {
+            if let Some(value) = node.child_by_field_name("value") {
+                pattern_names(value, content, names);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                pattern_names(left, content, names);
+            }
+        }
         "object_pattern" | "array_pattern" | "rest_pattern" => {
             let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .any(|c| pattern_binds(c, name, content))
+            for child in node.named_children(&mut cursor) {
+                pattern_names(child, content, names);
+            }
         }
-        _ => false,
+        _ => {}
     }
 }
 
@@ -638,6 +731,160 @@ mod tests {
         ] {
             assert_eq!(load_calls(content), [CallKind::Direct], "{content}");
         }
+    }
+
+    /// The rows of `load` in `content`: its calls, then where it is handed over.
+    fn load_rows(content: &str) -> Vec<&'static str> {
+        extract_calls(Path::new("test.ts"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.callee_name == "load")
+            .map(|e| match e.call_kind {
+                _ if e.evidence.starts_with("value:") => "value",
+                CallKind::Dynamic => "local",
+                _ => "plain",
+            })
+            .collect()
+    }
+
+    /// 0797: what each kind of scope binds, also after it was read for one name.
+    #[test]
+    fn every_shape_of_a_scope_keeps_its_answer() {
+        // Bound: the call is one of a value, and `g(load)` has no row.
+        const LOCAL: &[&str] = &["local"];
+        const FREE: &[&str] = &["plain", "value"];
+        for (content, expected) in [
+            ("function run(load: F) { load(); g(load); }", LOCAL),
+            ("function run({ load }: P) { load(); g(load); }", LOCAL),
+            ("function run({ a: load }: P) { load(); g(load); }", LOCAL),
+            ("function run({ load: b }: P) { load(); g(load); }", FREE),
+            ("function run([load = 1]: T) { load(); g(load); }", LOCAL),
+            ("function run({ load = 1 }: P) { load(); g(load); }", LOCAL),
+            ("function run(...load: T[]) { load(); g(load); }", LOCAL),
+            ("const run = load => { load(); g(load); };", LOCAL),
+            (
+                "const run = function (load: F) { load(); g(load); };",
+                LOCAL,
+            ),
+            ("class C { m(load: F) { load(); g(load); } }", LOCAL),
+            (
+                "function run(x = load) { load(); g(load); }",
+                &["plain", "value", "value"],
+            ),
+            (
+                "function run(load: F) { a.map(() => { load(); g(load); }); }",
+                LOCAL,
+            ),
+            ("function run() { load(); g(load); const load = 1; }", LOCAL),
+            (
+                "function run() { const a = 1, load = 2; load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "function run() { { const load = 1; } load(); g(load); }",
+                FREE,
+            ),
+            ("const load = 1; function run() { load(); g(load); }", FREE),
+            (
+                "function run() { if (x) { var load = 1; } load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "function run() { load(); g(load); function f() { var load = 1; } }",
+                FREE,
+            ),
+            (
+                "function run() { a.map(() => { var load = 1; }); load(); g(load); }",
+                FREE,
+            ),
+            (
+                "function run() { function load() {} load(); g(load); }",
+                FREE,
+            ),
+            (
+                "function run() { function* load() {} load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "function run() { const load = () => 1; load(); g(load); }",
+                FREE,
+            ),
+            (
+                "function run() { var load = async () => 1; load(); g(load); }",
+                FREE,
+            ),
+            (
+                "function run() { const load = (() => 1) as F; load(); g(load); }",
+                FREE,
+            ),
+            (
+                "function run() { const load = function () {}; load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "function run(load: F) { { const load = () => 1; load(); g(load); } }",
+                FREE,
+            ),
+            (
+                "function run() { const load = 1; { function load() {} load(); g(load); } }",
+                FREE,
+            ),
+            (
+                "function run() { function load() {} { const load = 1; load(); g(load); } }",
+                LOCAL,
+            ),
+            ("function run() { class load {} load(); g(load); }", FREE),
+            (
+                "function run() { for (const load of all()) { load(); g(load); } }",
+                LOCAL,
+            ),
+            (
+                "function run() { for (load of all()) { load(); g(load); } }",
+                FREE,
+            ),
+            (
+                "function run() { for (var load of all()) {} load(); g(load); }",
+                FREE,
+            ),
+            (
+                "function run() { for (let load = 0; load < 1; ) { load(); g(load); } }",
+                LOCAL,
+            ),
+            (
+                "function run() { for (var load = 0; ; ) {} load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "function run() { try {} catch (load) { load(); g(load); } }",
+                LOCAL,
+            ),
+            (
+                "function run() { try {} catch (load) {} load(); g(load); }",
+                FREE,
+            ),
+            (
+                "function run() { switch (x) { case 1: const load = 1; break; case 2: load(); g(load); } }",
+                LOCAL,
+            ),
+            (
+                "function run() { load: for (;;) { load(); g(load); break load; } }",
+                FREE,
+            ),
+            ("function run() { load(); h({ load }); }", FREE),
+        ] {
+            assert_eq!(load_rows(content), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_long_flat_function_is_read() {
+        let body: String = (0..3_000)
+            .map(|i| format!("    const v{i} = make();\n    g(v{i}, w{i});\n"))
+            .collect();
+        let content = format!("function run() {{\n{body}}}\n");
+        let edges = extract_calls(Path::new("test.ts"), &content, &[]).unwrap();
+        // Two calls and the one unbound name of each pair.
+        assert_eq!(edges.len(), 9_000);
     }
 
     /// What `content` hands over by name, in the order of the text.

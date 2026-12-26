@@ -13,29 +13,14 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut edges = Vec::new();
-    collect_py_call_edges(
-        path,
-        tree.root_node(),
-        &mut Vec::new(),
-        content,
-        &mut Scopes::new(),
-        &mut edges,
-    );
+    let mut scopes = Scopes::new(content);
+    let root = tree.root_node();
+    let above = &mut Vec::new();
+    collect_py_call_edges(path, root, above, content, &mut scopes, &mut edges);
     // After all calls: a call is enough where a function also names its target.
-    collect_py_value_edges(
-        path,
-        tree.root_node(),
-        &mut Vec::new(),
-        content,
-        &mut Scopes::new(),
-        &mut edges,
-    );
+    collect_py_value_edges(path, root, above, content, &mut scopes, &mut edges);
     Ok(edges)
 }
-
-/// What each function body says of each name that was called in it: reading a
-/// long body again for every call is slow.
-type Scopes = HashMap<(usize, String), Scope>;
 
 /// `above` holds the nodes above `node`, the root first; see
 /// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
@@ -64,13 +49,12 @@ fn collect_py_call_edges<'t>(
                         // Check if this is a known dynamic-dispatch pattern like getattr()
                         // A parameter or local variable of the name is a
                         // value: the call is never linked.
-                        let call_kind = if name == "getattr"
-                            || bound_by_value(node, above, &name, content, scopes)
-                        {
-                            CallKind::Dynamic
-                        } else {
-                            CallKind::Direct
-                        };
+                        let call_kind =
+                            if name == "getattr" || bound_by_value(node, above, &name, scopes) {
+                                CallKind::Dynamic
+                            } else {
+                                CallKind::Direct
+                            };
                         let resolution_status = if call_kind == CallKind::Dynamic {
                             ResolutionStatus::Unresolved
                         } else {
@@ -167,7 +151,7 @@ fn collect_py_value_edges<'t>(
         && is_value_position(node, above)
         && is_in_function(node, above)
         && let Ok(name) = node.utf8_text(content.as_bytes())
-        && !bound_by_value(node, above, name, content, scopes)
+        && !bound_by_value(node, above, name, scopes)
     {
         edges.push(CallEdge {
             caller_name: find_py_enclosing_function(node, above, content),
@@ -249,35 +233,93 @@ fn is_in_function(_node: tree_sitter::Node, above: &[tree_sitter::Node]) -> bool
     }) && inside
 }
 
+/// What a scope says of one name.
+#[derive(Debug, Default, Clone, Copy)]
+struct Scope {
+    global: bool,
+    nonlocal: bool,
+    function: bool,
+    value: bool,
+    parameter: bool,
+}
+
+/// What each scope of a file says of its names, read when first asked: reading a
+/// long body again for every name is slow.
+struct Scopes<'c> {
+    content: &'c str,
+    /// By the id of the function, lambda or comprehension.
+    read: HashMap<usize, HashMap<&'c str, Scope>>,
+}
+
+impl<'c> Scopes<'c> {
+    fn new(content: &'c str) -> Self {
+        Self {
+            content,
+            read: HashMap::new(),
+        }
+    }
+
+    fn of(&mut self, node: tree_sitter::Node, name: &str) -> Scope {
+        let content = self.content;
+        self.read
+            .entry(node.id())
+            .or_insert_with(|| read_scope(node, content))
+            .get(name)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str, Scope> {
+    let mut read: HashMap<&'c str, Scope> = HashMap::new();
+    match node.kind() {
+        "function_definition" | "lambda" => {
+            if let Some(body) = node.child_by_field_name("body") {
+                read_body(body, content, &mut read);
+            }
+            if let Some(parameters) = node.child_by_field_name("parameters") {
+                for name in parameter_names(parameters, content) {
+                    read.entry(name).or_default().parameter = true;
+                }
+            }
+        }
+        // A comprehension.
+        _ => {
+            let mut names = Vec::new();
+            let mut cursor = node.walk();
+            for clause in node.named_children(&mut cursor) {
+                if clause.kind() == "for_in_clause"
+                    && let Some(left) = clause.child_by_field_name("left")
+                {
+                    target_names(left, content, &mut names);
+                }
+            }
+            for name in names {
+                read.entry(name).or_default().value = true;
+            }
+        }
+    }
+    read
+}
+
 /// Whether an enclosing function, lambda or comprehension binds `name` as a
 /// value.
 fn bound_by_value(
     call: tree_sitter::Node,
     above: &[tree_sitter::Node],
     name: &str,
-    content: &str,
     scopes: &mut Scopes,
 ) -> bool {
     let mut child = call;
     for &node in above.iter().rev() {
         match node.kind() {
             "function_definition" | "lambda" if node.child_by_field_name("body") == Some(child) => {
-                let scope = *scopes
-                    .entry((child.id(), name.to_string()))
-                    .or_insert_with(|| {
-                        let mut scope = Scope::default();
-                        scope.read(child, name, content);
-                        scope
-                    });
+                let scope = scopes.of(node, name);
                 // `global` names the module's, and a `def` is a function.
                 if scope.global || scope.function {
                     return false;
                 }
-                if (scope.value && !scope.nonlocal)
-                    || node
-                        .child_by_field_name("parameters")
-                        .is_some_and(|p| parameters_bind(p, name, content))
-                {
+                if (scope.value && !scope.nonlocal) || scope.parameter {
                     return true;
                 }
             }
@@ -285,13 +327,7 @@ fn bound_by_value(
             | "set_comprehension"
             | "dictionary_comprehension"
             | "generator_expression" => {
-                let mut cursor = node.walk();
-                let bound = node.named_children(&mut cursor).any(|c| {
-                    c.kind() == "for_in_clause"
-                        && c.child_by_field_name("left")
-                            .is_some_and(|left| target_binds(left, name, content))
-                });
-                if bound {
+                if scopes.of(node, name).value {
                     return true;
                 }
             }
@@ -302,71 +338,72 @@ fn bound_by_value(
     false
 }
 
-/// What the body of one function says of a name.
-#[derive(Default, Clone, Copy)]
-struct Scope {
-    global: bool,
-    nonlocal: bool,
-    function: bool,
-    value: bool,
-}
-
-impl Scope {
-    fn read(&mut self, node: tree_sitter::Node, name: &str, content: &str) {
-        let is_name = |n: tree_sitter::Node| n.utf8_text(content.as_bytes()) == Ok(name);
-        let binds = |field: &str| {
-            node.child_by_field_name(field)
-                .is_some_and(|target| target_binds(target, name, content))
-        };
-        match node.kind() {
-            // Scopes of their own.
-            "function_definition" | "class_definition" => {
-                self.function |= node.child_by_field_name("name").is_some_and(is_name);
-                return;
+/// Add what the body of one function says of its names.
+fn read_body<'c>(node: tree_sitter::Node, content: &'c str, read: &mut HashMap<&'c str, Scope>) {
+    let text = |n: tree_sitter::Node| n.utf8_text(content.as_bytes()).ok();
+    let mut values = Vec::new();
+    let mut bind = |field: &str| {
+        if let Some(target) = node.child_by_field_name(field) {
+            target_names(target, content, &mut values);
+        }
+    };
+    match node.kind() {
+        // Scopes of their own.
+        "function_definition" | "class_definition" => {
+            if let Some(name) = node.child_by_field_name("name").and_then(text) {
+                read.entry(name).or_default().function = true;
             }
-            "lambda"
-            | "list_comprehension"
-            | "set_comprehension"
-            | "dictionary_comprehension"
-            | "generator_expression" => return,
-            "global_statement" | "nonlocal_statement" => {
-                let mut cursor = node.walk();
-                let listed = node.named_children(&mut cursor).any(is_name);
+            return;
+        }
+        "lambda"
+        | "list_comprehension"
+        | "set_comprehension"
+        | "dictionary_comprehension"
+        | "generator_expression" => return,
+        "global_statement" | "nonlocal_statement" => {
+            let mut cursor = node.walk();
+            for name in node.named_children(&mut cursor).filter_map(text) {
+                let scope = read.entry(name).or_default();
                 if node.kind() == "global_statement" {
-                    self.global |= listed;
+                    scope.global = true;
                 } else {
-                    self.nonlocal |= listed;
+                    scope.nonlocal = true;
                 }
             }
-            "assignment" | "augmented_assignment" | "for_statement" => self.value |= binds("left"),
-            "named_expression" => self.value |= binds("name"),
-            // `with .. as name` and `except .. as name`.
-            "as_pattern" | "except_clause" => self.value |= binds("alias"),
-            _ => {}
         }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            self.read(child, name, content);
-        }
+        "assignment" | "augmented_assignment" | "for_statement" => bind("left"),
+        "named_expression" => bind("name"),
+        // `with .. as name` and `except .. as name`.
+        "as_pattern" | "except_clause" => bind("alias"),
+        _ => {}
+    }
+    for name in values {
+        read.entry(name).or_default().value = true;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        read_body(child, content, read);
     }
 }
 
-/// Whether an assignment target binds `name`; `a.name` and `a[name]` do not.
-fn target_binds(node: tree_sitter::Node, name: &str, content: &str) -> bool {
+/// Add the names that an assignment target binds; `a.name` and `a[name]` do not.
+fn target_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
     match node.kind() {
-        "identifier" => node.utf8_text(content.as_bytes()) == Ok(name),
-        "attribute" | "subscript" => false,
+        "identifier" => names.extend(node.utf8_text(content.as_bytes()).ok()),
+        "attribute" | "subscript" => {}
         _ => {
             let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .any(|c| target_binds(c, name, content))
+            for child in node.named_children(&mut cursor) {
+                target_names(child, content, names);
+            }
         }
     }
 }
 
-fn parameters_bind(parameters: tree_sitter::Node, name: &str, content: &str) -> bool {
+fn parameter_names<'c>(parameters: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
+    let mut names = Vec::new();
     let mut cursor = parameters.walk();
-    parameters.named_children(&mut cursor).any(|parameter| {
+    for parameter in parameters.named_children(&mut cursor) {
         let target = match parameter.kind() {
             "default_parameter" | "typed_default_parameter" => {
                 parameter.child_by_field_name("name")
@@ -374,8 +411,11 @@ fn parameters_bind(parameters: tree_sitter::Node, name: &str, content: &str) -> 
             "typed_parameter" => parameter.named_child(0),
             _ => Some(parameter),
         };
-        target.is_some_and(|t| target_binds(t, name, content))
-    })
+        if let Some(target) = target {
+            target_names(target, content, &mut names);
+        }
+    }
+    names
 }
 
 /// Walk up the tree to find the nearest enclosing function_definition and return its name.
@@ -447,6 +487,111 @@ mod tests {
         ] {
             assert_eq!(load_calls(content), [CallKind::Direct], "{content}");
         }
+    }
+
+    /// The rows of `load` in `content`: its calls, then where it is handed over.
+    fn load_rows(content: &str) -> Vec<&'static str> {
+        extract_calls(Path::new("test.py"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.callee_name == "load")
+            .map(|e| match e.call_kind {
+                _ if e.evidence.starts_with("value:") => "value",
+                CallKind::Dynamic => "local",
+                _ => "plain",
+            })
+            .collect()
+    }
+
+    /// 0797: what each kind of scope binds, also after it was read for one name.
+    #[test]
+    fn every_shape_of_a_scope_keeps_its_answer() {
+        // Bound: the call is one of a value, and `g(load)` has no row.
+        const LOCAL: &[&str] = &["local"];
+        const FREE: &[&str] = &["plain", "value"];
+        /// A body of `def run():`, one statement to a line.
+        fn run(body: &str) -> String {
+            format!("def run():\n    {}\n", body.replace('\n', "\n    "))
+        }
+        const USE: &str = "load()\ng(load)";
+        for (parameters, expected) in [
+            ("load", LOCAL),
+            ("load=1", LOCAL),
+            ("load: F", LOCAL),
+            ("load: F = x", LOCAL),
+            ("*load", LOCAL),
+            ("**load", LOCAL),
+            ("a: load", FREE),
+        ] {
+            let content = format!("def run({parameters}):\n    load()\n    g(load)\n");
+            assert_eq!(load_rows(&content), expected, "{content}");
+        }
+        for (before, expected) in [
+            ("a, load = m()", LOCAL),
+            ("load += 1", LOCAL),
+            ("self.load = 1", FREE),
+            ("x[load] = 1", FREE),
+            ("load[0] = 1", FREE),
+            ("for load in a():\n    pass", LOCAL),
+            ("with open(p) as load:\n    pass", LOCAL),
+            ("try:\n    pass\nexcept E as load:\n    pass", LOCAL),
+            ("if (load := m()):\n    pass", LOCAL),
+            ("global load\nload = 1", FREE),
+            ("load = 1\ndef load():\n    pass", FREE),
+            ("load = 1\nclass load:\n    pass", FREE),
+            ("class C:\n    load = 1", FREE),
+            ("[x for load in a()]", FREE),
+            ("[x for x in a() if (load := x)]", FREE),
+            ("f = lambda: (load := 1)", FREE),
+            ("import load", FREE),
+        ] {
+            let content = run(&format!("{before}\n{USE}"));
+            assert_eq!(load_rows(&content), expected, "{content}");
+        }
+        for (content, expected) in [
+            (run(&format!("{USE}\nload = 1")), LOCAL),
+            (
+                "def run(x=load):\n    load()\n    g(load)\n".to_string(),
+                &["plain", "value", "value"][..],
+            ),
+            (
+                run("def inner():\n    nonlocal load\n    load = 1\n    load()\n    g(load)"),
+                FREE,
+            ),
+            (
+                run("load = 1\ndef inner():\n    nonlocal load\n    load()\n    g(load)"),
+                LOCAL,
+            ),
+            (
+                "def run(load):\n    def inner():\n        load()\n        g(load)\n".to_string(),
+                LOCAL,
+            ),
+            (
+                "def run(load):\n    def load():\n        pass\n    load()\n    g(load)\n"
+                    .to_string(),
+                FREE,
+            ),
+            (run("[load() for load in a()]"), LOCAL),
+            (run("{load: load() for load in a()}"), LOCAL),
+            (run("(load() for x in a() for load in x)"), LOCAL),
+            (run("[load() for a, load in x]"), LOCAL),
+            (run("return lambda: load()"), &["plain"][..]),
+            ("f = lambda load: load()\n".to_string(), LOCAL),
+            ("load = 1\nload()\n".to_string(), &["plain"][..]),
+        ] {
+            assert_eq!(load_rows(&content), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_long_flat_function_is_read() {
+        let body: String = (0..3_000)
+            .map(|i| format!("    v{i} = make()\n    g(v{i}, w{i})\n"))
+            .collect();
+        let content = format!("def run():\n{body}");
+        let edges = extract_calls(Path::new("test.py"), &content, &[]).unwrap();
+        // Two calls and the one unbound name of each pair.
+        assert_eq!(edges.len(), 9_000);
     }
 
     /// What `content` hands over by name, in the order of the text.

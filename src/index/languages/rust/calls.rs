@@ -3,6 +3,7 @@ use super::symbols::{qualify_impl_method, qualify_trait_method};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
+use std::collections::HashMap;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
 
@@ -15,9 +16,12 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
 
     let tree = parse_with_macros(&mut parser, content, &tree).unwrap_or(tree);
     let mut edges = Vec::new();
-    collect_call_edges(path, tree.root_node(), &mut Vec::new(), content, &mut edges);
+    let mut scopes = Scopes::new(content);
+    let root = tree.root_node();
+    let above = &mut Vec::new();
+    collect_call_edges(path, root, above, content, &mut scopes, &mut edges);
     // After all calls: a call is enough where a function also names its target.
-    collect_value_edges(path, tree.root_node(), &mut Vec::new(), content, &mut edges);
+    collect_value_edges(path, root, above, content, &mut scopes, &mut edges);
     Ok(edges)
 }
 
@@ -28,6 +32,7 @@ fn collect_call_edges<'t>(
     node: Node<'t>,
     above: &mut Vec<Node<'t>>,
     content: &str,
+    scopes: &mut Scopes,
     edges: &mut Vec<CallEdge>,
 ) {
     let kind = node.kind();
@@ -52,7 +57,7 @@ fn collect_call_edges<'t>(
                         // A call of a parameter or a local variable is kept
                         // for its name and never linked.
                         let (call_kind, resolution_status) =
-                            if bound_by_value(node, above, &name, content) {
+                            if bound_by_value(node, above, &name, scopes) {
                                 (CallKind::Dynamic, ResolutionStatus::Unresolved)
                             } else {
                                 (CallKind::Direct, ResolutionStatus::Resolved)
@@ -147,7 +152,7 @@ fn collect_call_edges<'t>(
     above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_call_edges(path, child, above, content, edges);
+        collect_call_edges(path, child, above, content, scopes, edges);
     }
     above.pop();
 }
@@ -159,12 +164,13 @@ fn collect_value_edges<'t>(
     node: Node<'t>,
     above: &mut Vec<Node<'t>>,
     content: &str,
+    scopes: &mut Scopes,
     edges: &mut Vec<CallEdge>,
 ) {
     if matches!(node.kind(), "identifier" | "scoped_identifier")
         && is_value_position(node, above)
         && is_in_function(node, above)
-        && let Some(edge) = value_edge(path, node, above, content)
+        && let Some(edge) = value_edge(path, node, above, content, scopes)
     {
         edges.push(edge);
     }
@@ -172,15 +178,21 @@ fn collect_value_edges<'t>(
     above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_value_edges(path, child, above, content, edges);
+        collect_value_edges(path, child, above, content, scopes, edges);
     }
     above.pop();
 }
 
 /// `None` for a parameter or a local variable.
-fn value_edge(path: &Path, node: Node, above: &[Node], content: &str) -> Option<CallEdge> {
+fn value_edge(
+    path: &Path,
+    node: Node,
+    above: &[Node],
+    content: &str,
+    scopes: &mut Scopes,
+) -> Option<CallEdge> {
     let text = node.utf8_text(content.as_bytes()).ok()?;
-    if node.kind() == "identifier" && bound_by_value(node, above, text, content) {
+    if node.kind() == "identifier" && bound_by_value(node, above, text, scopes) {
         return None;
     }
     Some(CallEdge {
@@ -254,60 +266,147 @@ fn argument_count(call: Node) -> Option<usize> {
     Some(count)
 }
 
+/// What a scope says of one name.
+#[derive(Debug, Default, Clone, Copy)]
+struct Bound {
+    /// Where the first binding of the name ends; 0 where the place says nothing.
+    binding_end: Option<usize>,
+    /// A `fn` of the name stands in the block.
+    function: bool,
+}
+
+/// What each scope of a file binds, read when first asked: reading a long block
+/// again for every name is slow.
+struct Scopes<'c> {
+    content: &'c str,
+    /// By the id of the scope node.
+    read: HashMap<usize, HashMap<&'c str, Bound>>,
+}
+
+impl<'c> Scopes<'c> {
+    fn new(content: &'c str) -> Self {
+        Self {
+            content,
+            read: HashMap::new(),
+        }
+    }
+
+    fn bound(&mut self, scope: Node, name: &str) -> Bound {
+        let content = self.content;
+        self.read
+            .entry(scope.id())
+            .or_insert_with(|| read_scope(scope, content))
+            .get(name)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+/// The names that the scope `node` binds itself.
+fn read_scope<'c>(node: Node, content: &'c str) -> HashMap<&'c str, Bound> {
+    let mut read: HashMap<&'c str, Bound> = HashMap::new();
+    let field = |name| node.child_by_field_name(name);
+    match node.kind() {
+        "block" => {
+            let mut cursor = node.walk();
+            for statement in node.named_children(&mut cursor) {
+                match statement.kind() {
+                    "let_declaration" => {
+                        if let Some(pattern) = statement.child_by_field_name("pattern") {
+                            bind(&mut read, pattern, statement.end_byte(), content);
+                        }
+                    }
+                    "function_item" => {
+                        if let Some(name) = statement
+                            .child_by_field_name("name")
+                            .and_then(|n| n.utf8_text(content.as_bytes()).ok())
+                        {
+                            read.entry(name).or_default().function = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "function_item" | "closure_expression" => {
+            if let Some(parameters) = field("parameters") {
+                bind(&mut read, parameters, 0, content);
+            }
+        }
+        "for_expression" | "match_arm" => {
+            if let Some(pattern) = field("pattern") {
+                bind(&mut read, pattern, 0, content);
+            }
+        }
+        // A condition without `let` binds nothing.
+        "if_expression" | "while_expression" => {
+            if let Some(condition) = field("condition")
+                && matches!(condition.kind(), "let_condition" | "let_chain")
+            {
+                bind(&mut read, condition, 0, content);
+            }
+        }
+        // A later condition of `if let .. && ..`.
+        "let_chain" => {
+            let mut cursor = node.walk();
+            for condition in node.named_children(&mut cursor) {
+                if condition.kind() == "let_condition"
+                    && let Some(pattern) = condition.child_by_field_name("pattern")
+                {
+                    bind(&mut read, pattern, condition.end_byte(), content);
+                }
+            }
+        }
+        _ => {}
+    }
+    read
+}
+
+/// Note that the names of `pattern` are bound from `end` on.
+fn bind<'c>(read: &mut HashMap<&'c str, Bound>, pattern: Node, end: usize, content: &'c str) {
+    let mut names = Vec::new();
+    pattern_names(pattern, content, &mut names);
+    for name in names {
+        let first = &mut read.entry(name).or_default().binding_end;
+        *first = Some(first.map_or(end, |other| other.min(end)));
+    }
+}
+
 /// Whether a parameter or a local variable of this name is in scope at `call`.
 /// A nested `fn` is a function, and it sees no local of the function around it.
-fn bound_by_value(call: Node, above: &[Node], name: &str, content: &str) -> bool {
-    let binds = |node: Node, field: &str| {
-        node.child_by_field_name(field)
-            .is_some_and(|pattern| pattern_binds(pattern, name, content))
-    };
-    // A condition without `let` binds nothing.
-    let condition_binds = |node: Node| {
-        node.child_by_field_name("condition").is_some_and(|c| {
-            matches!(c.kind(), "let_condition" | "let_chain") && pattern_binds(c, name, content)
-        })
-    };
+fn bound_by_value(call: Node, above: &[Node], name: &str, scopes: &mut Scopes) -> bool {
     let mut child = call;
     for &node in above.iter().rev() {
         let came_from = |field: &str| node.child_by_field_name(field) == Some(child);
         let bound = match node.kind() {
             "block" => {
-                let mut cursor = node.walk();
-                let statements: Vec<Node> = node.named_children(&mut cursor).collect();
+                let found = scopes.bound(node, name);
                 // Only a `let` that ends before the call: `let x = x();` calls
                 // the outer `x`.
-                if statements.iter().any(|s| {
-                    s.kind() == "let_declaration"
-                        && s.end_byte() <= child.start_byte()
-                        && binds(*s, "pattern")
-                }) {
+                if found
+                    .binding_end
+                    .is_some_and(|end| end <= child.start_byte())
+                {
                     return true;
                 }
-                if statements.iter().any(|s| {
-                    s.kind() == "function_item"
-                        && s.child_by_field_name("name")
-                            .is_some_and(|n| n.utf8_text(content.as_bytes()) == Ok(name))
-                }) {
+                if found.function {
                     return false;
                 }
                 false
             }
-            "function_item" => return binds(node, "parameters"),
-            "closure_expression" => binds(node, "parameters"),
-            "for_expression" => came_from("body") && binds(node, "pattern"),
+            "function_item" => return scopes.bound(node, name).binding_end.is_some(),
             // The guard of the arm sees the pattern too.
-            "match_arm" => binds(node, "pattern"),
-            "if_expression" => came_from("consequence") && condition_binds(node),
-            "while_expression" => came_from("body") && condition_binds(node),
-            // A later condition of `if let .. && ..`.
-            "let_chain" => {
-                let mut cursor = node.walk();
-                node.named_children(&mut cursor).any(|c| {
-                    c.kind() == "let_condition"
-                        && c.end_byte() <= child.start_byte()
-                        && binds(c, "pattern")
-                })
+            "closure_expression" | "match_arm" => scopes.bound(node, name).binding_end.is_some(),
+            "for_expression" | "while_expression" => {
+                came_from("body") && scopes.bound(node, name).binding_end.is_some()
             }
+            "if_expression" => {
+                came_from("consequence") && scopes.bound(node, name).binding_end.is_some()
+            }
+            "let_chain" => scopes
+                .bound(node, name)
+                .binding_end
+                .is_some_and(|end| end <= child.start_byte()),
             _ => false,
         };
         if bound {
@@ -318,36 +417,48 @@ fn bound_by_value(call: Node, above: &[Node], name: &str, content: &str) -> bool
     false
 }
 
-/// Whether the pattern, parameter list or `let` condition binds `name`.
-fn pattern_binds(node: Node, name: &str, content: &str) -> bool {
+/// Add the names that the pattern, parameter list or `let` condition binds.
+fn pattern_names<'c>(node: Node, content: &'c str, names: &mut Vec<&'c str>) {
     match node.kind() {
         "identifier" | "shorthand_field_identifier" => {
-            node.utf8_text(content.as_bytes()) == Ok(name)
+            names.extend(node.utf8_text(content.as_bytes()).ok());
         }
         "scoped_identifier" | "macro_invocation" | "range_pattern" | "const_block"
-        | "attribute_item" => false,
-        "parameter" | "let_condition" => node
-            .child_by_field_name("pattern")
-            .is_some_and(|p| pattern_binds(p, name, content)),
-        "field_pattern" => node
-            .child_by_field_name("pattern")
-            .or_else(|| node.child_by_field_name("name"))
-            .is_some_and(|p| pattern_binds(p, name, content)),
+        | "attribute_item" => {}
+        "parameter" | "let_condition" => {
+            if let Some(pattern) = node.child_by_field_name("pattern") {
+                pattern_names(pattern, content, names);
+            }
+        }
+        "field_pattern" => {
+            if let Some(pattern) = node
+                .child_by_field_name("pattern")
+                .or_else(|| node.child_by_field_name("name"))
+            {
+                pattern_names(pattern, content, names);
+            }
+        }
         // An expression of a `let` chain binds nothing.
         "let_chain" => {
             let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .any(|c| c.kind() == "let_condition" && pattern_binds(c, name, content))
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "let_condition" {
+                    pattern_names(child, content, names);
+                }
+            }
         }
-        "binary_expression" | "call_expression" | "unary_expression" => false,
+        "binary_expression" | "call_expression" | "unary_expression" => {}
         _ => {
             // Not the path of `Some(..)` or `Point { .. }`, nor a match guard.
             let skipped = node
                 .child_by_field_name("type")
                 .or_else(|| node.child_by_field_name("condition"));
             let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .any(|c| Some(c) != skipped && pattern_binds(c, name, content))
+            for child in node.named_children(&mut cursor) {
+                if Some(child) != skipped {
+                    pattern_names(child, content, names);
+                }
+            }
         }
     }
 }
@@ -487,6 +598,159 @@ mod tests {
         ] {
             assert_eq!(load_calls(content), [CallKind::Direct], "{content}");
         }
+    }
+
+    /// The rows of `load` in `content`: its calls, then where it is handed over.
+    fn load_rows(content: &str) -> Vec<&'static str> {
+        extract_calls(Path::new("test.rs"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.callee_name == "load")
+            .map(|e| match e.call_kind {
+                _ if e.evidence.starts_with("value:") => "value",
+                CallKind::Dynamic => "local",
+                _ => "plain",
+            })
+            .collect()
+    }
+
+    /// 0797: what each kind of scope binds, also after it was read for one name.
+    #[test]
+    fn every_shape_of_a_scope_keeps_its_answer() {
+        // Bound: the call is one of a value, and `g(load)` has no row.
+        const LOCAL: &[&str] = &["local"];
+        const FREE: &[&str] = &["plain", "value"];
+        for (content, expected) in [
+            ("fn run(load: F) { load(); g(load); }", LOCAL),
+            ("fn run(mut load: F) { load(); g(load); }", LOCAL),
+            ("fn run(&self, x: load) { load(); g(load); }", FREE),
+            ("fn run() { let load; load(); g(load); }", LOCAL),
+            ("fn run() { load(); g(load); let load = 1; }", FREE),
+            ("fn run() { let x = load; let load = 1; }", &["value"]),
+            ("fn run() { let load = load; }", &["value"]),
+            (
+                "fn run() { let Some(load) = find() else { return; }; load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "fn run() { let Some(load) = find() else { load(); g(load); return; }; }",
+                FREE,
+            ),
+            ("fn run() { let ref load = m(); load(); g(load); }", LOCAL),
+            (
+                "fn run() { let x @ Some(load) = m(); load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "fn run() { let &[load, ..] = m(); load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "fn run() { let Job { load } = m(); load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "fn run() { let Job { a: load } = m(); load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "fn run() { let Job { load: b } = m(); load(); g(load); }",
+                FREE,
+            ),
+            ("fn run() { let load(x) = m(); load(); g(load); }", FREE),
+            ("fn run() { let m!(load) = x; load(); g(load); }", FREE),
+            ("fn run() { { let load = 1; } load(); g(load); }", FREE),
+            ("fn run() { let load = 1; { load(); g(load); } }", LOCAL),
+            ("fn run(load: F) { fn load() {} load(); g(load); }", FREE),
+            (
+                "fn run() { let load = 1; fn load() {} load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "fn run(load: F) { { load(); g(load); } fn load() {} }",
+                FREE,
+            ),
+            ("fn run(load: F) { fn inner() { load(); g(load); } }", FREE),
+            (
+                "fn run() { let load = 1; fn inner() { load(); g(load); } }",
+                FREE,
+            ),
+            (
+                "fn run(load: F) { let f = || { load(); g(load); }; }",
+                LOCAL,
+            ),
+            (
+                "fn run() { let f = |(a, load): T| { load(); g(load); }; }",
+                LOCAL,
+            ),
+            ("fn run() { for load in all() { load(); g(load); } }", LOCAL),
+            ("fn run() { for load in load() {} }", &["plain"]),
+            (
+                "fn run() { match x { Some(load) => { load(); g(load); } None => {} } }",
+                LOCAL,
+            ),
+            (
+                "fn run() { match x { Some(load) => {} None => { load(); g(load); } } }",
+                FREE,
+            ),
+            (
+                "fn run() { match x { Some(load) if load() => {} _ => {} } }",
+                LOCAL,
+            ),
+            (
+                "fn run() { match x { y if load => { load(); g(load); } } }",
+                FREE,
+            ),
+            ("fn run() { match x { load..=9 => load() } }", &["plain"]),
+            ("fn run() { match load() { load => {} } }", &["plain"]),
+            (
+                "fn run() { if let Ok(load) | Err(load) = f() { load(); g(load); } }",
+                LOCAL,
+            ),
+            (
+                "fn run() { if let Some(load) = f() {} else { load(); g(load); } }",
+                FREE,
+            ),
+            ("fn run() { if let Some(load) = load() {} }", &["plain"]),
+            ("fn run() { if check(x) { load(); g(load); } }", FREE),
+            (
+                "fn run() { while let Some(load) = next() { load(); g(load); } }",
+                LOCAL,
+            ),
+            ("fn run() { while let Some(load) = load() {} }", &["plain"]),
+            (
+                "fn run() { if let Some(load) = find() && load() {} }",
+                LOCAL,
+            ),
+            (
+                "fn run() { if load() && let Some(load) = find() {} }",
+                &["plain"],
+            ),
+            (
+                "fn run() { if ready() && let Some(load) = f() { load(); g(load); } }",
+                LOCAL,
+            ),
+            ("fn run(load: F) { assert_eq!(load(), g(load)); }", LOCAL),
+            ("fn run() { assert_eq!(load(), g(load)); }", FREE),
+            ("fn run() { json!({ \"a\": load() }); }", &[]),
+            (
+                "fn run() { 'load: loop { load(); g(load); break 'load; } }",
+                FREE,
+            ),
+        ] {
+            assert_eq!(load_rows(content), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_long_flat_function_is_read() {
+        let body: String = (0..3_000)
+            .map(|i| format!("    let v{i} = make();\n    g(v{i}, w{i});\n"))
+            .collect();
+        let content = format!("fn run() {{\n{body}}}\n");
+        let edges = extract_calls(Path::new("test.rs"), &content, &[]).unwrap();
+        // Two calls and the one unbound name of each pair.
+        assert_eq!(edges.len(), 9_000);
     }
 
     /// What `content` hands over by name, in the order of the text.
