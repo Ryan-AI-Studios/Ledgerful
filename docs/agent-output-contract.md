@@ -2374,9 +2374,8 @@ file (Rust, TypeScript `.ts` and `.tsx`, Python and Go).
 - Moved but equal code is no change. Equal routes count by number. Each line has
   the same risk weight as before, also a removal.
 - Every route and model of the indexed file is still a reason, as before, when
-  the previous version is unknown, either version has syntax errors (also JSX
-  that the extractor grammar cannot read), the language has no comparison, or
-  the run is prospective.
+  the previous version is unknown, either version has syntax errors, the
+  language has no comparison, or the run is prospective.
 - Not seen: a change of a nested type, of a `nest` or mount prefix in another
   file, and of the body of a layer applied to the whole router. Also not seen: a
   layer or prefix added in another statement (`app.use`, `include_router`), a

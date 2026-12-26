@@ -472,6 +472,29 @@ fn a_handler_inside_a_call_counts() {
     assert_eq!(run.reasons(), CHANGED_USERS);
 }
 
+/// 0786: a file with JSX is compared like any other. The plain grammar could not
+/// read it, so every route and model of the file was a reason.
+#[test]
+fn only_what_changed_is_a_reason_in_a_file_with_jsx() {
+    let page = "export function load() { return 1; }\n\
+                export function Page() { return <p>it's <b>1</b></p>; }\n\
+                export interface User { id: number }\n\
+                export interface Team { id: number }\n\
+                app.get('/items', load);\n";
+    let after = |from: &str, to: &str| {
+        edit("src/models/page.tsx", page, &replaced(page, from, to)).reasons()
+    };
+    assert_eq!(after("<b>1", "<b>2"), Vec::<String>::new());
+    assert_eq!(
+        after("User { id: number", "User { id: string"),
+        ["Data model changed: User (INTERFACE)"]
+    );
+    assert_eq!(
+        after("return 1", "return 2"),
+        ["Public API route change: GET /items"]
+    );
+}
+
 #[test]
 fn a_called_middleware_counts_in_typescript() {
     let before = "function requireAuth() {\n  return 1;\n}\nfunction getUsers() {\n  return 2;\n}\napp.get(\"/x\", requireAuth(), getUsers);\n";
