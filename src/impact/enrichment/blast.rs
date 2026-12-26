@@ -13,6 +13,7 @@ use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
     SymbolChange, TestCoverage, primary_changes,
 };
+use crate::index::symbols::{META_IN_TESTS, Symbol};
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
 use miette::{IntoDiagnostic, Result};
 use rusqlite::{Connection, params_from_iter};
@@ -267,9 +268,12 @@ pub(crate) struct SeedLookup<'c> {
 
 impl<'c> SeedLookup<'c> {
     pub(crate) fn new(conn: &'c Connection, changes: &[ChangedFile]) -> rusqlite::Result<Self> {
-        let select = "SELECT ps.id, ps.symbol_name, pf.file_path, ps.qualified_name
+        let select = format!(
+            "SELECT ps.id, ps.symbol_name, pf.file_path, ps.qualified_name, {}
              FROM project_symbols ps
-             JOIN project_files pf ON ps.file_id = pf.id";
+             JOIN project_files pf ON ps.file_id = pf.id",
+            in_tests("ps")
+        );
         Ok(Self {
             by_qualified_name: conn.prepare(&format!("{select} WHERE ps.qualified_name = ?1"))?,
             by_file_and_name: conn.prepare(&format!(
@@ -292,41 +296,63 @@ impl<'c> SeedLookup<'c> {
     /// A symbol without a qualified name, such as a free function, is indexed
     /// under its bare name.
     ///
+    /// The test of a function has the function's bare name once that is gone. In an
+    /// older index it is still `tests::render`, and that row is the test's (0783).
+    ///
     /// A row in an unchanged file is never a seed, even with the same
     /// `qualified_name`: methods and test helpers of many files share one.
-    pub(crate) fn rows(
-        &mut self,
-        file_path: &str,
-        name: &str,
-        qualified_name: Option<&str>,
-    ) -> rusqlite::Result<Vec<Seed>> {
-        let to_seed = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Seed> {
-            Ok(Seed {
+    pub(crate) fn rows(&mut self, file_path: &str, symbol: &Symbol) -> rusqlite::Result<Vec<Seed>> {
+        let name = symbol.name.as_str();
+        // With whether the row is one of the tests.
+        let to_seed = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Seed, bool)> {
+            let seed = Seed {
                 symbol_id: row.get(0)?,
                 name: row.get(1)?,
                 file_path: normalize_path(&row.get::<_, String>(2)?),
                 qualified_name: row.get(3)?,
                 change: None,
-            })
+            };
+            Ok((seed, row.get(4)?))
         };
-        let qualified_name = qualified_name.filter(|qn| !qn.is_empty()).unwrap_or(name);
-        let mut same_name: Vec<Seed> = self
+        let qualified_name = symbol
+            .qualified_name
+            .as_deref()
+            .filter(|qn| !qn.is_empty())
+            .unwrap_or(name);
+        let mut same_name: Vec<(Seed, bool)> = self
             .by_qualified_name
             .query_map([qualified_name], to_seed)?
             .collect::<rusqlite::Result<_>>()?;
-        if same_name.iter().any(|seed| seed.file_path == file_path) {
-            same_name.retain(|seed| seed.file_path == file_path);
-            return Ok(same_name);
-        }
-        same_name.retain(|seed| self.changed_files.contains(&seed.file_path));
-        for seed in self
+        let mut of_file: Vec<(Seed, bool)> = self
             .by_file_and_name
             .query_map([file_path, name], to_seed)?
+            .collect::<rusqlite::Result<_>>()?;
+        let seeds = |rows: Vec<(Seed, bool)>| rows.into_iter().map(|(seed, _)| seed).collect();
+        if same_name
+            .iter()
+            .any(|(seed, _)| seed.file_path == file_path)
         {
-            same_name.push(seed?);
+            same_name.retain(|(seed, _)| seed.file_path == file_path);
+            if symbol.is_in_tests() && !same_name.iter().any(|(_, test)| *test) {
+                of_file.retain(|(seed, test)| {
+                    let told = seed.qualified_name.as_deref().unwrap_or_default();
+                    *test && told.strip_suffix(name).is_some_and(|m| m.ends_with("::"))
+                });
+                if !of_file.is_empty() {
+                    return Ok(seeds(of_file));
+                }
+            }
+            return Ok(seeds(same_name));
         }
-        Ok(same_name)
+        same_name.retain(|(seed, _)| self.changed_files.contains(&seed.file_path));
+        same_name.append(&mut of_file);
+        Ok(seeds(same_name))
     }
+}
+
+/// SQL for [`Symbol::is_in_tests`] of the symbol of `table`.
+pub(super) fn in_tests(table: &str) -> String {
+    format!("(instr(COALESCE({table}.metadata, ''), '\"{META_IN_TESTS}\"') > 0)")
 }
 
 /// SQL for the name that a report gives the symbol of `table`: its bare name, but
@@ -352,9 +378,7 @@ pub fn resolve_seeds(packet: &ImpactPacket, conn: &Connection) -> Result<Vec<See
         };
         let file_path = normalize_path(&change.path.to_string_lossy());
         for symbol in symbols.iter().filter(|s| s.is_indexed()) {
-            let rows = lookup
-                .rows(&file_path, &symbol.name, symbol.qualified_name.as_deref())
-                .into_diagnostic()?;
+            let rows = lookup.rows(&file_path, symbol).into_diagnostic()?;
             let state = packet.symbol_change(change, symbol);
             for row in rows {
                 match seeds.entry(row.symbol_id) {
@@ -987,7 +1011,7 @@ mod tests {
     use crate::impact::packet::{
         ChangedFile, FileAnalysisStatus, FileBasis, PreviousContent, SymbolComparison, symbol_id,
     };
-    use crate::index::symbols::{Symbol, SymbolKind};
+    use crate::index::symbols::SymbolKind;
     use crate::state::migrations::get_migrations;
     use rusqlite::Connection;
 

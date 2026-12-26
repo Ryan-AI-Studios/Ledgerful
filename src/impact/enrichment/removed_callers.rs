@@ -4,7 +4,7 @@
 //! it. A newer one has only the calls, with the name as written, so such a call
 //! counts only when what was written says which function it means.
 
-use crate::impact::enrichment::blast::{RawEdge, normalize_path};
+use crate::impact::enrichment::blast::{RawEdge, in_tests, normalize_path};
 use crate::impact::enrichment::previous_version::{blank_out, disk_holds};
 use crate::impact::packet::{ChangedFile, ImpactPacket, primary_changes};
 use crate::index::languages;
@@ -13,7 +13,7 @@ use crate::index::resolve::{
 };
 use crate::index::rows::load_all_file_bindings;
 use crate::index::std_methods::is_std_method;
-use crate::index::symbols::{META_IN_TESTS, Symbol, SymbolKind};
+use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::read_to_string_with_encoding;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::{Connection, Row, params};
@@ -158,7 +158,8 @@ pub(crate) fn find(
                  JOIN project_files pf ON ps.file_id = pf.id
                  WHERE pf.file_path = ?1 AND ps.symbol_name = ?2 AND ps.qualified_name = ?3
                    AND ps.symbol_kind IN ('Function', 'Method')
-                   AND (instr(COALESCE(ps.metadata, ''), '\"{META_IN_TESTS}\"') > 0) = ?4"
+                   AND {} = ?4",
+                in_tests("ps")
             ))
             .into_diagnostic()?;
         for (index, target) in targets.iter_mut().enumerate() {
@@ -1123,6 +1124,7 @@ mod tests {
             name: name.to_string(),
             qualified: qualified.map(str::to_string),
             method: qualified.is_some(),
+            test: false,
             moved: false,
             held: false,
             family: Some(Family::Rust),
