@@ -13,7 +13,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Calls in the arguments of common Rust macros are now read: `assert_eq!(load(), 1)` in a test counts as a use of `load`, and so do calls in `format!`, `println!`, `vec!`, `matches!` and others. Before, no call in a macro was in the index, so reports missed callers, above all tests
-- Express and Fastify routes, logging, error handling and telemetry are now read from `.js`, `.jsx`, `.mjs` and `.cjs` files too, so `endpoints`, `affectedFlows` and the risk reasons for routes cover projects in plain JavaScript. Scripts shortened by a tool, such as `.min.js`, are left out, and data models are still read from TypeScript only
+- Express and Fastify routes, logging, error handling and telemetry are now read from `.js`, `.jsx`, `.mjs` and `.cjs` files too, so `endpoints`, `affectedFlows` and the risk reasons for routes cover projects in plain JavaScript. Scripts shortened by a tool, such as `.min.js`, are left out, and data models of JavaScript files are still not read
 - In Express and Fastify projects the handler of a route is now the last argument: for `router.post('/users', requireAuth, createUser)` it is `createUser`, before it was `requireAuth`
 - A function that a route of its own file names as handler now has the entry point kind `HANDLER` in the index, in `.js` files too, so `ledgerful dead-code` does not name it as unused
 - When several functions of a file have the same name, such as `label` of two types, each now has its own entry point kind. Before, only the first got one and the others counted as internal, so `ledgerful dead-code` could name public functions and tests as unused
