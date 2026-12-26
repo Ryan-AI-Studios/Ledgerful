@@ -760,9 +760,18 @@ fn review_blast_from_packet(
     let mut symbols = affected_symbols(packet);
     symbols.truncate(MAX_AFFECTED_SYMBOLS);
     let reason = packet.completeness.as_ref().map(blast_reason_for);
-    let honesty_notes = blast_radius
+    let mut honesty_notes = blast_radius
         .map(|b| b.honesty_notes.clone())
         .unwrap_or_default();
+    // The review has no list of risk reasons, and must still say that a changed
+    // file was not read.
+    honesty_notes.extend(
+        packet
+            .risk_reasons
+            .iter()
+            .filter(|reason| crate::impact::analysis::unread::is_unread_reason(reason))
+            .cloned(),
+    );
     (
         ReviewBlast {
             status: "ok".to_string(),

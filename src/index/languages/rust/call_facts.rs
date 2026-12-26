@@ -32,10 +32,15 @@ const PLAIN_ATTRIBUTES: [&str; 19] = [
 
 /// Write the facts of `node`, a `function_item`, `function_signature_item` or
 /// `mod_item`.
-pub(super) fn record(node: Node<'_>, content: &str, metadata: &mut BTreeMap<String, String>) {
+pub(super) fn record(
+    node: Node<'_>,
+    above: &[Node<'_>],
+    content: &str,
+    metadata: &mut BTreeMap<String, String>,
+) {
     match node.kind() {
         "function_item" | "function_signature_item" => {
-            if let Some(scope) = call_scope(node, content) {
+            if let Some(scope) = call_scope(node, above, content) {
                 metadata.insert(META_CALL_SCOPE.to_string(), scope);
             }
             if let Some(params) = call_params(node, content) {
@@ -43,7 +48,7 @@ pub(super) fn record(node: Node<'_>, content: &str, metadata: &mut BTreeMap<Stri
             }
         }
         "mod_item" => {
-            if let Some(ways) = module_ways(node, content) {
+            if let Some(ways) = module_ways(node, above, content) {
                 metadata.insert(META_MOD_FILE.to_string(), ways);
             }
         }
@@ -120,20 +125,14 @@ fn attribute_name(attribute: &str) -> &str {
     inner[..end].trim()
 }
 
-fn in_inline_module(node: Node<'_>) -> bool {
-    let mut current = node.parent();
-    while let Some(node) = current {
-        if node.kind() == "mod_item" {
-            return true;
-        }
-        current = node.parent();
-    }
-    false
+fn in_inline_module(above: &[Node<'_>]) -> bool {
+    above.iter().any(|node| node.kind() == "mod_item")
 }
 
 /// Who can see a function; `None` for a public one and for a trait's.
-fn call_scope(node: Node<'_>, content: &str) -> Option<String> {
-    let owner = node.parent().and_then(|list| list.parent());
+fn call_scope(node: Node<'_>, above: &[Node<'_>], content: &str) -> Option<String> {
+    // The node above the list that holds the function.
+    let owner = above.iter().rev().nth(1);
     if let Some(owner) = owner
         && (owner.kind() == "trait_item"
             || (owner.kind() == "impl_item" && owner.child_by_field_name("trait").is_some()))
@@ -167,7 +166,7 @@ fn call_scope(node: Node<'_>, content: &str) -> Option<String> {
         "crate" => Some("crate".to_string()),
         "self" => Some("private".to_string()),
         // From an inline module, `super` stays inside this file's module.
-        "super" if in_inline_module(node) => Some("private".to_string()),
+        "super" if in_inline_module(above) => Some("private".to_string()),
         "super" => Some("super".to_string()),
         path if path.starts_with("crate::") => Some(format!("in {path}")),
         _ => None,
@@ -215,11 +214,11 @@ fn call_params(node: Node<'_>, content: &str) -> Option<String> {
 
 /// The ways `mod name;` can be loaded, one per line. `None` for a module with a
 /// body. Inside such a module only the end of the path is known.
-fn module_ways(node: Node<'_>, content: &str) -> Option<String> {
+fn module_ways(node: Node<'_>, above: &[Node<'_>], content: &str) -> Option<String> {
     if node.child_by_field_name("body").is_some() {
         return None;
     }
-    let inline = in_inline_module(node);
+    let inline = in_inline_module(above);
     let quoted = |text: &str| text.split('"').nth(1).map(str::to_string);
     let file_name = |path: &str| format!("?{}", path.rsplit('/').next().unwrap_or(path));
     let mut maybe = Vec::new();

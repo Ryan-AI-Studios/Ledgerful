@@ -743,7 +743,10 @@ pub(crate) fn kind_rank(kind: &str) -> u8 {
         "Cross-service change",
     ];
     if gone.iter().any(|end| kind.ends_with(end))
-        || matches!(kind, "Signature changed" | "Protected path hit" | "WARNING")
+        || matches!(
+            kind,
+            "Signature changed" | "Protected path hit" | "WARNING" | "Could not be read"
+        )
     {
         1
     } else if offered.iter().any(|start| kind.starts_with(start)) {

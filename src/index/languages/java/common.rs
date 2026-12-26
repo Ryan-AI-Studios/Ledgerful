@@ -77,9 +77,8 @@ fn has_literal_modifier(node: Node, kind: &str) -> bool {
     false
 }
 
-pub fn nearest_enclosing_type_kind(node: Node) -> Option<&'static str> {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+pub fn nearest_enclosing_type_kind(above: &[Node]) -> Option<&'static str> {
+    for parent in above.iter().rev() {
         // tree-sitter 0.27 ties `Node::kind()` to the node borrow, so the
         // matched literal is returned instead of the borrowed node kind.
         match parent.kind() {
@@ -88,13 +87,13 @@ pub fn nearest_enclosing_type_kind(node: Node) -> Option<&'static str> {
             "interface_declaration" => return Some("interface_declaration"),
             "enum_declaration" => return Some("enum_declaration"),
             "annotation_type_declaration" => return Some("annotation_type_declaration"),
-            _ => current = parent.parent(),
+            _ => {}
         }
     }
     None
 }
 
-pub fn is_public_declaration(node: Node, kind: &str) -> bool {
+pub fn is_public_declaration(node: Node, above: &[Node], kind: &str) -> bool {
     if kind == "enum_constant" {
         return true;
     }
@@ -105,7 +104,7 @@ pub fn is_public_declaration(node: Node, kind: &str) -> bool {
         return true;
     }
     matches!(
-        nearest_enclosing_type_kind(node),
+        nearest_enclosing_type_kind(above),
         Some("interface_declaration" | "annotation_type_declaration")
     )
 }
@@ -190,14 +189,12 @@ pub fn is_type_kind(kind: &str) -> bool {
     )
 }
 
-pub fn skip_anonymous_or_enum_constant_body(child: Node) -> bool {
-    if child.kind() != "class_body" {
-        return false;
-    }
-    child.parent().is_some_and(|parent| {
-        matches!(
+/// `parent` is the node right above `child`; the caller has it, and
+/// `Node::parent` would search for it from the root.
+pub fn skip_anonymous_or_enum_constant_body(parent: Node, child: Node) -> bool {
+    child.kind() == "class_body"
+        && matches!(
             parent.kind(),
             "object_creation_expression" | "enum_constant"
         )
-    })
 }

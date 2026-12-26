@@ -17,13 +17,22 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let package = package_name(root, content);
     let mut symbols = Vec::new();
     let mut enclosing: Vec<String> = Vec::new();
-    collect_symbols(root, content, &package, &mut enclosing, &mut symbols);
+    collect_symbols(
+        root,
+        &mut Vec::new(),
+        content,
+        &package,
+        &mut enclosing,
+        &mut symbols,
+    );
     sort_symbols(&mut symbols);
     Ok(Some(symbols))
 }
 
-fn collect_symbols(
-    node: Node,
+/// `above` holds the nodes above `node`, the root first.
+fn collect_symbols<'t>(
+    node: Node<'t>,
+    above: &mut Vec<Node<'t>>,
     content: &str,
     package: &str,
     enclosing: &mut Vec<String>,
@@ -34,6 +43,7 @@ fn collect_symbols(
         "class_declaration" | "record_declaration" => {
             push_named_type(
                 node,
+                above,
                 content,
                 package,
                 enclosing,
@@ -45,6 +55,7 @@ fn collect_symbols(
         "interface_declaration" | "annotation_type_declaration" => {
             push_named_type(
                 node,
+                above,
                 content,
                 package,
                 enclosing,
@@ -54,7 +65,15 @@ fn collect_symbols(
             return;
         }
         "enum_declaration" => {
-            push_named_type(node, content, package, enclosing, symbols, SymbolKind::Enum);
+            push_named_type(
+                node,
+                above,
+                content,
+                package,
+                enclosing,
+                symbols,
+                SymbolKind::Enum,
+            );
             return;
         }
         "enum_constant" => {
@@ -70,7 +89,7 @@ fn collect_symbols(
                     symbols,
                 );
             }
-            walk_children_skipping_bodies(node, content, package, enclosing, symbols);
+            walk_children_skipping_bodies(node, above, content, package, enclosing, symbols);
             return;
         }
         "method_declaration" => {
@@ -82,7 +101,7 @@ fn collect_symbols(
                     enclosing,
                     &name,
                     SymbolKind::Method,
-                    is_public_declaration(node, kind),
+                    is_public_declaration(node, above, kind),
                     symbols,
                 );
             }
@@ -94,7 +113,7 @@ fn collect_symbols(
                 enclosing,
                 "<init>",
                 SymbolKind::Method,
-                is_public_declaration(node, kind),
+                is_public_declaration(node, above, kind),
                 symbols,
             );
         }
@@ -105,7 +124,7 @@ fn collect_symbols(
                 package,
                 enclosing,
                 SymbolKind::Variable,
-                is_public_declaration(node, kind),
+                is_public_declaration(node, above, kind),
                 symbols,
             );
         }
@@ -116,18 +135,19 @@ fn collect_symbols(
                 package,
                 enclosing,
                 SymbolKind::Constant,
-                is_public_declaration(node, kind),
+                is_public_declaration(node, above, kind),
                 symbols,
             );
         }
         _ => {}
     }
 
-    walk_children_skipping_bodies(node, content, package, enclosing, symbols);
+    walk_children_skipping_bodies(node, above, content, package, enclosing, symbols);
 }
 
-fn push_named_type(
-    node: Node,
+fn push_named_type<'t>(
+    node: Node<'t>,
+    above: &mut Vec<Node<'t>>,
     content: &str,
     package: &str,
     enclosing: &mut Vec<String>,
@@ -136,7 +156,7 @@ fn push_named_type(
 ) {
     let name = field_text(node, "name", content);
     if name.is_empty() {
-        walk_children_skipping_bodies(node, content, package, enclosing, symbols);
+        walk_children_skipping_bodies(node, above, content, package, enclosing, symbols);
         return;
     }
     push_symbol(
@@ -145,28 +165,31 @@ fn push_named_type(
         enclosing,
         &name,
         kind,
-        is_public_declaration(node, node.kind()),
+        is_public_declaration(node, above, node.kind()),
         symbols,
     );
     enclosing.push(name);
-    walk_children_skipping_bodies(node, content, package, enclosing, symbols);
+    walk_children_skipping_bodies(node, above, content, package, enclosing, symbols);
     enclosing.pop();
 }
 
-fn walk_children_skipping_bodies(
-    node: Node,
+fn walk_children_skipping_bodies<'t>(
+    node: Node<'t>,
+    above: &mut Vec<Node<'t>>,
     content: &str,
     package: &str,
     enclosing: &mut Vec<String>,
     symbols: &mut Vec<Symbol>,
 ) {
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if skip_anonymous_or_enum_constant_body(child) {
+        if skip_anonymous_or_enum_constant_body(node, child) {
             continue;
         }
-        collect_symbols(child, content, package, enclosing, symbols);
+        collect_symbols(child, above, content, package, enclosing, symbols);
     }
+    above.pop();
 }
 
 fn push_declarators(

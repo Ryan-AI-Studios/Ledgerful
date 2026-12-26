@@ -254,8 +254,9 @@ pub(crate) fn parse_rust_attributes(content: &str) -> Marks {
     fn walk_tree(node: tree_sitter::Node, content: &str, attr_map: &mut Marks) {
         let mut pending_attrs: Vec<String> = Vec::new();
 
-        for i in 0..node.child_count() {
-            let child = node.child(i).unwrap();
+        // A cursor, because `child(i)` counts from the first child each time.
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
             match child.kind() {
                 "attribute_item" => {
                     if let Ok(attr_text) = child.utf8_text(content.as_bytes()) {
@@ -269,8 +270,8 @@ pub(crate) fn parse_rust_attributes(content: &str) -> Marks {
                 }
                 "function_item" => {
                     // Get function name
-                    for j in 0..child.child_count() {
-                        let fc = child.child(j).unwrap();
+                    let mut inner = child.walk();
+                    for fc in child.children(&mut inner) {
                         if fc.kind() == "identifier"
                             && let Ok(name) = fc.utf8_text(content.as_bytes())
                         {

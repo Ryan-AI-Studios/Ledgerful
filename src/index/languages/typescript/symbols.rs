@@ -3,6 +3,7 @@ use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
+use crate::index::syntax_tree::nodes_above;
 use miette::{IntoDiagnostic, Result};
 use std::path::Path;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
@@ -63,14 +64,21 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
                     }
                     _ => {}
                 }
-
-                // Check if exported (functions/classes/etc.)
-                if let Some(parent) = node.parent()
-                    && parent.kind() == "export_statement"
-                {
-                    is_public = true;
-                }
             }
+        }
+
+        // `Node::parent` searches from the root, and a chain of calls with an
+        // arrow function each is as deep as it is long.
+        let above = symbol_node
+            .map(|node| nodes_above(tree.root_node(), node))
+            .unwrap_or_default();
+        // Check if exported (functions/classes/etc.)
+        if !is_arrow
+            && above
+                .last()
+                .is_some_and(|parent| parent.kind() == "export_statement")
+        {
+            is_public = true;
         }
 
         // Arrow functions: resolve name from host or skip.
@@ -80,7 +88,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
             let Some(node) = symbol_node else {
                 continue;
             };
-            match resolve_arrow_host(node, content, path) {
+            match resolve_arrow_host(node, &above, content, path) {
                 Some(ArrowHost {
                     name: host_name,
                     qualified_name: host_qn,
@@ -98,7 +106,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
                         && let Some(start) = host_byte_start
                     {
                         arrow_host_for_mods =
-                            find_ancestor_at_byte(node, "public_field_definition", start);
+                            find_ancestor_at_byte(node, &above, "public_field_definition", start);
                     }
                 }
                 None => continue, // anonymous arrow — emit no symbol
@@ -114,10 +122,10 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
             let Some(node) = symbol_node else {
                 continue;
             };
-            if let Some(owner_name) = enclosing_class_name(node, content) {
+            if let Some(owner_name) = enclosing_class_name(node, &above, content) {
                 qualified_name = Some(format!("{owner_name}.{name}"));
                 // Method visibility: exported class/interface ⇒ treat methods as public.
-                if class_is_exported(node) {
+                if class_is_exported(node, &above) {
                     is_public = true;
                 }
             }
@@ -237,21 +245,19 @@ struct ArrowHost {
 /// No host / destructuring → `None` (emit no symbol).
 fn resolve_arrow_host(
     arrow_node: Node<'_>,
+    above: &[Node<'_>],
     content: &str,
     path: Option<&Path>,
 ) -> Option<ArrowHost> {
-    let mut current = arrow_node.parent();
-    while let Some(parent) = current {
+    for (at, &parent) in above.iter().enumerate().rev() {
         match parent.kind() {
             "variable_declarator" => {
                 let Some(value) = parent.child_by_field_name("value") else {
-                    current = parent.parent();
                     continue;
                 };
                 if !is_direct_expression_value(value, arrow_node) {
                     // Outer declarator whose value *contains* this arrow (e.g.
                     // nested callback) is not a naming host for this arrow.
-                    current = parent.parent();
                     continue;
                 }
                 let name_node = parent.child_by_field_name("name")?;
@@ -260,7 +266,7 @@ fn resolve_arrow_host(
                     return None;
                 }
                 let name = node_text_owned(name_node, content)?;
-                let is_public = is_exported_ancestor(parent);
+                let is_public = is_exported_ancestor(parent, &above[..at]);
                 return Some(ArrowHost {
                     name,
                     qualified_name: None,
@@ -272,11 +278,9 @@ fn resolve_arrow_host(
             }
             "public_field_definition" => {
                 let Some(value) = parent.child_by_field_name("value") else {
-                    current = parent.parent();
                     continue;
                 };
                 if !is_direct_expression_value(value, arrow_node) {
-                    current = parent.parent();
                     continue;
                 }
                 let name_node = parent.child_by_field_name("name")?;
@@ -284,9 +288,9 @@ fn resolve_arrow_host(
                     return None;
                 }
                 let field_name = node_text_owned(name_node, content)?;
-                let owner = enclosing_class_name(parent, content);
+                let owner = enclosing_class_name(parent, &above[..at], content);
                 let qualified_name = owner.map(|o| format!("{o}.{field_name}"));
-                let is_public = class_is_exported(parent);
+                let is_public = class_is_exported(parent, &above[..at]);
                 return Some(ArrowHost {
                     name: field_name,
                     qualified_name,
@@ -317,7 +321,6 @@ fn resolve_arrow_host(
             }
             _ => {}
         }
-        current = parent.parent();
     }
     None
 }
@@ -361,27 +364,23 @@ fn is_direct_expression_value(expr: Node<'_>, target: Node<'_>) -> bool {
     }
 }
 
-fn is_exported_ancestor(node: Node<'_>) -> bool {
-    let mut current = Some(node);
-    while let Some(n) = current {
-        if n.kind() == "export_statement" {
-            return true;
-        }
-        // lexical_declaration / variable_declaration wrap the declarator.
-        current = n.parent();
-        if current.map(|p| p.kind()) == Some("program")
-            || current.map(|p| p.kind()) == Some("source_file")
-        {
-            break;
-        }
-    }
-    false
+fn is_exported_ancestor(node: Node<'_>, above: &[Node<'_>]) -> bool {
+    // lexical_declaration / variable_declaration wrap the declarator.
+    node.kind() == "export_statement"
+        || above
+            .iter()
+            .rev()
+            .take_while(|n| !matches!(n.kind(), "program" | "source_file"))
+            .any(|n| n.kind() == "export_statement")
 }
 
 /// Owner name for methods: class, abstract class, or interface.
-fn enclosing_class_name(method_node: Node<'_>, content: &str) -> Option<String> {
-    let mut current = method_node.parent();
-    while let Some(parent) = current {
+fn enclosing_class_name(
+    _method_node: Node<'_>,
+    above: &[Node<'_>],
+    content: &str,
+) -> Option<String> {
+    for parent in above.iter().rev() {
         match parent.kind() {
             "class_declaration" | "abstract_class_declaration" | "interface_declaration" => {
                 if let Some(name_node) = parent.child_by_field_name("name") {
@@ -403,24 +402,20 @@ fn enclosing_class_name(method_node: Node<'_>, content: &str) -> Option<String> 
             }
             _ => {}
         }
-        current = parent.parent();
     }
     None
 }
 
-fn class_is_exported(method_node: Node<'_>) -> bool {
-    let mut current = method_node.parent();
-    while let Some(parent) = current {
+fn class_is_exported(_method_node: Node<'_>, above: &[Node<'_>]) -> bool {
+    for (at, parent) in above.iter().enumerate().rev() {
         if matches!(
             parent.kind(),
             "class_declaration" | "abstract_class_declaration" | "interface_declaration"
         ) {
-            if let Some(gp) = parent.parent() {
-                return gp.kind() == "export_statement";
-            }
-            return false;
+            return above[..at]
+                .last()
+                .is_some_and(|gp| gp.kind() == "export_statement");
         }
-        current = parent.parent();
     }
     false
 }
@@ -458,15 +453,16 @@ fn extract_typescript_signature(
     Some(build_symbol_signature(&parts))
 }
 
-fn find_ancestor_at_byte<'a>(start: Node<'a>, kind: &str, byte_start: usize) -> Option<Node<'a>> {
-    let mut current = Some(start);
-    while let Some(n) = current {
-        if n.kind() == kind && n.start_byte() == byte_start {
-            return Some(n);
-        }
-        current = n.parent();
-    }
-    None
+fn find_ancestor_at_byte<'a>(
+    start: Node<'a>,
+    above: &[Node<'a>],
+    kind: &str,
+    byte_start: usize,
+) -> Option<Node<'a>> {
+    std::iter::once(&start)
+        .chain(above.iter().rev())
+        .find(|n| n.kind() == kind && n.start_byte() == byte_start)
+        .copied()
 }
 
 /// `src/foo/index.ts` → `src.foo.index.default` (path separators → dots, no ext).

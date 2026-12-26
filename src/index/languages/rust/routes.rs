@@ -21,7 +21,7 @@ pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<Extracte
     let handler_info = collect_handler_info(root, content);
     let mut pending = Vec::new();
 
-    collect_rust_routes(root, content, &mut pending, &handler_info);
+    collect_rust_routes(root, &mut Vec::new(), content, &mut pending, &handler_info);
 
     let nest_map = collect_nest_prefixes(root, content);
     let mut routes: Vec<ExtractedRoute> = pending
@@ -109,8 +109,11 @@ fn extract_schema_from_param(text: &str) -> Option<String> {
     None
 }
 
-fn collect_rust_routes(
-    node: Node,
+/// `above` holds the nodes above `node`, the root first: a chain of routes is
+/// as deep as it is long.
+fn collect_rust_routes<'t>(
+    node: Node<'t>,
+    above: &mut Vec<Node<'t>>,
     content: &str,
     routes: &mut Vec<PendingRoute>,
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
@@ -123,7 +126,7 @@ fn collect_rust_routes(
 
         // Axum .route() — callee last segment, not substring (avoid false hits).
         if function == "route" || function.ends_with(".route") {
-            extract_axum_route(&node, content, routes, handler_info);
+            extract_axum_route(&node, above, content, routes, handler_info);
         }
     }
 
@@ -136,6 +139,7 @@ fn collect_rust_routes(
                 && let Some(pending) = extract_decorator_route(
                     child.utf8_text(content.as_bytes()).unwrap_or(""),
                     &node,
+                    above,
                     content,
                     handler_info,
                 )
@@ -152,6 +156,7 @@ fn collect_rust_routes(
                 if let Some(pending) = extract_decorator_route(
                     p.utf8_text(content.as_bytes()).unwrap_or(""),
                     &node,
+                    above,
                     content,
                     handler_info,
                 ) {
@@ -166,10 +171,12 @@ fn collect_rust_routes(
         }
     }
 
+    above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_rust_routes(child, content, routes, handler_info);
+        collect_rust_routes(child, above, content, routes, handler_info);
     }
+    above.pop();
 }
 
 fn call_callee_name(node: Node, content: &str) -> String {
@@ -187,15 +194,13 @@ fn call_callee_name(node: Node, content: &str) -> String {
     func.utf8_text(content.as_bytes()).unwrap_or("").to_string()
 }
 
-fn enclosing_let_ident(node: Node, content: &str) -> Option<String> {
-    let mut current = node.parent();
-    while let Some(n) = current {
+fn enclosing_let_ident(_node: Node, above: &[Node], content: &str) -> Option<String> {
+    for n in above.iter().rev() {
         if n.kind() == "let_declaration"
             && let Some(pattern) = n.child_by_field_name("pattern")
         {
             return first_identifier(pattern, content);
         }
-        current = n.parent();
     }
     None
 }
@@ -216,15 +221,11 @@ fn first_identifier(node: Node, content: &str) -> Option<String> {
     None
 }
 
-fn enclosing_function_is_test(node: Node, content: &str) -> bool {
-    let mut current = Some(node);
-    while let Some(n) = current {
-        if n.kind() == "function_item" {
-            return function_has_test_attrs(n, content);
-        }
-        current = n.parent();
-    }
-    false
+fn enclosing_function_is_test(node: Node, above: &[Node], content: &str) -> bool {
+    std::iter::once(&node)
+        .chain(above.iter().rev())
+        .find(|n| n.kind() == "function_item")
+        .is_some_and(|n| function_has_test_attrs(*n, content))
 }
 
 fn function_has_test_attrs(fn_node: Node, content: &str) -> bool {
@@ -331,9 +332,9 @@ fn collect_router_idents(node: Node, content: &str, out: &mut HashSet<String>) {
     }
 }
 
-fn builder_layer_is_secured(route_node: Node, content: &str) -> bool {
+fn builder_layer_is_secured(route_node: Node, above: &[Node], content: &str) -> bool {
     let mut current = route_node;
-    while let Some(parent) = current.parent() {
+    for &parent in above.iter().rev() {
         if parent.kind() == "let_declaration"
             || parent.kind() == "function_item"
             || parent.kind() == "source_file"
@@ -356,11 +357,11 @@ fn builder_layer_is_secured(route_node: Node, content: &str) -> bool {
 
 /// The layers that the router expression puts on the route, and the prefix of
 /// a `nest` that holds the expression.
-fn router_calls(route_node: Node, content: &str) -> Vec<String> {
+fn router_calls(route_node: Node, above: &[Node], content: &str) -> Vec<String> {
     let text = |node: Node| node.utf8_text(content.as_bytes()).unwrap_or("");
     let mut calls = Vec::new();
     let mut current = route_node;
-    while let Some(parent) = current.parent() {
+    for &parent in above.iter().rev() {
         if matches!(
             parent.kind(),
             "let_declaration" | "function_item" | "source_file"
@@ -449,6 +450,7 @@ const HTTP_METHODS: &[&str] = &[
 
 fn extract_axum_route(
     call_node: &Node,
+    above: &[Node],
     content: &str,
     routes: &mut Vec<PendingRoute>,
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
@@ -472,9 +474,9 @@ fn extract_axum_route(
         None => return,
     };
 
-    let builder = enclosing_let_ident(*call_node, content);
-    let router_has_auth = builder_layer_is_secured(*call_node, content);
-    let route_source = if enclosing_function_is_test(*call_node, content) {
+    let builder = enclosing_let_ident(*call_node, above, content);
+    let router_has_auth = builder_layer_is_secured(*call_node, above, content);
+    let route_source = if enclosing_function_is_test(*call_node, above, content) {
         "TEST"
     } else {
         "BUILDER"
@@ -517,7 +519,7 @@ fn extract_axum_route(
                             owning_service: None,
                             consumers: None,
                             arguments: vec![text.to_string()],
-                            router_calls: router_calls(*call_node, content),
+                            router_calls: router_calls(*call_node, above, content),
                         },
                         builder: builder.clone(),
                     });
@@ -554,6 +556,7 @@ fn find_axum_handler_kind(node: &Node, content: &str) -> (String, String) {
 fn extract_decorator_route(
     attr_text: &str,
     fn_node: &Node,
+    above: &[Node],
     content: &str,
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
 ) -> Option<PendingRoute> {
@@ -618,7 +621,7 @@ fn extract_decorator_route(
                     arguments: attribute_texts(*fn_node, content),
                     router_calls: Vec::new(),
                 },
-                builder: enclosing_let_ident(*fn_node, content),
+                builder: enclosing_let_ident(*fn_node, above, content),
             });
         }
     }
@@ -643,7 +646,7 @@ mod routes_unwrap_tests {
             .descendant_for_byte_range(source.find("route").unwrap(), source.len())
             .expect("route call");
         let mut routes = Vec::new();
-        extract_axum_route(&call, source, &mut routes, &Default::default());
+        extract_axum_route(&call, &[], source, &mut routes, &Default::default());
         assert!(routes.is_empty());
     }
 
