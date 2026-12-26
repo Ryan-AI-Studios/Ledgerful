@@ -12,6 +12,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- In scripts, `page.locator(..).count()` is no longer linked to a function `count` of the project, a function imported from Node such as `relative` of `node:path` no longer to one of the project, and code outside tests no longer to a function of a test file by its name alone
+- A plain call in a script now follows an import from an alias such as `@/lib/api/user`, and a default import when the function has the same name, as a JSX tag did already. Of several files with that path the one nearest to the caller is meant
 - `.mjs`, `.cjs`, `.mts` and `.cts` files are now indexed like `.js` and `.ts` files: functions, calls, imports, complexity, environment variables and tests. `hotspots` leaves out `*.test.*` and `*.spec.*` files of every script extension
 - A test is no longer linked to a function of another language that only shares a name. Before, a script test that imports `join` from `node:path` counted as a test of every Rust function `join`, so `verify --scope fast` could select tests by the name of a script
 - A script import such as `./x` or `./x.js` now means one file when several, such as `x.ts` and `x.js`, exist beside each other; before, their calls could stay without a target

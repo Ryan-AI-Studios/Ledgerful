@@ -192,8 +192,8 @@ the top of a file. Java constructors and methods are matched by qualified name.
 In `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` files `<Row />` is a call of `Row` and `<ui.Box>` one of
 `ui.Box`; a name with a small first letter is an HTML element. A
 tag is linked only to a function that the same file declares or imports: from a
-relative path, or from an alias whose end is the path of the file or of its folder
-(`@/ui/Row`, `@ui/Row`, `ui/Row`). A package (`next/link`, `antd`) is not followed, unless
+relative path, or from an alias as described under
+[A plain call and its import](#a-plain-call-and-its-import-0760). A package (`next/link`, `antd`) is not followed, unless
 its specifier is the end of such a path too, a tag with a dot (`<ui.Box>`) never. A value such as `const Row = styled.div` or `memo(..)`, and a class
 component have no function to link to. Such a tag stays `UNRESOLVED`. Minified scripts are
 not read, and a function in a `.min.js`, `.min.mjs` or `.min.cjs` file is never the target of a call (0785).
@@ -237,8 +237,22 @@ extension (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`) and the
 `x.mts` and `./x.cjs` to `x.cts`: from a TypeScript file before the path as written.
 **Python.** `from module import name` does the same for `module.py` or
 `module/__init__.py`, beside the calling file or (for an absolute module) at the
-top of the repository. A default import, a package specifier such as `'react'`,
-a `tsconfig` alias and a module in another source folder are not followed.
+top of the repository. A Python module in another source folder is not followed.
+
+In scripts also (0788):
+
+- An import from an alias (`@/ui/Row`, `@ui/Row`, `ui/Row`) goes to the function in the
+  file whose path has that end, else in the folder with that end. `tsconfig.json` is not
+  read. When several files match an alias that starts with `@/` or `~/`, the one that
+  shares the most folders with the calling file is meant; otherwise the call is
+  `AMBIGUOUS`.
+- A default import goes to the function of the same name in that file.
+- An import from a module of Node (`node:path`, or `path` when no file of the project
+  has that end) is `UNRESOLVED`, also when the project has a function of that name.
+- Any other package specifier, such as `'react'`, leaves the lookup by name.
+- `expression.name()`, as in `page.locator(..).count()`, goes to a method only, never to a
+  plain function.
+- Without an import, code outside tests is not linked to a function of a test file.
 
 **A value of the name (rule 1).** When the name of a plain Rust, TypeScript or
 Python call is a parameter or a local variable there, the call goes to that

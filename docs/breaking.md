@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Calls in scripts are linked more strictly (0788)
+
+`expression.name()` in a script is linked to a method only, not to a plain function of that name. An imported function of a Node module, and a function of a test file that a file outside tests does not import, are no longer linked by name. Plain calls follow aliases such as `@/lib/x` and default imports. So `structuralCouplings`, `blastRadius` and the callers in a report lose wrong entries and gain some that were `AMBIGUOUS`. Run `ledgerful index --incremental` once after the update. No migration and no `schemaVersion` change.
+
 ### `.mjs`, `.cjs`, `.mts` and `.cts` files are indexed (0787)
 
 `.mjs` and `.cjs` files are now read like `.js` files, `.mts` and `.cts` files like `.ts` files, so an index of a project that has them grows, and a change in them can show functions, callers and complexity. `ledgerful index --incremental` adds them. The unused-code report judges `.mjs`, `.cjs` and `.cts` files only with SCIP references, as `.js` files. A relative import now means one file: the first that exists of the path as written (from a TypeScript file its source first, `x.ts` for `./x.js` and `x.mts` for `./x.mjs`), the path with an extension, and the `index` file of the folder; before, a call was `AMBIGUOUS` when `x.ts` and `x.js` both had the function. `hotspots` leaves out `*.test.*` and `*.spec.*` files of every script extension; before, `*.test.js` files were listed. Which checks `verify` plans for these files does not change. A test is linked by name only to functions of its own language (JavaScript and TypeScript count as one) or of C and C++, so `testCoverage` and `testGaps` no longer name a test of another language, and `verify --scope fast` can refuse a changed file whose only test link was such a name. No migration and no `schemaVersion` change.

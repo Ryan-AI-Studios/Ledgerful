@@ -21,6 +21,50 @@ const MAX_RE_EXPORTS: usize = 4;
 /// Extensions that a relative script import may leave out, first come first served.
 const SCRIPT_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 
+/// The modules of Node, which are written with or without `node:`.
+const NODE_MODULES: [&str; 40] = [
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "timers",
+    "tls",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
 /// Where each indexed file stands, for imports.
 #[derive(Debug, Clone, Default)]
 pub struct ImportIndex {
@@ -804,16 +848,92 @@ fn pick_in_files(
     }
 }
 
-/// `import { name } from './module'`, stored as `./module#name`.
+/// `import { name } from './module'`, stored as `./module#name`, or from an alias
+/// of a `tsconfig`.
 fn resolve_script(
     input: &ResolveInput<'_>,
     index: &ImportIndex,
     original: &str,
     source: &str,
 ) -> Option<ResolveResult> {
-    let (module, name) = source.split_once('#')?;
-    let files = index.script_files(input.caller_file_id, module);
-    pick_in_files(input, index, original, name, &files, "index")
+    // A default import has no name of its own; the function often shares it.
+    let (module, name) = source.split_once('#').unwrap_or((source, original));
+    if module.starts_with('.') {
+        let files = index.script_files(input.caller_file_id, module);
+        return pick_in_files(input, index, original, name, &files, "index");
+    }
+    let node = is_node_module(module);
+    // With a `baseUrl`, `util` can also be a file of the project.
+    let tail = alias_tail(module).or_else(|| (node == Some(false)).then_some(module));
+    tail.filter(|_| node != Some(true))
+        .and_then(|tail| resolve_alias(input, index, original, name, module, tail))
+        .or_else(|| node.map(|_| unresolved(original)))
+}
+
+/// Whether `module` belongs to Node itself, and if so whether it says it (`node:`).
+fn is_node_module(module: &str) -> Option<bool> {
+    if module.starts_with("node:") {
+        return Some(true);
+    }
+    let first = module.split('/').next().unwrap_or(module);
+    NODE_MODULES.contains(&first).then_some(false)
+}
+
+/// The function `name` in a file at the end of the alias, else below the folder at
+/// its end. Mostly an alias such as `@/` stands for a folder of the same program:
+/// of several files the one nearest to the caller is meant.
+fn resolve_alias(
+    input: &ResolveInput<'_>,
+    index: &ImportIndex,
+    original: &str,
+    name: &str,
+    module: &str,
+    tail: &str,
+) -> Option<ResolveResult> {
+    let all = functions(input, name);
+    for in_folder in [false, true] {
+        let mut found = all.clone();
+        found.retain(|c| {
+            index
+                .paths
+                .get(&c.file_id)
+                .is_some_and(|path| !is_mock(path) && is_at_tail(path, tail, in_folder))
+        });
+        if found.len() > 1
+            && ["@/", "~/", "#/"].iter().any(|own| module.starts_with(own))
+            && let Some(caller) = index.paths.get(&input.caller_file_id)
+        {
+            let near = |c: &&ResolveCandidate| {
+                index
+                    .paths
+                    .get(&c.file_id)
+                    .map_or(0, |path| shared_folders(caller, path))
+            };
+            let nearest = found.iter().map(near).max();
+            found.retain(|c| Some(near(c)) == nearest);
+        }
+        match found.as_slice() {
+            [] => {}
+            [one] => return Some(resolved(one)),
+            _ => return Some(ambiguous(original)),
+        }
+    }
+    None
+}
+
+/// How many folders two paths have in common, from the top.
+fn shared_folders(a: &str, b: &str) -> usize {
+    let folders = |path: &str| {
+        parent(path)
+            .split('/')
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    folders(a)
+        .iter()
+        .zip(&folders(b))
+        .take_while(|(a, b)| a == b)
+        .count()
 }
 
 /// The function that the JSX tag `<name />` means. A tag names something that the
@@ -844,24 +964,9 @@ pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
         return pick_in_files(input, index, original, name, &files, "index")
             .unwrap_or_else(|| unresolved(original));
     }
-    let Some(tail) = alias_tail(module) else {
-        return unresolved(original);
-    };
-    // A file at the end of the alias, else one in the folder at its end.
-    let all = functions(input, name);
-    for in_folder in [false, true] {
-        let mut found = all.clone();
-        found.retain(|c| {
-            index
-                .paths
-                .get(&c.file_id)
-                .is_some_and(|path| !is_mock(path) && is_at_tail(path, tail, in_folder))
-        });
-        if !found.is_empty() {
-            return pick(found);
-        }
-    }
-    unresolved(original)
+    alias_tail(module)
+        .and_then(|tail| resolve_alias(input, index, original, name, module, tail))
+        .unwrap_or_else(|| unresolved(original))
 }
 
 /// The path that a specifier of a `tsconfig` alias ends with: `components/Row` of

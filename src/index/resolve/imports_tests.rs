@@ -294,6 +294,101 @@ fn a_relative_script_import_means_one_file() {
     }
 }
 
+/// 0788: an alias of a `tsconfig`, a module of Node, a default import and names
+/// that no import explains.
+#[test]
+fn a_script_import_that_is_not_relative_is_followed_by_its_end() {
+    let project: &[File] = &[
+        ("apps/a/src/lib/api/user.ts", "", &["load", "save"]),
+        ("apps/a/src/lib/mock/user.ts", "", &["load", "save"]),
+        ("apps/b/src/lib/api/user.ts", "", &["load"]),
+        ("apps/a/src/ui/index.ts", "", &[]),
+        ("apps/a/src/ui/draw.ts", "", &["draw"]),
+        (
+            "apps/a/src/tools.ts",
+            "",
+            &["relative", "assert", "inspect", "only"],
+        ),
+        ("apps/a/src/util.ts", "", &["format", "inspect"]),
+        ("apps/a/src/tools.test.ts", "", &["get", "only_in_test"]),
+        (
+            "apps/a/src/page.ts",
+            "import { load, save as store } from '@/lib/api/user';\n\
+             import { load as fake } from '@/lib/mock/user.js';\n\
+             import { draw } from '@/ui';\nimport { only } from '@acme/other';",
+            &[],
+        ),
+        (
+            "apps/b/src/page.ts",
+            "import { load } from '@/lib/api/user';",
+            &[],
+        ),
+        (
+            "apps/c/src/page.ts",
+            "import { load } from '@/lib/api/user';",
+            &[],
+        ),
+        (
+            "apps/a/src/node.mjs",
+            "import { relative } from 'node:path';\nimport assert from 'assert';\n\
+             import { format } from 'util';\nimport { inspect } from 'node:util';",
+            &[],
+        ),
+        (
+            "apps/a/src/default.ts",
+            "import draw from './ui/draw';",
+            &[],
+        ),
+        ("apps/a/src/none.ts", "", &[]),
+        ("apps/a/src/none.test.ts", "", &[]),
+    ];
+    for (caller, name, expected) in [
+        (
+            "apps/a/src/page.ts",
+            "load",
+            "apps/a/src/lib/api/user.ts:load",
+        ),
+        (
+            "apps/a/src/page.ts",
+            "store",
+            "apps/a/src/lib/api/user.ts:save",
+        ),
+        (
+            "apps/a/src/page.ts",
+            "fake",
+            "apps/a/src/lib/mock/user.ts:load",
+        ),
+        ("apps/a/src/page.ts", "draw", "apps/a/src/ui/draw.ts:draw"),
+        // Nothing says that this package is not in the project.
+        ("apps/a/src/page.ts", "only", "apps/a/src/tools.ts:only"),
+        (
+            "apps/b/src/page.ts",
+            "load",
+            "apps/b/src/lib/api/user.ts:load",
+        ),
+        ("apps/c/src/page.ts", "load", "AMBIGUOUS"),
+        ("apps/a/src/node.mjs", "relative", "UNRESOLVED"),
+        ("apps/a/src/node.mjs", "assert", "UNRESOLVED"),
+        ("apps/a/src/node.mjs", "format", "apps/a/src/util.ts:format"),
+        ("apps/a/src/node.mjs", "inspect", "UNRESOLVED"),
+        (
+            "apps/a/src/default.ts",
+            "draw",
+            "apps/a/src/ui/draw.ts:draw",
+        ),
+        // Without an import: the only one of the name, but not one of a test.
+        ("apps/a/src/none.ts", "only", "apps/a/src/tools.ts:only"),
+        ("apps/a/src/none.ts", "get", "UNRESOLVED"),
+        (
+            "apps/a/src/none.test.ts",
+            "get",
+            "apps/a/src/tools.test.ts:get",
+        ),
+    ] {
+        assert_eq!(call(project, caller, name), expected, "{caller} {name}");
+    }
+}
+
 #[test]
 fn a_python_from_import_names_the_module() {
     let project: &[File] = &[
