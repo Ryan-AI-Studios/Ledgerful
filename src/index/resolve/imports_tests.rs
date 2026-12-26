@@ -265,6 +265,41 @@ fn a_relative_script_import_names_the_file() {
 }
 
 #[test]
+fn a_relative_script_import_means_one_file() {
+    const LOAD: &[&str] = &["load"];
+    // The caller, what it imports, the files that have a `load`, the one meant.
+    for (caller, module, files, expected) in [
+        ("a.ts", "./x", &["x.ts", "x.mts", "x.js"][..], "x.ts"),
+        ("a.ts", "./x", &["x/index.ts", "x.js"], "x.js"),
+        ("a.ts", "./x", &["x/index.js", "x/index.ts"], "x/index.ts"),
+        ("a.ts", "./x.js", &["x.js", "x.ts", "x.mts"], "x.ts"),
+        ("a.tsx", "./x.js", &["x.js", "x.mts"], "x.js"),
+        ("a.mts", "./x.mjs", &["x.mjs", "x.mts", "x.ts"], "x.mts"),
+        ("a.ts", "./x.mjs", &["x.mjs", "x.ts", "x.cts"], "x.mjs"),
+        ("a.cts", "./x.cjs", &["x.cjs", "x.cts"], "x.cts"),
+        ("a.mts", "./x", &["x.mjs", "x.mts"], "x.mts"),
+        ("a.tsx", "./x.jsx", &["x.jsx", "x.ts", "x.tsx"], "x.tsx"),
+        ("a.mjs", "./x.mjs", &["x.mjs", "x.mts"], "x.mjs"),
+        ("a.js", "./x.js", &["x.ts", "x.js"], "x.js"),
+        ("a.js", "./x.js", &["x.ts", "y.js"], "x.ts"),
+        ("a.ts", "./x.ts", &["x.js", "x.ts"], "x.ts"),
+        ("a.ts", "./x.test", &["x.ts", "x.test.ts"], "x.test.ts"),
+        ("x/a.ts", "./", &["x.ts", "x/index.ts"], "x/index.ts"),
+        ("x/a.ts", ".", &["x.ts", "x/index.ts"], "x/index.ts"),
+        ("x/y/a.ts", "..", &["x.ts", "x/index.ts"], "x/index.ts"),
+    ] {
+        let import: &'static str = format!("import {{ load }} from '{module}';").leak();
+        let mut project: Vec<File> = files.iter().map(|path| (*path, "", LOAD)).collect();
+        project.push((caller, import, &[]));
+        assert_eq!(
+            call(&project, caller, "load"),
+            format!("{expected}:load"),
+            "{caller} {module} {files:?}"
+        );
+    }
+}
+
+#[test]
 fn a_python_from_import_names_the_module() {
     let project: &[File] = &[
         ("pkg/a.py", "", &["load"]),

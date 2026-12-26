@@ -26,7 +26,7 @@ pub fn extract_runtime_usage(path: &Path, content: &str) -> Option<RuntimeUsage>
             collect_captures(&RUST_ENV_VAR_DEFAULT, content, &mut env_vars);
             collect_captures(&RUST_SET_ENV, content, &mut env_vars);
         }
-        "ts" | "tsx" | "js" | "jsx" => {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
             collect_captures(&TS_ENV_DOT, content, &mut env_vars);
             collect_captures(&TS_ENV_INDEXED, content, &mut env_vars);
             collect_captures(&TS_IMPORT_META_ENV, content, &mut env_vars);

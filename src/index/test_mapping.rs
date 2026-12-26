@@ -1,5 +1,6 @@
 use crate::index::call_graph::call_graph_generation;
 use crate::index::content_cache::load_indexed_source;
+use crate::index::resolve::{Family, file_family};
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
@@ -131,6 +132,12 @@ impl<'a> TestMapper<'a> {
             .filter(|f| f.is_marked_test() || !files_with_marked_tests.contains(&f.file_id))
             .collect();
 
+        let families: HashMap<i64, Option<Family>> = all_function_rows
+            .iter()
+            .map(|f| (f.file_id, file_family(&f.path)))
+            .collect();
+        let family = |file_id: i64| families.get(&file_id).copied().flatten();
+
         let mut functions_by_file: HashMap<i64, Vec<&IndexedFunction>> = HashMap::new();
         for f in &all_function_rows {
             functions_by_file.entry(f.file_id).or_default().push(f);
@@ -204,7 +211,9 @@ impl<'a> TestMapper<'a> {
                 for imported in &imported_names {
                     if let Some(candidates) = symbol_lookup.get(imported) {
                         for (tested_sym_id, tested_file_id, _qn) in candidates {
-                            if *tested_sym_id == test.id {
+                            if *tested_sym_id == test.id
+                                || other_language(family(test.file_id), family(*tested_file_id))
+                            {
                                 continue;
                             }
                             batch.push(TestMappingRow {
@@ -253,7 +262,9 @@ impl<'a> TestMapper<'a> {
                 && let Some(candidates) = symbol_lookup.get(stripped_name)
             {
                 for (tested_sym_id, tested_file_id, _qn) in candidates {
-                    if *tested_sym_id == test.id {
+                    if *tested_sym_id == test.id
+                        || other_language(family(test.file_id), family(*tested_file_id))
+                    {
                         continue;
                     }
                     batch.push(TestMappingRow {
@@ -459,6 +470,16 @@ impl<'a> TestMapper<'a> {
     }
 }
 
+/// Whether a test of one language cannot mean a function of the other by its
+/// name. A C function can be called from any of them.
+fn other_language(test: Option<Family>, tested: Option<Family>) -> bool {
+    match (test, tested) {
+        (Some(Family::C), _) | (_, Some(Family::C)) => false,
+        (Some(test), Some(tested)) => test != tested,
+        _ => false,
+    }
+}
+
 fn insert_rows(conn: &rusqlite::Connection, rows: &[TestMappingRow]) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     let mut insert = conn
@@ -485,6 +506,16 @@ fn insert_rows(conn: &rusqlite::Connection, rows: &[TestMappingRow]) -> Result<(
     Ok(())
 }
 
+/// `b.test.ts` or `b.spec.mjs`: a test by its name, in any script extension.
+pub(crate) fn is_script_test_name(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(stem, extension)| {
+        matches!(
+            extension,
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
+        ) && (stem.ends_with(".test") || stem.ends_with(".spec"))
+    })
+}
+
 /// Path-only test-file heuristic (language-independent).
 ///
 /// Works with `language = None`. Includes directory layouts (`tests/`,
@@ -503,16 +534,9 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     }
     if normalized_path.ends_with("_test.rs")
         || normalized_path.ends_with("_tests.rs")
-        || normalized_path.ends_with(".test.ts")
-        || normalized_path.ends_with(".test.tsx")
-        || normalized_path.ends_with(".test.js")
-        || normalized_path.ends_with(".test.jsx")
-        || normalized_path.ends_with(".spec.ts")
-        || normalized_path.ends_with(".spec.tsx")
-        || normalized_path.ends_with(".spec.js")
-        || normalized_path.ends_with(".spec.jsx")
         || normalized_path.ends_with("_test.py")
         || normalized_path.ends_with("_test.go")
+        || is_script_test_name(&normalized_path)
     {
         return true;
     }
@@ -642,7 +666,9 @@ fn extract_imported_names(content: &str, file_path: &str) -> Vec<String> {
         .unwrap_or("");
     match extension {
         "rs" => extract_rust_imported_names(content),
-        "ts" | "tsx" | "js" | "jsx" => extract_typescript_imported_names(content),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            extract_typescript_imported_names(content)
+        }
         "py" => extract_python_imported_names(content),
         _ => Vec::new(),
     }
@@ -1068,6 +1094,67 @@ end_of_record
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
+    }
+
+    /// A name says nothing across languages: `join` of `node:path` is no Rust
+    /// function. Such a link let `verify` plan Rust tests by the name of a script.
+    #[test]
+    fn a_test_is_linked_only_to_code_of_its_language() {
+        let repo = tempfile::tempdir().unwrap();
+        let storage = mapper_storage();
+        let conn = storage.get_connection();
+        for (path, text, function) in [
+            ("src/join.rs", "", "join"),
+            ("lib/join.mjs", "", "join"),
+            ("native/join.c", "", "join"),
+            (
+                "scripts/a.test.mjs",
+                "import { join } from \"node:path\";\n",
+                "test_paths",
+            ),
+            ("tests/b.rs", "use demo::join;\n", "test_paths"),
+            ("scripts/c.test.mjs", "", "test_join"),
+            ("tests/d.rs", "", "test_join"),
+        ] {
+            let file = repo.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+            let file_id = insert_file(conn, path);
+            conn.execute(
+                "UPDATE project_files SET content_hash = ?1 WHERE id = ?2",
+                rusqlite::params![blake3::hash(text.as_bytes()).to_hex().to_string(), file_id],
+            )
+            .unwrap();
+            insert_fn(conn, file_id, function, None);
+        }
+        TestMapper::new(&storage, repo.path().to_path_buf())
+            .extract()
+            .unwrap();
+        let rows: Vec<String> = conn
+            .prepare(
+                "SELECT t.file_path || ' ' || p.file_path || ' ' || m.mapping_kind \
+                 FROM test_mapping m \
+                 JOIN project_files t ON t.id = m.test_file_id \
+                 JOIN project_files p ON p.id = m.tested_file_id ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                "scripts/a.test.mjs lib/join.mjs IMPORT",
+                "scripts/a.test.mjs native/join.c IMPORT",
+                "scripts/c.test.mjs lib/join.mjs NAMING_CONVENTION",
+                "scripts/c.test.mjs native/join.c NAMING_CONVENTION",
+                "tests/b.rs native/join.c IMPORT",
+                "tests/b.rs src/join.rs IMPORT",
+                "tests/d.rs native/join.c NAMING_CONVENTION",
+                "tests/d.rs src/join.rs NAMING_CONVENTION",
+            ]
+        );
     }
 
     #[test]

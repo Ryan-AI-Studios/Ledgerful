@@ -18,25 +18,13 @@ pub fn detect_typescript_entrypoints(
         .unwrap_or(file_path)
         .to_string();
 
-    let entry_file_names = [
-        "main.ts",
-        "main.tsx",
-        "main.js",
-        "main.jsx",
-        "index.ts",
-        "index.tsx",
-        "index.js",
-        "index.jsx",
-        "server.ts",
-        "server.tsx",
-        "server.js",
-        "server.jsx",
-        "app.ts",
-        "app.tsx",
-        "app.js",
-        "app.jsx",
-    ];
-    let is_entry_file = entry_file_names.contains(&file_name.as_str());
+    let is_entry_file = file_name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        matches!(stem, "main" | "index" | "server" | "app")
+            && matches!(
+                extension,
+                "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
+            )
+    });
 
     // Parse route handlers and test blocks via tree-sitter
     let handler_routes = parse_typescript_handlers(Path::new(file_path), content);

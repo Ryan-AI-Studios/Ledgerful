@@ -37,8 +37,8 @@ const CONDUCTOR_PROCESS_BASENAMES: &[&str] = &[
 /// Source-code extensions that must never count as documentation-shaped
 /// (including `docs/foo.rs`).
 const SOURCE_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "c", "h", "cpp", "cc", "cxx", "hpp",
-    "hh", "hxx", "java", "kt", "kts", "cs", "rb", "php", "swift", "scala", "toml",
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "go", "c", "h", "cpp", "cc",
+    "cxx", "hpp", "hh", "hxx", "java", "kt", "kts", "cs", "rb", "php", "swift", "scala", "toml",
 ];
 
 /// One punchlist row for docs-mode lead (JSON `actionableLead`).

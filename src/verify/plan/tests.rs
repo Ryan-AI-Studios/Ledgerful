@@ -907,6 +907,9 @@ fn a_test_file_whose_module_is_unknown_is_selected_by_its_functions() {
         ("tests/integration/cli_scan.rs", vec!["cli_scan"]),
         ("src/plan/tests.rs", vec!["plan::tests::"]),
         ("src/plan.rs", vec!["first"]),
+        ("scripts/helper.test.mjs", vec![]),
+        ("tests/invoice.test.ts", vec![]),
+        ("tests/test_api.py", vec![]),
     ] {
         assert_eq!(
             super::scoped::mapping_row_names(path, Some("first".to_string())),

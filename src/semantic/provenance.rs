@@ -75,7 +75,7 @@ pub fn walk_repo_for_semantic_files(root: &Path) -> Vec<PathBuf> {
         ".opencode",
     ];
     const SEMANTIC_EXTS: &[&str] = &[
-        "rs", "ts", "tsx", "js", "jsx", "py", "go", //
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "go", //
         "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "h++",
     ];
 

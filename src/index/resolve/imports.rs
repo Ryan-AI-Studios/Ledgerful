@@ -18,8 +18,9 @@ pub type FileBindings = HashMap<i64, HashMap<String, BindingInfo>>;
 /// How many `use` declarations of other files are followed behind one import.
 const MAX_RE_EXPORTS: usize = 4;
 
-/// Extensions that a relative script import may leave out.
-const SCRIPT_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+/// Extensions that a relative script import may leave out, first come first served:
+/// a source before the file built from it.
+const SCRIPT_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
 /// Where each indexed file stands, for imports.
 #[derive(Debug, Clone, Default)]
@@ -183,30 +184,48 @@ impl ImportIndex {
         }
     }
 
-    /// The files that a relative script import of `module` can mean.
+    /// The indexed files that a relative script import of `module` can mean. The
+    /// first is the one meant when all of them exist.
     pub(crate) fn script_files(&self, file_id: i64, module: &str) -> Vec<i64> {
         // A bare specifier is a package, or an alias of a `tsconfig`.
-        if !(module.starts_with("./") || module.starts_with("../")) {
+        let relative =
+            matches!(module, "." | "..") || module.starts_with("./") || module.starts_with("../");
+        if !relative {
             return Vec::new();
         }
-        let Some(base) = self
-            .paths
-            .get(&file_id)
-            .and_then(|path| join(parent(path), module))
-        else {
+        let Some(caller) = self.paths.get(&file_id) else {
             return Vec::new();
         };
-        let mut paths = vec![base.clone()];
-        for extension in SCRIPT_EXTENSIONS {
-            paths.push(format!("{base}.{extension}"));
-            paths.push(in_folder(&base, &format!("index.{extension}")));
+        let Some(base) = join(parent(caller), module) else {
+            return Vec::new();
+        };
+        // TypeScript writes `x.ts` as `./x.js` and `x.mts` as `./x.mjs`.
+        let sources: &[&str] = match base.rsplit_once('.') {
+            Some((_, "js")) => &["ts", "tsx"],
+            Some((_, "jsx")) => &["tsx", "ts"],
+            Some((_, "mjs")) => &["mts"],
+            Some((_, "cjs")) => &["cts"],
+            _ => &[],
+        };
+        let stem = base.rsplit_once('.').map_or("", |(stem, _)| stem);
+        let mut paths: Vec<String> = sources
+            .iter()
+            .map(|extension| format!("{stem}.{extension}"))
+            .collect();
+        // It takes the source before the file built from it; Node reads what is
+        // written there.
+        let typescript = [".ts", ".tsx", ".mts", ".cts"]
+            .iter()
+            .any(|end| caller.ends_with(end));
+        let at = if typescript { paths.len() } else { 0 };
+        paths.insert(at, base.clone());
+        // `./x` is a file before it is a folder; `./` and `..` are folders.
+        if !matches!(module.rsplit('/').next(), Some("" | "." | "..")) {
+            paths.extend(SCRIPT_EXTENSIONS.map(|extension| format!("{base}.{extension}")));
         }
-        // TypeScript imports `x.ts` as `./x.js`.
-        if let Some((stem, "js" | "jsx" | "mjs" | "cjs")) = base.rsplit_once('.') {
-            for extension in ["ts", "tsx", "mts", "cts"] {
-                paths.push(format!("{stem}.{extension}"));
-            }
-        }
+        paths.extend(
+            SCRIPT_EXTENSIONS.map(|extension| in_folder(&base, &["index.", extension].concat())),
+        );
         paths
             .iter()
             .filter_map(|path| self.ids.get(path).copied())
@@ -800,7 +819,8 @@ fn resolve_script(
 ) -> Option<ResolveResult> {
     let (module, name) = source.split_once('#')?;
     let files = index.script_files(input.caller_file_id, module);
-    pick_in_files(input, index, original, name, &files, "index")
+    let file = files.get(..1)?;
+    pick_in_files(input, index, original, name, file, "index")
 }
 
 /// The function that the JSX tag `<name />` means. A tag names something that the
@@ -828,7 +848,9 @@ pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
     let index = imports.index;
     if module.starts_with('.') {
         let files = index.script_files(input.caller_file_id, module);
-        return pick_in_files(input, index, original, name, &files, "index")
+        return files
+            .get(..1)
+            .and_then(|file| pick_in_files(input, index, original, name, file, "index"))
             .unwrap_or_else(|| unresolved(original));
     }
     let Some(tail) = alias_tail(module) else {

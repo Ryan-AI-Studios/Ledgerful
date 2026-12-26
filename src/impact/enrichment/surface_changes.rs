@@ -148,7 +148,7 @@ fn compare(
 fn has_extractors(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("rs" | "ts" | "tsx" | "py" | "go")
+        Some("rs" | "ts" | "tsx" | "mts" | "cts" | "py" | "go")
     )
 }
 

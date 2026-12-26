@@ -39,7 +39,7 @@ const BUILD_ARTIFACT_PATTERNS: &[&str] = &[
 
 // D2 C/C++ extensions aligned with analysis/semantic index support.
 const SOURCE_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", //
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "go", "java", //
     "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "h++",
 ];
 pub(crate) const TEST_PATTERNS_FILE: &[&str] =

@@ -17,7 +17,9 @@ impl Language {
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext {
             "rs" => Some(Language::Rust),
-            "ts" | "tsx" | "js" | "jsx" => Some(Language::TypeScript),
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+                Some(Language::TypeScript)
+            }
             "py" => Some(Language::Python),
             "go" => Some(Language::Go),
             "java" => Some(Language::Java),

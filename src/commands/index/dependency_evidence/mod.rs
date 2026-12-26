@@ -35,7 +35,7 @@ const LANGUAGES: &[(Language, &str, &[&str])] = &[
     (
         Language::TypeScript,
         "typescript",
-        &["js", "jsx", "ts", "tsx"],
+        &["cjs", "cts", "js", "jsx", "mjs", "mts", "ts", "tsx"],
     ),
 ];
 

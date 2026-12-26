@@ -668,17 +668,27 @@ impl IncrementalSyncEngine {
 
         // Module paths from project_files
         let mut file_stmt = conn
-            .prepare("SELECT id, file_path FROM project_files")
+            .prepare(
+                "SELECT id, file_path, COALESCE(parse_status, '') = 'DELETED' FROM project_files",
+            )
             .into_diagnostic()?;
         let file_rows = file_stmt
             .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
             })
             .into_diagnostic()?;
         let mut module_path_by_file = HashMap::new();
         let mut file_paths = Vec::new();
+        let mut gone = HashSet::new();
         for row in file_rows {
-            let (fid, path) = row.into_diagnostic()?;
+            let (fid, path, deleted) = row.into_diagnostic()?;
+            if deleted {
+                gone.insert(fid);
+            }
             if let Some(mp) = derive_module_path(&path, None) {
                 module_path_by_file.insert(fid, mp);
             }
@@ -700,9 +710,13 @@ impl IncrementalSyncEngine {
             .collect();
 
         let bindings_by_file = load_all_file_bindings(conn)?;
+        // As in the call graph builder: no import means a file that is gone.
         let imports = ImportIndex::new(
             repo_path,
-            file_paths.iter().map(|(id, path)| (*id, path.as_str())),
+            file_paths
+                .iter()
+                .filter(|(id, _)| !gone.contains(id))
+                .map(|(id, path)| (*id, path.as_str())),
         );
 
         let rust_facts = RustFacts::new(
@@ -985,7 +999,7 @@ class B { B() { bOnly(); } void bOnly() {} }
     fn a_call_belongs_to_the_function_it_stands_in() {
         // File, content, and the caller of each callee.
         type Case = (&'static str, &'static str, Calls);
-        let cases: [Case; 10] = [
+        let cases: [Case; 14] = [
             (
                 "a.rs",
                 "struct A;\nstruct B;\n\
@@ -1030,6 +1044,10 @@ class B { B() { bOnly(); } void bOnly() {} }
             ("a.jsx", COMPONENTS, COMPONENT_CALLERS),
             ("b.js", COMPONENTS, COMPONENT_CALLERS),
             ("a.ts", SCRIPT, SCRIPT_CALLERS),
+            ("a.mjs", SCRIPT, SCRIPT_CALLERS),
+            ("b.cjs", COMPONENTS, COMPONENT_CALLERS),
+            ("a.mts", SCRIPT, SCRIPT_CALLERS),
+            ("a.cts", SCRIPT, SCRIPT_CALLERS),
             (
                 "a.go",
                 "package a\ntype A struct{}\ntype B struct{}\n\

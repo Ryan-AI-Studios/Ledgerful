@@ -1036,9 +1036,9 @@ impl<'a> ConfidenceScorer<'a> {
     ///
     /// Callee paths do not. Vendored callers do not, even when
     /// `include_vendor` is set: a language with no product caller edges
-    /// stays reachability-unknown (0410). Neither do native edges of JavaScript:
-    /// what `module.exports` gives out does not count as public, and `require`
-    /// is not followed (0785).
+    /// stays reachability-unknown (0410). Neither do native edges of JavaScript
+    /// and `.cts`: what `module.exports` gives out does not count as public, and
+    /// `require` is not followed (0785).
     fn compute_extensions_with_resolved_edges(&self) -> Result<HashSet<String>> {
         let conn = self.storage.get_connection();
         let mut stmt = conn
@@ -1050,7 +1050,9 @@ impl<'a> ConfidenceScorer<'a> {
                      SELECT e.caller_file_id FROM structural_edges e
                      JOIN project_files f ON f.id = e.caller_file_id
                      WHERE e.callee_symbol_id IS NOT NULL
-                       AND ((f.file_path NOT LIKE '%.js' AND f.file_path NOT LIKE '%.jsx')
+                       AND ((f.file_path NOT LIKE '%.js' AND f.file_path NOT LIKE '%.jsx'
+                             AND f.file_path NOT LIKE '%.mjs' AND f.file_path NOT LIKE '%.cjs'
+                             AND f.file_path NOT LIKE '%.cts')
                             OR e.evidence LIKE 'scip:%')
                    )",
             )

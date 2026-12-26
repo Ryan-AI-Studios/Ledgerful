@@ -2356,7 +2356,7 @@ dependencies with the previous version of the file.
 
 A route or data model of a changed file is a reason only when the change touches
 it. The extractors of the index run on the previous and the current text of the
-file (Rust, TypeScript `.ts` and `.tsx`, Python and Go).
+file (Rust, TypeScript `.ts`, `.tsx`, `.mts` and `.cts`, Python and Go).
 
 - `Public API route change: {method} {path}` means the route is new or
   different, or a function that its registration names is not proven unchanged:

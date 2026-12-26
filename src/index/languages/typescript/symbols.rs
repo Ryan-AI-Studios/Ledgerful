@@ -11,8 +11,8 @@ use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 ///
 /// `path` is optional. When present:
 /// - file stem drives default-export arrow QN (`{stem}.default`)
-/// - `.tsx`, `.jsx` and `.js` select `LANGUAGE_TSX` (JSX-aware grammar); `.ts`
-///   uses `LANGUAGE_TYPESCRIPT`
+/// - `.ts`, `.mts` and `.cts` select `LANGUAGE_TYPESCRIPT`, the other script
+///   files `LANGUAGE_TSX` (JSX-aware grammar)
 pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<Symbol>>> {
     let mut parser = Parser::new();
     let language: tree_sitter::Language = select_ts_language(path);
@@ -201,12 +201,13 @@ pub(crate) fn select_ts_query(
     query_cache::get(if is_tsx(Some(path)) { tsx } else { typescript })
 }
 
-/// Whether the file needs the JSX-aware grammar: all but `.ts`, where `<T>x` is
-/// a type assertion. A `.js` file can hold JSX too (0785).
+/// Whether the file needs the JSX-aware grammar: all but
+/// `.ts`, `.mts` and `.cts`, where `<T>x` is a type assertion. A `.js` file can
+/// hold JSX too (0785).
 fn is_tsx(path: Option<&Path>) -> bool {
     matches!(
         path.and_then(|p| p.extension()).and_then(|e| e.to_str()),
-        Some("tsx" | "jsx" | "js")
+        Some("tsx" | "jsx" | "js" | "mjs" | "cjs")
     )
 }
 

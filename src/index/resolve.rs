@@ -9,6 +9,7 @@
 
 use crate::index::bindings::BindingInfo;
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
+use crate::index::languages::typescript::has_minified_name;
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
 use crate::index::std_methods::is_std_method;
 use std::collections::{HashMap, HashSet};
@@ -112,7 +113,7 @@ pub struct FileFact {
     /// In a `tests`, `benches` or `examples` folder of a crate or of the
     /// repository.
     pub test_program: bool,
-    /// A `.min.js` file: its names are generated, so a call never matches one.
+    /// A `.min.js`, `.min.mjs` or `.min.cjs` file: its names are generated, so a call never matches one.
     pub minified: bool,
 }
 
@@ -141,7 +142,7 @@ pub fn file_facts<'a>(files: impl IntoIterator<Item = (i64, &'a str)>) -> FileFa
             let fact = FileFact {
                 family: file_family(path),
                 test_program: in_test_folder(path, &crate_roots),
-                minified: path.to_ascii_lowercase().ends_with(".min.js"),
+                minified: has_minified_name(path),
             };
             (*id, fact)
         })

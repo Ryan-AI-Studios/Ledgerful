@@ -24,14 +24,24 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     Ok(edges)
 }
 
+/// Whether the name says that a tool shortened the names in the script.
+pub(crate) fn has_minified_name(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".min.js", ".min.mjs", ".min.cjs"]
+        .iter()
+        .any(|end| path.ends_with(end))
+}
+
 /// Whether a script was written by a tool that shortens names, so that a call
-/// says nothing: `.min.js`, or a `.js` file of more than 10,000 bytes with more
-/// than 110 bytes to a line.
+/// says nothing: `.min.js`, or a `.js`, `.mjs` or `.cjs` file of more than 10,000
+/// bytes with more than 110 bytes to a line.
 fn is_minified(path: &Path, content: &str) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let name = name.to_ascii_lowercase();
-    name.ends_with(".min.js")
-        || (name.ends_with(".js")
+    has_minified_name(&name)
+        || ([".js", ".mjs", ".cjs"]
+            .iter()
+            .any(|end| name.ends_with(end))
             && content.len() > 10_000
             && content.len() / content.lines().count().max(1) > 110)
 }

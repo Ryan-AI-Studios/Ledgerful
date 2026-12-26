@@ -167,21 +167,11 @@ pub struct HotspotCalculation {
 /// Directory components excluded in addition to topology `TEST_PATTERNS`.
 const HOTSPOT_EXTRA_DIR_COMPONENTS: &[&str] = &["examples", "benches"];
 
-/// Filename suffixes excluded in addition to topology `TEST_PATTERNS_FILE`.
-const HOTSPOT_WEB_TEST_SUFFIXES: &[&str] = &[
-    ".test.ts",
-    ".test.tsx",
-    ".spec.ts",
-    ".spec.tsx",
-    ".test.jsx",
-    ".spec.jsx",
-];
-
 /// Whether `path` is a test, example, or bench path for CLI hotspot exclusion.
 ///
 /// Reuses topology `TEST_PATTERNS` (directory components) and `TEST_PATTERNS_FILE`
 /// (filename substrings). Hotspots-only delta: `examples` / `benches` directory
-/// components, plus `*.test.ts(x)` / `*.spec.ts(x)` / `*.test.jsx` / `*.spec.jsx`.
+/// components, plus `*.test.*` / `*.spec.*` of scripts.
 /// Case-insensitive and slash-normalized. Does not inspect `#[cfg(test)]`.
 pub(crate) fn is_excluded_hotspot_path(path: &str) -> bool {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
@@ -205,11 +195,9 @@ pub(crate) fn is_excluded_hotspot_path(path: &str) -> bool {
         return true;
     }
 
-    parts.last().is_some_and(|filename| {
-        HOTSPOT_WEB_TEST_SUFFIXES
-            .iter()
-            .any(|suffix| filename.ends_with(suffix))
-    })
+    parts
+        .last()
+        .is_some_and(|filename| crate::index::test_mapping::is_script_test_name(filename))
 }
 
 /// Whether `path` is markdown for CLI hotspot docs exclusion / `--include docs`.
