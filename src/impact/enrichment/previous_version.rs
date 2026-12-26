@@ -1591,7 +1591,7 @@ mod tests {
                 &[("f", "modified"), ("f", "removed")],
             ),
             // The test is new, and the function is gone.
-            ([F, ""], ["", TEST], &[("f", "modified"), ("f", "removed")]),
+            ([F, ""], ["", TEST], &[("f", "added"), ("f", "removed")]),
             // Moved into the tests: nobody else could use a private one.
             ([PRIVATE, ""], ["", HELPER], &[("f", "modified")]),
             (
