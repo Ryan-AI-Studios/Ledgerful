@@ -2262,7 +2262,8 @@ mod tests {
         );
     }
 
-    /// 0410: a product `.js` caller still licenses JavaScript reachability.
+    /// 0410: a product `.js` caller licenses JavaScript reachability, since 0785
+    /// only with an edge from SCIP.
     #[test]
     fn reachability_known_when_product_js_caller_exists() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
@@ -2295,7 +2296,7 @@ mod tests {
         .unwrap();
         let caller_id = conn.last_insert_rowid();
         conn.execute(
-            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, call_kind, resolution_status) VALUES (?1, ?2, ?3, ?4, 'DIRECT', 'RESOLVED')",
+            "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, call_kind, resolution_status, evidence) VALUES (?1, ?2, ?3, ?4, 'DIRECT', 'RESOLVED', 'call_expr:helper()')",
             [caller_id, caller_file_id, helper_id, helper_file_id],
         )
         .unwrap();
@@ -2312,14 +2313,22 @@ mod tests {
         .unwrap();
 
         let config = default_config();
-        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
         let lonely = make_symbol("lonely", Some("lonely"), None);
-        assert_eq!(
-            scorer
-                .reachability_score(&lonely, Path::new("src/other.js"))
-                .unwrap(),
-            Some(1.0)
-        );
+        for (evidence, expected) in [("call_expr:helper()", None), ("scip:helper", Some(1.0))] {
+            conn.execute(
+                "UPDATE structural_edges SET evidence = ?1 WHERE caller_file_id = ?2",
+                rusqlite::params![evidence, caller_file_id],
+            )
+            .unwrap();
+            let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
+            assert_eq!(
+                scorer
+                    .reachability_score(&lonely, Path::new("src/other.js"))
+                    .unwrap(),
+                expected,
+                "{evidence}"
+            );
+        }
     }
 
     /// 0410: a deleted caller file does not license its extension.

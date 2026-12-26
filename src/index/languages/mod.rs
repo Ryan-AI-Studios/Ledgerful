@@ -226,7 +226,7 @@ fn is_leading_part(parent: &str, child: &str) -> bool {
 pub fn extract_calls(path: &Path, content: &str, symbols: &[Symbol]) -> Result<Vec<CallEdge>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_calls(path, content, symbols),
-        Some("ts") | Some("tsx") => typescript::extract_calls(path, content, symbols),
+        Some("ts" | "tsx" | "js" | "jsx") => typescript::extract_calls(path, content, symbols),
         Some("py") => python::extract_calls(path, content, symbols),
         Some("go") => go::extract_calls(path, content, symbols),
         Some("java") => java::extract_calls(path, content, symbols),

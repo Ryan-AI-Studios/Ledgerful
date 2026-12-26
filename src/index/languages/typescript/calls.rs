@@ -7,9 +7,11 @@ use tree_sitter::Parser;
 use super::common::extract_ts_member_qualified;
 
 pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<Vec<CallEdge>> {
+    if is_minified(path, content) {
+        return Ok(Vec::new());
+    }
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    parser.set_language(&language.into()).into_diagnostic()?;
+    parser.set_language(&language_of(path)).into_diagnostic()?;
 
     let tree = parser
         .parse(content, None)
@@ -18,6 +20,26 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let mut edges = Vec::new();
     collect_ts_call_edges(tree.root_node(), content, &mut edges, path);
     Ok(edges)
+}
+
+/// The grammar that reads JSX, except for `.ts`, where `<T>x` is a type
+/// assertion. A `.js` file can hold JSX too.
+fn language_of(path: &Path) -> tree_sitter::Language {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("tsx" | "jsx" | "js") => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        _ => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+    }
+}
+
+/// Whether a script was written by a tool that shortens names, so that a call
+/// says nothing: `.min.js`, or a `.js` file of more than 10,000 bytes with more
+/// than 110 bytes to a line.
+fn is_minified(path: &Path, content: &str) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.ends_with(".min.js")
+        || (name.ends_with(".js")
+            && content.len() > 10_000
+            && content.len() / content.lines().count().max(1) > 110)
 }
 
 fn collect_ts_call_edges(
@@ -133,6 +155,48 @@ fn collect_ts_call_edges(
                     at: Some(node.start_byte()),
                 });
             }
+        }
+    } else if matches!(kind, "jsx_opening_element" | "jsx_self_closing_element")
+        && let Some(name_node) = node.child_by_field_name("name")
+    {
+        // `<Row />` calls the component `Row`; `<div>` is an HTML element.
+        let component = match name_node.kind() {
+            "identifier" => name_node
+                .utf8_text(content.as_bytes())
+                .ok()
+                .filter(|name| !name.starts_with(|c: char| c.is_ascii_lowercase()))
+                .map(|name| {
+                    let kind = if bound_by_value(node, name, content) {
+                        CallKind::Dynamic
+                    } else {
+                        CallKind::Direct
+                    };
+                    (name.to_string(), kind)
+                }),
+            "member_expression" => Some((
+                extract_ts_member_qualified(name_node, content),
+                CallKind::MethodCall,
+            )),
+            _ => None,
+        };
+        if let Some((name, call_kind)) = component.filter(|(name, _)| !name.is_empty()) {
+            edges.push(CallEdge {
+                caller_name: find_ts_enclosing_function(node, content),
+                caller_file: path.to_path_buf(),
+                evidence: format!("jsx:{name}"),
+                callee_name: name,
+                callee_file: None,
+                resolution_status: if call_kind == CallKind::Dynamic {
+                    ResolutionStatus::Unresolved
+                } else {
+                    ResolutionStatus::Resolved
+                },
+                confidence: call_kind.default_confidence(),
+                call_kind,
+                self_type: None,
+                args: None,
+                at: Some(node.start_byte()),
+            });
         }
     }
 
@@ -494,5 +558,49 @@ mod tests {
             .filter(|e| e.callee_name == "cb" || e.callee_name.contains("cb"))
             .collect();
         assert!(!cb_edges.is_empty(), "should find a call edge for cb()");
+    }
+
+    #[test]
+    fn a_component_in_jsx_is_a_call() {
+        let content =
+            "function Page({ Slot }) { return <><Row /><Slot /><ui.Box><div /></ui.Box></>; }";
+        for file in ["a.tsx", "a.jsx", "a.js"] {
+            let calls: Vec<(String, CallKind)> = extract_calls(Path::new(file), content, &[])
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.callee_name, e.call_kind))
+                .collect();
+            assert_eq!(
+                calls,
+                [
+                    ("Row".to_string(), CallKind::Direct),
+                    ("Slot".to_string(), CallKind::Dynamic),
+                    ("ui.Box".to_string(), CallKind::MethodCall),
+                ],
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_assertion_is_read_in_ts() {
+        let content = "function run() { const x = <Foo>load(); after(); }";
+        let calls = extract_calls(Path::new("a.ts"), content, &[]).unwrap();
+        let names: Vec<&str> = calls.iter().map(|e| e.callee_name.as_str()).collect();
+        assert_eq!(names, ["load", "after"]);
+    }
+
+    #[test]
+    fn calls_of_minified_scripts_are_not_read() {
+        let line = "function a(){b();c()}";
+        let count =
+            |file: &str, content: &str| extract_calls(Path::new(file), content, &[]).unwrap().len();
+        assert_eq!(count("lib.min.js", line), 0);
+        assert_eq!(count("lib.js", line), 2);
+        let long = line.repeat(1_000);
+        assert_eq!(count("bundle.js", &long), 0);
+        assert_eq!(count("bundle.ts", &long), 2_000);
+        let lines = format!("{line}\n").repeat(1_000);
+        assert_eq!(count("bundle.js", &lines), 2_000);
     }
 }

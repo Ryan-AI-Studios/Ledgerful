@@ -246,8 +246,9 @@ fn innermost<'r>(
 /// enclosing function is called `caller_name`.
 ///
 /// Dotted names match `qualified_name`, undotted ones `symbol_name`, both on a
-/// callable kind: a C++ class has the name of its constructors. Only without a
-/// function of that name, an undotted one takes the last symbol of the name.
+/// callable kind: a C++ class has the name of its constructors. When the file has
+/// no function of an undotted name (a closure, a handler inside a component), the
+/// innermost function around the call is taken, else the last symbol of the name.
 /// Several functions of a file can have it (`new` of two types), so the
 /// position decides:
 /// 1. the innermost function of the name around the call;
@@ -276,11 +277,21 @@ pub(crate) fn lookup_caller_id<'w>(
         .filter(|row| is_callable_kind(&row.symbol_kind))
         .filter(is_named)
         .collect();
+    let at = at.and_then(|at| i64::try_from(at).ok());
+    let around = |at| {
+        innermost(
+            rows.iter().filter(|row| is_callable_kind(&row.symbol_kind)),
+            at,
+        )
+    };
     if named.is_empty() && !dotted {
-        return rows.iter().rfind(is_named).map(|row| row.id);
+        return at
+            .and_then(around)
+            .or_else(|| rows.iter().rfind(is_named))
+            .map(|row| row.id);
     }
     let last = named.last()?.id;
-    let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
+    let Some(at) = at else {
         return Some(last);
     };
     if let Some(row) = innermost(named.iter().copied(), at) {
@@ -289,8 +300,7 @@ pub(crate) fn lookup_caller_id<'w>(
     if dotted {
         return Some(last);
     }
-    let functions = rows.iter().filter(|row| is_callable_kind(&row.symbol_kind));
-    if let Some(row) = innermost(functions, at) {
+    if let Some(row) = around(at) {
         return Some(row.id);
     }
     if named.len() == 1 {

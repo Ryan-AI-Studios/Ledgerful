@@ -990,7 +990,7 @@ class B { B() { bOnly(); } void bOnly() {} }
     fn a_call_belongs_to_the_function_it_stands_in() {
         // File, content, and the caller of each callee.
         type Case = (&'static str, &'static str, Calls);
-        let cases: [Case; 6] = [
+        let cases: [Case; 9] = [
             (
                 "a.rs",
                 "struct A;\nstruct B;\n\
@@ -1000,7 +1000,8 @@ class B { B() { bOnly(); } void bOnly() {} }
                  fn run() { free_run() }\nfn inner() { free_inner() }\n\
                  impl From<u8> for A { fn from(_: u8) -> A { from_u8() } }\n\
                  impl From<u16> for A { fn from(_: u16) -> A { from_u16() } }\n\
-                 impl From<u8> for B { fn from(_: u8) -> B { from_b() } }\n",
+                 impl From<u8> for B { fn from(_: u8) -> B { from_b() } }\n\
+                 fn outer() { fn only() { only_here() } only(); }\n",
                 &[
                     ("a_run", "A.run Function"),
                     ("a_inner", "A.run Function"),
@@ -1011,31 +1012,39 @@ class B { B() { bOnly(); } void bOnly() {} }
                     ("from_u8", "A.from Function"),
                     ("from_u16", "A.from Function"),
                     ("from_b", "B.from Function"),
+                    ("only_here", "outer Function"),
+                    ("only", "outer Function"),
                 ],
             ),
             (
                 "a.py",
                 "class A:\n    def run(self):\n        a_run()\n        def inner():\n            a_inner()\n\
                  class B:\n    def run(self):\n        b_run()\n\
-                 def run():\n    free_run()\ndef inner():\n    free_inner()\n",
+                 def run():\n    free_run()\ndef inner():\n    free_inner()\n\
+                 def wrap():\n    def only():\n        only_here()\n    return only\n",
                 &[
                     ("a_run", "A.run Method"),
                     ("a_inner", "A.run Method"),
                     ("b_run", "B.run Method"),
                     ("free_run", "run Function"),
                     ("free_inner", "inner Function"),
+                    ("only_here", "wrap Function"),
                 ],
             ),
+            ("a.js", SCRIPT, SCRIPT_CALLERS),
+            ("a.tsx", COMPONENTS, COMPONENT_CALLERS),
+            ("a.jsx", COMPONENTS, COMPONENT_CALLERS),
             ("a.ts", SCRIPT, SCRIPT_CALLERS),
             (
                 "a.go",
                 "package a\ntype A struct{}\ntype B struct{}\n\
                  func (a A) Run() { a_run() }\nfunc (b *B) Run() { b_run() }\n\
-                 func Run() { free_run() }\n",
+                 func Run() { free_run(); go func() { literal() }() }\n",
                 &[
                     ("a_run", "A.Run Method"),
                     ("b_run", "B.Run Method"),
                     ("free_run", "Run Function"),
+                    ("literal", "Run Function"),
                 ],
             ),
             (
@@ -1045,7 +1054,8 @@ class B { B() { bOnly(); } void bOnly() {} }
                  void B::run() { b_run(); }\nvoid run() { free_run(); }\n\
                  namespace n { void run() { n_run(); } }\n\
                  class C { public: C() { c_first(); } C(int x) { c_second(); } };\n\
-                 struct S { S() { s_first(); } S(const S&); };\n",
+                 struct S { S() { s_first(); } S(const S&); };\n\
+                 void lam() { auto f = [] { in_lambda(); }; }\n",
                 &[
                     ("a_run", "A.run Method"),
                     ("a_ctor", "A.A Method"),
@@ -1056,6 +1066,7 @@ class B { B() { bOnly(); } void bOnly() {} }
                     ("c_first", "C.C Method"),
                     ("c_second", "C.C Method"),
                     ("s_first", "S.S Method"),
+                    ("in_lambda", "lam Function"),
                 ],
             ),
             (
@@ -1113,6 +1124,26 @@ class B { B() { bOnly(); } void bOnly() {} }
         ("free_run", "run Function"),
         ("free_arrow", "f Function"),
         ("o_run", "run Method"),
+    ];
+
+    const COMPONENTS: &str = "export function Page({ items, Slot }) {\n  prepare();\n  \
+         const onPress = () => { pressed(); };\n  return (\n    <View onPress={onPress}>\n      \
+         {items.map((item) => <Row key={item.id} label={format(item)} />)}\n      \
+         <Slot />\n      <Text>it's fine</Text>\n      <div />\n    </View>\n  );\n}\n\
+         export const Side = () => <Menu.Item onClick={() => clicked()} />;\n\
+         function after() { last(); }\n";
+    const COMPONENT_CALLERS: Calls = &[
+        ("prepare", "Page Function"),
+        ("pressed", "Page Function"),
+        ("View", "Page Function"),
+        ("items.map", "Page Function"),
+        ("Row", "Page Function"),
+        ("format", "Page Function"),
+        ("Slot", "Page Function"),
+        ("Text", "Page Function"),
+        ("Menu.Item", "Side Function"),
+        ("clicked", "Side Function"),
+        ("last", "after Function"),
     ];
 
     /// The caller of each callee that has no row, with its kind.
