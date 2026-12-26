@@ -272,16 +272,11 @@ pub fn execute_dead_code_with_prompt(
     spinner.finish();
 
     let spinner = crate::ui::spinner::Spinner::new("Scanning repository for dead code...");
-    let all_findings = scorer.scan_repo(limit.max(1))?;
+    let all_findings = scorer.scan_repo(if prune { prune_cap(limit) } else { limit })?;
     spinner.finish();
 
-    // The `--limit` flag caps the number of findings *displayed*. When
-    // `--prune` is active, silently truncating the candidate list would hide
-    // qualifying symbols from the prune loop (M2 from Claude cross-review), so
-    // we only truncate the display copy and let the prune loop see every
-    // qualifying finding the scorer returned. The scorer itself returns at
-    // most `limit` findings; when pruning we ask for a larger ceiling so the loop is not artificially capped by the display
-    // limit.
+    // `--limit` caps the findings *displayed*. Pruning offers more of them, so
+    // only the display copy is cut at the limit.
     let mut display_findings = all_findings.clone();
     display_findings.sort_by(|a, b| {
         b.confidence
@@ -304,23 +299,7 @@ pub fn execute_dead_code_with_prompt(
     // `open_read_only` returns a read-only StorageManager. Pruning writes a
     // ledger transaction, so re-open storage in read/write mode when needed.
     if prune {
-        // When pruning, re-scan with a larger ceiling so the display `--limit`
-        // does not artificially cap the prune candidate set. The scorer
-        // returns at most `limit` findings, so we only pay for a second
-        // scan when the first one actually hit the cap
-        // (`all_findings.len() >= limit`); otherwise the first scan already
-        // returned every qualifying symbol and we reuse it (perf note from
-        // Claude phase_2 review).
-        let original_scan_was_capped = all_findings.len() >= limit;
-        let prune_findings = if original_scan_was_capped {
-            let prune_limit = limit.saturating_mul(10).max(limit).min(10_000);
-            // The same scorer: its evidence is loaded already.
-            scorer.scan_repo(prune_limit)?
-        } else {
-            all_findings
-        };
-
-        let targets = build_prune_targets(&prune_findings, threshold, &layout.root)?;
+        let targets = build_prune_targets(&all_findings, threshold, &layout.root)?;
         if targets.is_empty() {
             println!(
                 "\n{} No high-confidence dead code to prune.",
@@ -345,6 +324,14 @@ pub fn execute_dead_code_with_prompt(
     );
 
     Ok(())
+}
+
+/// How many findings `--prune` looks at for a display limit: ten times as many,
+/// up to 10,000, and never fewer than the limit. A limit of 0 shows nothing and
+/// still prunes.
+fn prune_cap(limit: usize) -> usize {
+    let limit = limit.max(1);
+    limit.saturating_mul(10).min(10_000).max(limit)
 }
 
 /// `None` when the graph and the links to tests are complete.
@@ -1577,6 +1564,13 @@ mod tests {
         assert_eq!(v["callGraphState"], "complete");
         assert!(v["findings"].as_array().expect("array").is_empty());
         assert!(v["heuristicNote"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    /// 0794: `--limit 0 --prune` still finds something to prune.
+    #[test]
+    fn prune_looks_at_more_than_it_shows() {
+        let caps = [0, 1, 50, 5_000, 20_000, usize::MAX].map(prune_cap);
+        assert_eq!(caps, [10, 10, 500, 10_000, 20_000, usize::MAX]);
     }
 
     #[test]
