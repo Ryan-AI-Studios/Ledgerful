@@ -34,50 +34,62 @@ pub(crate) fn has_minified_name(path: &str) -> bool {
 
 /// Whether a script was written by a tool that shortens names, so that its calls,
 /// routes and patterns say nothing: `.min.js`, or a `.js`, `.mjs` or `.cjs` file of
-/// more than 10,000 bytes with more than 110 bytes of code to a line. What stands
-/// in strings does not count: an image in a string shortens no name (0792).
+/// more than 10,000 bytes with more than 110 bytes to a line. What stands in
+/// strings does not count: an image in a string shortens no name (0792).
 pub(crate) fn is_minified(path: &Path, content: &str) -> bool {
+    /// Parsing a larger script only to find its strings takes too long.
+    const MAX_PARSED: usize = 1_000_000;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let name = name.to_ascii_lowercase();
-    has_minified_name(&name)
-        || ([".js", ".mjs", ".cjs"]
-            .iter()
-            .any(|end| name.ends_with(end))
-            && content.len() > 10_000
-            && bytes_outside_strings(content) / content.lines().count().max(1) > 110)
-}
-
-/// The bytes of a script without line ends and without what stands in strings.
-fn bytes_outside_strings(content: &str) -> usize {
-    let bytes = content.as_bytes();
-    let (mut count, mut at) = (0, 0);
-    while let Some(&byte) = bytes.get(at) {
-        at += 1;
-        match byte {
-            b'\r' | b'\n' => {}
-            b'"' | b'\'' | b'`' => {
-                count += 2;
-                at = string_end(bytes, at, byte).unwrap_or(at);
-            }
-            _ => count += 1,
-        }
+    if has_minified_name(&name) {
+        return true;
     }
-    count
+    let is_script = [".js", ".mjs", ".cjs"]
+        .iter()
+        .any(|end| name.ends_with(end));
+    if !is_script || content.len() <= 10_000 {
+        return false;
+    }
+    let lines = content.lines().count().max(1);
+    let has_long_lines = |bytes: usize| bytes / lines > 110;
+    let bytes = content.len() - content.matches('\r').count();
+    if !has_long_lines(bytes) || content.len() > MAX_PARSED {
+        return has_long_lines(bytes);
+    }
+    has_long_lines(bytes.saturating_sub(bytes_in_strings(path, content)))
 }
 
-/// The place after the string that starts before `at`. Only one in backticks
-/// goes over lines; without an end it is none.
-fn string_end(bytes: &[u8], mut at: usize, quote: u8) -> Option<usize> {
-    while let Some(&byte) = bytes.get(at) {
-        match byte {
-            b'\\' => at += 1,
-            b'\n' if quote != b'`' => return Some(at),
-            _ if byte == quote => return Some(at + 1),
+/// The bytes of a script that stand in strings, without the code of `${..}`.
+fn bytes_in_strings(path: &Path, content: &str) -> usize {
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&super::select_ts_language(Some(path)))
+        .is_err()
+    {
+        return 0;
+    }
+    let Some(tree) = parser.parse(content, None) else {
+        return 0;
+    };
+    // Without recursion: a shortened script can nest deeper than the stack.
+    let (mut inside, mut outside) = (0, 0);
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        match node.kind() {
+            "string" | "template_string" => inside += node.byte_range().len(),
+            "template_substitution" => outside += node.byte_range().len(),
             _ => {}
         }
-        at += 1;
+        if node.kind() != "string" && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return inside.saturating_sub(outside);
+            }
+        }
     }
-    (quote != b'`').then_some(bytes.len())
 }
 
 fn collect_ts_call_edges(
@@ -649,12 +661,26 @@ mod tests {
             format!("\"{data}\""),
             format!("'{data}\\'{data}'"),
             format!("`{data}\n\"{data}`"),
+            format!("`{data}${{y + `{data}`}}`"),
         ] {
             assert_eq!(count("a.js", &format!("{line}\nx = {string};\n")), 2);
             assert_eq!(count("a.js", &format!("x = {string};{long}")), 0);
         }
-        // A quote in a comment ends with its line, a lone backtick is no string.
-        assert_eq!(count("a.js", &format!("// don't\n{long}")), 0);
-        assert_eq!(count("a.js", &format!("// `\n{long}")), 0);
+        // Not strings: quotes in a comment or a pattern, and the code of `${..}`.
+        for before in [
+            "// don't\n",
+            "// `\n",
+            "/* it's */",
+            "x = y.replace(/'/g, z);",
+            "x = y.replace(/[`\"]/g, z);",
+        ] {
+            assert_eq!(count("a.js", &format!("{before}{long}")), 0, "{before}");
+        }
+        let code = "b() + ".repeat(5_000);
+        assert_eq!(count("a.js", &format!("x = `a${{{code}1}}`;")), 0);
+        // Line ends of Windows are no code.
+        let near = format!("{}1\n", "b();".repeat(27)).repeat(100);
+        assert!(!is_minified(Path::new("a.js"), &near));
+        assert!(!is_minified(Path::new("a.js"), &near.replace('\n', "\r\n")));
     }
 }
