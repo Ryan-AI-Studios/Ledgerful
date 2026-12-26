@@ -171,6 +171,10 @@ impl<'a> TestMapper<'a> {
         drop(sym_stmt);
 
         for (id, name, file_id, qualified_name) in &symbol_rows {
+            // `one::help` cannot be imported, nor is it what a test is named after.
+            if qualified_name.contains("::") {
+                continue;
+            }
             symbol_lookup.entry(name.clone()).or_default().push((
                 *id,
                 *file_id,

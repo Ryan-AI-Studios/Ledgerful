@@ -1675,6 +1675,35 @@ mod tests {
         }
     }
 
+    /// 0796: a helper gets its owner's name when a namesake comes, and loses it
+    /// when that goes. It stays the same function.
+    #[test]
+    fn a_helper_that_is_renamed_by_a_namesake_is_not_removed() {
+        const ONE: &str = "fn one() {\n    fn help() { a(1); }\n    help();\n}\n";
+        const TWO: &str = "fn two() {\n    fn help() { b(2); }\n    help();\n}\n";
+        const OUTSIDE: &str = "fn help() { c(3); }\n";
+        type Parts = [&'static str; 2];
+        type Case = (Parts, Parts, &'static [(&'static str, &'static str)]);
+        // A second item of a known name is told as modified.
+        let cases: [Case; 5] = [
+            (
+                [ONE, ""],
+                [ONE, TWO],
+                &[("help", "modified"), ("two", "added")],
+            ),
+            ([ONE, TWO], [ONE, ""], &[]),
+            ([ONE, ""], [OUTSIDE, ONE], &[("help", "modified")]),
+            ([OUTSIDE, ONE], [ONE, ""], &[]),
+            ([ONE, TWO], [TWO, ONE], &[]),
+        ];
+        for (before, after, expected) in cases {
+            let expected: Told = expected.iter().map(|(n, w)| (n.to_string(), *w)).collect();
+            let (before, after) = (before.concat(), after.concat());
+            let told = told_changes(&before, &after).0;
+            assert_eq!(told, expected, "{before}\n->\n{after}");
+        }
+    }
+
     /// From one re-export to any other, or to none, exactly the names are told
     /// that came, went or changed.
     #[test]

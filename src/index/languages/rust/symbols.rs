@@ -280,6 +280,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         }
     }
 
+    crate::index::nesting::name_namesakes(&mut symbols);
     test_twins::separate(&mut symbols, &places);
     call_facts::merge(&mut symbols);
     Ok(Some(symbols))

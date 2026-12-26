@@ -93,6 +93,8 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         });
     }
 
+    crate::index::nesting::name_namesakes(&mut symbols);
+
     // Deterministic order
     symbols.sort_by(|a, b| {
         a.name

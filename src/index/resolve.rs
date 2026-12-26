@@ -19,10 +19,10 @@ mod imports;
 pub use imports::{FileBindings, ImportIndex, Imports};
 pub(crate) use imports::{PathTarget, resolve_loaded, resolve_tag};
 mod reach;
+pub use reach::{Around, Reach, RustFacts};
 pub(crate) use reach::{
     META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
 };
-pub use reach::{Reach, RustFacts};
 
 /// Callable kinds accepted as call targets (locked kind-filter decision).
 pub const CALLABLE_KINDS: &[&str] = &["Function", "Method"];
@@ -302,7 +302,7 @@ impl ResolveInput<'_> {
                 is_callable_kind(&c.symbol_kind)
                     && self.other_language(c).is_none()
                     && !self.minified(c.file_id)
-                    // `tests::render`, see `resolve_own_module`.
+                    // `tests::render` and `one::help`, see `resolve_own_module`.
                     && !c.qualified_name.contains("::")
                     && self
                         .reach
@@ -455,12 +455,11 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
     Some(pick_by_name(input.caller_file_id, name, matches))
 }
 
-/// A function of the inline test module around the call that shares its name with
-/// a function outside the tests, and so has the name of the module before its own
-/// (0783). Of several modules around the call, the innermost.
-fn resolve_own_module(input: &ResolveInput<'_>, name: &str) -> Option<ResolveResult> {
-    let around = input.reach?.modules;
-    if around.is_empty() {
+/// A function with the name of what is around it before its own: of an inline
+/// test module (0783), or one inside a function that has a namesake (0796). Of
+/// several around the call, the nearest.
+fn resolve_own_module(input: &ResolveInput<'_>, name: &str, scope: &str) -> Option<ResolveResult> {
+    if scope.is_empty() {
         return None;
     }
     input
@@ -469,13 +468,26 @@ fn resolve_own_module(input: &ResolveInput<'_>, name: &str) -> Option<ResolveRes
         .iter()
         .filter(|c| c.file_id == input.caller_file_id && is_callable_kind(&c.symbol_kind))
         .filter_map(|c| Some((c, c.qualified_name.rsplit_once("::")?.0)))
-        .filter(|(_, module)| {
-            around
-                .strip_prefix(module)
+        .filter(|(_, owner)| {
+            scope
+                .strip_prefix(owner)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
         })
-        .max_by_key(|(_, module)| module.len())
+        .max_by_key(|(_, owner)| owner.len())
         .map(|(c, _)| resolved(c))
+}
+
+/// Whether the calling file has functions of the name only inside others, and
+/// nothing imports one: the call is then none of them, nor one of another file.
+fn only_nested_here(input: &ResolveInput<'_>, name: &str, candidates: &[ResolveCandidate]) -> bool {
+    let mut here = candidates
+        .iter()
+        .filter(|c| c.file_id == input.caller_file_id && is_callable_kind(&c.symbol_kind))
+        .peekable();
+    !input.caller_bindings.contains_key(name)
+        && !input.caller_bindings.contains_key("*")
+        && here.peek().is_some()
+        && here.all(|c| c.qualified_name.contains("::"))
 }
 
 /// Every call that is not a Rust method call.
@@ -486,7 +498,17 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     // `self::f()`; a method call on `self` is no path and was answered before.
     let own = normalized.strip_prefix("self.").unwrap_or(&normalized);
     if !own.contains('.')
-        && let Some(result) = resolve_own_module(input, own)
+        && let Some(around) = input.reach.map(|reach| reach.around)
+        // `self::f` is an item of the module, never one inside a function.
+        && let Some(result) = resolve_own_module(
+            input,
+            own,
+            if own.len() < normalized.len() {
+                &around.modules
+            } else {
+                &around.scope
+            },
+        )
     {
         return result;
     }
@@ -540,6 +562,9 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
         .get(bare)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    if only_nested_here(input, bare, bare_raw) {
+        return unresolved(original);
+    }
     let mut matches = input.callable(bare_raw);
     input.retain_plain_targets(bare, &mut matches);
 

@@ -195,9 +195,9 @@ pub(crate) fn symbol_match_key(sym: &Symbol) -> String {
 /// What a symbol has in common with its counterpart in another version: kind and
 /// name, and whether it exists only in tests. A test that has the name of the
 /// function it tests is `tests::render` only as long as that one exists, so the
-/// modules in front of the name do not count.
+/// modules and functions in front of the name do not count.
 pub(crate) fn counterpart_key(sym: &Symbol) -> (String, bool) {
-    let key = if is_test_twin(sym) {
+    let key = if has_path_name(sym) {
         format!("{:?}:{}", sym.kind, sym.name)
     } else {
         symbol_match_key(sym)
@@ -208,12 +208,16 @@ pub(crate) fn counterpart_key(sym: &Symbol) -> (String, bool) {
 /// An item of the tests whose file has one of the same name outside them:
 /// `tests::render`.
 pub(crate) fn is_test_twin(sym: &Symbol) -> bool {
-    sym.is_in_tests()
-        && sym
-            .qualified_name
-            .as_ref()
-            .and_then(|qualified| qualified.strip_suffix(sym.name.as_str()))
-            .is_some_and(|front| front.ends_with("::"))
+    sym.is_in_tests() && has_path_name(sym)
+}
+
+/// `tests::render` or `one::help`: named so only as long as it has a namesake.
+fn has_path_name(sym: &Symbol) -> bool {
+    sym.qualified_name
+        .as_ref()
+        .filter(|qualified| !qualified.starts_with("crate::"))
+        .and_then(|qualified| qualified.strip_suffix(sym.name.as_str()))
+        .is_some_and(|front| front.ends_with("::"))
 }
 
 pub(crate) fn symbol_id(sym: &Symbol) -> SymbolId {

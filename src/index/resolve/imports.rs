@@ -1054,6 +1054,11 @@ pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
         [one] => resolved(one),
         _ => ambiguous(original),
     };
+    if let Some(reach) = input.reach
+        && let Some(result) = super::resolve_own_module(input, original, &reach.around.scope)
+    {
+        return result;
+    }
     let mut own = functions(input, original);
     own.retain(|c| c.file_id == input.caller_file_id);
     if !own.is_empty() {

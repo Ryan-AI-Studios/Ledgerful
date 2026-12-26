@@ -4,7 +4,7 @@ mod state;
 mod types;
 
 pub use builder::CallGraphBuilder;
-pub(crate) use builder::{CallerLookupRow, lookup_caller_id, modules_around, resolve_edge};
+pub(crate) use builder::{CallerLookupRow, around_call, lookup_caller_id, resolve_edge};
 #[cfg(test)]
 pub(crate) use builder::{before_write_lock, parse_symbol_kind};
 #[cfg(test)]

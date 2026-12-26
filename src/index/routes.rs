@@ -375,7 +375,8 @@ pub(crate) fn resolve_handler(
         r"SELECT ps.id FROM project_symbols ps
           LEFT JOIN project_files pf ON pf.id = ps.file_id
           WHERE ps.symbol_name = ?1
-          ORDER BY (ps.file_id <> ?2), (pf.file_path IS NULL), replace(pf.file_path, '\', '/'),
+          ORDER BY (ps.file_id <> ?2), (instr(ps.qualified_name, '::') > 0),
+                   (pf.file_path IS NULL), replace(pf.file_path, '\', '/'),
                    (ps.line_start IS NULL), ps.line_start,
                    (ps.byte_start IS NULL), ps.byte_start,
                    ps.qualified_name, ps.symbol_kind,

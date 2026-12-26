@@ -2231,6 +2231,11 @@ Signature deltas and runtime usage deltas compare with the same version.
   the edges of `blastRadius`. Before, the index kept only the later of the two. When
   versions are compared, such a test never stands for the function: one that was
   removed or added beside it is `Public symbol removed` or `added`, not `modified`.
+- **0796:** a function inside a function that shares its name with another one of its
+  file is told as `one::help`, in Rust, TypeScript, JavaScript and Python, in the same
+  fields, and it is the `qualifiedName` of its symbol. When a namesake comes or goes and
+  the name changes between `help` and `one::help`, the function is not told as removed
+  or added for that.
 - **0788:** when caller and callee have the same name, the reason tells the file of the
   caller: `Structurally coupled: load (src/data.ts) calls load`.
 - `Structurally coupled: {caller} calls {callee}` is given only when the callee was

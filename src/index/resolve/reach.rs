@@ -20,7 +20,7 @@ pub(crate) const META_MOD_FILE: &str = "modFile";
 
 /// `index_metadata` key and value that say the Rust rows carry these facts.
 pub(crate) const RUST_FACTS_KEY: &str = "rust_call_facts";
-pub(crate) const RUST_FACTS: &str = "2";
+pub(crate) const RUST_FACTS: &str = "3";
 
 #[derive(Debug, Default)]
 struct Declared {
@@ -42,6 +42,15 @@ pub struct RustFacts {
     modules: HashMap<i64, String>,
 }
 
+/// What stands around a place in a file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Around {
+    /// The inline modules, `a::tests`.
+    pub modules: String,
+    /// The modules and functions, and the type of a method: `tests::S::run`.
+    pub scope: String,
+}
+
 /// The facts that apply to one call.
 #[derive(Debug, Clone, Copy)]
 pub struct Reach<'a> {
@@ -50,17 +59,17 @@ pub struct Reach<'a> {
     pub args: Option<usize>,
     /// Written `receiver.name(..)`, so `self` is not among the arguments.
     pub method: bool,
-    /// The inline modules of the file around the call, `a::tests`.
-    pub modules: &'a str,
+    /// What is around the call. Empty when no name of the file needs it.
+    pub around: &'a Around,
 }
 
 impl<'a> Reach<'a> {
-    pub fn of(facts: &'a RustFacts, call: &CallEdge, modules: &'a str) -> Self {
+    pub fn of(facts: &'a RustFacts, call: &CallEdge, around: &'a Around) -> Self {
         Self {
             facts,
             args: call.args,
             method: call.call_kind == CallKind::MethodCall,
-            modules,
+            around,
         }
     }
 

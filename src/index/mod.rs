@@ -27,6 +27,7 @@ pub mod metrics;
 pub mod migrations;
 /// Module path derivation from source file paths (0092).
 pub mod module_path;
+pub(crate) mod nesting;
 pub mod normalize;
 pub mod observability;
 pub mod orchestrator;

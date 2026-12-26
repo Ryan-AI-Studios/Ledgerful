@@ -1,10 +1,11 @@
 use crate::index::bindings::BindingInfo;
 use crate::index::content_cache::load_indexed_source;
 use crate::index::languages;
+use crate::index::nesting::{Holder, Item, Nesting};
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
-    FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
+    Around, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
     RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
     resolve_candidate_from_row, resolve_loaded, resolve_script_method, resolve_tag,
     rust_method_call, unlinked_call,
@@ -109,6 +110,7 @@ impl CallContext {
             .collect();
 
         let written = OnceCell::new();
+        let nesting = OnceCell::new();
 
         // Collect edges with their public-ness for sorting/capping
         let mut file_edges: Vec<EdgeRow> = Vec::new();
@@ -133,7 +135,7 @@ impl CallContext {
                 .get(&file_id)
                 .unwrap_or(&empty_bindings);
             let caller_module = self.module_path_by_file.get(&file_id);
-            let modules = modules_around(&lookup_rows, call_edge.at, || {
+            let around = around_call(&lookup_rows, call_edge.at, &nesting, || {
                 written.get_or_init(|| written_symbols(path, content))
             });
             let input = ResolveInput {
@@ -150,7 +152,7 @@ impl CallContext {
                     index: &self.imports,
                     bindings: &self.bindings_by_file,
                 }),
-                reach: Some(Reach::of(&self.rust_facts, call_edge, &modules)),
+                reach: Some(Reach::of(&self.rust_facts, call_edge, &around)),
             };
             let resolved = resolve_edge(call_edge, input);
 
@@ -217,6 +219,20 @@ pub(crate) struct CallerLookupRow {
 }
 
 impl CallerLookupRow {
+    fn item(&self) -> Option<Item<'_>> {
+        let holder = match self.symbol_kind.as_str() {
+            "Module" => Holder::Module,
+            "Function" | "Method" => Holder::Function,
+            _ => return None,
+        };
+        Some(Item {
+            holder,
+            name: &self.symbol_name,
+            qualified_name: &self.qualified_name,
+            span: self.span?,
+        })
+    }
+
     pub(crate) fn written(symbol: &ProjectSymbol) -> Self {
         Self {
             id: 0,
@@ -242,31 +258,26 @@ fn innermost<'r>(
         .map(|(row, ..)| row)
 }
 
-/// The inline modules around the byte `at`, `a::tests`. Empty when no function of
-/// the file has the name of its module before its own, as nothing needs them then.
+/// What is around the byte `at`. Empty when no function of the file has the
+/// name of what is around it before its own, as nothing needs it then.
 ///
 /// `written` gives all symbols of the file: two modules `tests` share a row.
-pub(crate) fn modules_around<'w>(
+/// `nesting` keeps what is read from them for the other calls of the file.
+pub(crate) fn around_call<'w>(
     rows: &[CallerLookupRow],
     at: Option<usize>,
+    nesting: &OnceCell<Nesting<'w>>,
     written: impl FnOnce() -> &'w [CallerLookupRow],
-) -> String {
+) -> Around {
     let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
-        return String::new();
+        return Around::default();
     };
     if !rows.iter().any(|row| row.qualified_name.contains("::")) {
-        return String::new();
+        return Around::default();
     }
-    let mut around: Vec<(i64, &str)> = written()
-        .iter()
-        .filter(|row| row.symbol_kind == "Module")
-        .filter_map(|row| Some((row.span?, row.symbol_name.as_str())))
-        .filter(|((start, end), _)| *start <= at && at < *end)
-        .map(|((start, _), name)| (start, name))
-        .collect();
-    around.sort_unstable();
-    let names: Vec<&str> = around.into_iter().map(|(_, name)| name).collect();
-    names.join("::")
+    nesting
+        .get_or_init(|| Nesting::new(written().iter().filter_map(CallerLookupRow::item)))
+        .around(at)
 }
 
 /// The target of a call: none for a value of the name, for a JSX tag only a
