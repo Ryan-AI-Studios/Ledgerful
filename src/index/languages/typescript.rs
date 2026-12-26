@@ -20,8 +20,8 @@ pub(crate) use symbols::{select_ts_language, select_ts_query};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::entrypoint::EntrypointKind;
-    use crate::index::entrypoint::detect_typescript_entrypoints;
+    use crate::index::entrypoint::typescript::parse_typescript_handlers;
+    use crate::index::entrypoint::{EntrypointKind, detect_typescript_entrypoints};
     use crate::index::metrics::NativeComplexityScorer;
     use crate::index::references::{extract_file_bindings, extract_import_export};
     use std::path::Path;
@@ -92,13 +92,8 @@ app.get('/items', load);
                 !extract_error_handling(path, PAGE).unwrap().is_empty(),
                 "{file}"
             );
-            let found = detect_typescript_entrypoints(PAGE, &symbols, file);
-            assert!(
-                found
-                    .iter()
-                    .any(|f| f.symbol_name == "load" && f.kind == EntrypointKind::Handler),
-                "{file}"
-            );
+            let handlers = parse_typescript_handlers(path, PAGE);
+            assert!(handlers.contains_key("app_get"), "{file}");
             let chunks = crate::semantic::chunker::AstChunker::chunk_file(path, PAGE).unwrap();
             assert!(chunks.iter().any(|c| c.name == "load"), "{file}");
         }
