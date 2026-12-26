@@ -525,6 +525,8 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     let normalized_path = path.replace('\\', "/");
     if normalized_path.starts_with("tests/")
         || normalized_path.starts_with("test/")
+        || normalized_path.starts_with("__tests__/")
+        || normalized_path.starts_with("spec/")
         || normalized_path.contains("/tests/")
         || normalized_path.contains("/test/")
         || normalized_path.contains("/__tests__/")
@@ -842,6 +844,9 @@ end_of_record
         assert!(is_test_path("tests/integration/cli.rs"));
         assert!(is_test_path("test/unit/foo.py"));
         assert!(is_test_path("src/__tests__/foo.ts"));
+        assert!(is_test_path("__tests__/foo.ts"));
+        assert!(is_test_path("spec/foo.js"));
+        assert!(!is_test_path("specs.ts"));
         assert!(is_test_path(r"src\__tests__\foo.ts"));
         assert!(!is_test_path("src/commands/foo.rs"));
     }

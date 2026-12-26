@@ -32,18 +32,64 @@ pub(crate) fn has_minified_name(path: &str) -> bool {
         .any(|end| path.ends_with(end))
 }
 
-/// Whether a script was written by a tool that shortens names, so that a call
-/// says nothing: `.min.js`, or a `.js`, `.mjs` or `.cjs` file of more than 10,000
-/// bytes with more than 110 bytes to a line.
+/// Whether a script was written by a tool that shortens names, so that its calls,
+/// routes and patterns say nothing: `.min.js`, or a `.js`, `.mjs` or `.cjs` file of
+/// more than 10,000 bytes with more than 110 bytes to a line. What stands in
+/// strings does not count: an image in a string shortens no name (0792).
 pub(crate) fn is_minified(path: &Path, content: &str) -> bool {
+    /// Parsing a larger script only to find its strings takes too long.
+    const MAX_PARSED: usize = 1_000_000;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let name = name.to_ascii_lowercase();
-    has_minified_name(&name)
-        || ([".js", ".mjs", ".cjs"]
-            .iter()
-            .any(|end| name.ends_with(end))
-            && content.len() > 10_000
-            && content.len() / content.lines().count().max(1) > 110)
+    if has_minified_name(&name) {
+        return true;
+    }
+    let is_script = [".js", ".mjs", ".cjs"]
+        .iter()
+        .any(|end| name.ends_with(end));
+    if !is_script || content.len() <= 10_000 {
+        return false;
+    }
+    let lines = content.lines().count().max(1);
+    let has_long_lines = |bytes: usize| bytes / lines > 110;
+    let bytes = content.len() - content.matches('\r').count();
+    if !has_long_lines(bytes) || content.len() > MAX_PARSED {
+        return has_long_lines(bytes);
+    }
+    has_long_lines(bytes.saturating_sub(bytes_in_strings(path, content)))
+}
+
+/// The bytes of a script that stand in strings, without the code of `${..}`.
+fn bytes_in_strings(path: &Path, content: &str) -> usize {
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&super::select_ts_language(Some(path)))
+        .is_err()
+    {
+        return 0;
+    }
+    let Some(tree) = parser.parse(content, None) else {
+        return 0;
+    };
+    // Without recursion: a shortened script can nest deeper than the stack.
+    let (mut inside, mut outside) = (0, 0);
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        match node.kind() {
+            "string" | "template_string" => inside += node.byte_range().len(),
+            "template_substitution" => outside += node.byte_range().len(),
+            _ => {}
+        }
+        if node.kind() != "string" && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return inside.saturating_sub(outside);
+            }
+        }
+    }
 }
 
 fn collect_ts_call_edges(
@@ -609,5 +655,32 @@ mod tests {
         assert_eq!(count("bundle.ts", &long), 2_000);
         let lines = format!("{line}\n").repeat(1_000);
         assert_eq!(count("bundle.js", &lines), 2_000);
+        // A long string shortens no name; code beside it can still be shortened.
+        let data = "x;".repeat(10_000);
+        for string in [
+            format!("\"{data}\""),
+            format!("'{data}\\'{data}'"),
+            format!("`{data}\n\"{data}`"),
+            format!("`{data}${{y + `{data}`}}`"),
+        ] {
+            assert_eq!(count("a.js", &format!("{line}\nx = {string};\n")), 2);
+            assert_eq!(count("a.js", &format!("x = {string};{long}")), 0);
+        }
+        // Not strings: quotes in a comment or a pattern, and the code of `${..}`.
+        for before in [
+            "// don't\n",
+            "// `\n",
+            "/* it's */",
+            "x = y.replace(/'/g, z);",
+            "x = y.replace(/[`\"]/g, z);",
+        ] {
+            assert_eq!(count("a.js", &format!("{before}{long}")), 0, "{before}");
+        }
+        let code = "b() + ".repeat(5_000);
+        assert_eq!(count("a.js", &format!("x = `a${{{code}1}}`;")), 0);
+        // Line ends of Windows are no code.
+        let near = format!("{}1\n", "b();".repeat(27)).repeat(100);
+        assert!(!is_minified(Path::new("a.js"), &near));
+        assert!(!is_minified(Path::new("a.js"), &near.replace('\n', "\r\n")));
     }
 }

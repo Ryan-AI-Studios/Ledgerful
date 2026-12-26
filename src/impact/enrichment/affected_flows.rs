@@ -341,7 +341,7 @@ fn collect_change_seeds(
                 .name_files
                 .insert((symbol.name.clone(), file_path.clone()));
 
-            let rows = lookup.rows(&file_path, &symbol.name, symbol.qualified_name.as_deref())?;
+            let rows = lookup.rows(&file_path, symbol)?;
             seeds
                 .symbol_ids
                 .extend(rows.into_iter().map(|seed| seed.symbol_id));

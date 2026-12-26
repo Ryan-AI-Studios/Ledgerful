@@ -149,6 +149,7 @@ fn a_function_and_its_test_with_one_name_are_two() {
                 pub fn page() -> u8 { render() }\n\
                 #[cfg(test)]\nmod tests {\n    use super::*;\n    \
                 fn price() -> u8 { 2 }\n    \
+                fn own() -> u8 { self::price() }\n    \
                 #[test]\n    fn render() { let one = crate::user::render(); price(); }\n}\n";
     write(
         root,
@@ -160,7 +161,12 @@ fn a_function_and_its_test_with_one_name_are_two() {
     write(
         root,
         "src/other.rs",
-        "use crate::user::render;\npub fn show() -> u8 { render() }\n",
+        "use crate::user::render;\npub fn show() -> u8 { render() }\n\
+         mod a {\n#[cfg(test)]\nmod tests {\nfn load() {}\nfn in_a() { load() }\n}\n}\n\
+         mod b {\n#[cfg(test)]\nmod tests {\nfn load() {}\nfn in_b() { load() }\n}\n}\n\
+         pub fn load() {}\n\
+         pub struct A;\nimpl A { pub fn label() {} }\n\
+         pub struct B;\nimpl B { pub fn label() {} }\n",
     );
     git_add_and_commit(root, "initial");
     ledgerful(root, &["init"]);
@@ -183,7 +189,24 @@ fn a_function_and_its_test_with_one_name_are_two() {
              WHERE e.unresolved_callee IS NULL ORDER BY 1",
         )
     };
+    // Each of several namesakes has its own kind.
+    assert_eq!(
+        read(
+            "SELECT qualified_name || ' ' || entrypoint_kind FROM project_symbols \
+             WHERE symbol_name IN ('load', 'label') ORDER BY 1"
+        ),
+        [
+            "A.label PUBLIC_API",
+            "B.label PUBLIC_API",
+            "a::tests::load INTERNAL",
+            "b::tests::load INTERNAL",
+            "load PUBLIC_API",
+        ]
+    );
     let expected = [
+        "in_a -> a::tests::load",
+        "in_b -> b::tests::load",
+        "own -> tests::price",
         "page -> render",
         "render -> price",
         "show -> render",
@@ -317,7 +340,12 @@ fn a_report_names_the_test_beside_the_function_of_its_name__slow() {
         "Cargo.toml",
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
     );
-    write(root, "src/lib.rs", "pub mod user;\n");
+    write(root, "src/lib.rs", "pub mod user;\npub mod page;\n");
+    write(
+        root,
+        "src/page.rs",
+        "use crate::user::render;\npub fn show() -> u8 { render() }\n",
+    );
     write(root, "src/user.rs", &user(1));
     git_add_and_commit(root, "initial");
     ledgerful(root, &["init"]);
@@ -332,5 +360,38 @@ fn a_report_names_the_test_beside_the_function_of_its_name__slow() {
         .iter()
         .filter_map(|reason| reason.as_str()?.strip_prefix("Structurally coupled: "))
         .collect();
-    assert_eq!(coupled, ["tests::render calls render"], "{stdout}");
+    assert_eq!(
+        coupled,
+        ["show calls render", "tests::render calls render"],
+        "{stdout}"
+    );
+
+    // Without the function: its test has the bare name in the new text, and after
+    // that in the index too, but the function is gone all the same.
+    let without = user(1).split_once('\n').unwrap().1.to_string();
+    write(root, "src/user.rs", &without);
+    for index in ["older", "newer"] {
+        let (stdout, stderr, code) = run_cli_isolated(root, &["scan", "--impact", "--json"]);
+        assert_eq!(code, 0, "{stderr}");
+        let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        let reasons = report["riskReasons"].to_string();
+        assert!(
+            reasons.contains("Public symbol removed: render"),
+            "{stdout}"
+        );
+        assert!(!reasons.contains("Public symbol modified"), "{stdout}");
+        let mut callers: Vec<(&str, bool)> = report["blastRadius"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|edge| {
+                let gone = edge["evidence"].as_str()?.starts_with("target_removed:");
+                Some((edge["fromSymbol"].as_str()?, gone))
+            })
+            .filter(|(from, _)| *from == "show")
+            .collect();
+        callers.dedup();
+        assert_eq!(callers, [("show", true)], "{index} index: {stdout}");
+        ledgerful(root, &["index", "--incremental"]);
+    }
 }
