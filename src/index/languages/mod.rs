@@ -227,6 +227,10 @@ fn is_leading_part(parent: &str, child: &str) -> bool {
     }
 }
 
+fn is_script_ext(extension: &str) -> bool {
+    Language::from_extension(extension) == Some(Language::TypeScript)
+}
+
 pub fn extract_calls(path: &Path, content: &str, symbols: &[Symbol]) -> Result<Vec<CallEdge>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_calls(path, content, symbols),
@@ -248,7 +252,9 @@ pub fn extract_routes(
 ) -> Result<Vec<ExtractedRoute>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_routes(content, symbols),
-        Some("ts" | "tsx" | "mts" | "cts") => typescript::extract_routes(path, content, symbols),
+        Some(ext) if is_script_ext(ext) && !typescript::is_minified(path, content) => {
+            typescript::extract_routes(path, content, symbols)
+        }
         Some("py") => python::extract_routes(content, symbols),
         Some("go") => go::extract_routes(content, symbols),
         Some(ext) if is_cpp_ext(ext) => cpp::extract_routes(content, symbols),
@@ -278,7 +284,9 @@ pub fn extract_data_models(
 pub fn extract_logging_patterns(path: &Path, content: &str) -> Result<Vec<LoggingPattern>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_logging_patterns(content),
-        Some("ts" | "tsx" | "mts" | "cts") => typescript::extract_logging_patterns(path, content),
+        Some(ext) if is_script_ext(ext) && !typescript::is_minified(path, content) => {
+            typescript::extract_logging_patterns(path, content)
+        }
         Some("py") => python::extract_logging_patterns(content),
         Some("go") => go::extract_logging_patterns(content),
         Some(ext) if is_cpp_ext(ext) => cpp::extract_logging_patterns(content),
@@ -289,7 +297,9 @@ pub fn extract_logging_patterns(path: &Path, content: &str) -> Result<Vec<Loggin
 pub fn extract_error_handling(path: &Path, content: &str) -> Result<Vec<ErrorHandlingPattern>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_error_handling(content),
-        Some("ts" | "tsx" | "mts" | "cts") => typescript::extract_error_handling(path, content),
+        Some(ext) if is_script_ext(ext) && !typescript::is_minified(path, content) => {
+            typescript::extract_error_handling(path, content)
+        }
         Some("py") => python::extract_error_handling(content),
         Some("go") => go::extract_error_handling(content),
         Some(ext) if is_cpp_ext(ext) => cpp::extract_error_handling(content),
@@ -300,7 +310,9 @@ pub fn extract_error_handling(path: &Path, content: &str) -> Result<Vec<ErrorHan
 pub fn extract_telemetry_patterns(path: &Path, content: &str) -> Result<Vec<TelemetryPattern>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_telemetry_patterns(content),
-        Some("ts" | "tsx" | "mts" | "cts") => typescript::extract_telemetry_patterns(path, content),
+        Some(ext) if is_script_ext(ext) && !typescript::is_minified(path, content) => {
+            typescript::extract_telemetry_patterns(path, content)
+        }
         Some("py") => python::extract_telemetry_patterns(content),
         Some("go") => go::extract_telemetry_patterns(content),
         Some(ext) if is_cpp_ext(ext) => cpp::extract_telemetry_patterns(content),
@@ -311,6 +323,33 @@ pub fn extract_telemetry_patterns(path: &Path, content: &str) -> Result<Vec<Tele
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0792: only a script that a tool shortened says nothing.
+    #[test]
+    fn routes_and_patterns_are_read_from_every_script() {
+        let text = "app.get('/users', getUsers);\n\
+                    try { f(); } catch (e) { logger.error('x'); }\n\
+                    prom.Counter('x');\n";
+        let rows = |file: &str, text: &str| {
+            let path = Path::new(file);
+            [
+                extract_routes(path, text, &[]).unwrap().len(),
+                extract_logging_patterns(path, text).unwrap().len(),
+                extract_error_handling(path, text).unwrap().len(),
+                extract_telemetry_patterns(path, text).unwrap().len(),
+            ]
+        };
+        let expected = rows("src/a.ts", text);
+        assert_eq!(expected[0], 1);
+        assert!(expected[1..].iter().all(|n| *n > 0), "{expected:?}");
+        for extension in ["tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"] {
+            let file = format!("src/a.{extension}");
+            assert_eq!(rows(&file, text), expected, "{file}");
+        }
+        assert_eq!(rows("src/a.min.js", text), [0; 4]);
+        let one_line = text.replace('\n', " ").repeat(200);
+        assert_eq!(rows("src/a.js", &one_line), [0; 4]);
+    }
 
     /// 0789: evidence is cut to a length, and a cut inside a letter stopped the
     /// whole index run.

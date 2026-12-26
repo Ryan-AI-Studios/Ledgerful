@@ -7,7 +7,7 @@ use crate::impact::packet::{
     SymbolChange, primary_changes,
 };
 use crate::index::data_models::{ExtractedModel, is_in_generated_dir};
-use crate::index::languages;
+use crate::index::languages::{self, typescript::is_minified};
 use crate::index::routes::ExtractedRoute;
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::util::fs::read_to_string_with_encoding;
@@ -88,9 +88,17 @@ fn compare(
             continue;
         }
 
-        let routes = languages::extract_routes(old_path, previous, &[])
-            .ok()
-            .zip(languages::extract_routes(new_path, &current, &[]).ok())
+        // Routes of a shortened script are not read, so one that was shortened
+        // or restored between the versions says nothing about them.
+        let shortened = is_minified(old_path, previous) || is_minified(new_path, &current);
+        let routes_of = |path: &Path, text: &str| {
+            if shortened {
+                return Some(Vec::new());
+            }
+            languages::extract_routes(path, text, &[]).ok()
+        };
+        let routes = routes_of(old_path, previous)
+            .zip(routes_of(new_path, &current))
             .map(|(before, after)| {
                 route_changes(&before, &after, |route| {
                     handler_changed(&handlers, &change.path, route)
@@ -148,7 +156,7 @@ fn compare(
 fn has_extractors(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("rs" | "ts" | "tsx" | "mts" | "cts" | "py" | "go")
+        Some("rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go")
     )
 }
 

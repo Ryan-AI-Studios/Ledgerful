@@ -6,7 +6,7 @@ mod routes;
 mod symbols;
 
 pub use calls::extract_calls;
-pub(crate) use calls::has_minified_name;
+pub(crate) use calls::{has_minified_name, is_minified};
 pub use models::extract_data_models;
 pub use observability::{
     extract_error_handling, extract_logging_patterns, extract_telemetry_patterns,
@@ -44,7 +44,7 @@ it('late', () => { prom.Counter('x'); });
 
     #[test]
     fn every_reader_reads_jsx() {
-        // `languages::extract_*` gives routes, models and patterns of `.tsx` only.
+        // `languages::extract_*` leaves out models of `.js` and `.jsx`.
         for file in [
             "src/models/page.tsx",
             "src/models/page.jsx",
