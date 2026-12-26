@@ -167,7 +167,7 @@ impl NativeComplexityScorer {
             }
 
             for child in current.children(&mut cursor) {
-                if skip_nested_complexity_child(child, language) {
+                if skip_nested_complexity_child(node, child, language) {
                     continue;
                 }
                 stack.push(child);
@@ -291,7 +291,7 @@ impl NativeComplexityScorer {
 
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            if skip_nested_complexity_child(child, language) {
+            if skip_nested_complexity_child(node, child, language) {
                 continue;
             }
             let (child_score, _) =
@@ -303,7 +303,7 @@ impl NativeComplexityScorer {
     }
 }
 
-fn skip_nested_complexity_child(child: Node, language: Language) -> bool {
+fn skip_nested_complexity_child(parent: Node, child: Node, language: Language) -> bool {
     match language {
         Language::Cpp => child.kind() == "function_definition",
         Language::Java => {
@@ -317,7 +317,9 @@ fn skip_nested_complexity_child(child: Node, language: Language) -> bool {
                     | "method_declaration"
                     | "constructor_declaration"
                     | "compact_constructor_declaration"
-            ) || crate::index::languages::java::common::skip_anonymous_or_enum_constant_body(child)
+            ) || crate::index::languages::java::common::skip_anonymous_or_enum_constant_body(
+                parent, child,
+            )
         }
         _ => false,
     }
@@ -435,7 +437,7 @@ impl ComplexityScorer for NativeComplexityScorer {
             for child in node.children(&mut cursor) {
                 if matches!(language, Language::Java)
                     && crate::index::languages::java::common::skip_anonymous_or_enum_constant_body(
-                        child,
+                        node, child,
                     )
                 {
                     continue;
