@@ -291,8 +291,8 @@ pub(crate) fn incremental_index_with(
     // 0762: Rust rows of an older release lack the facts that a call is matched
     // against, so all Rust files are read once more.
     let reread_rust = lacks_facts(&indexer.storage, RUST_FACTS_KEY, RUST_FACTS)?;
-    // 0785, 0786, 0790: the same for scripts. Those that can hold JSX were read
-    // without it, and all lack some environment variables.
+    // 0785, 0786: the same for scripts that can hold JSX, which were read
+    // without it.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -311,7 +311,7 @@ pub(crate) fn incremental_index_with(
                     if existing.content_hash.as_deref() != Some(&hash)
                         || (reread_rust && relative.ends_with(".rs"))
                         || (reread_scripts
-                            && [".js", ".jsx", ".ts", ".tsx"]
+                            && [".js", ".jsx", ".tsx"]
                                 .iter()
                                 .any(|e| relative.ends_with(e)))
                     {
@@ -1135,10 +1135,10 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
     Ok(())
 }
 
-/// Marks an index whose `.js`, `.jsx`, `.ts` and `.tsx` files were read with JSX and
-/// with the full names of their environment variables.
+/// Marks an index whose `.js`, `.jsx` and `.tsx` files were read with JSX by every
+/// reader.
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "2";
+const SCRIPT_FACTS: &str = "1";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

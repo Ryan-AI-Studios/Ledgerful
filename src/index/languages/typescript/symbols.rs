@@ -11,8 +11,8 @@ use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 ///
 /// `path` is optional. When present:
 /// - file stem drives default-export arrow QN (`{stem}.default`)
-/// - `.tsx`, `.jsx` and `.js` select `LANGUAGE_TSX` (JSX-aware grammar); `.ts`
-///   uses `LANGUAGE_TYPESCRIPT`
+/// - `.ts`, `.mts` and `.cts` select `LANGUAGE_TYPESCRIPT`, the other script
+///   files `LANGUAGE_TSX` (JSX-aware grammar)
 pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<Symbol>>> {
     let mut parser = Parser::new();
     let language: tree_sitter::Language = select_ts_language(path);
