@@ -29,14 +29,18 @@ pub enum ScriptEnvUse {
 /// `process.env.NAME`, `process.env["NAME"]` and the same of `import.meta`.
 static SCRIPT_ENV: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"\b(?:process|import\.meta)\.env(?:\??\.([A-Za-z_$][A-Za-z0-9_$]*)|(?:\?\.)?\[\s*['"]([^'"]+)['"]\s*\])"#,
+        r#"\b(?:process|import\.meta)(?:\?\.|\.)env(?:\??\.([\w$]+)|(?:\?\.)?\[\s*['"]([^'"]+)['"]\s*\])"#,
     )
     .unwrap()
 });
-/// `{ NAME, OTHER: alias } = process.env`, perhaps with a type.
-static SCRIPT_ENV_LIST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\{([^{}]*)\}\s*(?::[^=;{}]*)?=\s*(?:process|import\.meta)\.env\b").unwrap()
-});
+/// `= process.env`, after which the environment may be taken apart.
+static SCRIPT_ENV_ASSIGNED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"=\s*(?:process|import\.meta)(?:\?\.|\.)env\b").unwrap());
+/// The start of `const {`, `({` or `, {`: names to take out of a value.
+static SCRIPT_LIST_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\b(?:const|let|var)|[(,])\s*\{").unwrap());
+/// How far before `= process.env` its list of names may start.
+const MAX_LIST_BYTES: usize = 8_000;
 
 /// The environment variables that a script names, with the bytes of each place.
 /// Every place is a read; one with a default or a write counts as that too.
@@ -47,8 +51,10 @@ pub fn script_env_vars(content: &str) -> Vec<(&str, ScriptEnvUse, Range<usize>)>
             continue;
         };
         let rest = &content[whole.end()..];
-        // `process.env.hasOwnProperty(..)` is no variable.
-        if capture.get(1).is_some() && rest.starts_with('(') {
+        // `process.env.hasOwnProperty(..)` is no variable, nor is the file
+        // `./process.env.js`.
+        let path = content[..whole.start()].ends_with('/');
+        if capture.get(1).is_some() && (path || rest.starts_with('(')) {
             continue;
         }
         found.push((name.as_str(), ScriptEnvUse::Read, whole.range()));
@@ -67,17 +73,29 @@ pub fn script_env_vars(content: &str) -> Vec<(&str, ScriptEnvUse, Range<usize>)>
             found.push((name.as_str(), ScriptEnvUse::Write, at));
         }
     }
-    for capture in SCRIPT_ENV_LIST.captures_iter(content) {
-        let (Some(whole), Some(list)) = (capture.get(0), capture.get(1)) else {
-            continue;
-        };
+    for assigned in SCRIPT_ENV_ASSIGNED.find_iter(content) {
         // `= process.env.NAME` takes a variable apart, not the environment.
-        let rest = &content[whole.end()..];
+        let rest = &content[assigned.end()..];
         if ["?.", ".", "["].iter().any(|next| rest.starts_with(next)) {
             continue;
         }
-        for (name, has_default, at) in destructured_names(list.as_str()) {
-            let at = list.start() + at.start..list.start() + at.end;
+        let from = content.floor_char_boundary(assigned.start().saturating_sub(MAX_LIST_BYTES));
+        let before = &content[from..assigned.start()];
+        let starts: Vec<usize> = SCRIPT_LIST_START
+            .find_iter(before)
+            .map(|start| start.end() - 1)
+            .collect();
+        // The nearest one that ends here: a default can hold others.
+        let names = starts
+            .iter()
+            .rev()
+            .take(50)
+            .find_map(|start| Some((*start, destructured_names(&before[*start..])?)));
+        let Some((start, names)) = names else {
+            continue;
+        };
+        for (name, has_default, at) in names {
+            let at = from + start + at.start..from + start + at.end;
             found.push((name, ScriptEnvUse::Read, at.clone()));
             if has_default {
                 found.push((name, ScriptEnvUse::ReadWithDefault, at));
@@ -87,88 +105,105 @@ pub fn script_env_vars(content: &str) -> Vec<(&str, ScriptEnvUse, Range<usize>)>
     found
 }
 
-/// The keys of `A, B: alias, C = "x"`, whether each has a default, and its bytes.
-fn destructured_names(list: &str) -> Vec<(&str, bool, Range<usize>)> {
-    let mut names = Vec::new();
-    let mut item = ListItem::default();
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut chars = list.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        if let Some(open) = quote {
-            match c {
-                '\\' => {
-                    chars.next();
+/// The keys of `{ A, B: alias, C = "x" }`, whether each has a default, and its
+/// bytes. `None` when `text` is not such a list, perhaps with a type behind it.
+fn destructured_names(text: &str) -> Option<Vec<(&str, bool, Range<usize>)>> {
+    let marks = code_marks(text)?;
+    let close = marks
+        .iter()
+        .position(|mark| mark.byte == b'}' && mark.depth == 0)?;
+    // `=>` of a function type is no assignment.
+    let assigns =
+        |mark: &Mark| mark.byte == b'=' && text.as_bytes().get(mark.at + 1) != Some(&b'>');
+    if let Some((first, kind)) = marks[close + 1..].split_first() {
+        let ends = |mark: &Mark| mark.depth == 0 && (mark.byte == b';' || assigns(mark));
+        if first.byte != b':' || kind.iter().any(ends) {
+            return None;
+        }
+    }
+    let names = marks[1..close]
+        .split(|mark| mark.byte == b',' && mark.depth == 1)
+        .filter_map(|item| {
+            let (first, last) = (item.first()?, item.last()?);
+            let key = &text[first.at..];
+            let name = match first.byte {
+                quote @ (b'"' | b'\'') => key[1..].split(char::from(quote)).next()?,
+                // `...rest` and `[computed]` name none.
+                _ => {
+                    let end = key.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'));
+                    &key[..end?]
                 }
-                _ if c == open => quote = None,
+            };
+            let has_default = item.iter().any(|mark| mark.depth == 1 && assigns(mark));
+            let end = text
+                .ceil_char_boundary(last.at + 1)
+                .max(first.at + name.len());
+            (!name.is_empty()).then_some((name, has_default, first.at..end))
+        });
+    Some(names.collect())
+}
+
+/// A byte of code: not in a comment, a string or a template. Of a string only its
+/// first quote is one.
+struct Mark {
+    at: usize,
+    byte: u8,
+    /// The brackets around it.
+    depth: usize,
+}
+
+/// `None` when a bracket or a string of `text` is not closed, or closed too often.
+fn code_marks(text: &str) -> Option<Vec<Mark>> {
+    let bytes = text.as_bytes();
+    let mut marks = Vec::new();
+    // The open brackets, and `` ` `` for a template.
+    let mut open: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let next = bytes.get(at + 1);
+        if open.last() == Some(&b'`') {
+            match byte {
+                b'\\' => at += 1,
+                b'`' => {
+                    open.pop();
+                }
+                b'$' if next == Some(&b'{') => {
+                    open.push(b'{');
+                    at += 1;
+                }
                 _ => {}
             }
+            at += 1;
             continue;
         }
-        match c {
-            '"' | '\'' | '`' => {
-                quote = Some(c);
-                item.see(at);
-            }
-            '/' if matches!(chars.peek(), Some((_, '/'))) => {
-                while chars.next_if(|(_, c)| *c != '\n').is_some() {}
-            }
-            '/' if matches!(chars.peek(), Some((_, '*'))) => {
-                chars.next();
-                let mut last = ' ';
-                for (_, c) in chars.by_ref() {
-                    if last == '*' && c == '/' {
-                        break;
-                    }
-                    last = c;
-                }
-            }
-            ',' if depth == 0 => {
-                names.extend(std::mem::take(&mut item).finish(list, at));
-            }
-            '=' if depth == 0 => item.has_default = true,
-            _ if c.is_whitespace() => {}
-            _ => {
-                item.see(at);
-                match c {
-                    '(' | '[' => depth += 1,
-                    ')' | ']' => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
+        if byte == b'/' && next == Some(&b'/') {
+            at += text[at..].find('\n').unwrap_or(text.len() - at);
+            continue;
         }
-    }
-    names.extend(item.finish(list, list.len()));
-    names
-}
-
-#[derive(Default)]
-struct ListItem {
-    start: Option<usize>,
-    has_default: bool,
-}
-
-impl ListItem {
-    fn see(&mut self, at: usize) {
-        self.start.get_or_insert(at);
-    }
-
-    /// The key at the start of the item. `...rest` has none.
-    fn finish(self, list: &str, end: usize) -> Option<(&str, bool, Range<usize>)> {
-        let start = self.start?;
-        let text = &list[start..end];
-        let name = match text.chars().next()? {
-            quote @ ('"' | '\'') => text[1..].split(quote).next()?,
-            _ => {
-                let len = text
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-                    .unwrap_or(text.len());
-                &text[..len]
+        if byte == b'/' && next == Some(&b'*') {
+            at += 2 + text[at + 2..].find("*/")? + 2;
+            continue;
+        }
+        if matches!(byte, b')' | b']' | b'}') {
+            open.pop()?;
+        }
+        if !byte.is_ascii_whitespace() {
+            let depth = open.len();
+            marks.push(Mark { at, byte, depth });
+        }
+        match byte {
+            b'(' | b'[' | b'{' | b'`' => open.push(byte),
+            b'"' | b'\'' => {
+                at += 1;
+                while *bytes.get(at)? != byte {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
             }
-        };
-        let used = start + text.trim_end().len();
-        (!name.is_empty()).then_some((name, self.has_default, start..used))
+            _ => {}
+        }
+        at += 1;
     }
+    open.is_empty().then_some(marks)
 }
 
 // --- Python Patterns ---
@@ -243,6 +278,9 @@ mod tests {
             ("process.env.hasOwnProperty('A')", &[]),
             ("process.environment.A", &[]),
             ("myprocess.env.A", &[]),
+            ("import c from './process.env.js'", &[]),
+            ("process?.env.A", &["A:r"]),
+            ("process.env.GR\u{d6}SSE", &["GR\u{d6}SSE:r"]),
         ] {
             assert_eq!(uses(text), expected, "{text}");
         }
@@ -271,6 +309,56 @@ mod tests {
             ("const { A } = import.meta.env", &["A:r"]),
             ("({ A } = process.env)", &["A:r"]),
             ("const {} = process.env", &[]),
+            // Braces, brackets and quotes in a default or a comment.
+            (
+                "const { URL = `http://${HOST}`, TOKEN } = process.env;",
+                &["URL:rd", "TOKEN:r"],
+            ),
+            (
+                "const { A = `a${f({ b: `}` })}`, B } = process.env",
+                &["A:rd", "B:r"],
+            ),
+            ("const { A = \"{}\", B } = process.env", &["A:rd", "B:r"]),
+            ("const { A = {}, B } = process.env", &["A:rd", "B:r"]),
+            (
+                "const { A = f({ x: 1 }, { y }), B } = process.env",
+                &["A:rd", "B:r"],
+            ),
+            ("const { A = () => 1, B } = process.env", &["A:rd", "B:r"]),
+            (
+                "const { A, // see {x}, it's\n B } = process.env",
+                &["A:r", "B:r"],
+            ),
+            (
+                "const { A = 'it\\'s }', B } = process.env",
+                &["A:rd", "B:r"],
+            ),
+            ("const { A: { length }, B } = process.env", &["A:r", "B:r"]),
+            ("const { [key]: a, B } = process.env", &["B:r"]),
+            // The names stand in the list, not in its type.
+            (
+                "const { A }: { B?: string; A?: string } = process.env;",
+                &["A:r"],
+            ),
+            (
+                "const { A = 'x', C }: {\n  A?: string\n  C: () => void\n} = process.env;",
+                &["A:rd", "C:r"],
+            ),
+            ("const env: { A: string; B: string } = process.env", &[]),
+            ("const env: Pick<Env, { A: string }> = process.env", &[]),
+            ("f({ A: b }); c = process.env", &[]),
+            ("const { A } = b, c = process.env", &[]),
+            (
+                "function f({ A, B }: Env = process.env) {}",
+                &["A:r", "B:r"],
+            ),
+            ("const x = 1, { A } = process.env", &["A:r"]),
+            ("const { A, B } = process?.env", &["A:r", "B:r"]),
+            // A letter outside ASCII belongs to the name.
+            (
+                "const { CAF\u{c9}, \u{dc}B = '\u{e4}' } = process.env",
+                &["CAF\u{c9}:r", "\u{dc}B:rd"],
+            ),
             // Not the environment as a whole.
             ("const { A } = process.env.B", &["B:r"]),
             ("const { A } = process.env[name]", &[]),
