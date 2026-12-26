@@ -12,6 +12,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Every reader now takes JSX into account in `.tsx`, `.jsx` and `.js` files. Before, a React component often had no complexity, and routes, data models, logging, error handling, entry points, imports and search passages after a piece of JSX could be missing
 - Calls in `.tsx` files with JSX are now read; before, many of these files gave no call at all, not even outside the JSX. Calls in `.js` and `.jsx` files are read too, except in minified files, and no call is linked to a function of a `.min.js` file. A function in a `.js` file with JSX is no longer missed. `<Row />` counts as a call of the function component `Row` that the file declares or imports. So `blastRadius`, `structuralCouplings`, the risk reasons and the suggested tests now see the users of React function components and of JavaScript functions
 - A call inside a function that the index does not hold, such as a handler written inside JSX, a function literal in Go or a lambda in C++, now belongs to the indexed function around it. Before, it was dropped
 - A call now belongs to the function it stands in. Before, when several functions of a file had the same name, such as `new` of two types, all their calls were given to the last of them, so the wrong function could be named as a caller and the others seemed to call nothing. Run `ledgerful index --incremental` once; until then the call graph reads as incomplete

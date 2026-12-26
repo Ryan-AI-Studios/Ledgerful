@@ -1,4 +1,5 @@
 use crate::index::bindings::{FileBinding, rust_use_is_local, sort_bindings};
+use crate::index::languages::typescript::{select_ts_language, select_ts_query};
 use crate::index::query_cache;
 use miette::{IntoDiagnostic, Result};
 use regex::Regex;
@@ -25,7 +26,7 @@ pub fn extract_import_export(path: &Path, content: &str) -> Result<Option<Import
 
     let mut result = match extension {
         "rs" => extract_rust_import_export(content)?,
-        "ts" | "tsx" | "js" | "jsx" => extract_typescript_import_export(content)?,
+        "ts" | "tsx" | "js" | "jsx" => extract_typescript_import_export(path, content)?,
         "py" => extract_python_import_export(content)?,
         "go" => extract_go_import_export(content)?,
         "java" => extract_java_import_export(content)?,
@@ -60,16 +61,24 @@ fn extract_rust_import_export(content: &str) -> Result<ImportExport> {
     })
 }
 
-fn extract_typescript_import_export(content: &str) -> Result<ImportExport> {
+fn extract_typescript_import_export(path: &Path, content: &str) -> Result<ImportExport> {
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    parser.set_language(&language.into()).into_diagnostic()?;
+    let language = select_ts_language(Some(path));
+    parser.set_language(&language).into_diagnostic()?;
     let tree = parser
         .parse(content, None)
         .ok_or_else(|| miette::miette!("Failed to parse TypeScript content"))?;
 
-    let import_query = query_cache::get(&query_cache::TYPESCRIPT_IMPORTS)?;
-    let export_query = query_cache::get(&query_cache::TYPESCRIPT_EXPORTS)?;
+    let import_query = select_ts_query(
+        path,
+        &query_cache::TYPESCRIPT_IMPORTS,
+        &query_cache::TSX_IMPORTS,
+    )?;
+    let export_query = select_ts_query(
+        path,
+        &query_cache::TYPESCRIPT_EXPORTS,
+        &query_cache::TSX_EXPORTS,
+    )?;
     let mut exported_symbols = capture_texts(export_query, &tree, content, "export")?;
     for captures in TS_EXPORT_SPECIFIERS.captures_iter(content) {
         if let Some(specifiers) = captures.get(1) {
@@ -266,7 +275,7 @@ pub fn extract_file_bindings(path: &Path, content: &str) -> Result<Option<Vec<Fi
 
     let mut bindings = match extension {
         "rs" => extract_rust_bindings(content)?,
-        "ts" | "tsx" | "js" | "jsx" => extract_typescript_bindings(content)?,
+        "ts" | "tsx" | "js" | "jsx" => extract_typescript_bindings(path, content)?,
         "py" => extract_python_bindings(content)?,
         _ => return Ok(None),
     };
@@ -527,10 +536,10 @@ fn expand_rust_use_list(list: Node<'_>, content: &str, prefix: &str, out: &mut V
     }
 }
 
-fn extract_typescript_bindings(content: &str) -> Result<Vec<FileBinding>> {
+fn extract_typescript_bindings(path: &Path, content: &str) -> Result<Vec<FileBinding>> {
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    parser.set_language(&language.into()).into_diagnostic()?;
+    let language = select_ts_language(Some(path));
+    parser.set_language(&language).into_diagnostic()?;
     let tree = parser
         .parse(content, None)
         .ok_or_else(|| miette::miette!("Failed to parse TypeScript content for bindings"))?;

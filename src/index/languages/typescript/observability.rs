@@ -2,6 +2,7 @@ use crate::index::observability::{
     ErrorHandlingPattern, LogLevel, LoggingPattern, TelemetryPattern,
 };
 use miette::{IntoDiagnostic, Result};
+use std::path::Path;
 use tree_sitter::Parser;
 
 use super::common::{extract_ts_member_name, extract_ts_object_name};
@@ -32,10 +33,10 @@ const WINSTON_METHODS: &[(&str, LogLevel)] = &[
     ("log", LogLevel::Info),
 ];
 
-pub fn extract_logging_patterns(content: &str) -> Result<Vec<LoggingPattern>> {
+pub fn extract_logging_patterns(path: &Path, content: &str) -> Result<Vec<LoggingPattern>> {
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    parser.set_language(&language.into()).into_diagnostic()?;
+    let language = super::select_ts_language(Some(path));
+    parser.set_language(&language).into_diagnostic()?;
 
     let tree = parser
         .parse(content, None)
@@ -179,10 +180,10 @@ fn is_in_ts_test(node: tree_sitter::Node, content: &str) -> bool {
     false
 }
 
-pub fn extract_error_handling(content: &str) -> Result<Vec<ErrorHandlingPattern>> {
+pub fn extract_error_handling(path: &Path, content: &str) -> Result<Vec<ErrorHandlingPattern>> {
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    parser.set_language(&language.into()).into_diagnostic()?;
+    let language = super::select_ts_language(Some(path));
+    parser.set_language(&language).into_diagnostic()?;
 
     let tree = parser
         .parse(content, None)
@@ -274,10 +275,10 @@ fn collect_ts_error_handling(
     }
 }
 
-pub fn extract_telemetry_patterns(content: &str) -> Result<Vec<TelemetryPattern>> {
+pub fn extract_telemetry_patterns(path: &Path, content: &str) -> Result<Vec<TelemetryPattern>> {
     let mut parser = Parser::new();
-    let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-    parser.set_language(&language.into()).into_diagnostic()?;
+    let language = super::select_ts_language(Some(path));
+    parser.set_language(&language).into_diagnostic()?;
 
     let tree = parser
         .parse(content, None)
@@ -428,7 +429,7 @@ mod tests {
             }
         "#;
 
-        let patterns = extract_logging_patterns(content).unwrap();
+        let patterns = extract_logging_patterns(Path::new("a.ts"), content).unwrap();
         assert!(
             patterns
                 .iter()
@@ -455,7 +456,7 @@ mod tests {
             }
         "#;
 
-        let patterns = extract_logging_patterns(content).unwrap();
+        let patterns = extract_logging_patterns(Path::new("a.ts"), content).unwrap();
         assert!(
             patterns
                 .iter()
@@ -477,7 +478,7 @@ mod tests {
             }
         "#;
 
-        let patterns = extract_logging_patterns(content).unwrap();
+        let patterns = extract_logging_patterns(Path::new("a.ts"), content).unwrap();
         assert!(
             patterns
                 .iter()
@@ -498,7 +499,7 @@ mod tests {
             });
         "#;
 
-        let patterns = extract_logging_patterns(content).unwrap();
+        let patterns = extract_logging_patterns(Path::new("a.ts"), content).unwrap();
         let test_pattern = patterns
             .iter()
             .find(|p| p.framework == "console")
@@ -519,7 +520,7 @@ mod tests {
             }
         "#;
 
-        let patterns = extract_error_handling(content).unwrap();
+        let patterns = extract_error_handling(Path::new("a.ts"), content).unwrap();
         let try_catch = patterns
             .iter()
             .find(|p| p.framework == "try_catch")
@@ -554,7 +555,7 @@ mod tests {
             }
         "#;
 
-        let patterns = extract_error_handling(content).unwrap();
+        let patterns = extract_error_handling(Path::new("a.ts"), content).unwrap();
         let test_try = patterns
             .iter()
             .find(|p| p.framework == "try_catch" && p.in_test)

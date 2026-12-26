@@ -30,6 +30,41 @@ const TYPESCRIPT_SYMBOLS_SOURCE: &str = r#"
         (arrow_function) @arrow
     "#;
 
+const TYPESCRIPT_HANDLERS_SOURCE: &str = r#"
+        (call_expression
+          function: (member_expression
+            object: (identifier) @obj
+            property: (property_identifier) @method)
+          arguments: (arguments . (string) @route)) @call
+    "#;
+
+const TYPESCRIPT_TESTS_SOURCE: &str = r#"
+        (call_expression
+          function: (identifier) @func_name
+          arguments: (arguments (string) @test_desc)) @call
+    "#;
+
+const TYPESCRIPT_IMPORTS_SOURCE: &str = r#"
+        (import_statement source: (string (string_fragment) @import))
+        (import_require_clause source: (string (string_fragment) @import))
+    "#;
+
+const TYPESCRIPT_EXPORTS_SOURCE: &str = r#"
+        (export_statement declaration: (function_declaration name: (identifier) @export))
+        (export_statement declaration: (class_declaration name: (type_identifier) @export))
+        (export_statement declaration: (interface_declaration name: (type_identifier) @export))
+        (export_statement declaration: (type_alias_declaration name: (type_identifier) @export))
+        (export_statement declaration: (enum_declaration name: (identifier) @export))
+    "#;
+
+const TYPESCRIPT_CHUNKS_SOURCE: &str = r#"
+            (function_declaration name: (identifier) @name) @symbol
+            (class_declaration name: (type_identifier) @name) @symbol
+            (interface_declaration name: (type_identifier) @name) @symbol
+            (method_definition name: (property_identifier) @name) @symbol
+            (export_statement declaration: (function_declaration name: (identifier) @name)) @symbol
+        "#;
+
 macro_rules! queries {
     ($($name:ident: $language:expr => $source:expr;)*) => {
         $(
@@ -55,18 +90,10 @@ queries! {
           name: (identifier) @func_name)
         (attribute_item) @attr
     "#;
-    TYPESCRIPT_HANDLERS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => r#"
-        (call_expression
-          function: (member_expression
-            object: (identifier) @obj
-            property: (property_identifier) @method)
-          arguments: (arguments . (string) @route)) @call
-    "#;
-    TYPESCRIPT_TESTS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => r#"
-        (call_expression
-          function: (identifier) @func_name
-          arguments: (arguments (string) @test_desc)) @call
-    "#;
+    TYPESCRIPT_HANDLERS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => TYPESCRIPT_HANDLERS_SOURCE;
+    TSX_HANDLERS: tree_sitter_typescript::LANGUAGE_TSX => TYPESCRIPT_HANDLERS_SOURCE;
+    TYPESCRIPT_TESTS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => TYPESCRIPT_TESTS_SOURCE;
+    TSX_TESTS: tree_sitter_typescript::LANGUAGE_TSX => TYPESCRIPT_TESTS_SOURCE;
     PYTHON_SYMBOLS: tree_sitter_python::LANGUAGE => r#"
         (function_definition name: (identifier) @name) @symbol
         (class_definition name: (identifier) @name) @symbol
@@ -97,17 +124,10 @@ queries! {
         (mod_item (visibility_modifier) name: (identifier) @export)
         (type_item (visibility_modifier) name: (type_identifier) @export)
     "#;
-    TYPESCRIPT_IMPORTS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => r#"
-        (import_statement source: (string (string_fragment) @import))
-        (import_require_clause source: (string (string_fragment) @import))
-    "#;
-    TYPESCRIPT_EXPORTS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => r#"
-        (export_statement declaration: (function_declaration name: (identifier) @export))
-        (export_statement declaration: (class_declaration name: (type_identifier) @export))
-        (export_statement declaration: (interface_declaration name: (type_identifier) @export))
-        (export_statement declaration: (type_alias_declaration name: (type_identifier) @export))
-        (export_statement declaration: (enum_declaration name: (identifier) @export))
-    "#;
+    TYPESCRIPT_IMPORTS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => TYPESCRIPT_IMPORTS_SOURCE;
+    TSX_IMPORTS: tree_sitter_typescript::LANGUAGE_TSX => TYPESCRIPT_IMPORTS_SOURCE;
+    TYPESCRIPT_EXPORTS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => TYPESCRIPT_EXPORTS_SOURCE;
+    TSX_EXPORTS: tree_sitter_typescript::LANGUAGE_TSX => TYPESCRIPT_EXPORTS_SOURCE;
     PYTHON_IMPORTS: tree_sitter_python::LANGUAGE => r#"
         (import_statement name: (dotted_name) @import)
         (import_from_statement module_name: (dotted_name) @import)
@@ -125,13 +145,8 @@ queries! {
         (var_declaration (var_spec name: (identifier) @export))
     "#;
     CPP_INCLUDES: tree_sitter_cpp::LANGUAGE => r#"(preproc_include path: (_) @import)"#;
-    TYPESCRIPT_CHUNKS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => r#"
-            (function_declaration name: (identifier) @name) @symbol
-            (class_declaration name: (type_identifier) @name) @symbol
-            (interface_declaration name: (type_identifier) @name) @symbol
-            (method_definition name: (property_identifier) @name) @symbol
-            (export_statement declaration: (function_declaration name: (identifier) @name)) @symbol
-        "#;
+    TYPESCRIPT_CHUNKS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => TYPESCRIPT_CHUNKS_SOURCE;
+    TSX_CHUNKS: tree_sitter_typescript::LANGUAGE_TSX => TYPESCRIPT_CHUNKS_SOURCE;
     PYTHON_CHUNKS: tree_sitter_python::LANGUAGE => r#"
             (function_definition name: (identifier) @name) @symbol
             (class_definition name: (identifier) @name) @symbol

@@ -1,3 +1,4 @@
+use crate::index::languages::typescript;
 use crate::index::query_cache;
 use crate::index::symbols::SymbolKind;
 use miette::{IntoDiagnostic, Result, miette};
@@ -271,14 +272,18 @@ impl AstChunker {
 
     fn chunk_typescript(path: &Path, content: &str) -> Result<Vec<AstChunk>> {
         let mut parser = Parser::new();
-        let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
-        parser.set_language(&language.into()).into_diagnostic()?;
+        let language = typescript::select_ts_language(Some(path));
+        parser.set_language(&language).into_diagnostic()?;
 
         let tree = parser
             .parse(content, None)
             .ok_or_else(|| miette!("Failed to parse TypeScript content"))?;
 
-        let query = query_cache::get(&query_cache::TYPESCRIPT_CHUNKS)?;
+        let query = typescript::select_ts_query(
+            path,
+            &query_cache::TYPESCRIPT_CHUNKS,
+            &query_cache::TSX_CHUNKS,
+        )?;
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 

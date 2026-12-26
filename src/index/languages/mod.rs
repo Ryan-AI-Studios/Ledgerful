@@ -242,7 +242,7 @@ pub fn extract_routes(
 ) -> Result<Vec<ExtractedRoute>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_routes(content, symbols),
-        Some("ts") | Some("tsx") => typescript::extract_routes(content, symbols),
+        Some("ts") | Some("tsx") => typescript::extract_routes(path, content, symbols),
         Some("py") => python::extract_routes(content, symbols),
         Some("go") => go::extract_routes(content, symbols),
         Some(ext) if is_cpp_ext(ext) => cpp::extract_routes(content, symbols),
@@ -257,9 +257,7 @@ pub fn extract_data_models(
 ) -> Result<Vec<ExtractedModel>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_data_models(content, &path.to_string_lossy(), symbols),
-        Some("ts") | Some("tsx") => {
-            typescript::extract_data_models(content, &path.to_string_lossy(), symbols)
-        }
+        Some("ts") | Some("tsx") => typescript::extract_data_models(path, content, symbols),
         Some("py") => python::extract_data_models(content, &path.to_string_lossy(), symbols),
         Some("go") => go::extract_data_models(content, &path.to_string_lossy(), symbols),
         Some(ext) if is_cpp_ext(ext) => {
@@ -272,7 +270,7 @@ pub fn extract_data_models(
 pub fn extract_logging_patterns(path: &Path, content: &str) -> Result<Vec<LoggingPattern>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_logging_patterns(content),
-        Some("ts") | Some("tsx") => typescript::extract_logging_patterns(content),
+        Some("ts") | Some("tsx") => typescript::extract_logging_patterns(path, content),
         Some("py") => python::extract_logging_patterns(content),
         Some("go") => go::extract_logging_patterns(content),
         Some(ext) if is_cpp_ext(ext) => cpp::extract_logging_patterns(content),
@@ -283,7 +281,7 @@ pub fn extract_logging_patterns(path: &Path, content: &str) -> Result<Vec<Loggin
 pub fn extract_error_handling(path: &Path, content: &str) -> Result<Vec<ErrorHandlingPattern>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_error_handling(content),
-        Some("ts") | Some("tsx") => typescript::extract_error_handling(content),
+        Some("ts") | Some("tsx") => typescript::extract_error_handling(path, content),
         Some("py") => python::extract_error_handling(content),
         Some("go") => go::extract_error_handling(content),
         Some(ext) if is_cpp_ext(ext) => cpp::extract_error_handling(content),
@@ -294,7 +292,7 @@ pub fn extract_error_handling(path: &Path, content: &str) -> Result<Vec<ErrorHan
 pub fn extract_telemetry_patterns(path: &Path, content: &str) -> Result<Vec<TelemetryPattern>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("rs") => rust::extract_telemetry_patterns(content),
-        Some("ts") | Some("tsx") => typescript::extract_telemetry_patterns(content),
+        Some("ts") | Some("tsx") => typescript::extract_telemetry_patterns(path, content),
         Some("py") => python::extract_telemetry_patterns(content),
         Some("go") => go::extract_telemetry_patterns(content),
         Some(ext) if is_cpp_ext(ext) => cpp::extract_telemetry_patterns(content),
