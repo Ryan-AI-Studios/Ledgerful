@@ -310,6 +310,25 @@ fn an_inline_handler_counts_only_when_edited() {
     assert_eq!(run.reasons(), ["Public API route change: GET /users"]);
 }
 
+/// 0792: routes of a shortened script are not read, which is no removal.
+#[test]
+fn a_script_that_is_shortened_or_restored_has_no_route_changes() {
+    let line = "app.get('/users', getUsers);";
+    let long = format!("{line}{}", "f(1);".repeat(3000));
+    for (before, after) in [(line, long.as_str()), (long.as_str(), line)] {
+        let run = edit("server.js", before, after);
+        assert_eq!(run.reasons(), Vec::<String>::new());
+    }
+    let run = edit("server.js", line, "app.get('/people', getUsers);");
+    assert_eq!(
+        run.reasons(),
+        [
+            "Public API removal: GET /users",
+            "Public API route change: GET /people",
+        ]
+    );
+}
+
 #[test]
 fn a_handler_behind_a_middleware_counts() {
     let before = "function auth() {}\nfunction getUsers() {\n  return 1;\n}\nfunction other() {\n  return 2;\n}\napp.get(\"/x\", auth, getUsers);\n";

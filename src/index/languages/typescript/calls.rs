@@ -32,9 +32,10 @@ pub(crate) fn has_minified_name(path: &str) -> bool {
         .any(|end| path.ends_with(end))
 }
 
-/// Whether a script was written by a tool that shortens names, so that a call
-/// says nothing: `.min.js`, or a `.js`, `.mjs` or `.cjs` file of more than 10,000
-/// bytes with more than 110 bytes to a line.
+/// Whether a script was written by a tool that shortens names, so that its calls,
+/// routes and patterns say nothing: `.min.js`, or a `.js`, `.mjs` or `.cjs` file of
+/// more than 10,000 bytes with more than 110 bytes of code to a line. What stands
+/// in strings does not count: an image in a string shortens no name (0792).
 pub(crate) fn is_minified(path: &Path, content: &str) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let name = name.to_ascii_lowercase();
@@ -43,7 +44,40 @@ pub(crate) fn is_minified(path: &Path, content: &str) -> bool {
             .iter()
             .any(|end| name.ends_with(end))
             && content.len() > 10_000
-            && content.len() / content.lines().count().max(1) > 110)
+            && bytes_outside_strings(content) / content.lines().count().max(1) > 110)
+}
+
+/// The bytes of a script without line ends and without what stands in strings.
+fn bytes_outside_strings(content: &str) -> usize {
+    let bytes = content.as_bytes();
+    let (mut count, mut at) = (0, 0);
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        match byte {
+            b'\r' | b'\n' => {}
+            b'"' | b'\'' | b'`' => {
+                count += 2;
+                at = string_end(bytes, at, byte).unwrap_or(at);
+            }
+            _ => count += 1,
+        }
+    }
+    count
+}
+
+/// The place after the string that starts before `at`. Only one in backticks
+/// goes over lines; without an end it is none.
+fn string_end(bytes: &[u8], mut at: usize, quote: u8) -> Option<usize> {
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'\\' => at += 1,
+            b'\n' if quote != b'`' => return Some(at),
+            _ if byte == quote => return Some(at + 1),
+            _ => {}
+        }
+        at += 1;
+    }
+    (quote != b'`').then_some(bytes.len())
 }
 
 fn collect_ts_call_edges(
@@ -609,5 +643,18 @@ mod tests {
         assert_eq!(count("bundle.ts", &long), 2_000);
         let lines = format!("{line}\n").repeat(1_000);
         assert_eq!(count("bundle.js", &lines), 2_000);
+        // A long string shortens no name; code beside it can still be shortened.
+        let data = "x;".repeat(10_000);
+        for string in [
+            format!("\"{data}\""),
+            format!("'{data}\\'{data}'"),
+            format!("`{data}\n\"{data}`"),
+        ] {
+            assert_eq!(count("a.js", &format!("{line}\nx = {string};\n")), 2);
+            assert_eq!(count("a.js", &format!("x = {string};{long}")), 0);
+        }
+        // A quote in a comment ends with its line, a lone backtick is no string.
+        assert_eq!(count("a.js", &format!("// don't\n{long}")), 0);
+        assert_eq!(count("a.js", &format!("// `\n{long}")), 0);
     }
 }

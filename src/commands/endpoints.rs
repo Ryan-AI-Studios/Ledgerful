@@ -86,7 +86,7 @@ type EndpointDedupeKey = (String, String, String);
 /// Collapse stacked identical route identities to one row.
 ///
 /// Keep-best: higher `route_confidence`; then non-empty handler; then lex lower
-/// handler; then lower `id`. After dedupe, sort `path_pattern ASC`, `method ASC`,
+/// handler; then TypeScript before a script compiled from it; then lower `id`. After dedupe, sort `path_pattern ASC`, `method ASC`,
 /// `framework ASC`, then `id ASC` for multi-framework same path+method determinism.
 fn dedupe_endpoint_rows(rows: Vec<EndpointRow>) -> Vec<EndpointRow> {
     let mut best: HashMap<EndpointDedupeKey, EndpointRow> = HashMap::new();
@@ -151,8 +151,21 @@ fn endpoint_row_better_than(cand: &EndpointRow, prev: &EndpointRow) -> bool {
         return false;
     }
 
-    // 4. Lower id
+    // 4. The source, not the `dist/server.js` compiled from it
+    let (cand_source, prev_source) = (is_typescript(cand), is_typescript(prev));
+    if cand_source != prev_source {
+        return cand_source;
+    }
+
+    // 5. Lower id
     cand.id < prev.id
+}
+
+fn is_typescript(row: &EndpointRow) -> bool {
+    let file = row.file_path.as_deref().unwrap_or("");
+    [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .any(|end| file.ends_with(end))
 }
 
 /// SELECT `api_routes` with optional method/path filters, apply optional
@@ -1262,6 +1275,14 @@ mod tests {
             &row(9, "GET", "/x", Some("h"), "Axum", 1.0),
             &row(1, "GET", "/x", Some("h"), "Axum", 1.0),
         ));
+        // The source comes before the script compiled from it
+        let of_file = |id, file: &str| EndpointRow {
+            file_path: Some(file.to_string()),
+            ..row(id, "GET", "/x", Some("h"), "express", 1.0)
+        };
+        let (built, source) = (of_file(1, "dist/server.js"), of_file(9, "src/server.ts"));
+        assert!(endpoint_row_better_than(&source, &built));
+        assert!(!endpoint_row_better_than(&built, &source));
     }
 
     #[test]

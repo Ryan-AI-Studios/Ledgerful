@@ -1,6 +1,7 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
 use crate::impact::packet::{CoverageDelta, ImpactPacket};
 use crate::index::derived_rows::{self, DerivedTable};
+use crate::index::languages::typescript::is_minified;
 use crate::index::languages::{
     extract_error_handling, extract_logging_patterns, extract_telemetry_patterns,
 };
@@ -114,7 +115,9 @@ impl ObservabilityProvider {
             )
             .unwrap_or(0);
 
-        let current_count = if let Some(content) = content {
+        // The patterns of a shortened script are not read, which is no removal.
+        let read = content.filter(|text| !is_minified(&change.path, text));
+        let current_count = if let Some(content) = read {
             match extractor(&change.path, content) {
                 Ok(count) => count as i64,
                 Err(_) => previous_count,
@@ -214,19 +217,19 @@ mod tests {
     /// Logging deltas of `lib.rs`, which has one `info!`, against two stored
     /// rows. The rows are stored at schema `seeded_at`, then migrated.
     fn logging_deltas(seeded_at: usize) -> usize {
+        logging_deltas_of("lib.rs", "fn f() { tracing::info!(\"x\"); }\n", seeded_at)
+    }
+
+    fn logging_deltas_of(file: &str, text: &str, seeded_at: usize) -> usize {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("lib.rs"),
-            "fn f() { tracing::info!(\"x\"); }\n",
-        )
-        .unwrap();
+        std::fs::write(dir.path().join(file), text).unwrap();
 
         let mut conn = Connection::open_in_memory().unwrap();
         get_migrations().to_version(&mut conn, seeded_at).unwrap();
         conn.execute(
             "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
-             VALUES ('lib.rs', 'Rust', 'hash', 1, '2026-01-01T00:00:00Z')",
-            [],
+             VALUES (?1, 'Rust', 'hash', 1, '2026-01-01T00:00:00Z')",
+            [file],
         )
         .unwrap();
         let file_id = conn.last_insert_rowid();
@@ -245,7 +248,7 @@ mod tests {
         let context = EnrichmentContext {
             storage: &storage,
             config: &config,
-            file_id_map: HashMap::from([(PathBuf::from("lib.rs"), file_id)]),
+            file_id_map: HashMap::from([(PathBuf::from(file), file_id)]),
             project_root: dir.path().to_path_buf(),
             warnings: Arc::new(Mutex::new(Vec::new())),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
@@ -255,7 +258,7 @@ mod tests {
         };
         let mut packet = ImpactPacket {
             changes: vec![ChangedFile {
-                path: PathBuf::from("lib.rs"),
+                path: PathBuf::from(file),
                 status: "Modified".to_string(),
                 old_path: None,
                 is_staged: false,
@@ -273,6 +276,16 @@ mod tests {
 
         ObservabilityProvider.enrich(&context, &mut packet).unwrap();
         packet.logging_coverage_delta.len()
+    }
+
+    /// 0792: the patterns of a shortened script are not read.
+    #[test]
+    fn a_script_that_was_shortened_has_no_delta() {
+        let schema = crate::state::migrations::get_migrations_count();
+        let line = "console.log('x');";
+        assert_eq!(logging_deltas_of("a.js", line, schema), 1);
+        assert_eq!(logging_deltas_of("a.min.js", line, schema), 0);
+        assert_eq!(logging_deltas_of("a.js", &"f(1);".repeat(3000), schema), 0);
     }
 
     #[test]
