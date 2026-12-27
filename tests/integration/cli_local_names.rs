@@ -833,7 +833,7 @@ pub fn three(v: Vec<u8>) { v.into_iter().for_each(deep); }
     let expected = [
         "src/block.rs:four -> src/block.rs:3",
         "src/globbed.rs:one -> src/globbed.rs:3",
-        "src/globbed.rs:three -> src/o.rs:1",
+        // `three` hands over a name of a glob, which is never linked (0797).
         "src/globbed.rs:two -> src/o.rs:1",
         "src/imported.rs:one -> src/imported.rs:3",
         "src/imported.rs:three -> src/o.rs:1",
@@ -842,6 +842,76 @@ pub fn three(v: Vec<u8>) { v.into_iter().for_each(deep); }
         "src/nested.rs:named -> src/nested.rs:2",
         "src/nested.rs:one -> src/nested.rs:2",
         "src/nested.rs:sib -> src/nested.rs:2",
+    ];
+    assert_eq!(links(&files), expected);
+}
+
+/// A function inside another one that the outer one hands out under its name.
+#[test]
+#[allow(non_snake_case)]
+fn a_function_that_its_holder_hands_out_is_seen_outside__slow() {
+    let files = [
+        (
+            "made.py",
+            r##"def _make():
+    def help():
+        pass
+    def deep():
+        pass
+    return help, deep
+help, deep = _make()
+def run():
+    help()
+    deep()
+"##,
+        ),
+        (
+            "other.py",
+            r##"def _make():
+    def help():
+        pass
+help = unknown()
+def run():
+    help()
+"##,
+        ),
+        (
+            "wrapped.js",
+            r##"var help = /** @class */ (function () {
+  function help() {}
+  return help;
+}());
+export function run() { help(); return new help(); }
+"##,
+        ),
+        (
+            "apart.js",
+            r##"var other = (function () {
+  function help() {}
+  return help;
+}());
+export function run() { help(); }
+"##,
+        ),
+        (
+            "inside.js",
+            r##"export function outer() {
+  const { help } = build();
+  function build() {
+    function help() {}
+    return { help };
+  }
+  function run() { return [1].map(run2); }
+  function run2() { help(); }
+}
+export function far() { help(); }
+"##,
+        ),
+    ];
+    let expected = [
+        "made.py:run -> made.py:2",
+        "made.py:run -> made.py:4",
+        "wrapped.js:run -> wrapped.js:2",
     ];
     assert_eq!(links(&files), expected);
 }

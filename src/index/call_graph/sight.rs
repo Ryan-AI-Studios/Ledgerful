@@ -34,6 +34,18 @@ struct Places<'c> {
     imports: HashMap<&'c str, Vec<Span>>,
     /// The names that a function gives to all: `global name`, `window.name = ..`.
     shared: HashSet<(Span, &'c str)>,
+    /// The names of the functions that have one.
+    names: HashMap<Span, &'c str>,
+    /// The assignments to a name, see [`Places::seen_in`].
+    given: HashMap<&'c str, Vec<Given<'c>>>,
+}
+
+/// `name = value` in `scope`, a function or `None` for the file.
+struct Given<'c> {
+    scope: Option<Span>,
+    value: Span,
+    /// The function that the value is a call of.
+    called: Option<&'c str>,
 }
 
 impl Places<'_> {
@@ -51,6 +63,33 @@ impl Places<'_> {
             open = self.around[i];
         }
         None
+    }
+
+    /// The function that can see all of `name`, which stands in the function
+    /// `holder`, `None` for the whole file. That is `holder`, unless it hands the
+    /// name out: `var Row = (function () { function Row() {} return Row; })()`
+    /// and `decode = _make()` of Python.
+    fn seen_in(&self, name: &str, holder: Option<Span>) -> Option<Span> {
+        let function = holder?;
+        if self.shared.contains(&(function, name)) {
+            return None;
+        }
+        let own_name = self.names.get(&function).copied();
+        let hands_out = |given: &&Given<'_>| {
+            let outside = given
+                .scope
+                .is_none_or(|scope| scope != function && holds(scope, function.0));
+            let around = given.value.0 <= function.0 && function.1 <= given.value.1;
+            outside && (around || (given.called.is_some() && given.called == own_name))
+        };
+        let found = self
+            .given
+            .get(name)
+            .and_then(|given| given.iter().find(hands_out));
+        match found {
+            Some(given) => given.scope,
+            None => holder,
+        }
     }
 
     /// The innermost function around `at` that imports `name`.
@@ -150,9 +189,7 @@ fn holders_of<'w>(written: &'w [CallerLookupRow], places: &Places<'_>) -> Holder
     let mut holders = Holders::new();
     for row in written.iter().filter(|row| is_plain_function(row)) {
         let name = row.symbol_name.as_str();
-        let holder = places
-            .holder(span_of(row))
-            .filter(|function| !places.shared.contains(&(*function, name)));
+        let holder = places.seen_in(name, places.holder(span_of(row)));
         holders.entry(name).or_default().push(holder);
     }
     holders
@@ -160,6 +197,37 @@ fn holders_of<'w>(written: &'w [CallerLookupRow], places: &Places<'_>) -> Holder
 
 fn text<'c>(node: Node, content: &'c str) -> &'c str {
     node.utf8_text(content.as_bytes()).unwrap_or_default()
+}
+
+/// The names that the target of an assignment has: `a`, `a, b`, `{ a, b: c }`.
+fn target_names<'c>(target: Node, content: &'c str) -> Vec<&'c str> {
+    let mut names = Vec::new();
+    let mut cursor = target.walk();
+    let mut nodes = vec![target];
+    while let Some(node) = nodes.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                names.push(text(node, content));
+            }
+            "pattern_list" | "tuple_pattern" | "object_pattern" | "array_pattern" => {
+                nodes.extend(node.named_children(&mut cursor));
+            }
+            "pair_pattern" => nodes.extend(node.child_by_field_name("value")),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// The target and the value of an assignment, `None` for another node.
+fn assignment<'t>(node: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+    let (target, value) = match node.kind() {
+        "variable_declarator" => ("name", "value"),
+        "assignment" | "assignment_expression" => ("left", "right"),
+        _ => return None,
+    };
+    node.child_by_field_name(target)
+        .zip(node.child_by_field_name(value))
 }
 
 /// `None` when the file cannot be parsed.
@@ -172,15 +240,33 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
     let mut functions = Vec::new();
     let mut imports: HashMap<&'c str, Vec<Span>> = HashMap::new();
     let mut shared: HashSet<(Span, &'c str)> = HashSet::new();
+    let mut names: HashMap<Span, &'c str> = HashMap::new();
+    let mut given: HashMap<&'c str, Vec<Given<'c>>> = HashMap::new();
     let mut cursor = tree.walk();
     // Without recursion: a tree can nest deeper than the stack. With each node,
     // the function around it.
     let mut nodes = vec![(tree.root_node(), None::<Span>)];
     while let Some((node, holder)) = nodes.pop() {
         let mut inside = holder;
+        if let Some((target, value)) = assignment(node) {
+            let called = value
+                .child_by_field_name("function")
+                .filter(|function| function.kind() == "identifier")
+                .map(|function| text(function, content));
+            for name in target_names(target, content) {
+                given.entry(name).or_default().push(Given {
+                    scope: holder,
+                    value: (value.start_byte(), value.end_byte()),
+                    called,
+                });
+            }
+        }
         if kinds.contains(&node.kind()) {
             let span = (node.start_byte(), node.end_byte());
             functions.push(span);
+            if let Some(name) = node.child_by_field_name("name") {
+                names.insert(span, text(name, content));
+            }
             inside = Some(span);
         } else if let Some(function) = holder {
             match node.kind() {
@@ -236,5 +322,7 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
         around,
         imports,
         shared,
+        names,
+        given,
     })
 }
