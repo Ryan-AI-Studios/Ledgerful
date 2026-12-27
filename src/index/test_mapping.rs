@@ -1,6 +1,7 @@
 use crate::index::call_graph::call_graph_generation;
 use crate::index::content_cache::load_indexed_source;
-use crate::index::resolve::{Family, file_family};
+use crate::index::resolve::{Family, META_CALL_MODULE, file_family};
+use crate::index::symbols::META_IN_TESTS;
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,24 @@ struct IndexedFunction {
 impl IndexedFunction {
     fn is_test(&self) -> bool {
         is_test_function(&self.name, &self.path, self.language.as_deref()) || self.is_marked_test()
+    }
+
+    /// Whether its qualified name is that of an inline module around it, and not
+    /// that of a function or of a module for tests.
+    fn is_of_module(&self, qualified_name: &str) -> bool {
+        let Some(facts) = self
+            .metadata
+            .as_deref()
+            .filter(|metadata| metadata.contains(META_CALL_MODULE))
+            .and_then(|metadata| serde_json::from_str::<HashMap<String, String>>(metadata).ok())
+        else {
+            return false;
+        };
+        let around = qualified_name.rsplit_once("::").map(|(around, _)| around);
+        !facts.contains_key(META_IN_TESTS)
+            && facts
+                .get(META_CALL_MODULE)
+                .is_some_and(|modules| modules.split('\n').any(|module| Some(module) == around))
     }
 
     /// The parser saw a test attribute on it.
@@ -170,9 +189,16 @@ impl<'a> TestMapper<'a> {
 
         drop(sym_stmt);
 
+        let by_id: HashMap<i64, &IndexedFunction> =
+            all_function_rows.iter().map(|f| (f.id, f)).collect();
         for (id, name, file_id, qualified_name) in &symbol_rows {
-            // `one::help` cannot be imported, nor is it what a test is named after.
-            if qualified_name.contains("::") {
+            // `one::help` cannot be imported, nor is it what a test is named after,
+            // when `one` is a function; `small::add` of a module can (0806).
+            if qualified_name.contains("::")
+                && !by_id
+                    .get(id)
+                    .is_some_and(|f| f.is_of_module(qualified_name))
+            {
                 continue;
             }
             symbol_lookup.entry(name.clone()).or_default().push((

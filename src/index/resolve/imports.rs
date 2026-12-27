@@ -1057,7 +1057,11 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
     // from elsewhere are not all that it has: `Type::f(self)` in `impl Trait for
     // Type` calls the own `f` of the type. So such a method must be the only one.
     let beside = || {
-        let found = functions_in(input, index, krate, &module_from(&here, &path)?, name);
+        let mut found = functions_in(input, index, krate, &module_from(&here, &path)?, name);
+        // `main.rs` and `lib.rs` are both `crate`.
+        if found.len() > 1 {
+            found.retain(|c| c.file_id == input.caller_file_id);
+        }
         let found = match found.as_slice() {
             [one] => *one,
             _ => return None,
