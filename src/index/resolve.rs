@@ -533,7 +533,7 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
     matches.retain(|c| {
         c.qualified_name.contains('.') && (c.file_id == input.caller_file_id || input.reaches(c))
     });
-    Some(pick_by_name(input.caller_file_id, name, matches))
+    Some(pick_by_name(input, name, matches))
 }
 
 /// A function with the name of what is around it before its own: of an inline
