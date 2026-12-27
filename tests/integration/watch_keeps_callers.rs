@@ -281,3 +281,42 @@ fn watch_keeps_calls_and_uses_of_a_function_that_is_now_public__slow() {
     assert_eq!(uses(root), ["load 0", "save 1"]);
     assert_eq!(graph_calls(&watching), 2);
 }
+
+/// 0806: with one more function of the name in the file, a call of the one in an
+/// inline module is never given to the new one.
+#[test]
+#[allow(non_snake_case)]
+fn watch_gives_no_call_to_a_new_namesake_in_another_module__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    repository(root);
+    let inner = "pub mod inner {\n    pub fn load() {}\n}\npub fn save(a: u8) {}\n";
+    write(root, "src/util.rs", inner);
+    write(
+        root,
+        "src/run.rs",
+        "pub fn run() {\n    crate::util::inner::load();\n    crate::util::save(1);\n}\n",
+    );
+    ledgerful(root, &["index", "--incremental", "--analyze-graph"]);
+    assert_eq!(calls(root), BOTH);
+
+    let mut watching = engine(root);
+    // The new one, outside any module, has the bare name from now on.
+    write(root, "src/util.rs", &format!("pub fn load() {{}}\n{inner}"));
+    batch(
+        &mut watching,
+        root,
+        WatchEventKind::Modify,
+        &["src/util.rs"],
+    );
+    assert_eq!(calls(root), ["run -> load UNRESOLVED", BOTH[1]]);
+    assert_eq!(graph_calls(&watching), 1);
+    drop(watching);
+
+    ledgerful(root, &["index", "--incremental", "--analyze-graph"]);
+    assert_eq!(
+        calls(root),
+        ["run -> src/util.rs:inner::load RESOLVED", BOTH[1]]
+    );
+}

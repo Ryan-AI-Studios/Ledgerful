@@ -9,7 +9,7 @@ use crate::impact::packet::{
 use crate::index::languages;
 use crate::index::languages::rust::reexports::Reexport;
 use crate::index::resolve::{Family, file_family};
-use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
+use crate::index::resolve::{META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::test_mapping::is_test_path;
 use crate::util::fs::{decode_bytes_with_encoding, read_to_string_with_encoding};
@@ -510,8 +510,13 @@ fn without_comments(line: &str) -> String {
 }
 
 /// Facts that follow from the text of an item and of all others of its name, so
-/// that they change when one of the others does.
-const SHARED_FACTS: [&str; 3] = [META_CALL_SCOPE, META_CALL_PARAMS, META_MOD_FILE];
+/// that they change when one of the others does, and its place in the file.
+const SHARED_FACTS: [&str; 4] = [
+    META_CALL_SCOPE,
+    META_CALL_PARAMS,
+    META_CALL_MODULE,
+    META_MOD_FILE,
+];
 
 #[derive(PartialEq, Eq)]
 struct Fingerprint {

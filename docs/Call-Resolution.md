@@ -93,6 +93,8 @@ symbol of the same qualified name, name and kind and, for Rust, the same
 visibility and number of parameters. Other languages, and Rust rows that a
 release without these facts wrote, are matched by name and kind alone; so is a
 Rust function with neither fact, such as a `pub` one with an unknown attribute.
+Where the file has another function of the name, it must also stand in the same
+inline modules as before (0806).
 Otherwise the call is `UNRESOLVED` under the bare name until the next `index`;
 `watch` does not resolve it again. The edge of a function handed over by name is
 deleted instead (0797). The call graph reads as `incomplete` after
