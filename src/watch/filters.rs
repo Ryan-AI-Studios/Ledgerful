@@ -32,8 +32,11 @@ impl EventFilter {
     }
 
     pub fn is_allowed<P: AsRef<Utf8Path>>(&self, path: P) -> bool {
-        let path = path.as_ref();
-        !self.ignore_set.is_match(path.as_str())
+        let path = path.as_ref().as_str();
+        // On Windows a folder `Target` is `target`, and so for a pattern.
+        let ignored = self.ignore_set.is_match(path)
+            || (cfg!(windows) && self.ignore_set.is_match(path.to_lowercase()));
+        !ignored
     }
 }
 
@@ -56,6 +59,14 @@ mod tests {
         assert!(filter.is_allowed("src/main.rs"));
         assert!(filter.is_allowed("Cargo.toml"));
         assert!(filter.is_allowed("tests/common/mod.rs"));
+    }
+
+    #[test]
+    fn letter_case_of_ignored_paths() {
+        let filter = EventFilter::new(&["Generated/**".to_string()]).unwrap();
+        assert!(!filter.is_allowed("Generated/app.js"));
+        assert!(filter.is_allowed("src/App/Button.tsx"));
+        assert_eq!(filter.is_allowed("Target/debug/app"), !cfg!(windows));
     }
 
     #[test]
