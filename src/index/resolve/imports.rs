@@ -1248,20 +1248,22 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
             return taken(&binding.source_path).or_else(beside);
         }
         // Two `use` of the file give the name to different things: the nearest
-        // to the call decides. Without one, the name can come with a glob.
+        // to the call decides, also when it leads out of the project. Only when
+        // the rows say that none is in sight can the name come with a glob.
         let nearest = inline::in_sight(input, first);
-        let nearest = nearest.into_iter().find(|used| !used.is_empty());
-        if let Some(found) = nearest
-            .and_then(|used| used.into_iter().find_map(taken))
-            .or_else(beside)
-        {
+        if nearest.is_empty() {
+            return beside();
+        }
+        if let Some(used) = nearest.into_iter().find(|used| !used.is_empty()) {
+            return used.into_iter().find_map(taken).or_else(beside);
+        }
+        if let Some(found) = beside() {
             return Some(found);
         }
     }
-    let globs = input.caller_bindings.get("*")?;
-    globs
-        .source_path
-        .lines()
+    inline::globs_in_sight(input)
+        .into_iter()
+        .flatten()
         .filter_map(|glob| glob.strip_suffix("::*"))
         .find_map(|glob| through(&format!("{glob}::{first}")))
 }

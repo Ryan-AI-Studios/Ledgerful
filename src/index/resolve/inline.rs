@@ -8,7 +8,7 @@
 use super::{ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, imports, resolved, unresolved};
 use crate::index::bindings::BindingInfo;
-use crate::index::call_facts::{DECLARED_IN, INLINE_MODULES, USED_IN};
+use crate::index::call_facts::{DECLARED_IN, GLOBS_IN, INLINE_MODULES, USED_IN};
 use std::collections::{HashMap, HashSet};
 
 /// A `use` of a name, or a glob.
@@ -235,42 +235,43 @@ impl<'a> Search<'_, 'a> {
     }
 }
 
-/// The globs of the calling file that the call sees: those of its function, then
-/// of its module and of each module around it, which a `use super::*` brings in.
-/// A file without such rows has them only at its top.
+/// The globs of the calling file that the call sees, see [`in_sight`]. A file
+/// without such rows has them only at its top.
 pub(super) fn globs_in_sight<'a>(input: &ResolveInput<'a>) -> Vec<Vec<&'a str>> {
-    let sighted = in_sight(input, "*");
-    if !sighted.is_empty() {
-        return sighted;
+    if input.reach.is_some() && input.caller_bindings.contains_key(GLOBS_IN) {
+        return in_sight(input, "*");
     }
     let row = input.caller_bindings.get("*");
     let globs = row.into_iter().flat_map(|row| row.source_path.lines());
     vec![globs.collect()]
 }
 
-/// The paths of the `use` of `name`, or of `*`, from the function of the call
-/// outwards, see [`globs_in_sight`]. Empty when the file has no such row.
+/// The paths of the `use` of `name`, or of `*`, that the call sees, the nearest
+/// first: those of each function around it, those of its module, and with `use
+/// super::*` there those of the module above.
 pub(super) fn in_sight<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<Vec<&'a str>> {
     let used = used_in(input.caller_bindings, name);
     let Some(reach) = input.reach.filter(|_| !used.is_empty()) else {
         return Vec::new();
     };
-    let around = reach.around;
-    let functions = around.scope.strip_prefix(around.modules.as_str());
-    let functions = functions.unwrap_or(&around.scope);
-    let of = |module: &str, function: &dyn Fn(&str) -> bool| -> Vec<&'a str> {
+    let of = |used: &[Used<'a>], module: &str, function: &str| -> Vec<&'a str> {
         used.iter()
-            .filter(|used| used.module == module && function(used.function))
+            .filter(|used| used.module == module && used.function == function)
             .map(|used| used.path)
             .collect()
     };
+    let around = reach.around;
     let mut module = around.modules.as_str();
-    let mut levels = vec![of(module, &|function| {
-        !function.is_empty() && functions.split("::").any(|part| part == function)
-    })];
+    let functions = around.scope.strip_prefix(module);
+    let functions = functions.unwrap_or(&around.scope).rsplit("::");
+    let mut levels: Vec<Vec<&'a str>> = functions
+        .filter(|function| !function.is_empty())
+        .map(|function| of(&used, module, function))
+        .collect();
+    let globs = used_in(input.caller_bindings, "*");
     loop {
-        levels.push(of(module, &str::is_empty));
-        if module.is_empty() {
+        levels.push(of(&used, module, ""));
+        if module.is_empty() || !of(&globs, module, "").contains(&"super::*") {
             return levels;
         }
         module = module.rsplit_once("::").map_or("", |(above, _)| above);

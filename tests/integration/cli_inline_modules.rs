@@ -315,7 +315,7 @@ fn a_re_export_says_which_function_is_meant__slow() {
         "src/lib.rs",
         "pub mod named;\npub mod globbed;\npub mod hidden;\npub mod user;\npub mod all;\n\
          pub mod api;\npub mod net;\npub mod client;\npub mod far;\n\
-         pub mod one_open;\npub mod wide;\npub mod kind;\n",
+         pub mod one_open;\npub mod wide;\npub mod kind;\npub mod mock;\npub mod clock;\npub mod clocks;\n",
     );
     write(
         "src/named.rs",
@@ -362,6 +362,20 @@ fn a_re_export_says_which_function_is_meant__slow() {
          pub use crate::one_open::open;\n",
     );
     write("src/one_open.rs", "pub fn open() {}\n");
+    // The production code means the type of the standard library.
+    write(
+        "src/mock.rs",
+        "pub struct Instant;\nimpl Instant { pub fn now() {} }\n",
+    );
+    let clock = "use std::time::Instant;\npub fn run() { Instant::now(); }\n\
+         #[cfg(test)]\nmod tests {\n    use crate::mock::Instant;\n    use crate::mock::*;\n    \
+             fn NAME() { Instant::now(); }\n}\n";
+    write("src/clock.rs", &clock.replace("NAME", "unread"));
+    write(
+        "src/clocks.rs",
+        &format!("{clock}mod p {{ fn same() {{}} }}\nmod q {{ fn same() {{}} }}\n")
+            .replace("NAME", "mocked"),
+    );
     write(
         "src/kind.rs",
         "pub struct Kind;\nimpl Kind { pub fn make() {} }\n\
@@ -381,6 +395,9 @@ fn a_re_export_says_which_function_is_meant__slow() {
          pub fn by_wide() { crate::wide::open() }\n\
          pub fn by_kind() { crate::kind::start() }\n\
          mod inner {\n    use crate::net::sync::*;\n    pub fn inner_glob() { connect() }\n}\n\
+         mod apart {\n    use other::*;\n    pub fn from_other() { connect() }\n}\n\
+         pub fn outer() {\n    use crate::net::aio::*;\n    \
+             fn nested() { use crate::net::sync::*; connect() }\n    connect()\n}\n\
          pub fn by_api() { crate::api::send() }\n\
          pub fn by_front() { crate::api::front::send() }\n",
     );
@@ -401,6 +418,9 @@ fn a_re_export_says_which_function_is_meant__slow() {
         "client:by_kind -> kind:start:5",
         "client:by_wide -> one_open:open:1",
         "client:inner_glob -> net:connect:1",
+        "client:nested -> net:connect:1",
+        "client:outer -> net:aio::connect:2",
+        "clocks:mocked -> mock:Instant.now:2",
         "globbed:inner -> globbed:load:1",
         "globbed:plain_glob -> globbed:safe::load:2",
         "kind:go -> kind:Kind.make:2",
