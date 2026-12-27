@@ -26,6 +26,7 @@ pub mod incremental;
 pub mod languages;
 pub mod metrics;
 pub mod migrations;
+pub(crate) mod module_exports;
 /// Module path derivation from source file paths (0092).
 pub mod module_path;
 pub(crate) mod nesting;

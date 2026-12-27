@@ -3,8 +3,8 @@ use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
 use crate::index::call_facts::INLINE_MODULES;
 use crate::index::call_graph::{
-    CallEdge, CallerIndex, CallerLookupRow, FileUseCollector, INSERT_FILE_USE, Sight, around_call,
-    keeps_row, lookup_caller_id, resolve_edge,
+    CallEdge, CallerIndex, CallerLookupRow, FileUseCollector, INSERT_FILE_USE, Receivers, Sight,
+    around_call, keeps_row, lookup_caller_id, resolve_edge,
 };
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::incoming_calls;
@@ -483,6 +483,7 @@ impl IncrementalSyncEngine {
             let content = item.content.as_deref().unwrap_or("");
             let sight = Sight::new(std::path::Path::new(&relative), content, &caller_lookup);
             let mut uses = FileUseCollector::new(file_id, &relative, content);
+            let receivers = Receivers::new(&relative, content);
             for call in &item.calls {
                 let caller = lookup_caller_id(&call.caller_name, call.at, &callers, all_written);
                 if caller.is_none() && !uses.takes(call) {
@@ -497,7 +498,9 @@ impl IncrementalSyncEngine {
                 let caller_module = symbol_maps.module_path_by_file.get(&file_id);
                 let inline = caller_bindings.contains_key(INLINE_MODULES);
                 let around = around_call(&callers, call.at, inline, &nesting, all_written);
+                let receiver = receivers.of(call);
                 let mut reach = Reach::of(&symbol_maps.rust_facts, call, &around);
+                reach.receiver = &receiver;
                 if sight.hides(&call.callee_name, call.at, all_written) {
                     reach.unseen = Some(&call.callee_name);
                 }

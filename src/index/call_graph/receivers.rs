@@ -1,0 +1,1035 @@
+//! Which module the name in front of `lib.work` is where the call stands
+//! (0803), by the scopes of the file.
+//!
+//! A name that anything else than an import binds there, such as a parameter, a
+//! local, a class or a later assignment, is no module.
+
+use super::types::{CallEdge, VALUE_EVIDENCE};
+use crate::index::call_facts::{loaded, pattern_names, string_of};
+use crate::index::languages::python::{capture_names, parameter_names, target_names};
+use crate::index::languages::typescript::select_ts_language;
+use crate::index::module_exports::suppresses;
+use crate::index::resolve::{Family, ModuleRef, file_family};
+use std::cell::OnceCell;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use tree_sitter::{Language, Node, Parser};
+
+/// What a binding gives its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Imported {
+    of: ModuleRef,
+    /// `import a.b` of Python, which also makes `a.b` reachable.
+    plain: bool,
+}
+
+#[derive(Debug)]
+enum To {
+    /// `until` is where the code ends that surely has it: the end of its
+    /// branch, `usize::MAX` for a statement that always runs.
+    Module(Imported, usize),
+    Other,
+    /// `name = None`, the place of a module that is missing. `always` when
+    /// the statement is in no branch.
+    Cleared {
+        always: bool,
+    },
+}
+
+/// What a binding leaves of the name, see [`To`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Left {
+    /// `which` of [`Name::modules`].
+    Module {
+        until: usize,
+        which: usize,
+    },
+    Other,
+    Nothing,
+}
+
+/// What one scope says of a name.
+#[derive(Default)]
+struct Name {
+    modules: Vec<Imported>,
+    /// Where it is bound, and what that leaves.
+    places: Vec<(usize, Left)>,
+    /// The imports in a function with `global` for it: where, and which of
+    /// `modules`, the first place of each. It has run or not from there on.
+    lifted: Vec<(usize, usize)>,
+    /// Where such a function first binds it to something else.
+    lifted_other: Option<usize>,
+    other: bool,
+}
+
+impl Name {
+    /// The modules that the name can be for the code at `at`, which runs from
+    /// top to bottom. None when some branch before gives it something else.
+    fn modules_at(&self, at: usize) -> Vec<&Imported> {
+        if self.lifted_other.is_some_and(|other| other < at) {
+            return Vec::new();
+        }
+        let before = self.places.partition_point(|place| place.0 < at);
+        let mut modules = Vec::new();
+        for (_, left) in self.places[..before].iter().rev() {
+            match *left {
+                Left::Module { until, which } => {
+                    modules.push(which);
+                    // An import that surely ran takes the name from the others.
+                    if until == usize::MAX || at < until {
+                        break;
+                    }
+                }
+                Left::Other => return Vec::new(),
+                Left::Nothing if modules.is_empty() => break,
+                Left::Nothing => {}
+            }
+        }
+        let lifted = self.lifted.iter().filter(|(place, _)| *place < at);
+        modules.extend(lifted.map(|(_, which)| *which));
+        self.each(modules)
+    }
+
+    /// The modules of `which`, each of them once.
+    fn each(&self, mut which: Vec<usize>) -> Vec<&Imported> {
+        which.sort_unstable();
+        which.dedup();
+        which
+            .into_iter()
+            .map(|which| &self.modules[which])
+            .collect()
+    }
+
+    /// The modules that it can be when all of its scope has run.
+    fn modules_after(&self) -> Vec<&Imported> {
+        let sure = |place: &&(usize, Left)| matches!(place.1, Left::Module { until, .. } if until == usize::MAX);
+        let from = self.places.iter().rfind(sure).map_or(0, |place| place.0);
+        let after = self.places.iter().filter(|place| place.0 >= from);
+        let which = after
+            .filter_map(|(_, left)| match *left {
+                Left::Module { which, .. } => Some(which),
+                _ => None,
+            })
+            .chain(self.lifted.iter().map(|(_, which)| *which));
+        self.each(which.collect())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Module,
+    Function,
+    Class,
+    /// A comprehension of Python or a block of a script.
+    Block,
+}
+
+struct Scope<'c> {
+    start: usize,
+    end: usize,
+    parent: Option<usize>,
+    kind: Kind,
+    names: HashMap<&'c str, Name>,
+    /// Python's `global` and `nonlocal`.
+    globals: HashSet<&'c str>,
+    nonlocals: HashSet<&'c str>,
+    /// `a` and `a.b` of `import a.b`.
+    dotted: HashSet<&'c str>,
+}
+
+/// A binding as it is found: the scope, the name, what and where.
+struct Found<'c> {
+    scope: usize,
+    name: &'c str,
+    to: To,
+    at: usize,
+}
+
+struct Scopes<'c> {
+    scopes: Vec<Scope<'c>>,
+    /// The scopes by start, an outer one first.
+    order: Vec<usize>,
+    /// Names that a script assigns to somewhere.
+    reassigned: HashSet<&'c str>,
+    python: bool,
+}
+
+/// The receivers of one file, read when first asked.
+pub(crate) struct Receivers<'c> {
+    path: &'c str,
+    content: &'c str,
+    read: OnceCell<Option<Scopes<'c>>>,
+}
+
+impl<'c> Receivers<'c> {
+    pub(crate) fn new(path: &'c str, content: &'c str) -> Self {
+        Self {
+            path,
+            content,
+            read: OnceCell::new(),
+        }
+    }
+
+    /// The modules that the receiver of `call` can be; empty when it is none.
+    pub(crate) fn of(&self, call: &CallEdge) -> Vec<ModuleRef> {
+        let handed = call.evidence.starts_with(VALUE_EVIDENCE);
+        if !handed && !call.evidence.starts_with("method_call:") {
+            return Vec::new();
+        }
+        let (Some((receiver, _)), Some(at)) = (call.callee_name.rsplit_once('.'), call.at) else {
+            return Vec::new();
+        };
+        self.read
+            .get_or_init(|| read(self.path, self.content))
+            .as_ref()
+            .map_or_else(Vec::new, |scopes| scopes.find(receiver, at))
+    }
+}
+
+impl Scopes<'_> {
+    fn innermost(&self, at: usize) -> Option<usize> {
+        let after = self.order.partition_point(|&i| self.scopes[i].start <= at);
+        let mut open = self.order[..after].last().copied();
+        while let Some(i) = open {
+            if at < self.scopes[i].end {
+                return Some(i);
+            }
+            open = self.scopes[i].parent;
+        }
+        None
+    }
+
+    fn find(&self, receiver: &str, at: usize) -> Vec<ModuleRef> {
+        let root = receiver.split('.').next().unwrap_or(receiver);
+        // A script has a module by one name only.
+        if !self.python && (root != receiver || self.reassigned.contains(root)) {
+            return Vec::new();
+        }
+        let first = self.innermost(at);
+        let mut open = first;
+        let mut in_function = false;
+        while let Some(i) = open {
+            let scope = &self.scopes[i];
+            if self.python && i != 0 && scope.globals.contains(root) {
+                in_function |= scope.kind == Kind::Function;
+                open = Some(0);
+                continue;
+            }
+            // Only the code of a class body itself sees its names.
+            if (scope.kind != Kind::Class || first == Some(i))
+                && let Some(name) = scope.names.get(root)
+            {
+                return self.modules_of(scope, name, receiver, at, in_function);
+            }
+            in_function |= scope.kind == Kind::Function;
+            open = scope.parent;
+        }
+        Vec::new()
+    }
+
+    fn modules_of(
+        &self,
+        scope: &Scope,
+        name: &Name,
+        receiver: &str,
+        at: usize,
+        in_function: bool,
+    ) -> Vec<ModuleRef> {
+        // A module and a class body of Python run from top to bottom.
+        let runs_once = self.python && matches!(scope.kind, Kind::Module | Kind::Class);
+        let modules = if runs_once && !in_function {
+            name.modules_at(at)
+        } else if name.other {
+            Vec::new()
+        } else if runs_once {
+            name.modules_after()
+        } else {
+            name.modules.iter().collect()
+        };
+        if modules.is_empty() {
+            return Vec::new();
+        }
+        if receiver.contains('.') {
+            let reachable =
+                scope.dotted.contains(receiver) && modules.iter().all(|imported| imported.plain);
+            return if reachable {
+                vec![ModuleRef {
+                    module: receiver.to_string(),
+                    member: None,
+                }]
+            } else {
+                Vec::new()
+            };
+        }
+        modules
+            .into_iter()
+            .map(|imported| imported.of.clone())
+            .collect()
+    }
+}
+
+fn text<'c>(node: Node, content: &'c str) -> &'c str {
+    node.utf8_text(content.as_bytes()).unwrap_or_default()
+}
+
+fn parts(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|part| !part.is_extra())
+        .collect()
+}
+
+/// What the walk over a file has found.
+struct Walk<'c> {
+    content: &'c str,
+    scopes: Vec<Scope<'c>>,
+    found: Vec<Found<'c>>,
+    reassigned: HashSet<&'c str>,
+}
+
+impl<'c> Walk<'c> {
+    fn open(&mut self, node: Node, parent: Option<usize>, kind: Kind) -> usize {
+        self.scopes.push(Scope {
+            start: node.start_byte(),
+            end: node.end_byte(),
+            parent,
+            kind,
+            names: HashMap::new(),
+            globals: HashSet::new(),
+            nonlocals: HashSet::new(),
+            dotted: HashSet::new(),
+        });
+        self.scopes.len() - 1
+    }
+
+    fn bind(&mut self, scope: usize, name: &'c str, to: To, at: usize) {
+        self.found.push(Found {
+            scope,
+            name,
+            to,
+            at,
+        });
+    }
+
+    fn others(&mut self, scope: usize, names: Vec<&'c str>, at: usize) {
+        for name in names {
+            self.bind(scope, name, To::Other, at);
+        }
+    }
+
+    fn module(&mut self, scope: usize, name: &'c str, module: &str, at: usize, until: usize) {
+        let imported = Imported {
+            of: ModuleRef {
+                module: module.to_string(),
+                member: None,
+            },
+            plain: false,
+        };
+        self.bind(scope, name, To::Module(imported, until), at);
+    }
+
+    /// Put each binding into its scope, once `global` is known everywhere.
+    fn finish(mut self, python: bool) -> Scopes<'c> {
+        // The last `name = None` of a name counts.
+        let mut cleared: HashMap<(usize, &'c str), usize> = HashMap::new();
+        for found in std::mem::take(&mut self.found) {
+            let mut scope = found.scope;
+            if python && self.scopes[scope].globals.contains(found.name) {
+                scope = 0;
+            } else if python && self.scopes[scope].nonlocals.contains(found.name) {
+                while let Some(parent) = self.scopes[scope].parent {
+                    scope = parent;
+                    if self.scopes[scope].kind == Kind::Function {
+                        break;
+                    }
+                }
+            }
+            // Bound from inside a function, nobody knows when.
+            let here = scope == found.scope;
+            let ordered = matches!(self.scopes[scope].kind, Kind::Module | Kind::Class);
+            let name = self.scopes[scope].names.entry(found.name).or_default();
+            match found.to {
+                To::Module(imported, until) => {
+                    let which = name.modules.iter().position(|m| *m == imported);
+                    let which = which.unwrap_or_else(|| {
+                        name.modules.push(imported);
+                        name.modules.len() - 1
+                    });
+                    if here {
+                        name.places.push((found.at, Left::Module { until, which }));
+                    } else {
+                        match name.lifted.iter_mut().find(|lifted| lifted.1 == which) {
+                            Some(lifted) => lifted.0 = lifted.0.min(found.at),
+                            None => name.lifted.push((found.at, which)),
+                        }
+                    }
+                }
+                To::Other => {
+                    if here {
+                        name.places.push((found.at, Left::Other));
+                    } else {
+                        let first = name.lifted_other.map_or(found.at, |at| at.min(found.at));
+                        name.lifted_other = Some(first);
+                    }
+                    name.other = true;
+                }
+                To::Cleared { always } => {
+                    name.places.push((found.at, Left::Nothing));
+                    name.other |= !ordered;
+                    if always && ordered && here {
+                        let last = cleared.entry((scope, found.name)).or_default();
+                        *last = found.at.max(*last);
+                    }
+                }
+            }
+        }
+        for scope in &mut self.scopes {
+            for name in scope.names.values_mut() {
+                name.places.sort_unstable();
+            }
+        }
+        // A later `name = None` takes the module away.
+        for ((scope, name), at) in cleared {
+            if let Some(name) = self.scopes[scope].names.get_mut(name)
+                && (name.lifted.iter().any(|place| place.0 < at)
+                    || name
+                        .places
+                        .iter()
+                        .any(|place| matches!(place.1, Left::Module { .. }) && place.0 < at))
+            {
+                name.other = true;
+            }
+        }
+        let mut order: Vec<usize> = (0..self.scopes.len()).collect();
+        order.sort_unstable_by_key(|&i| (self.scopes[i].start, Reverse(self.scopes[i].end), i));
+        Scopes {
+            scopes: self.scopes,
+            order,
+            reassigned: self.reassigned,
+            python,
+        }
+    }
+}
+
+/// `None` for a file that imports nothing or cannot be parsed.
+fn read<'c>(path: &str, content: &'c str) -> Option<Scopes<'c>> {
+    let python = match file_family(path)? {
+        Family::Python => true,
+        Family::Script => false,
+        _ => return None,
+    };
+    if !content.contains("import") && (python || !content.contains("require")) {
+        return None;
+    }
+    let language: Language = if python {
+        tree_sitter_python::LANGUAGE.into()
+    } else {
+        select_ts_language(Some(Path::new(path)))
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&language).ok()?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content).ok()?;
+    let mut walk = Walk {
+        content,
+        scopes: Vec::new(),
+        found: Vec::new(),
+        reassigned: HashSet::new(),
+    };
+    let root = tree.root_node();
+    let module = walk.open(root, None, Kind::Module);
+    // The scope of all of the file, also before its first statement.
+    walk.scopes[module].start = 0;
+    walk.scopes[module].end = usize::MAX;
+    if python {
+        walk_python(&mut walk, root);
+    } else {
+        walk_script(&mut walk, root);
+    }
+    Some(walk.finish(python))
+}
+
+/// Without recursion, as a generated file can nest deeper than the stack. With
+/// each node, its scope and where the branch ends that it is in.
+fn walk_python(walk: &mut Walk<'_>, root: Node) {
+    let content = walk.content;
+    let mut nodes = vec![(root, 0usize, usize::MAX)];
+    while let Some((node, scope, until)) = nodes.pop() {
+        let at = node.start_byte();
+        let mut inside = scope;
+        match node.kind() {
+            "function_definition" | "lambda" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    walk.bind(scope, text(name, content), To::Other, at);
+                }
+                inside = walk.open(node, Some(scope), Kind::Function);
+                if let Some(parameters) = node.child_by_field_name("parameters") {
+                    let names = parameter_names(parameters, content);
+                    walk.others(inside, names, at);
+                }
+            }
+            "class_definition" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    walk.bind(scope, text(name, content), To::Other, at);
+                }
+                inside = walk.open(node, Some(scope), Kind::Class);
+            }
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                inside = walk.open(node, Some(scope), Kind::Block);
+            }
+            "import_statement" => import_python(walk, node, scope, until),
+            "import_from_statement" => from_python(walk, node, scope, until),
+            "assignment" => assignment_python(walk, node, scope, until == usize::MAX),
+            "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    let mut names = Vec::new();
+                    target_names(left, content, &mut names);
+                    walk.others(scope, names, at);
+                }
+            }
+            "named_expression" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    // `:=` in a comprehension binds around it.
+                    let mut around = scope;
+                    while walk.scopes[around].kind == Kind::Block
+                        && let Some(parent) = walk.scopes[around].parent
+                    {
+                        around = parent;
+                    }
+                    walk.bind(around, text(name, content), To::Other, at);
+                }
+            }
+            "as_pattern" | "except_clause" => {
+                if let Some(alias) = node.child_by_field_name("alias") {
+                    let mut names = Vec::new();
+                    target_names(alias, content, &mut names);
+                    walk.others(scope, names, at);
+                }
+            }
+            "case_clause" => {
+                let mut names = Vec::new();
+                for pattern in parts(node) {
+                    if pattern.kind() == "case_pattern" {
+                        capture_names(pattern, content, &mut names);
+                    }
+                }
+                walk.others(scope, names, at);
+            }
+            "global_statement" => {
+                for name in parts(node) {
+                    walk.scopes[scope].globals.insert(text(name, content));
+                }
+            }
+            "nonlocal_statement" => {
+                for name in parts(node) {
+                    walk.scopes[scope].nonlocals.insert(text(name, content));
+                }
+            }
+            _ => {}
+        }
+        let branches = matches!(
+            node.kind(),
+            "if_statement"
+                | "elif_clause"
+                | "else_clause"
+                | "try_statement"
+                | "except_clause"
+                | "except_group_clause"
+                | "for_statement"
+                | "while_statement"
+                | "match_statement"
+                | "case_clause"
+        ) || node.kind() == "with_statement" && suppresses(node, content);
+        let until = match node.kind() {
+            "function_definition" | "class_definition" => usize::MAX,
+            _ => until,
+        };
+        let mut cursor = node.walk();
+        nodes.extend(node.named_children(&mut cursor).map(|child| {
+            // `finally` always runs.
+            let until = if branches && child.kind() != "finally_clause" {
+                child.end_byte()
+            } else {
+                until
+            };
+            (child, inside, until)
+        }));
+    }
+}
+
+fn import_python(walk: &mut Walk<'_>, node: Node, scope: usize, until: usize) {
+    let content = walk.content;
+    let at = node.start_byte();
+    let mut cursor = node.walk();
+    let names: Vec<Node> = node.children_by_field_name("name", &mut cursor).collect();
+    for name in names {
+        if let Some(alias) = name.child_by_field_name("alias")
+            && let Some(module) = name.child_by_field_name("name")
+        {
+            walk.module(
+                scope,
+                text(alias, content),
+                text(module, content),
+                at,
+                until,
+            );
+        } else if let Some(first) = name.named_child(0) {
+            let path = text(name, content);
+            let first = text(first, content);
+            let prefixes = path.match_indices('.').map(|(end, _)| &path[..end]);
+            walk.scopes[scope].dotted.extend(prefixes.chain([path]));
+            let imported = Imported {
+                of: ModuleRef {
+                    module: first.to_string(),
+                    member: None,
+                },
+                plain: true,
+            };
+            walk.bind(scope, first, To::Module(imported, until), at);
+        }
+    }
+}
+
+fn from_python(walk: &mut Walk<'_>, node: Node, scope: usize, until: usize) {
+    let content = walk.content;
+    let at = node.start_byte();
+    let Some(module) = node.child_by_field_name("module_name") else {
+        return;
+    };
+    let module = text(module, content);
+    let mut cursor = node.walk();
+    let names: Vec<Node> = node.children_by_field_name("name", &mut cursor).collect();
+    for name in names {
+        let member = name.child_by_field_name("name").unwrap_or(name);
+        let bound = name.child_by_field_name("alias").unwrap_or(member);
+        let imported = Imported {
+            of: ModuleRef {
+                module: module.to_string(),
+                member: Some(text(member, content).to_string()),
+            },
+            plain: false,
+        };
+        walk.bind(scope, text(bound, content), To::Module(imported, until), at);
+    }
+}
+
+fn assignment_python(walk: &mut Walk<'_>, node: Node, scope: usize, always: bool) {
+    let content = walk.content;
+    let (Some(left), Some(mut value)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        // `name: T` alone binds nothing.
+        return;
+    };
+    while value.kind() == "assignment"
+        && let Some(right) = value.child_by_field_name("right")
+    {
+        value = right;
+    }
+    let mut names = Vec::new();
+    target_names(left, content, &mut names);
+    for name in names {
+        let to = if value.kind() == "none" {
+            To::Cleared { always }
+        } else {
+            To::Other
+        };
+        walk.bind(scope, name, to, node.start_byte());
+    }
+}
+
+/// Without recursion. With each node, its block and its function.
+fn walk_script(walk: &mut Walk<'_>, root: Node) {
+    let content = walk.content;
+    let mut nodes = vec![(root, 0usize, 0usize)];
+    while let Some((node, block, function)) = nodes.pop() {
+        let at = node.start_byte();
+        let mut inside = (block, function);
+        let name = node.child_by_field_name("name");
+        match node.kind() {
+            "function_declaration"
+            | "function_expression"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "arrow_function"
+            | "method_definition" => {
+                let declared = matches!(
+                    node.kind(),
+                    "function_declaration" | "generator_function_declaration"
+                );
+                if declared && let Some(name) = name {
+                    walk.bind(block, text(name, content), To::Other, at);
+                }
+                let scope = walk.open(node, Some(block), Kind::Function);
+                inside = (scope, scope);
+                // The own name of a function expression holds inside it.
+                if matches!(node.kind(), "function_expression" | "generator_function")
+                    && let Some(name) = name
+                {
+                    walk.bind(scope, text(name, content), To::Other, at);
+                }
+                for field in ["parameter", "parameters"] {
+                    if let Some(parameters) = node.child_by_field_name(field) {
+                        let names = pattern_names(parameters, content);
+                        walk.others(scope, names, at);
+                    }
+                }
+            }
+            "statement_block" | "switch_body" | "for_statement" => {
+                inside.0 = walk.open(node, Some(block), Kind::Block);
+            }
+            "catch_clause" => {
+                inside.0 = walk.open(node, Some(block), Kind::Block);
+                if let Some(parameter) = node.child_by_field_name("parameter") {
+                    let names = pattern_names(parameter, content);
+                    walk.others(inside.0, names, at);
+                }
+            }
+            "for_in_statement" => {
+                inside.0 = walk.open(node, Some(block), Kind::Block);
+                if let Some(left) = node.child_by_field_name("left") {
+                    let names = pattern_names(left, content);
+                    match node.child_by_field_name("kind") {
+                        Some(kind) if text(kind, content) == "var" => {
+                            walk.others(function, names, at);
+                        }
+                        Some(_) => walk.others(inside.0, names, at),
+                        None => walk.reassigned.extend(names),
+                    }
+                }
+            }
+            "class" => {
+                if let Some(name) = name {
+                    inside.0 = walk.open(node, Some(block), Kind::Block);
+                    walk.bind(inside.0, text(name, content), To::Other, at);
+                }
+            }
+            "class_declaration"
+            | "abstract_class_declaration"
+            | "enum_declaration"
+            | "internal_module"
+            | "import_alias" => {
+                if let Some(name) = name.or_else(|| node.named_child(0))
+                    && matches!(name.kind(), "identifier" | "type_identifier")
+                {
+                    walk.bind(block, text(name, content), To::Other, at);
+                }
+            }
+            "lexical_declaration" => declaration_script(walk, node, block),
+            "variable_declaration" => declaration_script(walk, node, function),
+            "import_statement" => import_script(walk, node, block),
+            "assignment_expression" | "augmented_assignment_expression" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    let names = pattern_names(left, content);
+                    walk.reassigned.extend(names);
+                }
+            }
+            "update_expression" => {
+                if let Some(argument) = node.child_by_field_name("argument")
+                    && argument.kind() == "identifier"
+                {
+                    walk.reassigned.insert(text(argument, content));
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        nodes.extend(
+            node.named_children(&mut cursor)
+                .map(|child| (child, inside.0, inside.1)),
+        );
+    }
+}
+
+/// `const a = require('./a')` gives `a` the module; every other declaration
+/// gives its names a value.
+fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
+    let content = walk.content;
+    for declarator in parts(node) {
+        let Some(name) = declarator.child_by_field_name("name") else {
+            continue;
+        };
+        let at = declarator.start_byte();
+        let module = declarator
+            .child_by_field_name("value")
+            .and_then(|value| loaded(value, content));
+        match module {
+            Some(module) if name.kind() == "identifier" => {
+                walk.module(scope, text(name, content), module, at, usize::MAX);
+            }
+            _ => {
+                let names = pattern_names(name, content);
+                walk.others(scope, names, at);
+            }
+        }
+    }
+}
+
+fn import_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
+    let content = walk.content;
+    let at = node.start_byte();
+    // `import type * as ns` gives no value.
+    let mut cursor = node.walk();
+    if node.children(&mut cursor).any(|part| part.kind() == "type") {
+        return;
+    }
+    let source = node
+        .child_by_field_name("source")
+        .and_then(|source| string_of(source, content));
+    for clause in parts(node) {
+        if clause.kind() == "import_require_clause"
+            && let Some(name) = clause.named_child(0)
+            && let Some(source) = clause.child_by_field_name("source")
+            && let Some(module) = string_of(source, content)
+        {
+            walk.module(scope, text(name, content), module, at, usize::MAX);
+        }
+        if clause.kind() != "import_clause" {
+            continue;
+        }
+        for part in parts(clause) {
+            match part.kind() {
+                "identifier" => walk.bind(scope, text(part, content), To::Other, at),
+                "namespace_import" => {
+                    if let Some(name) = parts(part).first().copied()
+                        && let Some(module) = source
+                    {
+                        walk.module(scope, text(name, content), module, at, usize::MAX);
+                    }
+                }
+                "named_imports" => {
+                    for specifier in parts(part) {
+                        if let Some(name) = specifier
+                            .child_by_field_name("alias")
+                            .or_else(|| specifier.child_by_field_name("name"))
+                        {
+                            walk.bind(scope, text(name, content), To::Other, at);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The module of the receiver of the only `x.go` or `x.y.go` call, marked
+    /// by `@`, as `module` or `module:member`.
+    fn module_at(file: &str, content: &str, receiver: &str) -> Vec<String> {
+        let at = content.find('@').unwrap();
+        let content = content.replacen('@', "", 1);
+        let mut modules: Vec<String> = read(file, &content)
+            .map(|scopes| scopes.find(receiver, at))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|of| match of.member {
+                Some(member) => format!("{}:{member}", of.module),
+                None => of.module,
+            })
+            .collect();
+        // Their order says nothing.
+        modules.sort_unstable();
+        modules
+    }
+
+    #[test]
+    fn a_python_name_is_a_module_only_where_an_import_binds_it() {
+        for (content, receiver, expected) in [
+            ("import lib\ndef f():\n    @lib.go()\n", "lib", &["lib"][..]),
+            ("def f():\n    import lib\n    @lib.go()\n", "lib", &["lib"]),
+            ("from pkg import lib\n@lib.go()\n", "lib", &["pkg:lib"]),
+            ("from . import lib as rel\n@rel.go()\n", "rel", &[".:lib"]),
+            ("import pkg.lib\n@pkg.lib.go()\n", "pkg.lib", &["pkg.lib"]),
+            ("import pkg.lib\n@pkg.go()\n", "pkg", &["pkg"]),
+            ("import pkg.lib as pl\n@pl.go()\n", "pl", &["pkg.lib"]),
+            (
+                "try:\n    import lib\nexcept ImportError:\n    lib = None\ndef f():\n    @lib.go()\n",
+                "lib",
+                &["lib"],
+            ),
+            (
+                "import lib\nclass C:\n    lib = 1\n    def f(self):\n        @lib.go()\n",
+                "lib",
+                &["lib"],
+            ),
+            ("import lib\ndef f(lib):\n    @lib.go()\n", "lib", &[]),
+            (
+                "import lib\ndef f():\n    @lib.go()\n    lib = make()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "import lib\ndef f():\n    lib = None\n    @lib.go()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "import lib\ndef f():\n    for lib in all():\n        @lib.go()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "import lib\nlib = make()\ndef f():\n    @lib.go()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "import lib\nlib = None\ndef f():\n    @lib.go()\n",
+                "lib",
+                &[],
+            ),
+            ("import lib\n@lib.go()\nlib = make()\n", "lib", &["lib"]),
+            ("import lib\nlib = make()\n@lib.go()\n", "lib", &[]),
+            ("@lib.go()\nimport lib\n", "lib", &[]),
+            // The last import has the name.
+            (
+                "import lib\nfrom ext import lib\ndef f():\n    @lib.go()\n",
+                "lib",
+                &["ext:lib"],
+            ),
+            (
+                "import lib\nimport ext.b as lib\n@lib.go()\n",
+                "lib",
+                &["ext.b"],
+            ),
+            (
+                "try:\n    import a as lib\nexcept ImportError:\n    import b as lib\n\
+                 def f():\n    @lib.go()\n",
+                "lib",
+                &["a", "b"],
+            ),
+            // One branch gives something else.
+            (
+                "if X:\n    lib = make()\nelse:\n    import lib\n@lib.go()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "if X:\n    lib = make()\nelse:\n    import lib\n    @lib.go()\n",
+                "lib",
+                &["lib"],
+            ),
+            (
+                "if X:\n    lib = make()\nimport lib\n@lib.go()\n",
+                "lib",
+                &["lib"],
+            ),
+            (
+                "lib = None\nif X:\n    import lib\n@lib.go()\n",
+                "lib",
+                &["lib"],
+            ),
+            (
+                "import lib\nif X:\n    lib = make()\nif Y:\n    import lib\n@lib.go()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "try:\n    lib = make()\nfinally:\n    import lib\n@lib.go()\n",
+                "lib",
+                &["lib"],
+            ),
+            (
+                "class A:\n    if X:\n        lib = make()\n    else:\n        import lib\n    @lib.go()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "import lib\nclass lib:\n    pass\ndef f():\n    @lib.go()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "import lib\ndef f():\n    global lib\n    lib = 1\ndef g():\n    @lib.go()\n",
+                "lib",
+                &[],
+            ),
+            // From inside a function nobody knows when, so it stays possible.
+            (
+                "def f():\n    global lib\n    import b as lib\nimport a as lib\ndef g():\n    @lib.go()\n",
+                "lib",
+                &["a", "b"],
+            ),
+            (
+                "def f():\n    global lib\n    import b as lib\nimport a as lib\n@lib.go()\n",
+                "lib",
+                &["a", "b"],
+            ),
+            (
+                "import a as lib\n@lib.go()\ndef f():\n    global lib\n    import b as lib\n",
+                "lib",
+                &["a"],
+            ),
+            (
+                "def f():\n    global lib\n    lib = make()\nimport a as lib\n@lib.go()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "import a as lib\nwith suppress(ImportError):\n    import b as lib\ndef g():\n    @lib.go()\n",
+                "lib",
+                &["a", "b"],
+            ),
+            (
+                "def g():\n    import lib\ndef f():\n    @lib.go()\n",
+                "lib",
+                &[],
+            ),
+            ("import pkg\ndef f():\n    @pkg.lib.go()\n", "pkg.lib", &[]),
+        ] {
+            assert_eq!(module_at("a.py", content, receiver), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_script_name_is_a_module_only_where_an_import_binds_it() {
+        for (content, expected) in [
+            ("import * as ns from './m';\n@ns.go();\n", &["./m"][..]),
+            (
+                "import ns = require('./m');\nfunction f() { @ns.go(); }\n",
+                &["./m"],
+            ),
+            ("const ns = require('./m');\n[1].map(@ns.go);\n", &["./m"]),
+            (
+                "function f() { const ns = require('./m'); @ns.go(); }\n",
+                &["./m"],
+            ),
+            ("import ns from './m';\n@ns.go();\n", &[]),
+            ("import type * as ns from './m';\n@ns.go();\n", &[]),
+            ("import { ns } from './m';\n@ns.go();\n", &[]),
+            ("const ns = require('./m').sub;\n@ns.go();\n", &[]),
+            (
+                "import * as ns from './m';\nfunction f(ns) { @ns.go(); }\n",
+                &[],
+            ),
+            (
+                "import * as ns from './m';\nfunction f({ ns }: P) { @ns.go(); }\n",
+                &[],
+            ),
+            (
+                "import * as ns from './m';\nfunction f() { const ns = make(); @ns.go(); }\n",
+                &[],
+            ),
+            ("let ns = require('./m');\nns = other;\n@ns.go();\n", &[]),
+            ("import * as ns from './m';\nclass ns {}\n@ns.go();\n", &[]),
+            (
+                "function g() { const ns = require('./m'); }\n@ns.go();\n",
+                &[],
+            ),
+            (
+                "import * as ns from './m';\nfunction f() { { const ns = 1; } @ns.go(); }\n",
+                &["./m"],
+            ),
+        ] {
+            assert_eq!(module_at("a.ts", content, "ns"), expected, "{content}");
+        }
+    }
+}

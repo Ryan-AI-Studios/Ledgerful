@@ -72,6 +72,7 @@ impl Project {
             method,
             around: &Around::default(),
             unseen: None,
+            receiver: &[],
         };
         reach.allows(&candidate, caller_id)
     }
@@ -251,6 +252,7 @@ fn a_row_without_facts_stays() {
         method: true,
         around: &Around::default(),
         unseen: None,
+        receiver: &[],
     };
     assert!(reach.allows(&candidate, 2));
 }

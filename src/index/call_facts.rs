@@ -12,6 +12,7 @@
 
 use crate::index::bindings::{FileBinding, sort_bindings};
 use crate::index::languages::typescript::select_ts_language;
+use crate::index::module_exports;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -124,6 +125,7 @@ pub(crate) fn add_call_facts(
         is_local: false,
     };
     let mut rows = assigned_rows(python, &read, bindings);
+    rows.extend(module_exports::rows(python, tree.root_node(), content));
     rows.push(row(FILE_READ.to_string()));
     if read.module {
         rows.push(row(SCRIPT_MODULE.to_string()));
@@ -489,7 +491,7 @@ fn assigned<'c>(target: Node, value: Node, content: &'c str, read: &mut Read<'c>
 }
 
 /// The property and the name of one part of `{ a, b: c, d = 1 }`.
-fn taken_property<'c>(node: Node, content: &'c str) -> Option<(&'c str, &'c str)> {
+pub(crate) fn taken_property<'c>(node: Node, content: &'c str) -> Option<(&'c str, &'c str)> {
     match node.kind() {
         "shorthand_property_identifier_pattern" => Some((text(node, content), text(node, content))),
         "object_assignment_pattern" => taken_property(node.child_by_field_name("left")?, content),
@@ -505,7 +507,33 @@ fn taken_property<'c>(node: Node, content: &'c str) -> Option<(&'c str, &'c str)
     }
 }
 
-fn unwrapped(mut value: Node<'_>) -> Node<'_> {
+/// The names of a parameter or of the pattern of a declaration.
+pub(crate) fn pattern_names<'c>(pattern: Node, content: &'c str) -> Vec<&'c str> {
+    let mut names = Vec::new();
+    let mut nodes = vec![pattern];
+    while let Some(node) = nodes.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                names.push(text(node, content));
+            }
+            "pair_pattern" => nodes.extend(node.child_by_field_name("value")),
+            "assignment_pattern" | "object_assignment_pattern" => {
+                nodes.extend(node.child_by_field_name("left"));
+            }
+            "required_parameter" | "optional_parameter" => nodes.extend(
+                node.child_by_field_name("pattern")
+                    .or_else(|| node.child_by_field_name("name")),
+            ),
+            "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => {
+                nodes.extend(parts(node));
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+pub(crate) fn unwrapped(mut value: Node<'_>) -> Node<'_> {
     while matches!(
         value.kind(),
         "parenthesized_expression"
@@ -522,13 +550,13 @@ fn unwrapped(mut value: Node<'_>) -> Node<'_> {
     value
 }
 
-fn string_of<'c>(node: Node, content: &'c str) -> Option<&'c str> {
+pub(crate) fn string_of<'c>(node: Node, content: &'c str) -> Option<&'c str> {
     (node.kind() == "string").then(|| text(node, content).trim_matches(|c| c == '"' || c == '\''))
 }
 
 /// The path of `require('..')` and `import('..')`, also inside the helpers that
 /// compilers put around them.
-fn loaded<'c>(mut value: Node, content: &'c str) -> Option<&'c str> {
+pub(crate) fn loaded<'c>(mut value: Node, content: &'c str) -> Option<&'c str> {
     loop {
         value = unwrapped(value);
         if value.kind() != "call_expression" {

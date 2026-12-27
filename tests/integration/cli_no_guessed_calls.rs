@@ -270,6 +270,8 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
             "s03:elsewhere -> other.py",
             "s04:sorted -> UNRESOLVED",
             "s05:iter -> UNRESOLVED",
+            // 0803: `by_global = lib.by_global` hands the function over.
+            "setup:by_global -> lib.py",
             "t01:by_globals -> UNRESOLVED",
             "t02:elsewhere -> other.py",
             "t03:starred -> lib.py",

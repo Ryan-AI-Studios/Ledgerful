@@ -11,8 +11,9 @@ use crate::index::bindings::BindingInfo;
 use crate::index::call_facts::{ALSO_FROM, ASSIGNED, FILE_READ, OPEN_NAMES};
 use crate::index::call_graph::ResolutionStatus;
 use crate::index::module_path::expand_rooted_callee;
+use crate::index::python_builtins::is_python_stdlib;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -101,6 +102,9 @@ pub struct ImportIndex {
     script_names: HashSet<String>,
     /// Each end of the module path of a Python file → the files.
     python_modules: HashMap<String, Vec<i64>>,
+    /// The last name of a script without its extension, and for an `index`
+    /// file the name of its folder → the files.
+    script_ends: HashMap<String, Vec<i64>>,
 }
 
 /// What [`ResolveInput`] needs to follow an import.
@@ -264,6 +268,16 @@ impl ImportIndex {
             if super::file_family(path) == Some(Family::Script) {
                 self.script_names
                     .extend(stem.split('/').map(str::to_string));
+                for module in [Some(stem), stem.strip_suffix("/index")]
+                    .into_iter()
+                    .flatten()
+                {
+                    let last = module.rsplit('/').next().unwrap_or(module);
+                    self.script_ends
+                        .entry(last.to_string())
+                        .or_default()
+                        .push(*id);
+                }
             } else if matches!(extension, "py" | "pyi") {
                 let module = stem.strip_suffix("/__init__").unwrap_or(stem);
                 let module = module.replace('/', ".");
@@ -331,7 +345,7 @@ impl ImportIndex {
     /// Of the functions behind `@/` and the like, keep those of the caller's own
     /// project. `src` goes first, then the project's folder, then any other folder
     /// in it. All stay when none is there.
-    fn keep_own_root(&self, caller: &str, found: &mut Vec<(&ResolveCandidate, bool, &str)>) {
+    fn keep_own_root<T>(&self, caller: &str, found: &mut Vec<(T, bool, &str)>) {
         for project in self.projects_of(caller) {
             let src = in_folder(project, "src");
             let has = |root: &str| found.iter().any(|f| f.2 == root);
@@ -479,6 +493,110 @@ impl ImportIndex {
             files.extend(paths.iter().filter_map(|p| self.ids.get(p).copied()));
         }
         files
+    }
+
+    /// The one file that the Python module `module`, as written in `file_id`,
+    /// is (0803). An absolute module of the standard library is none. One that
+    /// is neither beside a script nor at the top is taken from a source folder
+    /// only when there is one such folder; a module of one name only from
+    /// `src`, as it is often a package from outside.
+    pub(super) fn python_module(&self, file_id: i64, module: &str) -> Option<i64> {
+        if module.starts_with('.') {
+            return self.python_files(file_id, module).first().copied();
+        }
+        let top = module.split('.').next().unwrap_or(module);
+        if is_python_stdlib(top) {
+            return None;
+        }
+        let folder = parent(self.paths.get(&file_id)?);
+        let is_package = |folder: &str| self.ids.contains_key(&in_folder(folder, "__init__.py"));
+        let relative = module.replace('.', "/");
+        let file_at = |root: &str| {
+            let path = in_folder(root, &relative);
+            [format!("{path}/__init__.py"), format!("{path}.py")]
+                .iter()
+                .find_map(|path| self.ids.get(path).copied())
+        };
+        // Python looks beside a script first; a file of a package is no script.
+        let beside = (!folder.is_empty() && !is_package(folder)).then_some(folder);
+        for root in beside.into_iter().chain([""]) {
+            if let Some(file) = file_at(root) {
+                return Some(file);
+            }
+            // The package is there and lacks the module.
+            if self
+                .ids
+                .contains_key(&in_folder(root, &format!("{top}.py")))
+                || is_package(&in_folder(root, top))
+            {
+                return None;
+            }
+        }
+        let mut roots = BTreeSet::new();
+        for id in self.python_modules.get(module).into_iter().flatten() {
+            let Some((stem, _)) = self.paths.get(id).and_then(|path| path.rsplit_once('.')) else {
+                continue;
+            };
+            let stem = stem.strip_suffix("/__init__").unwrap_or(stem);
+            let Some(root) = stem
+                .strip_suffix(relative.as_str())
+                .and_then(|root| root.strip_suffix('/'))
+            else {
+                continue;
+            };
+            let source = root == "src" || root.ends_with("/src");
+            if !is_package(root) && (module.contains('.') || source) {
+                roots.insert(root);
+            }
+        }
+        match roots.len() {
+            1 => roots.first().and_then(|root| file_at(root)),
+            _ => None,
+        }
+    }
+
+    /// The one file that a script means by `module`: a relative path, or an
+    /// alias that starts with `@/`, `~/` or `#/` (0803).
+    pub(super) fn script_module(&self, file_id: i64, module: &str) -> Option<i64> {
+        if module.starts_with('.') {
+            return self.script_files(file_id, module).first().copied();
+        }
+        if !["@/", "~/", "#/"].iter().any(|own| module.starts_with(own)) {
+            return None;
+        }
+        let tail = alias_tail(module)?;
+        let caller = self.paths.get(&file_id)?;
+        let last = tail.rsplit('/').next().unwrap_or(tail);
+        // Each with whether it is the `index` of a folder, and the folder that
+        // the alias would stand for.
+        let mut found: Vec<(i64, bool, &str)> = Vec::new();
+        for id in self.script_ends.get(last).into_iter().flatten() {
+            let Some(path) = self.paths.get(id).filter(|path| !is_mock(path)) else {
+                continue;
+            };
+            if let Some(root) = root_before(path, tail, false) {
+                found.push((*id, false, root));
+            } else if let Some(root) = path
+                .rsplit_once('.')
+                .and_then(|(stem, _)| stem.strip_suffix("/index"))
+                .and_then(|folder| folder_before(folder, tail))
+            {
+                found.push((*id, true, root));
+            }
+        }
+        if roots_differ(&found) {
+            self.keep_own_root(caller, &mut found);
+        }
+        if roots_differ(&found) {
+            return None;
+        }
+        if found.iter().any(|f| !f.1) {
+            found.retain(|f| !f.1);
+        }
+        match found.as_slice() {
+            [(id, _, _)] => Some(*id),
+            _ => None,
+        }
     }
 
     /// Whether one of the star imports of `file_id`, a path to a line, names a
@@ -835,7 +953,7 @@ fn dependency_folder(
 }
 
 /// The callables of this name in the caller's language that are not methods.
-fn functions<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<&'a ResolveCandidate> {
+pub(super) fn functions<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<&'a ResolveCandidate> {
     let candidates = input
         .candidates_by_bare_name
         .get(name)
@@ -870,8 +988,16 @@ pub(super) fn used_functions<'a>(
 /// path names. A function that only shares the name is never the answer.
 pub(crate) fn resolve_value(input: ResolveInput<'_>) -> ResolveResult {
     let original = input.callee_name;
-    // Only Rust gives a path here.
     if original.contains('.') {
+        // A path of a script or of Python goes through a module or nowhere
+        // (0803): never by the name of a method.
+        if matches!(
+            input.family(input.caller_file_id),
+            Some(Family::Python | Family::Script)
+        ) {
+            return super::module_calls::resolve_module_call(&input)
+                .unwrap_or_else(|| unresolved(original));
+        }
         return super::resolve_callee(input);
     }
     if let Some(reach) = input.reach
@@ -1209,7 +1335,7 @@ pub(crate) fn resolve_loaded(input: &ResolveInput<'_>, evidence: &str) -> Option
 }
 
 /// Whether an alias would stand for more than one folder.
-fn roots_differ(found: &[(&ResolveCandidate, bool, &str)]) -> bool {
+fn roots_differ<T>(found: &[(T, bool, &str)]) -> bool {
     found.iter().any(|f| f.2 != found[0].2)
 }
 
@@ -1289,19 +1415,21 @@ fn is_mock(path: &str) -> bool {
 /// The folder that is left of `path` before `tail`, when the file without its
 /// extension ends so, or (`in_folder`) one of its folders does.
 fn root_before<'a>(path: &'a str, tail: &str, in_folder: bool) -> Option<&'a str> {
-    let before = |path: &'a str| {
-        let root = path.strip_suffix(tail)?;
-        if root.is_empty() {
-            Some(root)
-        } else {
-            root.strip_suffix('/')
-        }
-    };
     if in_folder {
         path.match_indices('/')
-            .find_map(|(at, _)| before(&path[..at]))
+            .find_map(|(at, _)| folder_before(&path[..at], tail))
     } else {
-        before(path.rsplit_once('.')?.0)
+        folder_before(path.rsplit_once('.')?.0, tail)
+    }
+}
+
+/// The folder that is left of `path` before `tail`, when `path` ends so.
+fn folder_before<'a>(path: &'a str, tail: &str) -> Option<&'a str> {
+    let root = path.strip_suffix(tail)?;
+    if root.is_empty() {
+        Some(root)
+    } else {
+        root.strip_suffix('/')
     }
 }
 
