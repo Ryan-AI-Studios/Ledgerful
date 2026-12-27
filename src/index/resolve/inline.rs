@@ -163,22 +163,25 @@ impl<'a> Search<'_, 'a> {
         if !self.seen.insert(step) {
             return;
         }
-        if declared(self.input, name)
-            .iter()
-            .any(|own| own.module == module && own.function.is_empty() && (own.public || inside))
-        {
-            self.here.extend(rows(self.input, &module, name));
+        let mut own = declared(self.input, name);
+        own.retain(|own| own.module == module && own.function.is_empty());
+        if !own.is_empty() {
+            // One that `user` may not see still goes before the globs.
+            if inside || own.iter().any(|own| own.public) {
+                self.here.extend(rows(self.input, &module, name));
+            }
             return;
         }
-        let gives = |used: &Used<'_>| {
-            used.module == module && used.function.is_empty() && (used.public || inside)
+        let of_module = |name: &str| {
+            let mut used = uses(self.input, name);
+            used.retain(|used| used.module == module && used.function.is_empty());
+            used
         };
-        let mut next = uses(self.input, name);
-        next.retain(gives);
+        let mut next = of_module(name);
         if next.is_empty() {
-            next = uses(self.input, "*");
-            next.retain(gives);
+            next = of_module("*");
         }
+        next.retain(|used| used.public || inside);
         for used in next {
             self.follow(&used, name, &module);
         }

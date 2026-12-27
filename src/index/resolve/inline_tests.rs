@@ -190,6 +190,11 @@ fn a_way_from_outside_does_not_hide_what_is_private() {
                 use crate::other::a::*; use super::*; fn t() { help(); } } }\n";
     let found = call(text, &["m::help"], "m::sub|m::sub::t", "help");
     assert_eq!(found, "m::help");
+    // Nor does that way go on to a glob of `m`, which its own `help` goes before.
+    let text = "mod a { pub use super::m::*; }\nmod m { fn help() {} pub use crate::far::*; mod sub {\n\
+                use crate::other::a::*; use super::*; fn t() { help(); } } }\n";
+    let found = call(text, &["m::help"], "m::sub|m::sub::t", "help");
+    assert_eq!(found, "m::help");
 }
 
 #[test]
