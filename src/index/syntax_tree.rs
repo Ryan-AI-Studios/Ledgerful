@@ -105,11 +105,113 @@ fn parse_anew(parser: &mut Parser, text: &[u8]) -> Result<Tree, NoTree> {
     Ok(tree)
 }
 
-/// The nodes above `node` in the tree of `root`, the root first.
+/// Every node of a tree with its parent and the sibling before it, from one walk.
 ///
-/// `Node::parent` searches from the root on each call, so a loop up the tree
-/// costs depth squared. A walk carries these nodes along; this gives them to a
-/// reader that was handed a node without them, such as a query match.
+/// `Node::parent` and `Node::prev_sibling` search from the root on each call,
+/// past all the siblings on the way. A reader that asks for each symbol of a
+/// file then costs the number of symbols squared, and a loop up a deep tree
+/// costs depth squared. A walk of its own carries the nodes above along; this is
+/// for a reader that is handed a node without them, such as a query match.
+///
+/// A node must be of the tree of the root that this was made from. Another one
+/// has no parent and no sibling here.
+pub(crate) struct Surroundings<'t> {
+    /// In the order of the walk, a node before its children, so the start bytes
+    /// never go down.
+    nodes: Vec<Placed<'t>>,
+}
+
+/// Only links by number, so that a large or deep file stays cheap.
+struct Placed<'t> {
+    node: Node<'t>,
+    parent: Option<u32>,
+    previous: Option<u32>,
+}
+
+impl<'t> Surroundings<'t> {
+    /// Without recursion.
+    pub(crate) fn of(root: Node<'t>) -> Self {
+        let mut nodes: Vec<Placed<'t>> = Vec::with_capacity(root.descendant_count());
+        let mut cursor = root.walk();
+        let (mut parent, mut previous) = (None, None);
+        loop {
+            // A tree of 4 billion nodes would not fit in memory.
+            let at = nodes.len() as u32;
+            nodes.push(Placed {
+                node: cursor.node(),
+                parent,
+                previous,
+            });
+            if cursor.goto_first_child() {
+                (parent, previous) = (Some(at), None);
+                continue;
+            }
+            let mut done = at;
+            while !cursor.goto_next_sibling() {
+                let Some(above) = parent else {
+                    return Self { nodes };
+                };
+                cursor.goto_parent();
+                done = above;
+                parent = nodes[above as usize].parent;
+            }
+            previous = Some(done);
+        }
+    }
+
+    /// The nodes above `node`, the root first.
+    pub(crate) fn above(&self, node: Node<'t>) -> Vec<Node<'t>> {
+        let mut above = Vec::new();
+        let mut next = self.find(node).and_then(|found| found.parent);
+        while let Some(at) = next {
+            let found = &self.nodes[at as usize];
+            above.push(found.node);
+            next = found.parent;
+        }
+        above.reverse();
+        above
+    }
+
+    /// What `Node::parent` gives.
+    pub(crate) fn parent(&self, node: Node<'t>) -> Option<Node<'t>> {
+        let at = self.find(node)?.parent?;
+        Some(self.nodes[at as usize].node)
+    }
+
+    /// What `Node::prev_sibling` gives.
+    pub(crate) fn prev_sibling(&self, node: Node<'t>) -> Option<Node<'t>> {
+        let at = self.find(node)?.previous?;
+        Some(self.nodes[at as usize].node)
+    }
+
+    /// What `Node::prev_named_sibling` gives.
+    pub(crate) fn prev_named_sibling(&self, node: Node<'t>) -> Option<Node<'t>> {
+        let mut previous = self.prev_sibling(node);
+        while let Some(sibling) = previous
+            && !sibling.is_named()
+        {
+            previous = self.prev_sibling(sibling);
+        }
+        previous
+    }
+
+    /// The id is unique in a tree. Nodes can start at the same byte, such as a
+    /// node and its first child, so the start only narrows the search.
+    fn find(&self, node: Node<'t>) -> Option<&Placed<'t>> {
+        let start = node.start_byte();
+        let first = self
+            .nodes
+            .partition_point(|placed| placed.node.start_byte() < start);
+        self.nodes[first..]
+            .iter()
+            .take_while(|placed| placed.node.start_byte() == start)
+            .find(|placed| placed.node.id() == node.id())
+    }
+}
+
+/// The nodes above `node`, searched from the root. The tests compare
+/// [`Surroundings`] with it.
+#[cfg(test)]
 pub(crate) fn nodes_above<'t>(root: Node<'t>, node: Node<'t>) -> Vec<Node<'t>> {
     let mut above = Vec::new();
     let mut current = root;

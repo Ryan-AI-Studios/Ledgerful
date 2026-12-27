@@ -3,7 +3,7 @@ use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
-use crate::index::syntax_tree::nodes_above;
+use crate::index::syntax_tree::Surroundings;
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
@@ -17,6 +17,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let query = query_cache::get(&query_cache::PYTHON_SYMBOLS)?;
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
+    let around = Surroundings::of(tree.root_node());
 
     let mut symbols = Vec::new();
 
@@ -51,7 +52,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         // intervening function_definition (nested defs stay free Functions).
         let mut qualified_name = None;
         let above = symbol_node
-            .map(|node| nodes_above(tree.root_node(), node))
+            .map(|node| around.above(node))
             .unwrap_or_default();
         if kind == SymbolKind::Function
             && let Some(node) = symbol_node

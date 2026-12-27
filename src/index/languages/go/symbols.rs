@@ -4,7 +4,7 @@ use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
-use crate::index::syntax_tree::nodes_above;
+use crate::index::syntax_tree::Surroundings;
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
 
@@ -14,6 +14,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     parser.set_language(&language.into()).into_diagnostic()?;
 
     let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
+    let around = Surroundings::of(tree.root_node());
 
     let mut symbols = Vec::new();
 
@@ -25,10 +26,11 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         SymbolKind::Function,
         false,
         &mut symbols,
+        &around,
     )?;
 
     // Methods with receiver qualification
-    extract_methods(&tree, content, &mut symbols)?;
+    extract_methods(&tree, &around, content, &mut symbols)?;
 
     // Type specs: struct / interface / other
     extract_type_specs(&tree, content, &mut symbols)?;
@@ -41,6 +43,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         SymbolKind::Constant,
         true,
         &mut symbols,
+        &around,
     )?;
 
     // Top-level var only (skip nested inside funcs/methods/closures)
@@ -51,6 +54,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         SymbolKind::Variable,
         true,
         &mut symbols,
+        &around,
     )?;
 
     // Deterministic order for stable index output
@@ -76,6 +80,7 @@ fn extract_via_query(
     kind: SymbolKind,
     top_level_only: bool,
     symbols: &mut Vec<Symbol>,
+    around: &Surroundings<'_>,
 ) -> Result<()> {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
@@ -90,7 +95,7 @@ fn extract_via_query(
             if name.is_empty() {
                 continue;
             }
-            let above = nodes_above(tree.root_node(), capture.node);
+            let above = around.above(capture.node);
             if top_level_only && is_nested_in_function_scope(capture.node, &above) {
                 continue;
             }
@@ -158,6 +163,7 @@ fn find_declaration_ancestor<'t>(node: Node<'t>, above: &[Node<'t>]) -> Option<N
 
 fn extract_methods(
     tree: &tree_sitter::Tree,
+    around: &Surroundings<'_>,
     content: &str,
     symbols: &mut Vec<Symbol>,
 ) -> Result<()> {
@@ -176,9 +182,8 @@ fn extract_methods(
                 continue;
             }
 
-            let method_node = capture
-                .node
-                .parent()
+            let method_node = around
+                .parent(capture.node)
                 .filter(|p| p.kind() == "method_declaration")
                 .unwrap_or(capture.node);
 

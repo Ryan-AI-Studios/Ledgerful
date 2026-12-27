@@ -4,7 +4,7 @@ use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
-use crate::index::syntax_tree::nodes_above;
+use crate::index::syntax_tree::Surroundings;
 use miette::{IntoDiagnostic, Result};
 use std::collections::HashSet;
 use std::path::Path;
@@ -30,6 +30,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
     })?;
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
+    let around = Surroundings::of(tree.root_node());
 
     let mut symbols = Vec::new();
     // What `exports.name = ..` gives, and the functions that the file declares
@@ -75,10 +76,8 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
             }
         }
 
-        // `Node::parent` searches from the root, and a chain of calls with an
-        // arrow function each is as deep as it is long.
         let above = symbol_node
-            .map(|node| nodes_above(tree.root_node(), node))
+            .map(|node| around.above(node))
             .unwrap_or_default();
         // Check if exported (functions/classes/etc.)
         if !is_arrow
