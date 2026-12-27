@@ -251,9 +251,12 @@ pub(super) fn dispatch_ledger(command: LedgerCommands) -> Result<()> {
             limit,
             offset,
         } => dispatch_ledger_export_provenance(out_path, force, limit, offset),
-        LedgerCommands::ExportPublic { output, sign, key } => {
-            dispatch_ledger_export_public(output, sign, key)
-        }
+        LedgerCommands::ExportPublic {
+            output,
+            sign,
+            key,
+            leave_out,
+        } => dispatch_ledger_export_public(output, sign, key, leave_out),
         LedgerCommands::HookRepair { force } => {
             crate::commands::ledger::execute_ledger_hook_repair(force)
         }
@@ -282,12 +285,14 @@ pub(super) fn dispatch_ledger_export_public(
     output: std::path::PathBuf,
     sign: bool,
     key: Option<std::path::PathBuf>,
+    leave_out: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let clean = validate_export_public_path(&output)?;
     let options = crate::ledger::ExportOptions {
         output: &clean,
         sign,
         key: key.as_deref(),
+        leave_out: leave_out.as_deref(),
     };
     crate::commands::ledger::execute_ledger_export_public(options)
 }
@@ -356,11 +361,7 @@ pub(super) fn validate_export_public_path(
         ));
     }
 
-    if !canonical.exists() {
-        std::fs::create_dir_all(&canonical)
-            .map_err(|e| miette::miette!("failed to create output directory: {e}"))?;
-    }
-
+    // The export creates the directory, after it has accepted its input.
     Ok(canonical)
 }
 
@@ -742,9 +743,11 @@ mod export_path_tests {
         let (_tmp, root) = temp_repo();
         let _guard = CwdGuard::enter(root.as_std_path());
 
-        let outside = root.as_std_path().join("..").join("public-output");
+        // A fresh directory, so that no earlier run can have left the target behind.
+        let elsewhere = tempdir().unwrap();
+        let outside = elsewhere.path().join("public-output");
         let path = validate_export_public_path(outside.as_path()).unwrap();
-        assert!(path.exists(), "output directory should be created");
+        assert!(!path.exists(), "validation alone must not create anything");
     }
 
     #[serial_test::serial(cwd)]

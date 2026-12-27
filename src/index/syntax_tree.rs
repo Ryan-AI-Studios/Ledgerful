@@ -3,7 +3,8 @@
 //! The extractors walk the tree by recursion, so a very deep tree overflows the
 //! stack and ends the run. Such a tree is not handed out.
 
-use tree_sitter::{Node, Parser, Tree};
+use std::cell::RefCell;
+use tree_sitter::{Language, Node, Parser, Tree};
 
 /// The deepest tree that is read. Hand-written code stays below about 200
 /// levels, but each `else if` or chained call adds two and each term of a long
@@ -40,8 +41,63 @@ pub(crate) fn is_too_deep(error: &miette::Report) -> bool {
     error.downcast_ref::<NoTree>() == Some(&NoTree::TooDeep)
 }
 
-/// The tree of `text`, unless it is deeper than [`MAX_DEPTH`].
+/// How many trees a thread keeps (0804). About ten extractors read each file one
+/// after the other, some of them with a second text made from it.
+const KEPT_TREES: usize = 2;
+
+/// The longest text whose tree is kept. A tree takes many times the memory of
+/// its text.
+const MAX_KEPT_TEXT: usize = 1024 * 1024;
+
+/// A text that was parsed, and what came of it.
+struct Parsed {
+    language: Language,
+    text: Box<[u8]>,
+    tree: Result<Tree, NoTree>,
+}
+
+thread_local! {
+    /// The last used one is at the end.
+    static KEPT: RefCell<Vec<Parsed>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The tree of `text`, unless it is deeper than [`MAX_DEPTH`]. A thread that asks
+/// again for the text it has just read gets the same tree.
 pub(crate) fn parse(parser: &mut Parser, text: impl AsRef<[u8]>) -> Result<Tree, NoTree> {
+    let text = text.as_ref();
+    let Some(language) = parser.language().map(|language| (*language).clone()) else {
+        return Err(NoTree::Unparsed);
+    };
+    if text.len() > MAX_KEPT_TEXT {
+        return parse_anew(parser, text);
+    }
+    let kept = KEPT.with_borrow_mut(|kept| {
+        let at = kept
+            .iter()
+            .position(|parsed| parsed.language == language && *parsed.text == *text)?;
+        let parsed = kept.remove(at);
+        let tree = parsed.tree.clone();
+        kept.push(parsed);
+        Some(tree)
+    });
+    if let Some(tree) = kept {
+        return tree;
+    }
+    let tree = parse_anew(parser, text);
+    KEPT.with_borrow_mut(|kept| {
+        if kept.len() >= KEPT_TREES {
+            kept.remove(0);
+        }
+        kept.push(Parsed {
+            language,
+            text: text.into(),
+            tree: tree.clone(),
+        });
+    });
+    tree
+}
+
+fn parse_anew(parser: &mut Parser, text: &[u8]) -> Result<Tree, NoTree> {
     let tree = parser.parse(text, None).ok_or(NoTree::Unparsed)?;
     if is_deeper_than(&tree, MAX_DEPTH) {
         return Err(NoTree::TooDeep);

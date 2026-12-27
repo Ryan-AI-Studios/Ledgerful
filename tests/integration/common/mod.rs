@@ -268,3 +268,38 @@ pub fn execute_scan_impact_unbounded() -> miette::Result<()> {
         Some(0),
     )
 }
+
+/// Insert a copy of a linked project's ledger entry (`origin = 'SIBLING'`),
+/// with the stub transaction row that the federation import also writes.
+pub fn insert_sibling_entry(db_path: &Path, tx_id: &str, entry_type: &str, committed_at: &str) {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute(
+        "INSERT INTO transactions \
+         (tx_id, status, category, entity, entity_normalized, session_id, source, started_at, resolved_at) \
+         VALUES (?1, 'COMMITTED', 'FEATURE', 'src/lib.rs', 'src/lib.rs', 'FEDERATED', 'FEDERATED', ?2, ?2)",
+        rusqlite::params![tx_id, committed_at],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ledger_entries \
+         (tx_id, category, entry_type, entity, entity_normalized, change_type, \
+          summary, reason, is_breaking, committed_at, origin, trace_id, author) \
+         VALUES (?1, 'FEATURE', ?2, 'src/lib.rs', 'src/lib.rs', 'MODIFY', \
+                 'linked project summary', 'linked project reason', 0, ?3, 'SIBLING', 'peer', 'unknown')",
+        rusqlite::params![tx_id, entry_type, committed_at],
+    )
+    .unwrap();
+}
+
+/// An entry that team sync took from another device of the same project.
+pub fn insert_synced_entry(db_path: &Path, tx_id: &str, entry_type: &str, committed_at: &str) {
+    insert_sibling_entry(db_path, tx_id, entry_type, committed_at);
+    let changed = rusqlite::Connection::open(db_path)
+        .unwrap()
+        .execute(
+            "UPDATE ledger_entries SET origin = 'PEER', trace_id = 'device-b' WHERE tx_id = ?1",
+            [tx_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}

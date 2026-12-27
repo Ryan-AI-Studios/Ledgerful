@@ -532,6 +532,9 @@ pub enum LedgerCommands {
         /// Override the bot key directory (holds bot key, bot public key, and pseudonym secret)
         #[arg(long, value_name = "PATH")]
         key: Option<PathBuf>,
+        /// File with transaction ids to keep out of the bundle, one per line (# starts a comment)
+        #[arg(long, value_name = "FILE")]
+        leave_out: Option<PathBuf>,
     },
     /// Repair a stale post-commit hook sidecar after a crash
     HookRepair {
