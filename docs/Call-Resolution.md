@@ -399,7 +399,7 @@ These count as an import and are followed like one:
 
 A Python file can take a name from several places, as with `try: from fast import f`
 and `except ImportError: from slow import f`. The first place that has the function,
-in the order of their names, is taken.
+in the order of their names, is taken; of more than 16 others the rest is not read.
 
 `const a = require('./a')` and a new name (`const b = require('./m').a`) reach
 only a function of that file: never one elsewhere that shares the name. A name

@@ -259,14 +259,12 @@ fn read_python<'c>(node: Node, inside: bool, content: &'c str, read: &mut Read<'
             // `a, b = m.a, m.b`
             if matches!(left.kind(), "pattern_list" | "tuple_pattern")
                 && matches!(right.kind(), "expression_list" | "tuple")
-                && left.named_child_count() == right.named_child_count()
             {
-                let (mut names, mut values) = (left.walk(), right.walk());
-                for (name, value) in left
-                    .named_children(&mut names)
-                    .zip(right.named_children(&mut values))
-                {
-                    taken_attribute(name, value, inside, content, read);
+                let (names, values) = (parts(left), parts(right));
+                if names.len() == values.len() {
+                    for (name, value) in names.into_iter().zip(values) {
+                        taken_attribute(name, value, inside, content, read);
+                    }
                 }
             } else {
                 taken_attribute(left, right, inside, content, read);
@@ -291,7 +289,15 @@ fn read_python<'c>(node: Node, inside: bool, content: &'c str, read: &mut Read<'
     }
 }
 
-/// `name = m.f`, also as `m.f if fast else None`.
+/// The named children without the comments between them.
+fn parts(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|part| !part.is_extra())
+        .collect()
+}
+
+/// `name = m.f`, also as `m.f if fast else None` and in parentheses.
 fn taken_attribute<'c>(
     name: Node,
     mut value: Node,
@@ -299,9 +305,13 @@ fn taken_attribute<'c>(
     content: &'c str,
     read: &mut Read<'c>,
 ) {
-    if value.kind() == "conditional_expression"
-        && let Some(first) = value.named_child(0)
-    {
+    while matches!(
+        value.kind(),
+        "parenthesized_expression" | "conditional_expression"
+    ) {
+        let Some(first) = parts(value).first().copied() else {
+            return;
+        };
         value = first;
     }
     if name.kind() == "identifier"
@@ -592,9 +602,12 @@ mod tests {
             facts(
                 "a.py",
                 "import m\na, b = m.a, m.b\n(c, d) = (m.c, other())\n\
-                 e = m.e if m else None\nf, g = m.pair\n"
+                 e = m.e if m else None\nf, g = m.pair\n\
+                 (  # first\n h, i) = (m.h, m.i  # last\n)\nj = (\n    m.j if m else None\n)\n"
             ),
-            ["#read", "a=m.a", "b=m.b", "c=m.c", "e=m.e"]
+            [
+                "#read", "a=m.a", "b=m.b", "c=m.c", "e=m.e", "h=m.h", "i=m.i", "j=m.j"
+            ]
         );
         assert_eq!(facts("a.py", "globals().update(x)\n"), ["#open", "#read"]);
         assert_eq!(
