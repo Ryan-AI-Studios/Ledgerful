@@ -313,17 +313,21 @@ fn a_re_export_says_which_function_is_meant__slow() {
     );
     write(
         "src/lib.rs",
-        "pub mod named;\npub mod globbed;\npub mod hidden;\npub mod user;\npub mod all;\n",
+        "pub mod named;\npub mod globbed;\npub mod hidden;\npub mod user;\npub mod all;\n\
+         pub mod api;\npub mod net;\npub mod client;\n",
     );
     write(
         "src/named.rs",
         "mod raw { pub fn open() {} }\nmod safe { pub fn open() {} }\npub use safe::open;\n\
-         pub fn by_self() { self::open() }\npub fn plain() { open() }\n",
+         pub fn by_self() { self::open() }\npub fn plain() { open() }\n\
+         pub fn in_body() { use raw::open; open(); }\n\
+         #[cfg(test)]\nmod tests {\n    use super::raw::open;\n    fn of_tests() { open() }\n}\n",
     );
     write(
         "src/globbed.rs",
         "mod raw { pub fn load() {} }\nmod safe { pub fn load() {} }\npub use self::safe::*;\n\
-         pub fn plain_glob() { load() }\n",
+         pub fn plain_glob() { load() }\n\
+         mod other {\n    use super::raw::load;\n    pub fn inner() { load() }\n}\n",
     );
     write(
         "src/hidden.rs",
@@ -343,6 +347,21 @@ fn a_re_export_says_which_function_is_meant__slow() {
          pub fn helped() { crate::hidden::help() }\n",
     );
     write(
+        "src/api.rs",
+        "mod raw { pub fn send() {} }\nmod safe { pub fn send() {} }\n\
+         pub mod front { pub use super::safe::send; }\npub use front::send;\n",
+    );
+    write(
+        "src/net.rs",
+        "pub mod sync { pub fn connect() {} }\npub mod aio { pub fn connect() {} }\n",
+    );
+    write(
+        "src/client.rs",
+        "use crate::net::aio::*;\npub fn by_glob() { connect() }\n\
+         pub fn by_api() { crate::api::send() }\n\
+         pub fn by_front() { crate::api::front::send() }\n",
+    );
+    write(
         "src/all.rs",
         "use crate::globbed::*;\npub fn glob_plain() { load() }\n",
     );
@@ -352,8 +371,14 @@ fn a_re_export_says_which_function_is_meant__slow() {
 
     let expected = [
         "all:glob_plain -> globbed:safe::load:2",
+        "client:by_api -> api:safe::send:2",
+        "client:by_front -> api:safe::send:2",
+        "client:by_glob -> net:aio::connect:2",
+        "globbed:inner -> globbed:load:1",
         "globbed:plain_glob -> globbed:safe::load:2",
         "named:by_self -> named:safe::open:2",
+        "named:in_body -> named:open:1",
+        "named:of_tests -> named:open:1",
         "named:plain -> named:safe::open:2",
         "user:full -> named:safe::open:2",
         "user:glob_full -> globbed:safe::load:2",

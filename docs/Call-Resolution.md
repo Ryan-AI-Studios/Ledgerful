@@ -264,8 +264,10 @@ one. When there is none, the other rules here decide.
 When a file has several functions of a name and each stands in an inline module, the bare
 name alone never decides. A call that reaches the file, from outside or from its own top
 level, goes to the function that the file passes on: `pub use safe::open;`,
-`pub use safe::*;`. Without such a `use`, or when two lead to different functions, the call
-is `AMBIGUOUS`.
+`pub use safe::*;`. Only a `use` at the top level of the file counts, not one of its tests or
+of a function. A glob of the calling file that names the module, `use crate::net::aio::*;`,
+decides first. Without such a `use`, or when two lead to different functions, the call is
+`AMBIGUOUS`.
 
 ### Which script values are functions (0802)
 

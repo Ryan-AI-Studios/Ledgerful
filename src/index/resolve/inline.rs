@@ -7,8 +7,9 @@
 
 use super::{ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, imports, resolved, unresolved};
+use crate::index::bindings::BindingInfo;
 use crate::index::call_facts::{DECLARED_IN, INLINE_MODULES, USED_IN};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A `use` of a name, or a glob.
 #[derive(Debug, Clone, Copy)]
@@ -234,6 +235,44 @@ impl<'a> Search<'_, 'a> {
     }
 }
 
+/// What the `use` of the module `inner` of a file, `""` for the file itself, take
+/// for `name`, or their globs for `*`: the paths as the file would write them. A
+/// path to a module of the file starts with `own`, the module that the file is.
+/// The `use` of a function body is for that function alone.
+pub(super) fn paths_of(
+    bindings: &imports::FileBindings,
+    file_id: i64,
+    own: &str,
+    inner: &str,
+    name: &str,
+) -> Vec<String> {
+    let Some(rows) = bindings.get(&file_id) else {
+        return Vec::new();
+    };
+    let modules: HashSet<&str> = rows
+        .get(INLINE_MODULES)
+        .into_iter()
+        .flat_map(|row| row.source_path.lines())
+        .collect();
+    used_in(rows, name)
+        .into_iter()
+        .filter(|used| used.module == inner && used.function.is_empty())
+        .map(|used| {
+            let first = used.path.split("::").next().unwrap_or("");
+            let mut child = segments(inner);
+            child.push(first);
+            let relative = matches!(first, "self" | "super");
+            let mut parts = segments(own);
+            parts.extend(segments(inner));
+            let here = relative || modules.contains(child.join("::").as_str());
+            match walk(&mut parts, used.path).filter(|()| here) {
+                Some(()) => parts.join("::"),
+                None => used.path.to_string(),
+            }
+        })
+        .collect()
+}
+
 fn segments(module: &str) -> Vec<&str> {
     module.split("::").filter(|part| !part.is_empty()).collect()
 }
@@ -280,9 +319,11 @@ fn declared<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<Declared<'a>> {
 
 /// The `use` of the calling file that bind `name`, or its globs for `*`.
 fn uses<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<Used<'a>> {
-    input
-        .caller_bindings
-        .get(&format!("{USED_IN}{name}"))
+    used_in(input.caller_bindings, name)
+}
+
+fn used_in<'a>(rows: &'a HashMap<String, BindingInfo>, name: &str) -> Vec<Used<'a>> {
+    rows.get(&format!("{USED_IN}{name}"))
         .into_iter()
         .flat_map(|row| row.source_path.lines())
         .filter_map(|line| {
