@@ -49,6 +49,14 @@ pub struct StructuralCoupling {
     pub caller_is_test: bool,
 }
 
+impl StructuralCoupling {
+    /// Whether the caller is a file and no symbol: it uses the function outside
+    /// any function (0798). No symbol has the path of its file as its name.
+    pub fn is_file_use(&self) -> bool {
+        std::path::Path::new(&self.caller_symbol_name) == self.caller_file_path
+    }
+}
+
 impl Eq for StructuralCoupling {}
 
 impl PartialOrd for StructuralCoupling {

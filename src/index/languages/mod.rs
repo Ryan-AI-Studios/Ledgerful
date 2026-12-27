@@ -74,6 +74,49 @@ fn is_whole_rust_item(node: tree_sitter::Node, content: &str) -> bool {
     }
 }
 
+/// Byte ranges of every function of a Rust, script or Python file, also of
+/// those that are no symbol, such as a callback or a closure (0798). `None`
+/// when the file cannot be parsed.
+pub(crate) fn function_spans(path: &Path, content: &str) -> Option<Vec<(usize, usize)>> {
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let (language, kinds): (tree_sitter::Language, &[&str]) = match extension {
+        "rs" => (
+            tree_sitter_rust::LANGUAGE.into(),
+            &["function_item", "closure_expression"],
+        ),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => (
+            typescript::select_ts_language(Some(path)),
+            &[
+                "function_declaration",
+                "function_expression",
+                "generator_function",
+                "generator_function_declaration",
+                "arrow_function",
+                "method_definition",
+            ],
+        ),
+        "py" => (
+            tree_sitter_python::LANGUAGE.into(),
+            &["function_definition", "lambda"],
+        ),
+        _ => return None,
+    };
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).ok()?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content).ok()?;
+    let mut spans = Vec::new();
+    let mut cursor = tree.walk();
+    // Without recursion: a tree can nest deeper than the stack.
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        if kinds.contains(&node.kind()) {
+            spans.push((node.start_byte(), node.end_byte()));
+        }
+        nodes.extend(node.children(&mut cursor));
+    }
+    Some(spans)
+}
+
 /// What the grammar says about a source text.
 pub(crate) struct SyntaxFacts {
     pub has_errors: bool,

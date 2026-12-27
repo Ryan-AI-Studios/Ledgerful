@@ -31,6 +31,7 @@ pub mod m56_ledger_recovery_manifest;
 pub mod m57_analysis_baselines;
 pub mod m58_change_evidence;
 pub mod m59_observability_recount;
+pub mod m60_file_uses;
 
 use rusqlite_migration::Migrations;
 
@@ -167,6 +168,9 @@ pub fn get_migrations() -> Migrations<'static> {
     // m59 changes data only (Track 0737): stored observability rows come from a
     // wrong count of Rust, so they are marked as not comparable.
     all_m.extend(m59_observability_recount::m59_observability_recount());
+    // m60 adds `file_uses` (Track 0798): the functions a file uses outside any
+    // function.
+    all_m.extend(m60_file_uses::m60_file_uses());
 
     Migrations::new(all_m)
 }
@@ -218,6 +222,7 @@ pub fn get_migrations_count() -> usize {
     count += m57_analysis_baselines::m57_analysis_baselines().len();
     count += m58_change_evidence::m58_change_evidence().len();
     count += m59_observability_recount::m59_observability_recount().len();
+    count += m60_file_uses::m60_file_uses().len();
 
     count
 }
@@ -294,6 +299,7 @@ mod tests {
                 "change_evidence_prepared",
                 "change_evidence_attempts",
                 "change_evidence_samples",
+                "file_uses",
             ];
 
             // `sync_state` and `tx_tombstones` are registered

@@ -2,7 +2,8 @@
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
 use crate::index::call_graph::{
-    CallEdge, CallerIndex, CallerLookupRow, around_call, keeps_row, lookup_caller_id, resolve_edge,
+    CallEdge, CallerIndex, CallerLookupRow, FileUseCollector, INSERT_FILE_USE, around_call,
+    keeps_row, lookup_caller_id, resolve_edge,
 };
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::incoming_calls;
@@ -152,6 +153,8 @@ impl IncrementalSyncEngine {
             project_symbols: Vec<ProjectSymbol>,
             calls: Vec<CallEdge>,
             bindings: Vec<FileBinding>,
+            /// The text the calls came from.
+            content: Option<String>,
             /// The file exists but did not parse, so its rows go with no
             /// replacement although it was not deleted.
             unparsed: bool,
@@ -203,6 +206,7 @@ impl IncrementalSyncEngine {
                                     project_symbols: Vec::new(),
                                     calls: Vec::new(),
                                     bindings: Vec::new(),
+                                    content: None,
                                     unparsed: true,
                                     rows: None,
                                 });
@@ -234,6 +238,7 @@ impl IncrementalSyncEngine {
                                 project_symbols: indexed.project_symbols,
                                 calls: indexed.calls,
                                 bindings: indexed.bindings,
+                                content: indexed.content,
                                 unparsed: false,
                                 rows,
                             });
@@ -250,6 +255,7 @@ impl IncrementalSyncEngine {
                                 project_symbols: Vec::new(),
                                 calls: Vec::new(),
                                 bindings: Vec::new(),
+                                content: None,
                                 unparsed: true,
                                 rows: None,
                             });
@@ -264,6 +270,7 @@ impl IncrementalSyncEngine {
                         project_symbols: Vec::new(),
                         calls: Vec::new(),
                         bindings: Vec::new(),
+                        content: None,
                         unparsed: false,
                         rows: None,
                     });
@@ -298,6 +305,7 @@ impl IncrementalSyncEngine {
         let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         let before = derived_rows::before_delete(&tx, &path_refs)?;
         let incoming = incoming_calls::let_go(&tx, &path_refs)?;
+        let incoming_uses = incoming_calls::let_go_uses(&tx, &path_refs)?;
         let mut derived: Vec<(i64, String, &FileRows)> = Vec::new();
 
         let mut affected: Vec<AffectedFileRecord> = Vec::new();
@@ -401,6 +409,7 @@ impl IncrementalSyncEngine {
             .map(|ps| ps.symbol_name.as_str());
         derived_rows::restore(&tx, &before, built, names)?;
         let unlinked = incoming_calls::relink(&tx, &incoming)?;
+        incoming_calls::relink_uses(&tx, &incoming_uses)?;
 
         // Phase 3: Build symbol resolution maps from the current DB state
         let symbol_maps = Self::build_symbol_maps(&tx, self.repo_path.as_std_path())?;
@@ -470,18 +479,13 @@ impl IncrementalSyncEngine {
             };
             let callers = CallerIndex::new(&caller_lookup);
             let mut linked = HashSet::new();
+            let content = item.content.as_deref().unwrap_or("");
+            let mut uses = FileUseCollector::new(file_id, &relative, content);
             for call in &item.calls {
-                let Some(caller_symbol_id) =
-                    lookup_caller_id(&call.caller_name, call.at, &callers, all_written)
-                else {
+                let caller = lookup_caller_id(&call.caller_name, call.at, &callers, all_written);
+                if caller.is_none() && !uses.takes(call) {
                     continue;
-                };
-
-                let caller_urn = symbol_maps
-                    .urn_by_symbol_id
-                    .get(&caller_symbol_id)
-                    .cloned()
-                    .unwrap_or_else(|| symbol_urn(NodeKind::Symbol, &relative, &call.caller_name));
+                }
 
                 let empty_bindings = HashMap::new();
                 let caller_bindings = symbol_maps
@@ -506,6 +510,15 @@ impl IncrementalSyncEngine {
                     }),
                     reach: Some(Reach::of(&symbol_maps.rust_facts, call, &around)),
                 };
+                let Some(caller_symbol_id) = caller else {
+                    uses.add(call, input, &caller_lookup);
+                    continue;
+                };
+                let caller_urn = symbol_maps
+                    .urn_by_symbol_id
+                    .get(&caller_symbol_id)
+                    .cloned()
+                    .unwrap_or_else(|| symbol_urn(NodeKind::Symbol, &relative, &call.caller_name));
                 let resolved = resolve_edge(call, input);
                 if !keeps_row(call, caller_symbol_id, &resolved, &mut linked) {
                     continue;
@@ -543,6 +556,20 @@ impl IncrementalSyncEngine {
                         provenance_id: "incremental_sync".to_string(),
                     });
                 }
+            }
+            // No graph store edge: there is no caller node.
+            for used in uses.into_rows() {
+                tx.execute(
+                    INSERT_FILE_USE,
+                    rusqlite::params![
+                        used.file_id,
+                        used.callee_symbol_id,
+                        used.is_call,
+                        used.line,
+                        used.evidence,
+                    ],
+                )
+                .into_diagnostic()?;
             }
         }
 

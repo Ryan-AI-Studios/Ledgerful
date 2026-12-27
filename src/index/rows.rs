@@ -358,6 +358,9 @@ pub fn delete_file_index_dependents(conn: &Connection, file_path: &str) -> Resul
             "DELETE FROM structural_edges WHERE caller_file_id IN ({file_id_subquery}) OR callee_file_id IN ({file_id_subquery}) OR caller_symbol_id IN ({symbol_id_subquery}) OR callee_symbol_id IN ({symbol_id_subquery})"
         ),
         format!(
+            "DELETE FROM file_uses WHERE file_id IN ({file_id_subquery}) OR callee_symbol_id IN ({symbol_id_subquery})"
+        ),
+        format!(
             "DELETE FROM api_routes WHERE handler_file_id IN ({file_id_subquery}) OR handler_symbol_id IN ({symbol_id_subquery})"
         ),
         format!("DELETE FROM data_models WHERE model_file_id IN ({file_id_subquery})"),
@@ -382,13 +385,15 @@ pub fn delete_file_index_dependents(conn: &Connection, file_path: &str) -> Resul
 /// per (table, column), so each can use that column's index where one exists
 /// (an `OR` across columns forces a full scan per statement). `{F}` is the
 /// batch's file-id set, `{S}` its symbol-id set.
-const SET_BASED_DEPENDENT_DELETES: [&str; 20] = [
+const SET_BASED_DEPENDENT_DELETES: [&str; 22] = [
     "DELETE FROM symbol_centrality WHERE file_id IN {F}",
     "DELETE FROM symbol_centrality WHERE symbol_id IN {S}",
     "DELETE FROM structural_edges WHERE caller_symbol_id IN {S}",
     "DELETE FROM structural_edges WHERE callee_symbol_id IN {S}",
     "DELETE FROM structural_edges WHERE caller_file_id IN {F}",
     "DELETE FROM structural_edges WHERE callee_file_id IN {F}",
+    "DELETE FROM file_uses WHERE callee_symbol_id IN {S}",
+    "DELETE FROM file_uses WHERE file_id IN {F}",
     "DELETE FROM api_routes WHERE handler_symbol_id IN {S}",
     "DELETE FROM api_routes WHERE handler_file_id IN {F}",
     "DELETE FROM data_models WHERE model_file_id IN {F}",

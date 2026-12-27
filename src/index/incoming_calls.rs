@@ -3,7 +3,7 @@
 //! Their callers are not read again, so the batch lets go of the callee before
 //! it deletes the rows of its files, and links the call again afterwards.
 
-use crate::index::call_graph::VALUE_EVIDENCE;
+use crate::index::call_graph::{INSERT_FILE_USE, VALUE_EVIDENCE};
 use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE};
 use crate::index::rows::find_file_id_by_exact_path;
 use crate::platform::urn::symbol_urn;
@@ -11,6 +11,10 @@ use crate::state::graph_kinds::NodeKind;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashSet};
+
+/// The symbol that a file of the batch has in place of an old target.
+const FIND_TARGET: &str = "SELECT id, metadata FROM project_symbols \
+     WHERE file_id = ?1 AND qualified_name = ?2 AND symbol_kind = ?3 AND symbol_name = ?4";
 
 /// What a call is matched against besides the name (0762).
 #[derive(PartialEq, Eq)]
@@ -129,18 +133,121 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
     Ok(calls)
 }
 
+/// A use by a file outside the batch of a function inside it (0798).
+pub(crate) struct IncomingUse {
+    file_id: i64,
+    callee_file_id: i64,
+    qualified_name: String,
+    symbol_name: String,
+    symbol_kind: String,
+    facts: CallFacts,
+    is_call: bool,
+    line: i64,
+    evidence: String,
+}
+
+/// [`let_go`] for the uses outside any function: their rows go now, and
+/// [`relink_uses`] writes those whose target is still there.
+pub(crate) fn let_go_uses(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingUse>> {
+    let mut batch = BTreeSet::new();
+    for path in paths {
+        if let Some(id) = find_file_id_by_exact_path(conn, path)? {
+            batch.insert(id);
+        }
+    }
+
+    // `CROSS JOIN` keeps the order: from the symbols of the file to their uses.
+    let mut read = conn
+        .prepare(
+            "SELECT u.file_id, s.qualified_name, s.symbol_name, s.symbol_kind, s.metadata, \
+                    u.is_call, u.line, u.evidence \
+             FROM project_symbols s \
+             CROSS JOIN file_uses u ON u.callee_symbol_id = s.id \
+             WHERE s.file_id = ?1 \
+             ORDER BY u.id",
+        )
+        .into_diagnostic()?;
+    let mut delete = conn
+        .prepare(
+            "DELETE FROM file_uses WHERE callee_symbol_id IN \
+             (SELECT id FROM project_symbols WHERE file_id = ?1)",
+        )
+        .into_diagnostic()?;
+    let mut uses = Vec::new();
+    for &file_id in &batch {
+        let mut rows = read.query([file_id]).into_diagnostic()?;
+        while let Some(row) = rows.next().into_diagnostic()? {
+            // A file in the batch is read again from its new text.
+            let user: i64 = row.get(0).into_diagnostic()?;
+            if batch.contains(&user) {
+                continue;
+            }
+            let metadata: Option<String> = row.get(4).into_diagnostic()?;
+            uses.push(IncomingUse {
+                file_id: user,
+                callee_file_id: file_id,
+                qualified_name: row.get(1).into_diagnostic()?,
+                symbol_name: row.get(2).into_diagnostic()?,
+                symbol_kind: row.get(3).into_diagnostic()?,
+                facts: call_facts(metadata.as_deref()),
+                is_call: row.get(5).into_diagnostic()?,
+                line: row.get(6).into_diagnostic()?,
+                evidence: row.get(7).into_diagnostic()?,
+            });
+        }
+        drop(rows);
+        delete.execute([file_id]).into_diagnostic()?;
+    }
+    Ok(uses)
+}
+
+/// Call it after the new symbols of the batch are in. A use comes back when the
+/// file still has its target as it was; otherwise it is gone, as in a build.
+pub(crate) fn relink_uses(conn: &Connection, uses: &[IncomingUse]) -> Result<()> {
+    let mut find = conn.prepare(FIND_TARGET).into_diagnostic()?;
+    let mut insert = conn.prepare(INSERT_FILE_USE).into_diagnostic()?;
+    for used in uses {
+        let found: Option<(i64, Option<String>)> = find
+            .query_row(
+                rusqlite::params![
+                    used.callee_file_id,
+                    used.qualified_name,
+                    used.symbol_kind,
+                    used.symbol_name
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .into_diagnostic()?;
+        let still = found.filter(|(_, metadata)| {
+            let new = call_facts(metadata.as_deref());
+            if used.is_call {
+                used.facts.still_match(&new)
+            } else {
+                used.facts.still_in_sight(&new)
+            }
+        });
+        if let Some((symbol_id, _)) = still {
+            insert
+                .execute(rusqlite::params![
+                    used.file_id,
+                    symbol_id,
+                    used.is_call,
+                    used.line,
+                    used.evidence
+                ])
+                .into_diagnostic()?;
+        }
+    }
+    Ok(())
+}
+
 /// Call it after the new symbols of the batch are in. A call gets its callee
 /// back when the file still has it as it was; otherwise it is unresolved, by
 /// name, and a row of a function handed over by name is deleted. Returns the
 /// `(source, target)` links that the graph store must drop.
 pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(String, String)>> {
-    let mut find = conn
-        .prepare(
-            "SELECT id, metadata FROM project_symbols \
-             WHERE file_id = ?1 AND qualified_name = ?2 AND symbol_kind = ?3 \
-             AND symbol_name = ?4",
-        )
-        .into_diagnostic()?;
+    let mut find = conn.prepare(FIND_TARGET).into_diagnostic()?;
     let mut link = conn
         .prepare(
             "UPDATE structural_edges SET callee_symbol_id = ?2, callee_file_id = ?3 \

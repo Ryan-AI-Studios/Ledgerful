@@ -18,6 +18,31 @@ fn by_name_note(only_by_name: bool) -> &'static str {
     }
 }
 
+/// The files that call or name the target outside any function (0798).
+fn file_users(conn: &Connection, name: &str, like_pattern: &str) -> Result<Vec<String>> {
+    // `CROSS JOIN` keeps the order: the uses are far fewer than the symbols.
+    let mut stmt = conn
+        .prepare(
+            "SELECT pf.file_path, u.line, u.is_call
+             FROM file_uses u
+             CROSS JOIN project_symbols s ON s.id = u.callee_symbol_id
+             JOIN project_files pf ON pf.id = u.file_id
+             WHERE s.symbol_name = ?1 OR s.qualified_name LIKE ?2",
+        )
+        .into_diagnostic()?;
+    let rows = stmt
+        .query_map([name, like_pattern], |row| {
+            let file_path: String = row.get(0)?;
+            let line: i64 = row.get(1)?;
+            let how = by_name_note(!row.get::<_, bool>(2)?);
+            Ok(format!(
+                "- {file_path} (line {line}, outside any function){how}"
+            ))
+        })
+        .into_diagnostic()?;
+    Ok(rows.flatten().collect())
+}
+
 pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<String>> {
     fn normalize_symbol(s: &str) -> &str {
         s.rsplit("::").next().unwrap_or(s)
@@ -60,6 +85,7 @@ pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<
             for row in rows.flatten() {
                 results.push(row);
             }
+            results.extend(file_users(conn, target_norm, &like_pattern)?);
             if results.is_empty() {
                 Ok(None)
             } else {

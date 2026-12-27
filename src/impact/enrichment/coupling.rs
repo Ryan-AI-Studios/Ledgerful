@@ -4,7 +4,7 @@ use crate::impact::enrichment::affected_flows::{
 };
 use crate::impact::enrichment::blast::{
     BlastAugment, BlastCaps, NO_CALLER_NOTE, NO_REMOVED_CALLER_NOTE, compute_blast_with_removed,
-    derive_structural_couplings, resolve_seeds, unwired_honesty_notes,
+    derive_structural_couplings, file_use_couplings, resolve_seeds, unwired_honesty_notes,
 };
 use crate::impact::enrichment::test_callers::mark_test_callers;
 use crate::impact::enrichment::test_gaps::{TestGapsOpts, populate_test_coverage_and_gaps};
@@ -109,7 +109,8 @@ impl CouplingProvider {
 
         let has_edges = context
             .storage
-            .table_exists_and_has_data("structural_edges")?;
+            .table_exists_and_has_data("structural_edges")?
+            || context.storage.table_exists_and_has_data("file_uses")?;
         if !has_edges {
             debug!(
                 "structural_edges empty/missing; test_coverage may still be set; no blast edges"
@@ -180,6 +181,24 @@ impl CouplingProvider {
 
                 // Derive structural_couplings from hop-1 (single writer — DoD-10)
                 let mut callers = derive_structural_couplings(&blast, &seeds, packet);
+                match file_use_couplings(
+                    conn,
+                    &seeds,
+                    packet,
+                    caps.fanout_per_hop,
+                    &mut blast.honesty_notes,
+                ) {
+                    Ok(uses) => {
+                        callers.extend(uses);
+                        blast.honesty_notes.sort_unstable();
+                    }
+                    Err(e) => {
+                        warn!("uses outside functions failed: {e}");
+                        context.add_warning(format!("uses outside functions failed: {e}"));
+                    }
+                }
+                callers.sort_unstable();
+                callers.dedup();
                 if let Err(e) = mark_test_callers(conn, &mut callers) {
                     warn!("could not tell tests from other callers: {e}");
                 }

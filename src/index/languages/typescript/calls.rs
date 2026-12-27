@@ -25,6 +25,11 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     collect_ts_call_edges(root, above, content, &mut scopes, &mut edges, path);
     // After all calls: a call is enough where a function also names its target.
     collect_ts_value_edges(root, above, content, &mut scopes, &mut edges, path);
+    // What the file only gives out is no use of it (0798).
+    let given = super::given_out::name_starts(root, content);
+    edges.retain(|edge| {
+        !edge.evidence.starts_with(VALUE_EVIDENCE) || edge.at.is_none_or(|at| !given.contains(&at))
+    });
     Ok(edges)
 }
 
@@ -283,8 +288,8 @@ fn collect_ts_call_edges<'t>(
     above.pop();
 }
 
-/// The names that stand as a value in a function, such as `toEntry` of
-/// `list.map(toEntry)` (0797). Which of them are functions is for the resolver.
+/// The names that stand as a value, such as `toEntry` of `list.map(toEntry)`
+/// (0797), also outside any function (0798). Which of them are functions is for the resolver.
 fn collect_ts_value_edges<'t>(
     node: tree_sitter::Node<'t>,
     above: &mut Vec<tree_sitter::Node<'t>>,
@@ -295,7 +300,6 @@ fn collect_ts_value_edges<'t>(
 ) {
     if matches!(node.kind(), "identifier" | "shorthand_property_identifier")
         && is_value_position(node, above)
-        && is_in_function(node, above)
         && let Ok(name) = node.utf8_text(content.as_bytes())
         && !bound_by_value(node, above, name, scopes)
     {
@@ -323,8 +327,8 @@ fn collect_ts_value_edges<'t>(
 }
 
 /// Whether the expression `node` is handed on: an argument, a property, an
-/// item, what is assigned or returned, an operand. A place that is not listed,
-/// such as a type, a pattern or an export, is not one.
+/// item, what is assigned or returned, an operand, a decorator. A place that is
+/// not listed, such as a type, a pattern or an export, is not one.
 fn is_value_position<'t>(mut node: tree_sitter::Node<'t>, above: &[tree_sitter::Node<'t>]) -> bool {
     for (at, &parent) in above.iter().enumerate().rev() {
         let is = |field: &str| parent.child_by_field_name(field) == Some(node);
@@ -336,7 +340,9 @@ fn is_value_position<'t>(mut node: tree_sitter::Node<'t>, above: &[tree_sitter::
             | "await_expression" => {}
             "as_expression" | "satisfies_expression" if parent.named_child(0) == Some(node) => {}
             // An object holds a bare name only as `{ name }`.
-            "arguments" | "array" | "object" | "return_statement" | "yield_expression" => {
+            "arguments" | "array" | "object" | "return_statement" | "yield_expression"
+            // `@sealed`; `@sealed()` is a call.
+            | "decorator" => {
                 return true;
             }
             "pair"
@@ -362,22 +368,6 @@ fn is_value_position<'t>(mut node: tree_sitter::Node<'t>, above: &[tree_sitter::
         node = parent;
     }
     false
-}
-
-/// A value outside any function, such as in a `Deno.test(..)` block, is left
-/// out; one in an arrow function of such a block has no caller either.
-fn is_in_function(_node: tree_sitter::Node, above: &[tree_sitter::Node]) -> bool {
-    above.iter().any(|p| {
-        matches!(
-            p.kind(),
-            "function_declaration"
-                | "function_expression"
-                | "generator_function"
-                | "generator_function_declaration"
-                | "arrow_function"
-                | "method_definition"
-        )
-    })
 }
 
 /// What a scope says of one name.
@@ -536,7 +526,8 @@ fn bound_by_value(
             _ => {}
         }
     }
-    false
+    // A local of a block outside any function.
+    local
 }
 
 /// Add the name of a statement that declares a function that the index has as a
@@ -941,6 +932,32 @@ mod tests {
         }
     }
 
+    /// 0798: outside a function a value is read by the same rules; what the
+    /// file gives out is none.
+    #[test]
+    fn a_value_outside_any_function_is_read() {
+        for (content, expected) in [
+            ("const list = [f]; register(g);", &["f", "g"][..]),
+            ("Deno.test('x', () => { g(f); });", &["f"]),
+            (
+                "app.use(limiter); export const x = { a };",
+                &["limiter", "a"],
+            ),
+            ("export default withAuth(handler);", &["handler"]),
+            (
+                "module.exports = { a, b: c }; exports.d = d; module.exports.e = e;",
+                &[],
+            ),
+            ("exports = module.exports = f;", &[]),
+            ("export default { a };\nexport default [b];", &[]),
+            // A local of a block is no function of the file.
+            ("if (x) { const f = make(); g(f); }", &[]),
+            ("@f\nclass C { @g m() {} @a.h n = 1; }", &["f", "g"]),
+        ] {
+            assert_eq!(values(content), expected, "{content}");
+        }
+    }
+
     #[test]
     fn a_name_that_is_no_value_of_a_function_is_not_read() {
         for content in [
@@ -952,7 +969,6 @@ mod tests {
             "function run() { a.f; f.g(); typeof f; !f; if (f) {} f(); }",
             "function run() { let x: typeof f; x = 1 as unknown as G; }",
             "import { f } from './f';\nexport { g };\nexport default h;",
-            "const list = [f]; register(g);",
         ] {
             assert_eq!(values(content), Vec::<String>::new(), "{content}");
         }
@@ -1106,7 +1122,7 @@ mod tests {
             format!("\"{data}\""),
             format!("'{data}\\'{data}'"),
             format!("`{data}\n\"{data}`"),
-            format!("`{data}${{y + `{data}`}}`"),
+            format!("`{data}${{1 + `{data}`}}`"),
         ] {
             assert_eq!(count("a.js", &format!("{line}\nx = {string};\n")), 2);
             assert_eq!(count("a.js", &format!("x = {string};{long}")), 0);

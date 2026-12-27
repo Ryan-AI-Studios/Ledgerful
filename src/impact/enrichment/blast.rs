@@ -489,6 +489,41 @@ fn query_callers_of(
     Ok(out)
 }
 
+/// A file that uses a function outside any function (0798). No symbol is the
+/// caller, so it is no edge of the blast radius.
+struct FileUseOf {
+    callee_id: i64,
+    callee_name: String,
+    file: String,
+}
+
+fn query_file_uses_of(conn: &Connection, callee_ids: &[i64]) -> Result<Vec<FileUseOf>> {
+    if callee_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; callee_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT u.callee_symbol_id, {callee}, pf.file_path
+         FROM file_uses u
+         JOIN project_symbols ps_callee ON ps_callee.id = u.callee_symbol_id
+         JOIN project_files pf ON pf.id = u.file_id
+         WHERE u.callee_symbol_id IN ({placeholders})
+         ORDER BY pf.file_path, u.callee_symbol_id",
+        callee = told_name("ps_callee"),
+    );
+    let mut stmt = conn.prepare(&sql).into_diagnostic()?;
+    stmt.query_map(params_from_iter(callee_ids.iter().copied()), |row| {
+        Ok(FileUseOf {
+            callee_id: row.get(0)?,
+            callee_name: row.get(1)?,
+            file: normalize_path(&row.get::<_, String>(2)?),
+        })
+    })
+    .into_diagnostic()?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .into_diagnostic()
+}
+
 /// Collapse duplicate (caller, callee) pairs preferring highest-confidence row.
 fn collapse_pairs(edges: Vec<RawEdge>) -> Vec<RawEdge> {
     let mut best: HashMap<(i64, i64), RawEdge> = HashMap::new();
@@ -742,9 +777,11 @@ pub(crate) fn compute_blast_with_removed(
             .push("Hop >1 requested but no high-confidence hop-1 nodes to expand".to_string());
     }
 
+    let file_uses = query_file_uses_of(conn, &seed_ids)?;
+
     // Bound seeds and zero edges: native resolution ran. Capability notes are
-    // separate facts and are omitted when any edge was found.
-    if all_edges.is_empty() {
+    // separate facts and are omitted when any edge or use was found.
+    if all_edges.is_empty() && file_uses.is_empty() {
         let note = if seeds.is_empty() {
             NO_REMOVED_CALLER_NOTE
         } else {
@@ -777,6 +814,27 @@ pub(crate) fn compute_blast_with_removed(
         }
         if !seed_names.contains(e.to_symbol.as_str()) {
             symbols.insert(e.to_symbol.clone());
+        }
+    }
+
+    // A file that uses a seed outside any function has no symbol: it is a file
+    // to look at and no edge. `true` for a use of an edited seed.
+    let mut using: BTreeMap<&str, bool> = BTreeMap::new();
+    for used in &file_uses {
+        if !seed_files.contains(used.file.as_str()) {
+            *using.entry(used.file.as_str()).or_default() |= edited_ids.contains(&used.callee_id);
+        }
+    }
+    let mut using: Vec<(&str, bool)> = using.into_iter().collect();
+    using.sort_by_key(|&(_, edited)| !edited);
+    if using.len() > caps.fanout_per_hop {
+        honesty_notes.push(capped_files_note(caps.fanout_per_hop, using.len()));
+        using.truncate(caps.fanout_per_hop);
+    }
+    for (file, edited) in using {
+        files.insert(file.to_string());
+        if compared && edited {
+            result.priority_files.insert(file.to_string());
         }
     }
 
@@ -839,6 +897,65 @@ fn apply_fanout(
     edges
 }
 
+/// The seeds whose callers and users are a risk reason: not the same as before,
+/// and not in a file of which only the tests were edited.
+fn touched_seeds(seeds: &[Seed], packet: &ImpactPacket) -> BTreeSet<i64> {
+    let only_tests: BTreeSet<String> = primary_changes(&packet.changes)
+        .into_iter()
+        .filter(|change| packet.production_unchanged(change))
+        .flat_map(|change| std::iter::once(&change.path).chain(&change.old_path))
+        .map(|path| normalize_path(&path.to_string_lossy()))
+        .collect();
+    seeds
+        .iter()
+        .filter(|seed| !seed.is_unchanged() && !only_tests.contains(&seed.file_path))
+        .map(|seed| seed.symbol_id)
+        .collect()
+}
+
+const CAPPED_FILES_NOTE: &str = "Files that use a changed function outside any function capped at";
+
+fn capped_files_note(fanout: usize, had: usize) -> String {
+    format!("{CAPPED_FILES_NOTE} {fanout} (had {had})")
+}
+
+/// The couplings of the files that use a touched function outside any function
+/// (0798). The caller of such a coupling is the file. As many files as the
+/// blast radius lists, and the same ones: those that hold a seed come last.
+pub(crate) fn file_use_couplings(
+    conn: &Connection,
+    seeds: &[Seed],
+    packet: &ImpactPacket,
+    fanout: usize,
+    notes: &mut Vec<String>,
+) -> Result<Vec<StructuralCoupling>> {
+    let touched: Vec<i64> = touched_seeds(seeds, packet).into_iter().collect();
+    let uses = query_file_uses_of(conn, &touched)?;
+    let seed_files: BTreeSet<&str> = seeds.iter().map(|s| s.file_path.as_str()).collect();
+    let files: BTreeSet<(bool, String)> = uses
+        .iter()
+        .map(|used| (seed_files.contains(used.file.as_str()), used.file.clone()))
+        .collect();
+    if files.len() > fanout && !notes.iter().any(|n| n.starts_with(CAPPED_FILES_NOTE)) {
+        notes.push(capped_files_note(fanout, files.len()));
+    }
+    let kept: BTreeSet<String> = files
+        .into_iter()
+        .take(fanout)
+        .map(|(_, file)| file)
+        .collect();
+    Ok(uses
+        .into_iter()
+        .filter(|used| kept.contains(&used.file))
+        .map(|used| StructuralCoupling {
+            caller_symbol_name: used.file.clone(),
+            callee_symbol_name: used.callee_name,
+            caller_file_path: PathBuf::from(used.file),
+            caller_is_test: false,
+        })
+        .collect())
+}
+
 /// Derive legacy structural_couplings from hop-1 reverse-caller edges (single writer).
 /// Each is a risk reason, so a call of a symbol that is the same as before gives
 /// none, nor does a call into a file of which only the tests were edited.
@@ -847,17 +964,7 @@ pub fn derive_structural_couplings(
     seeds: &[Seed],
     packet: &ImpactPacket,
 ) -> Vec<StructuralCoupling> {
-    let only_tests: BTreeSet<String> = primary_changes(&packet.changes)
-        .into_iter()
-        .filter(|change| packet.production_unchanged(change))
-        .flat_map(|change| std::iter::once(&change.path).chain(&change.old_path))
-        .map(|path| normalize_path(&path.to_string_lossy()))
-        .collect();
-    let touched: BTreeSet<i64> = seeds
-        .iter()
-        .filter(|seed| !seed.is_unchanged() && !only_tests.contains(&seed.file_path))
-        .map(|seed| seed.symbol_id)
-        .collect();
+    let touched = touched_seeds(seeds, packet);
     let mut out: Vec<StructuralCoupling> = blast
         .edges
         .iter()

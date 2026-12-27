@@ -159,6 +159,46 @@ fn symbol_links(conn: &Connection, id: i64, side: Side) -> rusqlite::Result<Vec<
             one_line(&callee),
         ))
     })?;
+    let mut links: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
+    if matches!(side, Side::Callers) {
+        links.extend(file_links(conn, id)?);
+        links.truncate(KG_LINK_CAP + 1);
+    }
+    Ok(links)
+}
+
+/// One line for each file that uses the symbol outside any function (0798), at
+/// most one more than the cap.
+fn file_links(conn: &Connection, id: i64) -> rusqlite::Result<Vec<String>> {
+    let limit = i64::try_from(KG_LINK_CAP + 1).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT uf.file_path, df.file_path, d.qualified_name, u.is_call
+         FROM file_uses u
+         JOIN project_files uf ON uf.id = u.file_id
+         JOIN project_symbols d ON d.id = u.callee_symbol_id
+         JOIN project_files df ON df.id = d.file_id
+         WHERE u.callee_symbol_id = ?1
+           AND uf.parse_status != 'DELETED'
+           AND df.parse_status != 'DELETED'
+         ORDER BY uf.file_path
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![id, limit], |row| {
+        let user_path: String = row.get(0)?;
+        let callee_path: String = row.get(1)?;
+        let callee: String = row.get(2)?;
+        let relation = if row.get::<_, bool>(3)? {
+            "calls"
+        } else {
+            "uses"
+        };
+        Ok(format!(
+            "- {}: outside any function {relation} {}: {}\n",
+            one_line(&user_path.replace('\\', "/")),
+            one_line(&callee_path.replace('\\', "/")),
+            one_line(&callee),
+        ))
+    })?;
     rows.collect()
 }
 

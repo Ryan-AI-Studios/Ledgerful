@@ -175,7 +175,9 @@ impl<'a> ConfidenceScorer<'a> {
                  WHERE t.symbol_kind = 'Trait' AND d.symbol_kind = 'Method' \
                    AND (d.entrypoint_kind IN ('ENTRYPOINT', 'HANDLER', 'PUBLIC_API') \
                      OR EXISTS (SELECT 1 FROM structural_edges e \
-                                WHERE e.callee_symbol_id = d.id))",
+                                WHERE e.callee_symbol_id = d.id) \
+                     OR EXISTS (SELECT 1 FROM file_uses u \
+                                WHERE u.callee_symbol_id = d.id))",
             )
             .into_diagnostic()?;
         let called: HashSet<(String, String)> = stmt
@@ -388,10 +390,21 @@ impl<'a> ConfidenceScorer<'a> {
             .collect();
         drop(stmt);
 
+        // What a file uses outside any function runs when the file does (0798).
+        let mut stmt = conn
+            .prepare("SELECT callee_symbol_id FROM file_uses")
+            .into_diagnostic()?;
+        let used_by_files: HashSet<i64> = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .into_diagnostic()?
+            .collect::<Result<HashSet<_>, _>>()
+            .into_diagnostic()?;
+        drop(stmt);
+
         let adj = self.load_callees()?;
 
         let mut visited: HashSet<i64> = HashSet::new();
-        let mut queue: Vec<i64> = entrypoint_ids.iter().copied().collect();
+        let mut queue: Vec<i64> = entrypoint_ids.union(&used_by_files).copied().collect();
         for &id in &queue {
             visited.insert(id);
         }
@@ -943,8 +956,9 @@ impl<'a> ConfidenceScorer<'a> {
     /// TA25: batch single-hop reachability lookup for a specific set of
     /// symbol ids.
     ///
-    /// A symbol is considered reachable if it is an entrypoint or if any
-    /// entrypoint has a direct structural edge to it. The query is chunked
+    /// A symbol is considered reachable if it is an entrypoint or a file uses it
+    /// outside any function, or if one of those has a direct structural edge to
+    /// it. The query is chunked
     /// at 500 ids per round-trip and never loads the full edge table.
     pub(super) fn precompute_reachability_for_symbols(
         &self,
@@ -975,6 +989,14 @@ impl<'a> ConfidenceScorer<'a> {
                        JOIN project_symbols ep ON se.caller_symbol_id = ep.id \
                        WHERE se.callee_symbol_id = ps.id \
                          AND ep.entrypoint_kind IN {ENTRYPOINT_KINDS} \
+                     ) \
+                     OR EXISTS ( \
+                       SELECT 1 FROM file_uses u WHERE u.callee_symbol_id = ps.id \
+                     ) \
+                     OR EXISTS ( \
+                       SELECT 1 FROM structural_edges se \
+                       JOIN file_uses u ON u.callee_symbol_id = se.caller_symbol_id \
+                       WHERE se.callee_symbol_id = ps.id \
                      ) \
                    )",
                 placeholders

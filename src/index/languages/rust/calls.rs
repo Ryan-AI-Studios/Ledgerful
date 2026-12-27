@@ -157,8 +157,8 @@ fn collect_call_edges<'t>(
     above.pop();
 }
 
-/// The names and paths that stand as a value in a function, such as the `f` of
-/// `map_err(f)` (0797). Which of them are functions is for the resolver.
+/// The names and paths that stand as a value, such as the `f` of `map_err(f)`
+/// (0797), also outside any function (0798). Which of them are functions is for the resolver.
 fn collect_value_edges<'t>(
     path: &Path,
     node: Node<'t>,
@@ -169,7 +169,6 @@ fn collect_value_edges<'t>(
 ) {
     if matches!(node.kind(), "identifier" | "scoped_identifier")
         && is_value_position(node, above)
-        && is_in_function(node, above)
         && let Some(edge) = value_edge(path, node, above, content, scopes)
     {
         edges.push(edge);
@@ -240,11 +239,6 @@ fn is_value_position<'t>(mut node: Node<'t>, above: &[Node<'t>]) -> bool {
         node = parent;
     }
     false
-}
-
-/// A value outside any function, such as in a `const` of a module, is left out.
-fn is_in_function(_node: Node, above: &[Node]) -> bool {
-    above.iter().any(|p| p.kind() == "function_item")
 }
 
 /// The number of arguments of a call as written; `None` when a `cfg` or a
@@ -799,6 +793,20 @@ mod tests {
         }
     }
 
+    /// 0798: outside a function a value is read by the same rules.
+    #[test]
+    fn a_value_outside_any_function_is_read() {
+        for (content, expected) in [
+            ("static IO: M = M { x: Some(sync) };", &["sync"][..]),
+            ("const T: &[F] = &[f, g];", &["f", "g"]),
+            ("impl A { const F: F = Self::f; }", &["Self::f"]),
+            ("mod tests { static F: F = f; }", &["f"]),
+            ("use a::f;\n#[attr(g)]\nstruct S { x: h }", &[]),
+        ] {
+            assert_eq!(values(content), expected, "{content}");
+        }
+    }
+
     #[test]
     fn a_name_that_is_no_value_of_a_function_is_not_read() {
         for content in [
@@ -812,7 +820,6 @@ mod tests {
             "fn run() { json!(f); other! { f } }",
             "fn run() { use a::f; let v: Vec<f>; }",
             "#[attr(f)]\nfn run() {}",
-            "const T: &[F] = &[f, g];",
             "fn run() { if f {} while f {} for x in f {} }",
         ] {
             assert_eq!(values(content), Vec::<String>::new(), "{content}");
