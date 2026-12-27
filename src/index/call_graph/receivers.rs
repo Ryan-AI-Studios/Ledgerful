@@ -8,6 +8,7 @@ use super::types::{CallEdge, VALUE_EVIDENCE};
 use crate::index::call_facts::{loaded, string_of};
 use crate::index::languages::python::{capture_names, parameter_names, target_names};
 use crate::index::languages::typescript::select_ts_language;
+use crate::index::module_exports::suppresses;
 use crate::index::resolve::{Family, ModuleRef, file_family};
 use std::cell::OnceCell;
 use std::cmp::Reverse;
@@ -54,6 +55,11 @@ struct Name {
     modules: Vec<Imported>,
     /// Where it is bound, and what that leaves.
     places: Vec<(usize, Left)>,
+    /// The imports in a function with `global` for it: where, and which of
+    /// `modules`, the first place of each. It has run or not from there on.
+    lifted: Vec<(usize, usize)>,
+    /// Where such a function first binds it to something else.
+    lifted_other: Option<usize>,
     other: bool,
 }
 
@@ -61,23 +67,38 @@ impl Name {
     /// The modules that the name can be for the code at `at`, which runs from
     /// top to bottom. None when some branch before gives it something else.
     fn modules_at(&self, at: usize) -> Vec<&Imported> {
+        if self.lifted_other.is_some_and(|other| other < at) {
+            return Vec::new();
+        }
         let before = self.places.partition_point(|place| place.0 < at);
         let mut modules = Vec::new();
         for (_, left) in self.places[..before].iter().rev() {
             match *left {
                 Left::Module { until, which } => {
-                    modules.push(&self.modules[which]);
+                    modules.push(which);
                     // An import that surely ran takes the name from the others.
                     if until == usize::MAX || at < until {
                         break;
                     }
                 }
                 Left::Other => return Vec::new(),
-                Left::Nothing if modules.is_empty() => return modules,
+                Left::Nothing if modules.is_empty() => break,
                 Left::Nothing => {}
             }
         }
-        modules
+        let lifted = self.lifted.iter().filter(|(place, _)| *place < at);
+        modules.extend(lifted.map(|(_, which)| *which));
+        self.each(modules)
+    }
+
+    /// The modules of `which`, each of them once.
+    fn each(&self, mut which: Vec<usize>) -> Vec<&Imported> {
+        which.sort_unstable();
+        which.dedup();
+        which
+            .into_iter()
+            .map(|which| &self.modules[which])
+            .collect()
     }
 
     /// The modules that it can be when all of its scope has run.
@@ -85,12 +106,13 @@ impl Name {
         let sure = |place: &&(usize, Left)| matches!(place.1, Left::Module { until, .. } if until == usize::MAX);
         let from = self.places.iter().rfind(sure).map_or(0, |place| place.0);
         let after = self.places.iter().filter(|place| place.0 >= from);
-        after
+        let which = after
             .filter_map(|(_, left)| match *left {
-                Left::Module { which, .. } => Some(&self.modules[which]),
+                Left::Module { which, .. } => Some(which),
                 _ => None,
             })
-            .collect()
+            .chain(self.lifted.iter().map(|(_, which)| *which));
+        self.each(which.collect())
     }
 }
 
@@ -329,16 +351,27 @@ impl<'c> Walk<'c> {
             let name = self.scopes[scope].names.entry(found.name).or_default();
             match found.to {
                 To::Module(imported, until) => {
-                    let until = if here { until } else { found.at };
                     let which = name.modules.iter().position(|m| *m == imported);
                     let which = which.unwrap_or_else(|| {
                         name.modules.push(imported);
                         name.modules.len() - 1
                     });
-                    name.places.push((found.at, Left::Module { until, which }));
+                    if here {
+                        name.places.push((found.at, Left::Module { until, which }));
+                    } else {
+                        match name.lifted.iter_mut().find(|lifted| lifted.1 == which) {
+                            Some(lifted) => lifted.0 = lifted.0.min(found.at),
+                            None => name.lifted.push((found.at, which)),
+                        }
+                    }
                 }
                 To::Other => {
-                    name.places.push((found.at, Left::Other));
+                    if here {
+                        name.places.push((found.at, Left::Other));
+                    } else {
+                        let first = name.lifted_other.map_or(found.at, |at| at.min(found.at));
+                        name.lifted_other = Some(first);
+                    }
                     name.other = true;
                 }
                 To::Cleared { always } => {
@@ -359,10 +392,11 @@ impl<'c> Walk<'c> {
         // A later `name = None` takes the module away.
         for ((scope, name), at) in cleared {
             if let Some(name) = self.scopes[scope].names.get_mut(name)
-                && name
-                    .places
-                    .iter()
-                    .any(|place| matches!(place.1, Left::Module { .. }) && place.0 < at)
+                && (name.lifted.iter().any(|place| place.0 < at)
+                    || name
+                        .places
+                        .iter()
+                        .any(|place| matches!(place.1, Left::Module { .. }) && place.0 < at))
             {
                 name.other = true;
             }
@@ -508,7 +542,7 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                 | "while_statement"
                 | "match_statement"
                 | "case_clause"
-        );
+        ) || node.kind() == "with_statement" && suppresses(node, content);
         let until = match node.kind() {
             "function_definition" | "class_definition" => usize::MAX,
             _ => until,
@@ -764,6 +798,11 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
 fn import_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
     let content = walk.content;
     let at = node.start_byte();
+    // `import type * as ns` gives no value.
+    let mut cursor = node.walk();
+    if node.children(&mut cursor).any(|part| part.kind() == "type") {
+        return;
+    }
     let source = node
         .child_by_field_name("source")
         .and_then(|source| string_of(source, content));
@@ -936,6 +975,32 @@ mod tests {
                 "lib",
                 &[],
             ),
+            // From inside a function nobody knows when, so it stays possible.
+            (
+                "def f():\n    global lib\n    import b as lib\nimport a as lib\ndef g():\n    @lib.go()\n",
+                "lib",
+                &["a", "b"],
+            ),
+            (
+                "def f():\n    global lib\n    import b as lib\nimport a as lib\n@lib.go()\n",
+                "lib",
+                &["a", "b"],
+            ),
+            (
+                "import a as lib\n@lib.go()\ndef f():\n    global lib\n    import b as lib\n",
+                "lib",
+                &["a"],
+            ),
+            (
+                "def f():\n    global lib\n    lib = make()\nimport a as lib\n@lib.go()\n",
+                "lib",
+                &[],
+            ),
+            (
+                "import a as lib\nwith suppress(ImportError):\n    import b as lib\ndef g():\n    @lib.go()\n",
+                "lib",
+                &["a", "b"],
+            ),
             (
                 "def g():\n    import lib\ndef f():\n    @lib.go()\n",
                 "lib",
@@ -961,6 +1026,7 @@ mod tests {
                 &["./m"],
             ),
             ("import ns from './m';\n@ns.go();\n", &[]),
+            ("import type * as ns from './m';\n@ns.go();\n", &[]),
             ("import { ns } from './m';\n@ns.go();\n", &[]),
             ("const ns = require('./m').sub;\n@ns.go();\n", &[]),
             (
