@@ -32,10 +32,11 @@ const TOP_RS: &str = "use crate::a::{Row, compute, sync_file};\n\
                       pub fn run() { sync_file(); }\n";
 const LIB_TS: &str = "export function generate(n) { return n; }\nexport function envMap() {}\n\
                       export function limiter() {}\nexport function lonely() {}\n\
-                      export function shared() {}\nexport function given() {}\n";
+                      export function shared() {}\nexport function given() {}\n\
+                      export function sealed(c) {}\n";
 /// `lonely` is not imported. `inBlock` is defined inside a callback, and what
 /// `module.exports` gives out is not used by that.
-const MOCK_TS: &str = "import { generate, envMap, limiter, shared, given } from './lib';\n\
+const MOCK_TS: &str = "import { generate, envMap, limiter, shared, given, sealed } from './lib';\n\
                        function local() {}\n\
                        export const MOCK = generate(90);\n\
                        Deno.test('x', () => { envMap(); local(); });\n\
@@ -44,13 +45,14 @@ const MOCK_TS: &str = "import { generate, envMap, limiter, shared, given } from 
                        const TABLE = [shared];\n\
                        describe('d', () => { function inBlock() {} it('y', () => inBlock()); });\n\
                        export const run = () => { limiter(); };\n\
+                       @sealed\nclass Shop {}\n\
                        module.exports = { given };\n";
-const ROWS_PY: &str = "def parse(row):\n    return row\n\n\ndef build():\n    return 1\n\n\n\
+const ROWS_PY: &str = "def parse(row):\n    return row\n\n\ndef cached(f):\n    return f\n\n\ndef build():\n    return 1\n\n\n\
                        def unused():\n    pass\n";
 /// `helper` of the loop is a value, `inner` is inside a function, `unused` is
 /// not imported and `parse` in an annotation is no use.
-const JOB_PY: &str = "from .rows import parse, build\n\n\n\
-                      def main():\n    pass\n\n\n\
+const JOB_PY: &str = "from .rows import parse, build, cached\n\n\n\
+                      @cached\ndef main():\n    pass\n\n\n\
                       TABLE = build()\n\
                       HOOKS = {\"parse\": parse}\n\
                       for helper in all():\n    helper()\n\n\n\
@@ -60,13 +62,15 @@ const JOB_PY: &str = "from .rows import parse, build\n\n\n\
                       unused()\n\n\
                       if __name__ == \"__main__\":\n    main()\n";
 
-const EXPECTED: [&str; 12] = [
+const EXPECTED: [&str; 14] = [
     "pkg/job.py -> pkg/job.py:main calls",
     "pkg/job.py -> pkg/rows.py:build calls",
+    "pkg/job.py -> pkg/rows.py:cached names",
     "pkg/job.py -> pkg/rows.py:parse names",
     "src/mock.ts -> src/lib.ts:envMap calls",
     "src/mock.ts -> src/lib.ts:generate calls",
     "src/mock.ts -> src/lib.ts:limiter names",
+    "src/mock.ts -> src/lib.ts:sealed names",
     "src/mock.ts -> src/lib.ts:shared names",
     "src/mock.ts -> src/mock.ts:local calls",
     "src/top.rs -> src/a.rs:Row.make names",
@@ -211,7 +215,7 @@ fn watch_and_a_build_give_the_same_uses_outside_functions__slow() {
         .into_iter()
         .filter(|row| !gone.iter().any(|name| row.contains(name)))
         .collect();
-    assert_eq!(kept.len(), 8);
+    assert_eq!(kept.len(), 9);
     assert_eq!(uses(root), kept);
 
     let watched = whole_uses(root);
@@ -306,4 +310,37 @@ fn an_edit_of_a_function_that_a_constant_uses_names_the_file__slow() {
             .any(|entry| entry["path"] == "src/top.rs"),
         "{stdout}"
     );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn files_that_use_an_edited_function_are_capped_everywhere__slow() {
+    const LIB: &str = "export function load() { return 1; }\nexport const FIRST = load();\n";
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    let users: Vec<String> = (0..60).map(|n| format!("src/u{n:02}.ts")).collect();
+    let mut files = vec![("src/lib.ts", LIB)];
+    files.extend(users.iter().map(|user| {
+        (
+            user.as_str(),
+            "import { load } from './lib';\nexport const X = load();\n",
+        )
+    }));
+    repository(root, &files);
+    write(root, "src/lib.ts", &LIB.replace("return 1", "return 2"));
+    let stdout = ledgerful(root, &["scan", "--impact", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let couplings = report["structuralCouplings"].as_array().unwrap();
+    assert_eq!(couplings.len(), 50, "{stdout}");
+    let must_touch = report["blastRadius"]["mustTouchFiles"].as_array().unwrap();
+    assert_eq!(must_touch.len(), 50, "{stdout}");
+    assert!(
+        couplings
+            .iter()
+            .all(|coupling| must_touch.contains(&coupling["callerFilePath"])),
+        "{stdout}"
+    );
+    let notes = report["blastRadius"]["honestyNotes"].to_string();
+    assert_eq!(notes.matches("capped at 50").count(), 1, "{notes}");
 }

@@ -181,8 +181,17 @@ impl CouplingProvider {
 
                 // Derive structural_couplings from hop-1 (single writer — DoD-10)
                 let mut callers = derive_structural_couplings(&blast, &seeds, packet);
-                match file_use_couplings(conn, &seeds, packet) {
-                    Ok(uses) => callers.extend(uses),
+                match file_use_couplings(
+                    conn,
+                    &seeds,
+                    packet,
+                    caps.fanout_per_hop,
+                    &mut blast.honesty_notes,
+                ) {
+                    Ok(uses) => {
+                        callers.extend(uses);
+                        blast.honesty_notes.sort_unstable();
+                    }
                     Err(e) => {
                         warn!("uses outside functions failed: {e}");
                         context.add_warning(format!("uses outside functions failed: {e}"));

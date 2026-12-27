@@ -327,8 +327,8 @@ fn collect_ts_value_edges<'t>(
 }
 
 /// Whether the expression `node` is handed on: an argument, a property, an
-/// item, what is assigned or returned, an operand. A place that is not listed,
-/// such as a type, a pattern or an export, is not one.
+/// item, what is assigned or returned, an operand, a decorator. A place that is
+/// not listed, such as a type, a pattern or an export, is not one.
 fn is_value_position<'t>(mut node: tree_sitter::Node<'t>, above: &[tree_sitter::Node<'t>]) -> bool {
     for (at, &parent) in above.iter().enumerate().rev() {
         let is = |field: &str| parent.child_by_field_name(field) == Some(node);
@@ -340,7 +340,9 @@ fn is_value_position<'t>(mut node: tree_sitter::Node<'t>, above: &[tree_sitter::
             | "await_expression" => {}
             "as_expression" | "satisfies_expression" if parent.named_child(0) == Some(node) => {}
             // An object holds a bare name only as `{ name }`.
-            "arguments" | "array" | "object" | "return_statement" | "yield_expression" => {
+            "arguments" | "array" | "object" | "return_statement" | "yield_expression"
+            // `@sealed`; `@sealed()` is a call.
+            | "decorator" => {
                 return true;
             }
             "pair"
@@ -950,6 +952,7 @@ mod tests {
             ("export default { a };\nexport default [b];", &[]),
             // A local of a block is no function of the file.
             ("if (x) { const f = make(); g(f); }", &[]),
+            ("@f\nclass C { @g m() {} @a.h n = 1; }", &["f", "g"]),
         ] {
             assert_eq!(values(content), expected, "{content}");
         }
