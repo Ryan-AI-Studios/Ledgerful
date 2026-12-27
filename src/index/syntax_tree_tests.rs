@@ -31,6 +31,43 @@ fn parser_of(file: &str) -> Parser {
     parser
 }
 
+/// 0804: the extractors read one file after another, so the last trees are kept.
+#[test]
+fn a_text_that_was_just_read_is_not_parsed_again() {
+    let root = |file: &str, text: &str| {
+        let tree = parse(&mut parser_of(file), text).expect("tree");
+        // A kept tree has the same nodes; the clone here keeps it alive.
+        (tree.root_node().id(), tree)
+    };
+    let (first, _a) = root("a.rs", "fn a() {}");
+    assert_eq!(root("b.rs", "fn a() {}").0, first, "same text");
+    let (python, _b) = root("a.py", "fn a() {}");
+    assert_ne!(python, first, "another language");
+    assert_eq!(root("a.rs", "fn a() {}").0, first, "still kept");
+    let (other, tree) = root("a.rs", "fn b() {}");
+    assert_ne!(other, first, "another text of the same length");
+    assert_eq!(tree.root_node().end_byte(), 9);
+    assert_eq!(root("a.rs", "fn a() {}").0, first, "used last but one");
+    let (_, _c) = root("a.rs", "fn c() {}");
+    let (_, _d) = root("a.rs", "fn d() {}");
+    assert_ne!(root("a.rs", "fn a() {}").0, first, "gone after two others");
+    KEPT.with_borrow(|kept| assert_eq!(kept.len(), KEPT_TREES));
+
+    let long = format!("fn a() {{}}{}", " ".repeat(MAX_KEPT_TEXT));
+    let (_, _long) = root("a.rs", &long);
+    KEPT.with_borrow(|kept| assert!(kept.iter().all(|p| p.text.len() < 100)));
+}
+
+/// 0804: a refused text stays refused.
+#[test]
+fn a_text_that_is_too_deep_is_refused_each_time() {
+    let text = source("a.js", "paren", MAX_DEPTH + 10);
+    let mut parser = parser_of("a.js");
+    for _ in 0..2 {
+        assert_eq!(parse(&mut parser, &text).err(), Some(NoTree::TooDeep));
+    }
+}
+
 /// A function around `n` levels of `shape`.
 fn source(file: &str, shape: &str, n: usize) -> String {
     let nested = |open: &str, inner: &str, close: &str, n: usize| {
