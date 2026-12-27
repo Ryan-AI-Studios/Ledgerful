@@ -1,15 +1,18 @@
 //! What a Python or script file says about where its plain calls can lead
-//! (0799). Stored as rows of `file_bindings`: a name of such a row starts with
-//! `#`, which no call does, so the rows never read as imports.
+//! (0799), as rows of `file_bindings`.
 //!
-//! The imports themselves are the ordinary bindings. These rows add the other
-//! ways a name gets into a file, such as `const { a } = require(..)`, which
-//! leave the lookup by name in place.
+//! A name that a file takes from a module by an assignment, such as
+//! `const { a } = require('./m')` or `f = m.f`, gets a row in the form of an
+//! import, of the kind [`ASSIGNED`], so that the call is followed like one.
+//! Any other assignment gives the file no name of another file.
+//!
+//! The other rows have a name that starts with `#`, which no call does, so
+//! they never read as imports.
 
-use crate::index::bindings::FileBinding;
+use crate::index::bindings::{FileBinding, sort_bindings};
 use crate::index::languages::typescript::select_ts_language;
 use miette::{IntoDiagnostic, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use tree_sitter::{Language, Node, Parser};
 
@@ -21,19 +24,43 @@ pub(crate) const FILE_READ: &str = "#read";
 pub(crate) const SCRIPT_MODULE: &str = "#module";
 /// A Python file that writes into `globals()`, as open as with a star import.
 pub(crate) const OPEN_NAMES: &str = "#open";
-/// Before a name that the file gives itself by an assignment or a re-export.
+/// Before a name that a script declares without a body, as `declare const a`:
+/// another script gives it.
 pub(crate) const BROUGHT_IN: &str = "#name:";
+/// The kind of a row for a name that an assignment or a re-export takes from a
+/// module. Unlike an import, it says nothing about `name.other()`.
+pub(crate) const ASSIGNED: &str = "assigned";
+
+/// Where an assigned name comes from.
+#[derive(Clone, Copy)]
+enum Origin<'c> {
+    /// `require('./m')` and its like, with the path.
+    Module(&'c str),
+    /// A variable or an import that holds a module.
+    Holder(&'c str),
+}
+
+/// `bound = origin` or `bound = origin.member`.
+struct Take<'c> {
+    bound: &'c str,
+    origin: Origin<'c>,
+    member: Option<&'c str>,
+    /// Inside a Python function, where it names a local.
+    local: bool,
+}
 
 #[derive(Default)]
 struct Read<'c> {
-    /// Names called by themselves; only these need a row.
-    called: BTreeSet<&'c str>,
-    brought: BTreeSet<&'c str>,
+    takes: Vec<Take<'c>>,
+    declared: BTreeSet<&'c str>,
+    /// The names of Python's `global` statements.
+    globals: BTreeSet<&'c str>,
     module: bool,
     open: bool,
 }
 
-/// Add the rows of `content` to `bindings`. Other languages get none.
+/// Add the rows of `content` to `bindings`, which holds its imports. Other
+/// languages get none.
 pub(crate) fn add_call_facts(
     path: &Path,
     content: &str,
@@ -58,15 +85,19 @@ pub(crate) fn add_call_facts(
     let mut read = Read::default();
     let mut cursor = tree.walk();
     // Without recursion: a generated file can nest deeper than the stack. With
-    // each node, whether it is inside a function.
+    // each node, whether it is inside a Python function or a `declare`.
     let mut nodes = vec![(tree.root_node(), false)];
     while let Some((node, inside)) = nodes.pop() {
         if python {
             read_python(node, inside, content, &mut read);
         } else {
-            read_script(node, content, &mut read);
+            read_script(node, inside, content, &mut read);
         }
-        let inside = inside || matches!(node.kind(), "function_definition" | "lambda");
+        let inside = inside
+            || matches!(
+                node.kind(),
+                "function_definition" | "lambda" | "ambient_declaration"
+            );
         nodes.extend(node.children(&mut cursor).map(|child| (child, inside)));
     }
 
@@ -77,19 +108,98 @@ pub(crate) fn add_call_facts(
         is_enumerable: false,
         is_local: false,
     };
-    bindings.push(row(FILE_READ.to_string()));
+    let mut rows = assigned_rows(python, &read, bindings);
+    rows.push(row(FILE_READ.to_string()));
     if read.module {
-        bindings.push(row(SCRIPT_MODULE.to_string()));
+        rows.push(row(SCRIPT_MODULE.to_string()));
     }
     if read.open {
-        bindings.push(row(OPEN_NAMES.to_string()));
+        rows.push(row(OPEN_NAMES.to_string()));
     }
-    bindings.extend(
-        read.brought
-            .intersection(&read.called)
+    rows.extend(
+        read.declared
+            .iter()
             .map(|name| row(format!("{BROUGHT_IN}{name}"))),
     );
+    bindings.append(&mut rows);
+    // A file can `require` one module in many functions.
+    sort_bindings(bindings);
+    bindings.dedup_by(|a, b| {
+        a.bound_name == b.bound_name
+            && a.source_path == b.source_path
+            && a.binding_kind == b.binding_kind
+    });
     Ok(())
+}
+
+/// The rows of the assigned names. Only here are the holders all known.
+fn assigned_rows<'a>(
+    python: bool,
+    read: &Read<'a>,
+    imports: &'a [FileBinding],
+) -> Vec<FileBinding> {
+    let mut holders: HashMap<&str, &str> = HashMap::new();
+    for import in imports {
+        let source = import.source_path.as_str();
+        match import.binding_kind.as_str() {
+            "import" if python => {
+                holders.insert(&import.bound_name, source);
+                // `import a.b` is also written `a.b.name`.
+                holders.insert(source, source);
+            }
+            "from_import" if python => {
+                holders.insert(&import.bound_name, source);
+            }
+            "import_namespace" => {
+                holders.insert(&import.bound_name, source);
+            }
+            "import" if !source.contains('#') => {
+                holders.insert(&import.bound_name, source);
+            }
+            _ => {}
+        }
+    }
+    for take in &read.takes {
+        if let (Origin::Module(module), None) = (take.origin, take.member) {
+            holders.entry(take.bound).or_insert(module);
+        }
+    }
+
+    read.takes
+        .iter()
+        .filter(|take| !take.local || read.globals.contains(take.bound))
+        .filter_map(|take| {
+            let module = match take.origin {
+                Origin::Module(module) => module.to_string(),
+                // `from . import a` is stored as `..a`, the module is `.a`.
+                Origin::Holder(holder) if python => without_extra_dot(holders.get(holder)?),
+                Origin::Holder(holder) => holders.get(holder)?.to_string(),
+            };
+            let source_path = match take.member {
+                Some(member) if python => format!("{module}.{member}"),
+                Some(member) if member != "default" => format!("{module}#{member}"),
+                _ => module.clone(),
+            };
+            Some(FileBinding {
+                bound_name: take.bound.to_string(),
+                source_path,
+                binding_kind: ASSIGNED.to_string(),
+                is_enumerable: true,
+                is_local: !python && module.starts_with('.'),
+            })
+        })
+        .collect()
+}
+
+/// The module of an imported module as it is written: `.a` for `..a`, which
+/// `from . import a` is stored as.
+fn without_extra_dot(source: &str) -> String {
+    match source.rsplit_once('.') {
+        Some((dots, name)) if !dots.is_empty() && dots.chars().all(|c| c == '.') => {
+            format!("{dots}{name}")
+        }
+        _ => source.to_string(),
+    }
 }
 
 fn text<'c>(node: Node, content: &'c str) -> &'c str {
@@ -100,142 +210,88 @@ fn text<'c>(node: Node, content: &'c str) -> &'c str {
 /// linked and which no other function sees, unless it is `global`.
 fn read_python<'c>(node: Node, inside: bool, content: &'c str, read: &mut Read<'c>) {
     match node.kind() {
-        "call" => {
-            let Some(function) = node.child_by_field_name("function") else {
+        "assignment" => {
+            let Some(left) = node.child_by_field_name("left") else {
                 return;
             };
-            if function.kind() != "identifier" {
-                return;
-            }
-            let name = text(function, content);
-            read.called.insert(name);
-            read.open |= name == "globals" && writes_into(node, content);
-        }
-        "assignment" if !inside => {
-            if let Some(left) = node.child_by_field_name("left") {
-                if left.kind() == "identifier" {
-                    let name = text(left, content);
-                    if node
-                        .child_by_field_name("right")
-                        .is_none_or(|value| python_hands_over(name, value, content))
-                    {
-                        read.brought.insert(name);
-                    }
-                } else {
-                    target_names(left, content, &mut read.brought);
-                }
+            // `globals()[name] = value`
+            read.open |= left.kind() == "subscript"
+                && left
+                    .child_by_field_name("value")
+                    .is_some_and(|value| is_globals(value, content));
+            if left.kind() == "identifier"
+                && let Some(right) = node.child_by_field_name("right")
+                && right.kind() == "attribute"
+                && let Some(object) = right.child_by_field_name("object")
+                && let Some(member) = right.child_by_field_name("attribute")
+            {
+                read.takes.push(Take {
+                    bound: text(left, content),
+                    origin: Origin::Holder(text(object, content)),
+                    member: Some(text(member, content)),
+                    local: inside,
+                });
             }
         }
-        "named_expression" if !inside => {
-            if let Some(name) = node.child_by_field_name("name") {
-                target_names(name, content, &mut read.brought);
+        // `globals().update(..)`
+        "attribute" => {
+            read.open |= node
+                .child_by_field_name("object")
+                .is_some_and(|object| is_globals(object, content))
+                && node
+                    .child_by_field_name("attribute")
+                    .is_some_and(|name| text(name, content) == "update");
+        }
+        "global_statement" => {
+            let mut cursor = node.walk();
+            for name in node.named_children(&mut cursor) {
+                read.globals.insert(text(name, content));
             }
         }
-        "global_statement" => target_names(node, content, &mut read.brought),
         _ => {}
     }
 }
 
-/// `globals()[..] = ..` and `globals().update(..)`.
-fn writes_into(call: Node, content: &str) -> bool {
-    let Some(parent) = call.parent() else {
-        return false;
-    };
-    match parent.kind() {
-        "attribute" => parent
-            .child_by_field_name("attribute")
-            .is_some_and(|name| text(name, content) == "update"),
-        "subscript" => parent.parent().is_some_and(|above| {
-            above.kind() == "assignment" && above.child_by_field_name("left") == Some(parent)
-        }),
-        _ => false,
-    }
+fn is_globals(node: Node, content: &str) -> bool {
+    node.kind() == "call"
+        && node
+            .child_by_field_name("function")
+            .is_some_and(|function| text(function, content) == "globals")
 }
 
-/// Whether `name = value` can make `name` a function of that name from
-/// elsewhere: not so for a literal, or for another name such as `F = a.Other`.
-fn python_hands_over(name: &str, value: Node, content: &str) -> bool {
-    match value.kind() {
-        "lambda"
-        | "integer"
-        | "float"
-        | "string"
-        | "concatenated_string"
-        | "none"
-        | "true"
-        | "false"
-        | "list"
-        | "dictionary"
-        | "set" => false,
-        "identifier" => text(value, content) == name,
-        "attribute" => {
-            value
-                .child_by_field_name("object")
-                .is_some_and(|object| object.kind() == "call")
-                || value
-                    .child_by_field_name("attribute")
-                    .is_some_and(|last| text(last, content) == name)
-        }
-        _ => true,
-    }
-}
-
-/// The names that a Python target binds; `a.name` and `a[name]` do not.
-fn target_names<'c>(node: Node, content: &'c str, names: &mut BTreeSet<&'c str>) {
-    match node.kind() {
-        "identifier" => {
-            names.insert(text(node, content));
-        }
-        "attribute" | "subscript" => {}
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                target_names(child, content, names);
-            }
-        }
-    }
-}
-
-fn read_script<'c>(node: Node, content: &'c str, read: &mut Read<'c>) {
+fn read_script<'c>(node: Node, ambient: bool, content: &'c str, read: &mut Read<'c>) {
     match node.kind() {
         "import_statement" => {
             read.module = true;
             // TypeScript's `import a = require('./a')` has no import clause.
             let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "import_require_clause"
-                    && let Some(name) = child.named_child(0)
+            for clause in node.named_children(&mut cursor) {
+                if clause.kind() == "import_require_clause"
+                    && let Some(name) = clause.named_child(0)
+                    && let Some(source) = clause.child_by_field_name("source")
+                    && let Some(module) = string_of(source, content)
                 {
-                    pattern_names(name, content, &mut read.brought);
+                    read.takes.push(Take {
+                        bound: text(name, content),
+                        origin: Origin::Module(module),
+                        member: None,
+                        local: false,
+                    });
                 }
             }
         }
         "export_statement" => {
             read.module = true;
-            if node.child_by_field_name("source").is_some() {
-                re_exported(node, content, &mut read.brought);
+            if let Some(source) = node.child_by_field_name("source")
+                && let Some(module) = string_of(source, content)
+            {
+                re_exported(node, module, content, read);
             }
         }
         "call_expression" => {
-            let Some(function) = node.child_by_field_name("function") else {
-                return;
-            };
-            match function.kind() {
-                "identifier" => {
-                    let name = text(function, content);
-                    read.module |= name == "require";
-                    read.called.insert(name);
-                }
-                "import" => read.module = true,
-                _ => {}
-            }
-        }
-        "new_expression" => {
-            if let Some(constructor) = node.child_by_field_name("constructor")
-                && constructor.kind() == "identifier"
-            {
-                read.called.insert(text(constructor, content));
-            }
+            read.module |= node
+                .child_by_field_name("function")
+                .is_some_and(|function| matches!(text(function, content), "require" | "import"));
         }
         "variable_declarator" => {
             let Some(name) = node.child_by_field_name("name") else {
@@ -243,13 +299,8 @@ fn read_script<'c>(node: Node, content: &'c str, read: &mut Read<'c>) {
             };
             match node.child_by_field_name("value") {
                 Some(value) => assigned(name, value, content, read),
-                // `declare const load: () => void` is given by another script.
-                None if node
-                    .parent()
-                    .and_then(|list| list.parent())
-                    .is_some_and(|above| above.kind() == "ambient_declaration") =>
-                {
-                    pattern_names(name, content, &mut read.brought);
+                None if ambient && name.kind() == "identifier" => {
+                    read.declared.insert(text(name, content));
                 }
                 None => {}
             }
@@ -267,22 +318,17 @@ fn read_script<'c>(node: Node, content: &'c str, read: &mut Read<'c>) {
                 || target.starts_with("exports[");
             assigned(left, right, content, read);
         }
-        "ambient_declaration" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "function_signature"
-                    && let Some(name) = child.child_by_field_name("name")
-                {
-                    read.brought.insert(text(name, content));
-                }
+        "function_signature" if ambient => {
+            if let Some(name) = node.child_by_field_name("name") {
+                read.declared.insert(text(name, content));
             }
         }
         _ => {}
     }
 }
 
-/// The names of `export { a, b as c } from '..'`.
-fn re_exported<'c>(node: Node, content: &'c str, names: &mut BTreeSet<&'c str>) {
+/// `export { a, b as c } from '..'`
+fn re_exported<'c>(node: Node, module: &'c str, content: &'c str, read: &mut Read<'c>) {
     let mut cursor = node.walk();
     for clause in node.named_children(&mut cursor) {
         if clause.kind() != "export_clause" {
@@ -290,34 +336,89 @@ fn re_exported<'c>(node: Node, content: &'c str, names: &mut BTreeSet<&'c str>) 
         }
         let mut cursor = clause.walk();
         for specifier in clause.named_children(&mut cursor) {
-            for field in ["name", "alias"] {
-                if let Some(name) = specifier.child_by_field_name(field) {
-                    names.insert(text(name, content));
-                }
-            }
+            let Some(name) = specifier.child_by_field_name("name") else {
+                continue;
+            };
+            let alias = specifier.child_by_field_name("alias");
+            read.takes.push(Take {
+                bound: text(alias.unwrap_or(name), content),
+                origin: Origin::Module(module),
+                member: Some(text(name, content)),
+                local: false,
+            });
         }
     }
 }
 
 /// `target = value`, declared or not.
 fn assigned<'c>(target: Node, value: Node, content: &'c str, read: &mut Read<'c>) {
+    let value = unwrapped(value);
+    let holder = || (value.kind() == "identifier").then(|| Origin::Holder(text(value, content)));
     match target.kind() {
         "identifier" => {
-            let name = text(target, content);
-            if script_hands_over(name, value, content) {
-                read.brought.insert(name);
+            let bound = text(target, content);
+            let (origin, member) = if let Some(module) = loaded(value, content) {
+                (Origin::Module(module), None)
+            } else if value.kind() == "member_expression"
+                && let Some(object) = value.child_by_field_name("object")
+                && let Some(member) = value.child_by_field_name("property")
+            {
+                let object = unwrapped(object);
+                let origin = match loaded(object, content) {
+                    Some(module) => Origin::Module(module),
+                    None if object.kind() == "identifier" => Origin::Holder(text(object, content)),
+                    None => return,
+                };
+                (origin, Some(text(member, content)))
+            } else {
+                return;
+            };
+            read.takes.push(Take {
+                bound,
+                origin,
+                member,
+                local: false,
+            });
+        }
+        "object_pattern" => {
+            let module = loaded(value, content).or_else(|| loaded_by_path(value, content));
+            let Some(origin) = module.map(Origin::Module).or_else(holder) else {
+                return;
+            };
+            let mut cursor = target.walk();
+            for property in target.named_children(&mut cursor) {
+                if let Some((member, bound)) = taken_property(property, content) {
+                    read.takes.push(Take {
+                        bound,
+                        origin,
+                        member: Some(member),
+                        local: false,
+                    });
+                }
             }
         }
-        // `const { a } = _types`, whatever `_types` is.
-        "object_pattern" | "array_pattern" => pattern_names(target, content, &mut read.brought),
         _ => {}
     }
 }
 
-/// Whether `name = value` can make `name` a function of that name from
-/// elsewhere. A function written here is the file's own, and `a = b.other` is
-/// no `a`; `.default` is how compiled code takes a module's function.
-fn script_hands_over(name: &str, mut value: Node, content: &str) -> bool {
+/// The property and the name of one part of `{ a, b: c, d = 1 }`.
+fn taken_property<'c>(node: Node, content: &'c str) -> Option<(&'c str, &'c str)> {
+    match node.kind() {
+        "shorthand_property_identifier_pattern" => Some((text(node, content), text(node, content))),
+        "object_assignment_pattern" => taken_property(node.child_by_field_name("left")?, content),
+        "pair_pattern" => {
+            let key = text(node.child_by_field_name("key")?, content);
+            let mut value = node.child_by_field_name("value")?;
+            if value.kind() == "assignment_pattern" {
+                value = value.child_by_field_name("left")?;
+            }
+            (value.kind() == "identifier").then(|| (key, text(value, content)))
+        }
+        _ => None,
+    }
+}
+
+fn unwrapped(mut value: Node<'_>) -> Node<'_> {
     while matches!(
         value.kind(),
         "parenthesized_expression"
@@ -331,89 +432,105 @@ fn script_hands_over(name: &str, mut value: Node, content: &str) -> bool {
         };
         value = inner;
     }
-    match value.kind() {
-        "arrow_function"
-        | "function_expression"
-        | "generator_function"
-        | "class"
-        | "number"
-        | "string"
-        | "template_string"
-        | "regex"
-        | "null"
-        | "undefined"
-        | "true"
-        | "false"
-        | "object"
-        | "array" => false,
-        "identifier" => text(value, content) == name,
-        "member_expression" => {
-            value
-                .child_by_field_name("object")
-                .is_some_and(|object| object.kind() == "call_expression")
-                || value.child_by_field_name("property").is_some_and(|last| {
-                    let last = text(last, content);
-                    last == name || last == "default"
-                })
+    value
+}
+
+fn string_of<'c>(node: Node, content: &'c str) -> Option<&'c str> {
+    (node.kind() == "string").then(|| text(node, content).trim_matches(|c| c == '"' || c == '\''))
+}
+
+/// The path of `require('..')` and `import('..')`, also inside the helpers that
+/// compilers put around them.
+fn loaded<'c>(mut value: Node, content: &'c str) -> Option<&'c str> {
+    loop {
+        value = unwrapped(value);
+        if value.kind() != "call_expression" {
+            return None;
         }
-        _ => true,
+        let function = text(value.child_by_field_name("function")?, content);
+        let argument = value.child_by_field_name("arguments")?.named_child(0)?;
+        match function {
+            "require" | "import" => return string_of(argument, content),
+            "__importDefault" | "__importStar" | "__toESM" => value = argument,
+            helper if helper.starts_with("_interopRequire") => value = argument,
+            _ => return None,
+        }
     }
 }
 
-/// The names that a script pattern binds.
-fn pattern_names<'c>(node: Node, content: &'c str, names: &mut BTreeSet<&'c str>) {
-    match node.kind() {
-        "identifier" | "shorthand_property_identifier_pattern" => {
-            names.insert(text(node, content));
-        }
-        "pair_pattern" => {
-            if let Some(value) = node.child_by_field_name("value") {
-                pattern_names(value, content, names);
-            }
-        }
-        "assignment_pattern" | "object_assignment_pattern" => {
-            if let Some(left) = node.child_by_field_name("left") {
-                pattern_names(left, content, names);
-            }
-        }
-        "object_pattern" | "array_pattern" | "rest_pattern" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                pattern_names(child, content, names);
-            }
-        }
-        _ => {}
+/// The path of a loader of the project's own, as `load('src/lib/a.ts')`.
+fn loaded_by_path<'c>(value: Node, content: &'c str) -> Option<&'c str> {
+    if value.kind() != "call_expression" {
+        return None;
     }
+    let arguments = value.child_by_field_name("arguments")?;
+    if arguments.named_child_count() != 1 {
+        return None;
+    }
+    let path = string_of(arguments.named_child(0)?, content)?;
+    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+        .then_some(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::references::extract_file_bindings;
 
-    /// The names of the rows of `content`, sorted.
+    /// The rows that are added to the imports of `content`, as `name=source`.
     fn facts(file: &str, content: &str) -> Vec<String> {
-        let mut rows = Vec::new();
-        add_call_facts(Path::new(file), content, &mut rows).unwrap();
-        let mut names: Vec<String> = rows.into_iter().map(|row| row.bound_name).collect();
-        names.sort();
-        names
+        let path = Path::new(file);
+        let mut rows = extract_file_bindings(path, content)
+            .unwrap()
+            .unwrap_or_default();
+        add_call_facts(path, content, &mut rows).unwrap();
+        rows.into_iter()
+            .filter(|row| row.binding_kind == ASSIGNED || row.binding_kind == "call_fact")
+            .map(|row| match row.source_path.is_empty() {
+                true => row.bound_name,
+                false => format!("{}={}", row.bound_name, row.source_path),
+            })
+            .collect()
     }
 
     #[test]
-    fn only_the_names_that_are_called_get_a_row() {
+    fn the_names_that_are_taken_from_a_module_get_a_row() {
         assert_eq!(
-            facts("a.js", "const { a, b: c } = x;\na();\nnew c();\n"),
-            ["#name:a", "#name:c", "#read"]
+            facts(
+                "a.js",
+                "const { a, b: c } = x;\nvar x = require('./x');\nconst d = require('./y').d;\n\
+                 const e = x.other;\nconst f = window.f;\ng = make();\n\
+                 function h() { const { a } = require('./x'); }\n"
+            ),
+            [
+                "#module",
+                "#read",
+                "a=./x#a",
+                "c=./x#b",
+                "d=./y#d",
+                "e=./x#other",
+                "x=./x"
+            ]
         );
         assert_eq!(
             facts(
                 "a.py",
-                "f = m.f\ng = m.other\ndef run():\n    h = m.h\nf()\ng()\nh()\n"
+                "import m\nf = m.f\ng = other.g\ndef run():\n    h = m.h\n    global i\n    \
+                 i = m.i\nj = make()\n"
             ),
-            ["#name:f", "#read"]
+            ["#read", "f=m.f", "i=m.i"]
         );
         assert_eq!(facts("a.py", "globals().update(x)\n"), ["#open", "#read"]);
-        assert_eq!(facts("a.js", "exports.a = 1;\n"), ["#module", "#read"]);
+        assert_eq!(facts("a.py", "globals()['a'] = 1\n"), ["#open", "#read"]);
+        assert_eq!(
+            facts(
+                "a.ts",
+                "declare const a: () => void;\ndeclare function b(): void;\n"
+            ),
+            ["#name:a", "#name:b", "#read"]
+        );
         assert_eq!(facts("a.js", "function f() {}\n"), ["#read"]);
         assert!(facts("a.rs", "fn f() {}\n").is_empty());
     }

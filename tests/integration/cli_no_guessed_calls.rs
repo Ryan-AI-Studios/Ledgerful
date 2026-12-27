@@ -195,12 +195,12 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
             "p06:tried -> lib.py",
             "p07:typed -> lib.py",
             "p08:by_alias -> lib.py",
-            "p09:by_getattr -> lib.py",
+            "p09:by_getattr -> UNRESOLVED",
             "p10:by_global -> lib.py",
             "p11:enumerate -> other.py",
             "p12:own -> a.py",
             "p13:unimported -> UNRESOLVED",
-            "p14:Renamed -> UNRESOLVED",
+            "p14:from_one -> lib.py",
             "p15:placeholder -> UNRESOLVED",
             "p16:Widget -> UNRESOLVED",
             "p17:elsewhere -> UNRESOLVED",
@@ -213,6 +213,167 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
             "s03:elsewhere -> other.py",
             "s04:sorted -> UNRESOLVED",
             "s05:iter -> UNRESOLVED",
+        ]
+    );
+}
+
+const PY_TAKEN: &str = "\
+import sys
+import lib
+from . import tools
+from dawg import lookup
+from deep import deep_fn
+from py.deep import deeper
+from outside.pkg import thing
+from .missing import gone
+
+made = make()
+member = tools.tool_fn
+short = lib.multi_a
+absent = lib.absent_name
+system = sys.system
+held = holder.held
+
+
+def q01(): lookup()
+def q02(): made()
+def q03(): member()
+def q04(): short()
+def q05(): absent()
+def q06(): deep_fn()
+def q07(): deeper()
+def q08(): thing()
+def q09(): gone()
+def q10(): system()
+def q11(): held()
+";
+
+#[test]
+#[allow(non_snake_case)]
+fn a_python_name_taken_from_a_module_is_followed__slow() {
+    // Functions that only share a name with what `pkg/user.py` is given.
+    let decoys = "def lookup(): pass\ndef made(): pass\ndef member(): pass\n\
+                  def absent(): pass\ndef deep_fn(): pass\ndef thing(): pass\n\
+                  def gone(): pass\ndef system(): pass\ndef held(): pass\n";
+    let (_tmp, root) = indexed(&[
+        ("lib.py", "def multi_a(): pass\n"),
+        ("decoys.py", decoys),
+        ("pkg/__init__.py", ""),
+        ("pkg/tools.py", "def tool_fn(): pass\n"),
+        (
+            "src/py/deep.py",
+            "def deep_fn(): pass\ndef deeper(): pass\n",
+        ),
+        ("pkg/user.py", PY_TAKEN),
+    ]);
+    assert_eq!(
+        calls(&root),
+        [
+            "q01:lookup -> UNRESOLVED",
+            "q02:made -> UNRESOLVED",
+            "q03:tool_fn -> pkg/tools.py",
+            "q04:multi_a -> lib.py",
+            "q05:absent -> UNRESOLVED",
+            "q06:deep_fn -> src/py/deep.py",
+            "q07:deeper -> src/py/deep.py",
+            "q08:thing -> UNRESOLVED",
+            "q09:gone -> UNRESOLVED",
+            "q10:system -> UNRESOLVED",
+            "q11:held -> UNRESOLVED",
+        ]
+    );
+}
+
+const JS_TAKEN: &str = "\
+var async = require('./async.js')
+  , tool = require('./tool.js');
+const eslintUtil = require('../util/eslint');
+const getSourceCode = eslintUtil.getSourceCode;
+const getText = require('../util/eslint').getText;
+const { pick } = tool;
+const made = factory();
+const fromWindow = window.fromWindow;
+const debug = require('debug')('app');
+const debugged = require('debugged');
+const { pkgFn } = require('outside-pkg');
+const wrapped = _interopRequireDefault(require('./wrapped')).default;
+const whole = require('./whole');
+const missingName = require('./tool');
+const { two: second } = require('./tool');
+const third = require('./tool').three;
+const { withDefault = null } = require('./tool');
+const { loaded } = loadTs('src/loaded.ts');
+const _t = require('@demo/shared');
+const { shared } = _t;
+const { gone: renamedGone } = require('./tool');
+
+function k01() { async(); }
+function k02() { getSourceCode(); }
+function k03() { getText(); }
+function k04() { pick(); }
+function k05() { made(); }
+function k06() { fromWindow(); }
+function k07() { debug(); }
+function k08() { debugged(); }
+function k09() { pkgFn(); }
+function k10() { wrapped(); }
+function k11() { whole(); }
+function k12() { missingName(); }
+function k13() { second(); }
+function k14() { third(); }
+function k15() { withDefault(); }
+function k16() { loaded(); }
+function k17() { shared(); }
+function k18() { renamedGone(); }
+";
+
+#[test]
+#[allow(non_snake_case)]
+fn a_script_name_taken_from_a_module_is_followed__slow() {
+    // Functions that only share a name with what `rules/main.js` is given.
+    let decoys = "function async() {}\nfunction getSourceCode() {}\nfunction getText() {}\n\
+                  function made() {}\nfunction fromWindow() {}\nfunction debug() {}\n\
+                  function debugged() {}\nfunction pkgFn() {}\nfunction missingName() {}\n\
+                  function renamedGone() {}\nfunction pick() {}\nfunction second() {}\n\
+                  function third() {}\nfunction withDefault() {}\n\
+                  module.exports = {};\n";
+    let (_tmp, root) = indexed(&[
+        ("decoys.js", decoys),
+        (
+            "rules/tool.js",
+            "function pick() {}\nfunction two() {}\nfunction three() {}\n\
+             function withDefault() {}\nmodule.exports = { pick, two, three, withDefault };\n",
+        ),
+        ("rules/wrapped.js", "export default function wrapped() {}\n"),
+        (
+            "rules/whole.js",
+            "function whole() {}\nmodule.exports = whole;\n",
+        ),
+        ("src/loaded.ts", "export function loaded() {}\n"),
+        ("shared/index.js", "export function shared() {}\n"),
+        ("rules/main.js", JS_TAKEN),
+    ]);
+    assert_eq!(
+        calls(&root),
+        [
+            "k01:async -> UNRESOLVED",
+            "k02:getSourceCode -> UNRESOLVED",
+            "k03:getText -> UNRESOLVED",
+            "k04:pick -> rules/tool.js",
+            "k05:made -> UNRESOLVED",
+            "k06:fromWindow -> UNRESOLVED",
+            "k07:debug -> UNRESOLVED",
+            "k08:debugged -> UNRESOLVED",
+            "k09:pkgFn -> UNRESOLVED",
+            "k10:wrapped -> rules/wrapped.js",
+            "k11:whole -> rules/whole.js",
+            "k12:missingName -> UNRESOLVED",
+            "k13:two -> rules/tool.js",
+            "k14:three -> rules/tool.js",
+            "k15:withDefault -> rules/tool.js",
+            "k16:loaded -> src/loaded.ts",
+            "k17:shared -> shared/index.js",
+            "k18:renamedGone -> UNRESOLVED",
         ]
     );
 }
@@ -358,7 +519,7 @@ fn a_script_call_is_linked_only_to_a_name_the_file_is_given__slow() {
             "t04:four -> lib.ts",
             "t05:dflt -> dflt.ts",
             "t06:viaAlias -> lib.ts",
-            "t07:fromPackage -> lib.ts",
+            "t07:fromPackage -> UNRESOLVED",
             "t08:required -> lib.ts",
             "t09:destructured -> lib.ts",
             "t10:member -> lib.ts",
@@ -525,13 +686,26 @@ fn an_incremental_index_gives_the_rows_of_a_full_one__slow() {
             "function globalOne() {}\nfunction globalTwo() {}\n",
         ),
         ("page.js", "function j01() { globalOne(); }\n"),
+        ("tool.js", "function start() {}\nmodule.exports = start;\n"),
+        ("decoy.js", "function start() {}\nmodule.exports = {};\n"),
+        (
+            "use.js",
+            "const start = require('./tool');\nfunction k01() { start(); }\n",
+        ),
         ("lib.py", "def load(): pass\ndef save(): pass\n"),
         (
             "run.py",
             "from lib import load\n\ndef run():\n    load()\n    save()\n",
         ),
     ]);
-    // The target script becomes a module, a caller appears and an import goes.
+    assert!(calls(&root).contains(&"k01:start -> tool.js".to_string()));
+    // The target script becomes a module, a caller appears, an import goes and
+    // the required file has another function.
+    write(
+        &root,
+        "tool.js",
+        "function walk() {}\nmodule.exports = walk;\n",
+    );
     write(
         &root,
         "shared.js",
@@ -552,6 +726,7 @@ fn an_incremental_index_gives_the_rows_of_a_full_one__slow() {
         [
             "j01:globalOne -> UNRESOLVED",
             "j02:globalTwo -> UNRESOLVED",
+            "k01:start -> UNRESOLVED",
             "run:load -> UNRESOLVED",
             "run:save -> lib.py",
         ]

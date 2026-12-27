@@ -8,7 +8,7 @@
 //! semantics. See `docs/Call-Resolution.md`.
 
 use crate::index::bindings::BindingInfo;
-use crate::index::call_facts::{BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
+use crate::index::call_facts::{ASSIGNED, BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::languages::typescript::has_minified_name;
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
@@ -738,6 +738,11 @@ fn resolve_via_module_bindings(
             return None;
         }
     };
+
+    // `const a = require(..)` says which function `a()` is, not `a.b()`.
+    if binding.binding_kind == ASSIGNED {
+        return None;
+    }
 
     if !binding.is_enumerable {
         // Wildcard proves nothing — fall through (external multi-seg stays

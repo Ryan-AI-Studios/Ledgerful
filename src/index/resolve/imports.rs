@@ -8,6 +8,7 @@
 use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, resolved, unresolved};
 use crate::index::bindings::BindingInfo;
+use crate::index::call_facts::ASSIGNED;
 use crate::index::module_path::expand_rooted_callee;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -93,6 +94,12 @@ pub struct ImportIndex {
     /// Folder of a JavaScript project → whether it has a `package.json`; the others
     /// have a `tsconfig.json` or `jsconfig.json`.
     script_projects: HashMap<String, bool>,
+    /// The names of the `package.json` files above the scripts.
+    script_packages: HashSet<String>,
+    /// The folders and the file names, without extension, of the scripts.
+    script_names: HashSet<String>,
+    /// Each end of the module path of a Python file → the files.
+    python_modules: HashMap<String, Vec<i64>>,
 }
 
 /// What [`ResolveInput`] needs to follow an import.
@@ -183,7 +190,16 @@ impl ImportIndex {
             }
             folders
         };
-        let script_projects = folders_above(Family::Script)
+        let script_folders = folders_above(Family::Script);
+        let script_packages = script_folders
+            .iter()
+            .filter_map(|folder| {
+                let text = read(&in_folder(folder, "package.json"))?;
+                let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+                value.get("name")?.as_str().map(str::to_string)
+            })
+            .collect();
+        let script_projects = script_folders
             .into_iter()
             .filter_map(|folder| {
                 let has = |name: &str| read(&in_folder(&folder, name)).is_some();
@@ -202,7 +218,9 @@ impl ImportIndex {
             })
             .collect();
         index.script_projects = script_projects;
+        index.script_packages = script_packages;
         index.packages = packages(&manifests);
+        index.read_names();
 
         for (id, path) in &index.paths {
             if !path.ends_with(".rs") {
@@ -234,6 +252,52 @@ impl ImportIndex {
             files.sort_unstable();
         }
         index
+    }
+
+    /// Fill the names that an import of another source folder can use.
+    fn read_names(&mut self) {
+        for (id, path) in &self.paths {
+            let Some((stem, extension)) = path.rsplit_once('.') else {
+                continue;
+            };
+            if super::file_family(path) == Some(Family::Script) {
+                self.script_names
+                    .extend(stem.split('/').map(str::to_string));
+            } else if matches!(extension, "py" | "pyi") {
+                let module = stem.strip_suffix("/__init__").unwrap_or(stem);
+                let module = module.replace('/', ".");
+                let mut end = module.as_str();
+                loop {
+                    self.python_modules
+                        .entry(end.to_string())
+                        .or_default()
+                        .push(*id);
+                    let Some((_, rest)) = end.split_once('.') else {
+                        break;
+                    };
+                    end = rest;
+                }
+            }
+        }
+    }
+
+    /// Whether a specifier that leads to no function by its path can still be
+    /// of the project: an alias, or a package with the name of a `package.json`,
+    /// a folder or a script of it.
+    fn may_be_of_the_project(&self, module: &str) -> bool {
+        let alias = ["@/", "~", "#", "$", "/"]
+            .iter()
+            .any(|start| module.starts_with(start))
+            || (module.starts_with('@') && !module.contains('/'));
+        let mut parts = module.splitn(3, '/');
+        let (Some(first), second) = (parts.next(), parts.next()) else {
+            return alias;
+        };
+        let (package, name) = match second {
+            Some(second) if first.starts_with('@') => (format!("{first}/{second}"), second),
+            _ => (first.to_string(), first),
+        };
+        alias || self.script_packages.contains(&package) || self.script_names.contains(name)
     }
 
     /// The folders that `@/` can belong to, the nearest first: the one that the
@@ -802,6 +866,18 @@ pub(super) fn resolve_import(
         (Family::Rust, "use") => resolve_rust(input, imports, name, source, by_name),
         (Family::Script, "import") => resolve_script(input, imports.index, name, source),
         (Family::Python, "from_import") => resolve_python(input, imports.index, name, source),
+        (Family::Script, ASSIGNED) => {
+            // The module can pass on its own name, as a barrel does. A new
+            // name, or `require('./a')` as the function, is that file's or none.
+            let passed_on = match source.split_once('#') {
+                Some((_, member)) => member == name,
+                None => !source.starts_with('.'),
+            };
+            resolve_script(input, imports.index, name, source)
+                .or_else(|| (!passed_on).then(|| unresolved(name)))
+        }
+        (Family::Python, ASSIGNED) => resolve_python(input, imports.index, name, source)
+            .or_else(|| (source.rsplit('.').next() != Some(name)).then(|| unresolved(name))),
         _ => None,
     }
 }
@@ -978,13 +1054,19 @@ fn resolve_script(
     let (module, name) = source.split_once('#').unwrap_or((source, original));
     if module.starts_with('.') {
         let files = index.script_files(input.caller_file_id, module);
-        let file = files.get(..1)?;
+        // A missing file: not a function elsewhere that shares the name (0799).
+        let Some(file) = files.get(..1) else {
+            return Some(unresolved(original));
+        };
         return pick_in_files(input, index, original, name, file, "index");
     }
     if is_node_module(module) {
         return Some(unresolved(original));
     }
-    resolve_alias(input, index, original, name, module, alias_tail(module)?)
+    alias_tail(module)
+        .and_then(|tail| resolve_alias(input, index, original, name, module, tail))
+        // Nor is a package from outside (0799).
+        .or_else(|| (!index.may_be_of_the_project(module)).then(|| unresolved(original)))
 }
 
 /// The function `name` in a file at the end of the alias, else below the folder at
@@ -1195,7 +1277,19 @@ fn resolve_python(
 ) -> Option<ResolveResult> {
     let (module, name) = source.rsplit_once('.')?;
     let files = index.python_files(input.caller_file_id, module);
-    pick_in_files(input, index, original, name, &files, "__init__")
+    if !files.is_empty() {
+        return pick_in_files(input, index, original, name, &files, "__init__");
+    }
+    // A module in another source folder, else one from outside (0799). A
+    // relative one that is not there is missing.
+    let named = index
+        .python_modules
+        .get(module)
+        .map_or(&[][..], Vec::as_slice);
+    Some(
+        pick_in_files(input, index, original, name, named, "__init__")
+            .unwrap_or_else(|| unresolved(original)),
+    )
 }
 
 #[cfg(test)]

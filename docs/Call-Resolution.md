@@ -310,7 +310,9 @@ extension (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) and the
 `x.mts` and `./x.cjs` to `x.cts`: from a TypeScript file before the path as written.
 **Python.** `from module import name` does the same for `module.py` or
 `module/__init__.py`, beside the calling file or (for an absolute module) at the
-top of the repository. A Python module in another source folder is not followed.
+top of the repository. An absolute module that is in neither place is any file
+whose module path ends so (`deep` for `src/py/deep.py`); without one, and for a
+missing relative module, the call is `UNRESOLVED` (0799).
 
 In scripts also (0788):
 
@@ -323,16 +325,19 @@ In scripts also (0788):
   fits. When two folders are possible, or only other projects have a match, the call is
   `AMBIGUOUS`. A file goes before a folder of the same name beside it. A package with a path, such as `firebase/auth`,
   reads like an alias: it is followed when a file of the project ends so.
+- A relative path that leads to no file is `UNRESOLVED` (0799). So is a package from
+  outside: one that is no alias (`@/`, `~`, `#`, `$`, `@name`) and whose name is that of
+  no `package.json`, folder or script of the project.
 - A default import goes to the function of the same name in that file.
 - A call of a function imported from a module of Node (`node:path` or `path`) is
   `UNRESOLVED`, also when the project has a function of that name.
-- Any other package specifier of one name, such as `'react'`, leaves the lookup by name.
+- Any other specifier of the project, such as a package of the same repository,
+  leaves the lookup by name.
 - `require('./module').name()` and `(await import('./module')).name()` go to the function
   of that module.
 - Any other `expression.name()`, as in `page.locator(..).count()`, goes to a method of a
   class only: not to a plain function, nor to one held in an object.
 - Without an `import`, code outside tests is not linked to a function of a test file.
-  `const { name } = require(..)` is not read as an import.
 
 **A value of the name (rule 1).** When the name of a plain Rust, TypeScript or
 Python call is a parameter or a local variable there, the call goes to that
@@ -358,7 +363,8 @@ The import does not decide, and the lookup by name below stays, when:
 - the name comes only from a wildcard import;
 - a Rust path starts with something that is neither a module of the file, a
   dependency nor the package itself, or with a name that another `use` brought;
-- a script or Python import leads to no indexed file with such a function.
+- a script or Python import leads to a file of the project that has no such
+  function, as one that passes on another's.
 
 A `[lib] path` outside `src/`, or in a subfolder of it, is not read as a crate
 root: imports of that library fall to the lookup by name or to step 3.
@@ -374,26 +380,33 @@ also decides a call of that name elsewhere in the file.
 ## A name the file is given (0799)
 
 In Python, TypeScript and JavaScript a plain call reaches another file only when
-the calling file imports the name or gets it another way. So `enumerate(rows)` is
-no longer linked to the one `enumerate` that some other file of the project
-defines. A call without a target is `UNRESOLVED`.
+the calling file imports the name. So `enumerate(rows)` is no longer linked to
+the one `enumerate` that some other file of the project defines. A call without
+a target is `UNRESOLVED`.
 
-A file is given a name by:
+These count as an import and are followed like one:
 
 - an import of any form that the index reads, also inside a function, a `try` or
   `if TYPE_CHECKING`, and `import x = require(..)`;
-- an assignment or a destructuring, such as `const { a } = require('./m')`,
-  `const { a } = types`, `var a = require('./a')` or `deque = collections.deque`,
-  and `export { a } from './m'` or a TypeScript `declare`. In Python only an
-  assignment outside any function, or one of a `global` name. A literal, a
-  function written there, or another name (`F = fractions.Fraction`) gives
-  nothing;
-- a Python star import or a write into `globals()`, for any name that is not
-  built into Python 3.13. A built-in needs its own import;
-- for scripts of one page: the calling file and the file of the function have no
-  `import`, `export` or `require`.
+- `const { a, b: c } = require('./m')`, `const a = require('./m').a` and the same
+  through a variable that holds the module, also an `import * as m`;
+- `export { a } from './m'`, and `const { a } = load('src/a.ts')`, a loader of
+  the project's own that takes a path;
+- in Python `f = m.f` of an imported `m`, outside any function or for a `global`.
 
-Its own `def`, `function` or `class` of the name is not another file's function.
+`const a = require('./a')` and a new name (`const b = require('./m').a`) reach
+only a function of that file: never one elsewhere that shares the name. A name
+assigned from anything else, such as `f = make()` or `const f = window.f`, is
+given nothing.
+
+A call is linked without an import in three cases:
+
+- a Python star import or a write into `globals()`, for any name that is not
+  built into Python 3.13;
+- scripts of one page: the calling file and the file of the function have no
+  `import`, `export` or `require`;
+- a TypeScript `declare const` or `declare function`.
+
 A name that a test setup, a bundler or a build tool adds to every file, without
 an import, is not seen, so such a call has no target.
 
@@ -547,7 +560,7 @@ could bind to it; only those are listed. A newer one has only the name as
 written, so a call is listed only when:
 
 - its path or import names the file of a removed function (Rust `use` and paths,
-  relative TypeScript imports, Python `import` and `from` imports, Go
+  relative TypeScript imports and `require`, Python `import` and `from` imports, Go
   `package.Name` where the package is named after the folder), or names the type
   of a removed method that no other symbol has; or
 - it is a bare or method call, no other symbol of the project has the name, and

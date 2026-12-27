@@ -365,8 +365,8 @@ fn a_script_import_that_is_not_relative_is_followed_by_its_end() {
             "apps/a/src/lib/mock/user.ts:load",
         ),
         ("apps/a/src/page.ts", "draw", "apps/a/src/ui/draw.ts:draw"),
-        // Nothing says that this package is not in the project.
-        ("apps/a/src/page.ts", "only", "apps/a/src/tools.ts:only"),
+        // No file, folder or `package.json` of the project has this name.
+        ("apps/a/src/page.ts", "only", "UNRESOLVED"),
         (
             "apps/b/src/page.ts",
             "load",
@@ -595,7 +595,8 @@ fn a_python_from_import_names_the_module() {
     assert_eq!(call(project, "pkg/sub/c.py", "fetch"), "pkg/b.py:load");
     assert_eq!(call(project, "pkg/top.py", "load"), "pkg/a.py:load");
     assert_eq!(call(project, "app.py", "load"), "pkg/b.py:load");
-    assert_eq!(call(project, "other.py", "load"), "AMBIGUOUS");
+    // No file has the module path `elsewhere`.
+    assert_eq!(call(project, "other.py", "load"), "UNRESOLVED");
 }
 
 #[test]

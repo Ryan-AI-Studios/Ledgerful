@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### A plain call needs the name in its file (0799)
 
-In Python, TypeScript and JavaScript, `name()` and `new name()` are now stored without a target (`UNRESOLVED`) when the calling file neither defines the function nor imports or assigns the name, and they never go to a method. For example, `clearTimeout(t)` is no longer linked to a `clearTimeout` of an unrelated package. Rust changes only for a file whose glob imports all lead to other crates. There are fewer callers, so `blastRadius`, centrality and test mapping list less and risk levels can fall; `dead-code` can name more functions. A name that a test setup or a build tool adds to every file is not seen. `ledgerful index --incremental` reads the JavaScript, TypeScript and Python files again once and builds the graph again. No migration and no `schemaVersion` change.
+In Python, TypeScript and JavaScript, `name()` and `new name()` are now stored without a target (`UNRESOLVED`) when the calling file neither defines the function nor imports it (`require` and `const { a } = m` of an imported `m` count, `f = make()` does not), and they never go to a method. A missing module or a package from outside gives no target either. For example, `clearTimeout(t)` is no longer linked to a `clearTimeout` of an unrelated package. Rust changes only for a file whose glob imports all lead to other crates. There are fewer callers, so `blastRadius`, centrality and test mapping list less and risk levels can fall; `dead-code` can name more functions. A name that a test setup or a build tool adds to every file is not seen. `ledgerful index --incremental` reads the JavaScript, TypeScript and Python files again once and builds the graph again. No migration and no `schemaVersion` change.
 
 ### What a file uses outside any function is a use (0798)
 
@@ -32,7 +32,7 @@ A name that stands as a value in a function, as in `.map_err(map_ureq)`, `xSync:
 
 ### Functions of one name inside other functions are kept apart (0796)
 
-When two functions of a file each hold a helper of the same name, both helpers are now in the index, with `qualifiedName` `one::help` and `two::help` (also in TypeScript, JavaScript and Python), and each call goes to its own. Before, only the later one was there and both calls led to it. All other names stay. A call of such a name from a function that has no helper, with none outside any function and no import, is no longer linked. `ledgerful index --incremental` reads the Rust, JavaScript, TypeScript and Python files again once. No migration and no `schemaVersion` change.
+When two functions of a file each hold a helper of the same name, both helpers are now in the index, with `qualifiedName` `one::help` and `two::help` (also in TypeScript, JavaScript and Python), and each call goes to its own. Before, only the later one was there and both calls led to it. All names without such a namesake stay. A call of such a name from a function that has no helper, with none outside any function and no import, is no longer linked. `ledgerful index --incremental` reads the Rust, JavaScript, TypeScript and Python files again once. No migration and no `schemaVersion` change.
 
 ### A Rust test no longer replaces the function of its name (0783)
 
