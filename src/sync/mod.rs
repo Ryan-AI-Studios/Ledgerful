@@ -368,6 +368,8 @@ pub fn run(config: &Config, state_dir: &Path, team_secret: &[u8]) -> miette::Res
                     label, report.inserted, report.updated, repaired, report.skipped
                 );
                 for (tx_id, reason) in &report.errors {
+                    // The id comes from the other device.
+                    let tx_id = tx_id.escape_debug();
                     eprintln!("Warning: {label}: entry {tx_id}: {reason}");
                     log_ev(
                         state_dir,
