@@ -17,7 +17,7 @@ Stable public surfaces (Ledgerful-itself, track **0120**):
 
 The thin head uses the same JSON shape as `ledgerful export head` / manifest `chainHead`. It is an independent retention point for **this** project’s ledger — not a multi-tenant public log for customer repos.
 
-The bundle holds this project's own entries only. If the project is linked to another one (`ledgerful federate`), it keeps copies of the other project's entries. Those are never in the bundle, and they do not count towards the entry count, the time range or `generatedAt`. The command tells how many it left out.
+The bundle holds this project's own entries only, also those that [team sync](team-sync.md) brought from another device. If the project is linked to another one (`ledgerful federate`), it keeps copies of the other project's entries. Those are never in the bundle, and they do not count towards the entry count, the time range or `generatedAt`. The command tells how many it left out.
 
 Earlier versions did put such copies in the bundle. If you published a bundle from a linked project, make it again and replace the published one. `ledgerful ledger export-provenance` still lists all entries, each with its `origin`.
 

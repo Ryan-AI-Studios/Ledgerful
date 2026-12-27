@@ -290,3 +290,16 @@ pub fn insert_sibling_entry(db_path: &Path, tx_id: &str, entry_type: &str, commi
     )
     .unwrap();
 }
+
+/// An entry that team sync took from another device of the same project.
+pub fn insert_synced_entry(db_path: &Path, tx_id: &str, entry_type: &str, committed_at: &str) {
+    insert_sibling_entry(db_path, tx_id, entry_type, committed_at);
+    let changed = rusqlite::Connection::open(db_path)
+        .unwrap()
+        .execute(
+            "UPDATE ledger_entries SET origin = 'PEER', trace_id = 'device-b' WHERE tx_id = ?1",
+            [tx_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}

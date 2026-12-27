@@ -63,7 +63,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
-- `ledger export-public`, `export evidence` and `ledger adr export` no longer present the ledger entries of another project as your own. A project linked with `federate` keeps copies of the other project's entries, and these exports included their texts, in the evidence also as decision files. Now only your own entries are exported and counted. `export-public` tells how many it left out, and the evidence says it in `index.md`. If you published a bundle or handed over evidence from a linked project, make it again and replace the old one; decision files of the other project that `ledger adr export` wrote before stay until you delete them. `ledger export-provenance` still lists all entries, with their `origin`
+- `ledger export-public`, `export evidence` and `ledger adr export` no longer present the ledger entries of another project as your own. A project linked with `federate` keeps copies of the other project's entries, and these exports included their texts, in the evidence also as decision files. Now only your own entries are exported and counted, also those that `ledgerful sync` brought from another device. `export-public` tells how many it left out, and the evidence says it in `index.md`. If you published a bundle or handed over evidence from a linked project, make it again and replace the old one; decision files of the other project that `ledger adr export` wrote before stay until you delete them. `ledger export-provenance` still lists all entries, with their `origin`
 
 ## [0.2.26] - 2026-12-25
 

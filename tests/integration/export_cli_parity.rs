@@ -800,6 +800,18 @@ fn export_evidence__linked_project_entries__left_out() {
         index.contains("Left out: 2 ledger entries of linked projects."),
         "{index}"
     );
+
+    // What team sync brought from another device is the project's own.
+    crate::common::insert_synced_entry(
+        &repo.db_path,
+        "tx-synced",
+        "ARCHITECTURE",
+        "2998-01-01T00:00:00Z",
+    );
+    let synced = export();
+    let manifest: serde_json::Value = serde_json::from_slice(&synced["manifest.json"]).unwrap();
+    assert_eq!(manifest["entryCount"].as_i64(), Some(count + 1));
+    assert_eq!(adr_names(&synced).len(), adr_names(&before).len() + 1);
 }
 
 fn gate_mode_disclosure_from_zip_members(members: &BTreeMap<String, Vec<u8>>) -> serde_json::Value {

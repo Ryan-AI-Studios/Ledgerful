@@ -745,6 +745,26 @@ fn export_public__linked_project_entries__left_out_of_bundle() {
             "{name} must not change with linked project entries"
         );
     }
+
+    // What team sync brought from another device is the project's own.
+    crate::common::insert_synced_entry(
+        &db_path,
+        "tx-synced",
+        "IMPLEMENTATION",
+        "2998-01-01T00:00:00Z",
+    );
+    let stdout = export("bundle-synced");
+    assert!(
+        stdout.contains("left out 2 entries of linked projects"),
+        "{stdout}"
+    );
+    let synced: serde_json::Value = serde_json::from_slice(&read_bundle_file(
+        tmp.path(),
+        "bundle-synced",
+        "manifest.json",
+    ))
+    .unwrap();
+    assert_eq!(synced["entryCount"].as_i64(), Some(count + 1));
 }
 
 #[test]
