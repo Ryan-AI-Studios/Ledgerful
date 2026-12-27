@@ -179,6 +179,28 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
              def g01(): by_globals()\ndef g02(): enumerate([])\n",
         ),
         ("none.py", "def n01(): from_one()\n"),
+        // Star imports of outside modules, in both places of the order.
+        (
+            "outer_star.py",
+            "from itertools import *\nfrom zlib import *\n\ndef o01(): elsewhere()\n",
+        ),
+        (
+            "two_stars.py",
+            "from itertools import *\nfrom lib import *\n\ndef o02(): starred()\n",
+        ),
+        // `struct.py` holds no `pack` of the project; `barrel.py` passes one on.
+        ("struct.py", "from _struct import *\ncalcsize = 1\n"),
+        (
+            "barrel.py",
+            "from lib import *\nfrom other import elsewhere\n",
+        ),
+        ("lazy.py", "def __getattr__(name): pass\n"),
+        (
+            "through.py",
+            "from struct import by_globals\nfrom barrel import elsewhere, starred\n\
+             from lazy import from_one\n\ndef t01(): by_globals()\n\
+             def t02(): elsewhere()\ndef t03(): starred()\ndef t04(): from_one()\n",
+        ),
     ]);
     assert_eq!(
         calls(&root),
@@ -187,6 +209,8 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
             "g01:by_globals -> lib.py",
             "g02:enumerate -> UNRESOLVED",
             "n01:from_one -> UNRESOLVED",
+            "o01:elsewhere -> UNRESOLVED",
+            "o02:starred -> lib.py",
             "p01:from_one -> lib.py",
             "p02:multi_a -> lib.py",
             "p03:multi_b -> lib.py",
@@ -213,6 +237,10 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
             "s03:elsewhere -> other.py",
             "s04:sorted -> UNRESOLVED",
             "s05:iter -> UNRESOLVED",
+            "t01:by_globals -> UNRESOLVED",
+            "t02:elsewhere -> other.py",
+            "t03:starred -> lib.py",
+            "t04:from_one -> lib.py",
         ]
     );
 }

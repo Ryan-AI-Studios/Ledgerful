@@ -353,8 +353,9 @@ impl ResolveInput<'_> {
 
     /// A plain call of Python or a script never calls a method, and reaches
     /// another file only when something gives the calling file the name (0799):
-    /// an import or another form of one, a Python star import for a name that
-    /// is not built in, or scripts that share their functions through a page.
+    /// an import or another form of one, a Python star import of a module of the
+    /// project for a name that is not built in, or scripts that share their
+    /// functions through a page.
     fn retain_brought_in(&self, name: &str, family: Family, matches: &mut Vec<&ResolveCandidate>) {
         // A file that was not read for this, such as one of an older index. And
         // `a().name()` of Python is kept as `name`, which is no plain call.
@@ -365,8 +366,16 @@ impl ResolveInput<'_> {
         }
         let has = |key: &str| self.caller_bindings.contains_key(key);
         let brought = has(name) || has(&format!("{BROUGHT_IN}{name}"));
+        // `from itertools import *` brings in no function of the project.
+        let star = self.caller_bindings.get("*").is_some_and(|stars| {
+            self.imports.is_none_or(|imports| {
+                imports
+                    .index
+                    .has_python_module(self.caller_file_id, &stars.source_path)
+            })
+        });
         let open =
-            family == Family::Python && (has("*") || has(OPEN_NAMES)) && !is_python_builtin(name);
+            family == Family::Python && (star || has(OPEN_NAMES)) && !is_python_builtin(name);
         let shares = family == Family::Script && !has(SCRIPT_MODULE);
         matches.retain(|c| {
             !c.qualified_name.contains('.')

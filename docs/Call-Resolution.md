@@ -363,8 +363,10 @@ The import does not decide, and the lookup by name below stays, when:
 - the name comes only from a wildcard import;
 - a Rust path starts with something that is neither a module of the file, a
   dependency nor the package itself, or with a name that another `use` brought;
-- a script or Python import leads to a file of the project that has no such
-  function, as one that passes on another's.
+- a script import leads to a file of the project that has no such function, as one
+  that passes on another's; a Python import only when that file itself imports or
+  assigns the name, has a star import of the project or a `__getattr__`. Otherwise
+  the Python call is `UNRESOLVED` (0799).
 
 A `[lib] path` outside `src/`, or in a subfolder of it, is not read as a crate
 root: imports of that library fall to the lookup by name or to step 3.
@@ -401,8 +403,9 @@ given nothing.
 
 A call is linked without an import in three cases:
 
-- a Python star import or a write into `globals()`, for any name that is not
-  built into Python 3.13;
+- a Python star import of a module of the project, or a write into `globals()`, for
+  any name that is not built into Python 3.13. `from itertools import *` brings in
+  nothing of the project;
 - scripts of one page: the calling file and the file of the function have no
   `import`, `export` or `require`;
 - a TypeScript `declare const` or `declare function`.

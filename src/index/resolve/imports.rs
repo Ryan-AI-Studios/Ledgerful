@@ -8,7 +8,7 @@
 use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, resolved, unresolved};
 use crate::index::bindings::BindingInfo;
-use crate::index::call_facts::ASSIGNED;
+use crate::index::call_facts::{ASSIGNED, FILE_READ, OPEN_NAMES};
 use crate::index::module_path::expand_rooted_callee;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -460,6 +460,16 @@ impl ImportIndex {
         files
     }
 
+    /// Whether one of the star imports of `file_id`, a path to a line, names a
+    /// Python module of the project.
+    pub(super) fn has_python_module(&self, file_id: i64, stars: &str) -> bool {
+        stars.lines().any(|star| {
+            let module = star.strip_suffix(".*").unwrap_or(star);
+            self.python_modules.contains_key(module)
+                || !self.python_files(file_id, module).is_empty()
+        })
+    }
+
     /// The indexed Rust files, by id and path.
     pub(super) fn rust_files(&self) -> impl Iterator<Item = (i64, &str)> {
         self.paths
@@ -865,7 +875,7 @@ pub(super) fn resolve_import(
     ) {
         (Family::Rust, "use") => resolve_rust(input, imports, name, source, by_name),
         (Family::Script, "import") => resolve_script(input, imports.index, name, source),
-        (Family::Python, "from_import") => resolve_python(input, imports.index, name, source),
+        (Family::Python, "from_import") => resolve_python(input, imports, name, source),
         (Family::Script, ASSIGNED) => {
             // The module can pass on its own name, as a barrel does. A new
             // name, or `require('./a')` as the function, is that file's or none.
@@ -876,7 +886,7 @@ pub(super) fn resolve_import(
             resolve_script(input, imports.index, name, source)
                 .or_else(|| (!passed_on).then(|| unresolved(name)))
         }
-        (Family::Python, ASSIGNED) => resolve_python(input, imports.index, name, source)
+        (Family::Python, ASSIGNED) => resolve_python(input, imports, name, source)
             .or_else(|| (source.rsplit('.').next() != Some(name)).then(|| unresolved(name))),
         _ => None,
     }
@@ -1271,14 +1281,19 @@ fn holds(folder: &str, path: &str) -> bool {
 /// `from module import name`, stored as `module.name`.
 fn resolve_python(
     input: &ResolveInput<'_>,
-    index: &ImportIndex,
+    imports: Imports<'_>,
     original: &str,
     source: &str,
 ) -> Option<ResolveResult> {
+    let index = imports.index;
     let (module, name) = source.rsplit_once('.')?;
     let files = index.python_files(input.caller_file_id, module);
     if !files.is_empty() {
-        return pick_in_files(input, index, original, name, &files, "__init__");
+        let found = pick_in_files(input, index, original, name, &files, "__init__");
+        // `struct.py` has no `pack` and takes none from the project, so a
+        // `pack` elsewhere is another function (0799).
+        let none = found.is_none() && !passes_on(input, imports, name, &files);
+        return found.or_else(|| none.then(|| unresolved(original)));
     }
     // A module in another source folder, else one from outside (0799). A
     // relative one that is not there is missing.
@@ -1290,6 +1305,25 @@ fn resolve_python(
         pick_in_files(input, index, original, name, named, "__init__")
             .unwrap_or_else(|| unresolved(original)),
     )
+}
+
+/// Whether one of the Python `files`, which do not define the function `name`,
+/// can still have it: from an import or an assignment of the name, a star
+/// import, or names made while it runs.
+fn passes_on(input: &ResolveInput<'_>, imports: Imports<'_>, name: &str, files: &[i64]) -> bool {
+    files.iter().any(|id| {
+        let Some(bindings) = imports.bindings.get(id) else {
+            return true;
+        };
+        !bindings.contains_key(FILE_READ)
+            || bindings.contains_key(name)
+            || bindings.contains_key(OPEN_NAMES)
+            || bindings
+                .get("*")
+                .is_some_and(|stars| imports.index.has_python_module(*id, &stars.source_path))
+    }) || functions(input, "__getattr__")
+        .iter()
+        .any(|c| files.contains(&c.file_id))
 }
 
 #[cfg(test)]

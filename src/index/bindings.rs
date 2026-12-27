@@ -59,9 +59,13 @@ const USE_CONFLICT: &str = "use_conflict";
 /// Combine a further row for a bound name with the one already chosen: an
 /// enumerable local binding wins, otherwise the first one stays.
 pub(crate) fn merge_binding(existing: &mut BindingInfo, new: BindingInfo) {
-    // All Rust globs are kept, one path to a line: any of them can bring in a
-    // name (0799).
-    if existing.binding_kind == "use_wildcard" && new.binding_kind == "use_wildcard" {
+    // All globs of Rust and Python are kept, one path to a line: any of them
+    // can bring in a name (0799).
+    if matches!(
+        existing.binding_kind.as_str(),
+        "use_wildcard" | "from_import_wildcard"
+    ) && existing.binding_kind == new.binding_kind
+    {
         existing.source_path.push('\n');
         existing.source_path.push_str(&new.source_path);
         return;
