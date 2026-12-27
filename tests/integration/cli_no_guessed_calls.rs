@@ -420,7 +420,8 @@ fn a_script_name_taken_from_a_module_is_followed__slow() {
         // An entry file at the top of the repository that passes a file on.
         (
             "index.js",
-            "module.exports = require('./lib/createApplication');\n",
+            "module.exports = require('./lib/createApplication');\n\
+             exports.Linked = require('react-router').Linked;\n",
         ),
         (
             "lib/createApplication.js",
@@ -429,6 +430,15 @@ fn a_script_name_taken_from_a_module_is_followed__slow() {
         (
             "test/t.js",
             "var createApplication = require('../');\nfunction k19() { createApplication(); }\n",
+        ),
+        // It does not stand for a function anywhere in the repository.
+        (
+            "website/nav.jsx",
+            "export function Linked() { return null; }\n",
+        ),
+        (
+            "test/view.jsx",
+            "import { Linked } from '..';\nexport function k20() { return <Linked />; }\n",
         ),
     ]);
     assert_eq!(
@@ -453,6 +463,7 @@ fn a_script_name_taken_from_a_module_is_followed__slow() {
             "k17:shared -> shared/index.js",
             "k18:renamedGone -> UNRESOLVED",
             "k19:createApplication -> lib/createApplication.js",
+            "k20:Linked -> UNRESOLVED",
         ]
     );
 }

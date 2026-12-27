@@ -20,6 +20,15 @@ struct Used<'a> {
     path: &'a str,
 }
 
+/// A function `name`: where it is declared.
+#[derive(Debug, Clone, Copy)]
+struct Declared<'a> {
+    module: &'a str,
+    /// The function whose body holds it, or an empty text.
+    function: &'a str,
+    public: bool,
+}
+
 /// What the paths of the `use` in sight lead to.
 struct Search<'s, 'a> {
     input: &'s ResolveInput<'a>,
@@ -30,6 +39,8 @@ struct Search<'s, 'a> {
     /// Functions of the calling file.
     here: Vec<&'a ResolveCandidate>,
     elsewhere: Vec<&'a ResolveCandidate>,
+    /// A path leaves the file, and what it brings in cannot be told here.
+    open: bool,
 }
 
 /// The answer for the plain call, or the value, `name` of a file with such rows.
@@ -47,7 +58,7 @@ pub(super) fn resolve_inline<'a>(input: &ResolveInput<'a>, name: &str) -> Option
     let declared = declared(input, name);
     if declared
         .iter()
-        .any(|(module, function)| in_sight(module, function))
+        .any(|own| in_sight(own.module, own.function))
     {
         return None;
     }
@@ -69,6 +80,7 @@ pub(super) fn resolve_inline<'a>(input: &ResolveInput<'a>, name: &str) -> Option
         seen: HashSet::new(),
         here: Vec::new(),
         elsewhere: Vec::new(),
+        open: false,
     };
     // A name that is taken goes before the globs.
     let mut chosen = if named.is_empty() {
@@ -94,8 +106,18 @@ pub(super) fn resolve_inline<'a>(input: &ResolveInput<'a>, name: &str) -> Option
             _ => ambiguous(name),
         });
     }
-    // What a `use` of the module names elsewhere is for the other rules.
-    if !named.is_empty() || globs.iter().any(|glob| input.can_bring_in(glob.path)) {
+    if !named.is_empty() {
+        let mut found = search.elsewhere;
+        found.sort_by_key(|c| c.symbol_id);
+        found.dedup_by_key(|c| c.symbol_id);
+        // Another `use` that names no function here is for the other rules.
+        return match found.as_slice() {
+            [one] => Some(resolved(one)),
+            _ => None,
+        };
+    }
+    // So is a glob that leads out of the file, also by way of another module.
+    if search.open || !search.elsewhere.is_empty() {
         return None;
     }
     // Nothing in sight gives the name, and a `use` of another module never does.
@@ -106,11 +128,15 @@ impl<'a> Search<'_, 'a> {
     /// Add what `used`, a taken name or a glob, gives for `name` to the module
     /// `user`.
     fn follow(&mut self, used: &Used<'a>, name: &str, user: &str) {
-        let (prefix, taken) = match used.path.strip_suffix("::*") {
+        let glob = used.path.strip_suffix("::*");
+        let (prefix, taken) = match glob {
             Some(prefix) => (prefix, name),
             None => match used.path.rsplit_once("::") {
                 Some((prefix, last)) if last != "self" => (prefix, last),
-                _ => return,
+                _ => {
+                    self.open = true;
+                    return;
+                }
             },
         };
         if let Some(module) = self.module_here(prefix, used.module) {
@@ -118,8 +144,9 @@ impl<'a> Search<'_, 'a> {
             return;
         }
         // A glob names no function itself, so `taken` is asked of its module.
-        let path = format!("{}::{taken}", self.path_in_file(prefix, used.module));
-        let found = imports::used_functions(self.input, &path);
+        let prefix = self.path_in_file(prefix, used.module);
+        let found = imports::used_functions(self.input, &format!("{prefix}::{taken}"));
+        self.open |= glob.is_none() || self.input.can_bring_in(&format!("{prefix}::*"));
         self.elsewhere.extend(found);
     }
 
@@ -129,14 +156,13 @@ impl<'a> Search<'_, 'a> {
         if !self.seen.insert((module.clone(), name.to_string())) {
             return;
         }
-        if declared(self.input, name)
-            .iter()
-            .any(|(owner, function)| *owner == module && function.is_empty())
-        {
+        // What is private is for its module and the modules inside it.
+        if declared(self.input, name).iter().any(|own| {
+            own.module == module && own.function.is_empty() && (own.public || holds(&module, user))
+        }) {
             self.here.extend(rows(self.input, &module, name));
             return;
         }
-        // A private `use` is for its module and the modules inside it.
         let gives = |used: &Used<'_>| {
             used.module == module
                 && used.function.is_empty()
@@ -226,14 +252,21 @@ fn holds(module: &str, inner: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
 
-/// The modules and functions of the calling file that declare a function `name`.
-fn declared<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<(&'a str, &'a str)> {
+/// Where the calling file declares a function `name`.
+fn declared<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<Declared<'a>> {
     input
         .caller_bindings
         .get(&format!("{DECLARED_IN}{name}"))
         .into_iter()
         .flat_map(|row| row.source_path.lines())
-        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            Some(Declared {
+                module: fields.next()?,
+                function: fields.next()?,
+                public: fields.next()? == "pub",
+            })
+        })
         .collect()
 }
 

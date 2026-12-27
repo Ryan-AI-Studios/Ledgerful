@@ -64,6 +64,18 @@ fn cases() -> Vec<(&'static str, String)> {
         ),
         ("c12", with(TOP, "super::*")),
         ("c13", format!("{TOP}{util}{}", user("super::util::*"))),
+        (
+            "c14",
+            with(TOP, "{super::*, super::test_util::*}").replace("    pub fn", "    fn"),
+        ),
+        (
+            "c15",
+            with(NESTED, "{super::test_util::*, crate::far::help}"),
+        ),
+        (
+            "c16",
+            with(TOP, "super::test_util::*").replace("    pub fn help", "    pub fn other"),
+        ),
     ]
 }
 
@@ -168,6 +180,13 @@ fn a_use_of_a_sibling_module_reaches_its_helper__slow() {
         // Two modules that are no tests share one row, that of the later one.
         "src/c13.rs:a -> help13:6",
         "src/c13.rs:run -> help13:6",
+        // The function of `test_util` is private.
+        "src/c14.rs:a -> help14:1",
+        "src/c14.rs:run -> help14:1",
+        "src/c15.rs:a -> help15:15",
+        "src/c15.rs:run -> run::help15:2",
+        "src/c16.rs:a -> UNRESOLVED",
+        "src/c16.rs:run -> help16:1",
     ];
     assert_eq!(calls(&crate_of(&cases)), expected);
 
