@@ -228,7 +228,7 @@ impl CallerLookupRow {
         Some(Item {
             holder,
             name: &self.symbol_name,
-            type_name: type_of_method(&self.symbol_name, &self.qualified_name, &self.symbol_kind),
+            type_name: type_of_method(&self.symbol_name, &self.qualified_name),
             span: self.span?,
         })
     }

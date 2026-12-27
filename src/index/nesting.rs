@@ -112,17 +112,14 @@ impl<'a> Nesting<'a> {
     }
 }
 
-/// `Type` of the method `Type.name`. The function `src.app.default` is a default
-/// export, named after its file.
-pub(crate) fn type_of_method<'a>(
-    name: &str,
-    qualified_name: &'a str,
-    kind: &str,
-) -> Option<&'a str> {
-    if name == "default" && kind == "Function" {
-        return None;
-    }
-    qualified_name.strip_suffix(name)?.strip_suffix('.')
+/// `Type` of the method `Type.name`, and `app` of the default export
+/// `src.app.default`, which is named after its file.
+pub(crate) fn type_of_method<'a>(name: &str, qualified_name: &'a str) -> Option<&'a str> {
+    qualified_name
+        .strip_suffix(name)?
+        .strip_suffix('.')?
+        .rsplit('.')
+        .next()
 }
 
 fn span(symbol: &Symbol) -> Option<(i64, i64)> {
@@ -139,7 +136,7 @@ fn item(symbol: &Symbol) -> Option<Item<'_>> {
     Some(Item {
         holder,
         name: &symbol.name,
-        type_name: type_of_method(&symbol.name, qualified_name, symbol.kind.as_str()),
+        type_name: type_of_method(&symbol.name, qualified_name),
         span: span(symbol)?,
     })
 }
@@ -311,7 +308,7 @@ mod tests {
             (
                 "a.ts",
                 "class A {\ndefault() {\nfunction help() {}\n}\n}\nexport default () => {\nfunction help() {}\n};",
-                vec!["A::default::help @ 3", "default::help @ 7"],
+                vec!["A::default::help @ 3", "a::default::help @ 7"],
             ),
             // A method is no namesake of a function.
             (
