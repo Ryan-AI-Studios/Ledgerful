@@ -1062,9 +1062,19 @@ fn passed_on(input: &ResolveInput<'_>, file_id: i64, name: &str) -> Option<Resol
     if twins(input, file_id, name).is_empty() {
         return None;
     }
+    let at = input.imports?.index.rust.get(&file_id)?;
+    given_by(input, &at.krate, &at.module, name)
+}
+
+/// The function that the module, a file or one inside a file, has under `name`.
+fn given_by(
+    input: &ResolveInput<'_>,
+    krate: &str,
+    module: &str,
+    name: &str,
+) -> Option<ResolveResult> {
     let imports = input.imports?;
-    let at = imports.index.rust.get(&file_id)?;
-    let modules = [(at.krate.clone(), at.module.clone())];
+    let modules = [(krate.to_string(), module.to_string())];
     let mut found = Found::default();
     declared(
         input,
@@ -1138,11 +1148,19 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
 
     // A module can pass on the function of one inside it.
     let of_module = |module: &str| {
-        let files = index.modules.get(&(krate.clone(), module.to_string()));
-        files
-            .into_iter()
+        if let Some(files) = index.modules.get(&(krate.clone(), module.to_string())) {
+            return files
+                .iter()
+                .find_map(|file_id| passed_on(input, *file_id, name));
+        }
+        // Here only a function that it does pass on is an answer.
+        let around = index.files_around(krate, module);
+        let mut around = around.into_iter().map(|(file_id, _)| file_id);
+        around
+            .any(|file_id| !twins(input, file_id, name).is_empty())
+            .then(|| given_by(input, krate, module, name))
             .flatten()
-            .find_map(|file_id| passed_on(input, *file_id, name))
+            .filter(|given| given.status == ResolutionStatus::Resolved)
     };
     // The function of the module that `path`, written in `from`, names.
     let find = |from: &str, path: &str| {
