@@ -8,7 +8,7 @@
 use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, resolved, unresolved};
 use crate::index::bindings::BindingInfo;
-use crate::index::call_facts::{ASSIGNED, FILE_READ, OPEN_NAMES};
+use crate::index::call_facts::{ALSO_FROM, ASSIGNED, FILE_READ, OPEN_NAMES};
 use crate::index::module_path::expand_rooted_callee;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -1306,8 +1306,34 @@ fn holds(folder: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// `from module import name`, stored as `module.name`.
+/// A Python name from `source`. When that place has no such function and the
+/// file takes the name from others too, as after `except ImportError`, the first
+/// of them that has one.
 fn resolve_python(
+    input: &ResolveInput<'_>,
+    imports: Imports<'_>,
+    original: &str,
+    source: &str,
+) -> Option<ResolveResult> {
+    let first = resolve_python_from(input, imports, original, source)?;
+    if first.callee_symbol_id.is_some() {
+        return Some(first);
+    }
+    let also = input
+        .caller_bindings
+        .get(&format!("{ALSO_FROM}{original}"))
+        .map_or("", |binding| binding.source_path.as_str());
+    for place in also.lines().filter(|place| *place != source) {
+        let found = resolve_python_from(input, imports, original, place)?;
+        if found.callee_symbol_id.is_some() {
+            return Some(found);
+        }
+    }
+    Some(first)
+}
+
+/// `from module import name`, stored as `module.name`.
+fn resolve_python_from(
     input: &ResolveInput<'_>,
     imports: Imports<'_>,
     original: &str,

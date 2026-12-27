@@ -13,7 +13,7 @@
 use crate::index::bindings::{FileBinding, sort_bindings};
 use crate::index::languages::typescript::select_ts_language;
 use miette::{IntoDiagnostic, Result};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use tree_sitter::{Language, Node, Parser};
 
@@ -37,6 +37,10 @@ pub(crate) const DECLARED_IN: &str = "#fn:";
 /// Before the name a `use` binds, or `*`: the module, the function around it,
 /// `pub` or nothing, and the path.
 pub(crate) const USED_IN: &str = "#use:";
+/// Before a Python name that the file takes from several places, as with
+/// `try: from fast import f` and `except ImportError: from slow import f`. The
+/// row holds all of them, one to a line.
+pub(crate) const ALSO_FROM: &str = "#also:";
 /// The kind of a row for a name that an assignment or a re-export takes from a
 /// module. Unlike an import, it says nothing about `name.other()`.
 pub(crate) const ASSIGNED: &str = "assigned";
@@ -133,6 +137,14 @@ pub(crate) fn add_call_facts(
             .map(|name| row(format!("{BROUGHT_IN}{name}"))),
     );
     bindings.append(&mut rows);
+    if python {
+        for (name, sources) in names_of_several_places(bindings) {
+            bindings.push(FileBinding {
+                source_path: sources.join("\n"),
+                ..row(format!("{ALSO_FROM}{name}"))
+            });
+        }
+    }
     // A file can `require` one module in many functions.
     sort_bindings(bindings);
     bindings.dedup_by(|a, b| {
@@ -141,6 +153,25 @@ pub(crate) fn add_call_facts(
             && a.binding_kind == b.binding_kind
     });
     Ok(())
+}
+
+/// The names that several imports or assignments of a Python file give it, with
+/// the places in their order.
+fn names_of_several_places(bindings: &[FileBinding]) -> Vec<(String, Vec<String>)> {
+    let mut places: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for binding in bindings {
+        if binding.binding_kind == "from_import" || binding.binding_kind == ASSIGNED {
+            let sources = places.entry(binding.bound_name.as_str()).or_default();
+            if !sources.contains(&binding.source_path) {
+                sources.push(binding.source_path.clone());
+            }
+        }
+    }
+    places
+        .into_iter()
+        .filter(|(_, sources)| sources.len() > 1)
+        .map(|(name, sources)| (name.to_string(), sources))
+        .collect()
 }
 
 /// The rows of the assigned names. Only here are the holders all known.
@@ -534,6 +565,14 @@ mod tests {
             ["#read", "f=m.f", "i=m.i"]
         );
         assert_eq!(facts("a.py", "globals().update(x)\n"), ["#open", "#read"]);
+        assert_eq!(
+            facts(
+                "a.py",
+                "try:\n    from fast import f, g\nexcept ImportError:\n    \
+                 from slow import f\n    from fast import g\n"
+            ),
+            ["#also:f=fast.f\nslow.f", "#read"]
+        );
         assert_eq!(facts("a.py", "globals()['a'] = 1\n"), ["#open", "#read"]);
         assert_eq!(
             facts(
