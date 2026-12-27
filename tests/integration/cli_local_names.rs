@@ -909,6 +909,38 @@ export function run() { help(); }
 "##,
         ),
         (
+            "arrow.ts",
+            r##"export const createStore = () => {
+  const help = (a: number) => a;
+  return { help };
+};
+const { help } = createStore();
+export function run() { help(1); }
+"##,
+        ),
+        (
+            "waited.ts",
+            r##"const load2 = async () => {
+  function help() {}
+  function deep() {}
+  return { help, deep };
+};
+const { help } = (await load2()) as Api;
+const { deep } = window.kept || (await load2());
+export function run() { help(); deep(); }
+"##,
+        ),
+        (
+            "unlike.js",
+            r##"const make = () => {
+  const help = () => 1;
+  return help;
+};
+const help = makeOther(make());
+export function run() { help(); }
+"##,
+        ),
+        (
             "inside.js",
             r##"export function outer() {
   const { help } = build();
@@ -924,11 +956,18 @@ export function far() { help(); }
         ),
     ];
     let expected = [
+        "arrow.ts:createStore -> arrow.ts:2",
+        "arrow.ts:run -> arrow.ts:2",
         "inside.js:build -> inside.js:4",
         "made.py:_make -> made.py:2",
         "made.py:_make -> made.py:4",
         "made.py:run -> made.py:2",
         "made.py:run -> made.py:4",
+        "unlike.js:make -> unlike.js:2",
+        "waited.ts:load2 -> waited.ts:2",
+        "waited.ts:load2 -> waited.ts:3",
+        "waited.ts:run -> waited.ts:2",
+        "waited.ts:run -> waited.ts:3",
         "wrapped.js:run -> wrapped.js:2",
     ];
     assert_eq!(links(&files), expected);

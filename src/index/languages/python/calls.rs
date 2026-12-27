@@ -470,16 +470,6 @@ fn module_bindings<'c>(
     let mut cursor = module.walk();
     for statement in module.named_children(&mut cursor) {
         match statement.kind() {
-            "function_definition" | "class_definition" | "decorated_definition" => {
-                let definition = statement
-                    .child_by_field_name("definition")
-                    .unwrap_or(statement);
-                defined.extend(
-                    definition
-                        .child_by_field_name("name")
-                        .and_then(|name| name.utf8_text(content.as_bytes()).ok()),
-                );
-            }
             "expression_statement" => {
                 let mut cursor = statement.walk();
                 for expression in statement.named_children(&mut cursor) {
@@ -517,7 +507,11 @@ fn module_bindings<'c>(
                     imports.entry(name).or_default().push(node.start_byte());
                 }
             }
-            "function_definition" | "class_definition" => {}
+            // Also one under `if` or `try`.
+            "function_definition" | "class_definition" => defined.extend(
+                node.child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(content.as_bytes()).ok()),
+            ),
             _ => nodes.extend(node.named_children(&mut cursor)),
         }
     }
@@ -890,6 +884,18 @@ mod tests {
             (
                 "def load():\n    pass\nload = make()\ng(load)\n",
                 &["value"],
+            ),
+            (
+                "load = None\ntry:\n    import u\nexcept E:\n    def load():\n        pass\ng(load)\nload()\n",
+                &["plain", "value"],
+            ),
+            (
+                "load = None\nif x:\n    @d\n    def load():\n        pass\ng(load)\n",
+                &["value"],
+            ),
+            (
+                "load = None\ndef run():\n    def load():\n        pass\ng(load)\n",
+                &[],
             ),
             ("if x:\n    load = None\ng(load)\n", &["value"]),
             (
