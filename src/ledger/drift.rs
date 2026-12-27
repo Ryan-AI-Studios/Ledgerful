@@ -70,10 +70,15 @@ impl<'a> DriftManager<'a> {
 
     /// In any letter case where the file system does not tell them apart.
     fn matches(&self, pattern: &str, path: &str) -> bool {
-        globset::GlobBuilder::new(pattern)
-            .case_insensitive(self.is_case_insensitive)
-            .build()
-            .is_ok_and(|glob| glob.compile_matcher().is_match(path))
+        let matches = |pattern: &str, path: &str| {
+            globset::Glob::new(pattern).is_ok_and(|glob| glob.compile_matcher().is_match(path))
+        };
+        if self.is_case_insensitive {
+            // `globset` itself would fold ASCII letters only.
+            matches(&pattern.to_lowercase(), &path.to_lowercase())
+        } else {
+            matches(pattern, path)
+        }
     }
 
     fn resolve_category(&self, path: &str) -> Category {

@@ -78,9 +78,10 @@ fn watcher_patterns_follow_the_file_system_in_letter_case() {
     fs::create_dir(repo_root.join("App")).unwrap();
     let same = repo_root.join(".GIT").exists();
     let patterns = "[[ledger.watcher_patterns]]\nglob = \"app/**\"\ncategory = \"DOCS\"\n\
-                    [[ledger.watcher_patterns]]\nglob = \"**/Cargo.toml\"\ncategory = \"INFRA\"\n";
+                    [[ledger.watcher_patterns]]\nglob = \"**/Cargo.toml\"\ncategory = \"INFRA\"\n\
+                    [[ledger.watcher_patterns]]\nglob = \"**/ärger.md\"\ncategory = \"CHORE\"\n";
     let config: Config = toml::from_str(patterns).unwrap();
-    for file in ["App/Button.tsx", "Cargo.toml"] {
+    for file in ["App/Button.tsx", "Cargo.toml", "Ärger.md"] {
         fs::write(repo_root.join(file), "").unwrap();
         DriftManager::new(
             storage.get_connection_mut(),
@@ -99,16 +100,17 @@ fn watcher_patterns_follow_the_file_system_in_letter_case() {
         .map(|tx| (tx.entity, tx.category))
         .collect();
     found.sort_by(|a, b| a.0.cmp(&b.0));
-    let button = if same {
-        Category::Docs
+    let (button, trouble) = if same {
+        (Category::Docs, Category::Chore)
     } else {
-        Category::Feature
+        (Category::Feature, Category::Feature)
     };
     assert_eq!(
         found,
         [
             ("App/Button.tsx".to_string(), button),
             ("Cargo.toml".to_string(), Category::Infra),
+            ("Ärger.md".to_string(), trouble),
         ]
     );
 }

@@ -921,7 +921,8 @@ pub fn derive_entity_normalized(entity: &str) -> Option<String> {
 ///
 /// Recomputes with the production path normalizer (phase0). Case-only differences
 /// are accepted, as `TransactionManager::entity_normalized` lowercases the path
-/// on a case-insensitive file system, also letters outside ASCII (0805).
+/// on a case-insensitive file system. Outside ASCII only that very form counts
+/// (0805), as other characters can have the same lowercase.
 /// A mutated garbage value fails.
 pub fn entity_normalized_consistent(entity: &str, entity_normalized: &str) -> bool {
     let Some(derived) = derive_entity_normalized(entity) else {
@@ -933,7 +934,7 @@ pub fn entity_normalized_consistent(entity: &str, entity_normalized: &str) -> bo
         return entity_slash == norm_slash;
     };
     let norm_slash = entity_normalized.replace('\\', "/");
-    derived == norm_slash || derived.to_lowercase() == norm_slash.to_lowercase()
+    derived.eq_ignore_ascii_case(&norm_slash) || derived.to_lowercase() == norm_slash
 }
 
 /// Sign a new production ledger entry as v2.
@@ -1702,6 +1703,8 @@ mod tests {
             "übung/café.rs"
         ));
         assert!(!entity_normalized_consistent("Übung.rs", "ubung.rs"));
+        // The Kelvin sign is `k` in lowercase.
+        assert!(!entity_normalized_consistent("kilo.rs", "\u{212A}ilo.rs"));
         // Garbage normalized value must fail even if it shares a prefix.
         assert!(!entity_normalized_consistent(
             "src/main.rs",

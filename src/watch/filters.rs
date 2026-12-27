@@ -1,17 +1,25 @@
 use crate::state::layout::STATE_DIR;
 use crate::watch::WatchError;
 use camino::Utf8Path;
-use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::borrow::Cow;
 
 pub struct EventFilter {
     ignore_set: GlobSet,
 }
 
-/// On Windows a folder `Target` is `target`, and so for a pattern.
+/// On Windows a folder `Target` is `target`, and so for a pattern. `globset`
+/// itself would fold ASCII letters only.
+fn folded(text: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        Cow::Owned(text.to_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 fn pattern(glob: &str) -> Result<Glob, globset::Error> {
-    GlobBuilder::new(glob)
-        .case_insensitive(cfg!(windows))
-        .build()
+    Glob::new(&folded(glob))
 }
 
 impl EventFilter {
@@ -40,7 +48,7 @@ impl EventFilter {
 
     pub fn is_allowed<P: AsRef<Utf8Path>>(&self, path: P) -> bool {
         let path = path.as_ref();
-        !self.ignore_set.is_match(path.as_str())
+        !self.ignore_set.is_match(&*folded(path.as_str()))
     }
 }
 
@@ -70,6 +78,10 @@ mod tests {
         let filter = EventFilter::new(&["Generated/**".to_string()]).unwrap();
         assert!(!filter.is_allowed("Generated/app.js"));
         assert_eq!(filter.is_allowed("generated/app.js"), !cfg!(windows));
+        let filter = EventFilter::new(&["übung/**".to_string(), "Ärger/**".to_string()]).unwrap();
+        assert!(!filter.is_allowed("übung/app.js"));
+        assert_eq!(filter.is_allowed("Übung/app.js"), !cfg!(windows));
+        assert_eq!(filter.is_allowed("ärger/app.js"), !cfg!(windows));
         assert!(filter.is_allowed("src/App/Button.tsx"));
         assert_eq!(filter.is_allowed("Target/debug/app"), !cfg!(windows));
     }
