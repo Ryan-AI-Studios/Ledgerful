@@ -51,10 +51,9 @@ impl Read {
             .collect();
         let mut globs = HashSet::new();
         self.used.iter().any(|used| {
-            let mut segments = used.path.split("::");
             // The last segment is the name that is taken, or `*`.
-            segments.next_back();
-            segments.any(|segment| names.contains(segment))
+            let mut around = used.path.rsplit("::").skip(1);
+            around.any(|segment| names.contains(segment))
                 || (used.bound == "*"
                     && !globs.insert((
                         &self.places[used.place].modules,

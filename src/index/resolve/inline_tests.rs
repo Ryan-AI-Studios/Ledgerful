@@ -2,8 +2,8 @@ use crate::index::bindings::bindings_to_map;
 use crate::index::call_facts::add_call_facts;
 use crate::index::references::extract_file_bindings;
 use crate::index::resolve::{
-    Around, FileBindings, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, RustFacts,
-    build_resolve_maps, file_facts, resolve_callee, resolve_candidate_from_row,
+    Around, FileBindings, ImportIndex, Imports, Reach, ResolveInput, RustFacts, build_resolve_maps,
+    file_facts, resolve_callee, resolve_candidate_from_row,
 };
 use std::collections::HashMap;
 use std::path::Path;
