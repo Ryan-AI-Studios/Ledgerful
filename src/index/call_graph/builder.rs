@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use super::file_uses::{FileUse, FileUseCollector};
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges, insert_file_uses};
+use super::sight::Sight;
 use super::state;
 use super::types::{CallEdge, CallGraphStats, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 
@@ -122,6 +123,7 @@ impl CallContext {
         let written = OnceCell::new();
         let nesting = OnceCell::new();
         let callers = CallerIndex::new(&lookup_rows);
+        let sight = Sight::new(path, content, &lookup_rows);
 
         // Collect edges with their public-ness for sorting/capping
         let mut file_edges: Vec<EdgeRow> = Vec::new();
@@ -146,6 +148,12 @@ impl CallContext {
             let around = around_call(&callers, call_edge.at, inline, &nesting, || {
                 written.get_or_init(|| written_symbols(path, content))
             });
+            let mut reach = Reach::of(&self.rust_facts, call_edge, &around);
+            if sight.hides(&call_edge.callee_name, call_edge.at, || {
+                written.get_or_init(|| written_symbols(path, content))
+            }) {
+                reach.unseen = Some(&call_edge.callee_name);
+            }
             let input = ResolveInput {
                 callee_name: &call_edge.callee_name,
                 caller_file_id: file_id,
@@ -160,7 +168,7 @@ impl CallContext {
                     index: &self.imports,
                     bindings: &self.bindings_by_file,
                 }),
-                reach: Some(Reach::of(&self.rust_facts, call_edge, &around)),
+                reach: Some(reach),
             };
             let Some(caller_symbol_id) = caller else {
                 uses.add(call_edge, input, &lookup_rows);

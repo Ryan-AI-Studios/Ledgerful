@@ -78,8 +78,30 @@ fn is_whole_rust_item(node: tree_sitter::Node, content: &str) -> bool {
 /// those that are no symbol, such as a callback or a closure (0798). `None`
 /// when the file cannot be parsed.
 pub(crate) fn function_spans(path: &Path, content: &str) -> Option<Vec<(usize, usize)>> {
+    let (language, kinds) = function_grammar(path)?;
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).ok()?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content).ok()?;
+    let mut spans = Vec::new();
+    let mut cursor = tree.walk();
+    // Without recursion: a tree can nest deeper than the stack.
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        if kinds.contains(&node.kind()) {
+            spans.push((node.start_byte(), node.end_byte()));
+        }
+        nodes.extend(node.children(&mut cursor));
+    }
+    Some(spans)
+}
+
+/// The grammar of a Rust, script or Python file and the kinds of its nodes that
+/// are functions. `None` for another file.
+pub(crate) fn function_grammar(
+    path: &Path,
+) -> Option<(tree_sitter::Language, &'static [&'static str])> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    let (language, kinds): (tree_sitter::Language, &[&str]) = match extension {
+    let found: (tree_sitter::Language, &'static [&'static str]) = match extension {
         "rs" => (
             tree_sitter_rust::LANGUAGE.into(),
             &["function_item", "closure_expression"],
@@ -101,20 +123,7 @@ pub(crate) fn function_spans(path: &Path, content: &str) -> Option<Vec<(usize, u
         ),
         _ => return None,
     };
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&language).ok()?;
-    let tree = crate::index::syntax_tree::parse(&mut parser, content).ok()?;
-    let mut spans = Vec::new();
-    let mut cursor = tree.walk();
-    // Without recursion: a tree can nest deeper than the stack.
-    let mut nodes = vec![tree.root_node()];
-    while let Some(node) = nodes.pop() {
-        if kinds.contains(&node.kind()) {
-            spans.push((node.start_byte(), node.end_byte()));
-        }
-        nodes.extend(node.children(&mut cursor));
-    }
-    Some(spans)
+    Some(found)
 }
 
 /// What the grammar says about a source text.
