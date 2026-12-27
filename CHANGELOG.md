@@ -11,6 +11,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - What a file calls or names outside any function, such as the value of a constant, a `Deno.test(..)` block or the last line of a script, now counts as used by the file (Rust, TypeScript, JavaScript and Python). `dead-code` no longer names such a function, or what it calls, as unused, and a change of it lists the file: `Structurally coupled: <file> uses <function>`. Only a sure target counts
 - `GET /api/status` says what answers `ledgerful ask` (`answers`: off, nothing set up, the local server, one cloud service, or several in order, and whether a cloud key is missing) and whether an embedding server is set up (`embedding_state`). With it the dashboard no longer calls a model that was never set up unreachable. The older fields are unchanged.
 
+### Changed
+
+- `ledgerful index` keeps the last parsed files in memory for the steps that follow, instead of parsing a file again for most of them, so indexing takes less time. The results are the same
+
 ### Fixed
 
 - `ledgerful watch` on Windows keeps the letter case of a path. Before, an edit of `App/Button.tsx` left the old functions of that file in the index and added a second file `app/button.tsx`. `ledgerful index --incremental` removes such second files. Ignore patterns and `watcher_patterns` match in any letter case there
