@@ -7,8 +7,9 @@
 
 use super::{ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, imports, resolved, unresolved};
-use crate::index::call_facts::{DECLARED_IN, INLINE_MODULES, USED_IN};
-use std::collections::HashSet;
+use crate::index::bindings::BindingInfo;
+use crate::index::call_facts::{DECLARED_IN, GLOBS_IN, INLINE_MODULES, USED_IN};
+use std::collections::{HashMap, HashSet};
 
 /// A `use` of a name, or a glob.
 #[derive(Debug, Clone, Copy)]
@@ -234,6 +235,87 @@ impl<'a> Search<'_, 'a> {
     }
 }
 
+/// The globs of the calling file that the call sees, see [`in_sight`]. A file
+/// without such rows has them only at its top.
+pub(super) fn globs_in_sight<'a>(input: &ResolveInput<'a>) -> Vec<Vec<&'a str>> {
+    if input.reach.is_some() && input.caller_bindings.contains_key(GLOBS_IN) {
+        return in_sight(input, "*");
+    }
+    let row = input.caller_bindings.get("*");
+    let globs = row.into_iter().flat_map(|row| row.source_path.lines());
+    vec![globs.collect()]
+}
+
+/// The paths of the `use` of `name`, or of `*`, that the call sees, the nearest
+/// first: those of each function around it, those of its module, and with `use
+/// super::*` there those of the module above.
+pub(super) fn in_sight<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<Vec<&'a str>> {
+    let used = used_in(input.caller_bindings, name);
+    let Some(reach) = input.reach.filter(|_| !used.is_empty()) else {
+        return Vec::new();
+    };
+    let of = |used: &[Used<'a>], module: &str, function: &str| -> Vec<&'a str> {
+        used.iter()
+            .filter(|used| used.module == module && used.function == function)
+            .map(|used| used.path)
+            .collect()
+    };
+    let around = reach.around;
+    let mut module = around.modules.as_str();
+    let functions = around.scope.strip_prefix(module);
+    let functions = functions.unwrap_or(&around.scope).rsplit("::");
+    let mut levels: Vec<Vec<&'a str>> = functions
+        .filter(|function| !function.is_empty())
+        .map(|function| of(&used, module, function))
+        .collect();
+    let globs = used_in(input.caller_bindings, "*");
+    loop {
+        levels.push(of(&used, module, ""));
+        if module.is_empty() || !of(&globs, module, "").contains(&"super::*") {
+            return levels;
+        }
+        module = module.rsplit_once("::").map_or("", |(above, _)| above);
+    }
+}
+
+/// What the `use` of the module `inner` of a file, `""` for the file itself, take
+/// for `name`, or their globs for `*`: the paths as the file would write them. A
+/// path to a module of the file starts with `own`, the module that the file is.
+/// The `use` of a function body is for that function alone.
+pub(super) fn paths_of(
+    bindings: &imports::FileBindings,
+    file_id: i64,
+    own: &str,
+    inner: &str,
+    name: &str,
+) -> Vec<String> {
+    let Some(rows) = bindings.get(&file_id) else {
+        return Vec::new();
+    };
+    let modules: HashSet<&str> = rows
+        .get(INLINE_MODULES)
+        .into_iter()
+        .flat_map(|row| row.source_path.lines())
+        .collect();
+    used_in(rows, name)
+        .into_iter()
+        .filter(|used| used.module == inner && used.function.is_empty())
+        .map(|used| {
+            let first = used.path.split("::").next().unwrap_or("");
+            let mut child = segments(inner);
+            child.push(first);
+            let relative = matches!(first, "self" | "super");
+            let mut parts = segments(own);
+            parts.extend(segments(inner));
+            let here = relative || modules.contains(child.join("::").as_str());
+            match walk(&mut parts, used.path).filter(|()| here) {
+                Some(()) => parts.join("::"),
+                None => used.path.to_string(),
+            }
+        })
+        .collect()
+}
+
 fn segments(module: &str) -> Vec<&str> {
     module.split("::").filter(|part| !part.is_empty()).collect()
 }
@@ -280,9 +362,11 @@ fn declared<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<Declared<'a>> {
 
 /// The `use` of the calling file that bind `name`, or its globs for `*`.
 fn uses<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<Used<'a>> {
-    input
-        .caller_bindings
-        .get(&format!("{USED_IN}{name}"))
+    used_in(input.caller_bindings, name)
+}
+
+fn used_in<'a>(rows: &'a HashMap<String, BindingInfo>, name: &str) -> Vec<Used<'a>> {
+    rows.get(&format!("{USED_IN}{name}"))
         .into_iter()
         .flat_map(|row| row.source_path.lines())
         .filter_map(|line| {
@@ -313,6 +397,17 @@ fn rows<'a>(input: &ResolveInput<'a>, module: &str, name: &str) -> Vec<&'a Resol
                     .is_none_or(|reach| reach.allows(c, input.caller_file_id))
         })
         .collect();
+    // Modules for several builds share a row, which has the name of one.
+    let stands_in = |c: &ResolveCandidate| {
+        let facts = input.reach.map(|reach| reach.facts);
+        !module.is_empty()
+            && !c.qualified_name.contains('.')
+            && facts.is_some_and(|facts| facts.inline_modules(c.symbol_id).any(|own| own == module))
+    };
+    if here.iter().any(|c| stands_in(c)) {
+        here.retain(|c| stands_in(c));
+        return here;
+    }
     let own = format!("{module}::{name}");
     if here.iter().any(|c| c.qualified_name == own) {
         here.retain(|c| c.qualified_name == own);

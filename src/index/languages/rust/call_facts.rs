@@ -2,7 +2,7 @@
 //! it, how many arguments it takes and where a module is loaded from. A fact is
 //! written only when it is certain.
 
-use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
+use crate::index::resolve::{META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
 use crate::index::symbols::Symbol;
 use crate::index::syntax_tree::Surroundings;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -60,7 +60,7 @@ pub(super) fn record(
 
 /// The index keeps one row per name and kind of a file, such as of two `cfg`
 /// twins. A fact stays only when all of them have it; the ways to load a module
-/// add up.
+/// and the modules of a function add up.
 pub(super) fn merge(symbols: &mut [Symbol]) {
     let mut rows: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (i, symbol) in symbols.iter().enumerate() {
@@ -79,6 +79,21 @@ pub(super) fn merge(symbols: &mut [Symbol]) {
                 for i in twins {
                     symbols[*i].metadata.remove(key);
                 }
+            }
+        }
+        let modules: BTreeSet<&str> = twins
+            .iter()
+            .map(|i| {
+                let modules = symbols[*i].metadata.get(META_CALL_MODULE);
+                modules.map_or("", String::as_str)
+            })
+            .collect();
+        if modules.len() > 1 {
+            let modules = modules.into_iter().collect::<Vec<_>>().join("\n");
+            for i in twins {
+                symbols[*i]
+                    .metadata
+                    .insert(META_CALL_MODULE.to_string(), modules.clone());
             }
         }
         let ways: BTreeSet<String> = twins

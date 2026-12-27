@@ -93,6 +93,8 @@ symbol of the same qualified name, name and kind and, for Rust, the same
 visibility and number of parameters. Other languages, and Rust rows that a
 release without these facts wrote, are matched by name and kind alone; so is a
 Rust function with neither fact, such as a `pub` one with an unknown attribute.
+Where the file has another function of the name, it must also stand in the same
+inline modules as before (0806).
 Otherwise the call is `UNRESOLVED` under the bare name until the next `index`;
 `watch` does not resolve it again. The edge of a function handed over by name is
 deleted instead (0797). The call graph reads as `incomplete` after
@@ -199,7 +201,8 @@ The index keeps one row per name and kind of a file. A Rust item in the tests of
 that has the name of an item outside them has the qualified name `tests::render`, with
 the inline modules around it (0783). A plain call, or one with `self::`, goes to such a
 function only from inside its module; every other call goes to the one outside the tests,
-and a path from another file never leads to the one in the tests. Methods, and a
+and a path from another file leads to the one in the tests only when it names that
+module (0806). Methods, and a
 `#[cfg(test)]` twin in the same module, still share one row: that of the item outside
 the tests.
 
@@ -243,8 +246,31 @@ the module that the call is in counts, and one in a function body only inside th
 A call whose module neither declares the name nor has a `use` that can give it is
 `UNRESOLVED`, unless a macro in sight can bring it in: `include!`, or one around a `use`
 or a `mod`, such as `cfg_if!`. All of this applies only in a file where a `use` names one of its inline
-modules, or where two globs stand in one place; other files are read as before. Modules
-that are no tests share one row for a name, so such a path leads to that row.
+modules, where two inline modules have a function of one name (0806), or where two globs
+stand in one place. In a file with a glob inside an inline module or a function, the globs
+and the names that several `use` take from different paths count by their place too. Other
+files are read as before.
+
+**One name in several inline modules (0806).** Rust functions of one name in different
+inline modules of a file each have a row. The one outside any module keeps its bare name;
+without one, that of the first module does. The others get their modules in front:
+`imp::open`, `option::deep::serialize`. Modules with a `#[cfg(..)]`, such as two `mod sys`
+for two systems, hold one function for several builds: they share a row, that of the last.
+Methods and types of one name still share a row.
+
+A path is read from the module that the call is in: `super::open()`,
+`super::small::add()`, `crate::imp::small::add()`, `imp::large::add()` after
+`use crate::imp;`, and also `super::Type::new()` from a test module. It leads to the
+function that stands in exactly that module, whether the module is a file or an inline
+one. When there is none, the other rules here decide.
+
+When a file has several functions of a name and each stands in an inline module, the bare
+name alone never decides. A call that reaches the file, from outside or from its own top
+level, goes to the function that the file passes on: `pub use safe::open;`,
+`pub use safe::*;`. Only a `use` at the top level of the file counts, not one of its tests or
+of a function. A glob in sight of the call that names the module, `use crate::net::aio::*;`,
+decides first, the nearest before the others. Without such a `use`, or when two lead to different functions, the call is
+`AMBIGUOUS`.
 
 ### Which script values are functions (0802)
 

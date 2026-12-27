@@ -1,5 +1,5 @@
 use crate::index::bindings::BindingInfo;
-use crate::index::call_facts::INLINE_MODULES;
+use crate::index::call_facts::{GLOBS_IN, INLINE_MODULES};
 use crate::index::content_cache::load_indexed_source;
 use crate::index::languages;
 use crate::index::nesting::{Holder, Item, Nesting, type_of_method};
@@ -146,7 +146,7 @@ impl CallContext {
                 .get(&file_id)
                 .unwrap_or(&empty_bindings);
             let caller_module = self.module_path_by_file.get(&file_id);
-            let inline = caller_bindings.contains_key(INLINE_MODULES);
+            let inline = needs_module(call_edge, caller_bindings);
             let around = around_call(&callers, call_edge.at, inline, &nesting, || {
                 written.get_or_init(|| written_symbols(path, content))
             });
@@ -423,9 +423,30 @@ impl<'r> CallerIndex<'r, '_> {
     }
 }
 
+/// Whether the target of `call` depends on the inline module that it is in: a
+/// `use` of the file needs it (0800), its globs do not stand at its top, or a Rust
+/// path is read from there (0806).
+pub(crate) fn needs_module(call: &CallEdge, bindings: &HashMap<String, BindingInfo>) -> bool {
+    if bindings.contains_key(INLINE_MODULES) || bindings.contains_key(GLOBS_IN) {
+        return true;
+    }
+    let name = call.callee_name.replace("::", ".");
+    let Some((first, _)) = name.split_once('.') else {
+        return false;
+    };
+    let from_here = matches!(first, "self" | "super")
+        || (first != "crate"
+            && !first.starts_with(char::is_uppercase)
+            && bindings.get(first).is_none_or(|binding| binding.is_local));
+    from_here
+        && bindings
+            .values()
+            .any(|binding| binding.binding_kind == "mod_inline")
+}
+
 /// What is around the byte `at`. Empty when no function of the file has the
-/// name of what is around it before its own and no `use` of the file needs its
-/// module (`inline`, 0800), as nothing needs it then.
+/// name of what is around it before its own and the target does not depend on the
+/// module (`inline`, see [`needs_module`]), as nothing needs it then.
 ///
 /// `written` gives all symbols of the file: two modules `tests` share a row.
 /// `nesting` keeps what is read from them for the other calls of the file.

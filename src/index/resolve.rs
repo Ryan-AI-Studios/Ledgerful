@@ -27,7 +27,7 @@ pub(crate) use module_calls::resolve_module_call;
 mod reach;
 pub use reach::{Around, Reach, RustFacts};
 pub(crate) use reach::{
-    META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
+    META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
 };
 
 /// Callable kinds accepted as call targets (locked kind-filter decision).
@@ -412,6 +412,15 @@ impl ResolveInput<'_> {
         })
     }
 
+    /// Whether the file declares a type with this name.
+    fn file_declares(&self, file_id: i64, type_name: &str) -> bool {
+        let named = self.candidates_by_bare_name.get(type_name);
+        named
+            .into_iter()
+            .flatten()
+            .any(|c| c.file_id == file_id && DECLARED_TYPE_KINDS.contains(&c.symbol_kind.as_str()))
+    }
+
     /// Whether the callee can be a foreign function: a callable of its name is
     /// in another language, and one of the two is C or C++.
     fn may_be_foreign_call(&self) -> bool {
@@ -524,7 +533,7 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
     matches.retain(|c| {
         c.qualified_name.contains('.') && (c.file_id == input.caller_file_id || input.reaches(c))
     });
-    Some(pick_by_name(input.caller_file_id, name, matches))
+    Some(pick_by_name(input, name, matches))
 }
 
 /// A function with the name of what is around it before its own: of an inline
@@ -545,11 +554,26 @@ fn resolve_own_module(input: &ResolveInput<'_>, name: &str, scope: &str) -> Opti
                 .reach
                 .is_some_and(|reach| reach.hides(c, input.caller_file_id))
         })
-        .filter_map(|c| Some((c, c.qualified_name.rsplit_once("::")?.0)))
-        .filter(|(_, owner)| {
-            scope
-                .strip_prefix(owner)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        .filter_map(|c| {
+            let owner = c.qualified_name.rsplit_once("::").map(|(owner, _)| owner);
+            let owner = owner.filter(|owner| {
+                scope
+                    .strip_prefix(owner)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+            });
+            // One of the module that the call is in, whatever its row is called (0806).
+            let beside = || {
+                let reach = input.reach?;
+                let modules = reach.around.modules.as_str();
+                let own = !modules.is_empty()
+                    && !c.qualified_name.contains('.')
+                    && reach
+                        .facts
+                        .inline_modules(c.symbol_id)
+                        .any(|own| own == modules);
+                own.then_some(modules)
+            };
+            Some((c, owner.or_else(beside)?))
         })
         .max_by_key(|(_, owner)| owner.len())
         .map(|(c, _)| resolved(c))
@@ -602,6 +626,14 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
         return result;
     }
 
+    // The path of a Rust call, also into and out of inline modules (0806).
+    if multi_segment
+        && input.family(input.caller_file_id) == Some(Family::Rust)
+        && let Some(result) = imports::resolve_path(input, &normalized)
+    {
+        return result;
+    }
+
     // --- 0092 Part 1: module + binding arm (ahead of QN) ---
     if multi_segment && let Some(result) = resolve_via_module_bindings(input, original, &normalized)
     {
@@ -624,6 +656,7 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
             input.retain_plain_targets(&normalized, &mut qn_matches);
         }
         match qn_matches.len() {
+            1 if !multi_segment => return imports::settled(input, qn_matches[0]),
             1 => return resolved(qn_matches[0]),
             0 if multi_segment => {
                 // External-safe: never bare-fallthrough on dotted names.
@@ -652,25 +685,25 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     let mut matches = input.callable(bare_raw);
     input.retain_plain_targets(bare, &mut matches);
 
-    pick_by_name(input.caller_file_id, original, matches)
+    pick_by_name(input, original, matches)
 }
 
 /// One candidate wins; of several, the only one in the calling file.
 fn pick_by_name(
-    caller_file_id: i64,
+    input: &ResolveInput<'_>,
     original: &str,
     matches: Vec<&ResolveCandidate>,
 ) -> ResolveResult {
     match matches.len() {
         0 => unresolved(original),
-        1 => resolved(matches[0]),
+        1 => imports::settled(input, matches[0]),
         _ => {
             let same_file: Vec<&ResolveCandidate> = matches
                 .into_iter()
-                .filter(|c| c.file_id == caller_file_id)
+                .filter(|c| c.file_id == input.caller_file_id)
                 .collect();
             if same_file.len() == 1 {
-                resolved(same_file[0])
+                imports::settled(input, same_file[0])
             } else {
                 ambiguous(original)
             }
@@ -723,7 +756,7 @@ fn resolve_rust_method(
         .collect();
 
     if !is_std_method(name) {
-        pick_by_name(input.caller_file_id, name, methods)
+        pick_by_name(input, name, methods)
     } else if methods.is_empty() {
         unresolved(name)
     } else {

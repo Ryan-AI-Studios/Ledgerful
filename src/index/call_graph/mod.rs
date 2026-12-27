@@ -8,7 +8,8 @@ mod types;
 
 pub use builder::CallGraphBuilder;
 pub(crate) use builder::{
-    CallerIndex, CallerLookupRow, around_call, keeps_row, lookup_caller_id, resolve_edge,
+    CallerIndex, CallerLookupRow, around_call, keeps_row, lookup_caller_id, needs_module,
+    resolve_edge,
 };
 #[cfg(test)]
 pub(crate) use builder::{before_write_lock, parse_symbol_kind};

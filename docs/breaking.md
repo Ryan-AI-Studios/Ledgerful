@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Rust functions of one name in several inline modules (0806)
+
+`mod small { pub fn add() }` and `mod large { pub fn add() }` in one file now give two entries in the index, `add` and `large::add`; before, only the last one was there. Calls written as a path into or out of an inline module, such as `super::load()` in `mod tests` or `crate::imp::small::add()`, now have their target. So functions have more callers: `blastRadius` and centrality can rise, and `dead-code` can name fewer functions, or a function that had no entry before. `ledgerful index --incremental` reads the Rust files again once and builds the graph again. No migration and no `schemaVersion` change.
+
 ### Every form of a script function is a function (0802)
 
 In TypeScript and JavaScript, generators, function expressions (`const load = function () {}`) and `exports.name = ..` outside any function now have an entry in the index. So a change of one names it, `dead-code` can name it, and calls inside it have it as their caller instead of the function around it. Arrow functions had an entry before but no complexity. They have one now, as these forms do. `hotspots` takes the highest complexity of the functions in a file, so a file that has only such functions no longer counts as 0 and can move up a little. In every language, functions of one name in a file now each have their own complexity. Before, they all had that of one of them, so a file can also move up or down for that reason, and a declaration without a body, such as a method of a Rust trait, has none when several functions have its name. `ledgerful index --incremental` reads the script files again once on an index of an older release. Coming from 0.2.26 it reads the Python and Rust files again as well. Go, Java and C++ files have their new scores after an edit or after `ledgerful index --analyze-graph`. No migration and no `schemaVersion` change.

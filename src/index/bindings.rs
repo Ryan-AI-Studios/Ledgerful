@@ -57,6 +57,11 @@ pub fn sort_bindings(bindings: &mut [FileBinding]) {
 /// resolver does not widen its lookup for such a name (0731).
 const USE_CONFLICT: &str = "use_conflict";
 
+/// Whether `binding` is a Rust `use`, also one of several with different paths.
+pub(crate) fn is_use(binding: &BindingInfo) -> bool {
+    matches!(binding.binding_kind.as_str(), "use" | USE_CONFLICT)
+}
+
 /// Combine a further row for a bound name with the one already chosen: an
 /// enumerable local binding wins, otherwise the first one stays.
 pub(crate) fn merge_binding(existing: &mut BindingInfo, new: BindingInfo) {
@@ -71,7 +76,6 @@ pub(crate) fn merge_binding(existing: &mut BindingInfo, new: BindingInfo) {
         existing.source_path.push_str(&new.source_path);
         return;
     }
-    let is_use = |b: &BindingInfo| b.binding_kind == "use" || b.binding_kind == USE_CONFLICT;
     let path = |b: &BindingInfo| b.source_path.trim_end_matches("::self").to_string();
     let conflict = is_use(existing) && is_use(&new) && path(existing) != path(&new);
     if (new.is_local && new.is_enumerable) && !(existing.is_local && existing.is_enumerable) {

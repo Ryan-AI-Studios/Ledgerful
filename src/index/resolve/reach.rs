@@ -6,6 +6,7 @@
 
 use super::{ImportIndex, ModuleRef, ResolveCandidate};
 use crate::index::call_graph::{CallEdge, CallKind};
+use crate::index::symbols::META_IN_TESTS;
 use std::collections::{HashMap, HashSet};
 
 /// `private`, `super`, `crate` or `in crate::a::b`. Public functions and trait
@@ -18,15 +19,24 @@ pub(crate) const META_CALL_PARAMS: &str = "callParams";
 /// Two empty lines: the usual files, with more than one declaration of the name.
 pub(crate) const META_MOD_FILE: &str = "modFile";
 
+/// The inline modules around a function or method, `a::b` (0806). A row that
+/// functions of several modules share has a line for each, empty for the file
+/// itself. Without it, the function stands in none.
+pub(crate) const META_CALL_MODULE: &str = "callModule";
+
 /// `index_metadata` key and value that say the Rust rows carry these facts.
 pub(crate) const RUST_FACTS_KEY: &str = "rust_call_facts";
-pub(crate) const RUST_FACTS: &str = "4";
+pub(crate) const RUST_FACTS: &str = "5";
 
 #[derive(Debug, Default)]
 struct Declared {
     scope: Option<String>,
     /// Parameters beside `self`, and whether there is a `self`.
     params: Option<(usize, bool)>,
+    /// See [`META_CALL_MODULE`].
+    modules: Option<String>,
+    /// It exists only in test builds.
+    test: bool,
 }
 
 /// The facts of the indexed Rust symbols and the module tree of their files.
@@ -114,6 +124,22 @@ impl<'a> Reach<'a> {
 }
 
 impl RustFacts {
+    /// The inline modules that the function `symbol_id` stands in, one for each
+    /// of those that share its row; empty for the file itself.
+    pub(super) fn inline_modules(&self, symbol_id: i64) -> impl Iterator<Item = &str> {
+        let modules = self
+            .symbols
+            .get(&symbol_id)
+            .and_then(|declared| declared.modules.as_deref());
+        modules.unwrap_or("").split('\n')
+    }
+
+    /// Whether the function stands only in inline modules that are not for tests.
+    pub(super) fn only_in_modules(&self, symbol_id: i64) -> bool {
+        !self.symbols.get(&symbol_id).is_some_and(|own| own.test)
+            && self.inline_modules(symbol_id).all(|own| !own.is_empty())
+    }
+
     /// `symbols` are `(symbol_id, file_id, symbol_name, metadata)` of all
     /// indexed symbols.
     pub fn new<'a>(
@@ -124,9 +150,14 @@ impl RustFacts {
         let mut mods: Vec<(i64, &str, String)> = Vec::new();
         for (symbol_id, file_id, name, metadata) in symbols {
             let Some(metadata) = metadata.filter(|m| {
-                [META_CALL_SCOPE, META_CALL_PARAMS, META_MOD_FILE]
-                    .iter()
-                    .any(|key| m.contains(key))
+                [
+                    META_CALL_SCOPE,
+                    META_CALL_PARAMS,
+                    META_CALL_MODULE,
+                    META_MOD_FILE,
+                ]
+                .iter()
+                .any(|key| m.contains(key))
             }) else {
                 continue;
             };
@@ -139,8 +170,10 @@ impl RustFacts {
             let declared = Declared {
                 scope: metadata.get(META_CALL_SCOPE).cloned(),
                 params: metadata.get(META_CALL_PARAMS).and_then(|p| parse_params(p)),
+                modules: metadata.get(META_CALL_MODULE).cloned(),
+                test: metadata.contains_key(META_IN_TESTS),
             };
-            if declared.scope.is_some() || declared.params.is_some() {
+            if declared.scope.is_some() || declared.params.is_some() || declared.modules.is_some() {
                 facts.symbols.insert(symbol_id, declared);
             }
         }
