@@ -20,6 +20,7 @@ mod ci_prediction;
 mod cli_architecture;
 mod cli_architecture_proposal;
 mod cli_ask;
+mod cli_attribute_functions;
 mod cli_audit;
 mod cli_baseline;
 mod cli_binary;
