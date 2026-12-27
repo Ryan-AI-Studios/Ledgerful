@@ -17,6 +17,9 @@ pub struct SymbolComplexity {
     pub name: String,
     pub cognitive: usize,
     pub cyclomatic: usize,
+    /// The bytes of the function in its file.
+    #[serde(skip)]
+    pub span: (usize, usize),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -391,9 +394,13 @@ impl ComplexityScorer for NativeComplexityScorer {
             {
                 hosted.insert(function.id(), name);
             }
-            if matches!(
-                kind,
-                "function_item"
+            // Without a host it has no symbol, so nothing asks for its score.
+            let unasked = matches!(kind, "function_expression" | "generator_function")
+                && !hosted.contains_key(&node.id());
+            if !unasked
+                && matches!(
+                    kind,
+                    "function_item"
                     | "function_definition"
                     | "method_declaration"
                     | "method_definition"
@@ -409,7 +416,8 @@ impl ComplexityScorer for NativeComplexityScorer {
                     | "lambda_expression"
                     | "constructor_declaration"
                     | "compact_constructor_declaration"
-            ) {
+                )
+            {
                 let name = if kind == "lambda_expression" {
                     "lambda".to_string()
                 } else if matches!(
@@ -455,6 +463,7 @@ impl ComplexityScorer for NativeComplexityScorer {
                     name,
                     cognitive: self.calculate_cognitive(score_root, language),
                     cyclomatic: self.calculate_cyclomatic(score_root, language),
+                    span: (node.start_byte(), node.end_byte()),
                 });
             }
 
@@ -950,7 +959,7 @@ enum Color {
             .expect("score script");
         let mut names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["a", "anonymous", "anonymous", "b", "c", "d", "go"]);
+        assert_eq!(names, ["a", "anonymous", "b", "c", "d", "go"]);
         let a = result.functions.iter().find(|f| f.name == "a").expect("a");
         assert_eq!(a.cyclomatic, 2);
     }

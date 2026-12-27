@@ -282,7 +282,9 @@ fn called_names<'c>(value: Node, content: &'c str) -> Vec<&'c str> {
                 let mut function = node.child_by_field_name("function");
                 // `await make<T>()` is read as a call of `await make`.
                 if let Some(waited) = function.filter(|f| f.kind() == "await_expression") {
-                    function = waited.named_child(0);
+                    function = waited
+                        .named_children(&mut cursor)
+                        .find(|child| !child.is_extra());
                 }
                 names.extend(
                     function
