@@ -5,7 +5,7 @@
 
 use crate::index::call_facts::{BROUGHT_IN, FILE_READ, SCRIPT_MODULE};
 use crate::index::call_graph::{INSERT_FILE_USE, VALUE_EVIDENCE};
-use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE};
+use crate::index::resolve::{META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE};
 use crate::index::rows::find_file_id_by_exact_path;
 use crate::platform::urn::symbol_urn;
 use crate::state::graph_kinds::NodeKind;
@@ -13,9 +13,15 @@ use miette::{IntoDiagnostic, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashSet};
 
-/// The symbol that a file of the batch has in place of an old target.
-const FIND_TARGET: &str = "SELECT id, metadata FROM project_symbols \
-     WHERE file_id = ?1 AND qualified_name = ?2 AND symbol_kind = ?3 AND symbol_name = ?4";
+/// The symbol that a file of the batch has in place of an old target, and
+/// whether the file has another function of its name (a method has a `.`).
+const FIND_TARGET: &str = "SELECT s.id, s.metadata, instr(s.qualified_name, '.') = 0 \
+     AND EXISTS(SELECT 1 FROM project_symbols o \
+                WHERE o.file_id = s.file_id AND o.symbol_name = s.symbol_name \
+                  AND o.symbol_kind = s.symbol_kind AND o.id <> s.id \
+                  AND instr(o.qualified_name, '.') = 0) \
+     FROM project_symbols s \
+     WHERE s.file_id = ?1 AND s.qualified_name = ?2 AND s.symbol_kind = ?3 AND s.symbol_name = ?4";
 
 /// Whether the callee file `?2` is a script module now and the caller file `?1`
 /// is none and is not given the name `?3`: only scripts that share their
@@ -31,9 +37,18 @@ const NO_LONGER_SHARED: &str = "SELECT \
 struct CallFacts {
     scope: Option<String>,
     params: Option<String>,
+    /// The inline modules around it (0806).
+    module: Option<String>,
 }
 
 impl CallFacts {
+    /// Whether `new` is what its name meant before. Functions of one name in
+    /// several inline modules can swap their names when one more is written; the
+    /// only one of its name can just have moved.
+    fn still_named(&self, new: &Self, has_namesake: bool) -> bool {
+        !has_namesake || self.module == new.module
+    }
+
     /// Whether a call that matched `self` still matches `new`. A row that an
     /// older release wrote has no facts and proves no change.
     fn still_match(&self, new: &Self) -> bool {
@@ -66,7 +81,37 @@ fn call_facts(metadata: Option<&str>) -> CallFacts {
     CallFacts {
         scope: fact(META_CALL_SCOPE),
         params: fact(META_CALL_PARAMS),
+        module: fact(META_CALL_MODULE),
     }
+}
+
+/// The id of the symbol that [`FIND_TARGET`] finds, when a function of these
+/// `facts` that was called, or handed over by name (`is_call`), is still it.
+fn still_there(
+    find: &mut rusqlite::Statement<'_>,
+    target: (i64, &str, &str, &str),
+    facts: &CallFacts,
+    is_call: bool,
+) -> Result<Option<i64>> {
+    let (file_id, qualified_name, symbol_kind, symbol_name) = target;
+    let found: Option<(i64, Option<String>, bool)> = find
+        .query_row(
+            rusqlite::params![file_id, qualified_name, symbol_kind, symbol_name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .into_diagnostic()?;
+    Ok(found
+        .filter(|(_, metadata, has_namesake)| {
+            let new = call_facts(metadata.as_deref());
+            let matches = if is_call {
+                facts.still_match(&new)
+            } else {
+                facts.still_in_sight(&new)
+            };
+            matches && facts.still_named(&new, *has_namesake)
+        })
+        .map(|(id, ..)| id))
 }
 
 pub(crate) struct IncomingCall {
@@ -230,27 +275,13 @@ pub(crate) fn relink_uses(conn: &Connection, uses: &[IncomingUse]) -> Result<()>
     let mut find = conn.prepare(FIND_TARGET).into_diagnostic()?;
     let mut insert = conn.prepare(INSERT_FILE_USE).into_diagnostic()?;
     for used in uses {
-        let found: Option<(i64, Option<String>)> = find
-            .query_row(
-                rusqlite::params![
-                    used.callee_file_id,
-                    used.qualified_name,
-                    used.symbol_kind,
-                    used.symbol_name
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .into_diagnostic()?;
-        let still = found.filter(|(_, metadata)| {
-            let new = call_facts(metadata.as_deref());
-            if used.is_call {
-                used.facts.still_match(&new)
-            } else {
-                used.facts.still_in_sight(&new)
-            }
-        });
-        if let Some((symbol_id, _)) = still {
+        let target = (
+            used.callee_file_id,
+            used.qualified_name.as_str(),
+            used.symbol_kind.as_str(),
+            used.symbol_name.as_str(),
+        );
+        if let Some(symbol_id) = still_there(&mut find, target, &used.facts, used.is_call)? {
             insert
                 .execute(rusqlite::params![
                     used.file_id,
@@ -310,30 +341,19 @@ pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(S
                     |row| row.get::<_, bool>(0),
                 )
                 .into_diagnostic()?;
-        let found: Option<(i64, Option<String>)> = find
-            .query_row(
-                rusqlite::params![
-                    call.callee_file_id,
-                    call.qualified_name,
-                    call.symbol_kind,
-                    call.symbol_name
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .into_diagnostic()?;
-        match found.filter(|(_, metadata)| {
-            if lost {
-                return false;
-            }
-            let new = call_facts(metadata.as_deref());
-            if call.value {
-                call.facts.still_in_sight(&new)
-            } else {
-                call.facts.still_match(&new)
-            }
-        }) {
-            Some((symbol_id, _)) => {
+        let target = (
+            call.callee_file_id,
+            call.qualified_name.as_str(),
+            call.symbol_kind.as_str(),
+            call.symbol_name.as_str(),
+        );
+        let still = if lost {
+            None
+        } else {
+            still_there(&mut find, target, &call.facts, !call.value)?
+        };
+        match still {
+            Some(symbol_id) => {
                 link.execute(rusqlite::params![
                     call.edge_id,
                     symbol_id,
@@ -378,6 +398,7 @@ mod tests {
         let scoped = |scope: &str| CallFacts {
             scope: Some(scope.to_string()),
             params: Some("1".to_string()),
+            module: None,
         };
         assert!(private.still_match(&open));
         for (old, new) in [
