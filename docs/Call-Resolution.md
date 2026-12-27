@@ -402,7 +402,9 @@ and `except ImportError: from slow import f`. The first place that has the funct
 in the order of their names, is taken; of more than 16 others the rest is not read.
 
 `const a = require('./a')` and a new name (`const b = require('./m').a`) reach
-only a function of that file: never one elsewhere that shares the name. A name
+only a function of that file: never one elsewhere that shares the name. Only
+`const a = require('..')` of the `index` file at the top of the repository is looked
+up by name when that file has no function `a`. A name
 assigned from anything else, such as `f = make()` or `const f = window.f`, is
 given nothing.
 

@@ -503,7 +503,7 @@ fn unwrapped(mut value: Node<'_>) -> Node<'_> {
             | "non_null_expression"
             | "await_expression"
     ) {
-        let Some(inner) = value.named_child(0) else {
+        let Some(inner) = parts(value).first().copied() else {
             break;
         };
         value = inner;
@@ -524,7 +524,9 @@ fn loaded<'c>(mut value: Node, content: &'c str) -> Option<&'c str> {
             return None;
         }
         let function = text(value.child_by_field_name("function")?, content);
-        let argument = value.child_by_field_name("arguments")?.named_child(0)?;
+        // After a comment such as `/* webpackChunkName: "a" */`.
+        let arguments = parts(value.child_by_field_name("arguments")?);
+        let argument = *arguments.first()?;
         match function {
             "require" | "import" => return string_of(argument, content),
             "__importDefault" | "__importStar" | "__toESM" => value = argument,
@@ -539,11 +541,11 @@ fn loaded_by_path<'c>(value: Node, content: &'c str) -> Option<&'c str> {
     if value.kind() != "call_expression" {
         return None;
     }
-    let arguments = value.child_by_field_name("arguments")?;
-    if arguments.named_child_count() != 1 {
+    let arguments = parts(value.child_by_field_name("arguments")?);
+    let [argument] = arguments.as_slice() else {
         return None;
-    }
-    let path = string_of(arguments.named_child(0)?, content)?;
+    };
+    let path = string_of(*argument, content)?;
     [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
         .iter()
         .any(|extension| path.ends_with(extension))
@@ -589,6 +591,15 @@ mod tests {
                 "e=./x#other",
                 "x=./x"
             ]
+        );
+        assert_eq!(
+            facts(
+                "a.js",
+                "const { a } = await import(/* webpackChunkName: \"x\" */ './x');\n\
+                 const b = (\n  // why\n  require(/* y */ './y').b\n);\n\
+                 const { c } = load(/* z */ 'src/z.js');\n"
+            ),
+            ["#module", "#read", "a=./x#a", "b=./y#b", "c=src/z.js#c"]
         );
         assert_eq!(
             facts(
