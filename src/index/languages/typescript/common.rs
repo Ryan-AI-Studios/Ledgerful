@@ -63,9 +63,9 @@ pub(crate) fn exported_name<'c>(target: Node, content: &'c str) -> Option<&'c st
     property.utf8_text(content.as_bytes()).ok()
 }
 
-/// The function expression or generator function expression that `host` gives a
-/// name, and that name (0802): a variable, a class field, `export default` or
-/// `exports.name`. An arrow function is not told here.
+/// The arrow function, function expression or generator function expression that
+/// `host` gives a name, and that name (0802): a variable, a class field, `export
+/// default` or `exports.name`.
 pub(crate) fn hosted_function<'t, 'c>(
     host: Node<'t>,
     content: &'c str,
@@ -85,8 +85,7 @@ pub(crate) fn hosted_function<'t, 'c>(
         }
         _ => return None,
     };
-    let function = function_value(host.child_by_field_name(field)?)?;
-    (function.kind() != "arrow_function").then_some((function, name))
+    function_value(host.child_by_field_name(field)?).map(|function| (function, name))
 }
 
 /// Extract the method name from a member_expression (e.g. obj.method -> "method").

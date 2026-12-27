@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Every form of a script function is a function (0802)
+
+In TypeScript and JavaScript, generators, function expressions (`const load = function () {}`) and `exports.name = ..` outside any function now have an entry in the index. So a change of one names it, `dead-code` can name it, and calls inside it have it as their caller instead of the function around it. Arrow functions had an entry before but no complexity. They have one now, as these forms do, so more functions, React components among them, can appear in `hotspots` and in complexity findings. `ledgerful index --incremental` reads the script files again once on an index of an older release. No migration and no `schemaVersion` change.
+
 ### A plain call needs the name in its file (0799)
 
 In Python, TypeScript and JavaScript, `name()` and `new name()` are now stored without a target (`UNRESOLVED`) when the calling file neither defines the function nor imports it (`require` and `const { a } = m` of an imported `m` count, `f = make()` does not), and they never go to a method. A missing module or a package from outside gives no target either. For example, `clearTimeout(t)` is no longer linked to a `clearTimeout` of an unrelated package. Rust changes only for a file whose glob imports all lead to other crates. There are fewer callers, so `blastRadius`, centrality and test mapping list less and risk levels can fall; `dead-code` can name more functions. A name that a test setup or a build tool adds to every file is not seen. `ledgerful index --incremental` reads the JavaScript, TypeScript and Python files again once and builds the graph again. No migration and no `schemaVersion` change.

@@ -378,7 +378,8 @@ impl ComplexityScorer for NativeComplexityScorer {
         let mut functions = Vec::new();
         let mut cursor = root.walk();
         let mut stack = vec![root];
-        // By node id, the name that its host gives a function expression (0802).
+        // By node id, the name that its host gives an arrow function or a function
+        // expression (0802).
         // A host is read before what it holds.
         let mut hosted = std::collections::HashMap::new();
 
@@ -423,7 +424,10 @@ impl ComplexityScorer for NativeComplexityScorer {
                         source,
                     )
                     .unwrap_or_else(|| "anonymous".to_string())
-                } else if matches!(kind, "function_expression" | "generator_function") {
+                } else if matches!(
+                    kind,
+                    "arrow_function" | "function_expression" | "generator_function"
+                ) {
                     // The name of the host, as the symbol has; never its own,
                     // which could be that of another symbol.
                     hosted
@@ -930,19 +934,23 @@ enum Color {
         }
     }
 
-    /// 0802: a function expression is scored under the name of its host.
+    /// 0802: an arrow function or a function expression is scored under the name
+    /// of its host.
     #[test]
     fn a_function_expression_is_scored_by_the_name_of_its_host() {
         let source = "const a = function (n) { if (n) { return 1; } return 0; };\n\
                       exports.go = function other() {};\n\
                       const b = function* () {};\n\
+                      const c = (n) => (n ? 1 : 2);\n\
+                      exports.d = async () => {};\n\
+                      list.map((x) => x);\n\
                       list.map(function each() {});\n";
         let result = NativeComplexityScorer::new()
             .score_file(Utf8Path::new("a.js"), source, Language::TypeScript)
             .expect("score script");
         let mut names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["a", "anonymous", "b", "go"]);
+        assert_eq!(names, ["a", "anonymous", "anonymous", "b", "c", "d", "go"]);
         let a = result.functions.iter().find(|f| f.name == "a").expect("a");
         assert_eq!(a.cyclomatic, 2);
     }
