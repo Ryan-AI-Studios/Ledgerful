@@ -37,13 +37,19 @@ impl CallFacts {
     /// Whether a call that matched `self` still matches `new`. A row that an
     /// older release wrote has no facts and proves no change.
     fn still_match(&self, new: &Self) -> bool {
-        self == new || (self.scope.is_none() && self.params.is_none())
+        (self.scope.is_none() && self.params.is_none())
+            || (self.params == new.params && self.still_in_sight(new))
     }
 
     /// The same for a function handed over by name, which has no arguments: a
-    /// target that is now public or keeps its visibility is still meant.
+    /// target that keeps its visibility or gets more of it is still meant.
     fn still_in_sight(&self, new: &Self) -> bool {
-        new.scope.is_none() || self.scope == new.scope
+        // Nothing sees less than `private`, and only `pub` sees more than
+        // `crate`.
+        new.scope.is_none()
+            || self.scope == new.scope
+            || self.scope.as_deref() == Some("private")
+            || (self.scope.is_some() && new.scope.as_deref() == Some("crate"))
     }
 }
 
@@ -368,7 +374,23 @@ mod tests {
         assert!(open.still_match(&call_facts(Some(r#"{"callParams":"1"}"#))));
         assert!(!open.still_match(&private));
         assert!(!open.still_match(&two));
-        assert!(!private.still_match(&open));
+        // 0801: what was seen is still seen with more visibility.
+        let scoped = |scope: &str| CallFacts {
+            scope: Some(scope.to_string()),
+            params: Some("1".to_string()),
+        };
+        assert!(private.still_match(&open));
+        for (old, new) in [
+            ("private", "super"),
+            ("private", "crate"),
+            ("super", "crate"),
+        ] {
+            assert!(scoped(old).still_match(&scoped(new)), "{old} -> {new}");
+            assert!(!scoped(new).still_match(&scoped(old)), "{new} -> {old}");
+        }
+        assert!(scoped("in crate::a").still_in_sight(&scoped("crate")));
+        assert!(!scoped("super").still_match(&scoped("in crate::a")));
+        assert!(!private.still_match(&call_facts(Some(r#"{"callParams":"2"}"#))));
         assert!(call_facts(None).still_match(&private));
     }
 }

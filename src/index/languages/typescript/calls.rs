@@ -220,14 +220,20 @@ fn collect_ts_call_edges<'t>(
             let name = ctor.utf8_text(content.as_bytes()).unwrap_or("").to_string();
             if !name.is_empty() {
                 let evidence = format!("new_expr:new {name}()");
+                // `new Name()` of a local class is none of the module (0801).
+                let (call_kind, resolution_status) = if declared_local(above, &name, scopes) {
+                    (CallKind::Dynamic, ResolutionStatus::Unresolved)
+                } else {
+                    (CallKind::MethodCall, ResolutionStatus::Resolved)
+                };
                 edges.push(CallEdge {
                     caller_name,
                     caller_file: path.to_path_buf(),
                     callee_name: name,
                     callee_file: None,
-                    call_kind: CallKind::MethodCall,
-                    resolution_status: ResolutionStatus::Resolved,
-                    confidence: CallKind::MethodCall.default_confidence(),
+                    resolution_status,
+                    confidence: call_kind.default_confidence(),
+                    call_kind,
                     evidence,
                     self_type: None,
                     args: None,
@@ -377,6 +383,9 @@ struct Bound {
     value: bool,
     /// A function of the name that the index has as a symbol.
     symbol: bool,
+    /// A `class`, `enum` or `namespace` of the name, also the own name of a
+    /// class expression.
+    declared: bool,
 }
 
 /// What each scope of a file binds, read when first asked: reading a long block
@@ -410,6 +419,7 @@ impl<'c> Scopes<'c> {
 fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str, Bound> {
     let mut values = Vec::new();
     let mut symbols = Vec::new();
+    let mut declared = Vec::new();
     let field = |name| node.child_by_field_name(name);
     match node.kind() {
         "statement_block" => {
@@ -417,6 +427,7 @@ fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str,
             for statement in node.named_children(&mut cursor) {
                 declaration_names(statement, content, &mut values);
                 symbol_names(statement, content, &mut symbols);
+                declared.extend(type_name(statement, content));
             }
         }
         "switch_body" => {
@@ -425,6 +436,7 @@ fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str,
                 let mut cursor = case.walk();
                 for statement in case.named_children(&mut cursor) {
                     declaration_names(statement, content, &mut values);
+                    declared.extend(type_name(statement, content));
                 }
             }
         }
@@ -446,12 +458,20 @@ fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str,
                 pattern_names(parameter, content, &mut values);
             }
         }
+        // The name of a class expression holds only inside it.
+        "class" => {
+            declared.extend(field("name").and_then(|n| n.utf8_text(content.as_bytes()).ok()));
+        }
         "function_declaration"
         | "function_expression"
         | "generator_function"
         | "generator_function_declaration"
         | "arrow_function"
         | "method_definition" => {
+            // So does that of a function expression.
+            if matches!(node.kind(), "function_expression" | "generator_function") {
+                values.extend(field("name").and_then(|n| n.utf8_text(content.as_bytes()).ok()));
+            }
             if let Some(parameter) = field("parameter") {
                 pattern_names(parameter, content, &mut values);
             }
@@ -488,7 +508,40 @@ fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str,
     for name in symbols {
         read.entry(name).or_default().symbol = true;
     }
+    for name in declared {
+        let bound = read.entry(name).or_default();
+        bound.value = true;
+        bound.declared = true;
+    }
     read
+}
+
+/// Whether `name` is a local `class`, `enum` or `namespace` there.
+fn declared_local(above: &[tree_sitter::Node], name: &str, scopes: &mut Scopes) -> bool {
+    above.iter().any(|&node| {
+        matches!(node.kind(), "statement_block" | "switch_body" | "class")
+            && scopes.bound(node, name).declared
+    })
+}
+
+/// The name of the `class`, `enum` or `namespace` that `statement` declares.
+fn type_name<'c>(mut statement: tree_sitter::Node, content: &'c str) -> Option<&'c str> {
+    // A `namespace` is an expression to the grammar.
+    if statement.kind() == "expression_statement" {
+        statement = statement.named_child(0)?;
+    }
+    if !matches!(
+        statement.kind(),
+        "class_declaration" | "abstract_class_declaration" | "enum_declaration" | "internal_module"
+    ) {
+        return None;
+    }
+    let name = statement.child_by_field_name("name")?;
+    // `namespace a.b` and `module "a"` bind no name of their own here.
+    if matches!(name.kind(), "nested_identifier" | "string") {
+        return None;
+    }
+    name.utf8_text(content.as_bytes()).ok()
 }
 
 /// Whether an enclosing function has a parameter or a local of this name. A
@@ -510,7 +563,7 @@ fn bound_by_value(
                 }
                 local |= found.value;
             }
-            "switch_body" | "for_statement" | "for_in_statement" | "catch_clause" => {
+            "switch_body" | "for_statement" | "for_in_statement" | "catch_clause" | "class" => {
                 local |= scopes.bound(node, name).value;
             }
             "function_declaration"
@@ -590,6 +643,16 @@ fn declaration_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut 
 fn var_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
     match node.kind() {
         "variable_declaration" => return declaration_names(node, content, names),
+        // `for (var x of ..)` and `for (var x in ..)`.
+        "for_in_statement" => {
+            if node
+                .child_by_field_name("kind")
+                .is_some_and(|kind| kind.utf8_text(content.as_bytes()) == Ok("var"))
+                && let Some(left) = node.child_by_field_name("left")
+            {
+                pattern_names(left, content, names);
+            }
+        }
         "function_declaration"
         | "function_expression"
         | "generator_function"
@@ -824,7 +887,29 @@ mod tests {
                 "function run() { function load() {} { const load = 1; load(); g(load); } }",
                 LOCAL,
             ),
-            ("function run() { class load {} load(); g(load); }", FREE),
+            // 0801: a local class, enum or namespace is no function.
+            ("function run() { class load {} load(); g(load); }", LOCAL),
+            ("function run() { enum load { A } load(); g(load); }", LOCAL),
+            (
+                "function run() { namespace load { export const a = 1; } load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "function run() { { class load {} } load(); g(load); }",
+                FREE,
+            ),
+            // The own name of an expression holds inside it.
+            ("const f = function load() { load(); g(load); };", LOCAL),
+            ("const f = function* load() { load(); g(load); };", LOCAL),
+            ("const C = class load { m() { load(); g(load); } };", LOCAL),
+            (
+                "function run() { const f = function load() {}; load(); g(load); }",
+                FREE,
+            ),
+            (
+                "function run() { const C = class load {}; load(); g(load); }",
+                FREE,
+            ),
             (
                 "function run() { for (const load of all()) { load(); g(load); } }",
                 LOCAL,
@@ -835,6 +920,14 @@ mod tests {
             ),
             (
                 "function run() { for (var load of all()) {} load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "function run() { if (x) { for (var [load] in all()) {} } load(); g(load); }",
+                LOCAL,
+            ),
+            (
+                "function run() { for (const load of all()) {} load(); g(load); }",
                 FREE,
             ),
             (
@@ -865,6 +958,31 @@ mod tests {
         ] {
             assert_eq!(load_rows(content), expected, "{content}");
         }
+    }
+
+    #[test]
+    fn a_local_class_is_not_constructed_from_the_module() {
+        let kinds = |content: &str| {
+            extract_calls(Path::new("test.ts"), content, &[])
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.callee_name == "Load")
+                .map(|e| e.call_kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds("function run() { class Load {} new Load(); }"),
+            [CallKind::Dynamic]
+        );
+        // A variable can hold the class of a module.
+        assert_eq!(
+            kinds("function run() { const Load = require('./load'); new Load(); }"),
+            [CallKind::MethodCall]
+        );
+        assert_eq!(
+            kinds("function run() { new Load(); }"),
+            [CallKind::MethodCall]
+        );
     }
 
     #[test]

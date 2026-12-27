@@ -1,0 +1,240 @@
+//! Whether a call can see the functions of its name that the calling file has
+//! (0801). A function inside another one is seen from that one and from all that
+//! is inside it. A Python function of the file is also not what a name means
+//! where a function around the call imports it.
+//!
+//! What is not certain stays in sight, as the lookup by name had it.
+
+use super::builder::CallerLookupRow;
+use crate::index::languages;
+use std::cell::OnceCell;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use tree_sitter::{Node, Parser};
+
+/// Bytes of a function, the end exclusive.
+type Span = (usize, usize);
+
+/// The function around each function of a name, `None` for none.
+type Holders<'w> = HashMap<&'w str, Vec<Option<Span>>>;
+
+/// Whether the byte `at` is in `span`.
+fn holds(span: Span, at: usize) -> bool {
+    span.0 <= at && at < span.1
+}
+
+/// What the text of a file says about where its names can be seen.
+struct Places<'c> {
+    /// Every function, also one that is no symbol, by start, an outer one first.
+    functions: Vec<Span>,
+    /// The index of the one around each.
+    around: Vec<Option<usize>>,
+    /// The Python functions that import a name, by name.
+    imports: HashMap<&'c str, Vec<Span>>,
+    /// The names that a function gives to all: `global name`, `window.name = ..`.
+    shared: HashSet<(Span, &'c str)>,
+}
+
+impl Places<'_> {
+    /// The innermost function around `span` that is not `span` itself.
+    fn holder(&self, span: Span) -> Option<Span> {
+        let mut open = self
+            .functions
+            .partition_point(|function| function.0 <= span.0)
+            .checked_sub(1);
+        while let Some(i) = open {
+            let function = self.functions[i];
+            if function.1 >= span.1 && function != span {
+                return Some(function);
+            }
+            open = self.around[i];
+        }
+        None
+    }
+
+    /// The innermost function around `at` that imports `name`.
+    fn import_around(&self, name: &str, at: usize) -> Option<Span> {
+        self.imports
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|function| holds(*function, at))
+            .max_by_key(|function| function.0)
+    }
+}
+
+/// What can be seen in one file, read when first asked.
+pub(crate) struct Sight<'c, 'r, 'w> {
+    path: &'c Path,
+    content: &'c str,
+    /// The rows of the functions that are no methods, by name.
+    own: HashMap<&'r str, Vec<Span>>,
+    places: OnceCell<Option<Places<'c>>>,
+    holders: OnceCell<Holders<'w>>,
+}
+
+/// A function that a plain call can reach, so no method.
+fn is_plain_function(row: &CallerLookupRow) -> bool {
+    row.symbol_kind == "Function" && !row.qualified_name.contains('.')
+}
+
+/// The span of a row. Without one, a span that no function is around.
+fn span_of(row: &CallerLookupRow) -> Span {
+    row.span
+        .and_then(|(start, end)| usize::try_from(start).ok().zip(usize::try_from(end).ok()))
+        .unwrap_or((0, usize::MAX))
+}
+
+impl<'c, 'r, 'w> Sight<'c, 'r, 'w> {
+    /// `rows` are the symbols of the file.
+    pub(crate) fn new(path: &'c Path, content: &'c str, rows: &'r [CallerLookupRow]) -> Self {
+        let mut own: HashMap<&'r str, Vec<Span>> = HashMap::new();
+        for row in rows.iter().filter(|row| is_plain_function(row)) {
+            own.entry(row.symbol_name.as_str())
+                .or_default()
+                .push(span_of(row));
+        }
+        Self {
+            path,
+            content,
+            own,
+            places: OnceCell::new(),
+            holders: OnceCell::new(),
+        }
+    }
+
+    /// Whether the file has functions `name` and none of them can be seen from
+    /// the byte `at`. `written` gives all symbols of the file: functions of one
+    /// name can share a row.
+    pub(crate) fn hides(
+        &self,
+        name: &str,
+        at: Option<usize>,
+        written: impl FnOnce() -> &'w [CallerLookupRow],
+    ) -> bool {
+        let (Some(rows), Some(at)) = (self.own.get(name), at) else {
+            return false;
+        };
+        let Some(places) = self
+            .places
+            .get_or_init(|| places(self.path, self.content))
+            .as_ref()
+        else {
+            return false;
+        };
+        let import = places.import_around(name, at);
+        // A row is one of the functions: outside all others, it is in sight.
+        if import.is_none() && rows.iter().any(|row| places.holder(*row).is_none()) {
+            return false;
+        }
+        let holders = self
+            .holders
+            .get_or_init(|| holders_of(written(), places))
+            .get(name);
+        let Some(holders) = holders else {
+            return false;
+        };
+        !holders.iter().any(|holder| match (*holder, import) {
+            // The function that imports, or one inside it, has its own.
+            (Some(function), Some(import)) => {
+                import.0 <= function.0 && function.1 <= import.1 && holds(function, at)
+            }
+            (Some(function), None) => holds(function, at),
+            (None, import) => import.is_none(),
+        })
+    }
+}
+
+fn holders_of<'w>(written: &'w [CallerLookupRow], places: &Places<'_>) -> Holders<'w> {
+    let mut holders = Holders::new();
+    for row in written.iter().filter(|row| is_plain_function(row)) {
+        let name = row.symbol_name.as_str();
+        let holder = places
+            .holder(span_of(row))
+            .filter(|function| !places.shared.contains(&(*function, name)));
+        holders.entry(name).or_default().push(holder);
+    }
+    holders
+}
+
+fn text<'c>(node: Node, content: &'c str) -> &'c str {
+    node.utf8_text(content.as_bytes()).unwrap_or_default()
+}
+
+/// `None` when the file cannot be parsed.
+fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
+    let (language, kinds) = languages::function_grammar(path)?;
+    let mut parser = Parser::new();
+    parser.set_language(&language).ok()?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content).ok()?;
+
+    let mut functions = Vec::new();
+    let mut imports: HashMap<&'c str, Vec<Span>> = HashMap::new();
+    let mut shared: HashSet<(Span, &'c str)> = HashSet::new();
+    let mut cursor = tree.walk();
+    // Without recursion: a tree can nest deeper than the stack. With each node,
+    // the function around it.
+    let mut nodes = vec![(tree.root_node(), None::<Span>)];
+    while let Some((node, holder)) = nodes.pop() {
+        let mut inside = holder;
+        if kinds.contains(&node.kind()) {
+            let span = (node.start_byte(), node.end_byte());
+            functions.push(span);
+            inside = Some(span);
+        } else if let Some(function) = holder {
+            match node.kind() {
+                "import_from_statement" => {
+                    let mut names = node.walk();
+                    for name in node.children_by_field_name("name", &mut names) {
+                        let bound = name.child_by_field_name("alias").unwrap_or(name);
+                        imports
+                            .entry(text(bound, content))
+                            .or_default()
+                            .push(function);
+                    }
+                }
+                "global_statement" => {
+                    let mut names = node.walk();
+                    for name in node.named_children(&mut names) {
+                        shared.insert((function, text(name, content)));
+                    }
+                }
+                "assignment_expression" => {
+                    if let Some(left) = node.child_by_field_name("left")
+                        && left.kind() == "member_expression"
+                        && let Some(object) = left.child_by_field_name("object")
+                        && matches!(text(object, content), "window" | "globalThis")
+                        && let Some(property) = left.child_by_field_name("property")
+                    {
+                        shared.insert((function, text(property, content)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        nodes.extend(node.children(&mut cursor).map(|child| (child, inside)));
+    }
+
+    // `global name` before an import makes it the module's.
+    for (name, holders) in &mut imports {
+        holders.retain(|function| !shared.contains(&(*function, *name)));
+    }
+    functions.sort_unstable_by_key(|function: &Span| (function.0, Reverse(function.1)));
+    let mut around: Vec<Option<usize>> = Vec::with_capacity(functions.len());
+    for (i, function) in functions.iter().enumerate() {
+        let mut parent = i.checked_sub(1);
+        while let Some(open) = parent
+            && functions[open].1 < function.1
+        {
+            parent = around[open];
+        }
+        around.push(parent);
+    }
+    Some(Places {
+        functions,
+        around,
+        imports,
+        shared,
+    })
+}
