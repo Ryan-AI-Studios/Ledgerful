@@ -215,6 +215,20 @@ the file imports the name. Such a helper is never the target of a method call, o
 from another file or of a name after `self::`. Anonymous functions, such as the closures
 of `describe` and `it`, do not count as a function around.
 
+**A helper of another inline module (0800).** A Rust test module can take a helper from
+a second inline module of its file, such as `use super::test_util::*;`. A plain call, or a
+function handed over by name, then goes to that function: also after `use` of the name,
+under an alias, or with `crate::..::test_util::help` or `self::sub::help`. `super::*` keeps
+leading to the module above and to what that one takes. A name that is taken goes before a
+glob, and a function without `pub` is seen only in its own module and the modules inside
+it. When two globs in sight have the name, the call is `AMBIGUOUS`. Only the `use` of
+the module that the call is in counts, and one in a function body only inside that function.
+A call whose module neither declares the name nor has a `use` that can give it is
+`UNRESOLVED`, unless a macro in sight can bring it in: `include!`, or one around a `use`
+or a `mod`, such as `cfg_if!`. All of this applies only in a file where a `use` names one of its inline
+modules, or where two globs stand in one place; other files are read as before. Modules
+that are no tests share one row for a name, so such a path leads to that row.
+
 In `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` files `<Row />` is a call of `Row` and `<ui.Box>` one of
 `ui.Box`; a name with a small first letter is an HTML element. A
 tag is linked only to a function that the same file declares or imports: from a

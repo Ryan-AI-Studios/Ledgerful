@@ -1,6 +1,7 @@
 #[cfg(test)]
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
+use crate::index::call_facts::INLINE_MODULES;
 use crate::index::call_graph::{
     CallEdge, CallerIndex, CallerLookupRow, FileUseCollector, INSERT_FILE_USE, around_call,
     keeps_row, lookup_caller_id, resolve_edge,
@@ -493,7 +494,8 @@ impl IncrementalSyncEngine {
                     .get(&file_id)
                     .unwrap_or(&empty_bindings);
                 let caller_module = symbol_maps.module_path_by_file.get(&file_id);
-                let around = around_call(&callers, call.at, &nesting, all_written);
+                let inline = caller_bindings.contains_key(INLINE_MODULES);
+                let around = around_call(&callers, call.at, inline, &nesting, all_written);
                 let input = ResolveInput {
                     callee_name: &call.callee_name,
                     caller_file_id: file_id,

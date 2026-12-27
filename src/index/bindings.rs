@@ -4,6 +4,7 @@
 //! local?" Keys are **bound names** (aliases / last segments), not raw import
 //! paths. Wildcards are stored as non-enumerable and never prove locality.
 
+use crate::index::call_facts::RUST_PLACE;
 use serde::{Deserialize, Serialize};
 
 /// One binding that enters a file's scope (pre-persist; no file_id yet).
@@ -60,10 +61,10 @@ const USE_CONFLICT: &str = "use_conflict";
 /// enumerable local binding wins, otherwise the first one stays.
 pub(crate) fn merge_binding(existing: &mut BindingInfo, new: BindingInfo) {
     // All globs of Rust and Python are kept, one path to a line: any of them
-    // can bring in a name (0799).
+    // can bring in a name (0799). So are the lines of a `rust_place` row.
     if matches!(
         existing.binding_kind.as_str(),
-        "use_wildcard" | "from_import_wildcard"
+        "use_wildcard" | "from_import_wildcard" | RUST_PLACE
     ) && existing.binding_kind == new.binding_kind
     {
         existing.source_path.push('\n');

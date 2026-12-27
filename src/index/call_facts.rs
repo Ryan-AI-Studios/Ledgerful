@@ -7,7 +7,8 @@
 //! Any other assignment gives the file no name of another file.
 //!
 //! The other rows have a name that starts with `#`, which no call does, so
-//! they never read as imports.
+//! they never read as imports. Those of a Rust file say where its `use` and
+//! its functions stand, see `languages::rust::use_places`.
 
 use crate::index::bindings::{FileBinding, sort_bindings};
 use crate::index::languages::typescript::select_ts_language;
@@ -27,6 +28,15 @@ pub(crate) const OPEN_NAMES: &str = "#open";
 /// Before a name that a script declares without a body, as `declare const a`:
 /// another script gives it.
 pub(crate) const BROUGHT_IN: &str = "#name:";
+/// The kind of the rows of a Rust file, several lines to a name (0800).
+pub(crate) const RUST_PLACE: &str = "rust_place";
+/// The inline modules of a Rust file, `a::tests`.
+pub(crate) const INLINE_MODULES: &str = "#mods";
+/// Before the name of a function: the module, and the function around it.
+pub(crate) const DECLARED_IN: &str = "#fn:";
+/// Before the name a `use` binds, or `*`: the module, the function around it,
+/// `pub` or nothing, and the path.
+pub(crate) const USED_IN: &str = "#use:";
 /// Before a Python name that the file takes from several places, as with
 /// `try: from fast import f` and `except ImportError: from slow import f`. The
 /// row holds all of them, one to a line.
@@ -63,8 +73,8 @@ struct Read<'c> {
     open: bool,
 }
 
-/// Add the rows of `content` to `bindings`, which holds its imports. Other
-/// languages get none.
+/// Add the rows of `content` to `bindings`, which holds its imports. Rust,
+/// Python and scripts get some.
 pub(crate) fn add_call_facts(
     path: &Path,
     content: &str,
@@ -80,6 +90,7 @@ pub(crate) fn add_call_facts(
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
             select_ts_language(Some(path))
         }
+        "rs" => return crate::index::languages::rust::use_places::add(content, bindings),
         _ => return Ok(()),
     };
     let mut parser = Parser::new();
