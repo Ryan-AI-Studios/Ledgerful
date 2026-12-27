@@ -3,7 +3,7 @@
 This page records the regression ceilings enforced by `ledgerful bench --check`. They are
 **predefined** ceilings tied to each measured host class (`local-windows-2026-11` and
 `ci-windows-latest`) and one declared fixture band. Most derive from recorded baselines; the
-hosted `review-warm` latency ceilings have an explicit policy below. These ceilings are not
+hosted `review-warm` and `hotspots-warm` latency ceilings have an explicit policy below. These ceilings are not
 product targets, a wall-clock promise for every repository, or a population claim.
 
 The checker is documented in `docs/agent-output-contract.md` (`kind: "perfBudgetCheck"`).
@@ -220,12 +220,6 @@ commits at the same root, so its input no longer moves with the commits under te
 | `impact-warm` | 20 | 1 055 | 1 082 | 1 320 | 1 360 | 42 549 248 | 67 108 864 | 10 000 | `met` |
 | `review-warm` | 20 | 5 003 | 5 115 | 6 260 | 6 400 | 46 399 488 | 83 886 080 | 10 000 | `met` |
 
-The hosted `hotspots-warm` ceilings follow the same rule since 2026-12-27, over 33 jobs of that
-day. The hosted machines differ: the workload takes near 450, 590 or 770 ms with the machine, also
-on one commit (773 ms and 572 ms in the two attempts of run 52156370957), and the 760 ms ceiling from
-the baseline failed on the slow ones. The maxima, p50 786 ms (run 52131473103) and p95 895 ms (run
-52142969920), give 990/1,120 ms.
-
 The hosted `review-warm` ceilings apply only to `ci-windows-latest` on `windows` /
 `x86_64-pc-windows-msvc`. They are each percentile's observed maximum × 1.25 (integer division, then
 rounded up to 10 ms) over attempts 1 and 2 of run 47768936503, both on build `e1b998c3586a` and the
@@ -245,6 +239,12 @@ removed that drift. The table's `met` status describes the baseline's p95 agains
 interactive target, not later runs; a measured p95 above it still reports `not-met`. If the new
 ceilings trip repeatedly, repeat the same build and pin on fresh runners across days before
 widening them. Historical verdicts are not rewritten.
+
+The hosted `hotspots-warm` ceilings follow the same rule since 2026-12-27, over 33 jobs of that
+day. The hosted machines differ: the workload takes near 450, 590 or 770 ms with the machine, also
+on one commit (773 ms and 572 ms in the two attempts of run 52156370957), and the 760 ms ceiling from
+the baseline failed on the slow ones. The maxima, p50 786 ms (run 52131473103) and p95 895 ms (run
+52142969920), give 990/1,120 ms.
 
 `status-warm` and `search-warm` carry no peak-RSS ceiling for the same reason as their local
 counterparts (p95 below 500 ms).

@@ -1,8 +1,8 @@
 //! Compiled performance budget table and `bench --check` (0564).
 //!
 //! One row per `(workload, hostClass, os, targetTriple)`. Ceilings derive from
-//! recorded baselines, except for the documented hosted Windows review latency
-//! policy. The table is compiled and reviewed; there is no CLI override.
+//! recorded baselines, except for the documented hosted Windows latency
+//! policies of review and hotspots. The table is compiled and reviewed; there is no CLI override.
 
 use crate::commands::bench::{StoredBench, os_name};
 use crate::state::storage::timings::percentile_sorted;
@@ -1391,6 +1391,30 @@ mod tests {
             .iter()
             .find(|row| row.workload == "review-warm" && row.host_class == "ci-windows-latest")
             .expect("hosted Windows review-warm row")
+    }
+
+    #[test]
+    fn validate_rows__hosted_hotspots_latency_policy__takes_no_other_limit() {
+        let row = BUDGETS
+            .iter()
+            .find(|row| row.workload == "hotspots-warm" && row.host_class == "ci-windows-latest")
+            .expect("hosted Windows hotspots-warm row");
+        let refused = |change: fn(&mut BudgetRow), message: &str| {
+            let mut row = row.clone();
+            change(&mut row);
+            let violations = validate_rows(&[row]);
+            assert!(
+                violations.iter().any(|error| error.contains(message)),
+                "{violations:?}"
+            );
+        };
+        refused(|row| row.p50_budget_ms = 760, "p50 ceiling");
+        refused(|row| row.p95_budget_ms += 10, "p95 ceiling");
+        refused(|row| row.baseline.p50_ms = 1_000, "must not lower");
+        refused(
+            |row| row.host_class = "local-windows-2026-11",
+            "p50 ceiling",
+        );
     }
 
     #[test]
