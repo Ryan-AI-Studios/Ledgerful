@@ -1,9 +1,10 @@
-use crate::sync::bundle::{Bundle, Entry, Manifest};
+use crate::sync::bundle::{Bundle, Entry, Manifest, Provenance};
 use crate::sync::error::SyncError;
 use crate::sync::hlc::HLC;
 use crate::sync::state::SyncState;
 use ed25519_dalek::SigningKey;
 use rusqlite::{Connection, params};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Finalized extract: signed zip bytes plus metadata for logging/filename.
@@ -17,6 +18,9 @@ pub struct ExtractResult {
 }
 
 /// Extract local ledger deltas into a signed bundle.
+///
+/// Only `LOCAL` rows with a signature are sent. `PEER` rows belong to the device
+/// that made them, and `SIBLING` rows are copies of linked projects.
 ///
 /// # HLC watermark compare
 /// Entry and tombstone SQL filters use string compare of the Display form
@@ -62,23 +66,30 @@ pub fn extract(
             tx_id, category, entry_type, entity, entity_normalized, 
             change_type, summary, reason, is_breaking, committed_at, 
             origin, trace_id, signature, public_key, risk, 
-            verification_status, verification_basis, outcome_notes, related_tickets
+            verification_status, verification_basis, outcome_notes, related_tickets,
+            author, sig_version
          FROM ledger_entries
          WHERE (entry_hlc IS NULL OR entry_hlc > ?2)
-           AND origin IN ('LOCAL', 'SIBLING')
+           AND origin = 'LOCAL'
            AND signature IS NOT NULL
          ORDER BY committed_at ASC
          LIMIT ?1",
     )?;
 
     let mut entries = Vec::new();
+    let mut provenance = BTreeMap::new();
     let rows = stmt.query_map(params![batch_size as i64, &watermark], |row| {
         let committed_at_str: String = row.get(9)?;
         let committed_at = chrono::DateTime::parse_from_rfc3339(&committed_at_str)
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
 
-        Ok(Entry {
+        let signed = Provenance {
+            author: row.get(19)?,
+            sig_version: row.get(20)?,
+        };
+
+        let entry = Entry {
             tx_id: row.get(0)?,
             category: row.get(1)?,
             entry_type: row.get(2)?,
@@ -103,11 +114,14 @@ pub fn extract(
                 logical: 0,
                 node_id: "".to_string(),
             }, // Placeholder
-        })
+        };
+        Ok((entry, signed))
     })?;
 
-    for entry_res in rows {
-        entries.push(entry_res?);
+    for row in rows {
+        let (entry, signed) = row?;
+        provenance.insert(entry.tx_id.clone(), signed);
+        entries.push(entry);
     }
 
     // 3. Tombstone incremental export (same Display-string `>` discipline as entries).
@@ -154,6 +168,7 @@ pub fn extract(
         entry_count: entries.len(),
         entries,
         tombstones,
+        provenance,
     };
 
     let (zip_bytes, signature) =
