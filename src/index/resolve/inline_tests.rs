@@ -184,6 +184,31 @@ fn a_private_function_is_not_seen_from_a_sibling_module() {
 }
 
 #[test]
+fn a_way_from_outside_does_not_hide_what_is_private() {
+    // `crate::other::a::*` comes first and may not see the private `help`.
+    let text = "mod a { pub use super::m::*; }\nmod m { fn help() {} mod sub {\n\
+                use crate::other::a::*; use super::*; fn t() { help(); } } }\n";
+    let found = call(text, &["m::help"], "m::sub|m::sub::t", "help");
+    assert_eq!(found, "m::help");
+}
+
+#[test]
+fn a_function_with_the_name_of_its_module_holds_only_its_own() {
+    let text = "mod util { pub fn help() {} }\n\
+                mod parse { fn parse() { use super::util::*; } fn other() { help(); } }\n";
+    for (place, expected) in [
+        ("parse|parse::parse", "util::help"),
+        ("parse|parse::other", "UNRESOLVED"),
+    ] {
+        assert_eq!(
+            call(text, &["util::help"], place, "help"),
+            expected,
+            "{place}"
+        );
+    }
+}
+
+#[test]
 fn a_name_taken_from_another_file_goes_before_a_sibling_module() {
     let uses = "use super::test_util::*; use crate::far::help;";
     assert_eq!(

@@ -34,8 +34,9 @@ struct Search<'s, 'a> {
     input: &'s ResolveInput<'a>,
     /// The inline modules of the calling file.
     modules: HashSet<&'a str>,
-    /// Module and name, so that globs that lead to one another end.
-    seen: HashSet<(String, String)>,
+    /// Module, name and whether what is private there was in sight, so that
+    /// globs that lead to one another end.
+    seen: HashSet<(String, String, bool)>,
     /// Functions of the calling file.
     here: Vec<&'a ResolveCandidate>,
     elsewhere: Vec<&'a ResolveCandidate>,
@@ -48,10 +49,13 @@ struct Search<'s, 'a> {
 pub(super) fn resolve_inline<'a>(input: &ResolveInput<'a>, name: &str) -> Option<ResolveResult> {
     let around = input.reach?.around;
     let modules = &input.caller_bindings.get(INLINE_MODULES)?.source_path;
+    // The functions around the call, without the modules before them.
+    let functions = around.scope.strip_prefix(around.modules.as_str());
+    let functions = functions.unwrap_or(&around.scope);
     // In the module of the call, or in a function around it.
     let in_sight = |module: &str, function: &str| {
         module == around.modules
-            && (function.is_empty() || around.scope.split("::").any(|part| part == function))
+            && (function.is_empty() || functions.split("::").any(|part| part == function))
     };
 
     // A function of the module itself goes before any import.
@@ -153,20 +157,21 @@ impl<'a> Search<'_, 'a> {
     /// Add what the module `module` of the calling file has under `name` for the
     /// module `user`: its own function, else what it takes, else its globs.
     fn offers(&mut self, module: String, name: &str, user: &str) {
-        if !self.seen.insert((module.clone(), name.to_string())) {
+        // What is private is for its module and the modules inside it.
+        let inside = holds(&module, user);
+        let step = (module.clone(), name.to_string(), inside);
+        if !self.seen.insert(step) {
             return;
         }
-        // What is private is for its module and the modules inside it.
-        if declared(self.input, name).iter().any(|own| {
-            own.module == module && own.function.is_empty() && (own.public || holds(&module, user))
-        }) {
+        if declared(self.input, name)
+            .iter()
+            .any(|own| own.module == module && own.function.is_empty() && (own.public || inside))
+        {
             self.here.extend(rows(self.input, &module, name));
             return;
         }
         let gives = |used: &Used<'_>| {
-            used.module == module
-                && used.function.is_empty()
-                && (used.public || holds(&module, user))
+            used.module == module && used.function.is_empty() && (used.public || inside)
         };
         let mut next = uses(self.input, name);
         next.retain(gives);
