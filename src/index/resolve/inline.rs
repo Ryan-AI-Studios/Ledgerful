@@ -118,7 +118,7 @@ impl<'a> Search<'_, 'a> {
             return;
         }
         // A glob names no function itself, so `taken` is asked of its module.
-        let path = format!("{}::{taken}", self.from_file(prefix, used.module));
+        let path = format!("{}::{taken}", self.path_in_file(prefix, used.module));
         let found = imports::used_functions(self.input, &path);
         self.elsewhere.extend(found);
     }
@@ -181,7 +181,7 @@ impl<'a> Search<'_, 'a> {
     }
 
     /// `prefix`, written in `from`, as the file itself would write it.
-    fn from_file(&self, prefix: &str, from: &str) -> String {
+    fn path_in_file(&self, prefix: &str, from: &str) -> String {
         let relative = matches!(prefix.split("::").next(), Some("self" | "super"));
         let Some(own) = self.own_module().filter(|_| relative) else {
             return prefix.to_string();
