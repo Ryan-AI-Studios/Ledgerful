@@ -828,11 +828,7 @@ pub(crate) fn compute_blast_with_removed(
     let mut using: Vec<(&str, bool)> = using.into_iter().collect();
     using.sort_by_key(|&(_, edited)| !edited);
     if using.len() > caps.fanout_per_hop {
-        honesty_notes.push(format!(
-            "Files that use a changed function outside any function capped at {} (had {})",
-            caps.fanout_per_hop,
-            using.len()
-        ));
+        honesty_notes.push(capped_files_note(caps.fanout_per_hop, using.len()));
         using.truncate(caps.fanout_per_hop);
     }
     for (file, edited) in using {
@@ -917,16 +913,40 @@ fn touched_seeds(seeds: &[Seed], packet: &ImpactPacket) -> BTreeSet<i64> {
         .collect()
 }
 
+const CAPPED_FILES_NOTE: &str = "Files that use a changed function outside any function capped at";
+
+fn capped_files_note(fanout: usize, had: usize) -> String {
+    format!("{CAPPED_FILES_NOTE} {fanout} (had {had})")
+}
+
 /// The couplings of the files that use a touched function outside any function
-/// (0798). The caller of such a coupling is the file.
+/// (0798). The caller of such a coupling is the file. As many files as the
+/// blast radius lists, and the same ones: those that hold a seed come last.
 pub(crate) fn file_use_couplings(
     conn: &Connection,
     seeds: &[Seed],
     packet: &ImpactPacket,
+    fanout: usize,
+    notes: &mut Vec<String>,
 ) -> Result<Vec<StructuralCoupling>> {
     let touched: Vec<i64> = touched_seeds(seeds, packet).into_iter().collect();
-    Ok(query_file_uses_of(conn, &touched)?
+    let uses = query_file_uses_of(conn, &touched)?;
+    let seed_files: BTreeSet<&str> = seeds.iter().map(|s| s.file_path.as_str()).collect();
+    let files: BTreeSet<(bool, String)> = uses
+        .iter()
+        .map(|used| (seed_files.contains(used.file.as_str()), used.file.clone()))
+        .collect();
+    if files.len() > fanout && !notes.iter().any(|n| n.starts_with(CAPPED_FILES_NOTE)) {
+        notes.push(capped_files_note(fanout, files.len()));
+    }
+    let kept: BTreeSet<String> = files
         .into_iter()
+        .take(fanout)
+        .map(|(_, file)| file)
+        .collect();
+    Ok(uses
+        .into_iter()
+        .filter(|used| kept.contains(&used.file))
         .map(|used| StructuralCoupling {
             caller_symbol_name: used.file.clone(),
             callee_symbol_name: used.callee_name,

@@ -230,8 +230,8 @@ In Rust, TypeScript, JavaScript and Python a name that stands as a value inside 
 function gives an edge like a call, with the evidence `value:<name>`: an argument, a
 field or property value (also `{ handler }`), an item of an array or tuple, what is
 assigned, defaulted or returned, the last expression of a block or arrow function,
-`&f`, `f as T`, a side of an operator, a branch of `? :`, `if` or `match`, and a JSX
-attribute `{f}`. Names in types, patterns, imports, exports, keys, labels, member names
+`&f`, `f as T`, a side of an operator, a branch of `? :`, `if` or `match`, a JSX
+attribute `{f}`, and a decorator `@f`. Names in types, patterns, imports, exports, keys, labels, member names
 after a dot, and macros that are not read (above) are not. A parameter or local
 variable of the name wins, as for a call.
 
@@ -253,7 +253,7 @@ that a foreign trait or interface asks for.
 ### Uses outside any function (0798)
 
 A call or a name with no function around it, such as the value of a constant, a
-`Deno.test(..)` block, `app.use(limiter)` or the last line of a script, is a use by the
+`Deno.test(..)` block, `app.use(limiter)`, a decorator (`@cached`) or the last line of a script, is a use by the
 file. It is stored in the table `file_uses`, one row for each file and function, with
 the line and the evidence; a call wins over a name. A callback that the index has as a
 function or a test of its own keeps its own edges.

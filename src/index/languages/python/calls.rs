@@ -180,8 +180,8 @@ fn collect_py_value_edges<'t>(
 }
 
 /// Whether the expression `node` is handed on: an argument, an item, what is
-/// assigned or returned, an operand. A place that is not listed, such as a
-/// pattern, a decorator or a base class, is not one.
+/// assigned or returned, an operand, a decorator. A place that is not listed,
+/// such as a pattern or a base class, is not one.
 fn is_value_position<'t>(mut node: tree_sitter::Node<'t>, above: &[tree_sitter::Node<'t>]) -> bool {
     for (at, &parent) in above.iter().enumerate().rev() {
         let is = |field: &str| parent.child_by_field_name(field) == Some(node);
@@ -200,7 +200,9 @@ fn is_value_position<'t>(mut node: tree_sitter::Node<'t>, above: &[tree_sitter::
             | "yield"
             | "boolean_operator"
             | "binary_operator"
-            | "comparison_operator" => return true,
+            | "comparison_operator"
+            // `@cached`; `@cached()` is a call.
+            | "decorator" => return true,
             "keyword_argument"
             | "default_parameter"
             | "typed_default_parameter"
@@ -648,6 +650,10 @@ mod tests {
             ),
             ("x: A | B = None\n", &[]),
             ("for f in all():\n    g(f)\n", &[]),
+            (
+                "@f\ndef run():\n    pass\n\nclass C:\n    @g\n    @a.h\n    def m(self):\n        pass\n",
+                &["f", "g"],
+            ),
         ] {
             assert_eq!(values(content), expected, "{content}");
         }
@@ -661,7 +667,7 @@ mod tests {
             "def run():\n    [g(f) for f in all()]\n",
             "def run():\n    a.f\n    f.g()\n    f[0]\n    if f:\n        pass\n",
             "def run():\n    x: A | B = 1\n",
-            "@dec\ndef run():\n    pass\nclass C(Base):\n    pass\n",
+            "class C(Base):\n    pass\n",
             "def run():\n    import f\n    from m import g\n    class D(Base):\n        pass\n",
             "def run():\n    g(name=1)\n",
         ] {
