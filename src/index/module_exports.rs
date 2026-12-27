@@ -488,7 +488,7 @@ impl<'c> Script<'c> {
     }
 }
 
-fn read_script<'c>(root: Node, content: &'c str, given: &mut Given) {
+fn read_script(root: Node, content: &str, given: &mut Given) {
     let mut read = Script {
         blocks: vec![0],
         ..Script::default()
