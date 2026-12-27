@@ -151,12 +151,14 @@ pub(super) fn separate_modules(symbols: &mut [Symbol], places: &mut [Place]) {
     for (name, twins) in rows {
         // By module, in the order of the file.
         let mut groups: Vec<(Option<&str>, Vec<usize>)> = Vec::new();
+        let mut group_of: HashMap<Option<&str>, usize> = HashMap::new();
         for i in twins {
             let module = (!places[i].variant).then_some(places[i].modules.as_str());
-            match groups.iter_mut().find(|(other, _)| *other == module) {
-                Some((_, group)) => group.push(i),
-                None => groups.push((module, vec![i])),
+            let group = *group_of.entry(module).or_insert(groups.len());
+            if group == groups.len() {
+                groups.push((module, Vec::new()));
             }
+            groups[group].1.push(i);
         }
         if groups.len() < 2 {
             continue;

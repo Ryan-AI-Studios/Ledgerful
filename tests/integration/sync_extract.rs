@@ -355,3 +355,53 @@ fn failed_put_does_not_drop_pending_export_rows() {
         .unwrap();
     assert_eq!(stamped, 0, "prepare-only extract must not stamp entry_hlc");
 }
+
+/// Each entry goes with its author and signature version. A copy of a linked
+/// project and an entry of another device stay here, also with a signature.
+#[test]
+#[cfg(feature = "sync")]
+fn extract_sends_local_rows_with_their_provenance() {
+    let dir = tempdir().unwrap();
+    let repo_root = dir.path().to_path_buf();
+    seed_signed_entries(&repo_root, 4);
+
+    let conn = Connection::open(repo_root.join(".ledgerful/state/ledger.db")).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE ledger_entries SET origin = 'SIBLING'
+             WHERE id = (SELECT MIN(id) FROM ledger_entries)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let changed = conn
+        .execute(
+            "UPDATE ledger_entries SET origin = 'PEER'
+             WHERE id = (SELECT MAX(id) FROM ledger_entries)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let sign_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
+    let extracted = extract(&repo_root.join(".ledgerful"), "test-device", &sign_key, 100)
+        .expect("extract should succeed");
+    let manifest = &extracted.bundle.manifest;
+
+    assert_eq!(manifest.entries.len(), 2);
+    assert_eq!(manifest.provenance.len(), 2);
+    for entry in &manifest.entries {
+        let stored: (String, u32) = conn
+            .query_row(
+                "SELECT author, sig_version FROM ledger_entries WHERE tx_id = ?1",
+                [&entry.tx_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let sent = manifest
+            .provenance
+            .get(&entry.tx_id)
+            .map(|p| (p.author.clone(), p.sig_version));
+        assert_eq!(sent, Some(stored));
+    }
+}

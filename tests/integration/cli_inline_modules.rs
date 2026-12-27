@@ -218,3 +218,78 @@ fn functions_of_inline_modules_are_told_apart__slow() {
         assert!(after.iter().any(|found| found == link), "{link}: {after:?}");
     }
 }
+
+/// `main.rs` and `lib.rs` are both `crate`: a path of one stays in it. And a test
+/// that imports a function of an inline module covers it.
+#[test]
+#[allow(non_snake_case)]
+fn both_roots_and_tests_reach_their_inline_modules__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    setup_git_repo(&root);
+    let write = |path: &str, content: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    write(".git/info/exclude", "home/\n.ledgerful/\n");
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        "src/lib.rs",
+        "pub mod imp;\npub mod inner {\n    pub fn open() {}\n}\n",
+    );
+    write(
+        "src/main.rs",
+        "mod inner {\n    pub fn open() {}\n}\npub fn open() {}\n\
+         fn by_name() { inner::open(); }\n\
+         fn by_self() { self::inner::open(); }\n\
+         fn by_crate() { crate::inner::open(); }\n\
+         fn main() {}\n",
+    );
+    write(
+        "src/imp.rs",
+        "pub mod small { pub fn add() {} }\npub mod large { pub fn add() {} }\n\
+         #[cfg(test)]\nmod helpers { pub fn add() {} }\n",
+    );
+    write(
+        "tests/adding.rs",
+        "use x::imp::large::add;\n#[test]\nfn adds() { add(); }\n",
+    );
+    git_add_and_commit(&root, "initial");
+    ledgerful(&root, &["init"]);
+    ledgerful(&root, &["index", "--analyze-graph"]);
+
+    let found: Vec<String> = links(&root)
+        .into_iter()
+        .filter(|link| link.starts_with("main:"))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "main:by_crate -> main:inner::open:2",
+            "main:by_name -> main:inner::open:2",
+            "main:by_self -> main:inner::open:2",
+        ]
+    );
+
+    let conn = rusqlite::Connection::open(root.join(".ledgerful").join("state").join("ledger.db"))
+        .unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT s.qualified_name FROM test_mapping m \
+             JOIN project_symbols s ON s.id = m.tested_symbol_id \
+             JOIN project_symbols t ON t.id = m.test_symbol_id \
+             WHERE m.mapping_kind = 'IMPORT' AND t.symbol_name = 'adds' ORDER BY 1",
+        )
+        .unwrap();
+    let tested: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    // The helper of the tests is no answer.
+    assert_eq!(tested, ["add", "large::add"]);
+}
