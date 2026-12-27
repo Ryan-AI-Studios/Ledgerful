@@ -1121,7 +1121,12 @@ impl Commands {
                         f.push("offset");
                     }
                 }
-                LedgerCommands::ExportPublic { sign, key, .. } => {
+                LedgerCommands::ExportPublic {
+                    sign,
+                    key,
+                    leave_out,
+                    ..
+                } => {
                     // output is required — values stripped; record flag name only.
                     f.push("output");
                     if *sign {
@@ -1129,6 +1134,9 @@ impl Commands {
                     }
                     if key.is_some() {
                         f.push("key");
+                    }
+                    if leave_out.is_some() {
+                        f.push("leave_out");
                     }
                 }
                 LedgerCommands::HookRepair { force } => {

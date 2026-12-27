@@ -1,9 +1,17 @@
 use crate::federated::schema::FederatedLedgerEntry;
 use crate::ledger::db::LedgerDb;
 use crate::ledger::error::LedgerError;
+use crate::ledger::types::LedgerEntry;
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use std::path::Path;
+
+/// True for an entry of this project, made here (`LOCAL`) or taken by team sync
+/// from another device (`PEER`). Copies taken from linked projects (`SIBLING`)
+/// are not, and no export may present them as this project's work.
+pub(crate) fn is_own_entry(entry: &LedgerEntry) -> bool {
+    entry.origin != "SIBLING"
+}
 
 pub fn export_ledger_entries(
     conn: &Connection,
