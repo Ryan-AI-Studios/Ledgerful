@@ -259,8 +259,13 @@ A path is read from the module that the call is in: `super::open()`,
 `super::small::add()`, `crate::imp::small::add()`, `imp::large::add()` after
 `use crate::imp;`, and also `super::Type::new()` from a test module. It leads to the
 function that stands in exactly that module, whether the module is a file or an inline
-one. When there is none, for example because the module only passes the name on, the
-rules below decide.
+one. When there is none, the other rules here decide.
+
+When a file has several functions of a name and each stands in an inline module, the bare
+name alone never decides. A call that reaches the file, from outside or from its own top
+level, goes to the function that the file passes on: `pub use safe::open;`,
+`pub use safe::*;`. Without such a `use`, or when two lead to different functions, the call
+is `AMBIGUOUS`.
 
 ### Which script values are functions (0802)
 

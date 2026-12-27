@@ -656,6 +656,7 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
             input.retain_plain_targets(&normalized, &mut qn_matches);
         }
         match qn_matches.len() {
+            1 if !multi_segment => return imports::settled(input, qn_matches[0]),
             1 => return resolved(qn_matches[0]),
             0 if multi_segment => {
                 // External-safe: never bare-fallthrough on dotted names.

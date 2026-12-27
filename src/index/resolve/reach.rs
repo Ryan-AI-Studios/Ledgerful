@@ -6,6 +6,7 @@
 
 use super::{ImportIndex, ModuleRef, ResolveCandidate};
 use crate::index::call_graph::{CallEdge, CallKind};
+use crate::index::symbols::META_IN_TESTS;
 use std::collections::{HashMap, HashSet};
 
 /// `private`, `super`, `crate` or `in crate::a::b`. Public functions and trait
@@ -34,6 +35,8 @@ struct Declared {
     params: Option<(usize, bool)>,
     /// See [`META_CALL_MODULE`].
     modules: Option<String>,
+    /// It exists only in test builds.
+    test: bool,
 }
 
 /// The facts of the indexed Rust symbols and the module tree of their files.
@@ -131,6 +134,12 @@ impl RustFacts {
         modules.unwrap_or("").split('\n')
     }
 
+    /// Whether the function stands only in inline modules that are not for tests.
+    pub(super) fn only_in_modules(&self, symbol_id: i64) -> bool {
+        !self.symbols.get(&symbol_id).is_some_and(|own| own.test)
+            && self.inline_modules(symbol_id).all(|own| !own.is_empty())
+    }
+
     /// `symbols` are `(symbol_id, file_id, symbol_name, metadata)` of all
     /// indexed symbols.
     pub fn new<'a>(
@@ -162,6 +171,7 @@ impl RustFacts {
                 scope: metadata.get(META_CALL_SCOPE).cloned(),
                 params: metadata.get(META_CALL_PARAMS).and_then(|p| parse_params(p)),
                 modules: metadata.get(META_CALL_MODULE).cloned(),
+                test: metadata.contains_key(META_IN_TESTS),
             };
             if declared.scope.is_some() || declared.params.is_some() || declared.modules.is_some() {
                 facts.symbols.insert(symbol_id, declared);

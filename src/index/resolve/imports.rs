@@ -1019,6 +1019,68 @@ pub(super) fn functions_in<'a>(
     found
 }
 
+/// The functions `name` of the file when it has several and each stands in an
+/// inline module: then the name alone says nothing (0806).
+fn twins<'a>(input: &ResolveInput<'a>, file_id: i64, name: &str) -> Vec<&'a ResolveCandidate> {
+    let Some(reach) = input.reach else {
+        return Vec::new();
+    };
+    let named = input.candidates_by_bare_name.get(name);
+    let mut found: Vec<&ResolveCandidate> = named
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c.file_id == file_id
+                && super::is_callable_kind(&c.symbol_kind)
+                && !c.qualified_name.contains('.')
+                && reach.facts.only_in_modules(c.symbol_id)
+        })
+        .collect();
+    if found.len() < 2 {
+        found.clear();
+    }
+    found
+}
+
+/// Which of its [`twins`] the file itself passes on, with `pub use safe::open`
+/// or `pub use safe::*`. `None` when it has none.
+fn passed_on(input: &ResolveInput<'_>, file_id: i64, name: &str) -> Option<ResolveResult> {
+    if twins(input, file_id, name).is_empty() {
+        return None;
+    }
+    let imports = input.imports?;
+    let at = imports.index.rust.get(&file_id)?;
+    let modules = [(at.krate.clone(), at.module.clone())];
+    let mut found = Found::default();
+    declared(
+        input,
+        imports,
+        name,
+        &modules,
+        0,
+        &mut HashSet::new(),
+        &mut found,
+    );
+    found.functions.sort_by_key(|c| c.symbol_id);
+    found.functions.dedup_by_key(|c| c.symbol_id);
+    Some(match found.functions.as_slice() {
+        [one] => resolved(one),
+        [] => unresolved(input.callee_name),
+        _ => ambiguous(input.callee_name),
+    })
+}
+
+/// `found` was chosen by its name alone. If it is one of several [`twins`], the
+/// file that has them decides.
+pub(super) fn settled(input: &ResolveInput<'_>, found: &ResolveCandidate) -> ResolveResult {
+    let of_file = twins(input, found.file_id, &found.symbol_name);
+    if !of_file.iter().any(|c| c.symbol_id == found.symbol_id) {
+        return resolved(found);
+    }
+    passed_on(input, found.file_id, &found.symbol_name)
+        .unwrap_or_else(|| ambiguous(input.callee_name))
+}
+
 /// The function that the path of a Rust call names (0806), such as
 /// `super::small::add` or `imp::large::add` after `use crate::imp;`. The path is
 /// read from the module that the call is in. `None` leaves it to the other rules.
@@ -1034,6 +1096,14 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
         _ => module_below(own, &[around]),
     };
 
+    // A module can pass on the function of one inside it.
+    let of_module = |module: &str| {
+        let files = index.modules.get(&(krate.clone(), module.to_string()));
+        files
+            .into_iter()
+            .flatten()
+            .find_map(|file_id| passed_on(input, *file_id, name))
+    };
     // The function of the module that `path`, written in `from`, names.
     let find = |from: &str, path: &str| {
         let module = module_from(from, path)?;
@@ -1044,6 +1114,7 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
         }
         match found.as_slice() {
             [one] => Some(resolved(one)),
+            [] => of_module(&module),
             _ => None,
         }
     };
@@ -1057,13 +1128,15 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
     // from elsewhere are not all that it has: `Type::f(self)` in `impl Trait for
     // Type` calls the own `f` of the type. So such a method must be the only one.
     let beside = || {
-        let mut found = functions_in(input, index, krate, &module_from(&here, &path)?, name);
+        let module = module_from(&here, &path)?;
+        let mut found = functions_in(input, index, krate, &module, name);
         // `main.rs` and `lib.rs` are both `crate`.
         if found.len() > 1 {
             found.retain(|c| c.file_id == input.caller_file_id);
         }
         let found = match found.as_slice() {
             [one] => *one,
+            [] => return of_module(&module),
             _ => return None,
         };
         let sure = match found.qualified_name.rsplit_once('.') {
@@ -1185,7 +1258,7 @@ pub(crate) fn resolve_value(input: ResolveInput<'_>) -> ResolveResult {
     own.retain(|c| c.file_id == input.caller_file_id && c.symbol_kind == "Function");
     match own.as_slice() {
         [] => resolve_import(&input, original, false).unwrap_or_else(|| unresolved(original)),
-        [one] => resolved(one),
+        [one] => settled(&input, one),
         _ => ambiguous(original),
     }
 }
@@ -1271,7 +1344,7 @@ fn resolve_rust(
     anywhere.retain(|c| input.reaches(c));
     Some(match anywhere.as_slice() {
         [] => unresolved(original),
-        [one] => resolved(one),
+        [one] => settled(input, one),
         _ => {
             let below: Vec<&ResolveCandidate> = anywhere
                 .iter()
@@ -1289,7 +1362,7 @@ fn resolve_rust(
                 })
                 .collect();
             match below.as_slice() {
-                [one] => resolved(one),
+                [one] => settled(input, one),
                 _ => ambiguous(original),
             }
         }
@@ -1321,20 +1394,26 @@ fn declared<'a>(
         if found.functions.len() > before {
             continue;
         }
+        let files = imports.index.modules.get(&(krate.clone(), module.clone()));
+        let files = files.map(Vec::as_slice).unwrap_or_default();
+        let twins: Vec<&ResolveCandidate> = files
+            .iter()
+            .flat_map(|file_id| twins(input, *file_id, name))
+            .collect();
         found
             .functions
             .extend(functions(input, name).into_iter().filter(|c| {
-                imports
-                    .index
-                    .rust
-                    .get(&c.file_id)
-                    .is_some_and(|at| at.krate == *krate && at.module == *module)
+                !twins.iter().any(|twin| twin.symbol_id == c.symbol_id)
+                    && imports
+                        .index
+                        .rust
+                        .get(&c.file_id)
+                        .is_some_and(|at| at.krate == *krate && at.module == *module)
             }));
         if found.functions.len() > before || depth == MAX_RE_EXPORTS {
             continue;
         }
-        let files = imports.index.modules.get(&(krate.clone(), module.clone()));
-        for file_id in files.into_iter().flatten() {
+        for file_id in files {
             let Some(binding) = imports.bindings.get(file_id).and_then(|b| b.get(name)) else {
                 continue;
             };
@@ -1352,6 +1431,33 @@ fn declared<'a>(
                     modules,
                 } => declared(input, imports, &next, &modules, depth + 1, seen, found),
             }
+        }
+        if twins.is_empty() || found.external || found.functions.len() > before {
+            continue;
+        }
+        // `pub use safe::*` of the file, not a glob in one of its modules that
+        // leads out of it.
+        for file_id in files {
+            let globs = imports.bindings.get(file_id).and_then(|b| b.get("*"));
+            let Some(own) = imports.index.own_module(*file_id) else {
+                continue;
+            };
+            let globs = globs.into_iter().flat_map(|glob| glob.source_path.lines());
+            for path in globs.filter_map(|glob| glob.strip_suffix("::*")) {
+                let path = format!("{path}::{name}");
+                let used = imports.index.read_use(*file_id, &path, imports.bindings);
+                if let UsePath::Local { name, mut modules } = used {
+                    modules.retain(|(_, module)| {
+                        module
+                            .strip_prefix(own)
+                            .is_some_and(|rest| rest.starts_with("::"))
+                    });
+                    declared(input, imports, &name, &modules, depth + 1, seen, found);
+                }
+            }
+        }
+        if found.functions.len() == before {
+            found.functions.extend(twins);
         }
     }
 }

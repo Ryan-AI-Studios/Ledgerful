@@ -290,6 +290,77 @@ fn both_roots_and_tests_reach_their_inline_modules__slow() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    // The helper of the tests is no answer.
-    assert_eq!(tested, ["add", "large::add"]);
+    assert_eq!(tested, ["large::add"]);
+}
+
+/// The first function of a name has the bare name in the index, also when it is
+/// private and the file passes on another one.
+#[test]
+#[allow(non_snake_case)]
+fn a_re_export_says_which_function_is_meant__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    setup_git_repo(&root);
+    let write = |path: &str, content: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    write(".git/info/exclude", "home/\n.ledgerful/\n");
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        "src/lib.rs",
+        "pub mod named;\npub mod globbed;\npub mod hidden;\npub mod user;\npub mod all;\n",
+    );
+    write(
+        "src/named.rs",
+        "mod raw { pub fn open() {} }\nmod safe { pub fn open() {} }\npub use safe::open;\n\
+         pub fn by_self() { self::open() }\npub fn plain() { open() }\n",
+    );
+    write(
+        "src/globbed.rs",
+        "mod raw { pub fn load() {} }\nmod safe { pub fn load() {} }\npub use self::safe::*;\n\
+         pub fn plain_glob() { load() }\n",
+    );
+    write(
+        "src/hidden.rs",
+        "mod one { pub fn lost() {} }\nmod two { pub fn lost() {} }\n\
+         mod helped { pub fn help() {} }\npub use helped::*;\n\
+         #[cfg(test)]\nmod tests { fn help() {} }\n",
+    );
+    write(
+        "src/user.rs",
+        "use crate::named;\nuse crate::named::open;\n\
+         pub fn used() { open() }\n\
+         pub fn full() { crate::named::open() }\n\
+         pub fn through() { named::open() }\n\
+         pub fn handed(x: Option<()>) { x.map(open); }\n\
+         pub fn glob_full() { crate::globbed::load() }\n\
+         pub fn nowhere() { crate::hidden::lost() }\n\
+         pub fn helped() { crate::hidden::help() }\n",
+    );
+    write(
+        "src/all.rs",
+        "use crate::globbed::*;\npub fn glob_plain() { load() }\n",
+    );
+    git_add_and_commit(&root, "initial");
+    ledgerful(&root, &["init"]);
+    ledgerful(&root, &["index", "--analyze-graph"]);
+
+    let expected = [
+        "all:glob_plain -> globbed:safe::load:2",
+        "globbed:plain_glob -> globbed:safe::load:2",
+        "named:by_self -> named:safe::open:2",
+        "named:plain -> named:safe::open:2",
+        "user:full -> named:safe::open:2",
+        "user:glob_full -> globbed:safe::load:2",
+        "user:handed -> named:safe::open:2",
+        "user:helped -> hidden:help:3",
+        "user:through -> named:safe::open:2",
+        "user:used -> named:safe::open:2",
+    ];
+    assert_eq!(links(&root), expected);
 }
