@@ -541,8 +541,9 @@ when the name in front is that module where it stands. These bind a module:
 The function can be declared in the module or taken by it from elsewhere: a Python
 `from` import, `f = m.f` or star import, `export .. from`, `export * from`,
 `module.exports = { f }`, `exports.f = ..`. It is found by these statements, never by
-the name alone. A later statement takes the name from an earlier one, and one in an `if`
-or a `try` is one more way. Two different functions, or a value that nothing tells, give
+the name alone. A later statement takes the name from an earlier one, and one in an `if`,
+a `try` or a `with suppress(..)` is one more way, as is each value that a script gives a
+variable. Two different functions, or a value that nothing tells, give
 no link. When one way leads out of the project, as `import fast_accel as m` with
 `except ImportError: import slow as m`, the other one counts. In Python a function of the
 file itself goes before one that it takes in a branch.

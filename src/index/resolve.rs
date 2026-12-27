@@ -412,6 +412,15 @@ impl ResolveInput<'_> {
         })
     }
 
+    /// Whether the file declares a type with this name.
+    fn file_declares(&self, file_id: i64, type_name: &str) -> bool {
+        let named = self.candidates_by_bare_name.get(type_name);
+        named
+            .into_iter()
+            .flatten()
+            .any(|c| c.file_id == file_id && DECLARED_TYPE_KINDS.contains(&c.symbol_kind.as_str()))
+    }
+
     /// Whether the callee can be a foreign function: a callable of its name is
     /// in another language, and one of the two is C or C++.
     fn may_be_foreign_call(&self) -> bool {
