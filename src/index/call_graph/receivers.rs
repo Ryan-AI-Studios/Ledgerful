@@ -56,7 +56,7 @@ struct Name {
     /// Where it is bound, and what that leaves.
     places: Vec<(usize, Left)>,
     /// The imports in a function with `global` for it: where, and which of
-    /// `modules`. It has run or not from there on.
+    /// `modules`, the first place of each. It has run or not from there on.
     lifted: Vec<(usize, usize)>,
     /// Where such a function first binds it to something else.
     lifted_other: Option<usize>,
@@ -75,7 +75,7 @@ impl Name {
         for (_, left) in self.places[..before].iter().rev() {
             match *left {
                 Left::Module { until, which } => {
-                    modules.push(&self.modules[which]);
+                    modules.push(which);
                     // An import that surely ran takes the name from the others.
                     if until == usize::MAX || at < until {
                         break;
@@ -87,8 +87,18 @@ impl Name {
             }
         }
         let lifted = self.lifted.iter().filter(|(place, _)| *place < at);
-        modules.extend(lifted.map(|(_, which)| &self.modules[*which]));
-        modules
+        modules.extend(lifted.map(|(_, which)| *which));
+        self.each(modules)
+    }
+
+    /// The modules of `which`, each of them once.
+    fn each(&self, mut which: Vec<usize>) -> Vec<&Imported> {
+        which.sort_unstable();
+        which.dedup();
+        which
+            .into_iter()
+            .map(|which| &self.modules[which])
+            .collect()
     }
 
     /// The modules that it can be when all of its scope has run.
@@ -96,14 +106,13 @@ impl Name {
         let sure = |place: &&(usize, Left)| matches!(place.1, Left::Module { until, .. } if until == usize::MAX);
         let from = self.places.iter().rfind(sure).map_or(0, |place| place.0);
         let after = self.places.iter().filter(|place| place.0 >= from);
-        after
+        let which = after
             .filter_map(|(_, left)| match *left {
                 Left::Module { which, .. } => Some(which),
                 _ => None,
             })
-            .chain(self.lifted.iter().map(|(_, which)| *which))
-            .map(|which| &self.modules[which])
-            .collect()
+            .chain(self.lifted.iter().map(|(_, which)| *which));
+        self.each(which.collect())
     }
 }
 
@@ -350,7 +359,10 @@ impl<'c> Walk<'c> {
                     if here {
                         name.places.push((found.at, Left::Module { until, which }));
                     } else {
-                        name.lifted.push((found.at, which));
+                        match name.lifted.iter_mut().find(|lifted| lifted.1 == which) {
+                            Some(lifted) => lifted.0 = lifted.0.min(found.at),
+                            None => name.lifted.push((found.at, which)),
+                        }
                     }
                 }
                 To::Other => {
