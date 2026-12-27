@@ -77,7 +77,7 @@ fn is_test_only(node: Node<'_>, content: &str) -> bool {
 pub(super) fn separate(symbols: &mut [Symbol], places: &mut [Place]) {
     let nested: HashSet<(String, String)> = symbols
         .iter()
-        .zip(places)
+        .zip(places.iter())
         .filter(|(symbol, place)| {
             let name = symbol.qualified_name.as_deref();
             !place.test && name.is_some_and(|name| name.contains("::"))

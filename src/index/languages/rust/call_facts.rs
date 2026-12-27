@@ -2,7 +2,7 @@
 //! it, how many arguments it takes and where a module is loaded from. A fact is
 //! written only when it is certain.
 
-use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
+use crate::index::resolve::{META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
 use crate::index::symbols::Symbol;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tree_sitter::Node;
