@@ -21,7 +21,9 @@ mod imports;
 mod inline;
 mod module_calls;
 pub use imports::{FileBindings, ImportIndex, Imports};
-pub(crate) use imports::{PathTarget, resolve_loaded, resolve_tag, resolve_value};
+pub(crate) use imports::{
+    PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
+};
 pub use module_calls::ModuleRef;
 pub(crate) use module_calls::resolve_module_call;
 mod reach;
@@ -439,6 +441,12 @@ impl ResolveInput<'_> {
     }
 }
 
+/// The function of `export default ..` or of `module.exports = ..` (0814): no
+/// call by its name from elsewhere means it.
+fn is_default_export(c: &ResolveCandidate) -> bool {
+    c.symbol_kind == "Function" && c.qualified_name.ends_with(".default")
+}
+
 fn resolved(c: &ResolveCandidate) -> ResolveResult {
     ResolveResult {
         callee_symbol_id: Some(c.symbol_id),
@@ -531,7 +539,9 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
         .unwrap_or(&[]);
     let mut matches = input.callable(candidates);
     matches.retain(|c| {
-        c.qualified_name.contains('.') && (c.file_id == input.caller_file_id || input.reaches(c))
+        c.qualified_name.contains('.')
+            && !is_default_export(c)
+            && (c.file_id == input.caller_file_id || input.reaches(c))
     });
     Some(pick_by_name(input, name, matches))
 }

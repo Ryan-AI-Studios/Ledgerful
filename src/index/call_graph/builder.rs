@@ -8,8 +8,9 @@ use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     Around, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
     RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row, resolve_loaded, resolve_module_call, resolve_script_method,
-    resolve_tag, resolve_value, rust_method_call, unlinked_call,
+    resolve_candidate_from_row, resolve_itself, resolve_loaded, resolve_module_call,
+    resolve_required, resolve_script_method, resolve_tag, resolve_value, rust_method_call,
+    unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -29,7 +30,10 @@ use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges, inser
 use super::receivers::Receivers;
 use super::sight::Sight;
 use super::state;
-use super::types::{CallEdge, CallGraphStats, CallKind, ResolutionStatus, VALUE_EVIDENCE};
+use super::types::{
+    CallEdge, CallGraphStats, CallKind, ITSELF_EVIDENCE, LOADED_CALL, ResolutionStatus,
+    VALUE_EVIDENCE,
+};
 
 /// The columns of a `project_symbols` row that the edges of its file need.
 struct FileSymbolRow {
@@ -474,6 +478,11 @@ pub(crate) fn around_call<'w>(
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     match call.call_kind {
         CallKind::Dynamic => unlinked_call(&call.callee_name),
+        _ if call.evidence.ends_with(ITSELF_EVIDENCE) => resolve_itself(&input),
+        _ if call.evidence.starts_with(LOADED_CALL) => {
+            let module = call.evidence.strip_prefix(LOADED_CALL);
+            resolve_required(&input, module.unwrap_or_default())
+        }
         CallKind::Direct if call.evidence.starts_with(VALUE_EVIDENCE) => resolve_value(input),
         CallKind::Direct if call.evidence.starts_with("jsx:") => resolve_tag(&input),
         // `<UI.Box />`: nothing says which `UI` it is.

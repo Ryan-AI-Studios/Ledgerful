@@ -48,6 +48,47 @@ pub(crate) fn function_value(mut value: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+/// The function that a script gives out as itself (0814): the value of the last
+/// `module.exports = ..` outside any function that is a function, also in a
+/// chain such as `module.exports = exports = function () {}`.
+pub(crate) fn module_function<'t>(root: Node<'t>, content: &str) -> Option<Node<'t>> {
+    if !content.contains("module.exports") {
+        return None;
+    }
+    let mut found = None;
+    let mut cursor = root.walk();
+    // Without recursion, in the order of the text.
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        let kind = node.kind();
+        if is_function(kind)
+            || matches!(
+                kind,
+                "class" | "class_declaration" | "abstract_class_declaration"
+            )
+        {
+            continue;
+        }
+        if kind == "assignment_expression" {
+            let (mut value, mut whole) = (node, false);
+            while value.kind() == "assignment_expression"
+                && let Some(left) = value.child_by_field_name("left")
+                && let Some(right) = value.child_by_field_name("right")
+            {
+                whole |= left.utf8_text(content.as_bytes()) == Ok("module.exports");
+                value = right;
+            }
+            if whole && let Some(function) = function_value(value) {
+                found = Some(function);
+            }
+        }
+        let first = nodes.len();
+        nodes.extend(node.children(&mut cursor));
+        nodes[first..].reverse();
+    }
+    found
+}
+
 /// The name that `exports.name` or `module.exports.name` gives, as the target of
 /// an assignment (0802).
 pub(crate) fn exported_name<'c>(target: Node, content: &'c str) -> Option<&'c str> {

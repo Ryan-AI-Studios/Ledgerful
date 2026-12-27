@@ -5,6 +5,7 @@
 
 use crate::index::call_facts::{BROUGHT_IN, FILE_READ, SCRIPT_MODULE};
 use crate::index::call_graph::{INSERT_FILE_USE, VALUE_EVIDENCE};
+use crate::index::module_exports::GIVEN_ITSELF;
 use crate::index::resolve::{META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE};
 use crate::index::rows::find_file_id_by_exact_path;
 use crate::platform::urn::symbol_urn;
@@ -31,6 +32,29 @@ const NO_LONGER_SHARED: &str = "SELECT \
      AND EXISTS(SELECT 1 FROM file_bindings WHERE file_id = ?1 AND bound_name = ?5) \
      AND NOT EXISTS(SELECT 1 FROM file_bindings \
                     WHERE file_id = ?1 AND bound_name IN (?3, ?4, ?6 || ?3))";
+
+/// The row of the file that says which function its module is (0814).
+fn itself_row(conn: &Connection, file_id: i64) -> Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT source_path FROM file_bindings WHERE file_id = ?1 AND bound_name = ?2",
+    )
+    .into_diagnostic()?
+    .query_row(rusqlite::params![file_id, GIVEN_ITSELF], |row| row.get(0))
+    .optional()
+    .into_diagnostic()
+}
+
+/// `row` when the function of these names is the module by it. Then the link
+/// goes with a change of the row: the module can be another function now.
+fn itself_of(row: &Option<String>, name: &str, qualified_name: &str) -> Option<String> {
+    let line = row.as_deref()?;
+    let mut parts = line.split('\t');
+    let named = match (parts.next()?, parts.next()?) {
+        ("def", declared) => declared == qualified_name,
+        _ => qualified_name.ends_with(".default") || parts.next() == Some(name),
+    };
+    named.then(|| line.to_string())
+}
 
 /// What a call is matched against besides the name (0762).
 #[derive(PartialEq, Eq)]
@@ -142,6 +166,8 @@ pub(crate) struct IncomingCall {
     symbol_name: String,
     symbol_kind: String,
     facts: CallFacts,
+    /// See [`itself_of`].
+    itself: Option<String>,
     /// A function handed over by name (0797): its row goes with its target.
     value: bool,
     /// The graph store node of the caller.
@@ -177,6 +203,7 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
     let mut calls = Vec::new();
     for &file_id in &batch {
         let shared = shared_names(conn, file_id)?;
+        let itself = itself_row(conn, file_id)?;
         let mut rows = read.query([file_id]).into_diagnostic()?;
         while let Some(row) = rows.next().into_diagnostic()? {
             // A caller in the batch is resolved again from its new text.
@@ -204,6 +231,7 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
                 callee_file_id: file_id,
                 source: symbol_urn(NodeKind::Symbol, &caller_path, &caller_name),
                 target: symbol_urn(NodeKind::Symbol, &callee_path, &qualified_name),
+                itself: itself_of(&itself, &symbol_name, &qualified_name),
                 qualified_name,
                 symbol_name,
                 symbol_kind,
@@ -233,6 +261,8 @@ pub(crate) struct IncomingUse {
     symbol_name: String,
     symbol_kind: String,
     facts: CallFacts,
+    /// See [`itself_of`].
+    itself: Option<String>,
     is_call: bool,
     line: i64,
     evidence: String,
@@ -268,6 +298,7 @@ pub(crate) fn let_go_uses(conn: &Connection, paths: &[&str]) -> Result<Vec<Incom
     let mut uses = Vec::new();
     for &file_id in &batch {
         let shared = shared_names(conn, file_id)?;
+        let itself = itself_row(conn, file_id)?;
         let mut rows = read.query([file_id]).into_diagnostic()?;
         while let Some(row) = rows.next().into_diagnostic()? {
             // A file in the batch is read again from its new text.
@@ -285,6 +316,7 @@ pub(crate) fn let_go_uses(conn: &Connection, paths: &[&str]) -> Result<Vec<Incom
             uses.push(IncomingUse {
                 file_id: user,
                 callee_file_id: file_id,
+                itself: itself_of(&itself, &symbol_name, &qualified_name),
                 qualified_name,
                 symbol_name,
                 symbol_kind,
@@ -312,6 +344,9 @@ pub(crate) fn relink_uses(conn: &Connection, uses: &[IncomingUse]) -> Result<()>
             used.symbol_kind.as_str(),
             used.symbol_name.as_str(),
         );
+        if used.itself.is_some() && itself_row(conn, used.callee_file_id)? != used.itself {
+            continue;
+        }
         if let Some(symbol_id) = still_there(&mut find, target, &used.facts, used.is_call)? {
             insert
                 .execute(rusqlite::params![
@@ -358,6 +393,8 @@ pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(S
     let mut linked = HashSet::new();
     let mut unlinked = Vec::new();
     for call in calls {
+        let other_module =
+            call.itself.is_some() && itself_row(conn, call.callee_file_id)? != call.itself;
         let lost = call.plain
             && no_longer_shared
                 .query_row(
@@ -378,7 +415,7 @@ pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(S
             call.symbol_kind.as_str(),
             call.symbol_name.as_str(),
         );
-        let still = if lost {
+        let still = if lost || other_module {
             None
         } else {
             still_there(&mut find, target, &call.facts, !call.value)?

@@ -279,7 +279,7 @@ In TypeScript and JavaScript these are functions of the index: `function name() 
 function expression that is the value of a variable, of a class field or of
 `export default`. The name is that of the variable or field, never the own name of the
 expression, which is seen only inside it. A call of that own name inside it is one of a
-value and is not linked. A callback, a destructuring and a value in an object give no
+value and is not linked, except in the function of a module (0814, below). A callback, a destructuring and a value in an object give no
 function.
 
 `exports.name = ..` and `module.exports.name = ..` with such a value, outside any
@@ -291,9 +291,33 @@ import or `require` of `name` counts, as in `exports.load = () => load()` around
 imported `load`. `var name = exports.name = ..` does give the name.
 
 Not read: `Foo.prototype.bar = ..`, `this.bar = ..`, `obj.bar = ..`, `exports['name'] = ..`,
-`module.exports = function () {}` and object literals. `exports.name()` is not linked.
+`module.exports = class {}` and object literals. `exports.name()` is not linked.
 `a.name()` of `const a = require(..)` is, see
 [A call through a module](#a-call-through-a-module-0803).
+
+### A module that is one function (0814)
+
+`module.exports = ..` with a function value, also in a chain such as
+`exports = module.exports = ..`, outside any function, gives a public function of the file.
+It goes by its own name, `function load() {}` there, or else by `default`. It is `default`
+too when the file declares a function `load` outside any function or gives one out as
+`exports.load = ..`. Its qualified name is that of `export default`. Of several such
+assignments the last one counts. A wrapped call, `module.exports = wrap(function () {})`,
+gives none. The own name means this function inside the expression only, where calls of it
+are recursion. A call by name from elsewhere never means it.
+
+A file that takes the module as a value reaches the function under any name:
+`const x = require('./lib/load')` then `x()`, `new x()`, `<X />` or `map(x)`,
+`import x from './lib/load'`, and `require('./lib/load')()`. The same holds for
+`module.exports = load;` with a function `load` that the file declares outside any
+function. The path must lead to one file: with both `load.js` and `load/index.js` there is
+no link this way, nor when `module.exports` can be something else in a branch.
+`const { x } = require(..)` never means the module, and `x.name()` keeps the rules of
+[A call through a module](#a-call-through-a-module-0803). A `require` inside a function is
+a local value there and is not followed, as before.
+
+`watch` does not read the callers again. When a file is another function now, the links
+that went to the old one are dropped and come back with the next `index`.
 
 In `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` files `<Row />` is a call of `Row` and `<ui.Box>` one of
 `ui.Box`; a name with a small first letter is an HTML element. A

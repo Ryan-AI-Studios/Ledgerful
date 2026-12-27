@@ -6,10 +6,11 @@
 //! lookup by name stays.
 
 use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
-use super::{ambiguous, inline, resolved, unresolved};
+use super::{ambiguous, inline, is_default_export, resolved, unresolved};
 use crate::index::bindings::{BindingInfo, is_use};
 use crate::index::call_facts::{ALSO_FROM, ASSIGNED, FILE_READ, OPEN_NAMES};
 use crate::index::call_graph::ResolutionStatus;
+use crate::index::module_exports::GIVEN_ITSELF;
 use crate::index::module_path::expand_rooted_callee;
 use crate::index::python_builtins::is_python_stdlib;
 use regex::Regex;
@@ -441,6 +442,18 @@ impl ImportIndex {
             .iter()
             .filter_map(|path| self.ids.get(path).copied())
             .collect()
+    }
+
+    /// The one file that a script can mean by `module` (0814): none when two
+    /// exist, such as `x.js` and `x/index.js`.
+    fn only_script_file(&self, file_id: i64, module: &str) -> Option<i64> {
+        if !module.starts_with('.') {
+            return self.script_module(file_id, module);
+        }
+        match self.script_files(file_id, module).as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
     }
 
     /// Whether a relative script import leads to the `index` file at the top of
@@ -1370,10 +1383,16 @@ pub(super) fn resolve_import(
         return None;
     }
     let source = binding.source_path.as_str();
-    match (
-        input.family(input.caller_file_id)?,
-        binding.binding_kind.as_str(),
-    ) {
+    let family = input.family(input.caller_file_id)?;
+    // `import name from ..` or `name = require(..)` of a module that is a
+    // function (0814).
+    if family == Family::Script
+        && matches!(binding.binding_kind.as_str(), "import" | ASSIGNED)
+        && let Some(found) = whole_module(source).and_then(|module| module_itself(input, module))
+    {
+        return Some(found);
+    }
+    match (family, binding.binding_kind.as_str()) {
         (Family::Rust, "use") => resolve_rust(input, imports, name, source, by_name),
         (Family::Script, "import") => resolve_script(input, imports.index, name, source),
         (Family::Python, "from_import") => resolve_python(input, imports, name, source),
@@ -1395,6 +1414,74 @@ pub(super) fn resolve_import(
             .or_else(|| (source.rsplit('.').next() != Some(name)).then(|| unresolved(name))),
         _ => None,
     }
+}
+
+/// The module of an import `source` when its name stands for the whole of it.
+fn whole_module(source: &str) -> Option<&str> {
+    match source.split_once('#') {
+        Some((module, member)) => (member == "default").then_some(module),
+        None => Some(source),
+    }
+}
+
+/// The function that the module `module` of the calling file is (0814). `None`
+/// when it is none, or it is not sure which file is meant.
+fn module_itself(input: &ResolveInput<'_>, module: &str) -> Option<ResolveResult> {
+    let index = input.imports?.index;
+    let file = index.only_script_file(input.caller_file_id, module)?;
+    function_of_module(input, file).map(resolved)
+}
+
+fn only(found: Vec<&ResolveCandidate>) -> Option<&ResolveCandidate> {
+    match found.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// The function that the file `file_id` gives out as itself, by its row
+/// [`GIVEN_ITSELF`].
+fn function_of_module<'a>(input: &ResolveInput<'a>, file_id: i64) -> Option<&'a ResolveCandidate> {
+    let row = input.imports?.bindings.get(&file_id)?.get(GIVEN_ITSELF)?;
+    let in_file = |name: &str| {
+        let mut found = functions(input, name);
+        found.retain(|c| c.file_id == file_id && c.symbol_kind == "Function");
+        only(found)
+    };
+    let mut line = row.source_path.split('\t');
+    match (line.next()?, line.next()?) {
+        ("def", name) => in_file(name),
+        ("expr", own) => written_function(input, file_id, own).or_else(|| in_file(line.next()?)),
+        _ => None,
+    }
+}
+
+/// The function of the file `file_id` that `module.exports = ..` writes, with its
+/// own name `own`: it goes by that name, or by `default`.
+fn written_function<'a>(
+    input: &ResolveInput<'a>,
+    file_id: i64,
+    own: &str,
+) -> Option<&'a ResolveCandidate> {
+    [own, "default"].into_iter().find_map(|name| {
+        let named = input.candidates_by_bare_name.get(name)?;
+        let mut found = input.callable(named);
+        found.retain(|c| c.file_id == file_id && is_default_export(c));
+        only(found)
+    })
+}
+
+/// `require('./module')(..)` (0814).
+pub(crate) fn resolve_required(input: &ResolveInput<'_>, module: &str) -> ResolveResult {
+    module_itself(input, module).unwrap_or_else(|| unresolved(input.callee_name))
+}
+
+/// The own name of the module function, used inside it (0814).
+pub(crate) fn resolve_itself(input: &ResolveInput<'_>) -> ResolveResult {
+    let file = input.caller_file_id;
+    written_function(input, file, input.callee_name)
+        .or_else(|| function_of_module(input, file))
+        .map_or_else(|| unresolved(input.callee_name), resolved)
 }
 
 fn resolve_rust(
@@ -1735,7 +1822,12 @@ pub(crate) fn resolve_loaded(input: &ResolveInput<'_>, evidence: &str) -> Option
         .get(name)
         .map(|all| input.callable(all))
         .unwrap_or_default();
-    methods.retain(|c| c.qualified_name.contains('.') && file.first() == Some(&c.file_id));
+    // `x.name()` is a property of the module function, not that function.
+    methods.retain(|c| {
+        c.qualified_name.contains('.')
+            && file.first() == Some(&c.file_id)
+            && (name == "default" || !is_default_export(c))
+    });
     Some(match methods.as_slice() {
         [] => unresolved(name),
         [one] => resolved(one),
@@ -1773,6 +1865,9 @@ pub(crate) fn resolve_tag(input: &ResolveInput<'_>) -> ResolveResult {
         return unresolved(original);
     };
     let source = binding.source_path.as_str();
+    if let Some(found) = whole_module(source).and_then(|module| module_itself(input, module)) {
+        return found;
+    }
     // A default import has no name of its own; the function often shares it.
     let (module, name) = source.split_once('#').unwrap_or((source, original));
     let index = imports.index;
