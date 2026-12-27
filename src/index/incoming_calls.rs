@@ -3,6 +3,7 @@
 //! Their callers are not read again, so the batch lets go of the callee before
 //! it deletes the rows of its files, and links the call again afterwards.
 
+use crate::index::call_graph::VALUE_EVIDENCE;
 use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE};
 use crate::index::rows::find_file_id_by_exact_path;
 use crate::platform::urn::symbol_urn;
@@ -23,6 +24,12 @@ impl CallFacts {
     /// older release wrote has no facts and proves no change.
     fn still_match(&self, new: &Self) -> bool {
         self == new || (self.scope.is_none() && self.params.is_none())
+    }
+
+    /// The same for a function handed over by name, which has no arguments: a
+    /// target that is now public or keeps its visibility is still meant.
+    fn still_in_sight(&self, new: &Self) -> bool {
+        new.scope.is_none() || self.scope == new.scope
     }
 }
 
@@ -49,6 +56,8 @@ pub(crate) struct IncomingCall {
     symbol_name: String,
     symbol_kind: String,
     facts: CallFacts,
+    /// A function handed over by name (0797): its row goes with its target.
+    value: bool,
     /// The graph store node of the caller.
     source: String,
     /// The graph store node of the callee.
@@ -69,7 +78,7 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
     let mut read = conn
         .prepare(
             "SELECT e.id, e.caller_file_id, cf.file_path, cs.qualified_name, f.file_path, \
-                    s.qualified_name, s.symbol_name, s.symbol_kind, s.metadata \
+                    s.qualified_name, s.symbol_name, s.symbol_kind, s.metadata, e.evidence \
              FROM project_symbols s \
              CROSS JOIN structural_edges e ON e.callee_symbol_id = s.id \
              JOIN project_symbols cs ON cs.id = e.caller_symbol_id \
@@ -93,6 +102,7 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
             let callee_path: String = row.get(4).into_diagnostic()?;
             let qualified_name: String = row.get(5).into_diagnostic()?;
             let metadata: Option<String> = row.get(8).into_diagnostic()?;
+            let evidence: Option<String> = row.get(9).into_diagnostic()?;
             calls.push(IncomingCall {
                 edge_id: row.get(0).into_diagnostic()?,
                 callee_file_id: file_id,
@@ -102,6 +112,7 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
                 symbol_name: row.get(6).into_diagnostic()?,
                 symbol_kind: row.get(7).into_diagnostic()?,
                 facts: call_facts(metadata.as_deref()),
+                value: evidence.is_some_and(|text| text.starts_with(VALUE_EVIDENCE)),
             });
         }
     }
@@ -120,7 +131,8 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
 
 /// Call it after the new symbols of the batch are in. A call gets its callee
 /// back when the file still has it as it was; otherwise it is unresolved, by
-/// name. Returns the `(source, target)` links that the graph store must drop.
+/// name, and a row of a function handed over by name is deleted. Returns the
+/// `(source, target)` links that the graph store must drop.
 pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(String, String)>> {
     let mut find = conn
         .prepare(
@@ -144,6 +156,11 @@ pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(S
         )
         .into_diagnostic()?;
 
+    // A full build has no row for a name without a target.
+    let mut delete = conn
+        .prepare("DELETE FROM structural_edges WHERE id = ?1")
+        .into_diagnostic()?;
+
     let mut linked = HashSet::new();
     let mut unlinked = Vec::new();
     for call in calls {
@@ -159,8 +176,14 @@ pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(S
             )
             .optional()
             .into_diagnostic()?;
-        match found.filter(|(_, metadata)| call.facts.still_match(&call_facts(metadata.as_deref())))
-        {
+        match found.filter(|(_, metadata)| {
+            let new = call_facts(metadata.as_deref());
+            if call.value {
+                call.facts.still_in_sight(&new)
+            } else {
+                call.facts.still_match(&new)
+            }
+        }) {
             Some((symbol_id, _)) => {
                 link.execute(rusqlite::params![
                     call.edge_id,
@@ -171,9 +194,13 @@ pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(S
                 linked.insert((call.source.as_str(), call.target.as_str()));
             }
             None => {
-                unlink
-                    .execute(rusqlite::params![call.edge_id, call.symbol_name])
-                    .into_diagnostic()?;
+                if call.value {
+                    delete.execute([call.edge_id]).into_diagnostic()?;
+                } else {
+                    unlink
+                        .execute(rusqlite::params![call.edge_id, call.symbol_name])
+                        .into_diagnostic()?;
+                }
                 unlinked.push((call.source.as_str(), call.target.as_str()));
             }
         }

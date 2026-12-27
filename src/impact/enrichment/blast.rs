@@ -785,7 +785,7 @@ pub(crate) fn compute_blast_with_removed(
         .any(|e| e.evidence.starts_with(REMOVED_EVIDENCE))
     {
         honesty_notes.push(format!(
-            "Calls that still name a removed function are listed as not resolved; their evidence starts with `{REMOVED_EVIDENCE}`"
+            "Calls and uses that still name a removed function are listed as not resolved; their evidence starts with `{REMOVED_EVIDENCE}`"
         ));
     }
 

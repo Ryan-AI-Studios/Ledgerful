@@ -2,7 +2,7 @@
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
 use crate::index::call_graph::{
-    CallEdge, CallerLookupRow, around_call, lookup_caller_id, resolve_edge,
+    CallEdge, CallerIndex, CallerLookupRow, around_call, keeps_row, lookup_caller_id, resolve_edge,
 };
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::incoming_calls;
@@ -468,9 +468,11 @@ impl IncrementalSyncEngine {
                     })
                     .as_slice()
             };
+            let callers = CallerIndex::new(&caller_lookup);
+            let mut linked = HashSet::new();
             for call in &item.calls {
                 let Some(caller_symbol_id) =
-                    lookup_caller_id(&call.caller_name, call.at, &caller_lookup, all_written)
+                    lookup_caller_id(&call.caller_name, call.at, &callers, all_written)
                 else {
                     continue;
                 };
@@ -487,7 +489,7 @@ impl IncrementalSyncEngine {
                     .get(&file_id)
                     .unwrap_or(&empty_bindings);
                 let caller_module = symbol_maps.module_path_by_file.get(&file_id);
-                let around = around_call(&caller_lookup, call.at, &nesting, all_written);
+                let around = around_call(&callers, call.at, &nesting, all_written);
                 let input = ResolveInput {
                     callee_name: &call.callee_name,
                     caller_file_id: file_id,
@@ -505,6 +507,9 @@ impl IncrementalSyncEngine {
                     reach: Some(Reach::of(&symbol_maps.rust_facts, call, &around)),
                 };
                 let resolved = resolve_edge(call, input);
+                if !keeps_row(call, caller_symbol_id, &resolved, &mut linked) {
+                    continue;
+                }
                 let resolution_status = resolved.status.as_str();
 
                 tx.execute(

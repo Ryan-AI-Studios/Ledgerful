@@ -89,7 +89,8 @@ visibility and number of parameters. Other languages, and Rust rows that a
 release without these facts wrote, are matched by name and kind alone; so is a
 Rust function with neither fact, such as a `pub` one with an unknown attribute.
 Otherwise the call is `UNRESOLVED` under the bare name until the next `index`;
-`watch` does not resolve it again. The call graph reads as `incomplete` after
+`watch` does not resolve it again. The edge of a function handed over by name is
+deleted instead (0797). The call graph reads as `incomplete` after
 every batch until that index.
 
 When one candidate is left, it is `RESOLVED`. That claims only that the others
@@ -217,6 +218,33 @@ relative path, or from an alias as described under
 its specifier is the end of such a path too, a tag with a dot (`<ui.Box>`) never. A value such as `const Row = styled.div` or `memo(..)`, and a class
 component have no function to link to. Such a tag stays `UNRESOLVED`. Minified scripts are
 not read, and a function in a `.min.js`, `.min.mjs` or `.min.cjs` file is never the target of a call (0785).
+
+### A function handed over by name (0797)
+
+In Rust, TypeScript, JavaScript and Python a name that stands as a value inside a
+function gives an edge like a call, with the evidence `value:<name>`: an argument, a
+field or property value (also `{ handler }`), an item of an array or tuple, what is
+assigned, defaulted or returned, the last expression of a block or arrow function,
+`&f`, `f as T`, a side of an operator, a branch of `? :`, `if` or `match`, and a JSX
+attribute `{f}`. Names in types, patterns, imports, exports, keys, labels, member names
+after a dot, and macros that are not read (above) are not. A parameter or local
+variable of the name wins, as for a call.
+
+Such an edge is stored only with a sure target, and no name without one is stored:
+
+- a bare name is a function, never a method, that the same file declares or that an
+  import of the file names, by the rules of a JSX tag (above). A Rust `use` has to
+  lead to the function: step 3 of [A plain call and its import](#a-plain-call-and-its-import-0760),
+  the only function of the name, is not taken, and a glob import names nothing;
+- a Rust path (`module::f`, `Type::f`, `Self::f`) is linked when the steps below find
+  exactly one function or method for it.
+
+A function has one edge to a target: where it also calls it, the call is that edge.
+`watch` deletes such an edge when its target goes away or becomes less visible. It
+does not add one when a target appears later; the next `index` does. Left out: names
+outside any function (constants of a module, `Deno.test(..)` blocks), functions named
+only in attributes (`#[serde(default = "f")]`, `value_parser = f`), and methods that a
+foreign trait or interface asks for.
 
 Language call extractors receive a `&[Symbol]` slice (real qualified names from the index),
 but extractors do not yet consume that slice — plumbing is live for a future consumer.

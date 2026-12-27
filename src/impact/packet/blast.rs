@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 ///
 /// Direction `caller` means `from_*` calls `to_*` (reverse callers of seeds at hop 1).
 /// Direction `callee` means `from_*` calls into a seed's callee (optional forward).
+/// Evidence `value:` means `from_*` hands `to_*` over by name and does not call it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BlastEdge {

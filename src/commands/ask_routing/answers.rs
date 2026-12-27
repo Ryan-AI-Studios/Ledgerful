@@ -8,6 +8,16 @@ use crate::state::layout::Layout;
 
 use super::parse::{CommandDiscoveryIntent, ExactIntent};
 
+/// After a caller or callee whose only link is a function handed over by name
+/// (0797).
+fn by_name_note(only_by_name: bool) -> &'static str {
+    if only_by_name {
+        " (uses it by name, no call)"
+    } else {
+        ""
+    }
+}
+
 pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<String>> {
     fn normalize_symbol(s: &str) -> &str {
         s.rsplit("::").next().unwrap_or(s)
@@ -18,12 +28,16 @@ pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<
             let target_norm = normalize_symbol(target);
             let mut stmt = conn
                 .prepare(
-                    "SELECT DISTINCT pf.file_path, ps.symbol_name, ps.line_start 
+                    "SELECT pf.file_path, ps.symbol_name, ps.line_start,
+                        MAX(IFNULL(ce.evidence, '') LIKE 'value:%')
+                        AND NOT MAX(IFNULL(ce.evidence, '') NOT LIKE 'value:%'
+                            AND IFNULL(ce.evidence, '') NOT LIKE 'scip:%')
                  FROM structural_edges ce 
                  LEFT JOIN project_symbols ps ON ce.caller_symbol_id = ps.id 
                  JOIN project_files pf ON ce.caller_file_id = pf.id 
                  LEFT JOIN project_symbols callee_ps ON ce.callee_symbol_id = callee_ps.id
-                 WHERE callee_ps.symbol_name = ?1 OR ce.unresolved_callee = ?1 OR callee_ps.qualified_name LIKE ?2",
+                 WHERE callee_ps.symbol_name = ?1 OR ce.unresolved_callee = ?1 OR callee_ps.qualified_name LIKE ?2
+                 GROUP BY pf.file_path, ps.symbol_name, ps.line_start",
                 )
                 .into_diagnostic()?;
 
@@ -37,7 +51,8 @@ pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<
                         .map(|l| l.to_string())
                         .unwrap_or_else(|| "?".into());
                     let sym = symbol_name.unwrap_or_else(|| "<top-level>".into());
-                    Ok(format!("- `{}` in {} (line {})", sym, file_path, ln))
+                    let how = by_name_note(row.get(3)?);
+                    Ok(format!("- `{}` in {} (line {}){}", sym, file_path, ln, how))
                 })
                 .into_diagnostic()?;
 
@@ -59,12 +74,16 @@ pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<
         ExactIntent::CalleesOf(target) => {
             let target_norm = normalize_symbol(target);
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT pf.file_path, callee_ps.symbol_name, callee_ps.line_start, ce.unresolved_callee
+                "SELECT pf.file_path, callee_ps.symbol_name, callee_ps.line_start, ce.unresolved_callee,
+                    MAX(IFNULL(ce.evidence, '') LIKE 'value:%')
+                    AND NOT MAX(IFNULL(ce.evidence, '') NOT LIKE 'value:%'
+                        AND IFNULL(ce.evidence, '') NOT LIKE 'scip:%')
                  FROM structural_edges ce 
                  JOIN project_symbols ps ON ce.caller_symbol_id = ps.id 
                  LEFT JOIN project_symbols callee_ps ON ce.callee_symbol_id = callee_ps.id
                  LEFT JOIN project_files pf ON callee_ps.file_id = pf.id
-                 WHERE ps.symbol_name = ?1 OR ps.qualified_name LIKE ?2"
+                 WHERE ps.symbol_name = ?1 OR ps.qualified_name LIKE ?2
+                 GROUP BY pf.file_path, callee_ps.symbol_name, callee_ps.line_start, ce.unresolved_callee"
             ).into_diagnostic()?;
 
             let like_pattern = format!("%{}", target_norm);
@@ -80,7 +99,8 @@ pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<
                         let ln = line_number
                             .map(|l| l.to_string())
                             .unwrap_or_else(|| "?".into());
-                        Ok(format!("- `{}` in {} (line {})", s, fp, ln))
+                        let how = by_name_note(row.get(4)?);
+                        Ok(format!("- `{}` in {} (line {}){}", s, fp, ln, how))
                     } else if let Some(u) = unresolved {
                         Ok(format!("- `{}` (unresolved)", u))
                     } else {

@@ -95,6 +95,7 @@ mod cli_table_style;
 mod cli_update;
 #[cfg(feature = "usage-metrics")]
 mod cli_usage;
+mod cli_value_refs;
 mod cli_verify;
 mod cli_verify_assurance;
 mod cli_verify_base_ref;

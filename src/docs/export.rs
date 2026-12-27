@@ -269,7 +269,8 @@ fn dependency_diagram(shown_from: Edges, in_all: usize) -> String {
 }
 
 const CALLS_NOTE: &str = "Targets are matched by name and path, so a link can be wrong; \
-     calls whose target is not known are not included.";
+     calls whose target is not known are not included. A function handed over by name counts \
+     as a call.";
 
 fn dependency_table(edges: &Edges) -> String {
     table(
