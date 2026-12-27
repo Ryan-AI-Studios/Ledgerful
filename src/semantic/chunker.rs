@@ -306,7 +306,9 @@ impl AstChunker {
                     "symbol" => {
                         symbol_node = Some(capture.node);
                         match capture.node.kind() {
-                            "function_declaration" => kind = SymbolKind::Function,
+                            "function_declaration" | "generator_function_declaration" => {
+                                kind = SymbolKind::Function
+                            }
                             "class_declaration" => kind = SymbolKind::Class,
                             "interface_declaration" => kind = SymbolKind::Interface,
                             "method_definition" => kind = SymbolKind::Method,

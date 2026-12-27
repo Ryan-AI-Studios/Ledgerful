@@ -27,7 +27,10 @@ const TYPESCRIPT_SYMBOLS_SOURCE: &str = r#"
         (method_signature name: (property_identifier) @name) @symbol
         (abstract_method_signature name: (property_identifier) @name) @symbol
         (function_signature name: (identifier) @name) @symbol
+        (generator_function_declaration name: (identifier) @name) @symbol
         (arrow_function) @arrow
+        (function_expression) @arrow
+        (generator_function) @arrow
     "#;
 
 const TYPESCRIPT_TESTS_SOURCE: &str = r#"
@@ -43,6 +46,7 @@ const TYPESCRIPT_IMPORTS_SOURCE: &str = r#"
 
 const TYPESCRIPT_EXPORTS_SOURCE: &str = r#"
         (export_statement declaration: (function_declaration name: (identifier) @export))
+        (export_statement declaration: (generator_function_declaration name: (identifier) @export))
         (export_statement declaration: (class_declaration name: (type_identifier) @export))
         (export_statement declaration: (interface_declaration name: (type_identifier) @export))
         (export_statement declaration: (type_alias_declaration name: (type_identifier) @export))
@@ -55,6 +59,8 @@ const TYPESCRIPT_CHUNKS_SOURCE: &str = r#"
             (interface_declaration name: (type_identifier) @name) @symbol
             (method_definition name: (property_identifier) @name) @symbol
             (export_statement declaration: (function_declaration name: (identifier) @name)) @symbol
+            (generator_function_declaration name: (identifier) @name) @symbol
+            (export_statement declaration: (generator_function_declaration name: (identifier) @name)) @symbol
         "#;
 
 macro_rules! queries {
