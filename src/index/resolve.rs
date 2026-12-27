@@ -18,6 +18,7 @@ use crate::index::test_mapping::is_test_path;
 use std::collections::{HashMap, HashSet};
 
 mod imports;
+mod inline;
 pub use imports::{FileBindings, ImportIndex, Imports};
 pub(crate) use imports::{PathTarget, resolve_loaded, resolve_tag, resolve_value};
 mod reach;
@@ -579,6 +580,11 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
             },
         )
     {
+        return result;
+    }
+
+    // A `use` of an inline module of the file (0800).
+    if !multi_segment && let Some(result) = inline::resolve_inline(input, original) {
         return result;
     }
 

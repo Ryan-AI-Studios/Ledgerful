@@ -354,7 +354,12 @@ fn walk_rust_bindings(node: Node<'_>, content: &str, out: &mut Vec<FileBinding>)
 }
 
 /// Expand a `use` argument node into one binding per bound name.
-fn expand_rust_use_arg(node: Node<'_>, content: &str, prefix: &str, out: &mut Vec<FileBinding>) {
+pub(crate) fn expand_rust_use_arg(
+    node: Node<'_>,
+    content: &str,
+    prefix: &str,
+    out: &mut Vec<FileBinding>,
+) {
     match node.kind() {
         "identifier" | "self" | "super" | "crate" | "metavariable" => {
             let seg = node_text(node, content);
@@ -450,12 +455,12 @@ fn expand_rust_use_arg(node: Node<'_>, content: &str, prefix: &str, out: &mut Ve
                         .map(|c| node_text(c, content))
                         .filter(|s| !s.is_empty())
                 });
-            let source = if !prefix.is_empty() {
-                format!("{prefix}::*")
-            } else if let Some(inner) = path_from_node {
-                format!("{inner}::*")
-            } else {
-                "*".to_string()
+            // `use a::{b::*}` is `a::b::*`.
+            let source = match path_from_node {
+                Some(inner) if prefix.is_empty() => format!("{inner}::*"),
+                Some(inner) => format!("{prefix}::{inner}::*"),
+                None if prefix.is_empty() => "*".to_string(),
+                None => format!("{prefix}::*"),
             };
             out.push(FileBinding {
                 bound_name: "*".to_string(),

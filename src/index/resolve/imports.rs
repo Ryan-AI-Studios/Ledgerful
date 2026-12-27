@@ -352,6 +352,12 @@ impl ImportIndex {
         }
     }
 
+    /// The module of a Rust file as its own paths read it.
+    pub(super) fn own_module(&self, file_id: i64) -> Option<&str> {
+        let at = self.rust.get(&file_id)?;
+        Some(if at.root { "crate" } else { &at.module })
+    }
+
     /// Where the path of a `use`, or of a call written like one, leads.
     pub(crate) fn rust_path(
         &self,
@@ -825,6 +831,25 @@ fn functions<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<&'a ResolveCandida
     matches
 }
 
+/// The functions that the `use path` of the calling file leads to in other
+/// files; none when the path ends elsewhere or cannot be told.
+pub(super) fn used_functions<'a>(
+    input: &ResolveInput<'a>,
+    path: &str,
+) -> Vec<&'a ResolveCandidate> {
+    let mut found = Found::default();
+    if let Some(imports) = input.imports
+        && let UsePath::Local { name, modules } =
+            imports
+                .index
+                .read_use(input.caller_file_id, path, imports.bindings)
+    {
+        let mut seen = HashSet::new();
+        declared(input, imports, &name, &modules, 0, &mut seen, &mut found);
+    }
+    found.functions
+}
+
 /// The function that a name stands for where it is handed over (0797): what the
 /// file declares or imports, as for a JSX tag, or the one function that a Rust
 /// path names. A function that only shares the name is never the answer.
@@ -837,6 +862,9 @@ pub(crate) fn resolve_value(input: ResolveInput<'_>) -> ResolveResult {
     if let Some(reach) = input.reach
         && let Some(result) = super::resolve_own_module(&input, original, &reach.around.scope)
     {
+        return result;
+    }
+    if let Some(result) = super::inline::resolve_inline(&input, original) {
         return result;
     }
     // A bare name is never a method, so `save` of an object literal is not one.

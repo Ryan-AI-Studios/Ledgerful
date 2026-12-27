@@ -20,7 +20,7 @@ pub(crate) const META_MOD_FILE: &str = "modFile";
 
 /// `index_metadata` key and value that say the Rust rows carry these facts.
 pub(crate) const RUST_FACTS_KEY: &str = "rust_call_facts";
-pub(crate) const RUST_FACTS: &str = "3";
+pub(crate) const RUST_FACTS: &str = "4";
 
 #[derive(Debug, Default)]
 struct Declared {

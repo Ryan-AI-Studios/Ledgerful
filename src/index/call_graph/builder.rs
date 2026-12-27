@@ -1,4 +1,5 @@
 use crate::index::bindings::BindingInfo;
+use crate::index::call_facts::INLINE_MODULES;
 use crate::index::content_cache::load_indexed_source;
 use crate::index::languages;
 use crate::index::nesting::{Holder, Item, Nesting, type_of_method};
@@ -141,7 +142,8 @@ impl CallContext {
                 .get(&file_id)
                 .unwrap_or(&empty_bindings);
             let caller_module = self.module_path_by_file.get(&file_id);
-            let around = around_call(&callers, call_edge.at, &nesting, || {
+            let inline = caller_bindings.contains_key(INLINE_MODULES);
+            let around = around_call(&callers, call_edge.at, inline, &nesting, || {
                 written.get_or_init(|| written_symbols(path, content))
             });
             let input = ResolveInput {
@@ -410,20 +412,22 @@ impl<'r> CallerIndex<'r, '_> {
 }
 
 /// What is around the byte `at`. Empty when no function of the file has the
-/// name of what is around it before its own, as nothing needs it then.
+/// name of what is around it before its own and no `use` of the file needs its
+/// module (`inline`, 0800), as nothing needs it then.
 ///
 /// `written` gives all symbols of the file: two modules `tests` share a row.
 /// `nesting` keeps what is read from them for the other calls of the file.
 pub(crate) fn around_call<'w>(
     callers: &CallerIndex<'_, '_>,
     at: Option<usize>,
+    inline: bool,
     nesting: &OnceCell<Nesting<'w>>,
     written: impl FnOnce() -> &'w [CallerLookupRow],
 ) -> Around {
     let Some(at) = at.and_then(|at| i64::try_from(at).ok()) else {
         return Around::default();
     };
-    if !callers.namespaced {
+    if !callers.namespaced && !inline {
         return Around::default();
     }
     nesting

@@ -1,0 +1,168 @@
+use crate::index::bindings::bindings_to_map;
+use crate::index::call_facts::add_call_facts;
+use crate::index::references::extract_file_bindings;
+use crate::index::resolve::{
+    Around, FileBindings, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, RustFacts,
+    build_resolve_maps, file_facts, resolve_callee, resolve_candidate_from_row,
+};
+use std::collections::HashMap;
+use std::path::Path;
+
+const FILES: [&str; 2] = ["src/other.rs", "src/far.rs"];
+
+/// The answer for `name()` in `src/other.rs`, whose text is `text`, at a place
+/// written `modules|scope`: a function of `functions`, or a status.
+/// `src/far.rs` declares `help`.
+fn call(text: &str, functions: &[&str], place: &str, name: &str) -> String {
+    let mut candidates = Vec::new();
+    let mut targets = Vec::new();
+    let declared = functions
+        .iter()
+        .map(|function| (0, *function))
+        .chain([(1, "help")]);
+    for (id, (file_id, function)) in declared.enumerate() {
+        let bare = function.rsplit("::").next().unwrap();
+        candidates.push(resolve_candidate_from_row(
+            id as i64,
+            file_id,
+            bare.to_string(),
+            function.to_string(),
+            "Function".to_string(),
+        ));
+        targets.push(if file_id == 0 {
+            function.to_string()
+        } else {
+            format!("far {function}")
+        });
+    }
+    let (by_bare, by_qualified) = build_resolve_maps(candidates);
+    let files = || {
+        FILES
+            .iter()
+            .enumerate()
+            .map(|(id, path)| (id as i64, *path))
+    };
+    let index = ImportIndex::new(Path::new("no-such-root"), files());
+    let path = Path::new(FILES[0]);
+    let mut rows = extract_file_bindings(path, text).unwrap().unwrap();
+    add_call_facts(path, text, &mut rows).unwrap();
+    let bindings: FileBindings = HashMap::from([(0, bindings_to_map(&rows))]);
+    let facts = RustFacts::default();
+    let (modules, scope) = place.split_once('|').unwrap();
+    let around = Around {
+        modules: modules.to_string(),
+        scope: scope.to_string(),
+    };
+    let result = resolve_callee(ResolveInput {
+        callee_name: name,
+        caller_file_id: 0,
+        candidates_by_bare_name: &by_bare,
+        candidates_by_qualified: &by_qualified,
+        caller_module_path: Some("crate::other"),
+        caller_bindings: &bindings[&0],
+        module_path_by_file: &HashMap::new(),
+        rust_method_call: None,
+        files: &file_facts(files()),
+        imports: Some(Imports {
+            index: &index,
+            bindings: &bindings,
+        }),
+        reach: Some(Reach {
+            facts: &facts,
+            args: None,
+            method: false,
+            around: &around,
+        }),
+    });
+    match result.callee_symbol_id {
+        Some(id) => targets[id as usize].clone(),
+        None => result.status.as_str().to_string(),
+    }
+}
+
+/// `help` outside, one in `test_util`, and `tests` with `uses`.
+fn with(uses: &str) -> String {
+    format!(
+        "pub fn help() {{}}\nmod test_util {{ pub fn help() {{}} }}\n\
+         mod tests {{ {uses} fn a() {{ help(); }} }}\n"
+    )
+}
+
+const BOTH: [&str; 2] = ["help", "test_util::help"];
+
+#[test]
+fn a_use_of_a_sibling_module_leads_to_its_function() {
+    for uses in [
+        "use super::test_util::*;",
+        "use super::test_util::help;",
+        "use crate::other::test_util::help;",
+        "use super::{test_util::*};",
+        "use super::{test_util::help};",
+        // The name goes before a glob.
+        "use super::*; use super::test_util::help;",
+        "use std::fmt::*; use super::test_util::*;",
+        // The `use` of a function body.
+        "fn b() { use super::test_util::help; }",
+    ] {
+        let place = if uses.starts_with("fn b") {
+            "tests|tests::b"
+        } else {
+            "tests|tests::a"
+        };
+        let found = call(&with(uses), &BOTH, place, "help");
+        assert_eq!(found, "test_util::help", "{uses}");
+    }
+    let alias = with("use super::test_util::help as h;");
+    assert_eq!(
+        call(&alias, &BOTH, "tests|tests::a", "h"),
+        "test_util::help"
+    );
+}
+
+#[test]
+fn super_keeps_leading_outside_and_two_globs_are_ambiguous() {
+    for (uses, expected) in [
+        ("use super::*;", "help"),
+        ("use super::help;", "help"),
+        ("use super::*; use super::test_util::*;", "AMBIGUOUS"),
+        ("use super::test_util::*; use crate::far::*;", "AMBIGUOUS"),
+    ] {
+        let found = call(&with(uses), &BOTH, "tests|tests::a", "help");
+        assert_eq!(found, expected, "{uses}");
+    }
+    let text = "mod a { pub fn help() {} }\nmod b { pub fn help() {} }\n\
+                mod tests { use super::a::*; use super::b::*; fn t() { help(); } }\n";
+    let found = call(text, &["a::help", "b::help"], "tests|tests::t", "help");
+    assert_eq!(found, "AMBIGUOUS");
+    // `super::*` also gives what the module above takes.
+    let text = "use crate::far::help;\nmod test_util { pub fn help() {} }\n\
+                mod tests { use super::*; use super::test_util::*; }\n";
+    let found = call(text, &["test_util::help"], "tests|tests::a", "help");
+    assert_eq!(found, "AMBIGUOUS");
+}
+
+#[test]
+fn a_use_of_one_module_does_not_count_in_another() {
+    let text = "fn run() { fn help() {} }\nmod test_util { pub fn help() {} }\n\
+                mod uses { use super::test_util::*; }\nmod tests { fn a() { help(); } }\n";
+    let functions = ["run::help", "test_util::help"];
+    for (place, expected) in [
+        ("|other", "UNRESOLVED"),
+        ("tests|tests::a", "UNRESOLVED"),
+        ("uses|uses::a", "test_util::help"),
+    ] {
+        assert_eq!(call(text, &functions, place, "help"), expected, "{place}");
+    }
+    // Nor the `use` of one function body in another.
+    let text = with("fn b() { use super::test_util::*; }");
+    assert_eq!(call(&text, &BOTH, "tests|tests::a", "help"), "UNRESOLVED");
+}
+
+#[test]
+fn a_module_that_is_no_test_shares_the_row_outside_the_tests() {
+    let text = "fn run() { fn help() {} }\nmod util { pub fn help() {} }\n\
+                mod user { use super::util::help; }\nmod bare { fn b() { help(); } }\n";
+    let functions = ["run::help", "help"];
+    assert_eq!(call(text, &functions, "user|user::a", "help"), "help");
+    assert_eq!(call(text, &functions, "bare|bare::b", "help"), "UNRESOLVED");
+}

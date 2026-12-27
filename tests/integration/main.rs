@@ -90,6 +90,7 @@ mod cli_services_diff_populated;
 mod cli_session;
 mod cli_session_notice;
 mod cli_setup;
+mod cli_sibling_helpers;
 mod cli_sparse_empty_states;
 mod cli_surfaces;
 mod cli_symbols;

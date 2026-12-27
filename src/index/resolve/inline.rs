@@ -1,0 +1,286 @@
+//! A `use` of one inline module names a function of another of the same file
+//! (0800), as a test module does with the helpers of a second one.
+//!
+//! Such a file has rows that say where each `use` and each function stands (see
+//! `languages::rust::use_places`). Only the `use` of the module that the call is
+//! in counts.
+
+use super::{ResolveCandidate, ResolveInput, ResolveResult};
+use super::{ambiguous, imports, resolved, unresolved};
+use crate::index::call_facts::{DECLARED_IN, INLINE_MODULES, USED_IN};
+use std::collections::HashSet;
+
+/// A `use` of a name, or a glob.
+#[derive(Debug, Clone, Copy)]
+struct Used<'a> {
+    module: &'a str,
+    /// The function whose body holds it, or an empty text.
+    function: &'a str,
+    public: bool,
+    path: &'a str,
+}
+
+/// What the paths of the `use` in sight lead to.
+struct Search<'s, 'a> {
+    input: &'s ResolveInput<'a>,
+    /// The inline modules of the calling file.
+    modules: HashSet<&'a str>,
+    /// Module and name, so that globs that lead to one another end.
+    seen: HashSet<(String, String)>,
+    /// Functions of the calling file.
+    here: Vec<&'a ResolveCandidate>,
+    elsewhere: Vec<&'a ResolveCandidate>,
+}
+
+/// The answer for the plain call, or the value, `name` of a file with such rows.
+/// `None` leaves it to the other rules.
+pub(super) fn resolve_inline<'a>(input: &ResolveInput<'a>, name: &str) -> Option<ResolveResult> {
+    let around = input.reach?.around;
+    let modules = &input.caller_bindings.get(INLINE_MODULES)?.source_path;
+    // In the module of the call, or in a function around it.
+    let in_sight = |module: &str, function: &str| {
+        module == around.modules
+            && (function.is_empty() || around.scope.split("::").any(|part| part == function))
+    };
+
+    // A function of the module itself goes before any import.
+    let declared = declared(input, name);
+    if declared
+        .iter()
+        .any(|(module, function)| in_sight(module, function))
+    {
+        return None;
+    }
+
+    let named = uses(input, name);
+    let globs = uses(input, "*");
+    let elsewhere = !declared.is_empty() || !named.is_empty() || !globs.is_empty();
+    let sighted = |used: &[Used<'a>]| -> Vec<Used<'a>> {
+        used.iter()
+            .copied()
+            .filter(|used| in_sight(used.module, used.function))
+            .collect()
+    };
+    let (named, globs) = (sighted(&named), sighted(&globs));
+
+    let mut search = Search {
+        input,
+        modules: modules.lines().collect(),
+        seen: HashSet::new(),
+        here: Vec::new(),
+        elsewhere: Vec::new(),
+    };
+    // A name that is taken goes before the globs.
+    let mut chosen = if named.is_empty() {
+        globs.clone()
+    } else {
+        named.clone()
+    };
+    // And the `use` of a function body before that of its module.
+    if !named.is_empty() && chosen.iter().any(|used| !used.function.is_empty()) {
+        chosen.retain(|used| !used.function.is_empty());
+    }
+    for used in &chosen {
+        search.follow(used, name, &around.modules);
+    }
+
+    if !search.here.is_empty() {
+        let mut found = search.here;
+        found.extend(search.elsewhere);
+        found.sort_by_key(|c| c.symbol_id);
+        found.dedup_by_key(|c| c.symbol_id);
+        return Some(match found.as_slice() {
+            [one] => resolved(one),
+            _ => ambiguous(name),
+        });
+    }
+    // What a `use` of the module names elsewhere is for the other rules.
+    if !named.is_empty() || globs.iter().any(|glob| input.can_bring_in(glob.path)) {
+        return None;
+    }
+    // Nothing in sight gives the name, and a `use` of another module never does.
+    elsewhere.then(|| unresolved(name))
+}
+
+impl<'a> Search<'_, 'a> {
+    /// Add what `used`, a taken name or a glob, gives for `name` to the module
+    /// `user`.
+    fn follow(&mut self, used: &Used<'a>, name: &str, user: &str) {
+        let (prefix, taken) = match used.path.strip_suffix("::*") {
+            Some(prefix) => (prefix, name),
+            None => match used.path.rsplit_once("::") {
+                Some((prefix, last)) if last != "self" => (prefix, last),
+                _ => return,
+            },
+        };
+        if let Some(module) = self.module_here(prefix, used.module) {
+            self.offers(module, taken, user);
+            return;
+        }
+        // A glob names no function itself, so `taken` is asked of its module.
+        let path = format!("{}::{taken}", self.from_file(prefix, used.module));
+        let found = imports::used_functions(self.input, &path);
+        self.elsewhere.extend(found);
+    }
+
+    /// Add what the module `module` of the calling file has under `name` for the
+    /// module `user`: its own function, else what it takes, else its globs.
+    fn offers(&mut self, module: String, name: &str, user: &str) {
+        if !self.seen.insert((module.clone(), name.to_string())) {
+            return;
+        }
+        if declared(self.input, name)
+            .iter()
+            .any(|(owner, function)| *owner == module && function.is_empty())
+        {
+            self.here.extend(rows(self.input, &module, name));
+            return;
+        }
+        // A private `use` is for its module and the modules inside it.
+        let gives = |used: &Used<'_>| {
+            used.module == module
+                && used.function.is_empty()
+                && (used.public || holds(&module, user))
+        };
+        let mut next = uses(self.input, name);
+        next.retain(gives);
+        if next.is_empty() {
+            next = uses(self.input, "*");
+            next.retain(gives);
+        }
+        for used in next {
+            self.follow(&used, name, &module);
+        }
+    }
+
+    /// The module of the calling file that `prefix`, written in `from`, names;
+    /// empty for the file itself.
+    fn module_here(&self, prefix: &str, from: &str) -> Option<String> {
+        let first = prefix.split("::").next()?;
+        let found = if first == "crate" {
+            let rest = prefix.strip_prefix(self.own_module()?)?;
+            match rest.strip_prefix("::") {
+                Some(module) => module.to_string(),
+                None if rest.is_empty() => String::new(),
+                None => return None,
+            }
+        } else {
+            let mut parts = segments(from);
+            // `use util::help` names a child of the module it stands in.
+            if !matches!(first, "self" | "super") {
+                let mut child = parts.clone();
+                child.push(first);
+                if !self.modules.contains(child.join("::").as_str()) {
+                    return None;
+                }
+            }
+            walk(&mut parts, prefix)?;
+            parts.join("::")
+        };
+        (found.is_empty() || self.modules.contains(found.as_str())).then_some(found)
+    }
+
+    /// `prefix`, written in `from`, as the file itself would write it.
+    fn from_file(&self, prefix: &str, from: &str) -> String {
+        let relative = matches!(prefix.split("::").next(), Some("self" | "super"));
+        let Some(own) = self.own_module().filter(|_| relative) else {
+            return prefix.to_string();
+        };
+        let mut parts = segments(own);
+        parts.extend(segments(from));
+        match walk(&mut parts, prefix) {
+            Some(()) => parts.join("::"),
+            None => prefix.to_string(),
+        }
+    }
+
+    fn own_module(&self) -> Option<&'a str> {
+        let index = self.input.imports?.index;
+        index.own_module(self.input.caller_file_id)
+    }
+}
+
+fn segments(module: &str) -> Vec<&str> {
+    module.split("::").filter(|part| !part.is_empty()).collect()
+}
+
+/// Read `path` from the module `parts`; `None` when a `super` leads out of it.
+fn walk<'p>(parts: &mut Vec<&'p str>, path: &'p str) -> Option<()> {
+    for part in path.split("::") {
+        match part {
+            "self" => {}
+            "super" => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(())
+}
+
+/// Whether the module `inner` is `module` or inside it.
+fn holds(module: &str, inner: &str) -> bool {
+    module.is_empty()
+        || inner
+            .strip_prefix(module)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
+/// The modules and functions of the calling file that declare a function `name`.
+fn declared<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<(&'a str, &'a str)> {
+    input
+        .caller_bindings
+        .get(&format!("{DECLARED_IN}{name}"))
+        .into_iter()
+        .flat_map(|row| row.source_path.lines())
+        .filter_map(|line| line.split_once('\t'))
+        .collect()
+}
+
+/// The `use` of the calling file that bind `name`, or its globs for `*`.
+fn uses<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<Used<'a>> {
+    input
+        .caller_bindings
+        .get(&format!("{USED_IN}{name}"))
+        .into_iter()
+        .flat_map(|row| row.source_path.lines())
+        .filter_map(|line| {
+            let mut fields = line.splitn(4, '\t');
+            Some(Used {
+                module: fields.next()?,
+                function: fields.next()?,
+                public: fields.next()? == "pub",
+                path: fields.next()?,
+            })
+        })
+        .collect()
+}
+
+/// The row of the function `name` of `module`: the one with the module in its
+/// name, else the one that all of this name outside the tests share.
+fn rows<'a>(input: &ResolveInput<'a>, module: &str, name: &str) -> Vec<&'a ResolveCandidate> {
+    let mut here: Vec<&ResolveCandidate> = input
+        .candidates_by_bare_name
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c.file_id == input.caller_file_id
+                && c.symbol_kind == "Function"
+                && input
+                    .reach
+                    .is_none_or(|reach| reach.allows(c, input.caller_file_id))
+        })
+        .collect();
+    let own = format!("{module}::{name}");
+    if here.iter().any(|c| c.qualified_name == own) {
+        here.retain(|c| c.qualified_name == own);
+    } else {
+        here.retain(|c| !c.qualified_name.contains("::") && !c.qualified_name.contains('.'));
+    }
+    here
+}
+
+#[cfg(test)]
+#[path = "inline_tests.rs"]
+mod tests;
