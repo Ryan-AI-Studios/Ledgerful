@@ -34,27 +34,28 @@ fn parser_of(file: &str) -> Parser {
 /// 0804: the extractors read one file after another, so the last trees are kept.
 #[test]
 fn a_text_that_was_just_read_is_not_parsed_again() {
-    let root = |file: &str, text: &str| {
+    let read = |file: &str, text: &str| {
         let tree = parse(&mut parser_of(file), text).expect("tree");
-        // A kept tree has the same nodes; the clone here keeps it alive.
-        (tree.root_node().id(), tree)
+        // Each clone has a root of its own above the same nodes. The clone here
+        // keeps them alive.
+        (tree.root_node().child(0).expect("node").id(), tree)
     };
-    let (first, _a) = root("a.rs", "fn a() {}");
-    assert_eq!(root("b.rs", "fn a() {}").0, first, "same text");
-    let (python, _b) = root("a.py", "fn a() {}");
+    let (first, _a) = read("a.rs", "fn a() {}");
+    assert_eq!(read("b.rs", "fn a() {}").0, first, "same text");
+    let (python, _b) = read("a.py", "fn a() {}");
     assert_ne!(python, first, "another language");
-    assert_eq!(root("a.rs", "fn a() {}").0, first, "still kept");
-    let (other, tree) = root("a.rs", "fn b() {}");
+    assert_eq!(read("a.rs", "fn a() {}").0, first, "still kept");
+    let (other, tree) = read("a.rs", "fn b() {}");
     assert_ne!(other, first, "another text of the same length");
     assert_eq!(tree.root_node().end_byte(), 9);
-    assert_eq!(root("a.rs", "fn a() {}").0, first, "used last but one");
-    let (_, _c) = root("a.rs", "fn c() {}");
-    let (_, _d) = root("a.rs", "fn d() {}");
-    assert_ne!(root("a.rs", "fn a() {}").0, first, "gone after two others");
+    assert_eq!(read("a.rs", "fn a() {}").0, first, "used last but one");
+    let (_, _c) = read("a.rs", "fn c() {}");
+    let (_, _d) = read("a.rs", "fn d() {}");
+    assert_ne!(read("a.rs", "fn a() {}").0, first, "gone after two others");
     KEPT.with_borrow(|kept| assert_eq!(kept.len(), KEPT_TREES));
 
     let long = format!("fn a() {{}}{}", " ".repeat(MAX_KEPT_TEXT));
-    let (_, _long) = root("a.rs", &long);
+    let (_, _long) = read("a.rs", &long);
     KEPT.with_borrow(|kept| assert!(kept.iter().all(|p| p.text.len() < 100)));
 }
 
