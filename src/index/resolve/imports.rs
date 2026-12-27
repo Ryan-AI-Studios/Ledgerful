@@ -964,6 +964,139 @@ pub(super) fn functions<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<&'a Res
     matches
 }
 
+/// The functions `name` of the module `module`, `crate::imp::small`, of the crate
+/// `krate`, and with a type at its end the methods of that type (0806). The
+/// module can be a file or stand in one.
+pub(super) fn functions_in<'a>(
+    input: &ResolveInput<'a>,
+    index: &ImportIndex,
+    krate: &str,
+    module: &str,
+    name: &str,
+) -> Vec<&'a ResolveCandidate> {
+    let method = module
+        .rsplit_once("::")
+        .map(|(module, type_name)| (module, format!("{type_name}.{name}")));
+    let mut found: Vec<&ResolveCandidate> = input
+        .candidates_by_bare_name
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter(|c| super::is_callable_kind(&c.symbol_kind) && !input.minified(c.file_id))
+        .collect();
+    found.retain(|c| {
+        let module = if !c.qualified_name.contains('.') {
+            module
+        } else if let Some((above, method)) = &method
+            && c.qualified_name == *method
+        {
+            *above
+        } else {
+            return false;
+        };
+        let Some(at) = index.rust.get(&c.file_id).filter(|at| at.krate == krate) else {
+            return false;
+        };
+        // What follows the module of the file is the inline module.
+        let inline = |file: &str| match module.strip_prefix(file)? {
+            "" => Some(""),
+            rest => rest.strip_prefix("::"),
+        };
+        // Only the file itself calls the root of a program `crate`.
+        let as_root = at.root && c.file_id == input.caller_file_id;
+        let stands_in = [inline(&at.module), inline("crate").filter(|_| as_root)];
+        let Some(reach) = input.reach else {
+            return false;
+        };
+        let mut modules = reach.facts.inline_modules(c.symbol_id);
+        // `one::help` inside a function has no module.
+        let nested = c.qualified_name.contains("::")
+            && reach.facts.inline_modules(c.symbol_id).all(str::is_empty);
+        !nested
+            && modules.any(|own| stands_in.contains(&Some(own)))
+            && reach.allows(c, input.caller_file_id)
+    });
+    found
+}
+
+/// The function that the path of a Rust call names (0806), such as
+/// `super::small::add` or `imp::large::add` after `use crate::imp;`. The path is
+/// read from the module that the call is in. `None` leaves it to the other rules.
+pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option<ResolveResult> {
+    let index = input.imports?.index;
+    let krate = &index.rust.get(&input.caller_file_id)?.krate;
+    let own = index.own_module(input.caller_file_id)?;
+    let (path, name) = normalized.rsplit_once('.')?;
+    let path = path.replace('.', "::");
+    let around = input.reach?.around.modules.as_str();
+    let here = match around {
+        "" => own.to_string(),
+        _ => module_below(own, &[around]),
+    };
+
+    // The function of the module that `path`, written in `from`, names.
+    let find = |from: &str, path: &str| {
+        let module = module_from(from, path)?;
+        let mut found = functions_in(input, index, krate, &module, name);
+        // `main.rs` and `lib.rs` are both `crate`.
+        if found.len() > 1 {
+            found.retain(|c| c.file_id == input.caller_file_id);
+        }
+        match found.as_slice() {
+            [one] => Some(resolved(one)),
+            _ => None,
+        }
+    };
+
+    if let Some(found) = find(&here, &path) {
+        return Some(found);
+    }
+    let (first, rest) = path.split_once("::").unwrap_or((&path, ""));
+    if matches!(first, "crate" | "self" | "super") {
+        return None;
+    }
+    // The bindings do not say in which module of the file a `use` stands.
+    let mut froms = vec![here.as_str(), own];
+    froms.dedup();
+    let through = |used: &str| {
+        let used = match rest {
+            "" => used.to_string(),
+            rest => format!("{used}::{rest}"),
+        };
+        froms.iter().find_map(|from| find(from, &used))
+    };
+    if let Some(binding) = input.caller_bindings.get(first)
+        && binding.binding_kind == "use"
+    {
+        let used = binding.source_path.as_str();
+        return through(used.strip_suffix("::self").unwrap_or(used));
+    }
+    let globs = input.caller_bindings.get("*")?;
+    globs
+        .source_path
+        .lines()
+        .filter_map(|glob| glob.strip_suffix("::*"))
+        .find_map(|glob| through(&format!("{glob}::{first}")))
+}
+
+/// The module that `path`, written in the module `from`, names.
+fn module_from(from: &str, path: &str) -> Option<String> {
+    if path == "crate" || path.starts_with("crate::") {
+        return Some(path.to_string());
+    }
+    let mut parts: Vec<&str> = from.split("::").collect();
+    for part in path.split("::") {
+        match part {
+            "self" => {}
+            "super" => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("::"))
+}
+
 /// The functions that the `use path` of the calling file leads to in other
 /// files; none when the path ends elsewhere or cannot be told.
 pub(super) fn used_functions<'a>(
@@ -1140,6 +1273,15 @@ fn declared<'a>(
             continue;
         }
         let before = found.functions.len();
+        let exact = functions_in(input, imports.index, krate, module, name);
+        found.functions.extend(
+            exact
+                .into_iter()
+                .filter(|c| !c.qualified_name.contains('.')),
+        );
+        if found.functions.len() > before {
+            continue;
+        }
         found
             .functions
             .extend(functions(input, name).into_iter().filter(|c| {

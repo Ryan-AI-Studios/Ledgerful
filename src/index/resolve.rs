@@ -27,7 +27,7 @@ pub(crate) use module_calls::resolve_module_call;
 mod reach;
 pub use reach::{Around, Reach, RustFacts};
 pub(crate) use reach::{
-    META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
+    META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
 };
 
 /// Callable kinds accepted as call targets (locked kind-filter decision).
@@ -545,11 +545,26 @@ fn resolve_own_module(input: &ResolveInput<'_>, name: &str, scope: &str) -> Opti
                 .reach
                 .is_some_and(|reach| reach.hides(c, input.caller_file_id))
         })
-        .filter_map(|c| Some((c, c.qualified_name.rsplit_once("::")?.0)))
-        .filter(|(_, owner)| {
-            scope
-                .strip_prefix(owner)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        .filter_map(|c| {
+            let owner = c.qualified_name.rsplit_once("::").map(|(owner, _)| owner);
+            let owner = owner.filter(|owner| {
+                scope
+                    .strip_prefix(owner)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+            });
+            // One of the module that the call is in, whatever its row is called (0806).
+            let beside = || {
+                let reach = input.reach?;
+                let modules = reach.around.modules.as_str();
+                let own = !modules.is_empty()
+                    && !c.qualified_name.contains('.')
+                    && reach
+                        .facts
+                        .inline_modules(c.symbol_id)
+                        .any(|own| own == modules);
+                own.then_some(modules)
+            };
+            Some((c, owner.or_else(beside)?))
         })
         .max_by_key(|(_, owner)| owner.len())
         .map(|(c, _)| resolved(c))
@@ -599,6 +614,14 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
 
     // A plain call follows its import (0760).
     if !multi_segment && let Some(result) = imports::resolve_import(input, original, true) {
+        return result;
+    }
+
+    // The path of a Rust call, also into and out of inline modules (0806).
+    if multi_segment
+        && input.family(input.caller_file_id) == Some(Family::Rust)
+        && let Some(result) = imports::resolve_path(input, &normalized)
+    {
         return result;
     }
 

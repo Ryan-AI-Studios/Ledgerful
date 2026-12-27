@@ -22,7 +22,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     let mut symbols = Vec::new();
-    let mut places = Vec::new();
+    let mut places: Vec<Place> = Vec::new();
 
     while let Some(m) = matches.next() {
         let mut name = String::new();
@@ -286,7 +286,8 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     }
 
     crate::index::nesting::name_namesakes(&mut symbols);
-    test_twins::separate(&mut symbols, &places);
+    test_twins::separate(&mut symbols, &mut places);
+    test_twins::separate_modules(&mut symbols, &mut places);
     call_facts::merge(&mut symbols);
     Ok(Some(symbols))
 }

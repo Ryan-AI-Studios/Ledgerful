@@ -313,6 +313,17 @@ fn rows<'a>(input: &ResolveInput<'a>, module: &str, name: &str) -> Vec<&'a Resol
                     .is_none_or(|reach| reach.allows(c, input.caller_file_id))
         })
         .collect();
+    // Modules for several builds share a row, which has the name of one.
+    let stands_in = |c: &ResolveCandidate| {
+        let facts = input.reach.map(|reach| reach.facts);
+        !module.is_empty()
+            && !c.qualified_name.contains('.')
+            && facts.is_some_and(|facts| facts.inline_modules(c.symbol_id).any(|own| own == module))
+    };
+    if here.iter().any(|c| stands_in(c)) {
+        here.retain(|c| stands_in(c));
+        return here;
+    }
     let own = format!("{module}::{name}");
     if here.iter().any(|c| c.qualified_name == own) {
         here.retain(|c| c.qualified_name == own);

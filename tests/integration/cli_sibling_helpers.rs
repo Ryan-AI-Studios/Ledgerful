@@ -177,9 +177,9 @@ fn a_use_of_a_sibling_module_reaches_its_helper__slow() {
         "src/c11.rs:run -> run::help11:2",
         "src/c12.rs:a -> help12:1",
         "src/c12.rs:run -> help12:1",
-        // Two modules that are no tests share one row, that of the later one.
-        "src/c13.rs:a -> help13:6",
-        "src/c13.rs:run -> help13:6",
+        // A module that is no test one (0806).
+        "src/c13.rs:a -> util::help13:6",
+        "src/c13.rs:run -> help13:1",
         // The function of `test_util` is private.
         "src/c14.rs:a -> help14:1",
         "src/c14.rs:run -> help14:1",
