@@ -358,10 +358,27 @@ pub fn run(config: &Config, state_dir: &Path, team_secret: &[u8]) -> miette::Res
 
         match apply::apply(&bundle, &mut conn, &peer_keys) {
             Ok(report) => {
+                let repaired = if report.repaired > 0 {
+                    format!(" ({} repaired)", report.repaired)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "Applied {}: {} inserted, {} updated, {} skipped",
-                    label, report.inserted, report.updated, report.skipped
+                    "Applied {}: {} inserted, {} updated{}, {} skipped",
+                    label, report.inserted, report.updated, repaired, report.skipped
                 );
+                for (tx_id, reason) in &report.errors {
+                    // The id comes from the other device.
+                    let tx_id = tx_id.escape_debug();
+                    eprintln!("Warning: {label}: entry {tx_id}: {reason}");
+                    log_ev(
+                        state_dir,
+                        EVENT_ERROR,
+                        false,
+                        Some(label.as_str()),
+                        Some(&format!("entry {tx_id}: {reason}")),
+                    );
+                }
                 imported += report.inserted;
                 updated += report.updated;
                 skipped += report.skipped;

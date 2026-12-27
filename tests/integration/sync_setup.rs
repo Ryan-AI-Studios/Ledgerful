@@ -803,6 +803,7 @@ fn verify_json_verdicts_signed_tampered_missing__slow() {
         entry_count: 0,
         entries: vec![],
         tombstones: vec![],
+        provenance: Default::default(),
     };
     let (zip, _) = Bundle::build(&mut manifest, &sign_key).unwrap();
     let enc = Bundle::encrypt(&zip, TEST_SECRET.as_bytes()).unwrap();
@@ -898,6 +899,7 @@ fn verify_json_verdicts_signed_tampered_missing__slow() {
         entry_count: 0,
         entries: vec![],
         tombstones: vec![],
+        provenance: Default::default(),
     };
     let (fzip, _) = Bundle::build(&mut foreign_manifest, &foreign).unwrap();
     let fenc = Bundle::encrypt(&fzip, TEST_SECRET.as_bytes()).unwrap();
