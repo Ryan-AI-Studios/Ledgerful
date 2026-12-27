@@ -146,7 +146,7 @@ fn count_constructors(type_node: Node) -> usize {
 }
 
 /// `above` holds the nodes above `node`, the root first; see
-/// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
+/// [`crate::index::syntax_tree::Surroundings`] for why the walk carries them.
 fn collect_edges<'t>(
     file: &JavaFile,
     node: Node<'t>,

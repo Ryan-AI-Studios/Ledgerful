@@ -24,7 +24,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
 }
 
 /// `above` holds the nodes above `node`, the root first; see
-/// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
+/// [`crate::index::syntax_tree::Surroundings`] for why the walk carries them.
 fn collect_py_call_edges<'t>(
     path: &Path,
     node: tree_sitter::Node<'t>,
