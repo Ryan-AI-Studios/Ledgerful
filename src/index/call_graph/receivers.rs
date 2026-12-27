@@ -826,7 +826,7 @@ mod tests {
     fn module_at(file: &str, content: &str, receiver: &str) -> Vec<String> {
         let at = content.find('@').unwrap();
         let content = content.replacen('@', "", 1);
-        read(file, &content)
+        let mut modules: Vec<String> = read(file, &content)
             .map(|scopes| scopes.find(receiver, at))
             .unwrap_or_default()
             .into_iter()
@@ -834,7 +834,10 @@ mod tests {
                 Some(member) => format!("{}:{member}", of.module),
                 None => of.module,
             })
-            .collect()
+            .collect();
+        // Their order says nothing.
+        modules.sort_unstable();
+        modules
     }
 
     #[test]
