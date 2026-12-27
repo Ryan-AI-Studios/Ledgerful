@@ -112,6 +112,25 @@ pub(crate) fn add(content: &str, bindings: &mut Vec<FileBinding>) -> Result<()> 
     Ok(())
 }
 
+/// Whether the macro call `node` can bring in names: it is `include!`, or holds
+/// one, a `use` or a `mod`. A word of a text or a comment does not count.
+fn brings_in(node: Node<'_>, content: &str) -> bool {
+    let mut cursor = node.walk();
+    let mut nodes = vec![node];
+    while let Some(node) = nodes.pop() {
+        let found = match node.kind() {
+            "use" | "mod" => true,
+            "identifier" => node.utf8_text(content.as_bytes()) == Ok("include"),
+            _ => false,
+        };
+        if found {
+            return true;
+        }
+        nodes.extend(node.children(&mut cursor));
+    }
+    false
+}
+
 fn read(root: Node<'_>, content: &str) -> Read {
     let mut read = Read {
         places: vec![Place::default()],
@@ -165,11 +184,7 @@ fn read(root: Node<'_>, content: &str) -> Read {
             }
             "impl_item" | "trait_item" => in_type = true,
             "macro_invocation" => {
-                let written = text(node);
-                let mut words = written.split(|c: char| !c.is_alphanumeric() && c != '_');
-                if written.starts_with("include!")
-                    || words.any(|word| matches!(word, "use" | "mod"))
-                {
+                if brings_in(node, content) {
                     read.used.push(Used {
                         place,
                         public: true,
@@ -258,6 +273,29 @@ mod tests {
                 "#use:a=,,,util::a",
             ]
         );
+    }
+
+    #[test]
+    fn a_word_of_a_text_brings_in_nothing() {
+        let macros = |calls: &str| {
+            let content = format!("mod util {{}}\nuse util::a;\n{calls}\n");
+            rows(&content).iter().any(|row| row.starts_with("#use:*="))
+        };
+        for calls in [
+            "fn f() { assert!(true, \"must use a mod\"); }",
+            "fn f() { println!(/* use */ \"{}\", used); }",
+            "cfg_if! { if #[cfg(unix)] { fn f() {} } }",
+        ] {
+            assert!(!macros(calls), "{calls}");
+        }
+        for calls in [
+            "std::include!(\"gen.rs\");",
+            "include ! (\"gen.rs\");",
+            "cfg_if! { if #[cfg(unix)] { include!(\"unix.rs\"); } }",
+            "cfg_if! { if #[cfg(unix)] { mod unix; } }",
+        ] {
+            assert!(macros(calls), "{calls}");
+        }
     }
 
     #[test]
