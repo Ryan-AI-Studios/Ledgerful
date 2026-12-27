@@ -18,8 +18,8 @@ pub(crate) enum Holder {
 pub(crate) struct Item<'a> {
     pub(crate) holder: Holder,
     pub(crate) name: &'a str,
-    /// `Type.name` for a method.
-    pub(crate) qualified_name: &'a str,
+    /// The type of a method.
+    pub(crate) type_name: Option<&'a str>,
     /// Bytes, the end exclusive.
     pub(crate) span: (i64, i64),
 }
@@ -99,7 +99,7 @@ impl<'a> Nesting<'a> {
                 Holder::Module => modules.push(item.name),
                 Holder::Function => {
                     in_function = true;
-                    scope.extend(type_of_method(item));
+                    scope.extend(item.type_name);
                 }
             }
             scope.push(item.name);
@@ -112,14 +112,14 @@ impl<'a> Nesting<'a> {
     }
 }
 
-fn type_of_method<'a>(item: &Item<'a>) -> Option<&'a str> {
-    // `src.app.default` is a default export, named after its file.
-    if item.name == "default" {
-        return None;
-    }
-    item.qualified_name
-        .strip_suffix(item.name)?
-        .strip_suffix('.')
+/// `Type` of the method `Type.name`, and `app` of the default export
+/// `src.app.default`, which is named after its file.
+pub(crate) fn type_of_method<'a>(name: &str, qualified_name: &'a str) -> Option<&'a str> {
+    qualified_name
+        .strip_suffix(name)?
+        .strip_suffix('.')?
+        .rsplit('.')
+        .next()
 }
 
 fn span(symbol: &Symbol) -> Option<(i64, i64)> {
@@ -132,10 +132,11 @@ fn item(symbol: &Symbol) -> Option<Item<'_>> {
         SymbolKind::Function | SymbolKind::Method => Holder::Function,
         _ => return None,
     };
+    let qualified_name = symbol.qualified_name.as_deref().unwrap_or(&symbol.name);
     Some(Item {
         holder,
         name: &symbol.name,
-        qualified_name: symbol.qualified_name.as_deref().unwrap_or(&symbol.name),
+        type_name: type_of_method(&symbol.name, qualified_name),
         span: span(symbol)?,
     })
 }
@@ -298,6 +299,16 @@ mod tests {
                 "a.py",
                 "class A:\n    def run(self):\n        def help():\n            pass\nclass B:\n    def run(self):\n        def help():\n            pass\n",
                 vec!["A::run::help @ 3", "B::run::help @ 7"],
+            ),
+            (
+                "a.rs",
+                "impl Default for A {\nfn default() -> Self {\nfn help() {}\nA\n}\n}\nimpl Default for B {\nfn default() -> Self {\nfn help() {}\nB\n}\n}",
+                vec!["A::default::help @ 3", "B::default::help @ 9"],
+            ),
+            (
+                "a.ts",
+                "class A {\ndefault() {\nfunction help() {}\n}\n}\nexport default () => {\nfunction help() {}\n};",
+                vec!["A::default::help @ 3", "a::default::help @ 7"],
             ),
             // A method is no namesake of a function.
             (

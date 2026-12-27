@@ -3,7 +3,7 @@
 
 use super::symbols::cfg_attr_is_exact_test;
 use crate::index::symbols::{META_IN_TESTS, Symbol, SymbolKind};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::Node;
 
 /// Where an item stands.
@@ -55,8 +55,18 @@ fn is_test_only(node: Node<'_>, content: &str) -> bool {
 ///
 /// The test's item gets the qualified name `tests::render`. Where that is not
 /// possible (a method, or a `#[cfg(test)]` twin beside it), the two share a row,
-/// and the last of them decides it: that is never the one for tests.
+/// and the last of them decides it: that is never the one for tests. A namesake
+/// inside a function has its own name already (0796), and still counts as one.
 pub(super) fn separate(symbols: &mut [Symbol], places: &[Place]) {
+    let nested: HashSet<(String, String)> = symbols
+        .iter()
+        .zip(places)
+        .filter(|(symbol, place)| {
+            let name = symbol.qualified_name.as_deref();
+            !place.test && name.is_some_and(|name| name.contains("::"))
+        })
+        .map(|(symbol, _)| (symbol.name.clone(), format!("{:?}", symbol.kind)))
+        .collect();
     let mut rows: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (i, symbol) in symbols.iter().enumerate() {
         let name = symbol.qualified_name.as_ref().unwrap_or(&symbol.name);
@@ -64,7 +74,7 @@ pub(super) fn separate(symbols: &mut [Symbol], places: &[Place]) {
             .or_default()
             .push(i);
     }
-    for twins in rows.into_values() {
+    for (row, twins) in rows {
         // Modules with an item of that name outside the tests.
         let taken: Vec<&str> = twins
             .iter()
@@ -72,6 +82,14 @@ pub(super) fn separate(symbols: &mut [Symbol], places: &[Place]) {
             .map(|i| places[*i].modules.as_str())
             .collect();
         let Some(own) = twins.iter().copied().rfind(|i| !places[*i].test) else {
+            if nested.contains(&row) {
+                for i in twins {
+                    let (symbol, modules) = (&mut symbols[i], &places[i].modules);
+                    if symbol.qualified_name.is_none() && !modules.is_empty() {
+                        symbol.qualified_name = Some(format!("{modules}::{}", symbol.name));
+                    }
+                }
+            }
             continue;
         };
         let mut last = own;
@@ -160,6 +178,11 @@ mod tests {
             (
                 "fn g() {}\n#[cfg(test)]\nmod tests {\nfn f() {}\n}",
                 vec!["f @ 4", "g @ 1"],
+            ),
+            // A namesake inside a function outside the tests.
+            (
+                "fn g() {\nfn f() {}\n}\n#[cfg(test)]\nmod tests {\nfn f() {}\n}",
+                vec!["g @ 1", "g::f @ 2", "tests::f @ 6"],
             ),
             (
                 "#[cfg(test)]\nmod a {\nfn f() {}\n}\n#[cfg(test)]\nmod b {\nfn f() {}\n}",

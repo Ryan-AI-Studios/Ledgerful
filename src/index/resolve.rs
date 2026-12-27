@@ -537,11 +537,12 @@ fn resolve_own_module(input: &ResolveInput<'_>, name: &str, scope: &str) -> Opti
 }
 
 /// Whether the calling file has functions of the name only inside others, and
-/// nothing imports one: the call is then none of them, nor one of another file.
+/// nothing imports one: the call is then none of them, nor one of another file,
+/// nor a method, which a plain call does not reach.
 fn only_nested_here(input: &ResolveInput<'_>, name: &str, candidates: &[ResolveCandidate]) -> bool {
     let mut here = candidates
         .iter()
-        .filter(|c| c.file_id == input.caller_file_id && is_callable_kind(&c.symbol_kind))
+        .filter(|c| c.file_id == input.caller_file_id && c.symbol_kind == "Function")
         .peekable();
     !input.caller_bindings.contains_key(name)
         && !input.caller_bindings.contains_key("*")
