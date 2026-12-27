@@ -1186,7 +1186,7 @@ function unexported() {}
                 "m.ts",
                 "import type { T } from './t';\nexport { T };\nexport function run() {}\nrun = make();\n"
             ),
-            ["T=other", "run=def run|other"]
+            ["T=other", "run=other"]
         );
     }
 
@@ -1363,7 +1363,7 @@ function unexported() {}
             ),
             (
                 "let f = require('./a').f;\n({ f } = require('./b'));\nexports.f = f;",
-                vec!["f=from ./a f|other"],
+                vec!["f=other"],
             ),
             (
                 "let f = require('./a').f;\nf = f || require('./b').f;\nexports.f = f;",
@@ -1371,11 +1371,11 @@ function unexported() {}
             ),
             (
                 "let f = require('./a').f;\nf ||= make();\nexports.f = f;",
-                vec!["f=from ./a f|other"],
+                vec!["f=other"],
             ),
             (
                 "let f = require('./a').f;\nif ((f = make())) {}\nexports.f = f;",
-                vec!["f=from ./a f|other"],
+                vec!["f=other"],
             ),
             (
                 "let f = require('./a').f;\nx && (f = require('./b').f);\nexports.f = f;",
@@ -1383,11 +1383,11 @@ function unexported() {}
             ),
             (
                 "f = make();\nvar f = require('./a').f;\nexports.f = f;",
-                vec!["f=from ./a f|other"],
+                vec!["f=other"],
             ),
             (
                 "if (x) { function f() {} }\nif (y) { f = make(); }\nexports.f = f;",
-                vec!["f=def f|other"],
+                vec!["f=other"],
             ),
             // The names of a loop, a `catch` and a pattern are their own.
             (
@@ -1396,7 +1396,7 @@ function unexported() {}
             ),
             (
                 "let f = require('./a').f;\nfor (f of list) {}\nexports.f = f;",
-                vec!["f=from ./a f|other"],
+                vec!["f=other"],
             ),
             (
                 "const f = require('./a').f;\nfor (let f = 0; f < 3; f++) { exports.f = f; }\nexports.g = f;",
