@@ -126,7 +126,7 @@ mod tests {
         .unwrap();
 
         // Trigger some events
-        let file_path = root.join("test.txt");
+        let file_path = root.join("Test.txt");
         fs::write(&file_path, "hello").unwrap();
         fs::write(&file_path, "world").unwrap();
 
@@ -140,7 +140,9 @@ mod tests {
             batch
                 .events
                 .iter()
-                .any(|e| e.path.as_str().ends_with("test.txt"))
+                .any(|e| e.path.as_str().ends_with("Test.txt")),
+            "{:?}",
+            batch.events
         );
     }
 }
