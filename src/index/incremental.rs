@@ -942,6 +942,62 @@ pub fn main() { helper(); }
         assert_eq!(res.rows.len(), 1);
     }
 
+    /// 0799: scripts of a page share a function until its file is a module; the
+    /// link from a file outside the batch then goes, as in a full build.
+    #[test]
+    fn a_shared_function_is_let_go_when_its_script_becomes_a_module() {
+        let (_dir, repo_path) = temp_repo_with_file("shared.js", "function load() {}\n");
+        std::fs::write(
+            repo_path.join("src/page.js"),
+            "function run() { load(); }\n",
+        )
+        .unwrap();
+        let indexer = ProjectIndexer::new(
+            in_memory_storage_without_cozo(),
+            repo_path.clone(),
+            Config::default(),
+        );
+        let mut engine = IncrementalSyncEngine::new(indexer, repo_path.clone());
+        let batch = |names: &[&str], kind: WatchEventKind| {
+            WatchBatch::new(
+                names
+                    .iter()
+                    .map(|name| WatchEvent {
+                        path: repo_path.join("src").join(name),
+                        kind: kind.clone(),
+                    })
+                    .collect(),
+            )
+        };
+        let status = |engine: &IncrementalSyncEngine| -> String {
+            engine
+                .indexer
+                .storage()
+                .get_connection()
+                .query_row(
+                    "SELECT resolution_status FROM structural_edges",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        engine
+            .process_batch(&batch(&["shared.js", "page.js"], WatchEventKind::Create))
+            .unwrap();
+        assert_eq!(status(&engine), "RESOLVED");
+
+        std::fs::write(
+            repo_path.join("src/shared.js"),
+            "export function load() {}\n",
+        )
+        .unwrap();
+        engine
+            .process_batch(&batch(&["shared.js"], WatchEventKind::Modify))
+            .unwrap();
+        assert_eq!(status(&engine), "UNRESOLVED");
+    }
+
     #[test]
     fn test_process_batch_java_constructor_callers_keep_distinct_init_edges() {
         let storage = in_memory_storage_with_cozo();

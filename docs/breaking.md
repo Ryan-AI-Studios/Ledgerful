@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A plain call needs the name in its file (0799)
+
+In Python, TypeScript and JavaScript, `name()` and `new name()` are now stored without a target (`UNRESOLVED`) when the calling file neither defines the function nor imports it (`require` and `const { a } = m` of an imported `m` count, `f = make()` does not), and they never go to a method. A missing module or a package from outside gives no target either. For example, `clearTimeout(t)` is no longer linked to a `clearTimeout` of an unrelated package. Rust changes only for a file whose glob imports all lead to other crates. There are fewer callers, so `blastRadius`, centrality and test mapping list less and risk levels can fall; `dead-code` can name more functions. A name that a test setup or a build tool adds to every file is not seen. `ledgerful index --incremental` reads the JavaScript, TypeScript and Python files again once and builds the graph again. No migration and no `schemaVersion` change.
+
 ### What a file uses outside any function is a use (0798)
 
 A call or a function name with no function around it (a constant, a test block, the last line of a script) is now stored in a new table `file_uses`, in Rust, TypeScript, JavaScript and Python. `dead-code` names fewer functions, and a change of such a function lists the file: the reason `Structurally coupled: <file> uses <function>`, an entry of `structuralCouplings` whose `callerSymbolName` is the path of the file and equal to `callerFilePath`, and the file in `blastRadius.mustTouchFiles` and in the read set. Risk levels can rise. A migration adds the table; an index from before has no rows in it until `ledgerful index --incremental` builds the call graph again. No `schemaVersion` change.

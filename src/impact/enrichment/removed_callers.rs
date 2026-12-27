@@ -7,6 +7,7 @@
 use crate::impact::enrichment::blast::{RawEdge, in_tests, normalize_path};
 use crate::impact::enrichment::previous_version::{blank_out, disk_holds};
 use crate::impact::packet::{ChangedFile, ImpactPacket, primary_changes};
+use crate::index::call_facts::ASSIGNED;
 use crate::index::languages;
 use crate::index::resolve::{
     Family, FileBindings, ImportIndex, PathTarget, file_family, normalize_callee_name,
@@ -917,7 +918,13 @@ impl Finder<'_> {
                             self.in_files(family, name, &files)
                         });
                 }
-                (Family::Python, "from_import") => {
+                // `const name = require('./a')`
+                (Family::Script, ASSIGNED) => {
+                    let (module, name) = source.split_once('#').unwrap_or((source, name));
+                    let files = self.imports.script_files(call.file_id, module);
+                    return self.in_files(family, name, &files);
+                }
+                (Family::Python, "from_import" | ASSIGNED) => {
                     return source
                         .rsplit_once('.')
                         .map_or_else(Vec::new, |(module, name)| {
@@ -1067,7 +1074,7 @@ impl Finder<'_> {
         let receiver = matches!(family, Family::Script | Family::Python | Family::Java);
         if found.is_empty()
             && receiver
-            && binding.is_none()
+            && binding.is_none_or(|b| b.binding_kind == ASSIGNED)
             && self.unique_names.contains(name)
             && !is_std_method(name)
         {

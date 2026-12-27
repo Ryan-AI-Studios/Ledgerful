@@ -1,0 +1,643 @@
+//! What a Python or script file says about where its plain calls can lead
+//! (0799), as rows of `file_bindings`.
+//!
+//! A name that a file takes from a module by an assignment, such as
+//! `const { a } = require('./m')` or `f = m.f`, gets a row in the form of an
+//! import, of the kind [`ASSIGNED`], so that the call is followed like one.
+//! Any other assignment gives the file no name of another file.
+//!
+//! The other rows have a name that starts with `#`, which no call does, so
+//! they never read as imports.
+
+use crate::index::bindings::{FileBinding, sort_bindings};
+use crate::index::languages::typescript::select_ts_language;
+use miette::{IntoDiagnostic, Result};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use tree_sitter::{Language, Node, Parser};
+
+/// The file was read for these rows. One without it, such as a file of an older
+/// index, keeps the lookup by name.
+pub(crate) const FILE_READ: &str = "#read";
+/// A script with an import, an export or a `require`. Without one it can share
+/// its functions with other scripts through the page that loads them.
+pub(crate) const SCRIPT_MODULE: &str = "#module";
+/// A Python file that writes into `globals()`, as open as with a star import.
+pub(crate) const OPEN_NAMES: &str = "#open";
+/// Before a name that a script declares without a body, as `declare const a`:
+/// another script gives it.
+pub(crate) const BROUGHT_IN: &str = "#name:";
+/// Before a Python name that the file takes from several places, as with
+/// `try: from fast import f` and `except ImportError: from slow import f`. The
+/// row holds all of them, one to a line.
+pub(crate) const ALSO_FROM: &str = "#also:";
+/// The kind of a row for a name that an assignment or a re-export takes from a
+/// module. Unlike an import, it says nothing about `name.other()`.
+pub(crate) const ASSIGNED: &str = "assigned";
+
+/// Where an assigned name comes from.
+#[derive(Clone, Copy)]
+enum Origin<'c> {
+    /// `require('./m')` and its like, with the path.
+    Module(&'c str),
+    /// A variable or an import that holds a module.
+    Holder(&'c str),
+}
+
+/// `bound = origin` or `bound = origin.member`.
+struct Take<'c> {
+    bound: &'c str,
+    origin: Origin<'c>,
+    member: Option<&'c str>,
+    /// Inside a Python function, where it names a local.
+    local: bool,
+}
+
+#[derive(Default)]
+struct Read<'c> {
+    takes: Vec<Take<'c>>,
+    declared: BTreeSet<&'c str>,
+    /// The names of Python's `global` statements.
+    globals: BTreeSet<&'c str>,
+    module: bool,
+    open: bool,
+}
+
+/// Add the rows of `content` to `bindings`, which holds its imports. Other
+/// languages get none.
+pub(crate) fn add_call_facts(
+    path: &Path,
+    content: &str,
+    bindings: &mut Vec<FileBinding>,
+) -> Result<()> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let python = extension == "py";
+    let language: Language = match extension {
+        "py" => tree_sitter_python::LANGUAGE.into(),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            select_ts_language(Some(path))
+        }
+        _ => return Ok(()),
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&language).into_diagnostic()?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
+
+    let mut read = Read::default();
+    let mut cursor = tree.walk();
+    // Without recursion: a generated file can nest deeper than the stack. With
+    // each node, whether it is inside a Python function or a `declare`.
+    let mut nodes = vec![(tree.root_node(), false)];
+    while let Some((node, inside)) = nodes.pop() {
+        if python {
+            read_python(node, inside, content, &mut read);
+        } else {
+            read_script(node, inside, content, &mut read);
+        }
+        let inside = inside
+            || matches!(
+                node.kind(),
+                "function_definition" | "lambda" | "ambient_declaration"
+            );
+        nodes.extend(node.children(&mut cursor).map(|child| (child, inside)));
+    }
+
+    let row = |bound_name: String| FileBinding {
+        bound_name,
+        source_path: String::new(),
+        binding_kind: "call_fact".to_string(),
+        is_enumerable: false,
+        is_local: false,
+    };
+    let mut rows = assigned_rows(python, &read, bindings);
+    rows.push(row(FILE_READ.to_string()));
+    if read.module {
+        rows.push(row(SCRIPT_MODULE.to_string()));
+    }
+    if read.open {
+        rows.push(row(OPEN_NAMES.to_string()));
+    }
+    rows.extend(
+        read.declared
+            .iter()
+            .map(|name| row(format!("{BROUGHT_IN}{name}"))),
+    );
+    bindings.append(&mut rows);
+    if python {
+        for (name, sources) in names_of_several_places(bindings) {
+            bindings.push(FileBinding {
+                source_path: sources.join("\n"),
+                ..row(format!("{ALSO_FROM}{name}"))
+            });
+        }
+    }
+    // A file can `require` one module in many functions.
+    sort_bindings(bindings);
+    bindings.dedup_by(|a, b| {
+        a.bound_name == b.bound_name
+            && a.source_path == b.source_path
+            && a.binding_kind == b.binding_kind
+    });
+    Ok(())
+}
+
+/// The names that several imports or assignments of a Python file give it, with
+/// the places in the order of their names.
+fn names_of_several_places(bindings: &[FileBinding]) -> Vec<(String, Vec<String>)> {
+    let mut places: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for binding in bindings {
+        if binding.binding_kind == "from_import" || binding.binding_kind == ASSIGNED {
+            places
+                .entry(binding.bound_name.as_str())
+                .or_default()
+                .insert(binding.source_path.as_str());
+        }
+    }
+    places
+        .into_iter()
+        .filter(|(_, sources)| sources.len() > 1)
+        .map(|(name, sources)| {
+            let sources = sources.into_iter().map(str::to_string).collect();
+            (name.to_string(), sources)
+        })
+        .collect()
+}
+
+/// The rows of the assigned names. Only here are the holders all known.
+fn assigned_rows<'a>(
+    python: bool,
+    read: &Read<'a>,
+    imports: &'a [FileBinding],
+) -> Vec<FileBinding> {
+    let mut holders: HashMap<&str, &str> = HashMap::new();
+    for import in imports {
+        let source = import.source_path.as_str();
+        match import.binding_kind.as_str() {
+            "import" if python => {
+                holders.insert(&import.bound_name, source);
+                // `import a.b` is also written `a.b.name`.
+                holders.insert(source, source);
+            }
+            "from_import" if python => {
+                holders.insert(&import.bound_name, source);
+            }
+            "import_namespace" => {
+                holders.insert(&import.bound_name, source);
+            }
+            "import" if !source.contains('#') => {
+                holders.insert(&import.bound_name, source);
+            }
+            _ => {}
+        }
+    }
+    for take in &read.takes {
+        if let (Origin::Module(module), None) = (take.origin, take.member) {
+            holders.entry(take.bound).or_insert(module);
+        }
+    }
+
+    read.takes
+        .iter()
+        .filter(|take| !take.local || read.globals.contains(take.bound))
+        .filter_map(|take| {
+            let module = match take.origin {
+                Origin::Module(module) => module.to_string(),
+                // `from . import a` is stored as `..a`, the module is `.a`.
+                Origin::Holder(holder) if python => without_extra_dot(holders.get(holder)?),
+                Origin::Holder(holder) => holders.get(holder)?.to_string(),
+            };
+            let source_path = match take.member {
+                Some(member) if python => format!("{module}.{member}"),
+                Some(member) if member != "default" => format!("{module}#{member}"),
+                _ => module.clone(),
+            };
+            Some(FileBinding {
+                bound_name: take.bound.to_string(),
+                source_path,
+                binding_kind: ASSIGNED.to_string(),
+                is_enumerable: true,
+                is_local: !python && module.starts_with('.'),
+            })
+        })
+        .collect()
+}
+
+/// The module of an imported module as it is written: `.a` for `..a`, which
+/// `from . import a` is stored as.
+fn without_extra_dot(source: &str) -> String {
+    match source.rsplit_once('.') {
+        Some((dots, name)) if !dots.is_empty() && dots.chars().all(|c| c == '.') => {
+            format!("{dots}{name}")
+        }
+        _ => source.to_string(),
+    }
+}
+
+fn text<'c>(node: Node, content: &'c str) -> &'c str {
+    node.utf8_text(content.as_bytes()).unwrap_or_default()
+}
+
+/// `inside` a function an assignment names a local, whose calls are never
+/// linked and which no other function sees, unless it is `global`.
+fn read_python<'c>(node: Node, inside: bool, content: &'c str, read: &mut Read<'c>) {
+    match node.kind() {
+        "assignment" => {
+            let Some(left) = node.child_by_field_name("left") else {
+                return;
+            };
+            // `globals()[name] = value`
+            read.open |= left.kind() == "subscript"
+                && left
+                    .child_by_field_name("value")
+                    .is_some_and(|value| is_globals(value, content));
+            let Some(right) = node.child_by_field_name("right") else {
+                return;
+            };
+            // `a, b = m.a, m.b`
+            if matches!(left.kind(), "pattern_list" | "tuple_pattern")
+                && matches!(right.kind(), "expression_list" | "tuple")
+            {
+                let (names, values) = (parts(left), parts(right));
+                if names.len() == values.len() {
+                    for (name, value) in names.into_iter().zip(values) {
+                        taken_attribute(name, value, inside, content, read);
+                    }
+                }
+            } else {
+                taken_attribute(left, right, inside, content, read);
+            }
+        }
+        // `globals().update(..)`
+        "attribute" => {
+            read.open |= node
+                .child_by_field_name("object")
+                .is_some_and(|object| is_globals(object, content))
+                && node
+                    .child_by_field_name("attribute")
+                    .is_some_and(|name| text(name, content) == "update");
+        }
+        "global_statement" => {
+            let mut cursor = node.walk();
+            for name in node.named_children(&mut cursor) {
+                read.globals.insert(text(name, content));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The named children without the comments between them.
+fn parts(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|part| !part.is_extra())
+        .collect()
+}
+
+/// `name = m.f`, also as `m.f if fast else None` and in parentheses.
+fn taken_attribute<'c>(
+    name: Node,
+    mut value: Node,
+    local: bool,
+    content: &'c str,
+    read: &mut Read<'c>,
+) {
+    while matches!(
+        value.kind(),
+        "parenthesized_expression" | "conditional_expression"
+    ) {
+        let Some(first) = parts(value).first().copied() else {
+            return;
+        };
+        value = first;
+    }
+    if name.kind() == "identifier"
+        && value.kind() == "attribute"
+        && let Some(object) = value.child_by_field_name("object")
+        && let Some(member) = value.child_by_field_name("attribute")
+    {
+        read.takes.push(Take {
+            bound: text(name, content),
+            origin: Origin::Holder(text(object, content)),
+            member: Some(text(member, content)),
+            local,
+        });
+    }
+}
+
+fn is_globals(node: Node, content: &str) -> bool {
+    node.kind() == "call"
+        && node
+            .child_by_field_name("function")
+            .is_some_and(|function| text(function, content) == "globals")
+}
+
+fn read_script<'c>(node: Node, ambient: bool, content: &'c str, read: &mut Read<'c>) {
+    match node.kind() {
+        "import_statement" => {
+            read.module = true;
+            // TypeScript's `import a = require('./a')` has no import clause.
+            let mut cursor = node.walk();
+            for clause in node.named_children(&mut cursor) {
+                if clause.kind() == "import_require_clause"
+                    && let Some(name) = clause.named_child(0)
+                    && let Some(source) = clause.child_by_field_name("source")
+                    && let Some(module) = string_of(source, content)
+                {
+                    read.takes.push(Take {
+                        bound: text(name, content),
+                        origin: Origin::Module(module),
+                        member: None,
+                        local: false,
+                    });
+                }
+            }
+        }
+        "export_statement" => {
+            read.module = true;
+            if let Some(source) = node.child_by_field_name("source")
+                && let Some(module) = string_of(source, content)
+            {
+                re_exported(node, module, content, read);
+            }
+        }
+        "call_expression" => {
+            read.module |= node
+                .child_by_field_name("function")
+                .is_some_and(|function| matches!(text(function, content), "require" | "import"));
+        }
+        "variable_declarator" => {
+            let Some(name) = node.child_by_field_name("name") else {
+                return;
+            };
+            match node.child_by_field_name("value") {
+                Some(value) => assigned(name, value, content, read),
+                None if ambient && name.kind() == "identifier" => {
+                    read.declared.insert(text(name, content));
+                }
+                None => {}
+            }
+        }
+        "assignment_expression" => {
+            let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) else {
+                return;
+            };
+            let target = text(left, content);
+            read.module |= target.starts_with("module.exports")
+                || target.starts_with("exports.")
+                || target.starts_with("exports[");
+            assigned(left, right, content, read);
+        }
+        "function_signature" if ambient => {
+            if let Some(name) = node.child_by_field_name("name") {
+                read.declared.insert(text(name, content));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `export { a, b as c } from '..'`
+fn re_exported<'c>(node: Node, module: &'c str, content: &'c str, read: &mut Read<'c>) {
+    let mut cursor = node.walk();
+    for clause in node.named_children(&mut cursor) {
+        if clause.kind() != "export_clause" {
+            continue;
+        }
+        let mut cursor = clause.walk();
+        for specifier in clause.named_children(&mut cursor) {
+            let Some(name) = specifier.child_by_field_name("name") else {
+                continue;
+            };
+            let alias = specifier.child_by_field_name("alias");
+            read.takes.push(Take {
+                bound: text(alias.unwrap_or(name), content),
+                origin: Origin::Module(module),
+                member: Some(text(name, content)),
+                local: false,
+            });
+        }
+    }
+}
+
+/// `target = value`, declared or not.
+fn assigned<'c>(target: Node, value: Node, content: &'c str, read: &mut Read<'c>) {
+    let value = unwrapped(value);
+    let holder = || (value.kind() == "identifier").then(|| Origin::Holder(text(value, content)));
+    match target.kind() {
+        "identifier" => {
+            let bound = text(target, content);
+            let (origin, member) = if let Some(module) = loaded(value, content) {
+                (Origin::Module(module), None)
+            } else if value.kind() == "member_expression"
+                && let Some(object) = value.child_by_field_name("object")
+                && let Some(member) = value.child_by_field_name("property")
+            {
+                let object = unwrapped(object);
+                let origin = match loaded(object, content) {
+                    Some(module) => Origin::Module(module),
+                    None if object.kind() == "identifier" => Origin::Holder(text(object, content)),
+                    None => return,
+                };
+                (origin, Some(text(member, content)))
+            } else {
+                return;
+            };
+            read.takes.push(Take {
+                bound,
+                origin,
+                member,
+                local: false,
+            });
+        }
+        "object_pattern" => {
+            let module = loaded(value, content).or_else(|| loaded_by_path(value, content));
+            let Some(origin) = module.map(Origin::Module).or_else(holder) else {
+                return;
+            };
+            let mut cursor = target.walk();
+            for property in target.named_children(&mut cursor) {
+                if let Some((member, bound)) = taken_property(property, content) {
+                    read.takes.push(Take {
+                        bound,
+                        origin,
+                        member: Some(member),
+                        local: false,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The property and the name of one part of `{ a, b: c, d = 1 }`.
+fn taken_property<'c>(node: Node, content: &'c str) -> Option<(&'c str, &'c str)> {
+    match node.kind() {
+        "shorthand_property_identifier_pattern" => Some((text(node, content), text(node, content))),
+        "object_assignment_pattern" => taken_property(node.child_by_field_name("left")?, content),
+        "pair_pattern" => {
+            let key = text(node.child_by_field_name("key")?, content);
+            let mut value = node.child_by_field_name("value")?;
+            if value.kind() == "assignment_pattern" {
+                value = value.child_by_field_name("left")?;
+            }
+            (value.kind() == "identifier").then(|| (key, text(value, content)))
+        }
+        _ => None,
+    }
+}
+
+fn unwrapped(mut value: Node<'_>) -> Node<'_> {
+    while matches!(
+        value.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+            | "await_expression"
+    ) {
+        let Some(inner) = parts(value).first().copied() else {
+            break;
+        };
+        value = inner;
+    }
+    value
+}
+
+fn string_of<'c>(node: Node, content: &'c str) -> Option<&'c str> {
+    (node.kind() == "string").then(|| text(node, content).trim_matches(|c| c == '"' || c == '\''))
+}
+
+/// The path of `require('..')` and `import('..')`, also inside the helpers that
+/// compilers put around them.
+fn loaded<'c>(mut value: Node, content: &'c str) -> Option<&'c str> {
+    loop {
+        value = unwrapped(value);
+        if value.kind() != "call_expression" {
+            return None;
+        }
+        let function = text(value.child_by_field_name("function")?, content);
+        // After a comment such as `/* webpackChunkName: "a" */`.
+        let arguments = parts(value.child_by_field_name("arguments")?);
+        let argument = *arguments.first()?;
+        match function {
+            "require" | "import" => return string_of(argument, content),
+            "__importDefault" | "__importStar" | "__toESM" => value = argument,
+            helper if helper.starts_with("_interopRequire") => value = argument,
+            _ => return None,
+        }
+    }
+}
+
+/// The path of a loader of the project's own, as `load('src/lib/a.ts')`.
+fn loaded_by_path<'c>(value: Node, content: &'c str) -> Option<&'c str> {
+    if value.kind() != "call_expression" {
+        return None;
+    }
+    let arguments = parts(value.child_by_field_name("arguments")?);
+    let [argument] = arguments.as_slice() else {
+        return None;
+    };
+    let path = string_of(*argument, content)?;
+    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+        .then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::references::extract_file_bindings;
+
+    /// The rows that are added to the imports of `content`, as `name=source`.
+    fn facts(file: &str, content: &str) -> Vec<String> {
+        let path = Path::new(file);
+        let mut rows = extract_file_bindings(path, content)
+            .unwrap()
+            .unwrap_or_default();
+        add_call_facts(path, content, &mut rows).unwrap();
+        rows.into_iter()
+            .filter(|row| row.binding_kind == ASSIGNED || row.binding_kind == "call_fact")
+            .map(|row| match row.source_path.is_empty() {
+                true => row.bound_name,
+                false => format!("{}={}", row.bound_name, row.source_path),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_names_that_are_taken_from_a_module_get_a_row() {
+        assert_eq!(
+            facts(
+                "a.js",
+                "const { a, b: c } = x;\nvar x = require('./x');\nconst d = require('./y').d;\n\
+                 const e = x.other;\nconst f = window.f;\ng = make();\n\
+                 function h() { const { a } = require('./x'); }\n"
+            ),
+            [
+                "#module",
+                "#read",
+                "a=./x#a",
+                "c=./x#b",
+                "d=./y#d",
+                "e=./x#other",
+                "x=./x"
+            ]
+        );
+        assert_eq!(
+            facts(
+                "a.js",
+                "const { a } = await import(/* webpackChunkName: \"x\" */ './x');\n\
+                 const b = (\n  // why\n  require(/* y */ './y').b\n);\n\
+                 const { c } = load(/* z */ 'src/z.js');\n"
+            ),
+            ["#module", "#read", "a=./x#a", "b=./y#b", "c=src/z.js#c"]
+        );
+        assert_eq!(
+            facts(
+                "a.py",
+                "import m\nf = m.f\ng = other.g\ndef run():\n    h = m.h\n    global i\n    \
+                 i = m.i\nj = make()\n"
+            ),
+            ["#read", "f=m.f", "i=m.i"]
+        );
+        assert_eq!(
+            facts(
+                "a.py",
+                "import m\na, b = m.a, m.b\n(c, d) = (m.c, other())\n\
+                 e = m.e if m else None\nf, g = m.pair\n\
+                 (  # first\n h, i) = (m.h, m.i  # last\n)\nj = (\n    m.j if m else None\n)\n"
+            ),
+            [
+                "#read", "a=m.a", "b=m.b", "c=m.c", "e=m.e", "h=m.h", "i=m.i", "j=m.j"
+            ]
+        );
+        assert_eq!(facts("a.py", "globals().update(x)\n"), ["#open", "#read"]);
+        assert_eq!(
+            facts(
+                "a.py",
+                "try:\n    from fast import f, g\nexcept ImportError:\n    \
+                 from slow import f\n    from fast import g\n"
+            ),
+            ["#also:f=fast.f\nslow.f", "#read"]
+        );
+        assert_eq!(facts("a.py", "globals()['a'] = 1\n"), ["#open", "#read"]);
+        assert_eq!(
+            facts(
+                "a.ts",
+                "declare const a: () => void;\ndeclare function b(): void;\n"
+            ),
+            ["#name:a", "#name:b", "#read"]
+        );
+        assert_eq!(facts("a.js", "function f() {}\n"), ["#read"]);
+        assert!(facts("a.rs", "fn f() {}\n").is_empty());
+    }
+}
