@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use tree_sitter::Parser;
 
-use super::common::extract_ts_member_qualified;
+use super::common::{
+    extract_ts_member_qualified, function_value, hosted_function, is_function, is_wrapper,
+};
 
 pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<Vec<CallEdge>> {
     if is_minified(path, content) {
@@ -584,39 +586,30 @@ fn bound_by_value(
 }
 
 /// Add the name of a statement that declares a function that the index has as a
-/// symbol: `function name() {}` or `const name = () => ..`.
+/// symbol: `function name() {}` or `const name = () => ..`, also a generator or
+/// a function expression.
 fn symbol_names<'c>(statement: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
     let name_of = |n: tree_sitter::Node| {
         n.child_by_field_name("name")
             .and_then(|x| x.utf8_text(content.as_bytes()).ok())
     };
     match statement.kind() {
-        "function_declaration" => names.extend(name_of(statement)),
+        "function_declaration" | "generator_function_declaration" => {
+            names.extend(name_of(statement));
+        }
         "lexical_declaration" | "variable_declaration" => {
             let mut cursor = statement.walk();
             for declarator in statement.named_children(&mut cursor) {
                 if declarator
                     .child_by_field_name("value")
-                    .is_some_and(is_arrow_function)
+                    .and_then(function_value)
+                    .is_some()
                 {
                     names.extend(name_of(declarator));
                 }
             }
         }
         _ => {}
-    }
-}
-
-fn is_arrow_function(value: tree_sitter::Node) -> bool {
-    match value.kind() {
-        "arrow_function" => true,
-        "parenthesized_expression"
-        | "as_expression"
-        | "satisfies_expression"
-        | "non_null_expression"
-        | "type_assertion"
-        | "await_expression" => value.named_child(0).is_some_and(is_arrow_function),
-        _ => false,
     }
 }
 
@@ -700,7 +693,27 @@ fn find_ts_enclosing_function(
 ) -> String {
     for (at, parent) in above.iter().enumerate().rev() {
         match parent.kind() {
-            "function_declaration" | "function_expression" | "method_definition" => {
+            // A function expression with a host goes by that, not by its own name
+            // (0802): the variable, or as for an arrow function the position.
+            "function_expression" | "generator_function" => {
+                if let Some(host) = above[..at].iter().rposition(|n| !is_wrapper(n.kind()))
+                    && let Some((function, name)) = hosted_function(above[host], content)
+                    && function.id() == parent.id()
+                {
+                    match above[host].kind() {
+                        "variable_declarator" => return name.to_string(),
+                        // `exports.name` inside a function gives no symbol.
+                        "assignment_expression"
+                            if above[..host].iter().any(|n| is_function(n.kind())) => {}
+                        _ => return "<arrow>".to_string(),
+                    }
+                }
+                // A callback keeps its own name, else it is part of what is around.
+                if let Some(name) = parent.child_by_field_name("name") {
+                    return name.utf8_text(content.as_bytes()).unwrap_or("").to_string();
+                }
+            }
+            "function_declaration" | "generator_function_declaration" | "method_definition" => {
                 // Find the name identifier
                 let mut cursor = parent.walk();
                 for child in parent.children(&mut cursor) {
@@ -761,7 +774,6 @@ mod tests {
             "function run() { const [a, load = x] = make(); if (a) { load(); } }",
             "function run() { if (x) { var load = make(); } load(); }",
             "function run() { const load = useCallback(() => {}); load(); }",
-            "function run() { const load = function () {}; load(); }",
             "function run() { function load() {} return (load: F) => load(); }",
             "function run() { for (const load of all()) { load(); } }",
             "function run(load: F) { items.forEach(() => load()); }",
@@ -781,6 +793,8 @@ mod tests {
             "function run() { const { load: other } = make(); load(); }",
             "function run() { function load() {} load(); }",
             "function run() { const load = () => {}; items.forEach(() => load()); }",
+            "function run() { const load = function () {}; load(); }",
+            "function run() { function* load() {} load(); }",
             "function run(load: F) { const load2 = 1; { const load = async () => {}; load(); } }",
         ] {
             assert_eq!(load_calls(content), [CallKind::Direct], "{content}");
@@ -857,7 +871,7 @@ mod tests {
             ),
             (
                 "function run() { function* load() {} load(); g(load); }",
-                LOCAL,
+                FREE,
             ),
             (
                 "function run() { const load = () => 1; load(); g(load); }",
@@ -873,7 +887,7 @@ mod tests {
             ),
             (
                 "function run() { const load = function () {}; load(); g(load); }",
-                LOCAL,
+                FREE,
             ),
             (
                 "function run(load: F) { { const load = () => 1; load(); g(load); } }",
@@ -1272,5 +1286,40 @@ mod tests {
         let near = format!("{}1\n", "b();".repeat(27)).repeat(100);
         assert!(!is_minified(Path::new("a.js"), &near));
         assert!(!is_minified(Path::new("a.js"), &near.replace('\n', "\r\n")));
+    }
+
+    /// 0802: a function expression with a host goes by that, not by its own name.
+    #[test]
+    fn a_call_in_a_function_expression_has_its_host_as_caller() {
+        for (content, expected) in [
+            ("const h = function () { g(); };", "h"),
+            ("const h = function other() { g(); };", "h"),
+            ("const h = (function* () { g(); });", "h"),
+            ("function outer() { const h = function () { g(); }; }", "h"),
+            ("function* walk() { g(); }", "walk"),
+            ("class C { run = function () { g(); }; }", "<arrow>"),
+            ("export default function () { g(); }", "<arrow>"),
+            ("exports.go = function go() { g(); };", "<arrow>"),
+            (
+                "function outer() { list.map(function () { g(); }); }",
+                "outer",
+            ),
+            (
+                "function outer() { list.map(function each() { g(); }); }",
+                "each",
+            ),
+            (
+                "function outer() { exports.go = function () { g(); }; }",
+                "outer",
+            ),
+        ] {
+            let callers: Vec<String> = extract_calls(Path::new("a.js"), content, &[])
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.callee_name == "g")
+                .map(|e| e.caller_name)
+                .collect();
+            assert_eq!(callers, [expected], "{content}");
+        }
     }
 }

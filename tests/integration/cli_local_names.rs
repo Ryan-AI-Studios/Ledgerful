@@ -746,6 +746,8 @@ function later() {
         ),
     ];
     let expected = [
+        // The default export is a function, so `inner` has a caller (0802).
+        "anonymous.ts:default -> anonymous.ts:2",
         "block_class.ts:called -> block_class.ts:1",
         "block_class.ts:named -> block_class.ts:1",
         "d1.test.ts uses o.ts:2",
@@ -931,12 +933,34 @@ export function run() { help(); deep(); }
 "##,
         ),
         (
+            "typed.ts",
+            r##"const load3 = (async <T,>() => {
+  function help() {}
+  function deep() {}
+  return { help, deep };
+}) as Factory;
+const { help = none } = await load3<Foo>();
+const { deep } = window.kept ? load3() : none;
+export function run() { help(); deep(); }
+"##,
+        ),
+        (
             "unlike.js",
             r##"const make = () => {
   const help = () => 1;
   return help;
 };
 const help = makeOther(make());
+export function run() { help(); }
+"##,
+        ),
+        (
+            "asked.js",
+            r##"function check() {
+  function help() {}
+  return Boolean(help);
+}
+const { help } = check() ? other() : other2(check() === 1);
 export function run() { help(); }
 "##,
         ),
@@ -958,11 +982,17 @@ export function far() { help(); }
     let expected = [
         "arrow.ts:createStore -> arrow.ts:2",
         "arrow.ts:run -> arrow.ts:2",
+        "asked.js uses asked.js:1",
+        "asked.js:check -> asked.js:2",
         "inside.js:build -> inside.js:4",
         "made.py:_make -> made.py:2",
         "made.py:_make -> made.py:4",
         "made.py:run -> made.py:2",
         "made.py:run -> made.py:4",
+        "typed.ts:load3 -> typed.ts:2",
+        "typed.ts:load3 -> typed.ts:3",
+        "typed.ts:run -> typed.ts:2",
+        "typed.ts:run -> typed.ts:3",
         "unlike.js:make -> unlike.js:2",
         "waited.ts:load2 -> waited.ts:2",
         "waited.ts:load2 -> waited.ts:3",

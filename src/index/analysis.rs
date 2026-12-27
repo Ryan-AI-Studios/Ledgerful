@@ -1,9 +1,11 @@
 use crate::impact::packet::{AnalysisStatus, FileAnalysisStatus};
 use crate::index::languages::{Language, parse_symbols};
-use crate::index::metrics::ComplexityScorer;
+use crate::index::metrics::{ComplexityScorer, SymbolComplexity};
 use crate::index::references::extract_import_export;
 use crate::index::runtime_usage::extract_runtime_usage;
+use crate::index::symbols::Symbol;
 use crate::util::fs::read_to_string_with_encoding;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,6 +17,27 @@ pub struct AnalysisOutcome {
     pub analysis_warnings: Vec<String>,
     /// Source text from the encoding-aware read; `None` on early-return paths.
     pub content: Option<Arc<str>>,
+}
+
+/// The score of `symbol` among the functions of its name: that of the function at
+/// its place, not of a helper of the same name inside it or elsewhere (0802).
+/// Without one there, such as for a declaration without a body, that of the only
+/// function of the name.
+fn score_of<'a>(symbol: &Symbol, named: &[&'a SymbolComplexity]) -> Option<&'a SymbolComplexity> {
+    let place = symbol.byte_start.zip(symbol.byte_end);
+    let at_place = place.and_then(|(start, end)| {
+        let (start, end) = (usize::try_from(start).ok()?, usize::try_from(end).ok()?);
+        let inside = named
+            .iter()
+            .filter(|function| start <= function.span.0 && function.span.1 <= end);
+        // The outermost one begins first.
+        inside.min_by_key(|function| (function.span.0, std::cmp::Reverse(function.span.1)))
+    });
+    match (at_place, named) {
+        (Some(function), _) => Some(function),
+        (None, [only]) => Some(only),
+        _ => None,
+    }
 }
 
 /// Analyzes a single file to extract symbols, imports, and runtime usage patterns.
@@ -129,12 +152,13 @@ pub fn analyze_file(relative_path: &Path, base_dir: &Path) -> AnalysisOutcome {
         if let Some(path) = camino::Utf8Path::from_path(relative_path) {
             match scorer.score_file(path, content.as_ref(), lang) {
                 Ok(file_complexity) => {
+                    let mut by_name: HashMap<&str, Vec<&SymbolComplexity>> = HashMap::new();
+                    for function in &file_complexity.functions {
+                        by_name.entry(&function.name).or_default().push(function);
+                    }
                     for sym in syms {
-                        if let Some(symbol_complexity) = file_complexity
-                            .functions
-                            .iter()
-                            .find(|f| f.name == sym.name)
-                        {
+                        let named = by_name.get(sym.name.as_str());
+                        if let Some(symbol_complexity) = named.and_then(|n| score_of(sym, n)) {
                             sym.cognitive_complexity = Some(symbol_complexity.cognitive as i32);
                             sym.cyclomatic_complexity = Some(symbol_complexity.cyclomatic as i32);
                         }
@@ -204,6 +228,59 @@ mod tests {
         );
         assert_eq!(outcome.analysis_warnings.len(), 1);
         assert!(outcome.analysis_warnings[0].contains("unsupported"));
+    }
+
+    /// 0802: functions of one name in a file keep their own scores.
+    #[test]
+    fn a_symbol_has_the_score_of_the_function_at_its_place() {
+        let heavy = "if (a) { return 1; } if (b) { return 2; } return 3;";
+        let script = format!(
+            "function check(a, b) {{ {heavy} }}\n\
+             export function Field() {{ const check = () => 1; return check(); }}\n\
+             class Repo {{ save(a, b) {{ {heavy} }} }}\n\
+             export function useSave() {{ const save = async () => 1; return save; }}\n\
+             function send(a, b) {{ const send = function () {{}}; {heavy} }}\n\
+             function setup() {{ exports.go = function (a, b) {{ {heavy} }}; }}\n\
+             function go() {{ return 1; }}\n"
+        );
+        let rust = "struct A;\nstruct B;\n\
+                    impl A { fn new(n: u8) -> u8 { if n > 1 { 1 } else { 2 } } }\n\
+                    impl B { fn new() -> u8 { 1 } }\n";
+        let python = "def load(a):\n    if a:\n        return 1\n    return 2\n\n\
+                      def other():\n    def load():\n        return 1\n    return load\n";
+        let tmp = tempdir().unwrap();
+        let mut found = Vec::new();
+        for (path, source) in [("a.ts", script.as_str()), ("b.rs", rust), ("c.py", python)] {
+            std::fs::write(tmp.path().join(path), source).unwrap();
+            let symbols = analyze_file(Path::new(path), tmp.path()).symbols.unwrap();
+            for symbol in symbols {
+                if let (Some(line), Some(score)) = (symbol.line_start, symbol.cyclomatic_complexity)
+                {
+                    found.push(format!("{path}:{line} {} {score}", symbol.name));
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "a.ts:1 check 3",
+                "a.ts:2 Field 1",
+                "a.ts:2 check 1",
+                "a.ts:3 save 3",
+                "a.ts:4 save 1",
+                "a.ts:4 useSave 1",
+                "a.ts:5 send 1",
+                "a.ts:5 send 3",
+                "a.ts:6 setup 3",
+                "a.ts:7 go 1",
+                "b.rs:3 new 2",
+                "b.rs:4 new 1",
+                "c.py:1 load 2",
+                "c.py:6 other 1",
+                "c.py:7 load 1",
+            ]
+        );
     }
 
     #[test]
@@ -367,7 +444,7 @@ public class User {
     }
 
     #[test]
-    fn companion_class_constructors_share_first_init_complexity() {
+    fn companion_class_constructors_have_their_own_complexity() {
         use crate::index::symbols::SymbolKind;
 
         let tmp = tempdir().unwrap();
@@ -411,14 +488,7 @@ class Dual {
                     && s.qualified_name.as_deref() == Some("com.example.Dual.<init>")
             })
             .expect("Dual.<init>");
-        let first = widget_init.cyclomatic_complexity;
-        assert!(
-            first.unwrap_or(0) >= 2,
-            "Widget constructor if must score; widget={widget_init:?}"
-        );
-        assert_eq!(
-            dual_init.cyclomatic_complexity, first,
-            "companion Dual.<init> shares the first <init> score; widget={widget_init:?} dual={dual_init:?}"
-        );
+        assert_eq!(widget_init.cyclomatic_complexity, Some(2));
+        assert_eq!(dual_init.cyclomatic_complexity, Some(3));
     }
 }

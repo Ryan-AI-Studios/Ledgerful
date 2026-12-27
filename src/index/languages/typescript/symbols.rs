@@ -1,3 +1,4 @@
+use super::common::{exported_name, function_value, is_function};
 use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
@@ -5,6 +6,7 @@ use crate::index::signature::{
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::syntax_tree::nodes_above;
 use miette::{IntoDiagnostic, Result};
+use std::collections::HashSet;
 use std::path::Path;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
@@ -30,6 +32,10 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
 
     let mut symbols = Vec::new();
+    // What `exports.name = ..` gives, and the functions that the file declares
+    // outside any function, whose rows those leave alone (0802).
+    let mut exported = Vec::new();
+    let mut declared = HashSet::new();
 
     while let Some(m) = matches.next() {
         let mut name = String::new();
@@ -54,7 +60,9 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
                 let node = capture.node;
                 symbol_node = Some(node);
                 match node.kind() {
-                    "function_declaration" | "function_signature" => kind = SymbolKind::Function,
+                    "function_declaration"
+                    | "generator_function_declaration"
+                    | "function_signature" => kind = SymbolKind::Function,
                     "class_declaration" | "abstract_class_declaration" => kind = SymbolKind::Class,
                     "interface_declaration" => kind = SymbolKind::Interface,
                     "type_alias_declaration" => kind = SymbolKind::Type,
@@ -81,9 +89,10 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
             is_public = true;
         }
 
-        // Arrow functions: resolve name from host or skip.
+        // Arrow functions and function expressions: resolve name from host or skip.
         let mut qualified_name = None;
         let mut arrow_host_for_mods: Option<Node<'_>> = None;
+        let mut is_export_assignment = false;
         if is_arrow {
             let Some(node) = symbol_node else {
                 continue;
@@ -101,6 +110,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
                     qualified_name = host_qn;
                     is_public = host_pub;
                     kind = host_kind;
+                    is_export_assignment = host_node_kind == Some("assignment_expression");
                     // Recover host node for field-level modifiers (private/static/readonly).
                     if host_node_kind == Some("public_field_definition")
                         && let Some(start) = host_byte_start
@@ -109,7 +119,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
                             find_ancestor_at_byte(node, &above, "public_field_definition", start);
                     }
                 }
-                None => continue, // anonymous arrow — emit no symbol
+                None => continue, // anonymous function: emit no symbol
             }
         }
 
@@ -157,7 +167,11 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
             write_signature_metadata(&mut metadata, &sig);
         }
 
-        symbols.push(Symbol {
+        let outside_functions = !above.iter().any(|node| is_function(node.kind()));
+        if !is_export_assignment && kind == SymbolKind::Function && outside_functions {
+            declared.insert(name.clone());
+        }
+        let symbol = Symbol {
             name,
             kind,
             is_public,
@@ -170,9 +184,19 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
             byte_end,
             entrypoint_kind: None,
             metadata,
-        });
+        };
+        if is_export_assignment {
+            exported.push(symbol);
+        } else {
+            symbols.push(symbol);
+        }
     }
 
+    symbols.extend(
+        exported
+            .into_iter()
+            .filter(|symbol| !declared.contains(&symbol.name)),
+    );
     crate::index::nesting::name_namesakes(&mut symbols);
 
     // Deterministic order
@@ -229,12 +253,16 @@ struct ArrowHost {
     host_byte_start: Option<usize>,
 }
 
-/// Walk UP from an `arrow_function` to a naming host.
+/// Walk UP from an arrow function or a function expression to a naming host.
 ///
 /// Hosts (spec §2.6):
 /// 1. `variable_declarator` with `name` = identifier (not destructuring)
 /// 2. `public_field_definition` with `name` = property_identifier → Class.name
 /// 3. `export_statement` with value = arrow → `{file_stem}.default`
+/// 4. `exports.name = ..` or `module.exports.name = ..` outside any function →
+///    the public function `name` (0802)
+///
+/// The own name of a function expression is not its name here.
 ///
 /// The arrow must be the **direct** value of the host after unwrapping pure
 /// expression wrappers (`parenthesized_expression`, `as_expression`, …).
@@ -319,6 +347,23 @@ fn resolve_arrow_host(
                     });
                 }
             }
+            "assignment_expression" => {
+                if let Some(target) = parent.child_by_field_name("left")
+                    && let Some(name) = exported_name(target, content)
+                    && let Some(value) = parent.child_by_field_name("right")
+                    && is_direct_expression_value(value, arrow_node)
+                    && !above[..at].iter().any(|node| is_function(node.kind()))
+                {
+                    return Some(ArrowHost {
+                        name: name.to_string(),
+                        qualified_name: None,
+                        is_public: true,
+                        kind: SymbolKind::Function,
+                        host_node_kind: Some("assignment_expression"),
+                        host_byte_start: Some(parent.start_byte()),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -328,40 +373,7 @@ fn resolve_arrow_host(
 /// True when `target` is `expr` after stripping pure TypeScript expression
 /// wrappers (not statement/body containers). Nested arrows inside a body fail.
 fn is_direct_expression_value(expr: Node<'_>, target: Node<'_>) -> bool {
-    let mut cur = expr;
-    loop {
-        if cur.id() == target.id() {
-            return true;
-        }
-        match cur.kind() {
-            "parenthesized_expression"
-            | "as_expression"
-            | "type_assertion"
-            | "non_null_expression"
-            | "satisfies_expression"
-            | "await_expression"
-            | "ts_non_null_expression" => {
-                // Prefer field `expression` when present; else first named child.
-                if let Some(inner) = cur
-                    .child_by_field_name("expression")
-                    .or_else(|| cur.child_by_field_name("value"))
-                {
-                    cur = inner;
-                    continue;
-                }
-                let mut walk = cur.walk();
-                let next = cur
-                    .named_children(&mut walk)
-                    .find(|c| c.kind() != "type_annotation" && c.kind() != "type_arguments");
-                if let Some(inner) = next {
-                    cur = inner;
-                    continue;
-                }
-                return false;
-            }
-            _ => return false,
-        }
-    }
+    function_value(expr).is_some_and(|found| found.id() == target.id())
 }
 
 fn is_exported_ancestor(node: Node<'_>, above: &[Node<'_>]) -> bool {
@@ -1201,5 +1213,85 @@ mod tests {
             "got: {:?}",
             symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
         );
+    }
+
+    /// `name@line` of each function and method, sorted.
+    fn functions(content: &str, path: &str) -> Vec<String> {
+        let mut found: Vec<String> = extract_at(content, path)
+            .into_iter()
+            .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+            .map(|s| {
+                let public = if s.is_public { " pub" } else { "" };
+                format!("{}@{}{public}", s.name, s.line_start.unwrap())
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// 0802: generators and function expressions, by the rules of an arrow.
+    #[test]
+    fn generators_and_function_expressions_are_functions() {
+        let content = "export const load = function load2(n) { return n; };\n\
+                       const anon = function () {};\n\
+                       var old = function () {};\n\
+                       const gen = function* () {};\n\
+                       const waits = async function () {};\n\
+                       function* walk() {}\n\
+                       export async function* pages() {}\n\
+                       class C { run = function () {}; }\n\
+                       export default function () {}\n\
+                       list.map(function each() {});\n\
+                       const [a] = function () {};\n\
+                       const o = { m: function () {} };\n";
+        for path in ["src/a.js", "src/a.ts"] {
+            assert_eq!(
+                functions(content, path),
+                [
+                    "anon@2",
+                    "default@9 pub",
+                    "gen@4",
+                    "load@1 pub",
+                    "old@3",
+                    "pages@7 pub",
+                    "run@8",
+                    "waits@5",
+                    "walk@6",
+                ],
+                "{path}"
+            );
+        }
+    }
+
+    /// 0802: `exports.name` outside any function is the public function `name`,
+    /// unless the file declares one.
+    #[test]
+    fn a_function_assigned_to_exports_is_public() {
+        let content = "function kept() {}\n\
+                       exports.go = function go2() {};\n\
+                       module.exports.far = function () {};\n\
+                       exports.near = () => 1;\n\
+                       exports.kept = function () {};\n\
+                       exports.again = exports.twice = function* () {};\n\
+                       exports.wrapped = wrap(function () {});\n\
+                       Foo.prototype.bar = function () {};\n\
+                       this.baz = function () {};\n\
+                       obj.qux = () => {};\n\
+                       module.exports = function () {};\n\
+                       function inner() { exports.deep = function () {}; }\n";
+        for path in ["src/a.js", "src/a.ts"] {
+            assert_eq!(
+                functions(content, path),
+                [
+                    "far@3 pub",
+                    "go@2 pub",
+                    "inner@12",
+                    "kept@1",
+                    "near@4 pub",
+                    "twice@6 pub",
+                ],
+                "{path}"
+            );
+        }
     }
 }
