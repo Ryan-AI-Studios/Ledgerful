@@ -1,5 +1,6 @@
 use crate::index::data_models::{ExtractedModel, ModelKind};
 use crate::index::symbols::Symbol;
+use crate::index::syntax_tree::Surroundings;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
@@ -24,9 +25,10 @@ pub fn extract_data_models(
 
     let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
-    let clap_only = clap_or_error_only_names(tree.root_node(), content);
+    let around = Surroundings::of(tree.root_node());
+    let clap_only = clap_or_error_only_names(tree.root_node(), &around, content);
     let mut models = Vec::new();
-    collect_rust_models(tree.root_node(), content, &clap_only, &mut models);
+    collect_rust_models(tree.root_node(), &around, content, &clap_only, &mut models);
     Ok(unique_models(models))
 }
 
@@ -48,16 +50,17 @@ fn unique_models(models: Vec<ExtractedModel>) -> Vec<ExtractedModel> {
 
 fn collect_rust_models(
     node: Node,
+    around: &Surroundings<'_>,
     content: &str,
     clap_only: &HashSet<String>,
     models: &mut Vec<ExtractedModel>,
 ) {
-    if node.kind() == "mod_item" && is_cfg_test_module(node, content) {
+    if node.kind() == "mod_item" && is_cfg_test_module(node, around, content) {
         return;
     }
 
     match node.kind() {
-        "struct_item" | "enum_item" => collect_derive_model(node, content, models),
+        "struct_item" | "enum_item" => collect_derive_model(node, around, content, models),
         "function_item" => collect_row_mapper_model(node, content, clap_only, models),
         "closure_expression" => collect_query_map_struct_models(node, content, clap_only, models),
         _ => {}
@@ -65,12 +68,17 @@ fn collect_rust_models(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_rust_models(child, content, clap_only, models);
+        collect_rust_models(child, around, content, clap_only, models);
     }
 }
 
-fn collect_derive_model(node: Node, content: &str, models: &mut Vec<ExtractedModel>) {
-    let attr_idents = preceding_attribute_idents(node, content);
+fn collect_derive_model(
+    node: Node,
+    around: &Surroundings<'_>,
+    content: &str,
+    models: &mut Vec<ExtractedModel>,
+) {
+    let attr_idents = preceding_attribute_idents(node, around, content);
     if should_extract_persistence(&attr_idents)
         && let Some(name) = type_item_name(node, content)
     {
@@ -159,8 +167,8 @@ fn push_extracted_model(
     });
 }
 
-fn is_cfg_test_module(node: Node, content: &str) -> bool {
-    let mut prev = node.prev_sibling();
+fn is_cfg_test_module(node: Node, around: &Surroundings<'_>, content: &str) -> bool {
+    let mut prev = around.prev_sibling(node);
     while let Some(p) = prev {
         if p.kind() == "attribute_item" {
             if let Ok(text) = p.utf8_text(content.as_bytes())
@@ -168,9 +176,9 @@ fn is_cfg_test_module(node: Node, content: &str) -> bool {
             {
                 return true;
             }
-            prev = p.prev_sibling();
+            prev = around.prev_sibling(p);
         } else if p.kind() == "line_comment" || p.kind() == "block_comment" {
-            prev = p.prev_sibling();
+            prev = around.prev_sibling(p);
         } else {
             break;
         }
@@ -178,13 +186,17 @@ fn is_cfg_test_module(node: Node, content: &str) -> bool {
     false
 }
 
-fn clap_or_error_only_names(root: Node, content: &str) -> HashSet<String> {
+fn clap_or_error_only_names(
+    root: Node,
+    around: &Surroundings<'_>,
+    content: &str,
+) -> HashSet<String> {
     let mut names = HashSet::new();
     visit_named_descendants(root, &mut |n| {
         if n.kind() != "struct_item" && n.kind() != "enum_item" {
             return;
         }
-        let idents = preceding_attribute_idents(n, content);
+        let idents = preceding_attribute_idents(n, around, content);
         if !idents_include(&idents, CLAP_OR_ERROR_IDENTS) || should_extract_persistence(&idents) {
             return;
         }
@@ -342,17 +354,17 @@ fn visit_named_descendants(node: Node, visit: &mut impl FnMut(Node)) {
     }
 }
 
-/// Outer `attribute_item` siblings only (same prev_sibling walk as 0315).
+/// Outer `attribute_item` siblings only.
 /// Collects `identifier` / `scoped_identifier` segments — never the type body.
-fn preceding_attribute_idents(node: Node, content: &str) -> Vec<String> {
+fn preceding_attribute_idents(node: Node, around: &Surroundings<'_>, content: &str) -> Vec<String> {
     let mut idents = Vec::new();
-    let mut prev = node.prev_sibling();
+    let mut prev = around.prev_sibling(node);
     while let Some(p) = prev {
         if p.kind() == "attribute_item" {
             collect_ident_segments(p, content, &mut idents);
-            prev = p.prev_sibling();
+            prev = around.prev_sibling(p);
         } else if p.kind() == "line_comment" || p.kind() == "block_comment" {
-            prev = p.prev_sibling();
+            prev = around.prev_sibling(p);
         } else {
             break;
         }

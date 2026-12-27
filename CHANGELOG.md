@@ -15,6 +15,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `ledgerful index` keeps the last parsed files in memory for the steps that follow, instead of parsing a file again for most of them, so indexing takes less time. The results are the same
+- The time to read the symbols of a large Rust, Go, Python, TypeScript or JavaScript file now grows with its size instead of with the square of the number of its items, so a file with thousands of them, such as generated bindings, is indexed much faster. The same holds for the Rust models and route attributes. The results are the same
 
 ### Fixed
 

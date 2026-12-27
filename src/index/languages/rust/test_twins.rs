@@ -3,6 +3,7 @@
 
 use super::symbols::cfg_attr_is_exact_test;
 use crate::index::symbols::{META_IN_TESTS, Symbol, SymbolKind};
+use crate::index::syntax_tree::Surroundings;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -17,9 +18,15 @@ pub(super) struct Place {
 
 impl Place {
     /// `is_test` says that the item itself is a `#[test]`.
-    pub(super) fn of(node: Node<'_>, above: &[Node<'_>], content: &str, is_test: bool) -> Self {
+    pub(super) fn of(
+        node: Node<'_>,
+        above: &[Node<'_>],
+        around: &Surroundings<'_>,
+        content: &str,
+        is_test: bool,
+    ) -> Self {
         let mut modules = Vec::new();
-        let mut test = is_test || is_test_only(node, content);
+        let mut test = is_test || is_test_only(node, around, content);
         for &item in above.iter().rev() {
             if item.kind() == "mod_item"
                 && let Some(name) = item.child_by_field_name("name")
@@ -27,7 +34,7 @@ impl Place {
                 modules.extend(name.utf8_text(content.as_bytes()));
             }
             test |= matches!(item.kind(), "mod_item" | "impl_item" | "function_item")
-                && is_test_only(item, content);
+                && is_test_only(item, around, content);
         }
         modules.reverse();
         Self {
@@ -44,8 +51,8 @@ impl Place {
     }
 }
 
-fn is_test_only(node: Node<'_>, content: &str) -> bool {
-    super::call_facts::attributes(node, content)
+fn is_test_only(node: Node<'_>, around: &Surroundings<'_>, content: &str) -> bool {
+    super::call_facts::attributes(node, around, content)
         .into_iter()
         .any(cfg_attr_is_exact_test)
 }

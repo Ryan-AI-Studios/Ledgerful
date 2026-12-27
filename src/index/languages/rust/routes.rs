@@ -1,5 +1,6 @@
 use crate::index::routes::ExtractedRoute;
 use crate::index::symbols::Symbol;
+use crate::index::syntax_tree::Surroundings;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
@@ -21,7 +22,14 @@ pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<Extracte
     let handler_info = collect_handler_info(root, content);
     let mut pending = Vec::new();
 
-    collect_rust_routes(root, &mut Vec::new(), content, &mut pending, &handler_info);
+    collect_rust_routes(
+        root,
+        &mut Vec::new(),
+        &Surroundings::of(root),
+        content,
+        &mut pending,
+        &handler_info,
+    );
 
     let nest_map = collect_nest_prefixes(root, content);
     let mut routes: Vec<ExtractedRoute> = pending
@@ -114,6 +122,7 @@ fn extract_schema_from_param(text: &str) -> Option<String> {
 fn collect_rust_routes<'t>(
     node: Node<'t>,
     above: &mut Vec<Node<'t>>,
+    around: &Surroundings<'_>,
     content: &str,
     routes: &mut Vec<PendingRoute>,
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
@@ -126,7 +135,7 @@ fn collect_rust_routes<'t>(
 
         // Axum .route() — callee last segment, not substring (avoid false hits).
         if function == "route" || function.ends_with(".route") {
-            extract_axum_route(&node, above, content, routes, handler_info);
+            extract_axum_route(&node, above, around, content, routes, handler_info);
         }
     }
 
@@ -140,6 +149,7 @@ fn collect_rust_routes<'t>(
                     child.utf8_text(content.as_bytes()).unwrap_or(""),
                     &node,
                     above,
+                    around,
                     content,
                     handler_info,
                 )
@@ -149,7 +159,7 @@ fn collect_rust_routes<'t>(
         }
 
         // Check previous siblings (standard for outer attributes in many rust grammars)
-        let mut prev = node.prev_sibling();
+        let mut prev = around.prev_sibling(node);
         while let Some(p) = prev {
             if p.kind() == "attribute_item" {
                 // The route can stand above other attributes.
@@ -157,6 +167,7 @@ fn collect_rust_routes<'t>(
                     p.utf8_text(content.as_bytes()).unwrap_or(""),
                     &node,
                     above,
+                    around,
                     content,
                     handler_info,
                 ) {
@@ -167,14 +178,14 @@ fn collect_rust_routes<'t>(
             } else {
                 break;
             }
-            prev = p.prev_sibling();
+            prev = around.prev_sibling(p);
         }
     }
 
     above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_rust_routes(child, above, content, routes, handler_info);
+        collect_rust_routes(child, above, around, content, routes, handler_info);
     }
     above.pop();
 }
@@ -221,14 +232,19 @@ fn first_identifier(node: Node, content: &str) -> Option<String> {
     None
 }
 
-fn enclosing_function_is_test(node: Node, above: &[Node], content: &str) -> bool {
+fn enclosing_function_is_test(
+    node: Node,
+    above: &[Node],
+    around: &Surroundings<'_>,
+    content: &str,
+) -> bool {
     std::iter::once(&node)
         .chain(above.iter().rev())
         .find(|n| n.kind() == "function_item")
-        .is_some_and(|n| function_has_test_attrs(*n, content))
+        .is_some_and(|n| function_has_test_attrs(*n, around, content))
 }
 
-fn function_has_test_attrs(fn_node: Node, content: &str) -> bool {
+fn function_has_test_attrs(fn_node: Node, around: &Surroundings<'_>, content: &str) -> bool {
     let mut cursor = fn_node.walk();
     for child in fn_node.children(&mut cursor) {
         if child.kind() == "attribute_item"
@@ -237,7 +253,7 @@ fn function_has_test_attrs(fn_node: Node, content: &str) -> bool {
             return true;
         }
     }
-    let mut prev = fn_node.prev_sibling();
+    let mut prev = around.prev_sibling(fn_node);
     while let Some(p) = prev {
         if p.kind() == "attribute_item" {
             if is_test_fn_attr(p.utf8_text(content.as_bytes()).unwrap_or("")) {
@@ -246,7 +262,7 @@ fn function_has_test_attrs(fn_node: Node, content: &str) -> bool {
         } else if p.kind() != "line_comment" && p.kind() != "block_comment" {
             break;
         }
-        prev = p.prev_sibling();
+        prev = around.prev_sibling(p);
     }
     false
 }
@@ -390,7 +406,7 @@ fn router_calls(route_node: Node, above: &[Node], content: &str) -> Vec<String> 
 
 /// All attributes of a function with a decorator route, also the ones that add
 /// middleware.
-fn attribute_texts(fn_node: Node, content: &str) -> Vec<String> {
+fn attribute_texts(fn_node: Node, around: &Surroundings<'_>, content: &str) -> Vec<String> {
     let text = |node: Node| node.utf8_text(content.as_bytes()).unwrap_or("");
     let mut attributes = Vec::new();
     let mut cursor = fn_node.walk();
@@ -399,14 +415,14 @@ fn attribute_texts(fn_node: Node, content: &str) -> Vec<String> {
             attributes.push(text(child).to_string());
         }
     }
-    let mut previous = fn_node.prev_sibling();
+    let mut previous = around.prev_sibling(fn_node);
     while let Some(node) = previous {
         match node.kind() {
             "attribute_item" => attributes.push(text(node).to_string()),
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = node.prev_sibling();
+        previous = around.prev_sibling(node);
     }
     attributes
 }
@@ -451,6 +467,7 @@ const HTTP_METHODS: &[&str] = &[
 fn extract_axum_route(
     call_node: &Node,
     above: &[Node],
+    around: &Surroundings<'_>,
     content: &str,
     routes: &mut Vec<PendingRoute>,
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
@@ -476,7 +493,7 @@ fn extract_axum_route(
 
     let builder = enclosing_let_ident(*call_node, above, content);
     let router_has_auth = builder_layer_is_secured(*call_node, above, content);
-    let route_source = if enclosing_function_is_test(*call_node, above, content) {
+    let route_source = if enclosing_function_is_test(*call_node, above, around, content) {
         "TEST"
     } else {
         "BUILDER"
@@ -557,6 +574,7 @@ fn extract_decorator_route(
     attr_text: &str,
     fn_node: &Node,
     above: &[Node],
+    around: &Surroundings<'_>,
     content: &str,
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
 ) -> Option<PendingRoute> {
@@ -597,7 +615,7 @@ fn extract_decorator_route(
                 "Actix" // Default for decorators for now to satisfy existing tests
             };
 
-            let route_source = if function_has_test_attrs(*fn_node, content) {
+            let route_source = if function_has_test_attrs(*fn_node, around, content) {
                 "TEST"
             } else {
                 "DECORATOR"
@@ -618,7 +636,7 @@ fn extract_decorator_route(
                     schema_refs: schemas,
                     owning_service: None,
                     consumers: None,
-                    arguments: attribute_texts(*fn_node, content),
+                    arguments: attribute_texts(*fn_node, around, content),
                     router_calls: Vec::new(),
                 },
                 builder: enclosing_let_ident(*fn_node, above, content),
@@ -646,7 +664,15 @@ mod routes_unwrap_tests {
             .descendant_for_byte_range(source.find("route").unwrap(), source.len())
             .expect("route call");
         let mut routes = Vec::new();
-        extract_axum_route(&call, &[], source, &mut routes, &Default::default());
+        let around = Surroundings::of(tree.root_node());
+        extract_axum_route(
+            &call,
+            &[],
+            &around,
+            source,
+            &mut routes,
+            &Default::default(),
+        );
         assert!(routes.is_empty());
     }
 

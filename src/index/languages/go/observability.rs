@@ -4,7 +4,7 @@ use super::common::{
 use crate::index::observability::{
     ErrorHandlingPattern, LogLevel, LoggingPattern, TelemetryPattern,
 };
-use crate::index::syntax_tree::nodes_above;
+use crate::index::syntax_tree::Surroundings;
 use crate::util::text::shorten;
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser};
@@ -237,16 +237,21 @@ pub fn extract_telemetry_patterns(content: &str) -> Result<Vec<TelemetryPattern>
 
     let mut patterns = Vec::new();
     let mut stack = vec![tree.root_node()];
+    // Made only for a file that has such an import.
+    let mut around = None;
     while let Some(node) = stack.pop() {
         if node.kind() == "import_spec" {
             let text = node_text(node, content);
             if text.contains("go.opentelemetry.io") || text.contains("otel") {
                 let line_start = node.start_position().row as i32 + 1;
+                let above = around
+                    .get_or_insert_with(|| Surroundings::of(tree.root_node()))
+                    .above(node);
                 patterns.push(TelemetryPattern {
                     line_start,
                     level: Some(LogLevel::Trace),
                     framework: "opentelemetry".to_string(),
-                    in_test: is_in_go_test(node, &nodes_above(tree.root_node(), node), content),
+                    in_test: is_in_go_test(node, &above, content),
                     confidence: 0.8,
                     evidence: "import: opentelemetry".to_string(),
                 });

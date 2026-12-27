@@ -174,6 +174,9 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
         let mut cursor = node.walk();
         // Start of the run of attributes or decorators before the next node.
         let mut attributes = None;
+        // The nodes of that run. `Node::prev_named_sibling` would search from
+        // the root for each declaration.
+        let mut run = Vec::new();
         let mut only_tests = false;
         // Only leading parts of `node` came before the current child.
         let mut leading = true;
@@ -200,15 +203,17 @@ pub(crate) fn syntax_facts(path: &Path, content: &str) -> Option<SyntaxFacts> {
                     && content
                         .get(start..end)
                         .is_some_and(rust::symbols::cfg_attr_is_exact_test);
+                run.push(child);
                 stack.push((child, start));
                 continue;
             }
             let mut child_front = attributes.take().unwrap_or(start);
+            let above = std::mem::take(&mut run);
             if std::mem::take(&mut only_tests) && is_whole_rust_item(child, content) {
                 facts.tests.push(child_front..end);
             }
             if kind == "use_declaration" {
-                let read = rust::reexports::Reexport::read(child, child_front, content);
+                let read = rust::reexports::Reexport::read(child, &above, child_front, content);
                 facts.reexports.extend(read);
             }
             if leading && wraps_declaration(node.kind()) {
