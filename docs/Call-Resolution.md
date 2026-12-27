@@ -247,7 +247,9 @@ A call whose module neither declares the name nor has a `use` that can give it i
 `UNRESOLVED`, unless a macro in sight can bring it in: `include!`, or one around a `use`
 or a `mod`, such as `cfg_if!`. All of this applies only in a file where a `use` names one of its inline
 modules, where two inline modules have a function of one name (0806), or where two globs
-stand in one place; other files are read as before.
+stand in one place. In a file with a glob inside an inline module or a function, the globs
+and the names that several `use` take from different paths count by their place too. Other
+files are read as before.
 
 **One name in several inline modules (0806).** Rust functions of one name in different
 inline modules of a file each have a row. The one outside any module keeps its bare name;

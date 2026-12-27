@@ -39,14 +39,31 @@ struct CallFacts {
     params: Option<String>,
     /// The inline modules around it (0806).
     module: Option<String>,
+    /// Whether its file had another function of its name.
+    had_namesake: bool,
+}
+
+/// The names that several functions of a file have, with their kind.
+fn shared_names(conn: &Connection, file_id: i64) -> Result<HashSet<(String, String)>> {
+    let mut read = conn
+        .prepare_cached(
+            "SELECT symbol_name, symbol_kind FROM project_symbols \
+             WHERE file_id = ?1 AND instr(qualified_name, '.') = 0 \
+             GROUP BY symbol_name, symbol_kind HAVING COUNT(*) > 1",
+        )
+        .into_diagnostic()?;
+    let rows = read
+        .query_map([file_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .into_diagnostic()?;
+    rows.collect::<rusqlite::Result<_>>().into_diagnostic()
 }
 
 impl CallFacts {
     /// Whether `new` is what its name meant before. Functions of one name in
-    /// several inline modules can swap their names when one more is written; the
-    /// only one of its name can just have moved.
+    /// several inline modules can swap their names when one is written or goes;
+    /// one that always was the only one of its name can just have moved.
     fn still_named(&self, new: &Self, has_namesake: bool) -> bool {
-        !has_namesake || self.module == new.module
+        !(self.had_namesake || has_namesake) || self.module == new.module
     }
 
     /// Whether a call that matched `self` still matches `new`. A row that an
@@ -82,6 +99,7 @@ fn call_facts(metadata: Option<&str>) -> CallFacts {
         scope: fact(META_CALL_SCOPE),
         params: fact(META_CALL_PARAMS),
         module: fact(META_CALL_MODULE),
+        had_namesake: false,
     }
 }
 
@@ -158,6 +176,7 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
         .into_diagnostic()?;
     let mut calls = Vec::new();
     for &file_id in &batch {
+        let shared = shared_names(conn, file_id)?;
         let mut rows = read.query([file_id]).into_diagnostic()?;
         while let Some(row) = rows.next().into_diagnostic()? {
             // A caller in the batch is resolved again from its new text.
@@ -171,6 +190,11 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
             let qualified_name: String = row.get(5).into_diagnostic()?;
             let metadata: Option<String> = row.get(8).into_diagnostic()?;
             let evidence: Option<String> = row.get(9).into_diagnostic()?;
+            let symbol_name: String = row.get(6).into_diagnostic()?;
+            let symbol_kind: String = row.get(7).into_diagnostic()?;
+            let mut facts = call_facts(metadata.as_deref());
+            facts.had_namesake = !qualified_name.contains('.')
+                && shared.contains(&(symbol_name.clone(), symbol_kind.clone()));
             calls.push(IncomingCall {
                 edge_id: row.get(0).into_diagnostic()?,
                 caller_file_id,
@@ -181,9 +205,9 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
                 source: symbol_urn(NodeKind::Symbol, &caller_path, &caller_name),
                 target: symbol_urn(NodeKind::Symbol, &callee_path, &qualified_name),
                 qualified_name,
-                symbol_name: row.get(6).into_diagnostic()?,
-                symbol_kind: row.get(7).into_diagnostic()?,
-                facts: call_facts(metadata.as_deref()),
+                symbol_name,
+                symbol_kind,
+                facts,
                 value: evidence.is_some_and(|text| text.starts_with(VALUE_EVIDENCE)),
             });
         }
@@ -243,6 +267,7 @@ pub(crate) fn let_go_uses(conn: &Connection, paths: &[&str]) -> Result<Vec<Incom
         .into_diagnostic()?;
     let mut uses = Vec::new();
     for &file_id in &batch {
+        let shared = shared_names(conn, file_id)?;
         let mut rows = read.query([file_id]).into_diagnostic()?;
         while let Some(row) = rows.next().into_diagnostic()? {
             // A file in the batch is read again from its new text.
@@ -251,13 +276,19 @@ pub(crate) fn let_go_uses(conn: &Connection, paths: &[&str]) -> Result<Vec<Incom
                 continue;
             }
             let metadata: Option<String> = row.get(4).into_diagnostic()?;
+            let qualified_name: String = row.get(1).into_diagnostic()?;
+            let symbol_name: String = row.get(2).into_diagnostic()?;
+            let symbol_kind: String = row.get(3).into_diagnostic()?;
+            let mut facts = call_facts(metadata.as_deref());
+            facts.had_namesake = !qualified_name.contains('.')
+                && shared.contains(&(symbol_name.clone(), symbol_kind.clone()));
             uses.push(IncomingUse {
                 file_id: user,
                 callee_file_id: file_id,
-                qualified_name: row.get(1).into_diagnostic()?,
-                symbol_name: row.get(2).into_diagnostic()?,
-                symbol_kind: row.get(3).into_diagnostic()?,
-                facts: call_facts(metadata.as_deref()),
+                qualified_name,
+                symbol_name,
+                symbol_kind,
+                facts,
                 is_call: row.get(5).into_diagnostic()?,
                 line: row.get(6).into_diagnostic()?,
                 evidence: row.get(7).into_diagnostic()?,
@@ -399,6 +430,7 @@ mod tests {
             scope: Some(scope.to_string()),
             params: Some("1".to_string()),
             module: None,
+            had_namesake: false,
         };
         assert!(private.still_match(&open));
         for (old, new) in [

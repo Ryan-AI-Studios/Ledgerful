@@ -1255,7 +1255,17 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
             return beside();
         }
         if let Some(used) = nearest.into_iter().find(|used| !used.is_empty()) {
-            return used.into_iter().find_map(taken).or_else(beside);
+            // Two in one place are for different builds, such as `cfg(test)`:
+            // the call has a target only when both name the same function.
+            let mut found = used.into_iter().map(taken);
+            let first = found.next()?;
+            let id = |result: &Option<ResolveResult>| {
+                result.as_ref().and_then(|result| result.callee_symbol_id)
+            };
+            if found.any(|other| id(&other) != id(&first)) {
+                return None;
+            }
+            return first.or_else(beside);
         }
         if let Some(found) = beside() {
             return Some(found);

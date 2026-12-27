@@ -84,7 +84,8 @@ impl Read {
         let mut paths: HashMap<&str, &str> = HashMap::new();
         let mut names = HashSet::new();
         for used in self.used.iter().filter(|used| used.bound != "*") {
-            if *paths.entry(&used.bound).or_insert(&used.path) != used.path {
+            let path = used.path.trim_end_matches("::self");
+            if *paths.entry(&used.bound).or_insert(path) != path {
                 names.insert(used.bound.clone());
             }
         }

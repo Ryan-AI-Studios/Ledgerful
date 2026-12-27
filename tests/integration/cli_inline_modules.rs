@@ -2,6 +2,12 @@
 //! a row, and a path such as `super::small::add` leads to the right one.
 
 use crate::common::{git_add_and_commit, nested_repo_root, run_cli_isolated, setup_git_repo};
+use camino::Utf8PathBuf;
+use ledgerful::config::model::Config;
+use ledgerful::index::incremental::IncrementalSyncEngine;
+use ledgerful::index::orchestrator::ProjectIndexer;
+use ledgerful::state::storage::StorageManager;
+use ledgerful::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
@@ -217,6 +223,28 @@ fn functions_of_inline_modules_are_told_apart__slow() {
     ] {
         assert!(after.iter().any(|found| found == link), "{link}: {after:?}");
     }
+
+    // `watch` does not hand the calls of a function that goes to the one left.
+    let utf8 = Utf8PathBuf::from_path_buf(root.clone()).unwrap();
+    let database = root.join(".ledgerful/state/ledger.db");
+    let storage = StorageManager::init(&database).unwrap();
+    let indexer = ProjectIndexer::new(storage, utf8.clone(), Config::default());
+    let mut engine = IncrementalSyncEngine::new(indexer, utf8.clone());
+    write("src/imp.rs", "pub mod scalar { pub fn add() {} }\n");
+    engine
+        .process_batch(&WatchBatch::new(vec![WatchEvent {
+            path: utf8.join("src/imp.rs"),
+            kind: WatchEventKind::Modify,
+        }]))
+        .unwrap();
+    drop(engine);
+    let watched = links(&root);
+    for caller in ["far:far_alias ", "far:far_module "] {
+        assert!(
+            !watched.iter().any(|link| link.starts_with(caller)),
+            "{caller}: {watched:?}"
+        );
+    }
 }
 
 /// `main.rs` and `lib.rs` are both `crate`: a path of one stays in it. And a test
@@ -315,7 +343,7 @@ fn a_re_export_says_which_function_is_meant__slow() {
         "src/lib.rs",
         "pub mod named;\npub mod globbed;\npub mod hidden;\npub mod user;\npub mod all;\n\
          pub mod api;\npub mod net;\npub mod client;\npub mod far;\n\
-         pub mod one_open;\npub mod wide;\npub mod kind;\npub mod mock;\npub mod clock;\npub mod clocks;\npub mod kinds;\n",
+         pub mod one_open;\npub mod wide;\npub mod kind;\npub mod mock;\npub mod clock;\npub mod clocks;\npub mod kinds;\npub mod swapped;\n",
     );
     write(
         "src/named.rs",
@@ -362,6 +390,13 @@ fn a_re_export_says_which_function_is_meant__slow() {
          pub use crate::one_open::open;\n",
     );
     write("src/one_open.rs", "pub fn open() {}\n");
+    // Which of the two is meant depends on the build.
+    write(
+        "src/swapped.rs",
+        "#[cfg(not(test))]\nuse std::time::Instant;\n#[cfg(test)]\nuse crate::mock::Instant;\n\
+         pub fn unknown() { Instant::now(); }\n\
+         #[cfg(test)]\nmod tests { use super::*; use std::collections::*; }\n",
+    );
     write(
         "src/kinds.rs",
         "pub struct Sort;\nimpl Sort { pub fn make() {} }\n\
