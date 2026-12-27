@@ -1063,7 +1063,8 @@ fn pick_in_files(
                 .file_stem()
                 .is_some_and(|stem| stem == entry_stem)
         })
-        .map(|path| format!("{}/", parent(path)))
+        // Empty for a file at the top of the repository.
+        .map(|path| in_folder(parent(path), ""))
         .collect();
     let below: Vec<&ResolveCandidate> = all
         .into_iter()
@@ -1306,30 +1307,43 @@ fn holds(folder: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// The most other places of one name that a call asks.
+const MAX_PLACES: usize = 16;
+
 /// A Python name from `source`. When that place has no such function and the
 /// file takes the name from others too, as after `except ImportError`, the first
-/// of them that has one.
+/// of them that has one. `None` when one of them can have it without a sign.
 fn resolve_python(
     input: &ResolveInput<'_>,
     imports: Imports<'_>,
     original: &str,
     source: &str,
 ) -> Option<ResolveResult> {
-    let first = resolve_python_from(input, imports, original, source)?;
-    if first.callee_symbol_id.is_some() {
-        return Some(first);
-    }
     let also = input
         .caller_bindings
         .get(&format!("{ALSO_FROM}{original}"))
         .map_or("", |binding| binding.source_path.as_str());
-    for place in also.lines().filter(|place| *place != source) {
-        let found = resolve_python_from(input, imports, original, place)?;
-        if found.callee_symbol_id.is_some() {
-            return Some(found);
+    let others = also
+        .lines()
+        .filter(|place| *place != source)
+        .take(MAX_PLACES);
+    let mut answer = resolve_python_from(input, imports, original, source);
+    for place in others {
+        if answer
+            .as_ref()
+            .is_some_and(|found| found.callee_symbol_id.is_some())
+        {
+            break;
+        }
+        let found = resolve_python_from(input, imports, original, place);
+        if found
+            .as_ref()
+            .is_none_or(|found| found.callee_symbol_id.is_some())
+        {
+            answer = found;
         }
     }
-    Some(first)
+    answer
 }
 
 /// `from module import name`, stored as `module.name`.
@@ -1341,24 +1355,21 @@ fn resolve_python_from(
 ) -> Option<ResolveResult> {
     let index = imports.index;
     let (module, name) = source.rsplit_once('.')?;
-    let files = index.python_files(input.caller_file_id, module);
-    if !files.is_empty() {
-        let found = pick_in_files(input, index, original, name, &files, "__init__");
-        // `struct.py` has no `pack` and takes none from the project, so a
-        // `pack` elsewhere is another function (0799).
-        let none = found.is_none() && !passes_on(input, imports, name, &files);
-        return found.or_else(|| none.then(|| unresolved(original)));
+    let mut files = index.python_files(input.caller_file_id, module);
+    if files.is_empty() {
+        // A module in another source folder, else one from outside (0799). A
+        // relative one that is not there is missing.
+        files = index
+            .python_modules
+            .get(module)
+            .cloned()
+            .unwrap_or_default();
     }
-    // A module in another source folder, else one from outside (0799). A
-    // relative one that is not there is missing.
-    let named = index
-        .python_modules
-        .get(module)
-        .map_or(&[][..], Vec::as_slice);
-    Some(
-        pick_in_files(input, index, original, name, named, "__init__")
-            .unwrap_or_else(|| unresolved(original)),
-    )
+    let found = pick_in_files(input, index, original, name, &files, "__init__");
+    // `struct.py` has no `pack` and takes none from the project, so a `pack`
+    // elsewhere is another function (0799).
+    let none = found.is_none() && !passes_on(input, imports, name, &files);
+    found.or_else(|| none.then(|| unresolved(original)))
 }
 
 /// Whether one of the Python `files`, which do not define the function `name`,

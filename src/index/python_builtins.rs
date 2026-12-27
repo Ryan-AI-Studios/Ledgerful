@@ -74,6 +74,7 @@ const PYTHON_BUILTINS: &[&str] = &[
     "WindowsError",
     "ZeroDivisionError",
     "_IncompleteInputError",
+    "__build_class__",
     "__import__",
     "abs",
     "aiter",

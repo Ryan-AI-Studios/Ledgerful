@@ -201,6 +201,30 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
              from lib import multi_a\n    from _slow import elsewhere\n\n\
              def e01(): multi_a()\ndef e02(): elsewhere()\n",
         ),
+        // The first place can have the name without a sign, the second has it.
+        ("real.py", "def both_ways(): pass\n"),
+        ("decoy.py", "def both_ways(): pass\n"),
+        (
+            "either_star.py",
+            "try:\n    from barrel import both_ways\nexcept ImportError:\n    \
+             from real import both_ways\n\ndef e03(): both_ways()\n",
+        ),
+        // A module of another source folder that passes the names on.
+        (
+            "src/far/impl.py",
+            "def far_named(): pass\ndef far_star(): pass\ndef far_lazy(): pass\n",
+        ),
+        ("src/far/api.py", "from .impl import far_named\n"),
+        ("src/far/star.py", "from .impl import *\n"),
+        ("src/far/lazy.py", "def __getattr__(name): pass\n"),
+        ("src/far/plain.py", "plain = 1\n"),
+        (
+            "tests/test_far.py",
+            "from far.api import far_named\nfrom far.star import far_star\n\
+             from far.lazy import far_lazy\nfrom far.plain import elsewhere\n\n\
+             def y01(): far_named()\ndef y02(): far_star()\ndef y03(): far_lazy()\n\
+             def y04(): elsewhere()\n",
+        ),
         (
             "through.py",
             "from struct import by_globals\nfrom barrel import elsewhere, starred\n\
@@ -213,6 +237,7 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
         [
             "e01:multi_a -> lib.py",
             "e02:elsewhere -> UNRESOLVED",
+            "e03:both_ways -> real.py",
             "elsewhere_local:setup -> a.py",
             "g01:by_globals -> lib.py",
             "g02:enumerate -> UNRESOLVED",
@@ -249,6 +274,10 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
             "t02:elsewhere -> other.py",
             "t03:starred -> lib.py",
             "t04:from_one -> lib.py",
+            "y01:far_named -> src/far/impl.py",
+            "y02:far_star -> src/far/impl.py",
+            "y03:far_lazy -> src/far/impl.py",
+            "y04:elsewhere -> UNRESOLVED",
         ]
     );
 }
@@ -388,6 +417,19 @@ fn a_script_name_taken_from_a_module_is_followed__slow() {
         ("src/loaded.ts", "export function loaded() {}\n"),
         ("shared/index.js", "export function shared() {}\n"),
         ("rules/main.js", JS_TAKEN),
+        // An entry file at the top of the repository that passes a file on.
+        (
+            "index.js",
+            "module.exports = require('./lib/createApplication');\n",
+        ),
+        (
+            "lib/createApplication.js",
+            "function createApplication() {}\nmodule.exports = createApplication;\n",
+        ),
+        (
+            "test/t.js",
+            "var createApplication = require('../');\nfunction k19() { createApplication(); }\n",
+        ),
     ]);
     assert_eq!(
         calls(&root),
@@ -410,6 +452,7 @@ fn a_script_name_taken_from_a_module_is_followed__slow() {
             "k16:loaded -> src/loaded.ts",
             "k17:shared -> shared/index.js",
             "k18:renamedGone -> UNRESOLVED",
+            "k19:createApplication -> lib/createApplication.js",
         ]
     );
 }

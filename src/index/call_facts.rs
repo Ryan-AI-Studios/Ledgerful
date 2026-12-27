@@ -156,21 +156,24 @@ pub(crate) fn add_call_facts(
 }
 
 /// The names that several imports or assignments of a Python file give it, with
-/// the places in their order.
+/// the places in the order of their names.
 fn names_of_several_places(bindings: &[FileBinding]) -> Vec<(String, Vec<String>)> {
-    let mut places: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut places: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for binding in bindings {
         if binding.binding_kind == "from_import" || binding.binding_kind == ASSIGNED {
-            let sources = places.entry(binding.bound_name.as_str()).or_default();
-            if !sources.contains(&binding.source_path) {
-                sources.push(binding.source_path.clone());
-            }
+            places
+                .entry(binding.bound_name.as_str())
+                .or_default()
+                .insert(binding.source_path.as_str());
         }
     }
     places
         .into_iter()
         .filter(|(_, sources)| sources.len() > 1)
-        .map(|(name, sources)| (name.to_string(), sources))
+        .map(|(name, sources)| {
+            let sources = sources.into_iter().map(str::to_string).collect();
+            (name.to_string(), sources)
+        })
         .collect()
 }
 
@@ -261,18 +264,23 @@ fn read_python<'c>(node: Node, inside: bool, content: &'c str, read: &mut Read<'
                 && left
                     .child_by_field_name("value")
                     .is_some_and(|value| is_globals(value, content));
-            if left.kind() == "identifier"
-                && let Some(right) = node.child_by_field_name("right")
-                && right.kind() == "attribute"
-                && let Some(object) = right.child_by_field_name("object")
-                && let Some(member) = right.child_by_field_name("attribute")
+            let Some(right) = node.child_by_field_name("right") else {
+                return;
+            };
+            // `a, b = m.a, m.b`
+            if matches!(left.kind(), "pattern_list" | "tuple_pattern")
+                && matches!(right.kind(), "expression_list" | "tuple")
+                && left.named_child_count() == right.named_child_count()
             {
-                read.takes.push(Take {
-                    bound: text(left, content),
-                    origin: Origin::Holder(text(object, content)),
-                    member: Some(text(member, content)),
-                    local: inside,
-                });
+                let (mut names, mut values) = (left.walk(), right.walk());
+                for (name, value) in left
+                    .named_children(&mut names)
+                    .zip(right.named_children(&mut values))
+                {
+                    taken_attribute(name, value, inside, content, read);
+                }
+            } else {
+                taken_attribute(left, right, inside, content, read);
             }
         }
         // `globals().update(..)`
@@ -291,6 +299,33 @@ fn read_python<'c>(node: Node, inside: bool, content: &'c str, read: &mut Read<'
             }
         }
         _ => {}
+    }
+}
+
+/// `name = m.f`, also as `m.f if fast else None`.
+fn taken_attribute<'c>(
+    name: Node,
+    mut value: Node,
+    local: bool,
+    content: &'c str,
+    read: &mut Read<'c>,
+) {
+    if value.kind() == "conditional_expression"
+        && let Some(first) = value.named_child(0)
+    {
+        value = first;
+    }
+    if name.kind() == "identifier"
+        && value.kind() == "attribute"
+        && let Some(object) = value.child_by_field_name("object")
+        && let Some(member) = value.child_by_field_name("attribute")
+    {
+        read.takes.push(Take {
+            bound: text(name, content),
+            origin: Origin::Holder(text(object, content)),
+            member: Some(text(member, content)),
+            local,
+        });
     }
 }
 
@@ -563,6 +598,14 @@ mod tests {
                  i = m.i\nj = make()\n"
             ),
             ["#read", "f=m.f", "i=m.i"]
+        );
+        assert_eq!(
+            facts(
+                "a.py",
+                "import m\na, b = m.a, m.b\n(c, d) = (m.c, other())\n\
+                 e = m.e if m else None\nf, g = m.pair\n"
+            ),
+            ["#read", "a=m.a", "b=m.b", "c=m.c", "e=m.e"]
         );
         assert_eq!(facts("a.py", "globals().update(x)\n"), ["#open", "#read"]);
         assert_eq!(

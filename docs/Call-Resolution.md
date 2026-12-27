@@ -406,11 +406,12 @@ These count as an import and are followed like one:
   through a variable that holds the module, also an `import * as m`;
 - `export { a } from './m'`, and `const { a } = load('src/a.ts')`, a loader of
   the project's own that takes a path;
-- in Python `f = m.f` of an imported `m`, outside any function or for a `global`.
+- in Python `f = m.f` of an imported `m`, outside any function or for a `global`, also
+  as `f, g = m.f, m.g` and `f = m.f if fast else None`.
 
 A Python file can take a name from several places, as with `try: from fast import f`
-and `except ImportError: from slow import f`. The first place that has the function
-is taken.
+and `except ImportError: from slow import f`. The first place that has the function,
+in the order of their names, is taken.
 
 `const a = require('./a')` and a new name (`const b = require('./m').a`) reach
 only a function of that file: never one elsewhere that shares the name. A name
