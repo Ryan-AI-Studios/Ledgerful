@@ -235,6 +235,39 @@ impl<'a> Search<'_, 'a> {
     }
 }
 
+/// The globs of the calling file that the call sees: those of its function, then
+/// of its module and of each module around it, which a `use super::*` brings in.
+/// A file without such rows has them only at its top.
+pub(super) fn globs_in_sight<'a>(input: &ResolveInput<'a>) -> Vec<Vec<&'a str>> {
+    let globs = used_in(input.caller_bindings, "*");
+    let Some(reach) = input.reach.filter(|_| !globs.is_empty()) else {
+        let row = input.caller_bindings.get("*");
+        let globs = row.into_iter().flat_map(|row| row.source_path.lines());
+        return vec![globs.collect()];
+    };
+    let around = reach.around;
+    let functions = around.scope.strip_prefix(around.modules.as_str());
+    let functions = functions.unwrap_or(&around.scope);
+    let of = |module: &str, function: &dyn Fn(&str) -> bool| -> Vec<&'a str> {
+        globs
+            .iter()
+            .filter(|used| used.module == module && function(used.function))
+            .map(|used| used.path)
+            .collect()
+    };
+    let mut module = around.modules.as_str();
+    let mut levels = vec![of(module, &|function| {
+        !function.is_empty() && functions.split("::").any(|part| part == function)
+    })];
+    loop {
+        levels.push(of(module, &str::is_empty));
+        if module.is_empty() {
+            return levels;
+        }
+        module = module.rsplit_once("::").map_or("", |(above, _)| above);
+    }
+}
+
 /// What the `use` of the module `inner` of a file, `""` for the file itself, take
 /// for `name`, or their globs for `*`: the paths as the file would write them. A
 /// path to a module of the file starts with `own`, the module that the file is.

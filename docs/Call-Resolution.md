@@ -265,8 +265,8 @@ When a file has several functions of a name and each stands in an inline module,
 name alone never decides. A call that reaches the file, from outside or from its own top
 level, goes to the function that the file passes on: `pub use safe::open;`,
 `pub use safe::*;`. Only a `use` at the top level of the file counts, not one of its tests or
-of a function. A glob of the calling file that names the module, `use crate::net::aio::*;`,
-decides first. Without such a `use`, or when two lead to different functions, the call is
+of a function. A glob in sight of the call that names the module, `use crate::net::aio::*;`,
+decides first, the nearest before the others. Without such a `use`, or when two lead to different functions, the call is
 `AMBIGUOUS`.
 
 ### Which script values are functions (0802)

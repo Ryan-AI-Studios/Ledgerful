@@ -314,7 +314,8 @@ fn a_re_export_says_which_function_is_meant__slow() {
     write(
         "src/lib.rs",
         "pub mod named;\npub mod globbed;\npub mod hidden;\npub mod user;\npub mod all;\n\
-         pub mod api;\npub mod net;\npub mod client;\n",
+         pub mod api;\npub mod net;\npub mod client;\npub mod far;\n\
+         pub mod one_open;\n",
     );
     write(
         "src/named.rs",
@@ -356,8 +357,16 @@ fn a_re_export_says_which_function_is_meant__slow() {
         "pub mod sync { pub fn connect() {} }\npub mod aio { pub fn connect() {} }\n",
     );
     write(
+        "src/far.rs",
+        "mod one { pub fn open() {} }\nmod two { pub fn open() {} }\n\
+         pub use crate::one_open::open;\n",
+    );
+    write("src/one_open.rs", "pub fn open() {}\n");
+    write(
         "src/client.rs",
         "use crate::net::aio::*;\npub fn by_glob() { connect() }\n\
+         pub fn by_far() { crate::far::open() }\n\
+         mod inner {\n    use crate::net::sync::*;\n    pub fn inner_glob() { connect() }\n}\n\
          pub fn by_api() { crate::api::send() }\n\
          pub fn by_front() { crate::api::front::send() }\n",
     );
@@ -372,8 +381,10 @@ fn a_re_export_says_which_function_is_meant__slow() {
     let expected = [
         "all:glob_plain -> globbed:safe::load:2",
         "client:by_api -> api:safe::send:2",
+        "client:by_far -> one_open:open:1",
         "client:by_front -> api:safe::send:2",
         "client:by_glob -> net:aio::connect:2",
+        "client:inner_glob -> net:connect:1",
         "globbed:inner -> globbed:load:1",
         "globbed:plain_glob -> globbed:safe::load:2",
         "named:by_self -> named:safe::open:2",

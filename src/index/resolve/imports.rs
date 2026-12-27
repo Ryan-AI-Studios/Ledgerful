@@ -1095,21 +1095,26 @@ fn given_by(
 }
 
 /// The functions that the globs of the calling file give for its plain call:
-/// `use crate::net::aio::*;` names the module of one of several [`twins`].
+/// `use crate::net::aio::*;` names the module of one of several [`twins`]. The
+/// nearest glob that has the function decides.
 fn by_globs<'a>(input: &ResolveInput<'a>) -> Vec<&'a ResolveCandidate> {
     let name = input.callee_name;
     if name.contains([':', '.']) {
         return Vec::new();
     }
-    let globs = input.caller_bindings.get("*");
-    let globs = globs.into_iter().flat_map(|glob| glob.source_path.lines());
-    let mut found: Vec<&ResolveCandidate> = globs
-        .filter_map(|glob| glob.strip_suffix("::*"))
-        .flat_map(|module| used_functions(input, &format!("{module}::{name}")))
-        .collect();
-    found.sort_by_key(|c| c.symbol_id);
-    found.dedup_by_key(|c| c.symbol_id);
-    found
+    for globs in inline::globs_in_sight(input) {
+        let mut found: Vec<&ResolveCandidate> = globs
+            .into_iter()
+            .filter_map(|glob| glob.strip_suffix("::*"))
+            .flat_map(|module| used_functions(input, &format!("{module}::{name}")))
+            .collect();
+        if !found.is_empty() {
+            found.sort_by_key(|c| c.symbol_id);
+            found.dedup_by_key(|c| c.symbol_id);
+            return found;
+        }
+    }
+    Vec::new()
 }
 
 /// `found` was chosen by its name alone. If it is one of several [`twins`], the

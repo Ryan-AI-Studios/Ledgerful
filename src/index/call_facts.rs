@@ -38,6 +38,8 @@ pub(crate) const DECLARED_IN: &str = "#fn:";
 /// Before the name a `use` binds, or `*`: the module, the function around it,
 /// `pub` or nothing, and the path.
 pub(crate) const USED_IN: &str = "#use:";
+/// The row of the globs, `USED_IN` and `*`.
+pub(crate) const GLOBS_IN: &str = "#use:*";
 /// Before a Python name that the file takes from several places, as with
 /// `try: from fast import f` and `except ImportError: from slow import f`. The
 /// row holds all of them, one to a line.
