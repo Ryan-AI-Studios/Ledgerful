@@ -1243,11 +1243,20 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
         froms.iter().find_map(|from| find(from, &used))
     };
     if let Some(binding) = bound {
-        // Two `use` of the file can give the name to different things.
-        let used = (binding.binding_kind == "use").then_some(binding.source_path.as_str());
-        return used
-            .and_then(|used| through(used.strip_suffix("::self").unwrap_or(used)))
-            .or_else(beside);
+        let taken = |used: &str| through(used.strip_suffix("::self").unwrap_or(used));
+        if binding.binding_kind == "use" {
+            return taken(&binding.source_path).or_else(beside);
+        }
+        // Two `use` of the file give the name to different things: the nearest
+        // to the call decides. Without one, the name can come with a glob.
+        let nearest = inline::in_sight(input, first);
+        let nearest = nearest.into_iter().find(|used| !used.is_empty());
+        if let Some(found) = nearest
+            .and_then(|used| used.into_iter().find_map(taken))
+            .or_else(beside)
+        {
+            return Some(found);
+        }
     }
     let globs = input.caller_bindings.get("*")?;
     globs

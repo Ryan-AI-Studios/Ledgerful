@@ -239,18 +239,27 @@ impl<'a> Search<'_, 'a> {
 /// of its module and of each module around it, which a `use super::*` brings in.
 /// A file without such rows has them only at its top.
 pub(super) fn globs_in_sight<'a>(input: &ResolveInput<'a>) -> Vec<Vec<&'a str>> {
-    let globs = used_in(input.caller_bindings, "*");
-    let Some(reach) = input.reach.filter(|_| !globs.is_empty()) else {
-        let row = input.caller_bindings.get("*");
-        let globs = row.into_iter().flat_map(|row| row.source_path.lines());
-        return vec![globs.collect()];
+    let sighted = in_sight(input, "*");
+    if !sighted.is_empty() {
+        return sighted;
+    }
+    let row = input.caller_bindings.get("*");
+    let globs = row.into_iter().flat_map(|row| row.source_path.lines());
+    vec![globs.collect()]
+}
+
+/// The paths of the `use` of `name`, or of `*`, from the function of the call
+/// outwards, see [`globs_in_sight`]. Empty when the file has no such row.
+pub(super) fn in_sight<'a>(input: &ResolveInput<'a>, name: &str) -> Vec<Vec<&'a str>> {
+    let used = used_in(input.caller_bindings, name);
+    let Some(reach) = input.reach.filter(|_| !used.is_empty()) else {
+        return Vec::new();
     };
     let around = reach.around;
     let functions = around.scope.strip_prefix(around.modules.as_str());
     let functions = functions.unwrap_or(&around.scope);
     let of = |module: &str, function: &dyn Fn(&str) -> bool| -> Vec<&'a str> {
-        globs
-            .iter()
+        used.iter()
             .filter(|used| used.module == module && function(used.function))
             .map(|used| used.path)
             .collect()
