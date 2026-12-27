@@ -219,6 +219,42 @@ fn target_names<'c>(target: Node, content: &'c str) -> Vec<&'c str> {
     names
 }
 
+/// The object whose properties every script of a page can see.
+fn is_global(object: &str) -> bool {
+    matches!(object, "window" | "globalThis")
+}
+
+/// The names that `Object.assign(window, { a, b: value })` gives to all.
+fn assigned_to_all<'c>(call: Node, content: &'c str) -> Vec<&'c str> {
+    let called = call.child_by_field_name("function");
+    let (Some(called), Some(arguments)) = (called, call.child_by_field_name("arguments")) else {
+        return Vec::new();
+    };
+    let mut cursor = call.walk();
+    let given: Vec<Node> = arguments
+        .named_children(&mut cursor)
+        .filter(|argument| !argument.is_extra())
+        .collect();
+    let [target, values @ ..] = given.as_slice() else {
+        return Vec::new();
+    };
+    if text(called, content) != "Object.assign" || !is_global(text(*target, content)) {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for value in values.iter().filter(|value| value.kind() == "object") {
+        for property in value.named_children(&mut cursor) {
+            let name = match property.kind() {
+                "pair" => property.child_by_field_name("key"),
+                "shorthand_property_identifier" => Some(property),
+                _ => None,
+            };
+            names.extend(name.map(|name| text(name, content)));
+        }
+    }
+    names
+}
+
 /// The target and the value of an assignment, `None` for another node.
 fn assignment<'t>(node: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
     let (target, value) = match node.kind() {
@@ -290,11 +326,15 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
                     if let Some(left) = node.child_by_field_name("left")
                         && left.kind() == "member_expression"
                         && let Some(object) = left.child_by_field_name("object")
-                        && matches!(text(object, content), "window" | "globalThis")
+                        && is_global(text(object, content))
                         && let Some(property) = left.child_by_field_name("property")
                     {
                         shared.insert((function, text(property, content)));
                     }
+                }
+                "call_expression" => {
+                    let names = assigned_to_all(node, content);
+                    shared.extend(names.into_iter().map(|name| (function, name)));
                 }
                 _ => {}
             }

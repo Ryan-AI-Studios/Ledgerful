@@ -731,6 +731,19 @@ function later() {
 }
 "##,
         ),
+        (
+            "page2.js",
+            r##"(function () {
+  function boot() {}
+  function setup() {}
+  Object.assign(window, /* all */ { boot, setup: setup });
+})();
+function later() {
+  boot();
+  setup();
+}
+"##,
+        ),
     ];
     let expected = [
         "block_class.ts:called -> block_class.ts:1",
@@ -750,6 +763,8 @@ function later() {
         "nested_import.ts:two -> o.ts:1",
         "page.js:init -> page.js:2",
         "page.js:later -> page.js:2",
+        "page2.js:later -> page2.js:2",
+        "page2.js:later -> page2.js:3",
         "suite.test.ts:check -> suite.test.ts:2",
     ];
     assert_eq!(links(&files), expected);

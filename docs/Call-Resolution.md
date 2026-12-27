@@ -221,7 +221,8 @@ wrapper of a decorator, a method of a class there. An anonymous function holds i
 so a helper of a `describe` callback is seen by the tests inside that callback. Outside, a
 call or a name is not linked to it, also when the file has no other function of the name.
 An import of the name then counts. A function stays in sight of the whole file when its
-holder says `global name` (Python) or assigns `window.name` or `globalThis.name`. It is
+holder says `global name` (Python), assigns `window.name` or `globalThis.name`, or gives
+the name in `Object.assign(window, { name })`. It is
 also seen where its holder hands it out under its own name:
 `var Row = (function () { function Row() {} return Row; })()`, and `decode = _make()`
 with a `decode` inside `_make`. Handed out in another way, it is not.
