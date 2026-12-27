@@ -242,3 +242,42 @@ fn watch_leaves_a_call_unresolved_when_its_target_changed__slow() {
     assert_eq!(calls(root), NEITHER);
     assert_eq!(graph_calls(&watching), 0);
 }
+
+/// 0801: a function that gets more visible is still what a call and a use mean.
+#[test]
+#[allow(non_snake_case)]
+fn watch_keeps_calls_and_uses_of_a_function_that_is_now_public__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    repository(root);
+    let shared = "pub(crate) fn load() {}\npub(crate) fn save(a: u8) {}\n";
+    write(root, "src/util.rs", shared);
+    write(
+        root,
+        "src/run.rs",
+        &format!("{RUN}pub const F: fn() = load;\npub const N: () = save(1);\n"),
+    );
+    ledgerful(root, &["index", "--incremental", "--analyze-graph"]);
+    let uses = |root: &Path| {
+        strings(
+            root,
+            "SELECT s.symbol_name || ' ' || u.is_call FROM file_uses u \
+             JOIN project_symbols s ON s.id = u.callee_symbol_id ORDER BY 1",
+        )
+    };
+    assert_eq!(calls(root), BOTH);
+    assert_eq!(uses(root), ["load 0", "save 1"]);
+
+    let mut watching = engine(root);
+    write(root, "src/util.rs", UTIL);
+    batch(
+        &mut watching,
+        root,
+        WatchEventKind::Modify,
+        &["src/util.rs"],
+    );
+    assert_eq!(calls(root), BOTH);
+    assert_eq!(uses(root), ["load 0", "save 1"]);
+    assert_eq!(graph_calls(&watching), 2);
+}

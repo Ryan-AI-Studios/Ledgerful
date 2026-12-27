@@ -72,6 +72,7 @@ fn call(text: &str, functions: &[&str], place: &str, name: &str) -> String {
             args: None,
             method: false,
             around: &around,
+            unseen: None,
         }),
     });
     match result.callee_symbol_id {

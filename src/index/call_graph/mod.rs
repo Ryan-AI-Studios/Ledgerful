@@ -1,6 +1,7 @@
 mod builder;
 mod file_uses;
 mod persist;
+mod sight;
 mod state;
 mod types;
 
@@ -11,6 +12,7 @@ pub(crate) use builder::{
 #[cfg(test)]
 pub(crate) use builder::{before_write_lock, parse_symbol_kind};
 pub(crate) use file_uses::{FileUseCollector, INSERT_FILE_USE};
+pub(crate) use sight::Sight;
 #[cfg(test)]
 pub(crate) use state::set_built;
 pub use state::{CallGraphState, RESOLVE_RULES, call_graph_state};

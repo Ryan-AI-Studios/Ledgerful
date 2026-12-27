@@ -536,6 +536,12 @@ fn resolve_own_module(input: &ResolveInput<'_>, name: &str, scope: &str) -> Opti
         .get(name)?
         .iter()
         .filter(|c| c.file_id == input.caller_file_id && is_callable_kind(&c.symbol_kind))
+        // Also one that is inside a callback of the function it is named after.
+        .filter(|c| {
+            !input
+                .reach
+                .is_some_and(|reach| reach.hides(c, input.caller_file_id))
+        })
         .filter_map(|c| Some((c, c.qualified_name.rsplit_once("::")?.0)))
         .filter(|(_, owner)| {
             scope

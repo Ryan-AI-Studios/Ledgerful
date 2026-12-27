@@ -1,7 +1,7 @@
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::Parser;
 
@@ -236,6 +236,8 @@ struct Scope {
     function: bool,
     value: bool,
     parameter: bool,
+    /// `from .. import name` in the function.
+    imported: bool,
 }
 
 /// What each scope of a file says of its names, read when first asked: reading a
@@ -244,6 +246,8 @@ struct Scopes<'c> {
     content: &'c str,
     /// By the id of the function, lambda, loop or comprehension.
     read: HashMap<usize, HashMap<&'c str, Scope>>,
+    /// See [`module_bindings`].
+    module: Option<HashMap<&'c str, Vec<(usize, usize)>>>,
 }
 
 impl<'c> Scopes<'c> {
@@ -251,7 +255,22 @@ impl<'c> Scopes<'c> {
         Self {
             content,
             read: HashMap::new(),
+            module: None,
         }
+    }
+
+    /// Whether code outside any function has bound `name` by the byte `at`.
+    fn rebound(&mut self, module: tree_sitter::Node, name: &str, at: usize) -> bool {
+        let content = self.content;
+        let Some(ranges) = self
+            .module
+            .get_or_insert_with(|| module_bindings(module, content))
+            .get(name)
+        else {
+            return false;
+        };
+        let after = ranges.partition_point(|range| range.0 <= at);
+        ranges[..after].last().is_some_and(|range| at < range.1)
     }
 
     fn of(&mut self, node: tree_sitter::Node, name: &str) -> Scope {
@@ -287,6 +306,13 @@ fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str,
                 read.entry(name).or_default().value = true;
             }
         }
+        // The `as name` of these holds in their own block, also outside a
+        // function.
+        "with_statement" | "except_clause" => {
+            for name in as_names(node, content) {
+                read.entry(name).or_default().value = true;
+            }
+        }
         // A comprehension.
         _ => {
             let mut names = Vec::new();
@@ -315,8 +341,16 @@ fn bound_by_value(
     scopes: &mut Scopes,
 ) -> bool {
     let mut child = call;
+    let mut in_function = false;
     for &node in above.iter().rev() {
         match node.kind() {
+            "with_statement" | "except_clause"
+                if child.kind() == "block" && scopes.of(node, name).value =>
+            {
+                return true;
+            }
+            // Python runs a module from top to bottom.
+            "module" if !in_function => return scopes.rebound(node, name, call.start_byte()),
             // Outside a function too, where nothing else says what a loop binds.
             "for_statement"
                 if node.child_by_field_name("body") == Some(child)
@@ -333,6 +367,10 @@ fn bound_by_value(
                 if (scope.value && !scope.nonlocal) || scope.parameter {
                     return true;
                 }
+                // The import says which function it is, see `call_graph::Sight`.
+                if scope.imported {
+                    return false;
+                }
             }
             "list_comprehension"
             | "set_comprehension"
@@ -344,9 +382,203 @@ fn bound_by_value(
             }
             _ => {}
         }
+        in_function |= matches!(node.kind(), "function_definition" | "lambda");
         child = node;
     }
     false
+}
+
+/// The names after `as` of a `with` statement or an `except` clause.
+fn as_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
+    let mut targets = Vec::new();
+    targets.extend(node.child_by_field_name("alias"));
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "as_pattern" => targets.extend(child.child_by_field_name("alias")),
+            "with_clause" => {
+                let mut items = child.walk();
+                for item in child.named_children(&mut items) {
+                    if let Some(value) = item.child_by_field_name("value")
+                        && value.kind() == "as_pattern"
+                    {
+                        targets.extend(value.child_by_field_name("alias"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    for target in targets {
+        target_names(target, content, &mut names);
+    }
+    names
+}
+
+/// The names that an `import` or `from .. import` statement binds.
+fn imported_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
+    let mut cursor = node.walk();
+    node.children_by_field_name("name", &mut cursor)
+        .filter_map(|name| {
+            let bound = match name.child_by_field_name("alias") {
+                Some(alias) => alias,
+                // `import a.b` binds `a`.
+                None if node.kind() == "import_statement" => name.named_child(0)?,
+                None => name,
+            };
+            bound.utf8_text(content.as_bytes()).ok()
+        })
+        .collect()
+}
+
+/// Add the names that a pattern of `case` captures. A name with a dot, the
+/// class of `Point(..)` and the keyword of `a=name` are none.
+fn capture_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
+    let skipped = match node.kind() {
+        "dotted_name" => {
+            if node.named_child_count() == 1 {
+                names.extend(node.utf8_text(content.as_bytes()).ok());
+            }
+            return;
+        }
+        "identifier" => {
+            names.extend(node.utf8_text(content.as_bytes()).ok());
+            return;
+        }
+        "class_pattern" | "keyword_pattern" => 1,
+        "case_pattern" | "as_pattern" | "splat_pattern" | "list_pattern" | "tuple_pattern"
+        | "union_pattern" | "dict_pattern" => 0,
+        _ => return,
+    };
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor).skip(skipped) {
+        capture_names(child, content, names);
+    }
+}
+
+/// Where code outside any function binds a name that no `def` or `class` of the
+/// module has: from the byte after the statement, or from the block of a `with`,
+/// to the next import of the name. Only a statement that always runs counts,
+/// and no `name = m.f`, which says which function it is (0799).
+fn module_bindings<'c>(
+    module: tree_sitter::Node,
+    content: &'c str,
+) -> HashMap<&'c str, Vec<(usize, usize)>> {
+    let mut defined = HashSet::new();
+    let mut bound: Vec<(&'c str, usize)> = Vec::new();
+    let mut cursor = module.walk();
+    for statement in module.named_children(&mut cursor) {
+        match statement.kind() {
+            "expression_statement" => {
+                let mut cursor = statement.walk();
+                for expression in statement.named_children(&mut cursor) {
+                    let end = statement.end_byte();
+                    for name in assigned_names(expression, content) {
+                        bound.push((name, end));
+                    }
+                }
+            }
+            "for_statement" => {
+                if let Some(left) = statement.child_by_field_name("left") {
+                    let mut names = Vec::new();
+                    target_names(left, content, &mut names);
+                    bound.extend(names.into_iter().map(|name| (name, statement.end_byte())));
+                }
+            }
+            "with_statement" => {
+                if let Some(body) = statement.child_by_field_name("body") {
+                    let names = as_names(statement, content);
+                    bound.extend(names.into_iter().map(|name| (name, body.start_byte())));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // In the order of the text.
+    let mut imports: HashMap<&'c str, Vec<usize>> = HashMap::new();
+    let mut nodes = vec![module];
+    let mut cursor = module.walk();
+    while let Some(node) = nodes.pop() {
+        match node.kind() {
+            "import_statement" | "import_from_statement" => {
+                for name in imported_names(node, content) {
+                    imports.entry(name).or_default().push(node.start_byte());
+                }
+            }
+            // Also one under `if` or `try`.
+            "function_definition" | "class_definition" => defined.extend(
+                node.child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(content.as_bytes()).ok()),
+            ),
+            _ => nodes.extend(node.named_children(&mut cursor)),
+        }
+    }
+    for starts in imports.values_mut() {
+        starts.sort_unstable();
+    }
+
+    let mut ranges: HashMap<&'c str, Vec<(usize, usize)>> = HashMap::new();
+    for (name, from) in bound {
+        if defined.contains(name) {
+            continue;
+        }
+        let of_name = ranges.entry(name).or_default();
+        // Already bound there.
+        if of_name.last().is_some_and(|range| from < range.1) {
+            continue;
+        }
+        let until = imports
+            .get(name)
+            .and_then(|starts| starts.get(starts.partition_point(|&start| start < from)))
+            .copied()
+            .unwrap_or(usize::MAX);
+        of_name.push((from, until));
+    }
+    ranges
+}
+
+/// The names of `a = b = value`, unless the value says which function they are:
+/// `m.f`, `m.f if fast else None`, or one that is made from the name itself, as
+/// `f = wrap(f)`.
+fn assigned_names<'c>(mut node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
+    let mut names = Vec::new();
+    while node.kind() == "assignment" {
+        let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) else {
+            return Vec::new();
+        };
+        target_names(left, content, &mut names);
+        node = right;
+    }
+    if names.is_empty() || takes_attribute(node) {
+        return Vec::new();
+    }
+    let value = node.utf8_text(content.as_bytes()).unwrap_or_default();
+    let words: HashSet<&str> = value
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .collect();
+    names.retain(|name| !words.contains(name));
+    names
+}
+
+fn takes_attribute(value: tree_sitter::Node) -> bool {
+    match value.kind() {
+        "attribute" => true,
+        "conditional_expression" => value
+            .named_child(0)
+            .is_some_and(|first| first.kind() == "attribute"),
+        "expression_list" | "tuple" => {
+            let mut cursor = value.walk();
+            value
+                .named_children(&mut cursor)
+                .any(|item| item.kind() == "attribute")
+        }
+        _ => false,
+    }
 }
 
 /// Add what the body of one function says of its names.
@@ -379,6 +611,20 @@ fn read_body<'c>(node: tree_sitter::Node, content: &'c str, read: &mut HashMap<&
                     scope.global = true;
                 } else {
                     scope.nonlocal = true;
+                }
+            }
+        }
+        "import_statement" => values.extend(imported_names(node, content)),
+        "import_from_statement" => {
+            for name in imported_names(node, content) {
+                read.entry(name).or_default().imported = true;
+            }
+        }
+        "case_clause" => {
+            let mut cursor = node.walk();
+            for pattern in node.named_children(&mut cursor) {
+                if pattern.kind() == "case_pattern" {
+                    capture_names(pattern, content, &mut values);
                 }
             }
         }
@@ -554,7 +800,27 @@ mod tests {
             ("[x for load in a()]", FREE),
             ("[x for x in a() if (load := x)]", FREE),
             ("f = lambda: (load := 1)", FREE),
-            ("import load", FREE),
+            // 0801: an import of a module binds a value, `from` says which
+            // function.
+            ("import load", LOCAL),
+            ("import load.more", LOCAL),
+            ("import m as load", LOCAL),
+            ("from m import load", FREE),
+            ("from m import f as load", FREE),
+            ("match x:\n    case load:\n        pass", LOCAL),
+            ("match x:\n    case Point(a=load):\n        pass", LOCAL),
+            ("match x:\n    case Point(load):\n        pass", LOCAL),
+            ("match x:\n    case [*load]:\n        pass", LOCAL),
+            ("match x:\n    case {**load}:\n        pass", LOCAL),
+            ("match x:\n    case {\"a\": load}:\n        pass", LOCAL),
+            ("match x:\n    case 1 as load:\n        pass", LOCAL),
+            (
+                "match x:\n    case (1, load) | [load]:\n        pass",
+                LOCAL,
+            ),
+            ("match x:\n    case load.a:\n        pass", FREE),
+            ("match x:\n    case load(a=1):\n        pass", FREE),
+            ("match x:\n    case Point(load=1):\n        pass", FREE),
         ] {
             let content = run(&format!("{before}\n{USE}"));
             assert_eq!(load_rows(&content), expected, "{content}");
@@ -588,9 +854,80 @@ mod tests {
             (run("[load() for a, load in x]"), LOCAL),
             (run("return lambda: load()"), &["plain"][..]),
             ("f = lambda load: load()\n".to_string(), LOCAL),
-            ("load = 1\nload()\n".to_string(), &["plain"][..]),
+            ("load = 1\nload()\n".to_string(), LOCAL),
+            (
+                run("def inner():\n    from m import load\n    load()\n    g(load)"),
+                FREE,
+            ),
+            (
+                "def run(load):\n    def inner():\n        from m import load\n        load()\n        g(load)\n"
+                    .to_string(),
+                FREE,
+            ),
         ] {
             assert_eq!(load_rows(&content), expected, "{content}");
+        }
+    }
+
+    /// 0801: outside any function a name is bound from the statement that
+    /// binds it, when that statement always runs.
+    #[test]
+    fn a_binding_outside_any_function_holds_from_its_statement() {
+        for (content, expected) in [
+            ("load = make()\nload()\ng(load)\n", &["local"][..]),
+            ("load()\ng(load)\nload = make()\n", &["plain", "value"]),
+            ("a = load = make()\ng(load)\n", &[]),
+            ("load = wrap(load)\ng(load)\n", &["value", "value"]),
+            ("load = m.load\ng(load)\n", &["value"]),
+            ("load = m.load if m else None\ng(load)\n", &["value"]),
+            ("load: F\ng(load)\n", &["value"]),
+            (
+                "def load():\n    pass\nload = make()\ng(load)\n",
+                &["value"],
+            ),
+            (
+                "load = None\ntry:\n    import u\nexcept E:\n    def load():\n        pass\ng(load)\nload()\n",
+                &["plain", "value"],
+            ),
+            (
+                "load = None\nif x:\n    @d\n    def load():\n        pass\ng(load)\n",
+                &["value"],
+            ),
+            (
+                "load = None\ndef run():\n    def load():\n        pass\ng(load)\n",
+                &[],
+            ),
+            ("if x:\n    load = None\ng(load)\n", &["value"]),
+            (
+                "try:\n    from m import load\nexcept E:\n    load = None\ng(load)\n",
+                &["value"],
+            ),
+            ("load = None\nfrom m import load\ng(load)\n", &["value"]),
+            (
+                "load = None\ntry:\n    import load\nexcept E:\n    pass\ng(load)\n",
+                &["value"],
+            ),
+            ("load = None\ng(load)\nfrom m import load\n", &[]),
+            ("for load in a():\n    pass\ng(load)\nload()\n", &["local"]),
+            (
+                "with o() as load:\n    g(load)\n    load()\ng(load)\n",
+                &["local"],
+            ),
+            (
+                "if x:\n    with o() as load:\n        g(load)\n    g(load)\n",
+                &["value"],
+            ),
+            (
+                "try:\n    pass\nexcept E as load:\n    g(load)\n    load()\ng(load)\n",
+                &["local", "value"],
+            ),
+            // A function sees what the module has in the end; it keeps the link.
+            (
+                "load = make()\ndef run():\n    load()\n    g(load)\n",
+                &["plain", "value"],
+            ),
+        ] {
+            assert_eq!(load_rows(content), expected, "{content}");
         }
     }
 

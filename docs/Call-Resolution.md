@@ -213,7 +213,22 @@ A plain call goes to the namesake of the nearest function around it that has one
 to the one outside any function. With neither, a call in that file is not linked, unless
 the file imports the name. Such a helper is never the target of a method call, of a call
 from another file or of a name after `self::`. Anonymous functions, such as the closures
-of `describe` and `it`, do not count as a function around.
+of `describe` and `it`, give no name to what is inside them.
+
+**Where a function inside a function is seen (0801).** It is seen from the function that
+holds it and from everything inside that one: a sibling helper, a closure, a callback, the
+wrapper of a decorator, a method of a class there. An anonymous function holds it as well,
+so a helper of a `describe` callback is seen by the tests inside that callback. Outside, a
+call or a name is not linked to it, also when the file has no other function of the name.
+An import of the name then counts. A function stays in sight of the whole file when its
+holder says `global name` (Python), assigns `window.name` or `globalThis.name`, or gives
+the name in `Object.assign(window, { name })`. It is
+also seen where its holder hands it out under its own name:
+`var Row = (function () { function Row() {} return Row; })()`, and `decode = _make()`
+with a `decode` inside `_make`, or `const { send } = createStore()` where `createStore`
+is a function of any form. `await make()`, `make() as Api` and `old || make()` count like
+`make()`. Handed out in another way, it is not.
+A Rust `fn` in an inner block counts for its whole function.
 
 **A helper of another inline module (0800).** A Rust test module can take a helper from
 a second inline module of its file, such as `use super::test_util::*;`. A plain call, or a
@@ -259,7 +274,8 @@ Such an edge is stored only with a sure target, and no name without one is store
   exactly one function or method for it.
 
 A function has one edge to a target: where it also calls it, the call is that edge.
-`watch` deletes such an edge when its target goes away or becomes less visible. It
+`watch` deletes such an edge when its target goes away or becomes less visible; a call
+or use of a function that only gets more visible is kept (0801). It
 does not add one when a target appears later; the next `index` does. Left out: functions
 named only in attributes (`#[serde(default = "f")]`, `value_parser = f`), and methods
 that a foreign trait or interface asks for.
@@ -363,6 +379,22 @@ none of its outer function's. TypeScript: a parameter, or a `const`, `let` or
 `var` inside an enclosing function, but not a nested `function name() {}` or
 `const name = () => ..`, which are functions of the file. Python: a parameter or an
 assignment in an enclosing function, except a `global` name or a nested `def`.
+
+More bindings count from 0801 on. TypeScript and JavaScript: `for (var name of ..)` and
+`for (var name in ..)` for the whole function; a `class`, `enum` or `namespace` of a
+block; the own name of a named function or class expression, inside it. `new Name()`
+of such a local class is not linked either. Python: the names that a `case` pattern
+captures, not a dotted name, the class of `Point(..)` or the keyword of `a=name`; and
+`import name` inside a function. After `from m import name` inside a function, a call
+there follows the import, never a function of the calling file.
+
+Outside any function Python runs from top to bottom. There `name = ..` and the variable
+of a `for` count after the statement, `with .. as name` from its block on, and
+`except .. as name` inside its clause, until the next import of the name. Only a
+statement that always runs counts (not one inside `if` or `try`), except for the two
+`as` clauses, whose own block always counts. The name keeps its link when the module has
+a `def` or `class` of it, also under `if` or `try`, when the value is made from the name
+(`f = wrap(f)`) or is an attribute (`f = m.f`), and inside a function.
 Calls in the arguments of a Rust macro are read when the arguments are expressions
 (0793): assertions, `print`, `format` and `write` macros, `vec`, `dbg`, `panic`, `todo`,
 `unimplemented`, `unreachable`, `join`, and `anyhow`, `bail`, `ensure`, `miette` and

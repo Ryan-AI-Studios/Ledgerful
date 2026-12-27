@@ -61,6 +61,9 @@ pub struct Reach<'a> {
     pub method: bool,
     /// What is around the call. Empty when no name of the file needs it.
     pub around: &'a Around,
+    /// The name of the call, when no function of that name in the calling
+    /// file can be seen from it (0801).
+    pub unseen: Option<&'a str>,
 }
 
 impl<'a> Reach<'a> {
@@ -70,10 +73,22 @@ impl<'a> Reach<'a> {
             args: call.args,
             method: call.call_kind == CallKind::MethodCall,
             around,
+            unseen: None,
         }
     }
 
+    /// Whether `c` is a function of the calling file that the call cannot see.
+    pub(super) fn hides(&self, c: &ResolveCandidate, caller_file_id: i64) -> bool {
+        self.unseen == Some(c.symbol_name.as_str())
+            && c.file_id == caller_file_id
+            && c.symbol_kind == "Function"
+            && !c.qualified_name.contains('.')
+    }
+
     pub(super) fn allows(&self, c: &ResolveCandidate, caller_file_id: i64) -> bool {
+        if self.hides(c, caller_file_id) {
+            return false;
+        }
         let Some(declared) = self.facts.symbols.get(&c.symbol_id) else {
             return true;
         };
