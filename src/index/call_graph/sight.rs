@@ -34,7 +34,8 @@ struct Places<'c> {
     imports: HashMap<&'c str, Vec<Span>>,
     /// The names that a function gives to all: `global name`, `window.name = ..`.
     shared: HashSet<(Span, &'c str)>,
-    /// The names of the functions that have one.
+    /// The names of the functions that have one: that of the variable that holds
+    /// an arrow function or a function expression.
     names: HashMap<Span, &'c str>,
     /// The assignments to a name, see [`Places::seen_in`].
     given: HashMap<&'c str, Vec<Given<'c>>>,
@@ -47,8 +48,8 @@ struct Places<'c> {
 struct Given<'c> {
     scope: Option<Span>,
     value: Span,
-    /// The function that the value is a call of.
-    called: Option<&'c str>,
+    /// The functions that the value is a call of, see [`called_names`].
+    called: Vec<&'c str>,
 }
 
 impl Places<'_> {
@@ -83,7 +84,7 @@ impl Places<'_> {
                 .scope
                 .is_none_or(|scope| scope != function && holds(scope, function.0));
             let around = given.value.0 <= function.0 && function.1 <= given.value.1;
-            outside && (around || (given.called.is_some() && given.called == own_name))
+            outside && (around || own_name.is_some_and(|own| given.called.contains(&own)))
         };
         let found = self
             .given
@@ -265,6 +266,35 @@ fn assigned_to_all<'c>(call: Node, content: &'c str) -> Vec<&'c str> {
     names
 }
 
+/// The functions of which `value` can be the result: that of `make()`, also in
+/// `await make()`, `make() as Api` and `old || make()`.
+fn called_names<'c>(value: Node, content: &'c str) -> Vec<&'c str> {
+    let mut names = Vec::new();
+    let mut cursor = value.walk();
+    let mut nodes = vec![value];
+    while let Some(node) = nodes.pop() {
+        match node.kind() {
+            "call_expression" | "call" => names.extend(
+                node.child_by_field_name("function")
+                    .filter(|function| function.kind() == "identifier")
+                    .map(|function| text(function, content)),
+            ),
+            "await_expression"
+            | "await"
+            | "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+            | "binary_expression"
+            | "ternary_expression"
+            | "boolean_operator"
+            | "conditional_expression" => nodes.extend(node.named_children(&mut cursor)),
+            _ => {}
+        }
+    }
+    names
+}
+
 /// The target and the value of an assignment, `None` for another node.
 fn assignment<'t>(node: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
     let (target, value) = match node.kind() {
@@ -296,10 +326,11 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
     while let Some((node, holder)) = nodes.pop() {
         let mut inside = holder;
         if let Some((target, value)) = assignment(node) {
-            let called = value
-                .child_by_field_name("function")
-                .filter(|function| function.kind() == "identifier")
-                .map(|function| text(function, content));
+            let called = called_names(value, content);
+            if target.kind() == "identifier" && kinds.contains(&value.kind()) {
+                let span = (value.start_byte(), value.end_byte());
+                names.insert(span, text(target, content));
+            }
             if holder.is_none()
                 && let Some(name) = typescript::exported_name(target, content)
                 && let Some(function) = typescript::function_value(value)
@@ -310,7 +341,7 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
                 given.entry(name).or_default().push(Given {
                     scope: holder,
                     value: (value.start_byte(), value.end_byte()),
-                    called,
+                    called: called.clone(),
                 });
             }
         }
@@ -318,7 +349,7 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
             let span = (node.start_byte(), node.end_byte());
             functions.push(span);
             if let Some(name) = node.child_by_field_name("name") {
-                names.insert(span, text(name, content));
+                names.entry(span).or_insert(text(name, content));
             }
             inside = Some(span);
         } else if let Some(function) = holder {

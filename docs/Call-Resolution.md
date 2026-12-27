@@ -225,7 +225,9 @@ holder says `global name` (Python), assigns `window.name` or `globalThis.name`, 
 the name in `Object.assign(window, { name })`. It is
 also seen where its holder hands it out under its own name:
 `var Row = (function () { function Row() {} return Row; })()`, and `decode = _make()`
-with a `decode` inside `_make`. Handed out in another way, it is not.
+with a `decode` inside `_make`, or `const { send } = createStore()` where `createStore`
+is a function of any form. `await make()`, `make() as Api` and `old || make()` count like
+`make()`. Handed out in another way, it is not.
 A Rust `fn` in an inner block counts for its whole function.
 
 **A helper of another inline module (0800).** A Rust test module can take a helper from
@@ -417,8 +419,8 @@ of a `for` count after the statement, `with .. as name` from its block on, and
 `except .. as name` inside its clause, until the next import of the name. Only a
 statement that always runs counts (not one inside `if` or `try`), except for the two
 `as` clauses, whose own block always counts. The name keeps its link when the module has
-a `def` or `class` of it, when the value is made from the name (`f = wrap(f)`) or is an
-attribute (`f = m.f`), and inside a function.
+a `def` or `class` of it, also under `if` or `try`, when the value is made from the name
+(`f = wrap(f)`) or is an attribute (`f = m.f`), and inside a function.
 Calls in the arguments of a Rust macro are read when the arguments are expressions
 (0793): assertions, `print`, `format` and `write` macros, `vec`, `dbg`, `panic`, `todo`,
 `unimplemented`, `unreachable`, `join`, and `anyhow`, `bail`, `ensure`, `miette` and

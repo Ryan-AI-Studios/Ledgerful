@@ -118,15 +118,20 @@ fn brings_in(node: Node<'_>, content: &str) -> bool {
     let mut cursor = node.walk();
     let mut nodes = vec![node];
     while let Some(node) = nodes.pop() {
-        let found = match node.kind() {
-            "use" | "mod" => true,
-            "identifier" => node.utf8_text(content.as_bytes()) == Ok("include"),
-            _ => false,
-        };
-        if found {
+        if matches!(node.kind(), "use" | "mod") {
             return true;
         }
+        let first = nodes.len();
         nodes.extend(node.children(&mut cursor));
+        let includes = nodes[first..].windows(2).any(|pair| {
+            let name = pair[0].utf8_text(content.as_bytes()).unwrap_or("");
+            pair[1].kind() == "!"
+                && matches!(pair[0].kind(), "identifier" | "scoped_identifier")
+                && name.rsplit("::").next().map(str::trim) == Some("include")
+        });
+        if includes {
+            return true;
+        }
     }
     false
 }
@@ -285,6 +290,8 @@ mod tests {
             "fn f() { assert!(true, \"must use a mod\"); }",
             "fn f() { println!(/* use */ \"{}\", used); }",
             "cfg_if! { if #[cfg(unix)] { fn f() {} } }",
+            "fn f() { assert!(include > 0); assert_eq!(c.include, 1); }",
+            "fn f() { assert!(include != 0 && !include); }",
         ] {
             assert!(!macros(calls), "{calls}");
         }
@@ -293,6 +300,7 @@ mod tests {
             "include ! (\"gen.rs\");",
             "cfg_if! { if #[cfg(unix)] { include!(\"unix.rs\"); } }",
             "cfg_if! { if #[cfg(unix)] { mod unix; } }",
+            "cfg_if! { if #[cfg(unix)] { core::include!(\"unix.rs\"); } }",
         ] {
             assert!(macros(calls), "{calls}");
         }
