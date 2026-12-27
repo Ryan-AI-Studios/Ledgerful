@@ -906,9 +906,7 @@ pub fn content_digest_hex(payload_bytes: &[u8]) -> String {
 /// Derive `entity_normalized` the same way transaction commit does, for verify.
 ///
 /// Uses [`crate::path::normalize_relative_path`] against a fixed synthetic
-/// repo root so verify does not need a live layout. Accepts both exact and
-/// ASCII-lowercased forms (Windows case-insensitive repos lower the path at
-/// commit time).
+/// repo root so verify does not need a live layout.
 pub fn derive_entity_normalized(entity: &str) -> Option<String> {
     let nfc_entity = nfc_normalize(entity);
     // Synthetic absolute root so lexical cleanup works without a real tree.
@@ -922,8 +920,8 @@ pub fn derive_entity_normalized(entity: &str) -> Option<String> {
 /// Consistency check for `entity_normalized` (not signed; derive-at-verify).
 ///
 /// Recomputes with the production path normalizer (phase0). Case-only differences
-/// are accepted when either side is the ASCII-lowercase of the derived form
-/// (matches `TransactionManager::entity_normalized` on case-insensitive FS).
+/// are accepted, as `TransactionManager::entity_normalized` lowercases the path
+/// on a case-insensitive file system, also letters outside ASCII (0805).
 /// A mutated garbage value fails.
 pub fn entity_normalized_consistent(entity: &str, entity_normalized: &str) -> bool {
     let Some(derived) = derive_entity_normalized(entity) else {
@@ -935,7 +933,7 @@ pub fn entity_normalized_consistent(entity: &str, entity_normalized: &str) -> bo
         return entity_slash == norm_slash;
     };
     let norm_slash = entity_normalized.replace('\\', "/");
-    derived == norm_slash || derived.eq_ignore_ascii_case(&norm_slash)
+    derived == norm_slash || derived.to_lowercase() == norm_slash.to_lowercase()
 }
 
 /// Sign a new production ledger entry as v2.
@@ -1699,6 +1697,11 @@ mod tests {
         assert!(entity_normalized_consistent("src\\main.rs", "src/main.rs"));
         // Case-only differences accepted (case-insensitive FS lowercases at commit).
         assert!(entity_normalized_consistent("Src/Main.rs", "src/main.rs"));
+        assert!(entity_normalized_consistent(
+            "Übung/Café.rs",
+            "übung/café.rs"
+        ));
+        assert!(!entity_normalized_consistent("Übung.rs", "ubung.rs"));
         // Garbage normalized value must fail even if it shares a prefix.
         assert!(!entity_normalized_consistent(
             "src/main.rs",

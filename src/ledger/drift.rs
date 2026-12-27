@@ -68,14 +68,20 @@ impl<'a> DriftManager<'a> {
         Ok(())
     }
 
+    /// In any letter case where the file system does not tell them apart.
+    fn matches(&self, pattern: &str, path: &str) -> bool {
+        globset::GlobBuilder::new(pattern)
+            .case_insensitive(self.is_case_insensitive)
+            .build()
+            .is_ok_and(|glob| glob.compile_matcher().is_match(path))
+    }
+
     fn resolve_category(&self, path: &str) -> Category {
         // 1. Check DB watcher patterns first
         let db = LedgerDb::new(self.conn);
         if let Ok(patterns) = db.get_watcher_patterns() {
             for pattern in &patterns {
-                if let Ok(glob) = globset::Glob::new(&pattern.glob)
-                    && let Ok(set) = globset::GlobSetBuilder::new().add(glob).build()
-                    && set.is_match(path)
+                if self.matches(&pattern.glob, path)
                     && let Some(cat) = parse_category(&pattern.category)
                 {
                     return cat;
@@ -85,9 +91,7 @@ impl<'a> DriftManager<'a> {
 
         // 2. Check config watcher patterns
         for wp in &self.config.ledger.watcher_patterns {
-            if let Ok(glob) = globset::Glob::new(&wp.glob)
-                && let Ok(set) = globset::GlobSetBuilder::new().add(glob).build()
-                && set.is_match(path)
+            if self.matches(&wp.glob, path)
                 && let Some(cat) = parse_category(&wp.category)
             {
                 return cat;

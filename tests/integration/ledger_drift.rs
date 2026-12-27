@@ -68,6 +68,51 @@ fn test_drift_detection_increments_count() {
     assert_eq!(unaudited[0].drift_count, 2);
 }
 
+/// 0805: a pattern in another letter case than the path matches where the file
+/// system does not tell the two apart.
+#[test]
+fn watcher_patterns_follow_the_file_system_in_letter_case() {
+    let (dir, mut storage) = setup_storage();
+    let repo_root = dir.path().to_path_buf();
+    fs::create_dir(repo_root.join(".git")).unwrap();
+    fs::create_dir(repo_root.join("App")).unwrap();
+    let same = repo_root.join(".GIT").exists();
+    let patterns = "[[ledger.watcher_patterns]]\nglob = \"app/**\"\ncategory = \"DOCS\"\n\
+                    [[ledger.watcher_patterns]]\nglob = \"**/Cargo.toml\"\ncategory = \"INFRA\"\n";
+    let config: Config = toml::from_str(patterns).unwrap();
+    for file in ["App/Button.tsx", "Cargo.toml"] {
+        fs::write(repo_root.join(file), "").unwrap();
+        DriftManager::new(
+            storage.get_connection_mut(),
+            repo_root.clone(),
+            config.clone(),
+        )
+        .process_event(file)
+        .unwrap();
+    }
+
+    let tx_mgr = TransactionManager::new(&mut storage, repo_root, config);
+    let mut found: Vec<(String, Category)> = tx_mgr
+        .get_all_unaudited()
+        .unwrap()
+        .into_iter()
+        .map(|tx| (tx.entity, tx.category))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let button = if same {
+        Category::Docs
+    } else {
+        Category::Feature
+    };
+    assert_eq!(
+        found,
+        [
+            ("App/Button.tsx".to_string(), button),
+            ("Cargo.toml".to_string(), Category::Infra),
+        ]
+    );
+}
+
 #[test]
 fn test_drift_detection_ignores_pending() {
     let (dir, mut storage) = setup_storage();
