@@ -166,3 +166,64 @@ fn a_module_that_is_no_test_shares_the_row_outside_the_tests() {
     assert_eq!(call(text, &functions, "user|user::a", "help"), "help");
     assert_eq!(call(text, &functions, "bare|bare::b", "help"), "UNRESOLVED");
 }
+
+#[test]
+fn a_private_function_is_not_seen_from_a_sibling_module() {
+    let text = "pub fn help() {}\nmod test_util { fn help() {} }\n\
+                mod tests { use super::*; use super::test_util::*; fn a() { help(); } }\n";
+    assert_eq!(call(text, &BOTH, "tests|tests::a", "help"), "help");
+    // A module inside sees it, and `pub(self)` is private.
+    let text = "pub fn help() {}\nmod test_util { fn help() {} mod sub { use super::*; } }\n\
+                mod tests { use super::test_util::*; }\n";
+    let found = call(text, &BOTH, "test_util::sub|test_util::sub::a", "help");
+    assert_eq!(found, "test_util::help");
+    let text = "pub fn help() {}\nmod test_util { pub(self) fn help() {} }\n\
+                mod tests { use super::*; use super::test_util::*; }\n";
+    assert_eq!(call(text, &BOTH, "tests|tests::a", "help"), "help");
+}
+
+#[test]
+fn a_name_taken_from_another_file_goes_before_a_sibling_module() {
+    let uses = "use super::test_util::*; use crate::far::help;";
+    assert_eq!(
+        call(&with(uses), &BOTH, "tests|tests::a", "help"),
+        "far help"
+    );
+    let text = "mod test_util { pub fn help() {} }\nmod more { use super::test_util::help; }\n\
+                mod tests { use crate::far::help; }\n";
+    let functions = ["test_util::help"];
+    for (place, expected) in [
+        ("more|more::a", "test_util::help"),
+        ("tests|tests::a", "far help"),
+    ] {
+        assert_eq!(call(text, &functions, place, "help"), expected, "{place}");
+    }
+}
+
+#[test]
+fn a_glob_of_a_module_without_the_name_does_not_give_it() {
+    let tests = "mod tests { use super::test_util::*; fn a() { help(); } }\n";
+    for (util, expected) in [
+        ("pub fn other() {}", "UNRESOLVED"),
+        // Private, so it is for `test_util` alone.
+        ("use super::*;", "UNRESOLVED"),
+        ("pub use super::*;", "help"),
+        ("pub use std::fmt::*;", "UNRESOLVED"),
+    ] {
+        let text = format!("pub fn help() {{}}\nmod test_util {{ {util} }}\n{tests}");
+        let found = call(&text, &["help"], "tests|tests::a", "help");
+        assert_eq!(found, expected, "{util}");
+    }
+    // A macro can bring in what is not seen here.
+    let text = "cfg_if! { if #[cfg(unix)] { use crate::far::*; } }\nmod test_util {}\n\
+                mod tests { use super::*; use super::test_util::*; }\n";
+    for place in ["tests|tests::a", "|a"] {
+        assert_eq!(call(text, &[], place, "help"), "far help", "{place}");
+    }
+    // What a module takes from another file still counts.
+    for util in ["pub use crate::far::*;", "pub use crate::far::help;"] {
+        let text = format!("mod test_util {{ {util} }}\n{tests}");
+        let found = call(&text, &[], "tests|tests::a", "help");
+        assert_eq!(found, "far help", "{util}");
+    }
+}

@@ -20,6 +20,11 @@ struct Place {
     function: String,
 }
 
+/// The path of a macro call that can bring in names: `include!("gen.rs")`, and
+/// `cfg_if! { .. }` around a `use` or a `mod`. It is no path that a `use` has,
+/// so it leads nowhere, and the call is left to the lookup by name.
+const FROM_MACRO: &str = "!";
+
 /// A `use`, one for each name it binds.
 struct Used {
     place: usize,
@@ -32,8 +37,8 @@ struct Used {
 struct Read {
     places: Vec<Place>,
     modules: BTreeSet<String>,
-    /// Function name and place.
-    declared: Vec<(String, usize)>,
+    /// Function name, place and whether another module can see it.
+    declared: Vec<(String, usize, bool)>,
     used: Vec<Used>,
 }
 
@@ -55,6 +60,7 @@ impl Read {
             let mut around = used.path.rsplit("::").skip(1);
             around.any(|segment| names.contains(segment))
                 || (used.bound == "*"
+                    && used.path != FROM_MACRO
                     && !globs.insert((
                         &self.places[used.place].modules,
                         &self.places[used.place].function,
@@ -79,15 +85,16 @@ pub(crate) fn add(content: &str, bindings: &mut Vec<FileBinding>) -> Result<()> 
     rows.entry(INLINE_MODULES.to_string())
         .or_default()
         .extend(read.modules.iter().cloned());
-    for (name, place) in &read.declared {
-        let place = &read.places[*place];
+    let seen_outside = |public: bool| if public { "pub" } else { "" };
+    for (name, place, public) in &read.declared {
+        let (place, public) = (&read.places[*place], seen_outside(*public));
         rows.entry(format!("{DECLARED_IN}{name}"))
             .or_default()
-            .insert(format!("{}\t{}", place.modules, place.function));
+            .insert(format!("{}\t{}\t{public}", place.modules, place.function));
     }
     for used in &read.used {
         let place = &read.places[used.place];
-        let public = if used.public { "pub" } else { "" };
+        let public = seen_outside(used.public);
         rows.entry(format!("{USED_IN}{}", used.bound))
             .or_default()
             .insert(format!(
@@ -112,6 +119,14 @@ fn read(root: Node<'_>, content: &str) -> Read {
     };
     let text = |node: Node<'_>| node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
     let mut cursor = root.walk();
+    // `pub`, `pub(crate)` and the like; `pub(self)` is private.
+    let public = |node: Node<'_>| {
+        let mut walk = node.walk();
+        node.children(&mut walk).any(|child| {
+            child.kind() == "visibility_modifier"
+                && text(child).split_whitespace().collect::<String>() != "pub(self)"
+        })
+    };
     // Without recursion. With each node, its place and whether it is an item of
     // an `impl` or a `trait`.
     let mut nodes = vec![(root, 0usize, false)];
@@ -137,7 +152,7 @@ fn read(root: Node<'_>, content: &str) -> Read {
                 if let Some(name) = node.child_by_field_name("name") {
                     let name = text(name);
                     if !in_type {
-                        read.declared.push((name.clone(), place));
+                        read.declared.push((name.clone(), place, public(node)));
                     }
                     let modules = read.places[place].modules.clone();
                     read.places.push(Place {
@@ -149,11 +164,24 @@ fn read(root: Node<'_>, content: &str) -> Read {
                 }
             }
             "impl_item" | "trait_item" => in_type = true,
+            "macro_invocation" => {
+                let written = text(node);
+                let mut words = written.split(|c: char| !c.is_alphanumeric() && c != '_');
+                if written.starts_with("include!")
+                    || words.any(|word| matches!(word, "use" | "mod"))
+                {
+                    read.used.push(Used {
+                        place,
+                        public: true,
+                        bound: "*".to_string(),
+                        path: FROM_MACRO.to_string(),
+                    });
+                }
+                continue;
+            }
             "use_declaration" => {
                 if let Some(argument) = node.child_by_field_name("argument") {
-                    let public = node
-                        .children(&mut cursor)
-                        .any(|child| child.kind() == "visibility_modifier");
+                    let public = public(node);
                     let mut found = Vec::new();
                     expand_rust_use_arg(argument, content, "", &mut found);
                     read.used.extend(found.into_iter().map(|binding| Used {
@@ -207,8 +235,8 @@ mod tests {
         assert_eq!(
             rows(content),
             [
-                "#fn:a=tests,",
-                "#fn:help=,;tests,a;util,",
+                "#fn:a=tests,,",
+                "#fn:help=,,pub;tests,a,;util,,pub",
                 "#mods=tests;util",
                 "#use:*=tests,a,,super::*",
                 "#use:h=tests,,pub,super::util::help",
@@ -218,8 +246,24 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_that_can_bring_in_names_has_a_row() {
+        let content = "mod util {}\nuse util::a;\ninclude!(\"gen.rs\");\n\
+            mod tests { cfg_if! { if #[cfg(unix)] { use x::*; } } }\n\
+            thread_local! { static A: u8 = 0; }\n";
+        assert_eq!(
+            rows(content),
+            [
+                "#mods=tests;util",
+                "#use:*=,,pub,!;tests,,pub,!",
+                "#use:a=,,,util::a",
+            ]
+        );
+    }
+
+    #[test]
     fn only_a_file_where_it_decides_gets_rows() {
         for content in [
+            "include!(\"a.rs\");\ninclude!(\"b.rs\");\nmod tests { use super::*; }",
             "use a::*;\nuse b::*;\nfn f() {}",
             "fn f() {}\nmod tests { use super::*; }",
             "mod util {}\nuse crate::far::util;",
