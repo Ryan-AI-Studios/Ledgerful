@@ -26,6 +26,7 @@ pub mod scalar { pub fn add() {} pub fn go_scalar() { add(); super::large::add()
 pub fn go_all() { small::add(); large::add(); scalar::add() }
 ";
 
+/// `Text` is no type of the project, so nobody knows which `from` is meant.
 const FAR: &str = "\
 use crate::imp;
 use crate::imp::small;
@@ -35,6 +36,9 @@ pub fn far_full() { crate::imp::small::add() }
 pub fn far_module() { imp::large::add() }
 pub fn far_used() { small::add() }
 pub fn far_last() { crate::imp::scalar::add() }
+use outside::Text;
+impl From<u8> for Text { fn from(a: u8) -> Text { todo!() } }
+pub fn far_outside() { Text::from(\"a\") }
 ";
 
 /// Modules for several builds hold one function.
@@ -73,6 +77,32 @@ mod tests {
     fn t_option() { option::save(None); super::save(1); }
     #[test]
     fn t_type() { super::S::make(); }
+}
+";
+
+/// `Table::swap(self)` in the trait is the own `swap` of the type.
+const TABLE: &str = "\
+pub struct Table;
+impl Table { pub fn swap(&self) {} }
+pub struct Row;
+impl Row { pub fn swap(&self) {} }
+";
+const REMAP: &str = "\
+pub trait Remap { fn swap(&self); }
+mod dense {
+    use super::Remap;
+    use crate::table::Table;
+    impl Remap for Table {
+        fn swap(&self) { Table::swap(self) }
+    }
+}
+use crate::table::Table;
+impl Table { pub fn sort() {} pub fn go_sort() { Table::sort() } }
+mod all {
+    use crate::table::*;
+    impl super::Remap for Row {
+        fn swap(&self) { Row::swap(self) }
+    }
 }
 ";
 
@@ -154,19 +184,24 @@ fn functions_of_inline_modules_are_told_apart__slow() {
     );
     write(
         "src/lib.rs",
-        "pub mod plain;\npub mod imp;\npub mod far;\npub mod builds;\npub mod tested;\n",
+        "pub mod plain;\npub mod imp;\npub mod far;\npub mod builds;\npub mod tested;\npub mod table;\npub mod remap;\n",
     );
     write("src/plain.rs", PLAIN);
     write("src/imp.rs", IMP);
     write("src/far.rs", FAR);
     write("src/builds.rs", BUILDS);
     write("src/tested.rs", TESTED);
+    write("src/table.rs", TABLE);
+    write("src/remap.rs", REMAP);
     git_add_and_commit(&root, "initial");
     ledgerful(&root, &["init"]);
     ledgerful(&root, &["index", "--analyze-graph"]);
 
     let mut expected: Vec<String> = LINKS.iter().map(|link| link.to_string()).collect();
     expected.push("tested:t_type -> tested:S.make:7".to_string());
+    expected.push("remap:Table.swap -> table:Table.swap:2".to_string());
+    expected.push("remap:Row.swap -> table:Row.swap:4".to_string());
+    expected.push("remap:Table.go_sort -> remap:Table.sort:10".to_string());
     expected.sort();
     assert_eq!(links(&root), expected);
 

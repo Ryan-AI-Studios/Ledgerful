@@ -7,7 +7,7 @@
 
 use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, resolved, unresolved};
-use crate::index::bindings::BindingInfo;
+use crate::index::bindings::{BindingInfo, is_use};
 use crate::index::call_facts::{ALSO_FROM, ASSIGNED, FILE_READ, OPEN_NAMES};
 use crate::index::call_graph::ResolutionStatus;
 use crate::index::module_path::expand_rooted_callee;
@@ -1048,10 +1048,44 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
         }
     };
 
-    if let Some(found) = find(&here, &path) {
+    let (first, rest) = path.split_once("::").unwrap_or((&path, ""));
+    let bound = input
+        .caller_bindings
+        .get(first)
+        .filter(|binding| is_use(binding));
+    // What the module of the call has. The methods that this file gives to a type
+    // from elsewhere are not all that it has: `Type::f(self)` in `impl Trait for
+    // Type` calls the own `f` of the type. So such a method must be the only one.
+    let beside = || {
+        let found = functions_in(input, index, krate, &module_from(&here, &path)?, name);
+        let found = match found.as_slice() {
+            [one] => *one,
+            _ => return None,
+        };
+        let sure = match found.qualified_name.rsplit_once('.') {
+            None => true,
+            Some((type_name, _)) if input.file_declares(found.file_id, type_name) => true,
+            Some(_) if bound.is_some_and(|binding| !binding.is_local) => false,
+            Some(_) => {
+                let named = input.candidates_by_qualified.get(&found.qualified_name);
+                let mut others = named.into_iter().flatten().filter(|c| {
+                    c.symbol_id != found.symbol_id
+                        && super::is_callable_kind(&c.symbol_kind)
+                        && index
+                            .rust
+                            .get(&c.file_id)
+                            .is_some_and(|at| at.krate == *krate)
+                });
+                others.next().is_none()
+            }
+        };
+        sure.then(|| resolved(found))
+    };
+    if bound.is_none()
+        && let Some(found) = beside()
+    {
         return Some(found);
     }
-    let (first, rest) = path.split_once("::").unwrap_or((&path, ""));
     if matches!(first, "crate" | "self" | "super") {
         return None;
     }
@@ -1065,11 +1099,12 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
         };
         froms.iter().find_map(|from| find(from, &used))
     };
-    if let Some(binding) = input.caller_bindings.get(first)
-        && binding.binding_kind == "use"
-    {
-        let used = binding.source_path.as_str();
-        return through(used.strip_suffix("::self").unwrap_or(used));
+    if let Some(binding) = bound {
+        // Two `use` of the file can give the name to different things.
+        let used = Some(binding.source_path.as_str()).filter(|_| binding.binding_kind == "use");
+        return used
+            .and_then(|used| through(used.strip_suffix("::self").unwrap_or(used)))
+            .or_else(beside);
     }
     let globs = input.caller_bindings.get("*")?;
     globs
