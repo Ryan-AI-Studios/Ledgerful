@@ -1030,27 +1030,61 @@ fn statement_assignments(statement: Node<'_>, branch: bool) -> Vec<(Node<'_>, bo
     found
 }
 
-/// Whether `module.exports = value` can leave the object that it was:
-/// `module.exports.default || module.exports`, `Object.assign(module.exports, ..)`.
-fn keeps_exports(value: Node, content: &str) -> bool {
+/// What `module.exports = value` can put there.
+enum Way<'t> {
+    /// The object that it was.
+    Kept,
+    /// That object, with what this value has.
+    Added(Node<'t>),
+    Value(Node<'t>),
+}
+
+/// The ways of `module.exports = value`: both of `x ? value : module.exports`,
+/// and `module.exports` with more for `Object.assign(module.exports, ..)`.
+fn export_ways<'t>(value: Node<'t>, content: &str) -> Vec<Way<'t>> {
+    let itself = |node: Node| {
+        let name = text(unwrapped(node), content);
+        name == "module.exports" || name.starts_with("module.exports.")
+    };
+    let mut ways = Vec::new();
     let mut nodes = vec![value];
     while let Some(node) = nodes.pop() {
         let node = unwrapped(node);
+        let field = |name| node.child_by_field_name(name);
         match node.kind() {
-            "member_expression" if text(node, content) == "module.exports" => return true,
-            "binary_expression" | "ternary_expression" => nodes.extend(parts(node)),
+            // Also `module.exports.default`, which this file does not replace.
+            "member_expression" if itself(node) => ways.push(Way::Kept),
+            "ternary_expression" => {
+                nodes.extend(
+                    [field("alternative"), field("consequence")]
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            "binary_expression" => match field("operator").map(|operator| operator.kind()) {
+                Some("||" | "??") => {
+                    nodes.extend([field("right"), field("left")].into_iter().flatten());
+                }
+                // Without the right value it is one that has no functions.
+                Some("&&") => nodes.extend(field("right")),
+                _ => ways.push(Way::Value(node)),
+            },
             "call_expression" => {
-                let called = node.child_by_field_name("function");
-                if called.is_some_and(|called| text(called, content) == "Object.assign")
-                    && let Some(arguments) = node.child_by_field_name("arguments")
-                {
-                    nodes.extend(parts(arguments).first());
+                let assign = field("function")
+                    .is_some_and(|called| text(called, content) == "Object.assign");
+                let arguments = field("arguments").filter(|_| assign).map(parts);
+                match arguments.as_deref().and_then(<[Node]>::split_first) {
+                    Some((target, more)) if itself(*target) => {
+                        ways.push(Way::Kept);
+                        ways.extend(more.iter().map(|value| Way::Added(unwrapped(*value))));
+                    }
+                    _ => ways.push(Way::Value(node)),
                 }
             }
-            _ => {}
+            _ => ways.push(Way::Value(node)),
         }
     }
-    false
+    ways
 }
 
 /// `module.exports = ..`, `module.exports.a = ..` and `exports.a = ..`, also in
@@ -1078,21 +1112,37 @@ fn common_assignment<'c>(
         .any(|(target, _)| *target == "module.exports")
     {
         let inner = unwrapped(value);
-        if branch && keeps_exports(inner, content) {
-            // What it had it still has.
-        } else if text(inner, content) != "exports" {
-            if !branch {
+        if text(inner, content) != "exports" {
+            let ways = if branch {
+                export_ways(inner, content)
+            } else {
                 read.forget();
                 // `exports = module.exports = ..` keeps them one.
                 read.replaced = !targets.iter().any(|(target, _)| *target == "exports");
-            }
-            read.maybe_replaced |= branch;
-            if inner.kind() == "object" {
-                object_exports(inner, content, (branch, block), read);
-            } else if let Some(module) = loaded(inner, content) {
-                read.common_whole.push((module, read.steps));
-            } else {
-                read.unknown = Some(read.steps);
+                vec![Way::Value(inner)]
+            };
+            for way in ways {
+                match way {
+                    Way::Kept => {}
+                    Way::Added(more) if more.kind() == "object" => {
+                        object_exports(more, content, (branch, block), read);
+                    }
+                    Way::Added(more) => {
+                        if let Some(module) = loaded(more, content) {
+                            read.common_spread.push((module, read.steps));
+                        }
+                    }
+                    Way::Value(value) => {
+                        read.maybe_replaced |= branch;
+                        if value.kind() == "object" {
+                            object_exports(value, content, (branch, block), read);
+                        } else if let Some(module) = loaded(value, content) {
+                            read.common_whole.push((module, read.steps));
+                        } else {
+                            read.unknown = Some(read.steps);
+                        }
+                    }
+                }
             }
         } else if branch {
             // It is `exports` again or the other object.
@@ -1596,6 +1646,35 @@ function unexported() {}
             (
                 "module.exports = require('./a');\nif (x) { module.exports = Object.assign(module.exports, more); }",
                 vec!["*=./a"],
+            ),
+            // Only one of its values is the same object.
+            (
+                "module.exports = require('./a');\nif (x) { module.exports = y ? require('./b') : module.exports; }",
+                vec!["*=./a|./b"],
+            ),
+            (
+                "module.exports = require('./a');\nif (x) { module.exports = y ? make() : module.exports; }",
+                vec![],
+            ),
+            (
+                "module.exports = require('./a');\nif (x) { module.exports = custom || module.exports; }",
+                vec![],
+            ),
+            (
+                "module.exports = require('./a');\nif (x) { module.exports = y && module.exports; }",
+                vec!["*=./a"],
+            ),
+            (
+                "module.exports = require('./a');\nif (x) { module.exports = module.exports === null ? require('./b') : require('./c'); }",
+                vec!["*=./a|./b|./c"],
+            ),
+            (
+                "module.exports = require('./a');\nif (x) { module.exports = Object.assign(module.exports, require('./b')); }",
+                vec!["*=./a|./b"],
+            ),
+            (
+                "module.exports = { f: require('./a').f };\nif (x) { module.exports = Object.assign(module.exports, { f: other }); }",
+                vec!["f=from ./a f|other"],
             ),
             // The later statement surely takes the name.
             (
