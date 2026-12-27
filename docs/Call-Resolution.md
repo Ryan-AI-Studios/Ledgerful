@@ -352,9 +352,22 @@ Such an edge is stored only with a sure target, and no name without one is store
 A function has one edge to a target: where it also calls it, the call is that edge.
 `watch` deletes such an edge when its target goes away or becomes less visible; a call
 or use of a function that only gets more visible is kept (0801). It
-does not add one when a target appears later; the next `index` does. Left out: functions
-named only in attributes (`#[serde(default = "f")]`, `value_parser = f`), and methods
+does not add one when a target appears later; the next `index` does. Left out: methods
 that a foreign trait or interface asks for.
+
+A Rust function that only an attribute names is handed over too (0807), with the line of
+the path. It is read by the rules above, from the inline module that the attribute stands
+in, and `Self` is the struct or enum of the attribute:
+
+- serde: the string of `default`, `skip_serializing_if`, `serialize_with`,
+  `deserialize_with` and `getter`; `with = "m"` names `m::serialize` and `m::deserialize`;
+- clap (`arg`, `clap`): a path after `value_parser`, `default_value_t`,
+  `default_values_t`, `default_value_os_t`, `default_values_os_t` or `action`, also when
+  the value starts by calling it (`default_value_t = jobs()`);
+- both also inside `cfg_attr`.
+
+Other attributes and keys are not read. A macro, a closure, a method of a value and a
+path that starts with a common type of the standard library (`Vec::new`) give nothing.
 
 ### Uses outside any function (0798)
 

@@ -1,6 +1,7 @@
 use crate::index::observability::{ErrorHandlingPattern, LoggingPattern, TelemetryPattern};
 use miette::Result;
 
+mod attribute_uses;
 mod call_facts;
 pub mod calls;
 pub mod common;

@@ -1,3 +1,4 @@
+use super::attribute_uses::{Named, named_by_attribute};
 use super::macro_calls::{is_macro_name, parse_with_macros};
 use super::symbols::{qualify_impl_method, qualify_trait_method};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
@@ -38,7 +39,7 @@ fn collect_call_edges<'t>(
     let kind = node.kind();
 
     if kind == "call_expression" {
-        let caller_name = find_enclosing_function(node, above, content);
+        let caller_name = find_enclosing_function(above, content);
         // Type arguments do not change what is called: `x.get::<T>()` is read
         // as `x.get()`, and `size_of::<T>()` as `size_of()`.
         let callee_node = node.child(0).map(|callee| match callee.kind() {
@@ -158,7 +159,8 @@ fn collect_call_edges<'t>(
 }
 
 /// The names and paths that stand as a value, such as the `f` of `map_err(f)`
-/// (0797), also outside any function (0798). Which of them are functions is for the resolver.
+/// (0797), also outside any function (0798), and in an attribute that names a
+/// function (0807). Which of them are functions is for the resolver.
 fn collect_value_edges<'t>(
     path: &Path,
     node: Node<'t>,
@@ -176,7 +178,19 @@ fn collect_value_edges<'t>(
 
     above.push(node);
     let mut cursor = node.walk();
+    // An attribute stands beside what it is on, which comes after it.
+    let mut attributes = Vec::new();
     for child in node.children(&mut cursor) {
+        if child.kind() == "attribute_item" {
+            attributes.push(child);
+        } else if !child.is_extra() {
+            for attribute in attributes.drain(..) {
+                let owner = type_around(child, above, content);
+                for named in named_by_attribute(attribute, content) {
+                    edges.push(attribute_edge(path, named, owner, above, content));
+                }
+            }
+        }
         collect_value_edges(path, child, above, content, scopes, edges);
     }
     above.pop();
@@ -195,7 +209,7 @@ fn value_edge(
         return None;
     }
     Some(CallEdge {
-        caller_name: find_enclosing_function(node, above, content),
+        caller_name: find_enclosing_function(above, content),
         caller_file: path.to_path_buf(),
         callee_name: dotted_path(node, content),
         callee_file: None,
@@ -207,6 +221,43 @@ fn value_edge(
         args: None,
         at: Some(node.start_byte()),
     })
+}
+
+/// The type that `Self` is in an attribute on `item` or inside it.
+fn type_around<'t, 'c>(item: Node<'t>, above: &[Node<'t>], content: &'c str) -> Option<&'c str> {
+    let owner = std::iter::once(&item)
+        .chain(above.iter().rev())
+        .find(|node| matches!(node.kind(), "struct_item" | "enum_item" | "union_item"))?;
+    let name = owner.child_by_field_name("name")?;
+    name.utf8_text(content.as_bytes()).ok()
+}
+
+/// A function that an attribute names is handed to the code that is derived
+/// from it, so its edge is that of a value.
+fn attribute_edge(
+    path: &Path,
+    named: Named,
+    owner: Option<&str>,
+    above: &[Node],
+    content: &str,
+) -> CallEdge {
+    let own = named
+        .path
+        .strip_prefix("Self::")
+        .is_some_and(|name| !name.contains("::"));
+    CallEdge {
+        caller_name: find_enclosing_function(above, content),
+        caller_file: path.to_path_buf(),
+        callee_name: named.path.replace("::", "."),
+        callee_file: None,
+        call_kind: CallKind::Direct,
+        resolution_status: ResolutionStatus::Resolved,
+        confidence: CallKind::Direct.default_confidence(),
+        evidence: format!("{VALUE_EVIDENCE}{}", named.path),
+        self_type: owner.filter(|_| own).map(str::to_string),
+        args: None,
+        at: Some(named.at),
+    }
 }
 
 /// Whether the expression `node` is handed on: an argument, a field, an item,
@@ -524,7 +575,7 @@ fn extract_method_call_name(node: Node, content: &str) -> String {
     last_ident
 }
 
-fn find_enclosing_function(_node: Node, above: &[Node], content: &str) -> String {
+fn find_enclosing_function(above: &[Node], content: &str) -> String {
     for parent in above.iter().rev() {
         if parent.kind() == "function_item" || parent.kind() == "impl_item" {
             let mut cursor = parent.walk();
