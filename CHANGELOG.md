@@ -11,6 +11,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - What a file calls or names outside any function, such as the value of a constant, a `Deno.test(..)` block or the last line of a script, now counts as used by the file (Rust, TypeScript, JavaScript and Python). `dead-code` no longer names such a function, or what it calls, as unused, and a change of it lists the file: `Structurally coupled: <file> uses <function>`. Only a sure target counts
 - `GET /api/status` says what answers `ledgerful ask` (`answers`: off, nothing set up, the local server, one cloud service, or several in order, and whether a cloud key is missing) and whether an embedding server is set up (`embedding_state`). With it the dashboard no longer calls a model that was never set up unreachable. The older fields are unchanged.
 
+### Changed
+
+- `ledgerful index` keeps the last parsed files in memory for the steps that follow, instead of parsing a file again for most of them, so indexing takes less time. The results are the same
+
 ### Fixed
 
 - In TypeScript and JavaScript a generator (`function* walk()`), a function expression (`const load = function () {}`, also as a class field or `export default`) and `exports.name = ..` or `module.exports.name = ..` outside any function are now functions, as an arrow function or `function name()` is. Before, a call of one was never linked and a change of one was told as a change of no function. Arrow functions, generators and function expressions now also have a complexity, and functions of one name in a file, in any language, each have their own instead of all that of one of them. A file with such an assignment can now have a public function of that name. Run `ledgerful index --analyze-graph` to read the script files again and rebuild the call graph
