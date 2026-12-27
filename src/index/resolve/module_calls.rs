@@ -191,7 +191,7 @@ impl<'a> Search<'_, 'a> {
         own.retain(|c| c.file_id == file_id && c.symbol_kind == "Function");
         match own.as_slice() {
             [] => Answer::Nothing,
-            [one] => Answer::One(*one),
+            [one] => Answer::One(one),
             _ => Answer::Doubt,
         }
     }
