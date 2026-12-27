@@ -396,6 +396,10 @@ These count as an import and are followed like one:
   the project's own that takes a path;
 - in Python `f = m.f` of an imported `m`, outside any function or for a `global`.
 
+A Python file can take a name from several places, as with `try: from fast import f`
+and `except ImportError: from slow import f`. The first place that has the function
+is taken.
+
 `const a = require('./a')` and a new name (`const b = require('./m').a`) reach
 only a function of that file: never one elsewhere that shares the name. A name
 assigned from anything else, such as `f = make()` or `const f = window.f`, is

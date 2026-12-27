@@ -196,6 +196,12 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
         ),
         ("lazy.py", "def __getattr__(name): pass\n"),
         (
+            "either.py",
+            "try:\n    from _fast import multi_a, elsewhere\nexcept ImportError:\n    \
+             from lib import multi_a\n    from _slow import elsewhere\n\n\
+             def e01(): multi_a()\ndef e02(): elsewhere()\n",
+        ),
+        (
             "through.py",
             "from struct import by_globals\nfrom barrel import elsewhere, starred\n\
              from lazy import from_one\n\ndef t01(): by_globals()\n\
@@ -205,6 +211,8 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
     assert_eq!(
         calls(&root),
         [
+            "e01:multi_a -> lib.py",
+            "e02:elsewhere -> UNRESOLVED",
             "elsewhere_local:setup -> a.py",
             "g01:by_globals -> lib.py",
             "g02:enumerate -> UNRESOLVED",
