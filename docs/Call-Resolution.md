@@ -197,6 +197,18 @@ and a path from another file never leads to the one in the tests. Methods, and a
 `#[cfg(test)]` twin in the same module, still share one row: that of the item outside
 the tests.
 
+The same holds for functions inside functions, in Rust, TypeScript, JavaScript and
+Python (0796). Where functions of one name in a file have different functions around
+them, each one that is inside a function has them in its qualified name: `one::help`,
+`Queue::run::help` in a method, `tests::my_test::help`. The separator is `::` in every
+language, as a dot would read as a method of a type. A helper without a namesake keeps
+its bare name, and twins inside the same function, such as for two `cfg`, share one row.
+A plain call goes to the namesake of the nearest function around it that has one, else
+to the one outside any function. With neither, a call in that file is not linked, unless
+the file imports the name. Such a helper is never the target of a method call, of a call
+from another file or of a name after `self::`. Anonymous functions, such as the closures
+of `describe` and `it`, do not count as a function around.
+
 In `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` files `<Row />` is a call of `Row` and `<ui.Box>` one of
 `ui.Box`; a name with a small first letter is an HTML element. A
 tag is linked only to a function that the same file declares or imports: from a

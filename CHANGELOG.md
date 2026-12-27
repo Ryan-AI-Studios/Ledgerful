@@ -12,6 +12,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Two helpers of one name inside two functions of a file, such as `help` in `one` and in `two`, no longer share one entry in the index. Before, the later one replaced the earlier, so both functions were reported to call it, also after an edit of the other. They are now `one::help` and `two::help`, in Rust, TypeScript, JavaScript and Python
 - One file with very deep nesting, such as a generated chain of 20,000 terms, no longer ends `index`, `scan`, `change-context` or `watch` with `thread has overflowed its stack`. Code nested more than 10,000 levels deep is now not read: the index marks the file `PARSE_FAILED`, a warning names it and says why, and the other files are read as before. `scan --impact` and `change-context` now say `Could not be read: <path>` for a changed file that could not be read and give it at least medium risk, and `review` says it in `blast.honestyNotes`
 - Indexing a file with long chains of method calls or many `else if` branches no longer takes minutes: the time to read calls, routes and symbols grew with the square or the cube of the depth
 - `dead-code --limit` (50 unless given) and the MCP tool now give the findings with the highest confidence. Before, the search stopped at the first 50 in the order of the file names, so stronger findings in later files were left out

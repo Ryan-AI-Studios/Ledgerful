@@ -2,7 +2,7 @@
 use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
 use crate::index::call_graph::{
-    CallEdge, CallerLookupRow, lookup_caller_id, modules_around, resolve_edge,
+    CallEdge, CallerLookupRow, around_call, lookup_caller_id, resolve_edge,
 };
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::incoming_calls;
@@ -457,6 +457,7 @@ impl IncrementalSyncEngine {
             };
 
             let written = OnceCell::new();
+            let nesting = OnceCell::new();
             let all_written = || {
                 written
                     .get_or_init(|| {
@@ -486,7 +487,7 @@ impl IncrementalSyncEngine {
                     .get(&file_id)
                     .unwrap_or(&empty_bindings);
                 let caller_module = symbol_maps.module_path_by_file.get(&file_id);
-                let modules = modules_around(&caller_lookup, call.at, all_written);
+                let around = around_call(&caller_lookup, call.at, &nesting, all_written);
                 let input = ResolveInput {
                     callee_name: &call.callee_name,
                     caller_file_id: file_id,
@@ -501,7 +502,7 @@ impl IncrementalSyncEngine {
                         index: &symbol_maps.imports,
                         bindings: &symbol_maps.bindings_by_file,
                     }),
-                    reach: Some(Reach::of(&symbol_maps.rust_facts, call, &modules)),
+                    reach: Some(Reach::of(&symbol_maps.rust_facts, call, &around)),
                 };
                 let resolved = resolve_edge(call, input);
                 let resolution_status = resolved.status.as_str();
@@ -1019,7 +1020,7 @@ class B { B() { bOnly(); } void bOnly() {} }
                  fn outer() { fn only() { only_here() } only(); }\n",
                 &[
                     ("a_run", "A.run Function"),
-                    ("a_inner", "A.run Function"),
+                    ("a_inner", "A::run::inner Function"),
                     ("t_run", "T.run Method"),
                     ("b_run", "B.run Function"),
                     ("free_run", "run Function"),
@@ -1038,7 +1039,7 @@ class B { B() { bOnly(); } void bOnly() {} }
                  def wrap():\n    def only():\n        only_here()\n    return only\n",
                 &[
                     ("a_run", "A.run Method"),
-                    ("a_inner", "A.run Method"),
+                    ("a_inner", "A::run::inner Function"),
                     ("b_run", "B.run Method"),
                     ("free_run", "run Function"),
                     ("free_inner", "inner Function"),
@@ -1136,7 +1137,7 @@ class B { B() { bOnly(); } void bOnly() {} }
     type Calls = &'static [(&'static str, &'static str)];
     const SCRIPT_CALLERS: Calls = &[
         ("a_run", "A.run Method"),
-        ("a_arrow", "A.run Method"),
+        ("a_arrow", "A::run::f Function"),
         ("a_ctor", "A.constructor Method"),
         ("b_run", "B.run Method"),
         ("b_ctor", "B.constructor Method"),

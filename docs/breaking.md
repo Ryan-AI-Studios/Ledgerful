@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Functions of one name inside other functions are kept apart (0796)
+
+When two functions of a file each hold a helper of the same name, both helpers are now in the index, with `qualifiedName` `one::help` and `two::help` (also in TypeScript, JavaScript and Python), and each call goes to its own. Before, only the later one was there and both calls led to it. All other names stay. A call of such a name from a function that has no helper, with none outside any function and no import, is no longer linked. `ledgerful index --incremental` reads the Rust, JavaScript, TypeScript and Python files again once. No migration and no `schemaVersion` change.
+
 ### A Rust test no longer replaces the function of its name (0783)
 
 When an item in the tests of a file has the name and kind of an item outside them, both are now in the index (methods, and a `#[cfg(test)]` twin in the same module, still share one row), and `qualifiedName` of the one in the tests is `tests::render`, with the inline modules around it. Before, only the later one was there, as `render`. All other names stay. `ledgerful index --incremental` reads the Rust files again once. No migration and no `schemaVersion` change.

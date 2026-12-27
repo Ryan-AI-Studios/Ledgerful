@@ -1717,3 +1717,165 @@ fn build_wipe_rolls_back_when_insert_aborts() {
         "SCIP row must survive aborted rebuild"
     );
 }
+
+/// `(caller, callee)` of the calls of one file, `-` for no callee.
+fn dump(indexer: &crate::index::orchestrator::ProjectIndexer, file: &str) -> Vec<(String, String)> {
+    let mut stmt = indexer
+        .storage()
+        .get_connection()
+        .prepare(
+            "SELECT caller.qualified_name, COALESCE(callee.qualified_name, '-') \
+             FROM structural_edges se \
+             JOIN project_symbols caller ON se.caller_symbol_id = caller.id \
+             JOIN project_files pf ON se.caller_file_id = pf.id \
+             LEFT JOIN project_symbols callee ON se.callee_symbol_id = callee.id \
+             WHERE pf.file_path = ?1 ORDER BY 1, 2",
+        )
+        .unwrap();
+    stmt.query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+/// 0796: each call goes to the helper around it, else to the function outside,
+/// the same on the full build and after `watch` indexed the file.
+#[test]
+fn a_call_goes_to_the_helper_of_its_own_function() {
+    use crate::config::model::Config;
+    use crate::index::incremental::IncrementalSyncEngine;
+    use crate::index::orchestrator::ProjectIndexer;
+    use crate::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
+    use camino::Utf8PathBuf;
+    use std::fs;
+
+    // File, the function outside, and the rest.
+    let sources = [
+        (
+            "src/lib.rs",
+            "fn help() {}\n",
+            "fn one() {\n    fn help() {}\n    help();\n}\n\
+             fn two() {\n    fn help() {}\n    help();\n}\n\
+             fn three() {\n    help();\n}\n\
+             fn four(help: fn()) {\n    help();\n}\n",
+        ),
+        (
+            "src/app.ts",
+            "function help() {}\n",
+            "function one() {\n  function help() {}\n  help();\n}\n\
+             const two = () => {\n  const help = () => {};\n  help();\n};\n\
+             function three() {\n  help();\n}\n\
+             function four(help: () => void) {\n  help();\n}\n",
+        ),
+        (
+            "src/app.py",
+            "def help():\n    pass\n",
+            "def one():\n    def help():\n        pass\n    help()\n\
+             def two():\n    def help():\n        pass\n    help()\n\
+             def three():\n    help()\n\
+             def four(help):\n    help()\n",
+        ),
+    ];
+    for with_outside in [true, false] {
+        let repo = tempfile::tempdir().expect("repo");
+        let state = tempfile::tempdir().expect("state");
+        let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        for (path, outside, rest) in sources {
+            let outside = if with_outside { outside } else { "" };
+            fs::write(repo.path().join(path), format!("{outside}{rest}")).unwrap();
+        }
+        let storage = StorageManager::init(&state.path().join("ledger.db")).expect("storage");
+        let mut indexer = ProjectIndexer::new(storage, root.clone(), Config::default());
+        indexer.full_index().expect("full index");
+        indexer.build_call_graph().expect("build");
+
+        let third = if with_outside { "help" } else { "-" };
+        let expected: Vec<(String, String)> = [
+            ("four", "-"),
+            ("one", "one::help"),
+            ("three", third),
+            ("two", "two::help"),
+        ]
+        .map(|(caller, callee)| (caller.to_string(), callee.to_string()))
+        .to_vec();
+        for (path, ..) in sources {
+            assert_eq!(dump(&indexer, path), expected, "{path} {with_outside}");
+        }
+
+        let mut engine = IncrementalSyncEngine::new(indexer, root.clone());
+        for (path, ..) in sources {
+            engine
+                .process_batch(&WatchBatch::new(vec![WatchEvent {
+                    path: root.join(path),
+                    kind: WatchEventKind::Modify,
+                }]))
+                .expect("watch");
+            assert_eq!(dump(&engine.indexer, path), expected, "watch {path}");
+        }
+    }
+}
+
+/// 0796: a call in a function without the helper reaches neither a method nor a
+/// helper of the tests, and follows its import.
+#[test]
+fn a_call_without_a_helper_reaches_no_method_and_no_test() {
+    use crate::config::model::Config;
+    use crate::index::orchestrator::ProjectIndexer;
+    use camino::Utf8PathBuf;
+    use std::fs;
+
+    const RUST: &str = "fn one() {\n    fn help() {}\n    help();\n}\n\
+        fn two() {\n    help();\n}\n\
+        #[cfg(test)]\nmod tests {\n    fn help() {}\n    #[test]\n    fn t() { help(); }\n}\n";
+    let imported = format!("use crate::other::help;\n{RUST}");
+    let glob = format!("use crate::other::*;\n{RUST}");
+    let files = [
+        (
+            "src/lib.rs",
+            "mod other;\nmod plain;\nmod imported;\nmod glob;\n",
+        ),
+        ("src/other.rs", "pub fn help() {}\n"),
+        ("src/plain.rs", RUST),
+        ("src/imported.rs", imported.as_str()),
+        ("src/glob.rs", glob.as_str()),
+        (
+            "src/app.ts",
+            "class A {\n  help() {}\n}\n\
+             function one() {\n  function help() {}\n  help();\n}\n\
+             function two() {\n  function help() {}\n  help();\n}\n\
+             function three() {\n  help();\n}\n",
+        ),
+        (
+            "src/app.py",
+            "class A:\n    def help(self):\n        pass\n\
+             def one():\n    def help():\n        pass\n    help()\n\
+             def two():\n    def help():\n        pass\n    help()\n\
+             def three():\n    help()\n",
+        ),
+    ];
+    let repo = tempfile::tempdir().expect("repo");
+    let state = tempfile::tempdir().expect("state");
+    let root = Utf8PathBuf::from_path_buf(repo.path().to_path_buf()).expect("utf8 path");
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    for (path, content) in files {
+        fs::write(repo.path().join(path), content).unwrap();
+    }
+    let storage = StorageManager::init(&state.path().join("ledger.db")).expect("storage");
+    let mut indexer = ProjectIndexer::new(storage, root, Config::default());
+    indexer.full_index().expect("full index");
+    indexer.build_call_graph().expect("build");
+
+    let nested = [("one", "one::help"), ("three", "-"), ("two", "two::help")];
+    let rust = |second| [("one", "one::help"), ("t", "tests::help"), ("two", second)];
+    for (path, expected) in [
+        ("src/plain.rs", rust("-")),
+        ("src/imported.rs", rust("help")),
+        ("src/glob.rs", rust("help")),
+        ("src/app.ts", nested),
+        ("src/app.py", nested),
+    ] {
+        let expected = expected.map(|(caller, callee)| (caller.to_string(), callee.to_string()));
+        assert_eq!(dump(&indexer, path), expected, "{path}");
+    }
+}
