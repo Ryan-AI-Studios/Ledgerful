@@ -224,6 +224,10 @@ fn target_names<'c>(target: Node, content: &'c str) -> Vec<&'c str> {
                 nodes.extend(node.named_children(&mut cursor));
             }
             "pair_pattern" => nodes.extend(node.child_by_field_name("value")),
+            // `{ a = 1 }` and `{ a: b = 1 }`.
+            "object_assignment_pattern" | "assignment_pattern" => {
+                nodes.extend(node.child_by_field_name("left"));
+            }
             _ => {}
         }
     }
@@ -274,21 +278,42 @@ fn called_names<'c>(value: Node, content: &'c str) -> Vec<&'c str> {
     let mut nodes = vec![value];
     while let Some(node) = nodes.pop() {
         match node.kind() {
-            "call_expression" | "call" => names.extend(
-                node.child_by_field_name("function")
-                    .filter(|function| function.kind() == "identifier")
-                    .map(|function| text(function, content)),
-            ),
+            "call_expression" | "call" => {
+                let mut function = node.child_by_field_name("function");
+                // `await make<T>()` is read as a call of `await make`.
+                if let Some(waited) = function.filter(|f| f.kind() == "await_expression") {
+                    function = waited.named_child(0);
+                }
+                names.extend(
+                    function
+                        .filter(|function| function.kind() == "identifier")
+                        .map(|function| text(function, content)),
+                );
+            }
+            // The condition is no result.
+            "ternary_expression" => {
+                nodes.extend(node.child_by_field_name("consequence"));
+                nodes.extend(node.child_by_field_name("alternative"));
+            }
+            "conditional_expression" => {
+                let parts = node.named_children(&mut cursor);
+                let parts: Vec<Node> = parts.filter(|part| !part.is_extra()).collect();
+                nodes.extend(parts.first());
+                nodes.extend(parts.get(2));
+            }
+            "binary_expression" => {
+                let operator = node.child_by_field_name("operator");
+                if operator.is_some_and(|o| matches!(o.kind(), "||" | "??" | "&&")) {
+                    nodes.extend(node.named_children(&mut cursor));
+                }
+            }
             "await_expression"
             | "await"
             | "parenthesized_expression"
             | "as_expression"
             | "satisfies_expression"
             | "non_null_expression"
-            | "binary_expression"
-            | "ternary_expression"
-            | "boolean_operator"
-            | "conditional_expression" => nodes.extend(node.named_children(&mut cursor)),
+            | "boolean_operator" => nodes.extend(node.named_children(&mut cursor)),
             _ => {}
         }
     }
@@ -327,8 +352,10 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
         let mut inside = holder;
         if let Some((target, value)) = assignment(node) {
             let called = called_names(value, content);
-            if target.kind() == "identifier" && kinds.contains(&value.kind()) {
-                let span = (value.start_byte(), value.end_byte());
+            if target.kind() == "identifier"
+                && let Some(function) = typescript::function_value(value)
+            {
+                let span = (function.start_byte(), function.end_byte());
                 names.insert(span, text(target, content));
             }
             if holder.is_none()
