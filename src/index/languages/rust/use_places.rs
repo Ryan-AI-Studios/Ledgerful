@@ -44,7 +44,8 @@ struct Read {
 
 impl Read {
     /// Whether the rows can decide a call: a `use` names an inline module of
-    /// the file, or two globs stand together.
+    /// the file, two globs stand together, or two inline modules have a function
+    /// of one name, so that only a `use` says which one the file passes on (0806).
     fn decides(&self) -> bool {
         if self.modules.is_empty() {
             return false;
@@ -54,6 +55,16 @@ impl Read {
             .iter()
             .filter_map(|module| module.rsplit("::").next())
             .collect();
+        let mut functions: HashMap<&str, &str> = HashMap::new();
+        let twins = self.declared.iter().any(|(name, place, _)| {
+            let place = &self.places[*place];
+            place.function.is_empty()
+                && !place.modules.is_empty()
+                && *functions.entry(name).or_insert(&place.modules) != place.modules
+        });
+        if twins {
+            return true;
+        }
         let mut globs = HashSet::new();
         self.used.iter().any(|used| {
             // The last segment is the name that is taken, or `*`.
@@ -67,24 +78,54 @@ impl Read {
                     )))
         })
     }
+
+    /// The names that several `use` take from different paths.
+    fn taken_twice(&self) -> HashSet<String> {
+        let mut paths: HashMap<&str, &str> = HashMap::new();
+        let mut names = HashSet::new();
+        for used in self.used.iter().filter(|used| used.bound != "*") {
+            let path = used.path.trim_end_matches("::self");
+            if *paths.entry(&used.bound).or_insert(path) != path {
+                names.insert(used.bound.clone());
+            }
+        }
+        names
+    }
+
+    /// Whether a glob stands in an inline module or a function, so that it is
+    /// not for the whole file (0806). `super::*` brings in nothing new.
+    fn has_inner_glob(&self) -> bool {
+        self.used.iter().any(|used| {
+            let place = &self.places[used.place];
+            used.bound == "*"
+                && !matches!(used.path.as_str(), FROM_MACRO | "super::*")
+                && !(place.modules.is_empty() && place.function.is_empty())
+        })
+    }
 }
 
-/// Add the rows of `content` to `bindings`.
+/// Add the rows of `content` to `bindings`. A file where they decide nothing
+/// else can still have the rows of its globs and of the names it takes twice.
 pub(crate) fn add(content: &str, bindings: &mut Vec<FileBinding>) -> Result<()> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .into_diagnostic()?;
     let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
-    let read = read(tree.root_node(), content);
-    if !read.decides() {
+    let mut read = read(tree.root_node(), content);
+    let mut rows: HashMap<String, BTreeSet<String>> = HashMap::new();
+    if read.decides() {
+        rows.entry(INLINE_MODULES.to_string())
+            .or_default()
+            .extend(read.modules.iter().cloned());
+    } else if read.has_inner_glob() {
+        read.declared.clear();
+        let named = read.taken_twice();
+        read.used
+            .retain(|used| used.bound == "*" || named.contains(&used.bound));
+    } else {
         return Ok(());
     }
-
-    let mut rows: HashMap<String, BTreeSet<String>> = HashMap::new();
-    rows.entry(INLINE_MODULES.to_string())
-        .or_default()
-        .extend(read.modules.iter().cloned());
     let seen_outside = |public: bool| if public { "pub" } else { "" };
     for (name, place, public) in &read.declared {
         let (place, public) = (&read.places[*place], seen_outside(*public));
@@ -307,12 +348,24 @@ mod tests {
     }
 
     #[test]
+    fn a_glob_of_a_module_or_a_function_has_a_row() {
+        let content = "use a::*;\nfn f() { use b::*; }\nmod tests { use c::*; use d::e; }\n";
+        assert_eq!(rows(content), ["#use:*=,,,a::*;,f,,b::*;tests,,,c::*"]);
+        let content = "use a::x;\nuse a::y;\nmod tests { use c::*; use d::x; use a::y; }\n";
+        assert_eq!(
+            rows(content),
+            ["#use:*=tests,,,c::*", "#use:x=,,,a::x;tests,,,d::x"]
+        );
+    }
+
+    #[test]
     fn only_a_file_where_it_decides_gets_rows() {
         for content in [
             "include!(\"a.rs\");\ninclude!(\"b.rs\");\nmod tests { use super::*; }",
             "use a::*;\nuse b::*;\nfn f() {}",
             "fn f() {}\nmod tests { use super::*; }",
             "mod util {}\nuse crate::far::util;",
+            "mod a { fn f() {} fn g() { fn h() {} } }\nmod b { fn h() {} }\nfn f() {}",
         ] {
             assert!(rows(content).is_empty(), "{content}");
         }
@@ -320,6 +373,7 @@ mod tests {
             "mod util {}\nmod tests { use super::util::*; }",
             "mod util {}\nmod tests { use super::util::help; }",
             "mod tests { use super::*; use crate::far::*; }",
+            "mod a { fn f() {} }\nmod b { fn f() {} }\npub use crate::far::f;",
         ] {
             assert!(!rows(content).is_empty(), "{content}");
         }

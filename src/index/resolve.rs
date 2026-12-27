@@ -533,7 +533,7 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
     matches.retain(|c| {
         c.qualified_name.contains('.') && (c.file_id == input.caller_file_id || input.reaches(c))
     });
-    Some(pick_by_name(input.caller_file_id, name, matches))
+    Some(pick_by_name(input, name, matches))
 }
 
 /// A function with the name of what is around it before its own: of an inline
@@ -656,6 +656,7 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
             input.retain_plain_targets(&normalized, &mut qn_matches);
         }
         match qn_matches.len() {
+            1 if !multi_segment => return imports::settled(input, qn_matches[0]),
             1 => return resolved(qn_matches[0]),
             0 if multi_segment => {
                 // External-safe: never bare-fallthrough on dotted names.
@@ -684,25 +685,25 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     let mut matches = input.callable(bare_raw);
     input.retain_plain_targets(bare, &mut matches);
 
-    pick_by_name(input.caller_file_id, original, matches)
+    pick_by_name(input, original, matches)
 }
 
 /// One candidate wins; of several, the only one in the calling file.
 fn pick_by_name(
-    caller_file_id: i64,
+    input: &ResolveInput<'_>,
     original: &str,
     matches: Vec<&ResolveCandidate>,
 ) -> ResolveResult {
     match matches.len() {
         0 => unresolved(original),
-        1 => resolved(matches[0]),
+        1 => imports::settled(input, matches[0]),
         _ => {
             let same_file: Vec<&ResolveCandidate> = matches
                 .into_iter()
-                .filter(|c| c.file_id == caller_file_id)
+                .filter(|c| c.file_id == input.caller_file_id)
                 .collect();
             if same_file.len() == 1 {
-                resolved(same_file[0])
+                imports::settled(input, same_file[0])
             } else {
                 ambiguous(original)
             }
@@ -755,7 +756,7 @@ fn resolve_rust_method(
         .collect();
 
     if !is_std_method(name) {
-        pick_by_name(input.caller_file_id, name, methods)
+        pick_by_name(input, name, methods)
     } else if methods.is_empty() {
         unresolved(name)
     } else {

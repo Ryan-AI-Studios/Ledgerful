@@ -122,7 +122,7 @@ fn string_parts<'a>(path: &Path, content: &'a str) -> Vec<&'a str> {
 }
 
 /// `above` holds the nodes above `node`, the root first; see
-/// [`crate::index::syntax_tree::nodes_above`] for why the walk carries them.
+/// [`crate::index::syntax_tree::Surroundings`] for why the walk carries them.
 fn collect_ts_call_edges<'t>(
     node: tree_sitter::Node<'t>,
     above: &mut Vec<tree_sitter::Node<'t>>,

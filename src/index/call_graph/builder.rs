@@ -1,5 +1,5 @@
 use crate::index::bindings::BindingInfo;
-use crate::index::call_facts::INLINE_MODULES;
+use crate::index::call_facts::{GLOBS_IN, INLINE_MODULES};
 use crate::index::content_cache::load_indexed_source;
 use crate::index::languages;
 use crate::index::nesting::{Holder, Item, Nesting, type_of_method};
@@ -424,9 +424,10 @@ impl<'r> CallerIndex<'r, '_> {
 }
 
 /// Whether the target of `call` depends on the inline module that it is in: a
-/// `use` of the file needs it (0800), or a Rust path is read from there (0806).
+/// `use` of the file needs it (0800), its globs do not stand at its top, or a Rust
+/// path is read from there (0806).
 pub(crate) fn needs_module(call: &CallEdge, bindings: &HashMap<String, BindingInfo>) -> bool {
-    if bindings.contains_key(INLINE_MODULES) {
+    if bindings.contains_key(INLINE_MODULES) || bindings.contains_key(GLOBS_IN) {
         return true;
     }
     let name = call.callee_name.replace("::", ".");

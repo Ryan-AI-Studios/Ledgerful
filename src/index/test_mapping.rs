@@ -5,7 +5,7 @@ use crate::index::symbols::META_IN_TESTS;
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -47,28 +47,60 @@ impl IndexedFunction {
         is_test_function(&self.name, &self.path, self.language.as_deref()) || self.is_marked_test()
     }
 
-    /// Whether its qualified name is that of an inline module around it, and not
-    /// that of a function or of a module for tests.
-    fn is_of_module(&self, qualified_name: &str) -> bool {
-        let Some(facts) = self
-            .metadata
-            .as_deref()
-            .filter(|metadata| metadata.contains(META_CALL_MODULE))
-            .and_then(|metadata| serde_json::from_str::<HashMap<String, String>>(metadata).ok())
-        else {
-            return false;
-        };
-        let around = qualified_name.rsplit_once("::").map(|(around, _)| around);
-        !facts.contains_key(META_IN_TESTS)
-            && facts
-                .get(META_CALL_MODULE)
-                .is_some_and(|modules| modules.split('\n').any(|module| Some(module) == around))
+    /// The inline modules around it that are not for tests, one in each line.
+    fn modules(&self) -> Option<String> {
+        let metadata = self.metadata.as_deref()?;
+        if !metadata.contains(META_CALL_MODULE) {
+            return None;
+        }
+        let mut facts: HashMap<String, String> = serde_json::from_str(metadata).ok()?;
+        if facts.contains_key(META_IN_TESTS) {
+            return None;
+        }
+        facts.remove(META_CALL_MODULE)
     }
 
     /// The parser saw a test attribute on it.
     fn is_marked_test(&self) -> bool {
         metadata_marks_test(self.metadata.as_deref())
     }
+}
+
+/// A function that a test can be about.
+struct Candidate {
+    id: i64,
+    file_id: i64,
+    /// See [`IndexedFunction::modules`].
+    modules: Option<String>,
+}
+
+/// Of the functions `candidates` of one name, those that an import from `modules`
+/// can mean: when a file has several, the one in the inline module that the
+/// import names, else the one outside them.
+fn imported_from<'c>(candidates: &'c [Candidate], modules: &[String]) -> Vec<&'c Candidate> {
+    let lines = |c: &'c Candidate| c.modules.as_deref().unwrap_or("").split('\n');
+    let named = |c: &'c Candidate| {
+        lines(c).any(|around| {
+            let last = around.rsplit("::").next();
+            modules.iter().any(|module| last == Some(module.as_str()))
+        })
+    };
+    let outside = |c: &'c Candidate| lines(c).any(str::is_empty);
+    let files_of = |fits: &dyn Fn(&'c Candidate) -> bool| -> HashSet<i64> {
+        let fitting = candidates.iter().filter(|&c| fits(c));
+        fitting.map(|c| c.file_id).collect()
+    };
+    let (with_named, with_outside) = (files_of(&named), files_of(&outside));
+    candidates
+        .iter()
+        .filter(|&c| {
+            if with_named.contains(&c.file_id) {
+                named(c)
+            } else {
+                !with_outside.contains(&c.file_id) || outside(c)
+            }
+        })
+        .collect()
 }
 
 pub struct TestMapper<'a> {
@@ -163,7 +195,7 @@ impl<'a> TestMapper<'a> {
         }
 
         // 3. Build lookup (narrow SELECT — no metadata).
-        let mut symbol_lookup: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
+        let mut symbol_lookup: HashMap<String, Vec<Candidate>> = HashMap::new();
         let mut sym_stmt = conn
             .prepare(
                 "SELECT ps.id, ps.symbol_name, ps.file_id, ps.qualified_name
@@ -194,18 +226,22 @@ impl<'a> TestMapper<'a> {
         for (id, name, file_id, qualified_name) in &symbol_rows {
             // `one::help` cannot be imported, nor is it what a test is named after,
             // when `one` is a function; `small::add` of a module can (0806).
-            if qualified_name.contains("::")
-                && !by_id
-                    .get(id)
-                    .is_some_and(|f| f.is_of_module(qualified_name))
+            let modules = by_id.get(id).and_then(|f| f.modules());
+            if let Some((around, _)) = qualified_name.rsplit_once("::")
+                && !modules
+                    .as_deref()
+                    .is_some_and(|modules| modules.split('\n').any(|module| module == around))
             {
                 continue;
             }
-            symbol_lookup.entry(name.clone()).or_default().push((
-                *id,
-                *file_id,
-                qualified_name.clone(),
-            ));
+            symbol_lookup
+                .entry(name.clone())
+                .or_default()
+                .push(Candidate {
+                    id: *id,
+                    file_id: *file_id,
+                    modules,
+                });
         }
 
         let mut total_mappings = 0usize;
@@ -238,19 +274,19 @@ impl<'a> TestMapper<'a> {
 
             if let Some(content) = content {
                 let imported_names = extract_imported_names(content.as_ref(), &test.path);
-                for imported in &imported_names {
+                for (imported, modules) in &imported_names {
                     if let Some(candidates) = symbol_lookup.get(imported) {
-                        for (tested_sym_id, tested_file_id, _qn) in candidates {
-                            if *tested_sym_id == test.id
-                                || other_language(family(test.file_id), family(*tested_file_id))
+                        for tested in imported_from(candidates, modules) {
+                            if tested.id == test.id
+                                || other_language(family(test.file_id), family(tested.file_id))
                             {
                                 continue;
                             }
                             batch.push(TestMappingRow {
                                 test_symbol_id: Some(test.id),
                                 test_file_id: test.file_id,
-                                tested_symbol_id: Some(*tested_sym_id),
-                                tested_file_id: Some(*tested_file_id),
+                                tested_symbol_id: Some(tested.id),
+                                tested_file_id: Some(tested.file_id),
                                 confidence: 1.0,
                                 mapping_kind: "IMPORT".to_string(),
                                 evidence: Some(format!("import: {}", imported)),
@@ -291,17 +327,17 @@ impl<'a> TestMapper<'a> {
             if stripped_name != test.name.as_str()
                 && let Some(candidates) = symbol_lookup.get(stripped_name)
             {
-                for (tested_sym_id, tested_file_id, _qn) in candidates {
-                    if *tested_sym_id == test.id
-                        || other_language(family(test.file_id), family(*tested_file_id))
+                for tested in candidates {
+                    if tested.id == test.id
+                        || other_language(family(test.file_id), family(tested.file_id))
                     {
                         continue;
                     }
                     batch.push(TestMappingRow {
                         test_symbol_id: Some(test.id),
                         test_file_id: test.file_id,
-                        tested_symbol_id: Some(*tested_sym_id),
-                        tested_file_id: Some(*tested_file_id),
+                        tested_symbol_id: Some(tested.id),
+                        tested_file_id: Some(tested.file_id),
                         confidence: 0.5,
                         mapping_kind: "NAMING_CONVENTION".to_string(),
                         evidence: Some(format!("naming: {} -> {}", test.name, stripped_name)),
@@ -691,23 +727,30 @@ fn strip_test_prefix(name: &str) -> &str {
     name
 }
 
-fn extract_imported_names(content: &str, file_path: &str) -> Vec<String> {
+/// Each imported name, for Rust with the modules that stand before it.
+fn extract_imported_names(content: &str, file_path: &str) -> BTreeMap<String, Vec<String>> {
     let extension = std::path::Path::new(file_path)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    match extension {
-        "rs" => extract_rust_imported_names(content),
+    let names = match extension {
+        "rs" => return extract_rust_imported_names(content),
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
             extract_typescript_imported_names(content)
         }
         "py" => extract_python_imported_names(content),
         _ => Vec::new(),
-    }
+    };
+    names.into_iter().map(|name| (name, Vec::new())).collect()
 }
 
-fn extract_rust_imported_names(content: &str) -> Vec<String> {
-    let mut names = Vec::new();
+fn extract_rust_imported_names(content: &str) -> BTreeMap<String, Vec<String>> {
+    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut add = |name: &str, path: &str| {
+        let module = path.rsplit("::").next().unwrap_or_default().trim();
+        let modules = names.entry(name.to_string()).or_default();
+        modules.push(module.to_string());
+    };
     for line in content.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with("use ") {
@@ -727,22 +770,19 @@ fn extract_rust_imported_names(content: &str) -> Vec<String> {
                 &use_path[brace_start..]
             };
             for item in group_content.split(',') {
-                let name = item.trim().to_string();
+                let name = item.trim();
                 if !name.is_empty() {
-                    names.push(name);
+                    add(name, &use_path[..start]);
                 }
             }
         } else {
-            if let Some(last_segment) = use_path.rsplit("::").next() {
-                let name = last_segment.trim().to_string();
-                if !name.is_empty() && name != "self" && name != "super" {
-                    names.push(name);
-                }
+            let (path, name) = use_path.rsplit_once("::").unwrap_or(("", use_path));
+            let name = name.trim();
+            if !name.is_empty() && name != "self" && name != "super" {
+                add(name, path);
             }
         }
     }
-    names.sort_unstable();
-    names.dedup();
     names
 }
 

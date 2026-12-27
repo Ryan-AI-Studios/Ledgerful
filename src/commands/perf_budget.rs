@@ -1,8 +1,8 @@
 //! Compiled performance budget table and `bench --check` (0564).
 //!
 //! One row per `(workload, hostClass, os, targetTriple)`. Ceilings derive from
-//! recorded baselines, except for the documented hosted Windows review latency
-//! policy. The table is compiled and reviewed; there is no CLI override.
+//! recorded baselines, except for the documented hosted Windows latency
+//! policies of review and hotspots. The table is compiled and reviewed; there is no CLI override.
 
 use crate::commands::bench::{StoredBench, os_name};
 use crate::state::storage::timings::percentile_sorted;
@@ -26,6 +26,11 @@ pub(crate) const STATUS_INVALID_RECEIPT: &str = "invalid-receipt";
 
 // Observed maxima x 1.25 over run 47768936503 attempts 1 and 2 (pinned input 7ac6118).
 const HOSTED_WINDOWS_REVIEW_LATENCY_MS: (i64, i64) = (6_260, 6_400);
+
+// Observed maxima x 1.25 over 33 jobs of 2026-12-27 (0813): p50 786 ms in run
+// 52131473103, p95 895 ms in run 52142969920. The hosted machines differ, and the
+// time is near 450, 590 or 770 ms with the machine, also on one commit.
+const HOSTED_WINDOWS_HOTSPOTS_LATENCY_MS: (i64, i64) = (990, 1_120);
 
 /// One budget row: a regression ceiling for a declared host class and fixture band.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,8 +510,8 @@ pub(crate) const BUDGETS: &[BudgetRow] = &[
         fixture_min_commits: 500,
         fixture_max_commits: 5000,
         n_min: 10,
-        p50_budget_ms: 760,
-        p95_budget_ms: 780,
+        p50_budget_ms: HOSTED_WINDOWS_HOTSPOTS_LATENCY_MS.0,
+        p95_budget_ms: HOSTED_WINDOWS_HOTSPOTS_LATENCY_MS.1,
         peak_rss_budget_bytes: Some(50_331_648),
         interactive_target_ms: Some(3000),
         expected_child_args: &[
@@ -1032,16 +1037,18 @@ pub(crate) fn validate_rows(rows: &[BudgetRow]) -> Vec<String> {
             ));
         }
         let baseline = &row.baseline;
-        let hosted_windows_review = key
-            == (
-                "review-warm",
-                "ci-windows-latest",
-                "windows",
-                "x86_64-pc-windows-msvc",
-            );
+        let hosted_windows_policy = match key {
+            (workload, "ci-windows-latest", "windows", "x86_64-pc-windows-msvc") => {
+                match workload {
+                    "review-warm" => Some(HOSTED_WINDOWS_REVIEW_LATENCY_MS),
+                    "hotspots-warm" => Some(HOSTED_WINDOWS_HOTSPOTS_LATENCY_MS),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let derived = (derive_p50(baseline.p50_ms), derive_p95(baseline.p95_ms));
-        let (expected_p50, expected_p95) = if hosted_windows_review {
-            let (p50, p95) = HOSTED_WINDOWS_REVIEW_LATENCY_MS;
+        let (expected_p50, expected_p95) = if let Some((p50, p95)) = hosted_windows_policy {
             if p50 < derived.0 || p95 < derived.1 {
                 violations.push(format!(
                     "{}: hosted latency policy must not lower baseline-derived ceilings",
@@ -1384,6 +1391,30 @@ mod tests {
             .iter()
             .find(|row| row.workload == "review-warm" && row.host_class == "ci-windows-latest")
             .expect("hosted Windows review-warm row")
+    }
+
+    #[test]
+    fn validate_rows__hosted_hotspots_latency_policy__takes_no_other_limit() {
+        let row = BUDGETS
+            .iter()
+            .find(|row| row.workload == "hotspots-warm" && row.host_class == "ci-windows-latest")
+            .expect("hosted Windows hotspots-warm row");
+        let refused = |change: fn(&mut BudgetRow), message: &str| {
+            let mut row = row.clone();
+            change(&mut row);
+            let violations = validate_rows(&[row]);
+            assert!(
+                violations.iter().any(|error| error.contains(message)),
+                "{violations:?}"
+            );
+        };
+        refused(|row| row.p50_budget_ms = 760, "p50 ceiling");
+        refused(|row| row.p95_budget_ms += 10, "p95 ceiling");
+        refused(|row| row.baseline.p50_ms = 1_000, "must not lower");
+        refused(
+            |row| row.host_class = "local-windows-2026-11",
+            "p50 ceiling",
+        );
     }
 
     #[test]

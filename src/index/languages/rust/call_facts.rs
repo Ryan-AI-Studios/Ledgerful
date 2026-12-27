@@ -4,6 +4,7 @@
 
 use crate::index::resolve::{META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
 use crate::index::symbols::Symbol;
+use crate::index::syntax_tree::Surroundings;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tree_sitter::Node;
 
@@ -35,6 +36,7 @@ const PLAIN_ATTRIBUTES: [&str; 19] = [
 pub(super) fn record(
     node: Node<'_>,
     above: &[Node<'_>],
+    around: &Surroundings<'_>,
     content: &str,
     metadata: &mut BTreeMap<String, String>,
 ) {
@@ -43,12 +45,12 @@ pub(super) fn record(
             if let Some(scope) = call_scope(node, above, content) {
                 metadata.insert(META_CALL_SCOPE.to_string(), scope);
             }
-            if let Some(params) = call_params(node, content) {
+            if let Some(params) = call_params(node, around, content) {
                 metadata.insert(META_CALL_PARAMS.to_string(), params);
             }
         }
         "mod_item" => {
-            if let Some(ways) = module_ways(node, above, content) {
+            if let Some(ways) = module_ways(node, above, around, content) {
                 metadata.insert(META_MOD_FILE.to_string(), ways);
             }
         }
@@ -117,9 +119,13 @@ pub(super) fn merge(symbols: &mut [Symbol]) {
 }
 
 /// The texts of the attributes above `node`.
-pub(super) fn attributes<'a>(node: Node<'_>, content: &'a str) -> Vec<&'a str> {
+pub(super) fn attributes<'a>(
+    node: Node<'_>,
+    around: &Surroundings<'_>,
+    content: &'a str,
+) -> Vec<&'a str> {
     let mut found = Vec::new();
-    let mut previous = node.prev_named_sibling();
+    let mut previous = around.prev_named_sibling(node);
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
@@ -128,7 +134,7 @@ pub(super) fn attributes<'a>(node: Node<'_>, content: &'a str) -> Vec<&'a str> {
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = sibling.prev_named_sibling();
+        previous = around.prev_named_sibling(sibling);
     }
     found
 }
@@ -190,8 +196,8 @@ fn call_scope(node: Node<'_>, above: &[Node<'_>], content: &str) -> Option<Strin
 
 /// `2` or `self,2`; `None` when the count is not certain: a variadic function, a
 /// `cfg` on a parameter, or an attribute macro that may rewrite them.
-fn call_params(node: Node<'_>, content: &str) -> Option<String> {
-    let rewritten = attributes(node, content).iter().any(|attribute| {
+fn call_params(node: Node<'_>, around: &Surroundings<'_>, content: &str) -> Option<String> {
+    let rewritten = attributes(node, around, content).iter().any(|attribute| {
         let name = attribute_name(attribute);
         !PLAIN_ATTRIBUTES.contains(&name)
             && !name.starts_with("clippy::")
@@ -229,7 +235,12 @@ fn call_params(node: Node<'_>, content: &str) -> Option<String> {
 
 /// The ways `mod name;` can be loaded, one per line. `None` for a module with a
 /// body. Inside such a module only the end of the path is known.
-fn module_ways(node: Node<'_>, above: &[Node<'_>], content: &str) -> Option<String> {
+fn module_ways(
+    node: Node<'_>,
+    above: &[Node<'_>],
+    around: &Surroundings<'_>,
+    content: &str,
+) -> Option<String> {
     if node.child_by_field_name("body").is_some() {
         return None;
     }
@@ -237,7 +248,7 @@ fn module_ways(node: Node<'_>, above: &[Node<'_>], content: &str) -> Option<Stri
     let quoted = |text: &str| text.split('"').nth(1).map(str::to_string);
     let file_name = |path: &str| format!("?{}", path.rsplit('/').next().unwrap_or(path));
     let mut maybe = Vec::new();
-    for attribute in attributes(node, content) {
+    for attribute in attributes(node, around, content) {
         match attribute_name(attribute) {
             "path" => {
                 let path = quoted(attribute)?;

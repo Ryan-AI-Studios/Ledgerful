@@ -27,9 +27,14 @@ pub(crate) struct ReexportedName {
 }
 
 impl Reexport {
-    /// `None` without a visibility, without a name and when it is broken. `front` is where the first
-    /// attribute of `node` begins.
-    pub(crate) fn read(node: Node, front: usize, content: &str) -> Option<Self> {
+    /// `None` without a visibility, without a name and when it is broken. `attributes` are those
+    /// above `node` in source order, and `front` is where the first of them begins.
+    pub(crate) fn read(
+        node: Node,
+        attributes: &[Node],
+        front: usize,
+        content: &str,
+    ) -> Option<Self> {
         if node.has_error() {
             return None;
         }
@@ -38,7 +43,7 @@ impl Reexport {
             .children(&mut cursor)
             .find(|child| child.kind() == "visibility_modifier")?;
         let mut head = String::new();
-        for attribute in attributes(node).into_iter().rev() {
+        for &attribute in attributes {
             head.push_str(&code(attribute, content));
             head.push('\n');
         }
@@ -172,21 +177,6 @@ impl Reexport {
             found.push(own);
         }
     }
-}
-
-/// The attributes above `node`, the nearest first.
-fn attributes(node: Node) -> Vec<Node> {
-    let mut found = Vec::new();
-    let mut previous = node.prev_named_sibling();
-    while let Some(sibling) = previous {
-        match sibling.kind() {
-            "attribute_item" => found.push(sibling),
-            kind if kind.ends_with("comment") => {}
-            _ => break,
-        }
-        previous = sibling.prev_named_sibling();
-    }
-    found
 }
 
 /// The text of `node` without comments, and with a blank only between two words.

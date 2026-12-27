@@ -5,7 +5,7 @@ use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
 };
 use crate::index::symbols::{META_NARROWED_VISIBILITY, Symbol, SymbolKind};
-use crate::index::syntax_tree::nodes_above;
+use crate::index::syntax_tree::Surroundings;
 use miette::{IntoDiagnostic, Result};
 use std::collections::BTreeMap;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
@@ -20,6 +20,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let query = query_cache::get(&query_cache::RUST_SYMBOLS)?;
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
+    let around = Surroundings::of(tree.root_node());
 
     let mut symbols = Vec::new();
     let mut places: Vec<Place> = Vec::new();
@@ -49,7 +50,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                 "symbol" => {
                     let node = capture.node;
                     symbol_node = Some(node);
-                    above = nodes_above(tree.root_node(), node);
+                    above = around.above(node);
                     match node.kind() {
                         "function_item" => kind = SymbolKind::Function,
                         // Trait method declarations (no default body). Same fields as
@@ -124,95 +125,84 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                     }
 
                     // Check preceding siblings for attributes
-                    if let Some(parent) = above.last() {
-                        let mut pcursor = parent.walk();
-                        let siblings: Vec<tree_sitter::Node> =
-                            parent.children(&mut pcursor).collect();
-                        if let Some(idx) = siblings.iter().position(|s| *s == node) {
-                            // Accumulate derived trait names across all preceding
-                            // `#[derive(...)]` attributes (there may be several).
-                            // We union them and store sorted/deduped into
-                            // `metadata["derived_traits"]` only when non-empty.
-                            //
-                            // DX4 design note: the plan literally says "Add a
-                            // `derived_traits: Vec<String>` field to the parsed
-                            // symbol metadata." We deliberately do NOT add a new
-                            // field to `Symbol` — that would require a
-                            // `project_symbols` DB schema change + migration +
-                            // touching every language extractor's constructors.
-                            // Instead we reuse the existing `metadata`
-                            // BTreeMap (already used by `cfg`/`macro`/`abi`/
-                            // `reexport` and persisted as a JSON string column),
-                            // storing a deterministic comma-joined string. This
-                            // is the faithful, lower-risk realization of the
-                            // plan's intent and keeps read-back via
-                            // `symbol.metadata.get("derived_traits")` trivial.
-                            let mut derived: Vec<String> = Vec::new();
-                            for i in (0..idx).rev() {
-                                let sibling = siblings[i];
-                                if sibling.kind() == "attribute_item" {
-                                    if let Ok(attr_text) = sibling.utf8_text(content.as_bytes()) {
-                                        if attr_text.contains("#[cfg(") && !exact_test_stored {
-                                            if cfg_attr_is_exact_test(attr_text) {
-                                                exact_test_stored = true;
-                                            }
-                                            metadata
-                                                .insert("cfg".to_string(), attr_text.to_string());
-                                        }
-                                        if attr_text.contains("proc_macro") {
-                                            metadata.insert(
-                                                "macro".to_string(),
-                                                "proc_macro".to_string(),
-                                            );
-                                        }
-                                        if attr_text.contains("#[derive(") {
-                                            derived.extend(parse_derive_traits(attr_text));
-                                        } else if attr_text.contains("cfg_attr")
-                                            && attr_text.contains("derive(")
-                                        {
-                                            // DX4 (codex Finding 2): capture
-                                            // `derive(...)` nested inside a
-                                            // `#[cfg_attr(..., derive(...))]`
-                                            // attribute. `parse_derive_traits`
-                                            // locates the first `derive(`
-                                            // substring and matches parens by
-                                            // depth, so it extracts the inner
-                                            // derive list correctly. The
-                                            // `else if` ensures a plain
-                                            // `#[derive(...)]` (no `cfg_attr`)
-                                            // only runs the original path and
-                                            // is not double-counted.
-                                            derived.extend(parse_derive_traits(attr_text));
-                                        }
-                                        // Persist #[test] / #[tokio::test] / #[rstest]
-                                        // on Function metadata (path before `(`).
-                                        // Copied locally — do not import entrypoint.
-                                        if node.kind() == "function_item" {
-                                            let attr_path = extract_rust_attr_path(attr_text);
-                                            if matches!(
-                                                attr_path.rsplit("::").next(),
-                                                Some("test" | "rstest")
-                                            ) {
-                                                metadata
-                                                    .insert("test".to_string(), "true".to_string());
-                                            }
-                                        }
+                    // Accumulate derived trait names across all preceding
+                    // `#[derive(...)]` attributes (there may be several).
+                    // We union them and store sorted/deduped into
+                    // `metadata["derived_traits"]` only when non-empty.
+                    //
+                    // DX4 design note: the plan literally says "Add a
+                    // `derived_traits: Vec<String>` field to the parsed
+                    // symbol metadata." We deliberately do NOT add a new
+                    // field to `Symbol` — that would require a
+                    // `project_symbols` DB schema change + migration +
+                    // touching every language extractor's constructors.
+                    // Instead we reuse the existing `metadata`
+                    // BTreeMap (already used by `cfg`/`macro`/`abi`/
+                    // `reexport` and persisted as a JSON string column),
+                    // storing a deterministic comma-joined string. This
+                    // is the faithful, lower-risk realization of the
+                    // plan's intent and keeps read-back via
+                    // `symbol.metadata.get("derived_traits")` trivial.
+                    let mut derived: Vec<String> = Vec::new();
+                    let mut previous = around.prev_sibling(node);
+                    while let Some(sibling) = previous {
+                        previous = around.prev_sibling(sibling);
+                        if sibling.kind() == "attribute_item" {
+                            if let Ok(attr_text) = sibling.utf8_text(content.as_bytes()) {
+                                if attr_text.contains("#[cfg(") && !exact_test_stored {
+                                    if cfg_attr_is_exact_test(attr_text) {
+                                        exact_test_stored = true;
                                     }
-                                } else if sibling.kind() != "line_comment"
-                                    && sibling.kind() != "block_comment"
+                                    metadata.insert("cfg".to_string(), attr_text.to_string());
+                                }
+                                if attr_text.contains("proc_macro") {
+                                    metadata.insert("macro".to_string(), "proc_macro".to_string());
+                                }
+                                if attr_text.contains("#[derive(") {
+                                    derived.extend(parse_derive_traits(attr_text));
+                                } else if attr_text.contains("cfg_attr")
+                                    && attr_text.contains("derive(")
                                 {
-                                    break;
+                                    // DX4 (codex Finding 2): capture
+                                    // `derive(...)` nested inside a
+                                    // `#[cfg_attr(..., derive(...))]`
+                                    // attribute. `parse_derive_traits`
+                                    // locates the first `derive(`
+                                    // substring and matches parens by
+                                    // depth, so it extracts the inner
+                                    // derive list correctly. The
+                                    // `else if` ensures a plain
+                                    // `#[derive(...)]` (no `cfg_attr`)
+                                    // only runs the original path and
+                                    // is not double-counted.
+                                    derived.extend(parse_derive_traits(attr_text));
+                                }
+                                // Persist #[test] / #[tokio::test] / #[rstest]
+                                // on Function metadata (path before `(`).
+                                // Copied locally — do not import entrypoint.
+                                if node.kind() == "function_item" {
+                                    let attr_path = extract_rust_attr_path(attr_text);
+                                    if matches!(
+                                        attr_path.rsplit("::").next(),
+                                        Some("test" | "rstest")
+                                    ) {
+                                        metadata.insert("test".to_string(), "true".to_string());
+                                    }
                                 }
                             }
-                            if !derived.is_empty() {
-                                // Sort + dedupe for deterministic storage so the
-                                // scorer's penalty is stable across runs and
-                                // index rebuilds.
-                                derived.sort();
-                                derived.dedup();
-                                metadata.insert("derived_traits".to_string(), derived.join(","));
-                            }
+                        } else if sibling.kind() != "line_comment"
+                            && sibling.kind() != "block_comment"
+                        {
+                            break;
                         }
+                    }
+                    if !derived.is_empty() {
+                        // Sort + dedupe for deterministic storage so the
+                        // scorer's penalty is stable across runs and
+                        // index rebuilds.
+                        derived.sort();
+                        derived.dedup();
+                        metadata.insert("derived_traits".to_string(), derived.join(","));
                     }
                 }
                 _ => {}
@@ -225,7 +215,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
             let line_start = Some((node.start_position().row + 1) as i32);
             let line_end = Some((node.end_position().row + 1) as i32);
 
-            call_facts::record(node, &above, content, &mut metadata);
+            call_facts::record(node, &above, &around, content, &mut metadata);
 
             // Populate signature metadata for free functions and trait method decls.
             if matches!(node.kind(), "function_item" | "function_signature_item")
@@ -264,7 +254,8 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                     _ => None,
                 };
 
-                let place = Place::of(node, &above, content, metadata.contains_key("test"));
+                let is_test = metadata.contains_key("test");
+                let place = Place::of(node, &above, &around, content, is_test);
                 place.mark(&mut metadata);
                 places.push(place);
                 symbols.push(Symbol {
@@ -1671,5 +1662,44 @@ mod tests {
         assert_exact_cfg(helper);
         let prod = enclosed_named(&symbols, "prod", gated_mod);
         assert!(!prod.metadata.contains_key("cfg"));
+    }
+
+    #[test]
+    fn attributes_are_read_above_an_item_wherever_it_stands() {
+        let content = "\
+#[derive(Clone)]
+// why
+#[derive(Debug)]
+struct Top;
+
+mod m {
+    #[cfg(unix)]
+    /* why */
+    #[derive(Debug)]
+    struct Inside;
+    struct Bare;
+}
+
+impl Top {
+    #[cfg(windows)]
+    // why
+    #[inline]
+    fn method(&self) {}
+    fn plain(&self) {}
+}
+";
+        let symbols = extract_symbols(content).unwrap().unwrap();
+        for (name, cfg, derived) in [
+            ("Top", None, Some("Clone,Debug")),
+            ("Inside", Some("#[cfg(unix)]"), Some("Debug")),
+            ("Bare", None, None),
+            ("method", Some("#[cfg(windows)]"), None),
+            ("plain", None, None),
+        ] {
+            let symbol = symbols.iter().find(|s| s.name == name).expect(name);
+            let of = |key: &str| symbol.metadata.get(key).map(String::as_str);
+            assert_eq!(of("cfg"), cfg, "{name}");
+            assert_eq!(of("derived_traits"), derived, "{name}");
+        }
     }
 }

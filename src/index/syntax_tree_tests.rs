@@ -402,3 +402,91 @@ fn many_else_if_branches_are_read() {
     );
     assert_calls("long.py", &in_function("long.py", &body), 2_500, "a");
 }
+
+/// Every node of `tree`.
+fn all_nodes(tree: &Tree) -> Vec<Node<'_>> {
+    let mut all = Vec::new();
+    let mut open = vec![tree.root_node()];
+    while let Some(node) = open.pop() {
+        all.push(node);
+        let mut cursor = node.walk();
+        open.extend(node.children(&mut cursor));
+    }
+    all
+}
+
+#[test]
+fn the_surroundings_are_those_that_a_search_from_the_root_gives() {
+    for (file, text) in [
+        (
+            "a.rs",
+            "//! Doc\n#![allow(unused)]\n\n// one\n#[cfg(test)]\n/* two */\n#[derive(Debug)]\n\
+             pub(crate) struct S { a: u8 }\nmod m {\n    #[inline]\n    fn f() {}\n}\n\
+             impl S {\n    // three\n    fn g(&self) -> u8 { self.a + self.a + 1 }\n}\n\
+             pub use a::{b, c as d};\n",
+        ),
+        (
+            "a.py",
+            "# one\nclass A:\n    @staticmethod\n    # two\n    def f(a, b=1):\n\
+             \x20       return a + b\n\ndef g():\n    pass\n",
+        ),
+        (
+            "a.go",
+            "package p\n\n// one\nconst (\n\tA = 1\n\tB = 2\n)\n\ntype T struct{ a int }\n\n\
+             func (t *T) F() int { return t.a }\n",
+        ),
+        (
+            "a.ts",
+            "// one\nexport class A {\n  private load = () => 1;\n  run(x: number) { return x; }\n}\n\
+             export default () => [1, 2].map((x) => x);\n",
+        ),
+        (
+            "a.js",
+            "/* one */\nexports.f = function () {};\nconst g = async () => { await f(); };\n",
+        ),
+        (
+            "A.java",
+            "class A {\n    // one\n    @Override\n    public int f(int a) { return a; }\n}\n",
+        ),
+        (
+            "a.cpp",
+            "// one\nnamespace n {\nstruct S { int a; };\nint f(int a) { return a; }\n}\n",
+        ),
+    ] {
+        let tree = parse(&mut parser_of(file), text).expect("tree");
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{file}");
+        let around = Surroundings::of(root);
+        let all = all_nodes(&tree);
+        assert_eq!(around.nodes.len(), all.len(), "{file}");
+        for node in all {
+            assert_eq!(
+                around.above(node),
+                nodes_above(root, node),
+                "{file} {node:?}"
+            );
+            assert_eq!(around.parent(node), node.parent(), "{file} {node:?}");
+            let previous = around.prev_sibling(node);
+            assert_eq!(previous, node.prev_sibling(), "{file} {node:?}");
+            let named = around.prev_named_sibling(node);
+            assert_eq!(named, node.prev_named_sibling(), "{file} {node:?}");
+        }
+    }
+}
+
+#[test]
+fn the_surroundings_of_a_deep_file_are_read_without_recursion() {
+    let levels = MAX_DEPTH / 2;
+    let text = source("a.js", "paren", levels);
+    let tree = parse(&mut parser_of("a.js"), &text).expect("tree");
+    let at = text.find('1').expect("innermost");
+    let innermost = tree
+        .root_node()
+        .descendant_for_byte_range(at, at + 1)
+        .expect("node");
+    let around = Surroundings::of(tree.root_node());
+    let above = around.above(innermost);
+    assert!(above.len() > levels);
+    assert_eq!(above.first(), Some(&tree.root_node()));
+    assert_eq!(above.last().copied(), around.parent(innermost));
+}

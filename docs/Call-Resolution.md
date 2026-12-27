@@ -246,7 +246,10 @@ the module that the call is in counts, and one in a function body only inside th
 A call whose module neither declares the name nor has a `use` that can give it is
 `UNRESOLVED`, unless a macro in sight can bring it in: `include!`, or one around a `use`
 or a `mod`, such as `cfg_if!`. All of this applies only in a file where a `use` names one of its inline
-modules, or where two globs stand in one place; other files are read as before.
+modules, where two inline modules have a function of one name (0806), or where two globs
+stand in one place. In a file with a glob inside an inline module or a function, the globs
+and the names that several `use` take from different paths count by their place too. Other
+files are read as before.
 
 **One name in several inline modules (0806).** Rust functions of one name in different
 inline modules of a file each have a row. The one outside any module keeps its bare name;
@@ -259,8 +262,15 @@ A path is read from the module that the call is in: `super::open()`,
 `super::small::add()`, `crate::imp::small::add()`, `imp::large::add()` after
 `use crate::imp;`, and also `super::Type::new()` from a test module. It leads to the
 function that stands in exactly that module, whether the module is a file or an inline
-one. When there is none, for example because the module only passes the name on, the
-rules below decide.
+one. When there is none, the other rules here decide.
+
+When a file has several functions of a name and each stands in an inline module, the bare
+name alone never decides. A call that reaches the file, from outside or from its own top
+level, goes to the function that the file passes on: `pub use safe::open;`,
+`pub use safe::*;`. Only a `use` at the top level of the file counts, not one of its tests or
+of a function. A glob in sight of the call that names the module, `use crate::net::aio::*;`,
+decides first, the nearest before the others. Without such a `use`, or when two lead to different functions, the call is
+`AMBIGUOUS`.
 
 ### Which script values are functions (0802)
 
