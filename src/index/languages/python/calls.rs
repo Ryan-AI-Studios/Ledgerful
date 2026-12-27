@@ -15,6 +15,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let mut edges = Vec::new();
     let mut scopes = Scopes::new(content);
     let root = tree.root_node();
+    scopes.modules = imported_anywhere(root, content);
     let above = &mut Vec::new();
     collect_py_call_edges(path, root, above, content, &mut scopes, &mut edges);
     // After all calls: a call is enough where a function also names its target.
@@ -151,11 +152,20 @@ fn collect_py_value_edges<'t>(
     if node.kind() == "type" {
         return;
     }
-    if node.kind() == "identifier"
-        && is_value_position(node, above)
-        && let Ok(name) = node.utf8_text(content.as_bytes())
-        && !bound_by_value(node, above, name, scopes)
-    {
+    // `lib.work` of an imported `lib` (0803); whether `lib` is the module where
+    // it stands is for the resolver.
+    let name = match node.kind() {
+        "identifier" if is_value_position(node, above) => node
+            .utf8_text(content.as_bytes())
+            .ok()
+            .filter(|name| !bound_by_value(node, above, name, scopes)),
+        "attribute" if is_value_position(node, above) => node
+            .utf8_text(content.as_bytes())
+            .ok()
+            .filter(|path| is_path_of(path, &scopes.modules)),
+        _ => None,
+    };
+    if let Some(name) = name {
         edges.push(CallEdge {
             caller_name: find_py_enclosing_function(node, above, content),
             caller_file: path.to_path_buf(),
@@ -177,6 +187,31 @@ fn collect_py_value_edges<'t>(
         collect_py_value_edges(path, child, above, content, scopes, edges);
     }
     above.pop();
+}
+
+/// The names that an import anywhere in the file binds.
+fn imported_anywhere<'c>(root: tree_sitter::Node, content: &'c str) -> HashSet<&'c str> {
+    let mut names = HashSet::new();
+    let mut nodes = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = nodes.pop() {
+        match node.kind() {
+            "import_statement" | "import_from_statement" => {
+                names.extend(imported_names(node, content));
+            }
+            _ => nodes.extend(node.named_children(&mut cursor)),
+        }
+    }
+    names
+}
+
+/// Whether `path` is names with dots, the first of them one of `modules`.
+fn is_path_of(path: &str, modules: &HashSet<&str>) -> bool {
+    path.split_once('.')
+        .is_some_and(|(first, _)| modules.contains(first))
+        && path
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
 }
 
 /// Whether the expression `node` is handed on: an argument, an item, what is
@@ -248,6 +283,8 @@ struct Scopes<'c> {
     read: HashMap<usize, HashMap<&'c str, Scope>>,
     /// See [`module_bindings`].
     module: Option<HashMap<&'c str, Vec<(usize, usize)>>>,
+    /// See [`imported_anywhere`].
+    modules: HashSet<&'c str>,
 }
 
 impl<'c> Scopes<'c> {
@@ -256,6 +293,7 @@ impl<'c> Scopes<'c> {
             content,
             read: HashMap::new(),
             module: None,
+            modules: HashSet::new(),
         }
     }
 
@@ -434,7 +472,11 @@ fn imported_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str>
 
 /// Add the names that a pattern of `case` captures. A name with a dot, the
 /// class of `Point(..)` and the keyword of `a=name` are none.
-fn capture_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
+pub(crate) fn capture_names<'c>(
+    node: tree_sitter::Node,
+    content: &'c str,
+    names: &mut Vec<&'c str>,
+) {
     let skipped = match node.kind() {
         "dotted_name" => {
             if node.named_child_count() == 1 {
@@ -650,7 +692,11 @@ fn read_body<'c>(node: tree_sitter::Node, content: &'c str, read: &mut HashMap<&
 }
 
 /// Add the names that an assignment target binds; `a.name` and `a[name]` do not.
-fn target_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
+pub(crate) fn target_names<'c>(
+    node: tree_sitter::Node,
+    content: &'c str,
+    names: &mut Vec<&'c str>,
+) {
     match node.kind() {
         "identifier" => names.extend(node.utf8_text(content.as_bytes()).ok()),
         "attribute" | "subscript" => {}
@@ -663,7 +709,7 @@ fn target_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&
     }
 }
 
-fn parameter_names<'c>(parameters: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
+pub(crate) fn parameter_names<'c>(parameters: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
     let mut names = Vec::new();
     let mut cursor = parameters.walk();
     for parameter in parameters.named_children(&mut cursor) {

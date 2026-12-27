@@ -19,8 +19,11 @@ use std::collections::{HashMap, HashSet};
 
 mod imports;
 mod inline;
+mod module_calls;
 pub use imports::{FileBindings, ImportIndex, Imports};
 pub(crate) use imports::{PathTarget, resolve_loaded, resolve_tag, resolve_value};
+pub use module_calls::ModuleRef;
+pub(crate) use module_calls::resolve_module_call;
 mod reach;
 pub use reach::{Around, Reach, RustFacts};
 pub(crate) use reach::{

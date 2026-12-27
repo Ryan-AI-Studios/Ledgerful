@@ -307,7 +307,8 @@ pub(crate) fn incremental_index_with(
     // 0785, 0786: the same for scripts that can hold JSX, which were read
     // without it. 0796: and for every file that can hold functions of one name
     // inside others, which shared a row. 0799: and which names they are given.
-    // 0802: and the functions that are generators or expressions.
+    // 0802: and the functions that are generators or expressions. 0803: and
+    // what each gives as a module.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1155,10 +1156,11 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 
 /// Marks an index whose JavaScript, TypeScript and Python files were read with
 /// JSX (0785), with a row for each function of one name (0796) and with what
-/// they say about their plain calls (0799), and with its generators, function
-/// expressions and `exports.name` as functions (0802).
+/// they say about their plain calls (0799), with its generators, function
+/// expressions and `exports.name` as functions (0802), and with what they give
+/// to a file that imports them as a module (0803).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "4";
+const SCRIPT_FACTS: &str = "5";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

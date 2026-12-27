@@ -4,7 +4,7 @@
 //! Only proven facts count. A symbol without a fact, or a file whose place in
 //! the module tree is not proven, leaves the candidate in.
 
-use super::{ImportIndex, ResolveCandidate};
+use super::{ImportIndex, ModuleRef, ResolveCandidate};
 use crate::index::call_graph::{CallEdge, CallKind};
 use std::collections::{HashMap, HashSet};
 
@@ -64,6 +64,9 @@ pub struct Reach<'a> {
     /// The name of the call, when no function of that name in the calling
     /// file can be seen from it (0801).
     pub unseen: Option<&'a str>,
+    /// The modules that the receiver of `receiver.name` can be (0803). Empty
+    /// when it is none.
+    pub receiver: &'a [ModuleRef],
 }
 
 impl<'a> Reach<'a> {
@@ -74,6 +77,7 @@ impl<'a> Reach<'a> {
             method: call.call_kind == CallKind::MethodCall,
             around,
             unseen: None,
+            receiver: &[],
         }
     }
 

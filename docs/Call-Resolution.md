@@ -261,8 +261,9 @@ import or `require` of `name` counts, as in `exports.load = () => load()` around
 imported `load`. `var name = exports.name = ..` does give the name.
 
 Not read: `Foo.prototype.bar = ..`, `this.bar = ..`, `obj.bar = ..`, `exports['name'] = ..`,
-`module.exports = function () {}` and object literals. `exports.name()` and `a.name()`
-of `const a = require(..)` are not linked, as for any plain function.
+`module.exports = function () {}` and object literals. `exports.name()` is not linked.
+`a.name()` of `const a = require(..)` is, see
+[A call through a module](#a-call-through-a-module-0803).
 
 In `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` files `<Row />` is a call of `Row` and `<ui.Box>` one of
 `ui.Box`; a name with a small first letter is an HTML element. A
@@ -281,7 +282,8 @@ field or property value (also `{ handler }`), an item of an array or tuple, what
 assigned, defaulted or returned, the last expression of a block or arrow function,
 `&f`, `f as T`, a side of an operator, a branch of `? :`, `if` or `match`, a JSX
 attribute `{f}`, and a decorator `@f`. Names in types, patterns, imports, exports, keys, labels, member names
-after a dot, and macros that are not read (above) are not. A parameter or local
+after a dot, and macros that are not read (above) are not. A path to a function of a
+module, `lib.f`, is one (0803, below). A parameter or local
 variable of the name wins, as for a call.
 
 Such an edge is stored only with a sure target, and no name without one is stored:
@@ -490,6 +492,48 @@ an import, is not seen, so such a call has no target.
 
 `watch` removes a link between scripts of one page when the file of the function
 becomes a module. It does not add links to unchanged files.
+
+## A call through a module (0803)
+
+In Python, TypeScript and JavaScript `lib.work()`, `map(lib.work, [])`, `@lib.dec` and
+`@lib.dec(1)` go to the function of a module of the project, also outside any function,
+when the name in front is that module where it stands. These bind a module:
+
+- Python: `import lib` and `import pkg.lib as pl`; `import pkg.lib` for `pkg.work()` and
+  `pkg.lib.work()`; `from pkg import lib` and `from . import lib as rel` when `lib` is a
+  module;
+- scripts: `import * as ns from './m'`, `import ns = require('./m')` and
+  `const ns = require('./m')`.
+
+The function can be declared in the module or taken by it from elsewhere: a Python
+`from` import, `f = m.f` or star import, `export .. from`, `export * from`,
+`module.exports = { f }`, `exports.f = ..`. It is found by these statements, never by
+the name alone. Two different functions, or a value that nothing tells, give no link.
+
+Any other binding of the name wins: a parameter, a local, a class, a function or an
+assignment. A module or a class body of Python is read from top to bottom; a function
+sees all bindings of the names around it. In a script a name that is assigned to
+anywhere is no module.
+
+Python finds an absolute module beside a script, at the top of the repository, or in the
+one source folder that has it (a module of one name only in `src`). A module of the
+standard library is never one of the project. A script path is relative, or an alias
+that starts with `@/`, `~/` or `#/`.
+
+Not followed, so the call stays as without this section:
+
+- a class through a module (`lib.K()`), and methods of values (`k.meth()`);
+- `import ns from './m'`, `import { ns } from './m'`, `require('./m').sub` as a module,
+  and packages;
+- `<ns.Row />`;
+- `__all__`, `__getattr__`, `sys.path` changes and what is bound at run time;
+- a function that a module assigns inside a function;
+- a `tsconfig` alias of another form.
+
+The rows that say what a module gives are in `file_bindings` with the kind
+`given_out`. `index` and `index --incremental` build the call graph anew. `watch` reads
+only the changed files again: when a module between changes and the old function stays,
+the old link stays until the next `index`, as for any link behind an import.
 
 ## Honesty ceiling (quantitative)
 
