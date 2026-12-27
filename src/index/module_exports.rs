@@ -15,7 +15,7 @@
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 
 use crate::index::bindings::FileBinding;
-use crate::index::call_facts::{loaded, string_of, taken_property, unwrapped};
+use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{capture_names, target_names};
 use crate::index::languages::typescript::function_value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -360,6 +360,8 @@ struct Script<'c> {
     blocks: Vec<usize>,
     /// By block and name: all that the name can be. Nothing for `var a;`.
     locals: HashMap<(usize, &'c str), Vec<Origin<'c>>>,
+    /// `a = ..` with the block where it stands. The declaration can come later.
+    assigned: Vec<(usize, &'c str, Origin<'c>)>,
     /// The names of the functions that it declares.
     functions: HashSet<&'c str>,
     /// `export ..`
@@ -419,6 +421,29 @@ impl<'c> Script<'c> {
             ways.push(origin);
         } else {
             *ways = vec![Origin::Other; MAX_WAYS];
+        }
+    }
+
+    /// Names of a pattern, a loop or a `catch`: nothing tells their value.
+    fn declare_others(&mut self, block: usize, pattern: Node, content: &'c str) {
+        for name in pattern_names(pattern, content) {
+            self.declare(block, name, Origin::Other);
+        }
+    }
+
+    /// Adds what the names of the file are assigned.
+    fn assign(&mut self) {
+        for (block, name, origin) in std::mem::take(&mut self.assigned) {
+            let declared = match self.block_of(name, block) {
+                Some(declared) => declared,
+                // Declared in a block, which a script can see outside it.
+                None if self.functions.contains(name) => {
+                    self.hold(0, name, Origin::Function(name));
+                    0
+                }
+                None => continue,
+            };
+            self.hold(declared, name, origin);
         }
     }
 
@@ -502,19 +527,55 @@ fn read_script(root: Node, content: &str, given: &mut Given) {
             parts.map(move |part| (part, branch, block))
         };
         match node.kind() {
-            "program" | "finally_clause" => nodes.extend(inside(branch, block)),
+            "program" | "finally_clause" | "labeled_statement" => {
+                nodes.extend(inside(branch, block));
+            }
             "statement_block" | "switch_body" => {
                 read.blocks.push(block);
                 nodes.extend(inside(branch, read.blocks.len() - 1));
             }
-            "if_statement" | "else_clause" | "catch_clause" | "switch_statement"
-            | "switch_case" | "switch_default" | "do_statement" | "while_statement" => {
-                nodes.extend(inside(true, block));
-            }
-            "for_statement" | "for_in_statement" => {
+            "catch_clause" => {
+                read.blocks.push(block);
+                let block = read.blocks.len() - 1;
+                if let Some(name) = node.child_by_field_name("parameter") {
+                    read.declare_others(block, name, content);
+                }
                 nodes.extend(
                     node.child_by_field_name("body")
                         .map(|body| (body, true, block)),
+                );
+            }
+            "if_statement" | "else_clause" | "switch_statement" | "switch_case"
+            | "switch_default" | "do_statement" | "while_statement" => {
+                nodes.extend(inside(true, block));
+            }
+            // The first statement surely runs, the rest perhaps never.
+            "for_statement" => {
+                read.blocks.push(block);
+                let block = read.blocks.len() - 1;
+                let first = node
+                    .child_by_field_name("initializer")
+                    .map(|part| part.id());
+                let parts = parts(node).into_iter().rev();
+                nodes.extend(parts.map(|part| (part, branch || Some(part.id()) != first, block)));
+            }
+            "for_in_statement" => {
+                read.blocks.push(block);
+                let inner = read.blocks.len() - 1;
+                if let Some(left) = node.child_by_field_name("left") {
+                    let kind = node.child_by_field_name("kind");
+                    match kind.map(|kind| text(kind, content)) {
+                        Some("var") => read.declare_others(0, left, content),
+                        Some(_) => read.declare_others(inner, left, content),
+                        None => assigned_others(left, content, block, &mut read),
+                    }
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    assignments(right, content, block, &mut read);
+                }
+                nodes.extend(
+                    node.child_by_field_name("body")
+                        .map(|body| (body, true, inner)),
                 );
             }
             "try_statement" => {
@@ -534,20 +595,23 @@ fn read_script(root: Node, content: &str, given: &mut Given) {
             }
             "lexical_declaration" | "variable_declaration" => {
                 declarations(node, content, (branch, block), &mut read);
+                assignments(node, content, block, &mut read);
             }
             "expression_statement" => {
                 if let Some(first) = parts(node).first().copied()
                     && first.kind() == "assignment_expression"
                 {
                     common_assignment(first, content, (branch, block), &mut read);
-                    reassign(first, content, block, &mut read);
                 }
+                assignments(node, content, block, &mut read);
             }
             "import_statement" => imports(node, content, &mut read),
             "export_statement" => export(node, content, &mut read),
-            _ => {}
+            // A condition or another expression.
+            _ => assignments(node, content, block, &mut read),
         }
     }
+    read.assign();
 
     for &(name, origin) in read.exports.iter().chain(&read.common) {
         given
@@ -566,27 +630,105 @@ fn read_script(root: Node, content: &str, given: &mut Given) {
             add(given, name, "other".to_string());
         }
     }
-    let whole = read.common_whole.iter().map(|(module, _)| module);
-    for module in read.stars.iter().chain(&read.common_spread).chain(whole) {
+    for module in &read.stars {
         add(given, "*", module.to_string());
+    }
+    // In some branch the whole is a value that nothing tells: then no name of a
+    // module is sure.
+    if !read.unknown {
+        let whole = read.common_whole.iter().map(|(module, _)| module);
+        for module in read.common_spread.iter().chain(whole) {
+            add(given, "*", module.to_string());
+        }
     }
 }
 
-/// `name = value` of a name that the file declares: one more thing it can be.
-fn reassign<'c>(node: Node, content: &'c str, block: usize, read: &mut Script<'c>) {
-    let (Some(left), Some(right)) = (
-        node.child_by_field_name("left"),
-        node.child_by_field_name("right"),
-    ) else {
-        return;
-    };
-    let name = text(left, content);
-    // `f = wrap(f)` is still `f`.
-    if left.kind() != "identifier" || uses_name(right, name, content) {
-        return;
+/// All that the expressions of `node` assign to names, outside functions and
+/// classes: one more thing that each can be.
+fn assignments<'c>(node: Node, content: &'c str, block: usize, read: &mut Script<'c>) {
+    let mut nodes = vec![node];
+    while let Some(node) = nodes.pop() {
+        match node.kind() {
+            "function_expression"
+            | "function_declaration"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "arrow_function"
+            | "method_definition"
+            | "class"
+            | "class_declaration"
+            | "abstract_class_declaration" => continue,
+            // `a = b = value` gives both the value.
+            "assignment_expression" => {
+                let mut value = node;
+                let mut names = Vec::new();
+                while value.kind() == "assignment_expression"
+                    && let Some(left) = value.child_by_field_name("left")
+                    && let Some(right) = value.child_by_field_name("right")
+                {
+                    if left.kind() == "identifier" {
+                        names.push(text(left, content));
+                    } else {
+                        assigned_others(left, content, block, read);
+                        nodes.push(left);
+                    }
+                    value = unwrapped(right);
+                }
+                for name in names {
+                    reassign(name, value, content, block, read);
+                }
+                nodes.push(value);
+                continue;
+            }
+            "augmented_assignment_expression" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    assigned_others(left, content, block, read);
+                }
+            }
+            "update_expression" => {
+                if let Some(argument) = node.child_by_field_name("argument") {
+                    assigned_others(argument, content, block, read);
+                }
+            }
+            _ => {}
+        }
+        nodes.extend(parts(node));
     }
-    if let Some(declared) = read.block_of(name, block) {
-        read.hold(declared, name, origin_of(right, content, block));
+}
+
+/// The names of `target` get values that nothing tells.
+fn assigned_others<'c>(target: Node, content: &'c str, block: usize, read: &mut Script<'c>) {
+    for name in pattern_names(target, content) {
+        read.assigned.push((block, name, Origin::Other));
+    }
+}
+
+/// `name = value`, also `name = x ? value : value`.
+fn reassign<'c>(name: &'c str, value: Node, content: &'c str, block: usize, read: &mut Script<'c>) {
+    let mut values = vec![value];
+    while let Some(value) = values.pop() {
+        let value = unwrapped(value);
+        match value.kind() {
+            "ternary_expression" => {
+                values.extend(value.child_by_field_name("consequence"));
+                values.extend(value.child_by_field_name("alternative"));
+            }
+            // `f = f || value`
+            "binary_expression"
+                if value
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| matches!(operator.kind(), "||" | "??" | "&&"))
+                    && uses_name(value, name, content) =>
+            {
+                values.extend(parts(value));
+            }
+            // `f = wrap(f)` is still `f`.
+            _ if uses_name(value, name, content) => {}
+            _ => {
+                let origin = origin_of(value, content, block);
+                read.assigned.push((block, name, origin));
+            }
+        }
     }
 }
 
@@ -671,6 +813,7 @@ fn declarations<'c>(
                 let holder = value.map(|value| origin_of(value, content, block));
                 for property in parts(name) {
                     let Some((member, bound)) = taken_property(property, content) else {
+                        read.declare_others(home, property, content);
                         continue;
                     };
                     let origin = match holder {
@@ -681,12 +824,20 @@ fn declarations<'c>(
                     read.declare(home, bound, origin);
                 }
             }
-            _ => {}
+            _ => read.declare_others(home, name, content),
         }
     }
 }
 
 fn imports<'c>(node: Node, content: &'c str, read: &mut Script<'c>) {
+    // `import type { T } from ..` gives no value.
+    let mut cursor = node.walk();
+    if node
+        .children(&mut cursor)
+        .any(|child| child.kind() == "type")
+    {
+        return;
+    }
     let source = node
         .child_by_field_name("source")
         .and_then(|source| string_of(source, content));
@@ -747,11 +898,12 @@ fn export<'c>(node: Node, content: &'c str, read: &mut Script<'c>) {
                     let name = text(name, content);
                     read.declare(0, name, Origin::Function(name));
                     let exported = if default { "default" } else { name };
-                    read.exports.push((exported, Origin::Function(name)));
+                    read.exports.push((exported, Origin::Local(name, 0)));
                 }
             }
             "lexical_declaration" | "variable_declaration" => {
                 declarations(declaration, content, (false, 0), read);
+                assignments(declaration, content, 0, read);
                 for declarator in parts(declaration) {
                     if let Some(name) = declarator.child_by_field_name("name")
                         && name.kind() == "identifier"
@@ -858,7 +1010,13 @@ fn common_assignment<'c>(
             } else {
                 read.unknown |= branch;
             }
-        } else {
+        } else if branch {
+            // It is `exports` again or the other object.
+            read.maybe_replaced |= read.replaced;
+            read.unknown |= read.replaced;
+            read.replaced = false;
+        } else if read.replaced || read.maybe_replaced {
+            read.forget();
             read.replaced = false;
         }
     }
@@ -1018,6 +1176,17 @@ function unexported() {}
                 "two=def two",
                 "value=other",
             ]
+        );
+    }
+
+    #[test]
+    fn a_type_import_and_a_new_value_of_an_exported_function() {
+        assert_eq!(
+            given(
+                "m.ts",
+                "import type { T } from './t';\nexport { T };\nexport function run() {}\nrun = make();\n"
+            ),
+            ["T=other", "run=def run|other"]
         );
     }
 
@@ -1182,6 +1351,77 @@ function unexported() {}
             (
                 "switch (x) { case 1: exports.f = require('./a').f; break; default: exports.f = require('./b').f; }",
                 vec!["f=from ./a f|from ./b f"],
+            ),
+            // Every way to assign a name counts.
+            (
+                "let i = require('./a');\ni = x ? require('./b') : i;\nexports.f = i.f;",
+                vec!["f=from ./a f|from ./b f"],
+            ),
+            (
+                "let f = require('./a').f, g = f;\nf = g = require('./b').f;\nexports.f = f;\nexports.g = g;",
+                vec!["f=from ./a f|from ./b f", "g=from ./a f|from ./b f"],
+            ),
+            (
+                "let f = require('./a').f;\n({ f } = require('./b'));\nexports.f = f;",
+                vec!["f=from ./a f|other"],
+            ),
+            (
+                "let f = require('./a').f;\nf = f || require('./b').f;\nexports.f = f;",
+                vec!["f=from ./a f|from ./b f"],
+            ),
+            (
+                "let f = require('./a').f;\nf ||= make();\nexports.f = f;",
+                vec!["f=from ./a f|other"],
+            ),
+            (
+                "let f = require('./a').f;\nif ((f = make())) {}\nexports.f = f;",
+                vec!["f=from ./a f|other"],
+            ),
+            (
+                "let f = require('./a').f;\nx && (f = require('./b').f);\nexports.f = f;",
+                vec!["f=from ./a f|from ./b f"],
+            ),
+            (
+                "f = make();\nvar f = require('./a').f;\nexports.f = f;",
+                vec!["f=from ./a f|other"],
+            ),
+            (
+                "if (x) { function f() {} }\nif (y) { f = make(); }\nexports.f = f;",
+                vec!["f=def f|other"],
+            ),
+            // The names of a loop, a `catch` and a pattern are their own.
+            (
+                "const f = require('./a').f;\nfor (const f of list) { exports.f = f; }",
+                vec!["f=other"],
+            ),
+            (
+                "let f = require('./a').f;\nfor (f of list) {}\nexports.f = f;",
+                vec!["f=from ./a f|other"],
+            ),
+            (
+                "const f = require('./a').f;\nfor (let f = 0; f < 3; f++) { exports.f = f; }\nexports.g = f;",
+                vec!["f=other", "g=from ./a f"],
+            ),
+            (
+                "const f = require('./a').f;\ntry { run(); } catch (f) { exports.f = f; }",
+                vec!["f=other"],
+            ),
+            (
+                "const f = require('./a').f;\n{ const [f] = list; exports.f = f; }",
+                vec!["f=other"],
+            ),
+            (
+                "const f = require('./a').f;\n{ const { a: { f } } = list; exports.f = f; }",
+                vec!["f=other"],
+            ),
+            // `module.exports = exports` in a branch.
+            (
+                "module.exports = { a: require('./a').a };\nif (x) { module.exports = exports; }\nexports.f = require('./b').f;",
+                vec!["a=from ./a a|other", "f=from ./b f|other"],
+            ),
+            (
+                "module.exports = require('./a');\nif (x) { module.exports = make(); }",
+                vec![],
             ),
             // `module.exports` that nothing tells, in a branch.
             (

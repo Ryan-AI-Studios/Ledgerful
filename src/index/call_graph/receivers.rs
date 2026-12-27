@@ -5,7 +5,7 @@
 //! local, a class or a later assignment, is no module.
 
 use super::types::{CallEdge, VALUE_EVIDENCE};
-use crate::index::call_facts::{loaded, string_of};
+use crate::index::call_facts::{loaded, pattern_names, string_of};
 use crate::index::languages::python::{capture_names, parameter_names, target_names};
 use crate::index::languages::typescript::select_ts_language;
 use crate::index::module_exports::suppresses;
@@ -640,32 +640,6 @@ fn assignment_python(walk: &mut Walk<'_>, node: Node, scope: usize, always: bool
         };
         walk.bind(scope, name, to, node.start_byte());
     }
-}
-
-/// The names of a parameter or of the pattern of a declaration.
-fn pattern_names<'c>(pattern: Node, content: &'c str) -> Vec<&'c str> {
-    let mut names = Vec::new();
-    let mut nodes = vec![pattern];
-    while let Some(node) = nodes.pop() {
-        match node.kind() {
-            "identifier" | "shorthand_property_identifier_pattern" => {
-                names.push(text(node, content));
-            }
-            "pair_pattern" => nodes.extend(node.child_by_field_name("value")),
-            "assignment_pattern" | "object_assignment_pattern" => {
-                nodes.extend(node.child_by_field_name("left"));
-            }
-            "required_parameter" | "optional_parameter" => nodes.extend(
-                node.child_by_field_name("pattern")
-                    .or_else(|| node.child_by_field_name("name")),
-            ),
-            "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => {
-                nodes.extend(parts(node));
-            }
-            _ => {}
-        }
-    }
-    names
 }
 
 /// Without recursion. With each node, its block and its function.
