@@ -1,5 +1,94 @@
 use tree_sitter::Node;
 
+/// Whether a node of this kind is a function, with a body of its own.
+pub(super) fn is_function(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_declaration"
+            | "function_expression"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "arrow_function"
+            | "method_definition"
+    )
+}
+
+/// Whether a node only stands around an expression: `(f)`, `f as T`, `await f`.
+pub(super) fn is_wrapper(kind: &str) -> bool {
+    matches!(
+        kind,
+        "parenthesized_expression"
+            | "as_expression"
+            | "type_assertion"
+            | "non_null_expression"
+            | "satisfies_expression"
+            | "await_expression"
+            | "ts_non_null_expression"
+    )
+}
+
+/// The arrow function, function expression or generator function expression
+/// that `value` is, also inside wrappers.
+pub(crate) fn function_value(mut value: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        if matches!(
+            value.kind(),
+            "arrow_function" | "function_expression" | "generator_function"
+        ) {
+            return Some(value);
+        }
+        if !is_wrapper(value.kind()) {
+            return None;
+        }
+        let mut cursor = value.walk();
+        let inner = value.named_children(&mut cursor).find(|child| {
+            !child.is_extra() && !matches!(child.kind(), "type_annotation" | "type_arguments")
+        });
+        value = inner?;
+    }
+}
+
+/// The name that `exports.name` or `module.exports.name` gives, as the target of
+/// an assignment (0802).
+pub(crate) fn exported_name<'c>(target: Node, content: &'c str) -> Option<&'c str> {
+    if target.kind() != "member_expression" {
+        return None;
+    }
+    let object = target.child_by_field_name("object")?;
+    let object = object.utf8_text(content.as_bytes()).ok()?;
+    let property = target.child_by_field_name("property")?;
+    if !matches!(object, "exports" | "module.exports") || property.kind() != "property_identifier" {
+        return None;
+    }
+    property.utf8_text(content.as_bytes()).ok()
+}
+
+/// The function expression or generator function expression that `host` gives a
+/// name, and that name (0802): a variable, a class field, `export default` or
+/// `exports.name`. An arrow function is not told here.
+pub(crate) fn hosted_function<'t, 'c>(
+    host: Node<'t>,
+    content: &'c str,
+) -> Option<(Node<'t>, &'c str)> {
+    let named = |kind: &str| -> Option<&'c str> {
+        let name = host.child_by_field_name("name")?;
+        let text = name.utf8_text(content.as_bytes()).ok();
+        text.filter(|_| name.kind() == kind)
+    };
+    let (name, field) = match host.kind() {
+        "variable_declarator" => (named("identifier")?, "value"),
+        "public_field_definition" => (named("property_identifier")?, "value"),
+        "export_statement" => ("default", "value"),
+        "assignment_expression" => {
+            let target = host.child_by_field_name("left")?;
+            (exported_name(target, content)?, "right")
+        }
+        _ => return None,
+    };
+    let function = function_value(host.child_by_field_name(field)?)?;
+    (function.kind() != "arrow_function").then_some((function, name))
+}
+
 /// Extract the method name from a member_expression (e.g. obj.method -> "method").
 /// Used by routes/observability which need the bare method name.
 pub fn extract_ts_member_name(node: Node, content: &str) -> String {

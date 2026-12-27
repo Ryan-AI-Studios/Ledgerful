@@ -242,6 +242,28 @@ or a `mod`, such as `cfg_if!`. All of this applies only in a file where a `use` 
 modules, or where two globs stand in one place; other files are read as before. Modules
 that are no tests share one row for a name, so such a path leads to that row.
 
+### Which script values are functions (0802)
+
+In TypeScript and JavaScript these are functions of the index: `function name() {}`,
+`function* name() {}`, methods, and an arrow function, function expression or generator
+function expression that is the value of a variable, of a class field or of
+`export default`. The name is that of the variable or field, never the own name of the
+expression, which is seen only inside it. A call of that own name inside it is one of a
+value and is not linked. A callback, a destructuring and a value in an object give no
+function.
+
+`exports.name = ..` and `module.exports.name = ..` with such a value, outside any
+function, give the public function `name` of the file. When the file declares a
+function `name` outside any function, that one keeps its row and the assignment gives
+none. Another file reaches it as any function, with `require` or `import`. In its own
+file a plain `name()` is not this function, as JavaScript has no such name there, so an
+import or `require` of `name` counts, as in `exports.load = () => load()` around an
+imported `load`. `var name = exports.name = ..` does give the name.
+
+Not read: `Foo.prototype.bar = ..`, `this.bar = ..`, `obj.bar = ..`, `exports['name'] = ..`,
+`module.exports = function () {}` and object literals. `exports.name()` and `a.name()`
+of `const a = require(..)` are not linked, as for any plain function.
+
 In `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` files `<Row />` is a call of `Row` and `<ui.Box>` one of
 `ui.Box`; a name with a small first letter is an HTML element. A
 tag is linked only to a function that the same file declares or imports: from a
@@ -375,7 +397,9 @@ Rust: a parameter of the function or of a closure around the call, or a `let`,
 `if let`, `while let`, `match` or `for` pattern in scope; a nested `fn` sees
 none of its outer function's. TypeScript: a parameter, or a `const`, `let` or
 `var` inside an enclosing function, but not a nested `function name() {}` or
-`const name = () => ..`, which are functions of the file. Python: a parameter or an
+`const name = () => ..` (or a generator or function expression, see
+[Which script values are functions](#which-script-values-are-functions-0802)),
+which are functions of the file. Python: a parameter or an
 assignment in an enclosing function, except a `global` name or a nested `def`.
 
 More bindings count from 0801 on. TypeScript and JavaScript: `for (var name of ..)` and

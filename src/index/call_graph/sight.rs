@@ -6,7 +6,7 @@
 //! What is not certain stays in sight, as the lookup by name had it.
 
 use super::builder::CallerLookupRow;
-use crate::index::languages;
+use crate::index::languages::{self, typescript};
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +38,9 @@ struct Places<'c> {
     names: HashMap<Span, &'c str>,
     /// The assignments to a name, see [`Places::seen_in`].
     given: HashMap<&'c str, Vec<Given<'c>>>,
+    /// The functions of `exports.name = ..`, which gives the file no `name`
+    /// (0802).
+    exported: HashSet<Span>,
 }
 
 /// `name = value` in `scope`, a function or `None` for the file.
@@ -164,7 +167,8 @@ impl<'c, 'r, 'w> Sight<'c, 'r, 'w> {
         };
         let import = places.import_around(name, at);
         // A row is one of the functions: outside all others, it is in sight.
-        if import.is_none() && rows.iter().any(|row| places.holder(*row).is_none()) {
+        let top = |row: &Span| places.holder(*row).is_none() && !places.exported.contains(row);
+        if import.is_none() && rows.iter().any(top) {
             return false;
         }
         let holders = self
@@ -189,7 +193,13 @@ fn holders_of<'w>(written: &'w [CallerLookupRow], places: &Places<'_>) -> Holder
     let mut holders = Holders::new();
     for row in written.iter().filter(|row| is_plain_function(row)) {
         let name = row.symbol_name.as_str();
-        let holder = places.seen_in(name, places.holder(span_of(row)));
+        let span = span_of(row);
+        // A holder of no bytes: the name is seen nowhere.
+        let holder = if places.exported.contains(&span) {
+            Some((0, 0))
+        } else {
+            places.seen_in(name, places.holder(span))
+        };
         holders.entry(name).or_default().push(holder);
     }
     holders
@@ -278,6 +288,7 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
     let mut shared: HashSet<(Span, &'c str)> = HashSet::new();
     let mut names: HashMap<Span, &'c str> = HashMap::new();
     let mut given: HashMap<&'c str, Vec<Given<'c>>> = HashMap::new();
+    let mut taken: Vec<(&'c str, Span)> = Vec::new();
     let mut cursor = tree.walk();
     // Without recursion: a tree can nest deeper than the stack. With each node,
     // the function around it.
@@ -289,6 +300,12 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
                 .child_by_field_name("function")
                 .filter(|function| function.kind() == "identifier")
                 .map(|function| text(function, content));
+            if holder.is_none()
+                && let Some(name) = typescript::exported_name(target, content)
+                && let Some(function) = typescript::function_value(value)
+            {
+                taken.push((name, (function.start_byte(), function.end_byte())));
+            }
             for name in target_names(target, content) {
                 given.entry(name).or_default().push(Given {
                     scope: holder,
@@ -342,6 +359,17 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
         nodes.extend(node.children(&mut cursor).map(|child| (child, inside)));
     }
 
+    // `var name = exports.name = ..` gives the file the name all the same.
+    let exported = taken
+        .into_iter()
+        .filter(|(name, function)| {
+            !given.get(name).is_some_and(|all| {
+                all.iter()
+                    .any(|g| g.value.0 <= function.0 && function.1 <= g.value.1)
+            })
+        })
+        .map(|(_, function)| function)
+        .collect();
     // `global name` before an import makes it the module's.
     for (name, holders) in &mut imports {
         holders.retain(|function| !shared.contains(&(*function, *name)));
@@ -364,5 +392,6 @@ fn places<'c>(path: &Path, content: &'c str) -> Option<Places<'c>> {
         shared,
         names,
         given,
+        exported,
     })
 }

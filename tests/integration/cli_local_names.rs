@@ -746,6 +746,8 @@ function later() {
         ),
     ];
     let expected = [
+        // The default export is a function, so `inner` has a caller (0802).
+        "anonymous.ts:default -> anonymous.ts:2",
         "block_class.ts:called -> block_class.ts:1",
         "block_class.ts:named -> block_class.ts:1",
         "d1.test.ts uses o.ts:2",
