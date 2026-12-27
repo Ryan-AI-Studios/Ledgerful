@@ -1,6 +1,7 @@
 use super::ProjectIndexer;
 use crate::index::analysis::analyze_file;
 use crate::index::bindings::FileBinding;
+use crate::index::call_facts::add_call_facts;
 use crate::index::call_graph::CallEdge;
 use crate::index::languages::Language;
 use crate::index::references::extract_file_bindings;
@@ -63,7 +64,12 @@ pub fn index_file(
     if let Ok(content) = crate::util::fs::read_to_string_with_encoding(path.as_std_path()) {
         pf.content_hash = Some(blake3::hash(content.as_bytes()).to_hex().to_string());
         match extract_file_bindings(path.as_std_path(), &content) {
-            Ok(Some(b)) => bindings = b,
+            Ok(Some(mut b)) => {
+                if let Err(e) = add_call_facts(path.as_std_path(), &content, &mut b) {
+                    warn!("Call facts extraction failed for {}: {}", path, e);
+                }
+                bindings = b;
+            }
             Ok(None) => {}
             Err(e) => {
                 warn!("Binding extraction failed for {}: {}", path, e);

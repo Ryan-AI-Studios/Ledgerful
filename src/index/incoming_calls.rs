@@ -3,6 +3,7 @@
 //! Their callers are not read again, so the batch lets go of the callee before
 //! it deletes the rows of its files, and links the call again afterwards.
 
+use crate::index::call_facts::{BROUGHT_IN, FILE_READ, SCRIPT_MODULE};
 use crate::index::call_graph::{INSERT_FILE_USE, VALUE_EVIDENCE};
 use crate::index::resolve::{META_CALL_PARAMS, META_CALL_SCOPE};
 use crate::index::rows::find_file_id_by_exact_path;
@@ -15,6 +16,15 @@ use std::collections::{BTreeSet, HashSet};
 /// The symbol that a file of the batch has in place of an old target.
 const FIND_TARGET: &str = "SELECT id, metadata FROM project_symbols \
      WHERE file_id = ?1 AND qualified_name = ?2 AND symbol_kind = ?3 AND symbol_name = ?4";
+
+/// Whether the callee file `?2` is a script module now and the caller file `?1`
+/// is none and is not given the name `?3`: only scripts that share their
+/// functions through a page reach one another like this (0799).
+const NO_LONGER_SHARED: &str = "SELECT \
+     EXISTS(SELECT 1 FROM file_bindings WHERE file_id = ?2 AND bound_name = ?4) \
+     AND EXISTS(SELECT 1 FROM file_bindings WHERE file_id = ?1 AND bound_name = ?5) \
+     AND NOT EXISTS(SELECT 1 FROM file_bindings \
+                    WHERE file_id = ?1 AND bound_name IN (?3, ?4, ?6 || ?3))";
 
 /// What a call is matched against besides the name (0762).
 #[derive(PartialEq, Eq)]
@@ -55,6 +65,9 @@ fn call_facts(metadata: Option<&str>) -> CallFacts {
 
 pub(crate) struct IncomingCall {
     edge_id: i64,
+    caller_file_id: i64,
+    /// `name()` or `new name()`, which [`NO_LONGER_SHARED`] applies to.
+    plain: bool,
     callee_file_id: i64,
     qualified_name: String,
     symbol_name: String,
@@ -109,6 +122,10 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
             let evidence: Option<String> = row.get(9).into_diagnostic()?;
             calls.push(IncomingCall {
                 edge_id: row.get(0).into_diagnostic()?,
+                caller_file_id,
+                plain: evidence.as_deref().is_some_and(|text| {
+                    text.starts_with("call_expr:") || text.starts_with("new_expr:")
+                }),
                 callee_file_id: file_id,
                 source: symbol_urn(NodeKind::Symbol, &caller_path, &caller_name),
                 target: symbol_urn(NodeKind::Symbol, &callee_path, &qualified_name),
@@ -268,9 +285,25 @@ pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(S
         .prepare("DELETE FROM structural_edges WHERE id = ?1")
         .into_diagnostic()?;
 
+    let mut no_longer_shared = conn.prepare(NO_LONGER_SHARED).into_diagnostic()?;
+
     let mut linked = HashSet::new();
     let mut unlinked = Vec::new();
     for call in calls {
+        let lost = call.plain
+            && no_longer_shared
+                .query_row(
+                    rusqlite::params![
+                        call.caller_file_id,
+                        call.callee_file_id,
+                        call.symbol_name,
+                        SCRIPT_MODULE,
+                        FILE_READ,
+                        BROUGHT_IN
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )
+                .into_diagnostic()?;
         let found: Option<(i64, Option<String>)> = find
             .query_row(
                 rusqlite::params![
@@ -284,6 +317,9 @@ pub(crate) fn relink(conn: &Connection, calls: &[IncomingCall]) -> Result<Vec<(S
             .optional()
             .into_diagnostic()?;
         match found.filter(|(_, metadata)| {
+            if lost {
+                return false;
+            }
             let new = call_facts(metadata.as_deref());
             if call.value {
                 call.facts.still_in_sight(&new)

@@ -46,6 +46,11 @@ Used by both `call_graph/` (full index) and `incremental.rs`.
   `mod` of the calling file names it or the file has a glob import. Without one,
   the name is mostly a closure or a parameter. A function that `include!` or a
   macro brings into the file is missed; `dead-code` counts it as unknown.
+  A glob that leads only to another crate, such as `use std::fmt::*`, brings in
+  no function of the project (0799). Any other glob still counts.
+- For a plain call or `new name()` of Python, TypeScript or JavaScript: a method,
+  and a function of another file when the calling file is not given the name; see
+  [A name the file is given](#a-name-the-file-is-given-0799).
 - A symbol of a Cargo test, bench or example folder, for a Rust method call on
   an unknown receiver and for a plain Rust call that no `use` or `mod` of the
   file names, unless the caller is in such a folder too. The folder is
@@ -365,6 +370,35 @@ first build of the call graph after a source file changes.
 
 Bindings are stored for a whole file. A `use` inside one function therefore
 also decides a call of that name elsewhere in the file.
+
+## A name the file is given (0799)
+
+In Python, TypeScript and JavaScript a plain call reaches another file only when
+the calling file imports the name or gets it another way. So `enumerate(rows)` is
+no longer linked to the one `enumerate` that some other file of the project
+defines. A call without a target is `UNRESOLVED`.
+
+A file is given a name by:
+
+- an import of any form that the index reads, also inside a function, a `try` or
+  `if TYPE_CHECKING`, and `import x = require(..)`;
+- an assignment or a destructuring, such as `const { a } = require('./m')`,
+  `const { a } = types`, `var a = require('./a')` or `deque = collections.deque`,
+  and `export { a } from './m'` or a TypeScript `declare`. In Python only an
+  assignment outside any function, or one of a `global` name. A literal, a
+  function written there, or another name (`F = fractions.Fraction`) gives
+  nothing;
+- a Python star import or a write into `globals()`, for any name that is not
+  built into Python 3.13. A built-in needs its own import;
+- for scripts of one page: the calling file and the file of the function have no
+  `import`, `export` or `require`.
+
+Its own `def`, `function` or `class` of the name is not another file's function.
+A name that a test setup, a bundler or a build tool adds to every file, without
+an import, is not seen, so such a call has no target.
+
+`watch` removes a link between scripts of one page when the file of the function
+becomes a module. It does not add links to unchanged files.
 
 ## Honesty ceiling (quantitative)
 

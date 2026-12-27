@@ -8,9 +8,11 @@
 //! semantics. See `docs/Call-Resolution.md`.
 
 use crate::index::bindings::BindingInfo;
+use crate::index::call_facts::{BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::languages::typescript::has_minified_name;
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
+use crate::index::python_builtins::is_python_builtin;
 use crate::index::std_methods::is_std_method;
 use crate::index::test_mapping::is_test_path;
 use std::collections::{HashMap, HashSet};
@@ -318,26 +320,83 @@ impl ResolveInput<'_> {
 
     /// A plain Rust call `name(..)` never calls a method. It reaches another
     /// file only when a `use` or `mod` of the calling file names it, or when the
-    /// file has a glob import (key `*`), and then no test program. Without one,
-    /// `name` is a closure, a parameter or a macro's function.
+    /// file has a glob import (key `*`) of this repository, and then no test
+    /// program. Without one, `name` is a closure, a parameter or a macro's
+    /// function.
     ///
-    /// A script can reach other files in ways that are not followed, so there only
-    /// the tests are left out (0788).
+    /// A script leaves out the tests (0788), and with Python takes only what
+    /// [`Self::retain_brought_in`] leaves.
     fn retain_plain_targets(&self, name: &str, matches: &mut Vec<&ResolveCandidate>) {
         let bound = self.caller_bindings.contains_key(name);
         match self.family(self.caller_file_id) {
             Some(Family::Rust) => {}
             Some(Family::Script) => {
                 matches.retain(|c| bound || c.file_id == self.caller_file_id || self.reaches(c));
+                self.retain_brought_in(name, Family::Script, matches);
+                return;
+            }
+            Some(Family::Python) => {
+                self.retain_brought_in(name, Family::Python, matches);
                 return;
             }
             _ => return,
         }
-        let glob = self.caller_bindings.contains_key("*");
+        let glob = self
+            .caller_bindings
+            .get("*")
+            .is_some_and(|globs| self.can_bring_in(&globs.source_path));
         matches.retain(|c| {
             !c.qualified_name.contains('.')
                 && (bound || c.file_id == self.caller_file_id || (glob && self.reaches(c)))
         });
+    }
+
+    /// A plain call of Python or a script never calls a method, and reaches
+    /// another file only when something gives the calling file the name (0799):
+    /// an import or another form of one, a Python star import for a name that
+    /// is not built in, or scripts that share their functions through a page.
+    fn retain_brought_in(&self, name: &str, family: Family, matches: &mut Vec<&ResolveCandidate>) {
+        // A file that was not read for this, such as one of an older index. And
+        // `a().name()` of Python is kept as `name`, which is no plain call.
+        if !self.caller_bindings.contains_key(FILE_READ)
+            || (family == Family::Python && self.reach.is_some_and(|reach| reach.method))
+        {
+            return;
+        }
+        let has = |key: &str| self.caller_bindings.contains_key(key);
+        let brought = has(name) || has(&format!("{BROUGHT_IN}{name}"));
+        let open =
+            family == Family::Python && (has("*") || has(OPEN_NAMES)) && !is_python_builtin(name);
+        let shares = family == Family::Script && !has(SCRIPT_MODULE);
+        matches.retain(|c| {
+            !c.qualified_name.contains('.')
+                && (c.file_id == self.caller_file_id
+                    || brought
+                    || open
+                    || (shares && !self.is_module(c.file_id)))
+        });
+    }
+
+    fn is_module(&self, file_id: i64) -> bool {
+        self.imports
+            .and_then(|imports| imports.bindings.get(&file_id))
+            .is_some_and(|bindings| bindings.contains_key(SCRIPT_MODULE))
+    }
+
+    /// Whether one of the glob imports, a path to a line, can bring in a
+    /// function of this repository: `use std::fmt::*` cannot.
+    fn can_bring_in(&self, globs: &str) -> bool {
+        let Some(imports) = self.imports else {
+            return true;
+        };
+        globs.lines().any(|path| {
+            !matches!(
+                imports
+                    .index
+                    .rust_path(self.caller_file_id, path, imports.bindings),
+                PathTarget::External
+            )
+        })
     }
 
     /// Whether the callee can be a foreign function: a callable of its name is

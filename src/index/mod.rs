@@ -3,6 +3,7 @@ pub mod analysis;
 pub mod ast_worker;
 /// File-scope import/mod bindings for call resolution (0092).
 pub mod bindings;
+pub(crate) mod call_facts;
 pub mod call_graph;
 pub mod centrality;
 pub mod ci_gates;
@@ -32,6 +33,7 @@ pub mod normalize;
 pub mod observability;
 pub mod orchestrator;
 mod parallel_steps;
+pub(crate) mod python_builtins;
 pub(crate) mod query_cache;
 #[cfg(test)]
 mod recovery_boundary;

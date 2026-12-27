@@ -210,7 +210,14 @@ fn parse_source_file(repo_path: &Utf8Path, path: &Utf8Path) -> Result<ParsedFile
     if let Some(content) = outcome.content.as_ref() {
         pf.content_hash = Some(blake3::hash(content.as_bytes()).to_hex().to_string());
         match crate::index::references::extract_file_bindings(path.as_std_path(), content) {
-            Ok(Some(b)) => bindings = b,
+            Ok(Some(mut b)) => {
+                if let Err(e) =
+                    crate::index::call_facts::add_call_facts(path.as_std_path(), content, &mut b)
+                {
+                    warn!("Call facts extraction failed for {}: {}", path, e);
+                }
+                bindings = b;
+            }
             Ok(None) => {}
             Err(e) => {
                 warn!("Binding extraction failed for {}: {}", path, e);
@@ -299,7 +306,7 @@ pub(crate) fn incremental_index_with(
     let reread_rust = lacks_facts(&indexer.storage, RUST_FACTS_KEY, RUST_FACTS)?;
     // 0785, 0786: the same for scripts that can hold JSX, which were read
     // without it. 0796: and for every file that can hold functions of one name
-    // inside others, which shared a row.
+    // inside others, which shared a row. 0799: and which names they are given.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1146,9 +1153,10 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 }
 
 /// Marks an index whose JavaScript, TypeScript and Python files were read with
-/// JSX (0785) and with a row for each function of one name (0796).
+/// JSX (0785), with a row for each function of one name (0796) and with what
+/// they say about their plain calls (0799).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "2";
+const SCRIPT_FACTS: &str = "3";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {
