@@ -1,7 +1,8 @@
+use crate::index::call_facts::loaded;
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::Parser;
 
@@ -23,6 +24,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let mut edges = Vec::new();
     let mut scopes = Scopes::new(content);
     let root = tree.root_node();
+    scopes.modules = modules_anywhere(root, content);
     let above = &mut Vec::new();
     collect_ts_call_edges(root, above, content, &mut scopes, &mut edges, path);
     // After all calls: a call is enough where a function also names its target.
@@ -306,11 +308,20 @@ fn collect_ts_value_edges<'t>(
     edges: &mut Vec<CallEdge>,
     path: &Path,
 ) {
-    if matches!(node.kind(), "identifier" | "shorthand_property_identifier")
-        && is_value_position(node, above)
-        && let Ok(name) = node.utf8_text(content.as_bytes())
-        && !bound_by_value(node, above, name, scopes)
-    {
+    // `ns.run` of an imported `ns` (0803); whether `ns` is the module where it
+    // stands is for the resolver.
+    let name = match node.kind() {
+        "identifier" | "shorthand_property_identifier" if is_value_position(node, above) => node
+            .utf8_text(content.as_bytes())
+            .ok()
+            .filter(|name| !bound_by_value(node, above, name, scopes)),
+        "member_expression" if is_value_position(node, above) => node
+            .utf8_text(content.as_bytes())
+            .ok()
+            .filter(|path| is_path_of(path, &scopes.modules)),
+        _ => None,
+    };
+    if let Some(name) = name {
         edges.push(CallEdge {
             caller_name: find_ts_enclosing_function(node, above, content),
             caller_file: path.to_path_buf(),
@@ -332,6 +343,39 @@ fn collect_ts_value_edges<'t>(
         collect_ts_value_edges(child, above, content, scopes, edges, path);
     }
     above.pop();
+}
+
+/// The names that hold a module somewhere in the file: `import * as ns`,
+/// `import ns = require(..)` and `const ns = require(..)`.
+fn modules_anywhere<'c>(root: tree_sitter::Node, content: &'c str) -> HashSet<&'c str> {
+    let mut names = HashSet::new();
+    let mut nodes = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = nodes.pop() {
+        let name = match node.kind() {
+            "namespace_import" | "import_require_clause" => node
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "identifier"),
+            "variable_declarator" => node
+                .child_by_field_name("value")
+                .and_then(|value| loaded(value, content))
+                .and_then(|_| node.child_by_field_name("name")),
+            _ => None,
+        };
+        names.extend(name.and_then(|name| name.utf8_text(content.as_bytes()).ok()));
+        nodes.extend(node.named_children(&mut cursor));
+    }
+    names
+}
+
+/// Whether `path` is one of `modules` and a name after a dot.
+fn is_path_of(path: &str, modules: &HashSet<&str>) -> bool {
+    path.split_once('.').is_some_and(|(first, rest)| {
+        modules.contains(first)
+            && rest
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    })
 }
 
 /// Whether the expression `node` is handed on: an argument, a property, an
@@ -396,6 +440,8 @@ struct Scopes<'c> {
     content: &'c str,
     /// By the id of the scope node.
     read: HashMap<usize, HashMap<&'c str, Bound>>,
+    /// See [`modules_anywhere`].
+    modules: HashSet<&'c str>,
 }
 
 impl<'c> Scopes<'c> {
@@ -403,6 +449,7 @@ impl<'c> Scopes<'c> {
         Self {
             content,
             read: HashMap::new(),
+            modules: HashSet::new(),
         }
     }
 

@@ -8,8 +8,8 @@ use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     Around, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
     RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row, resolve_loaded, resolve_script_method, resolve_tag, resolve_value,
-    rust_method_call, unlinked_call,
+    resolve_candidate_from_row, resolve_loaded, resolve_module_call, resolve_script_method,
+    resolve_tag, resolve_value, rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use super::file_uses::{FileUse, FileUseCollector};
 use super::persist::{EdgeRow, clear_native_structural_edges, insert_edges, insert_file_uses};
+use super::receivers::Receivers;
 use super::sight::Sight;
 use super::state;
 use super::types::{CallEdge, CallGraphStats, CallKind, ResolutionStatus, VALUE_EVIDENCE};
@@ -124,6 +125,7 @@ impl CallContext {
         let nesting = OnceCell::new();
         let callers = CallerIndex::new(&lookup_rows);
         let sight = Sight::new(path, content, &lookup_rows);
+        let receivers = Receivers::new(file_path, content);
 
         // Collect edges with their public-ness for sorting/capping
         let mut file_edges: Vec<EdgeRow> = Vec::new();
@@ -148,7 +150,9 @@ impl CallContext {
             let around = around_call(&callers, call_edge.at, inline, &nesting, || {
                 written.get_or_init(|| written_symbols(path, content))
             });
+            let receiver = receivers.of(call_edge);
             let mut reach = Reach::of(&self.rust_facts, call_edge, &around);
+            reach.receiver = &receiver;
             if sight.hides(&call_edge.callee_name, call_edge.at, || {
                 written.get_or_init(|| written_symbols(path, content))
             }) {
@@ -454,7 +458,9 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
         // `<UI.Box />`: nothing says which `UI` it is.
         _ if call.evidence.starts_with("jsx:") => unlinked_call(&call.callee_name),
         CallKind::MethodCall if call.evidence.starts_with("method_call:") => {
-            resolve_loaded(&input, &call.evidence)
+            // A module of the project says where the call goes (0803).
+            resolve_module_call(&input)
+                .or_else(|| resolve_loaded(&input, &call.evidence))
                 .or_else(|| resolve_script_method(&input))
                 .unwrap_or_else(|| resolve_callee(input))
         }
