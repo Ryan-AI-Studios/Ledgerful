@@ -1106,7 +1106,10 @@ fn by_globs<'a>(input: &ResolveInput<'a>) -> Vec<&'a ResolveCandidate> {
         let mut found: Vec<&ResolveCandidate> = globs
             .into_iter()
             .filter_map(|glob| glob.strip_suffix("::*"))
-            .flat_map(|module| used_functions(input, &format!("{module}::{name}")))
+            .map(|module| used_functions(input, &format!("{module}::{name}")))
+            // Several are twins that the other file keeps to itself.
+            .filter(|given| given.len() == 1)
+            .flatten()
             .collect();
         if !found.is_empty() {
             found.sort_by_key(|c| c.symbol_id);
@@ -1549,14 +1552,13 @@ fn taken<'a>(
     for path in globs.iter().filter_map(|glob| glob.strip_suffix("::*")) {
         let path = format!("{path}::{name}");
         let used = imports.index.read_use(file_id, &path, imports.bindings);
-        if let UsePath::Local { name, mut modules } = used {
-            // Not a glob that leads out of the file.
-            modules.retain(|(_, module)| {
-                module
-                    .strip_prefix(own)
-                    .is_some_and(|rest| rest.starts_with("::"))
-            });
-            declared(input, imports, &name, &modules, depth + 1, seen, found);
+        if let UsePath::Local { name, modules } = used {
+            // Several are twins that the other file keeps to itself.
+            let mut given = Found::default();
+            declared(input, imports, &name, &modules, depth + 1, seen, &mut given);
+            if let [one] = given.functions.as_slice() {
+                found.functions.push(one);
+            }
         }
     }
 }

@@ -315,7 +315,7 @@ fn a_re_export_says_which_function_is_meant__slow() {
         "src/lib.rs",
         "pub mod named;\npub mod globbed;\npub mod hidden;\npub mod user;\npub mod all;\n\
          pub mod api;\npub mod net;\npub mod client;\npub mod far;\n\
-         pub mod one_open;\n",
+         pub mod one_open;\npub mod wide;\n",
     );
     write(
         "src/named.rs",
@@ -332,7 +332,7 @@ fn a_re_export_says_which_function_is_meant__slow() {
     );
     write(
         "src/hidden.rs",
-        "mod one { pub fn lost() {} }\nmod two { pub fn lost() {} }\n\
+        "mod one { pub fn lost() {} pub fn open() {} }\nmod two { pub fn lost() {} pub fn open() {} }\n\
          mod helped { pub fn help() {} }\npub use helped::*;\n\
          #[cfg(test)]\nmod tests { fn help() {} }\n",
     );
@@ -363,9 +363,15 @@ fn a_re_export_says_which_function_is_meant__slow() {
     );
     write("src/one_open.rs", "pub fn open() {}\n");
     write(
+        "src/wide.rs",
+        "mod one { pub fn open() {} }\nmod two { pub fn open() {} }\n\
+         pub use crate::one_open::*;\npub use crate::hidden::*;\n",
+    );
+    write(
         "src/client.rs",
         "use crate::net::aio::*;\npub fn by_glob() { connect() }\n\
          pub fn by_far() { crate::far::open() }\n\
+         pub fn by_wide() { crate::wide::open() }\n\
          mod inner {\n    use crate::net::sync::*;\n    pub fn inner_glob() { connect() }\n}\n\
          pub fn by_api() { crate::api::send() }\n\
          pub fn by_front() { crate::api::front::send() }\n",
@@ -384,6 +390,7 @@ fn a_re_export_says_which_function_is_meant__slow() {
         "client:by_far -> one_open:open:1",
         "client:by_front -> api:safe::send:2",
         "client:by_glob -> net:aio::connect:2",
+        "client:by_wide -> one_open:open:1",
         "client:inner_glob -> net:connect:1",
         "globbed:inner -> globbed:load:1",
         "globbed:plain_glob -> globbed:safe::load:2",
