@@ -125,7 +125,14 @@ pub struct LedgerSignInput {
 }
 
 impl LedgerSignInput {
+    /// The signed fields of a stored entry. A `PEER` row came by team sync and
+    /// was `LOCAL` where it was signed, so its payload says `LOCAL`.
     pub fn from_entry(entry: &LedgerEntry) -> Self {
+        let signed_origin = if entry.origin == "PEER" {
+            "LOCAL"
+        } else {
+            entry.origin.as_str()
+        };
         Self {
             sig_version: entry.sig_version,
             tx_id: entry.tx_id.clone(),
@@ -140,7 +147,7 @@ impl LedgerSignInput {
             risk: entry.risk.clone().unwrap_or_default(),
             is_breaking: entry.is_breaking,
             related_tickets: entry.related_tickets.clone().unwrap_or_default(),
-            origin: entry.origin.clone(),
+            origin: signed_origin.to_string(),
             entity_normalized: entry.entity_normalized.clone(),
         }
     }
@@ -1945,6 +1952,19 @@ mod tests {
             !verify_entry_signature(&mutated, &sig, &pub_key),
             "good sig over wrong provenance must be rejected"
         );
+    }
+
+    #[test]
+    fn from_entry_signs_a_peer_row_as_local() {
+        let mut entry = entry_from_v2_pairs(&sample_v2_input(), None, None);
+        for (stored, signed) in [
+            ("LOCAL", "LOCAL"),
+            ("PEER", "LOCAL"),
+            ("SIBLING", "SIBLING"),
+        ] {
+            entry.origin = stored.to_string();
+            assert_eq!(LedgerSignInput::from_entry(&entry).origin, signed);
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use ed25519_dalek::SigningKey;
-use ledgerful::sync::bundle::{Bundle, Entry, Manifest};
+use ledgerful::sync::bundle::{Bundle, Entry, Manifest, Provenance};
 use ledgerful::sync::hlc::HLC;
 use std::collections::HashMap;
 
@@ -47,6 +47,7 @@ fn test_bundle_serialize_round_trip() {
         entry_count: entries.len(),
         entries,
         tombstones: vec![],
+        provenance: Default::default(),
     };
 
     // Build bundle
@@ -81,6 +82,7 @@ fn test_bundle_filename_format() {
         entry_count: 0,
         entries: vec![],
         tombstones: vec![],
+        provenance: Default::default(),
     };
 
     // Honest extension: `.lfbundle` (not OpenPGP). Dual-read of legacy `*.gpg` is transport-only.
@@ -113,6 +115,7 @@ fn test_bundle_rejects_wrong_signing_key() {
         entry_count: 0,
         entries: vec![],
         tombstones: vec![],
+        provenance: Default::default(),
     };
 
     // Signed with A
@@ -151,6 +154,7 @@ fn test_bundle_rejects_tampered_manifest() {
         entry_count: 0,
         entries: vec![],
         tombstones: vec![],
+        provenance: Default::default(),
     };
 
     let (zip_bytes, _) = Bundle::build(&mut manifest, &signing_key).unwrap();
@@ -278,6 +282,7 @@ fn test_bundle_invalid_signature_is_rejected_before_full_deserialization() {
         entry_count: expensive_entries.len(),
         entries: expensive_entries,
         tombstones: vec![],
+        provenance: Default::default(),
     };
 
     let (zip_bytes, _signature) = Bundle::build(&mut manifest, &signing_key_a).unwrap();
@@ -294,4 +299,73 @@ fn test_bundle_invalid_signature_is_rejected_before_full_deserialization() {
         "expected signature failure before full manifest deserialization, got: {}",
         err
     );
+}
+
+/// An older receiver ignores `provenance` and hashes the entries it knows.
+#[test]
+fn test_bundle_provenance_stays_outside_the_entries_hash() {
+    let signing_key = SigningKey::generate(&mut rand::rng());
+    let device_id = "test-device".to_string();
+    let hlc = HLC {
+        physical_ms: 1700000000000,
+        logical: 0,
+        node_id: device_id.clone(),
+    };
+    let mut manifest = Manifest {
+        version: 1,
+        device_id: device_id.clone(),
+        bundle_hlc: hlc.clone(),
+        manifest_sha256: String::new(),
+        entry_count: 1,
+        entries: vec![Entry {
+            tx_id: "uuid-1".to_string(),
+            category: "FEATURE".to_string(),
+            entry_type: "IMPLEMENTATION".to_string(),
+            entity: "src/lib.rs".to_string(),
+            entity_normalized: "src/lib.rs".to_string(),
+            change_type: "MODIFY".to_string(),
+            summary: "feat 1".to_string(),
+            reason: "req 1".to_string(),
+            is_breaking: false,
+            committed_at: chrono::Utc::now(),
+            origin: "LOCAL".to_string(),
+            trace_id: None,
+            signature: Some("sig1".to_string()),
+            public_key: Some("pub1".to_string()),
+            risk: None,
+            verification_status: None,
+            verification_basis: None,
+            outcome_notes: None,
+            related_tickets: None,
+            entry_hlc: hlc,
+        }],
+        tombstones: vec![],
+        provenance: Default::default(),
+    };
+    Bundle::build(&mut manifest, &signing_key).unwrap();
+    let without = manifest.manifest_sha256.clone();
+
+    manifest.provenance.insert(
+        "uuid-1".to_string(),
+        Provenance {
+            author: "Ada".to_string(),
+            sig_version: 2,
+        },
+    );
+    let (zip_bytes, _) = Bundle::build(&mut manifest, &signing_key).unwrap();
+    assert_eq!(manifest.manifest_sha256, without);
+
+    let mut verify_keys = HashMap::new();
+    verify_keys.insert(device_id, signing_key.verifying_key().to_bytes());
+    let parsed = Bundle::parse(&zip_bytes, &verify_keys).unwrap();
+    assert_eq!(parsed.manifest.provenance, manifest.provenance);
+
+    let mut value = serde_json::to_value(&parsed.manifest).unwrap();
+    let entry = value["entries"][0].as_object().unwrap();
+    assert!(!entry.contains_key("author") && !entry.contains_key("sig_version"));
+
+    // A manifest of an older sender has no such field.
+    value.as_object_mut().unwrap().remove("provenance");
+    let old: Manifest = serde_json::from_value(value).unwrap();
+    assert!(old.provenance.is_empty());
 }

@@ -3,7 +3,7 @@ use ledgerful::state::storage::StorageManager;
 #[cfg(feature = "sync")]
 use ledgerful::sync::apply::apply;
 #[cfg(feature = "sync")]
-use ledgerful::sync::bundle::{Bundle, Entry, Manifest};
+use ledgerful::sync::bundle::{Bundle, Entry, Manifest, Provenance};
 #[cfg(feature = "sync")]
 use ledgerful::sync::hlc::HLC;
 #[cfg(feature = "sync")]
@@ -65,6 +65,7 @@ fn test_apply_inserts_new_entries() {
         entry_count: 1,
         entries: vec![entry.clone()],
         tombstones: vec![],
+        provenance: Default::default(),
     };
 
     let bundle = Bundle {
@@ -148,6 +149,7 @@ fn apply_updates_last_apply_hlc_preserves_local_device_id() {
         entry_count: 1,
         entries: vec![entry],
         tombstones: vec![],
+        provenance: Default::default(),
     };
     let bundle = Bundle {
         manifest,
@@ -224,6 +226,7 @@ fn test_apply_idempotent() {
         entry_count: 1,
         entries: vec![entry.clone()],
         tombstones: vec![],
+        provenance: Default::default(),
     };
 
     let bundle = Bundle {
@@ -294,6 +297,7 @@ fn test_apply_lww_resolution() {
             entry_count: 1,
             entries: vec![entry1],
             tombstones: vec![],
+            provenance: Default::default(),
         },
         signature: [0u8; 64],
         device_pub: [0u8; 32],
@@ -342,6 +346,7 @@ fn test_apply_lww_resolution() {
             entry_count: 1,
             entries: vec![entry2],
             tombstones: vec![],
+            provenance: Default::default(),
         },
         signature: [0u8; 64],
         device_pub: [0u8; 32],
@@ -401,6 +406,7 @@ fn test_apply_lww_resolution() {
             entry_count: 1,
             entries: vec![entry3],
             tombstones: vec![],
+            provenance: Default::default(),
         },
         signature: [0u8; 64],
         device_pub: [0u8; 32],
@@ -473,6 +479,7 @@ fn test_apply_tombstone_marks_transaction_rolled_back() {
                 entry_count: 1,
                 entries: vec![entry],
                 tombstones: vec![],
+                provenance: Default::default(),
             },
             signature: [0u8; 64],
             device_pub: [0u8; 32],
@@ -507,6 +514,7 @@ fn test_apply_tombstone_marks_transaction_rolled_back() {
                 entry_count: 0,
                 entries: vec![],
                 tombstones: vec![tombstone],
+                provenance: Default::default(),
             },
             signature: [0u8; 64],
             device_pub: [0u8; 32],
@@ -525,4 +533,165 @@ fn test_apply_tombstone_marks_transaction_rolled_back() {
         )
         .unwrap();
     assert_eq!(status, "ROLLED_BACK");
+}
+
+/// An entry as another device sends it.
+#[cfg(feature = "sync")]
+fn sent_entry(signature: &str, hlc_ms: u64) -> Entry {
+    Entry {
+        tx_id: "tx-sent".to_string(),
+        category: "FEATURE".to_string(),
+        entry_type: "IMPLEMENTATION".to_string(),
+        entity: "src/lib.rs".to_string(),
+        entity_normalized: "src/lib.rs".to_string(),
+        change_type: "MODIFY".to_string(),
+        summary: "Sent entry".to_string(),
+        reason: "Testing provenance".to_string(),
+        is_breaking: false,
+        committed_at: chrono::Utc::now(),
+        origin: "LOCAL".to_string(),
+        trace_id: None,
+        signature: Some(signature.to_string()),
+        public_key: Some("pub".to_string()),
+        risk: None,
+        verification_status: None,
+        verification_basis: None,
+        outcome_notes: None,
+        related_tickets: None,
+        entry_hlc: HLC {
+            physical_ms: hlc_ms,
+            logical: 0,
+            node_id: "device-1".to_string(),
+        },
+    }
+}
+
+/// A bundle of one entry. `None` is a bundle of an older sender.
+#[cfg(feature = "sync")]
+fn sent_bundle(entry: Entry, provenance: Option<(&str, u32)>) -> Bundle {
+    let provenance = provenance
+        .map(|(author, sig_version)| {
+            (
+                entry.tx_id.clone(),
+                Provenance {
+                    author: author.to_string(),
+                    sig_version,
+                },
+            )
+        })
+        .into_iter()
+        .collect();
+    Bundle {
+        manifest: Manifest {
+            version: 1,
+            device_id: "device-1".to_string(),
+            bundle_hlc: entry.entry_hlc.clone(),
+            manifest_sha256: "fake-sha".to_string(),
+            entry_count: 1,
+            entries: vec![entry],
+            tombstones: vec![],
+            provenance,
+        },
+        signature: [0u8; 64],
+        device_pub: [0u8; 32],
+    }
+}
+
+#[cfg(feature = "sync")]
+fn stored_provenance(conn: &Connection) -> (String, u32, String) {
+    conn.query_row(
+        "SELECT author, sig_version, entry_hlc FROM ledger_entries WHERE tx_id = 'tx-sent'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "sync")]
+fn apply_db(dir: &std::path::Path) -> Connection {
+    let db_path = dir.join("ledger.db");
+    StorageManager::init(&db_path).unwrap();
+    Connection::open(&db_path).unwrap()
+}
+
+#[test]
+#[cfg(feature = "sync")]
+fn apply_repairs_a_row_of_an_older_sender_also_when_not_newer() {
+    let dir = tempdir().unwrap();
+    let mut conn = apply_db(dir.path());
+    let keys = HashMap::new();
+
+    let old = sent_bundle(sent_entry("sig", 2000), None);
+    apply(&old, &mut conn, &keys).unwrap();
+    let (author, sig_version, entry_hlc) = stored_provenance(&conn);
+    assert_eq!((author.as_str(), sig_version), ("unknown", 1));
+
+    let again = sent_bundle(sent_entry("sig", 1000), Some(("Ada", 2)));
+    let report = apply(&again, &mut conn, &keys).unwrap();
+    assert_eq!((report.repaired, report.updated, report.skipped), (1, 1, 0));
+    assert_eq!(
+        stored_provenance(&conn),
+        ("Ada".to_string(), 2, entry_hlc),
+        "only the two columns change"
+    );
+
+    let report = apply(&again, &mut conn, &keys).unwrap();
+    assert_eq!((report.repaired, report.skipped), (0, 1));
+}
+
+#[test]
+#[cfg(feature = "sync")]
+fn apply_repair_keeps_a_known_author_and_another_signature() {
+    let dir = tempdir().unwrap();
+    let mut conn = apply_db(dir.path());
+    let keys = HashMap::new();
+
+    apply(
+        &sent_bundle(sent_entry("sig", 2000), None),
+        &mut conn,
+        &keys,
+    )
+    .unwrap();
+    let other = sent_bundle(sent_entry("other-sig", 1000), Some(("Eve", 2)));
+    assert_eq!(apply(&other, &mut conn, &keys).unwrap().repaired, 0);
+    assert_eq!(stored_provenance(&conn).0, "unknown");
+
+    let first = sent_bundle(sent_entry("sig", 1000), Some(("Ada", 2)));
+    assert_eq!(apply(&first, &mut conn, &keys).unwrap().repaired, 1);
+    let second = sent_bundle(sent_entry("sig", 3000), Some(("Eve", 2)));
+    assert_eq!(apply(&second, &mut conn, &keys).unwrap().repaired, 0);
+    assert_eq!(stored_provenance(&conn).0, "Ada");
+}
+
+#[test]
+#[cfg(feature = "sync")]
+fn apply_does_not_store_provenance_that_it_cannot_accept() {
+    let dir = tempdir().unwrap();
+    let mut conn = apply_db(dir.path());
+    let keys = HashMap::new();
+    let long = "a".repeat(2000);
+
+    for (author, sig_version) in [("Ada", 3), ("Ada", 0), ("A\u{7}da", 2), (long.as_str(), 2)] {
+        let bundle = sent_bundle(sent_entry("sig", 1000), Some((author, sig_version)));
+        let report = apply(&bundle, &mut conn, &keys).unwrap();
+        assert_eq!((report.inserted, report.skipped), (0, 1));
+        assert_eq!(report.errors.len(), 1);
+    }
+
+    // A name for an entry that is not in the bundle does nothing.
+    let mut bundle = sent_bundle(sent_entry("sig", 1000), None);
+    bundle.manifest.provenance.insert(
+        "tx-absent".to_string(),
+        Provenance {
+            author: "Ada".to_string(),
+            sig_version: 2,
+        },
+    );
+    let report = apply(&bundle, &mut conn, &keys).unwrap();
+    assert_eq!((report.inserted, report.repaired), (1, 0));
+    assert!(report.errors.is_empty());
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM ledger_entries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
 }
