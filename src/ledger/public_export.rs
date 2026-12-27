@@ -18,6 +18,7 @@
 use crate::state::layout::get_layout;
 
 use crate::ledger::db::LedgerDb;
+use crate::ledger::federation::is_own_entry;
 use crate::ledger::types::{ChainHead, LedgerEntry, VerificationStatus};
 use crate::state::storage::StorageManager;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -28,7 +29,7 @@ use owo_colors::{OwoColorize, Stream, Style};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -98,25 +99,37 @@ pub struct ExportOptions<'a> {
     pub output: &'a Path,
     pub sign: bool,
     pub key: Option<&'a Path>,
+    /// File with transaction ids of own entries that must not be published.
+    pub leave_out: Option<&'a Path>,
 }
 
 /// Generate the public ledger bundle.
 pub fn export_public_bundle(options: ExportOptions<'_>) -> Result<()> {
     let layout = get_layout()?;
 
+    // Read-only access to ledger state. This export never writes ledger entries.
+    let storage = StorageManager::open_read_only_sqlite_only(&layout)?;
+    let db = LedgerDb::new(storage.get_connection());
+
+    let mut entries = db
+        .get_all_committed_ledger_entries()
+        .map_err(|e| miette!("Failed to read ledger entries: {e}"))?;
+    // Only this project's entries are published. Everything below (count, time
+    // range, `generatedAt`, pages) is made from this list.
+    let all_count = entries.len();
+    entries.retain(is_own_entry);
+    let left_out = all_count - entries.len();
+    let withheld = match options.leave_out {
+        Some(path) => withhold_entries(&mut entries, path)?,
+        None => 0,
+    };
+
+    // Nothing is written before the entries and the leave-out file are accepted.
     let output = options.output;
     if !output.exists() {
         fs::create_dir_all(output)
             .map_err(|e| miette!("Failed to create output directory: {e}"))?;
     }
-
-    // Read-only access to ledger state. This export never writes ledger entries.
-    let storage = StorageManager::open_read_only_sqlite_only(&layout)?;
-    let db = LedgerDb::new(storage.get_connection());
-
-    let entries = db
-        .get_all_committed_ledger_entries()
-        .map_err(|e| miette!("Failed to read ledger entries: {e}"))?;
     let chain_head = db
         .get_chain_head()
         .map_err(|e| miette!("Failed to read chain head: {e}"))?;
@@ -219,7 +232,7 @@ pub fn export_public_bundle(options: ExportOptions<'_>) -> Result<()> {
     let verifier_html = build_verifier_html();
     write_bundle_file(output, "verifier.html", verifier_html.as_bytes())?;
 
-    let readme = build_readme(options.sign);
+    let readme = build_readme(options.sign, withheld);
     write_bundle_file(output, "README.md", readme.as_bytes())?;
 
     println!(
@@ -232,8 +245,52 @@ pub fn export_public_bundle(options: ExportOptions<'_>) -> Result<()> {
         public_entries.len(),
         options.sign
     );
+    if left_out > 0 {
+        let noun = if left_out == 1 { "entry" } else { "entries" };
+        println!("  left out {left_out} {noun} of linked projects");
+    }
+    if withheld > 0 {
+        println!("  left {withheld} of this project's own entries out (--leave-out)");
+    }
 
     Ok(())
+}
+
+/// Remove the entries that the `--leave-out` file names and return how many
+/// were removed. An id that is no own entry is an error, so that a mistyped id
+/// cannot publish the text it was meant to keep back.
+fn withhold_entries(entries: &mut Vec<LedgerEntry>, path: &Path) -> Result<usize> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        miette!(
+            "Failed to read the --leave-out file {}: {e}",
+            path.display()
+        )
+    })?;
+    let ids = parse_leave_out_ids(&text);
+    let known: BTreeSet<&str> = entries.iter().map(|e| e.tx_id.as_str()).collect();
+    let unknown: Vec<&str> = ids
+        .iter()
+        .copied()
+        .filter(|id| !known.contains(id))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(miette!(
+            "--leave-out names ids that are no own entry of this ledger: {}. Nothing was written.",
+            unknown.join(", ")
+        ));
+    }
+    let before = entries.len();
+    entries.retain(|e| !ids.contains(e.tx_id.as_str()));
+    Ok(before - entries.len())
+}
+
+/// One transaction id per line. Blank lines and `#` comments are skipped.
+fn parse_leave_out_ids(text: &str) -> BTreeSet<&str> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect()
 }
 
 fn serialize_manifest(manifest: &Manifest) -> Result<Vec<u8>> {
@@ -731,12 +788,18 @@ th, td { border: 1px solid #ccc; padding: 0.5rem; text-align: left; }
     .to_string()
 }
 
-fn build_readme(signed: bool) -> String {
+fn build_readme(signed: bool, withheld: usize) -> String {
+    let withheld_note = if withheld > 0 {
+        format!("\nThe publisher left {withheld} of this project's own entries out of this bundle.")
+    } else {
+        String::new()
+    };
     format!(
         r#"# Ledgerful Public Ledger Bundle
 
 This bundle is a redacted, cryptographically verifiable export of the Ledgerful
 engine's own signed ledger entries.
+Entries copied from linked projects are never in this bundle.{withheld_note}
 
 ## Files
 
@@ -866,6 +929,12 @@ pub fn test_compute_author_pseudonym(secret: &[u8], author: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leave_out_ids_skip_comments_blank_lines_bom_and_repeats() {
+        let ids = parse_leave_out_ids("\u{feff}# why\r\n\r\n  tx-a  \r\ntx-b\r\ntx-a\r\n");
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), ["tx-a", "tx-b"]);
+    }
 
     #[test]
     fn concurrent_export_initialization_preserves_one_identity() {

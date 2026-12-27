@@ -279,6 +279,36 @@ fn ledger_adr_export__empty_set__banner_and_no_files() {
 
 #[test]
 #[serial(cwd, env)]
+fn ledger_adr_export__linked_project__own_decisions_only() {
+    let _ni = non_interactive();
+    let (_dir, root, _cwd, _home, _profile) = setup_adr_cli_repo();
+    commit_architecture_entry(&root);
+    crate::common::insert_sibling_entry(
+        root.join(".ledgerful/state/ledger.db").as_std_path(),
+        "00000000-0000-4000-8000-0000000000a1",
+        "ARCHITECTURE",
+        "2099-01-01T00:00:00Z",
+    );
+    let out = root.join("adr-own");
+    fs::create_dir_all(out.as_std_path()).unwrap();
+    execute_ledger_adr(AdrSubcommands::Export {
+        output: out.to_string(),
+        days: None,
+    })
+    .expect("export");
+    let names: Vec<String> = fs::read_dir(out.as_std_path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(
+        names[0].ends_with("new-system-architecture.md"),
+        "{names:?}"
+    );
+}
+
+#[test]
+#[serial(cwd, env)]
 fn ledger_adr_export__bogus_metadata_status__fails_closed() {
     let _ni = non_interactive();
     let (_dir, root, _cwd, _home, _profile) = setup_adr_cli_repo();

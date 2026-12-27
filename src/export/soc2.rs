@@ -29,6 +29,7 @@ use crate::export::control_mapping::{
 use crate::ledger::adr::{generate_madr_content, slugify_summary};
 use crate::ledger::crypto::get_or_create_keys;
 use crate::ledger::db::LedgerDb;
+use crate::ledger::federation::is_own_entry;
 use crate::ledger::types::{AdrStatus, ChainHead};
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
@@ -58,7 +59,8 @@ fn is_false(v: &bool) -> bool {
 
 /// The `manifest.json` payload. `files` is sorted by `name` ASC for
 /// determinism. `generated_at` is `chrono::Utc::now().to_rfc3339()`.
-/// `entry_count` is the number of ledger entries included in `ledger.csv`.
+/// `entry_count` is the number of ledger entries included in `ledger.csv`
+/// (this project's own entries only).
 /// `manifest.json`, `manifest.sig`, and `manifest.pub` are NOT listed in
 /// `files` — they ARE the manifest + signature.
 #[derive(Debug, Serialize)]
@@ -141,7 +143,7 @@ pub fn generate_soc2_export_with_options(
 
     let config = crate::config::load::load_config(layout).unwrap_or_default();
 
-    let (ledger_entries, verification_rows, adr_entries, stored_head, chain_head) = if has_db {
+    let (all_entries, verification_rows, adr_entries, stored_head, chain_head) = if has_db {
         let storage = StorageManager::open_read_only_sqlite_only(layout)?;
         let conn = storage.get_connection();
         let db = LedgerDb::new(conn);
@@ -161,9 +163,10 @@ pub fn generate_soc2_export_with_options(
 
         let vrows = storage.get_verification_export_rows()?;
 
-        let adrs = db
+        let mut adrs = db
             .get_adr_entries(None)
             .map_err(|e| miette!("Failed to read ADR entries: {e}"))?;
+        adrs.retain(is_own_entry);
         let mut paired = Vec::with_capacity(adrs.len());
         for adr in adrs {
             let lifecycle = match db.get_adr_metadata(&adr.tx_id) {
@@ -212,6 +215,11 @@ pub fn generate_soc2_export_with_options(
         (Vec::new(), Vec::new(), Vec::new(), None, None)
     };
 
+    // Only this project's entries feed the files and counts below. The adoption
+    // check keeps `all_entries`, because it compares against the whole table.
+    let mut ledger_entries = all_entries.clone();
+    ledger_entries.retain(is_own_entry);
+
     // 2. Build the file payloads (bytes + manifest entries).
     let mut zip_entries: Vec<ZipEntry> = Vec::new();
     let mut manifest_files: Vec<ManifestFile> = Vec::new();
@@ -247,9 +255,11 @@ pub fn generate_soc2_export_with_options(
         manifest_files.push(mf);
     }
 
-    // Demo self-identification: index.md explains the synthetic origin.
-    if demo {
-        let index_md = DEMO_INDEX_MD.as_bytes().to_vec();
+    // index.md explains the synthetic origin of a demo export, and tells how many
+    // entries of linked projects were left out. Otherwise there is none.
+    let left_out = all_entries.len() - ledger_entries.len();
+    if demo || left_out > 0 {
+        let index_md = build_index_md(demo, left_out).into_bytes();
         let (entry, mf) = ZipEntry::new("index.md", index_md);
         zip_entries.push(entry);
         manifest_files.push(mf);
@@ -261,7 +271,7 @@ pub fn generate_soc2_export_with_options(
         let storage = StorageManager::open_read_only_sqlite_only(layout)?;
         let decision = crate::ledger::adoption::decide_adoption(
             storage.get_connection(),
-            &ledger_entries,
+            &all_entries,
             stored_head.as_ref(),
         );
         if decision.accepted {
@@ -393,6 +403,21 @@ ledgerful demo --keep
 The export can be verified offline with the public key included as
 `manifest.pub` and the signature in `manifest.sig`.
 ";
+
+fn build_index_md(demo: bool, left_out: usize) -> String {
+    let mut out = if demo {
+        DEMO_INDEX_MD.to_string()
+    } else {
+        "# Ledgerful Evidence Export\n".to_string()
+    };
+    if left_out > 0 {
+        let noun = if left_out == 1 { "entry" } else { "entries" };
+        out.push_str(&format!(
+            "\nLeft out: {left_out} ledger {noun} of linked projects. This export has the entries of this project only.\n"
+        ));
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // CSV helpers — hand-rolled RFC 4180 (no `csv` crate dependency).

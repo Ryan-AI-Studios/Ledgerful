@@ -2,9 +2,24 @@ use crate::state::layout::STATE_DIR;
 use crate::watch::WatchError;
 use camino::Utf8Path;
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::borrow::Cow;
 
 pub struct EventFilter {
     ignore_set: GlobSet,
+}
+
+/// On Windows a folder `Target` is `target`, and so for a pattern. `globset`
+/// itself would fold ASCII letters only.
+fn folded(text: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        Cow::Owned(text.to_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn pattern(glob: &str) -> Result<Glob, globset::Error> {
+    Glob::new(&folded(glob))
 }
 
 impl EventFilter {
@@ -12,18 +27,18 @@ impl EventFilter {
         let mut builder = GlobSetBuilder::new();
 
         // Default ignores
-        builder.add(Glob::new("**/target/**")?);
-        builder.add(Glob::new("**/node_modules/**")?);
-        builder.add(Glob::new(&format!("**/{}/**", STATE_DIR))?);
-        builder.add(Glob::new(&format!("**/{}*", STATE_DIR))?);
+        builder.add(pattern("**/target/**")?);
+        builder.add(pattern("**/node_modules/**")?);
+        builder.add(pattern(&format!("**/{}/**", STATE_DIR))?);
+        builder.add(pattern(&format!("**/{}*", STATE_DIR))?);
 
         // Editor temp files
-        builder.add(Glob::new("**/*.tmp")?);
-        builder.add(Glob::new("**/.*.swp")?);
-        builder.add(Glob::new("**/.*.swx")?);
-        builder.add(Glob::new("**/~*")?);
-        for pattern in extra_patterns {
-            builder.add(Glob::new(pattern)?);
+        builder.add(pattern("**/*.tmp")?);
+        builder.add(pattern("**/.*.swp")?);
+        builder.add(pattern("**/.*.swx")?);
+        builder.add(pattern("**/~*")?);
+        for extra in extra_patterns {
+            builder.add(pattern(extra)?);
         }
 
         Ok(Self {
@@ -33,7 +48,7 @@ impl EventFilter {
 
     pub fn is_allowed<P: AsRef<Utf8Path>>(&self, path: P) -> bool {
         let path = path.as_ref();
-        !self.ignore_set.is_match(path.as_str())
+        !self.ignore_set.is_match(&*folded(path.as_str()))
     }
 }
 
@@ -56,6 +71,19 @@ mod tests {
         assert!(filter.is_allowed("src/main.rs"));
         assert!(filter.is_allowed("Cargo.toml"));
         assert!(filter.is_allowed("tests/common/mod.rs"));
+    }
+
+    #[test]
+    fn letter_case_of_ignored_paths() {
+        let filter = EventFilter::new(&["Generated/**".to_string()]).unwrap();
+        assert!(!filter.is_allowed("Generated/app.js"));
+        assert_eq!(filter.is_allowed("generated/app.js"), !cfg!(windows));
+        let filter = EventFilter::new(&["übung/**".to_string(), "Ärger/**".to_string()]).unwrap();
+        assert!(!filter.is_allowed("übung/app.js"));
+        assert_eq!(filter.is_allowed("Übung/app.js"), !cfg!(windows));
+        assert_eq!(filter.is_allowed("ärger/app.js"), !cfg!(windows));
+        assert!(filter.is_allowed("src/App/Button.tsx"));
+        assert_eq!(filter.is_allowed("Target/debug/app"), !cfg!(windows));
     }
 
     #[test]

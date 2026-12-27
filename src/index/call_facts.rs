@@ -507,6 +507,32 @@ pub(crate) fn taken_property<'c>(node: Node, content: &'c str) -> Option<(&'c st
     }
 }
 
+/// The names of a parameter or of the pattern of a declaration.
+pub(crate) fn pattern_names<'c>(pattern: Node, content: &'c str) -> Vec<&'c str> {
+    let mut names = Vec::new();
+    let mut nodes = vec![pattern];
+    while let Some(node) = nodes.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                names.push(text(node, content));
+            }
+            "pair_pattern" => nodes.extend(node.child_by_field_name("value")),
+            "assignment_pattern" | "object_assignment_pattern" => {
+                nodes.extend(node.child_by_field_name("left"));
+            }
+            "required_parameter" | "optional_parameter" => nodes.extend(
+                node.child_by_field_name("pattern")
+                    .or_else(|| node.child_by_field_name("name")),
+            ),
+            "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => {
+                nodes.extend(parts(node));
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 pub(crate) fn unwrapped(mut value: Node<'_>) -> Node<'_> {
     while matches!(
         value.kind(),
