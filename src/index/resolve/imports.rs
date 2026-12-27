@@ -1101,7 +1101,7 @@ pub(super) fn resolve_path(input: &ResolveInput<'_>, normalized: &str) -> Option
     };
     if let Some(binding) = bound {
         // Two `use` of the file can give the name to different things.
-        let used = Some(binding.source_path.as_str()).filter(|_| binding.binding_kind == "use");
+        let used = (binding.binding_kind == "use").then_some(binding.source_path.as_str());
         return used
             .and_then(|used| through(used.strip_suffix("::self").unwrap_or(used)))
             .or_else(beside);
