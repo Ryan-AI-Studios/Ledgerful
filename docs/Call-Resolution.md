@@ -218,8 +218,9 @@ of `describe` and `it`, give no name to what is inside them.
 **Where a function inside a function is seen (0801).** It is seen from the function that
 holds it and from everything inside that one: a sibling helper, a closure, a callback, the
 wrapper of a decorator, a method of a class there. An anonymous function holds it as well,
-so a helper of a `describe` callback is seen by the tests inside that callback. Outside, a
-call or a name is not linked to it, also when the file has no other function of the name.
+so a named function in a `describe` callback sees the helpers of that callback. (A call
+straight from an anonymous test callback has no calling symbol and gives no row, see "Uses
+outside any function".) Outside, a call or a name is not linked to it, also when the file has no other function of the name.
 An import of the name then counts. A function stays in sight of the whole file when its
 holder says `global name` (Python), assigns `window.name` or `globalThis.name`, or gives
 the name in `Object.assign(window, { name })`. It is
