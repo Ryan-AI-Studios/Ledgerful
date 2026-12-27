@@ -17,6 +17,10 @@ Stable public surfaces (Ledgerful-itself, track **0120**):
 
 The thin head uses the same JSON shape as `ledgerful export head` / manifest `chainHead`. It is an independent retention point for **this** project’s ledger — not a multi-tenant public log for customer repos.
 
+The bundle holds this project's own entries only. If the project is linked to another one (`ledgerful federate`), it keeps copies of the other project's entries. Those are never in the bundle, and they do not count towards the entry count, the time range or `generatedAt`. The command tells how many it left out.
+
+Earlier versions did put such copies in the bundle. If you published a bundle from a linked project, make it again and replace the published one. `ledgerful ledger export-provenance` still lists all entries, each with its `origin`.
+
 ---
 
 ## 2. How to generate it
@@ -24,12 +28,15 @@ The thin head uses the same JSON shape as `ledgerful export head` / manifest `ch
 Generate a bundle with the CLI:
 
 ```bash
-ledgerful ledger export-public --output <dir> [--sign [--key <path>]]
+ledgerful ledger export-public --output <dir> [--sign [--key <path>]] [--leave-out <file>]
 ```
 
 * `--output <dir>` — destination directory for the bundle files.
 * `--sign` — sign the manifest with the `ledgerful-ledger-bot` key.
 * `--key <path>` — directory containing the bot keypair and the author-pseudonym secret. Defaults to `~/.ledgerful/keys/` when omitted.
+* `--leave-out <file>`: keep entries out of the bundle. The file has one full transaction id per line. Empty lines and lines that start with `#` are skipped. An id that is not an entry of this project stops the export before anything is written.
+
+A signed text cannot be shortened, so leaving an entry out whole is the only way to keep a part of it private. The bundle says so: the README and the command tell how many of the project's own entries were left out. The chain head is not changed and still counts them.
 
 Thin head only (operator / checkpoint shape):
 

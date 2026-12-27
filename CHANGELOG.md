@@ -8,6 +8,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ledger export-public --leave-out <FILE>` keeps the entries named in a file, one transaction id per line, out of the public bundle. The README of the bundle and the command say how many were left out. An unknown id stops the export before anything is written
 - What a file calls or names outside any function, such as the value of a constant, a `Deno.test(..)` block or the last line of a script, now counts as used by the file (Rust, TypeScript, JavaScript and Python). `dead-code` no longer names such a function, or what it calls, as unused, and a change of it lists the file: `Structurally coupled: <file> uses <function>`. Only a sure target counts
 - `GET /api/status` says what answers `ledgerful ask` (`answers`: off, nothing set up, the local server, one cloud service, or several in order, and whether a cloud key is missing) and whether an embedding server is set up (`embedding_state`). With it the dashboard no longer calls a model that was never set up unreachable. The older fields are unchanged.
 
@@ -59,6 +60,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A project's settings file accepts `openrouter` as the name of the service in `[[ask.providers.priority]]`, like `LEDGERFUL_ASK_PROVIDER_1` does. Only `open_router` worked there, and the documented name made the whole file unreadable. The message about an unreadable settings file now names the line.
 - `ledgerful doctor` and `ledgerful config verify` name the service that answers `ledgerful ask`. With OpenRouter or Ollama Cloud, chosen with `config models` or because only their key is set, both said `Local`; with nothing set up they said `Gemini`, and with answers switched off `Local`. They now say `OpenRouter`, `OllamaCloud`, `None` and `Off`, and tell when the key is missing. For those setups only the report was wrong, not where questions go. `config verify` also follows a project's provider list, as `doctor` does. In `config verify --json` the row `type` can have these new values, or the listed services in order (a listed local model without an address as `Local, not set up`), and `api_key_status` can be `API key or settings missing`. The host shown for a local server no longer includes a user name from its address.
 - Each entry of a project's `[ask.providers]` list asks only the service it names. Before, without a local server, `local`, `openrouter` and `ollama_cloud` entries could all be answered by any cloud service whose key was set, so a list of only `local` could send a question to the cloud. A listed `local` without an address is now reported and skipped. The `model` of an `openrouter` entry is used, unless `OPENROUTER_MODEL` is set.
+
+### Security
+
+- `ledger export-public` and `export evidence` no longer present the ledger entries of another project as your own. A project linked with `federate` keeps copies of the other project's entries, and both exports included their texts, in the evidence also as decision files. Now only your own entries are exported and counted. `export-public` tells how many it left out, and the evidence says it in `index.md`. If you published a bundle or handed over evidence from a linked project, make it again and replace the old one. `ledger export-provenance` still lists all entries, with their `origin`
 
 ## [0.2.26] - 2026-12-25
 

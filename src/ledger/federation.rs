@@ -1,9 +1,16 @@
 use crate::federated::schema::FederatedLedgerEntry;
 use crate::ledger::db::LedgerDb;
 use crate::ledger::error::LedgerError;
+use crate::ledger::types::LedgerEntry;
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use std::path::Path;
+
+/// True for an entry of this project. Copies taken from linked projects
+/// (`SIBLING`) are not, and no export may present them as this project's work.
+pub(crate) fn is_own_entry(entry: &LedgerEntry) -> bool {
+    entry.origin == "LOCAL"
+}
 
 pub fn export_ledger_entries(
     conn: &Connection,
@@ -16,7 +23,7 @@ pub fn export_ledger_entries(
 
     let federated_entries: Vec<FederatedLedgerEntry> = all_entries
         .into_iter()
-        .filter(|e| e.origin == "LOCAL")
+        .filter(is_own_entry)
         .filter(|e| {
             DateTime::parse_from_rfc3339(&e.committed_at)
                 .map(|dt| dt.with_timezone(&Utc) >= limit)
