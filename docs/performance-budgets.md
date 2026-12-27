@@ -78,7 +78,7 @@ order and is not sorted.
 
 ## Derivation
 
-Ceilings derive from a recorded baseline except for the hosted Windows `review-warm` latency
+Ceilings derive from a recorded baseline except for the hosted Windows `review-warm` and `hotspots-warm` latency
 ceilings described in the CI table:
 
 - `p50BudgetMs = max(50, ceil10(baselineP50Ms x 5 / 4))`
@@ -216,9 +216,15 @@ commits at the same root, so its input no longer moves with the commits under te
 | `search-warm` | 20 | 89 | 95 | 120 | 120 | — | — | 1000 | `met` |
 | `context-warm` | 20 | 1 120 | 1 134 | 1 400 | 1 420 | 38 465 536 | 67 108 864 | 3000 | `met` |
 | `doctor-warm` | 20 | 670 | 732 | 840 | 920 | 247 730 176 | 385 875 968 | 3000 | `met` |
-| `hotspots-warm` | 20 | 602 | 617 | 760 | 780 | 32 133 120 | 50 331 648 | 3000 | `met` |
+| `hotspots-warm` | 20 | 602 | 617 | 990 | 1 120 | 32 133 120 | 50 331 648 | 3000 | `met` |
 | `impact-warm` | 20 | 1 055 | 1 082 | 1 320 | 1 360 | 42 549 248 | 67 108 864 | 10 000 | `met` |
 | `review-warm` | 20 | 5 003 | 5 115 | 6 260 | 6 400 | 46 399 488 | 83 886 080 | 10 000 | `met` |
+
+The hosted `hotspots-warm` ceilings follow the same rule since 2026-12-27, over 33 jobs of that
+day. The hosted machines differ: the workload takes near 450, 590 or 770 ms with the machine, also
+on one commit (773 ms and 572 ms in the two attempts of run 52156370957), and the 760 ms ceiling from
+the baseline failed on the slow ones. The maxima, p50 786 ms (run 52131473103) and p95 895 ms (run
+52142969920), give 990/1,120 ms.
 
 The hosted `review-warm` ceilings apply only to `ci-windows-latest` on `windows` /
 `x86_64-pc-windows-msvc`. They are each percentile's observed maximum × 1.25 (integer division, then
@@ -264,7 +270,8 @@ Measured refresh cost for the CI rows (`samplerWallMs / n`): `status-warm` 0 ms,
 context, doctor, hotspots, impact and review; 250 ms for the pinned `review-warm` baseline).
 
 The CI check is a sanity band, not a fine regression detector. Baseline-derived latency ceilings
-allow roughly 25 % headroom; hosted `review-warm` uses the same × 1.25 rule over two pinned-input attempts, described above.
+allow roughly 25 % headroom; hosted `review-warm` and
+`hotspots-warm` use the same × 1.25 rule over the observed maxima described above.
 The original cross-run comparison did not establish agreement for p50 or peak RSS.
 
 ## Measurement clock vs shipped clocks
