@@ -705,22 +705,25 @@ fn assigned_others<'c>(target: Node, content: &'c str, block: usize, read: &mut 
 
 /// `name = value`, also `name = x ? value : value`.
 fn reassign<'c>(name: &'c str, value: Node, content: &'c str, block: usize, read: &mut Script<'c>) {
-    let mut values = vec![value];
-    while let Some(value) = values.pop() {
+    // With each whether it stands in a chain that has the name: its parts are
+    // not searched for the name again, a chain can be long.
+    let mut values = vec![(value, false)];
+    while let Some((value, chain)) = values.pop() {
         let value = unwrapped(value);
         match value.kind() {
             "ternary_expression" => {
-                values.extend(value.child_by_field_name("consequence"));
-                values.extend(value.child_by_field_name("alternative"));
+                let ways = ["consequence", "alternative"];
+                let ways = ways.iter().filter_map(|way| value.child_by_field_name(way));
+                values.extend(ways.map(|way| (way, chain)));
             }
             // `f = f || value`
             "binary_expression"
                 if value
                     .child_by_field_name("operator")
                     .is_some_and(|operator| matches!(operator.kind(), "||" | "??" | "&&"))
-                    && uses_name(value, name, content) =>
+                    && (chain || uses_name(value, name, content)) =>
             {
-                values.extend(parts(value));
+                values.extend(parts(value).into_iter().map(|part| (part, true)));
             }
             // `f = wrap(f)` is still `f`.
             _ if uses_name(value, name, content) => {}
@@ -1388,6 +1391,11 @@ function unexported() {}
             (
                 "if (x) { function f() {} }\nif (y) { f = make(); }\nexports.f = f;",
                 vec!["f=other"],
+            ),
+            // A chain of values, also in brackets.
+            (
+                "let f = require('./a').f;\nf = f || (require('./b').f || require('./c').f);\nexports.f = f;",
+                vec!["f=from ./a f|from ./b f|from ./c f"],
             ),
             // The names of a loop, a `catch` and a pattern are their own.
             (
