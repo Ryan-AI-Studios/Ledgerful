@@ -7,7 +7,7 @@ use std::fs;
 use tempfile::tempdir;
 
 /// The names of the functions whose links are read.
-const NAMES: &str = "('load','help','deep','d1','boot','inner','setup','check','blk')";
+const NAMES: &str = "('load','help','deep','d1','boot','inner','setup','check','blk','shown')";
 
 /// A repository of `files`, indexed: `file:caller -> file:line` of each link of
 /// a function of [`NAMES`], and `file uses file:line` for code outside any.
@@ -735,12 +735,12 @@ function later() {
             "page2.js",
             r##"(function () {
   function boot() {}
-  function setup() {}
-  Object.assign(window, /* all */ { boot, setup: setup });
+  function shown() {}
+  Object.assign(window, /* all */ { boot, shown: shown });
 })();
 function later() {
   boot();
-  setup();
+  shown();
 }
 "##,
         ),
