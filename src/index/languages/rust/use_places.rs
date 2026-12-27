@@ -79,6 +79,18 @@ impl Read {
         })
     }
 
+    /// The names that several `use` take from different paths.
+    fn taken_twice(&self) -> HashSet<String> {
+        let mut paths: HashMap<&str, &str> = HashMap::new();
+        let mut names = HashSet::new();
+        for used in self.used.iter().filter(|used| used.bound != "*") {
+            if *paths.entry(&used.bound).or_insert(&used.path) != used.path {
+                names.insert(used.bound.clone());
+            }
+        }
+        names
+    }
+
     /// Whether a glob stands in an inline module or a function, so that it is
     /// not for the whole file (0806). `super::*` brings in nothing new.
     fn has_inner_glob(&self) -> bool {
@@ -92,7 +104,7 @@ impl Read {
 }
 
 /// Add the rows of `content` to `bindings`. A file where they decide nothing
-/// else can still have the row of its globs.
+/// else can still have the rows of its globs and of the names it takes twice.
 pub(crate) fn add(content: &str, bindings: &mut Vec<FileBinding>) -> Result<()> {
     let mut parser = Parser::new();
     parser
@@ -107,7 +119,9 @@ pub(crate) fn add(content: &str, bindings: &mut Vec<FileBinding>) -> Result<()> 
             .extend(read.modules.iter().cloned());
     } else if read.has_inner_glob() {
         read.declared.clear();
-        read.used.retain(|used| used.bound == "*");
+        let named = read.taken_twice();
+        read.used
+            .retain(|used| used.bound == "*" || named.contains(&used.bound));
     } else {
         return Ok(());
     }
@@ -336,6 +350,11 @@ mod tests {
     fn a_glob_of_a_module_or_a_function_has_a_row() {
         let content = "use a::*;\nfn f() { use b::*; }\nmod tests { use c::*; use d::e; }\n";
         assert_eq!(rows(content), ["#use:*=,,,a::*;,f,,b::*;tests,,,c::*"]);
+        let content = "use a::x;\nuse a::y;\nmod tests { use c::*; use d::x; use a::y; }\n";
+        assert_eq!(
+            rows(content),
+            ["#use:*=tests,,,c::*", "#use:x=,,,a::x;tests,,,d::x"]
+        );
     }
 
     #[test]

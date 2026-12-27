@@ -315,7 +315,7 @@ fn a_re_export_says_which_function_is_meant__slow() {
         "src/lib.rs",
         "pub mod named;\npub mod globbed;\npub mod hidden;\npub mod user;\npub mod all;\n\
          pub mod api;\npub mod net;\npub mod client;\npub mod far;\n\
-         pub mod one_open;\npub mod wide;\npub mod kind;\npub mod mock;\npub mod clock;\npub mod clocks;\n",
+         pub mod one_open;\npub mod wide;\npub mod kind;\npub mod mock;\npub mod clock;\npub mod clocks;\npub mod kinds;\n",
     );
     write(
         "src/named.rs",
@@ -362,6 +362,12 @@ fn a_re_export_says_which_function_is_meant__slow() {
          pub use crate::one_open::open;\n",
     );
     write("src/one_open.rs", "pub fn open() {}\n");
+    write(
+        "src/kinds.rs",
+        "pub struct Sort;\nimpl Sort { pub fn make() {} }\n\
+         mod one { use super::Sort; pub fn sort_it() { Sort::make() } }\n\
+         #[cfg(test)]\nmod tests { use crate::kinds::Sort; use crate::mock::*; }\n",
+    );
     // The production code means the type of the standard library.
     write(
         "src/mock.rs",
@@ -370,7 +376,7 @@ fn a_re_export_says_which_function_is_meant__slow() {
     let clock = "use std::time::Instant;\npub fn run() { Instant::now(); }\n\
          #[cfg(test)]\nmod tests {\n    use crate::mock::Instant;\n    use crate::mock::*;\n    \
              fn NAME() { Instant::now(); }\n}\n";
-    write("src/clock.rs", &clock.replace("NAME", "unread"));
+    write("src/clock.rs", &clock.replace("NAME", "faked"));
     write(
         "src/clocks.rs",
         &format!("{clock}mod p {{ fn same() {{}} }}\nmod q {{ fn same() {{}} }}\n")
@@ -420,11 +426,13 @@ fn a_re_export_says_which_function_is_meant__slow() {
         "client:inner_glob -> net:connect:1",
         "client:nested -> net:connect:1",
         "client:outer -> net:aio::connect:2",
+        "clock:faked -> mock:Instant.now:2",
         "clocks:mocked -> mock:Instant.now:2",
         "globbed:inner -> globbed:load:1",
         "globbed:plain_glob -> globbed:safe::load:2",
         "kind:go -> kind:Kind.make:2",
         "kind:of_kind -> kind:Kind.make:2",
+        "kinds:sort_it -> kinds:Sort.make:2",
         "named:by_self -> named:safe::open:2",
         "named:in_body -> named:open:1",
         "named:of_tests -> named:open:1",
