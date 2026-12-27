@@ -526,10 +526,15 @@ when the name in front is that module where it stands. These bind a module:
 The function can be declared in the module or taken by it from elsewhere: a Python
 `from` import, `f = m.f` or star import, `export .. from`, `export * from`,
 `module.exports = { f }`, `exports.f = ..`. It is found by these statements, never by
-the name alone. Two different functions, or a value that nothing tells, give no link.
+the name alone. A later statement takes the name from an earlier one, and one in an `if`
+or a `try` is one more way. Two different functions, or a value that nothing tells, give
+no link. When one way leads out of the project, as `import fast_accel as m` with
+`except ImportError: import slow as m`, the other one counts. In Python a function of the
+file itself goes before one that it takes in a branch.
 
 Any other binding of the name wins: a parameter, a local, a class, a function or an
-assignment. A module or a class body of Python is read from top to bottom; a function
+assignment. A module or a class body of Python is read from top to bottom, and a name
+that is a module in one branch and something else in another is none after them; a function
 sees all bindings of the names around it. In a script a name that is assigned to
 anywhere is no module.
 

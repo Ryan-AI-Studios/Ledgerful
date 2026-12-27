@@ -131,8 +131,9 @@ impl<'a> Search<'_, 'a> {
         let Some(rows) = self.row(file_id, &format!("{GIVEN_NAME}{name}")) else {
             return self.starred(file_id, name, depth);
         };
-        // A function that the file declares, and what it takes from elsewhere,
-        // as in `try: from fast import f` around its own `def f`.
+        // A function that the file declares, and what it takes from elsewhere.
+        // That of the file is the answer of Python's `try: from fast import f`
+        // with an own `def f`.
         let mut own = Answer::Nothing;
         let mut taken = Answer::Nothing;
         for row in rows.lines() {
@@ -164,6 +165,7 @@ impl<'a> Search<'_, 'a> {
         match (own, taken) {
             (Answer::Doubt, _) | (_, Answer::Doubt) => Answer::Doubt,
             (Answer::Nothing, taken) => taken,
+            (own, taken) if !self.python => own.and(taken),
             (own, _) => own,
         }
     }
