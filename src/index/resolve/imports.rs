@@ -9,6 +9,7 @@ use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, resolved, unresolved};
 use crate::index::bindings::BindingInfo;
 use crate::index::call_facts::{ALSO_FROM, ASSIGNED, FILE_READ, OPEN_NAMES};
+use crate::index::call_graph::ResolutionStatus;
 use crate::index::module_path::expand_rooted_callee;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -426,6 +427,20 @@ impl ImportIndex {
             .iter()
             .filter_map(|path| self.ids.get(path).copied())
             .collect()
+    }
+
+    /// Whether a relative script import leads to the `index` file at the top of
+    /// the repository.
+    fn is_top_entry(&self, file_id: i64, module: &str) -> bool {
+        self.script_files(file_id, module)
+            .first()
+            .and_then(|id| self.paths.get(id))
+            .is_some_and(|path| {
+                parent(path).is_empty()
+                    && Path::new(path.as_str())
+                        .file_stem()
+                        .is_some_and(|stem| stem == "index")
+            })
     }
 
     /// The files of the Python module `module`, as written in `file_id`.
@@ -906,10 +921,14 @@ pub(super) fn resolve_import(
         (Family::Python, "from_import") => resolve_python(input, imports, name, source),
         (Family::Script, ASSIGNED) => {
             // The module can pass on its own name, as a barrel does. A new
-            // name, or `require('./a')` as the function, is that file's or none.
+            // name, or `require('./a')` as the function, is that file's or none,
+            // unless it is the `index` file at the top: its folder is everything.
             let passed_on = match source.split_once('#') {
                 Some((_, member)) => member == name,
-                None => !source.starts_with('.'),
+                None => {
+                    !source.starts_with('.')
+                        || imports.index.is_top_entry(input.caller_file_id, source)
+                }
             };
             resolve_script(input, imports.index, name, source)
                 .or_else(|| (!passed_on).then(|| unresolved(name)))
@@ -1063,8 +1082,7 @@ fn pick_in_files(
                 .file_stem()
                 .is_some_and(|stem| stem == entry_stem)
         })
-        // Empty for a file at the top of the repository.
-        .map(|path| in_folder(parent(path), ""))
+        .map(|path| format!("{}/", parent(path)))
         .collect();
     let below: Vec<&ResolveCandidate> = all
         .into_iter()
@@ -1327,20 +1345,16 @@ fn resolve_python(
         .lines()
         .filter(|place| *place != source)
         .take(MAX_PLACES);
+    // Two functions of the name in one place are an answer too.
+    let found_one = |result: &ResolveResult| result.status != ResolutionStatus::Unresolved;
     let mut answer = resolve_python_from(input, imports, original, source);
     for place in others {
-        if answer
-            .as_ref()
-            .is_some_and(|found| found.callee_symbol_id.is_some())
-        {
+        if answer.as_ref().is_some_and(found_one) {
             break;
         }
-        let found = resolve_python_from(input, imports, original, place);
-        if found
-            .as_ref()
-            .is_none_or(|found| found.callee_symbol_id.is_some())
-        {
-            answer = found;
+        let next = resolve_python_from(input, imports, original, place);
+        if next.as_ref().is_none_or(found_one) {
+            answer = next;
         }
     }
     answer
