@@ -136,6 +136,40 @@ ledgerful sync run
 Importer ledger rows for foreign `tx_id`s appear with `origin='PEER'`. Local SoT
 `device_id` is never overwritten by remote manifests.
 
+#### Author and signature of synced entries
+
+A bundle carries the author and the signature version of each entry, so a `PEER`
+row can be verified like the `LOCAL` row it was made from. `sync run` sends only
+signed `LOCAL` entries.
+
+Earlier releases sent neither value. Rows received from them have the author
+`unknown` and signature version 1. Such a row is repaired when the same entry
+(same signature) arrives again. Only these two columns change. To send everything
+again:
+
+1. Update Ledgerful on both devices.
+2. On the device that made the entries, raise the batch size above the number of
+   its entries. After the cursor is set back, one run sends only the oldest
+   `batch_size` entries and then moves the cursor to now. Do not set more than
+   10000: one run cannot order more entries than that.
+
+   ```bash
+   ledgerful config set sync.batch_size=10000
+   ledgerful sync cursor --set 0-0000-resend
+   ledgerful sync run
+   ```
+
+3. Set `sync.batch_size` back (the default is 500).
+4. On the other device, run `ledgerful sync run`. The line for the bundle says
+   how many rows were repaired.
+
+A device with more than 10000 entries cannot send all of them again this way,
+only the oldest 10000. A bundle whose manifest is larger than 64 MiB is
+refused, so do not set the batch size much higher than you need. An entry whose
+signature version this release does not know, or whose author is longer than
+1024 bytes or has control characters, is not stored, and `sync run` warns about
+it.
+
 ### 8. Status anytime
 
 ```bash

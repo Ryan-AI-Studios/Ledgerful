@@ -1,3 +1,4 @@
+use crate::ledger::crypto::{CURRENT_LEDGER_SIG_VERSION, LEDGER_SIG_VERSION_V1};
 use crate::sync::crypto;
 use crate::sync::hlc::HLC;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -5,7 +6,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{Read, Write};
 
@@ -51,6 +52,8 @@ pub const MAX_BUNDLE_SIZE: usize = 256 * 1024 * 1024;
 const MAX_MANIFEST_SIZE: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_TOMBSTONES: usize = 1_000_000;
+/// Longest author, in bytes, that is stored from a bundle.
+pub const MAX_AUTHOR_LEN: usize = 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Bundle {
@@ -71,6 +74,42 @@ pub struct Manifest {
     pub entries: Vec<Entry>,
     #[serde(default)]
     pub tombstones: Vec<Tombstone>,
+    /// Author and signature version of each entry, by transaction id. It stands
+    /// beside the entries, not in them: older versions compute
+    /// `manifest_sha256` from the entry fields they know, and they ignore this.
+    #[serde(default)]
+    pub provenance: BTreeMap<String, Provenance>,
+}
+
+/// What a signature needs and [`Entry`] does not carry.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct Provenance {
+    pub author: String,
+    pub sig_version: u32,
+}
+
+impl Provenance {
+    /// Checks the values before they are stored. The control characters are
+    /// those that a signature refuses.
+    pub fn check(&self) -> Result<(), String> {
+        if !(LEDGER_SIG_VERSION_V1..=CURRENT_LEDGER_SIG_VERSION).contains(&self.sig_version) {
+            return Err(format!(
+                "unknown signature version {} (update Ledgerful on this device)",
+                self.sig_version
+            ));
+        }
+        if self.author.len() > MAX_AUTHOR_LEN {
+            return Err(format!("author is longer than {MAX_AUTHOR_LEN} bytes"));
+        }
+        if self
+            .author
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        {
+            return Err("author has control characters".to_string());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -266,6 +305,13 @@ impl Bundle {
                 "tombstones count {} exceeds maximum {}",
                 manifest.tombstones.len(),
                 MAX_TOMBSTONES
+            )));
+        }
+        if manifest.provenance.len() > MAX_ENTRIES {
+            return Err(BundleParseError::schema(format!(
+                "provenance count {} exceeds maximum {}",
+                manifest.provenance.len(),
+                MAX_ENTRIES
             )));
         }
         if manifest.entry_count != manifest.entries.len() {

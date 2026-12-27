@@ -217,6 +217,17 @@ fn two_layout_golden_path_full_crypto_chain__slow() {
         "imported row must be PEER origin, got {origin}"
     );
 
+    let conn = Connection::open(root_b.join(".ledgerful/state/ledger.db").as_std_path()).unwrap();
+    let rows = LedgerDb::new(&conn)
+        .get_ledger_entries_for_tx(&tx_id)
+        .unwrap();
+    assert_eq!(rows[0].author, "Test User");
+    assert_eq!(rows[0].sig_version, CURRENT_LEDGER_SIG_VERSION);
+    assert!(
+        verify_ledger_entry_signature(&rows[0]),
+        "the signature of a synced row must be valid"
+    );
+
     assert_eq!(device_id_sot(root_a), id_a_before, "A SoT device_id stable");
     assert_eq!(device_id_sot(root_b), id_b_before, "B SoT device_id stable");
     assert_eq!(device_id_sot(root_b), id_b);
@@ -362,6 +373,7 @@ fn clock_drift_over_max_quarantines__slow() {
         entry_count: 0,
         entries: vec![],
         tombstones: vec![],
+        provenance: Default::default(),
     };
     let (zip_bytes, _) = Bundle::build(&mut manifest, &sign_key).unwrap();
     let encrypted = Bundle::encrypt(&zip_bytes, TEST_SECRET.as_bytes()).unwrap();
@@ -432,6 +444,7 @@ fn verify_uses_load_peer_keys_fail_closed__slow() {
         entry_count: 0,
         entries: vec![],
         tombstones: vec![],
+        provenance: Default::default(),
     };
     let (zip, _) = Bundle::build(&mut manifest, &foreign).unwrap();
     let enc = Bundle::encrypt(&zip, TEST_SECRET.as_bytes()).unwrap();
