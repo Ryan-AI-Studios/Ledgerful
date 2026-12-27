@@ -909,6 +909,9 @@ export function far() { help(); }
         ),
     ];
     let expected = [
+        "inside.js:build -> inside.js:4",
+        "made.py:_make -> made.py:2",
+        "made.py:_make -> made.py:4",
         "made.py:run -> made.py:2",
         "made.py:run -> made.py:4",
         "wrapped.js:run -> wrapped.js:2",
