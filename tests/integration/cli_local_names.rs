@@ -982,6 +982,7 @@ export function far() { help(); }
     let expected = [
         "arrow.ts:createStore -> arrow.ts:2",
         "arrow.ts:run -> arrow.ts:2",
+        "asked.js uses asked.js:1",
         "asked.js:check -> asked.js:2",
         "inside.js:build -> inside.js:4",
         "made.py:_make -> made.py:2",
