@@ -543,8 +543,9 @@ fn export<'c>(node: Node, content: &'c str, read: &mut Script<'c>) {
     let mut cursor = node.walk();
     let children: Vec<Node> = node.children(&mut cursor).collect();
     let has = |kind: &str| children.iter().any(|child| child.kind() == kind);
-    // `export type { T }` gives no value.
-    if has("type") {
+    // `export type { T }` gives no value. The grammar does not know
+    // `export type * from`.
+    if has("type") || text(node, content).split_whitespace().nth(1) == Some("type") {
         return;
     }
     let default = has("default");
