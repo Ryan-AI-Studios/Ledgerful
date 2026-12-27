@@ -444,7 +444,7 @@ public class User {
     }
 
     #[test]
-    fn companion_class_constructors_share_first_init_complexity() {
+    fn companion_class_constructors_have_their_own_complexity() {
         use crate::index::symbols::SymbolKind;
 
         let tmp = tempdir().unwrap();
@@ -488,14 +488,7 @@ class Dual {
                     && s.qualified_name.as_deref() == Some("com.example.Dual.<init>")
             })
             .expect("Dual.<init>");
-        let first = widget_init.cyclomatic_complexity;
-        assert!(
-            first.unwrap_or(0) >= 2,
-            "Widget constructor if must score; widget={widget_init:?}"
-        );
-        assert_eq!(
-            dual_init.cyclomatic_complexity, first,
-            "companion Dual.<init> shares the first <init> score; widget={widget_init:?} dual={dual_init:?}"
-        );
+        assert_eq!(widget_init.cyclomatic_complexity, Some(2));
+        assert_eq!(dual_init.cyclomatic_complexity, Some(3));
     }
 }
