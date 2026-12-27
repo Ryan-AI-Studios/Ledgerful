@@ -7,6 +7,7 @@ use crate::cli::AdrSubcommands;
 use crate::commands::helpers::{get_layout, load_ledger_config};
 use crate::ledger::adr::{generate_madr_content, slugify_summary};
 use crate::ledger::db::LedgerDb;
+use crate::ledger::federation::is_own_entry;
 use crate::ledger::transaction::TransactionManager;
 use crate::ledger::types::{AdrMetadataUpdate, AdrStatus};
 use crate::output::json;
@@ -88,9 +89,11 @@ fn execute_export(
     days: Option<u64>,
     layout: &crate::state::layout::Layout,
 ) -> Result<()> {
-    let entries = manager
+    let mut entries = manager
         .get_adr_entries(days)
         .map_err(|e| miette::miette!("{}", e))?;
+    // The decision of a linked project is no decision of this one.
+    entries.retain(is_own_entry);
 
     if entries.is_empty() {
         println!(
