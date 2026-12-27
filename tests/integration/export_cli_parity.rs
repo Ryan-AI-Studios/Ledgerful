@@ -6,7 +6,8 @@
 use crate::common::{DirGuard, TempEnv, non_interactive, setup_git_repo};
 use camino::Utf8Path;
 use ledgerful::commands::init::execute_init;
-use ledgerful::export::soc2::generate_soc2_export;
+use ledgerful::export::control_mapping::ControlSelector;
+use ledgerful::export::soc2::{generate_soc2_export, generate_soc2_export_with_options};
 use ledgerful::ledger::crypto::sign_ledger_entry_in;
 use ledgerful::state::layout::Layout;
 use ledgerful::state::storage::StorageManager;
@@ -715,4 +716,105 @@ fn export_evidence__extra_genesis_signed_head__signed_head_only() {
     let status = disclosure["chainContinuityStatus"].as_str().unwrap();
     assert!(status.starts_with("signed-head-only:"), "{status}");
     assert!(!status.starts_with("verified:"), "{status}");
+}
+
+#[test]
+#[serial(cwd, env)]
+#[allow(non_snake_case)]
+fn export_evidence__linked_project_entries__left_out() {
+    let _non_interactive = non_interactive();
+    let repo = setup_export_repo();
+    seed_export_ledger(&repo);
+    let layout = Layout::new(&repo.root);
+    let selector = ControlSelector::new(vec!["CC8.1".to_string()]);
+    let export = || {
+        let zip = generate_soc2_export_with_options(&layout, false, None, Some(&selector))
+            .expect("export should succeed");
+        extract_zip_members(&zip)
+    };
+
+    let before = export();
+    assert!(!before.contains_key("index.md"));
+
+    let count: i64 = rusqlite::Connection::open(&repo.db_path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM ledger_entries WHERE origin = 'LOCAL'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    crate::common::insert_sibling_entry(
+        &repo.db_path,
+        "tx-linked-early",
+        "ARCHITECTURE",
+        "2026-06-20T07:00:00Z",
+    );
+    crate::common::insert_sibling_entry(
+        &repo.db_path,
+        "tx-linked-late",
+        "IMPLEMENTATION",
+        "2999-01-01T00:00:00Z",
+    );
+    let after = export();
+
+    assert_eq!(after["ledger.csv"], before["ledger.csv"]);
+    assert_eq!(
+        after["control-lens/index.json"],
+        before["control-lens/index.json"]
+    );
+    let adr_names = |members: &BTreeMap<String, Vec<u8>>| -> Vec<String> {
+        members
+            .keys()
+            .filter(|name| name.starts_with("adr/"))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(adr_names(&after), adr_names(&before));
+
+    let cover = String::from_utf8_lossy(&after["control-lens/cover.md"]).into_owned();
+    assert!(
+        cover.contains(&format!("({count} ledger entries)")),
+        "{cover}"
+    );
+
+    let manifest: serde_json::Value = serde_json::from_slice(&after["manifest.json"]).unwrap();
+    assert_eq!(manifest["entryCount"].as_i64(), Some(count));
+    assert_eq!(
+        manifest["gateModeDisclosure"],
+        gate_mode_disclosure_from_zip_members(&before)
+    );
+
+    let head = |members: &BTreeMap<String, Vec<u8>>| {
+        let head: serde_json::Value = serde_json::from_slice(&members["chain_head.json"]).unwrap();
+        (
+            head["latest_entry_hash"].clone(),
+            head["genesis"].clone(),
+            head["length"].clone(),
+        )
+    };
+    assert_eq!(head(&after), head(&before));
+
+    let index = String::from_utf8_lossy(&after["index.md"]).into_owned();
+    assert!(
+        index.contains("Left out: 2 ledger entries of linked projects."),
+        "{index}"
+    );
+
+    // What team sync brought from another device is the project's own.
+    crate::common::insert_synced_entry(
+        &repo.db_path,
+        "tx-synced",
+        "ARCHITECTURE",
+        "2998-01-01T00:00:00Z",
+    );
+    let synced = export();
+    let manifest: serde_json::Value = serde_json::from_slice(&synced["manifest.json"]).unwrap();
+    assert_eq!(manifest["entryCount"].as_i64(), Some(count + 1));
+    assert_eq!(adr_names(&synced).len(), adr_names(&before).len() + 1);
+}
+
+fn gate_mode_disclosure_from_zip_members(members: &BTreeMap<String, Vec<u8>>) -> serde_json::Value {
+    let manifest: serde_json::Value = serde_json::from_slice(&members["manifest.json"]).unwrap();
+    manifest["gateModeDisclosure"].clone()
 }

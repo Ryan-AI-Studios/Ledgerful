@@ -23,7 +23,7 @@ const REDACTED_FIELDS: &[&str] = &[
     "\"author\":",
 ];
 
-fn run_ledgerful_binary(dir: &Path, args: &[&str]) {
+fn run_ledgerful_binary(dir: &Path, args: &[&str]) -> String {
     let ledgerful_bin = std::env!("CARGO_BIN_EXE_ledgerful");
     let output = Command::new(ledgerful_bin)
         .args(args)
@@ -37,6 +37,7 @@ fn run_ledgerful_binary(dir: &Path, args: &[&str]) {
         args.join(" "),
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn export_public_in_repo(repo: &Path, output_dir: &str, sign: bool) {
@@ -645,4 +646,231 @@ fn export_public__verifier_html__dom_safe_no_innerhtml_entry_fields() {
         index.contains("<table>") && index.contains("</table>"),
         "index.html must contain the browse table"
     );
+}
+
+#[test]
+#[serial(env, cwd)]
+#[allow(non_snake_case)]
+fn export_public__linked_project_entries__left_out_of_bundle() {
+    let _env_non_interactive = non_interactive();
+    let tmp = tempdir().unwrap();
+    let root = Utf8Path::from_path(tmp.path()).unwrap();
+    setup_git_repo(tmp.path());
+
+    let _guard = DirGuard::from_utf8(root);
+    run_ledgerful_binary(tmp.path(), &["init"]);
+
+    fs::write(tmp.path().join("a.txt"), "hello").unwrap();
+    crate::common::git_add_and_commit_no_verify(tmp.path(), "initial commit");
+
+    let key_dir = tmp.path().join("bot-keys");
+    let key_arg = key_dir.to_string_lossy().to_string();
+    let export = |out: &str| {
+        run_ledgerful_binary(
+            tmp.path(),
+            &[
+                "ledger",
+                "export-public",
+                "--output",
+                out,
+                "--key",
+                &key_arg,
+            ],
+        )
+    };
+
+    let stdout_before = export("bundle-before");
+    assert!(!stdout_before.contains("left out"), "{stdout_before}");
+
+    let db_path = tmp
+        .path()
+        .join(".ledgerful")
+        .join("state")
+        .join("ledger.db");
+    let (count, earliest, latest): (i64, String, String) = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*), MIN(committed_at), MAX(committed_at) \
+             FROM ledger_entries WHERE origin = 'LOCAL'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert!(count > 0, "test needs a local entry");
+
+    crate::common::insert_sibling_entry(
+        &db_path,
+        "tx-linked-early",
+        "IMPLEMENTATION",
+        "1999-01-01T00:00:00Z",
+    );
+    crate::common::insert_sibling_entry(
+        &db_path,
+        "tx-linked-late",
+        "ARCHITECTURE",
+        "2999-01-01T00:00:00Z",
+    );
+
+    let stdout = export("bundle-after");
+    assert!(
+        stdout.contains("left out 2 entries of linked projects"),
+        "{stdout}"
+    );
+
+    let before: serde_json::Value = serde_json::from_slice(&read_bundle_file(
+        tmp.path(),
+        "bundle-before",
+        "manifest.json",
+    ))
+    .unwrap();
+    let after: serde_json::Value = serde_json::from_slice(&read_bundle_file(
+        tmp.path(),
+        "bundle-after",
+        "manifest.json",
+    ))
+    .unwrap();
+    assert_eq!(after["entryCount"].as_i64(), Some(count));
+    assert_eq!(
+        after["timeRange"]["earliest"].as_str(),
+        Some(earliest.as_str())
+    );
+    assert_eq!(after["timeRange"]["latest"].as_str(), Some(latest.as_str()));
+    assert_eq!(after["generatedAt"].as_str(), Some(latest.as_str()));
+    assert_eq!(after["chainHead"], before["chainHead"]);
+
+    for name in ["entries.ndjson", "index.html"] {
+        assert_eq!(
+            read_bundle_file(tmp.path(), "bundle-after", name),
+            read_bundle_file(tmp.path(), "bundle-before", name),
+            "{name} must not change with linked project entries"
+        );
+    }
+
+    // What team sync brought from another device is the project's own.
+    crate::common::insert_synced_entry(
+        &db_path,
+        "tx-synced",
+        "IMPLEMENTATION",
+        "2998-01-01T00:00:00Z",
+    );
+    let stdout = export("bundle-synced");
+    assert!(
+        stdout.contains("left out 2 entries of linked projects"),
+        "{stdout}"
+    );
+    let synced: serde_json::Value = serde_json::from_slice(&read_bundle_file(
+        tmp.path(),
+        "bundle-synced",
+        "manifest.json",
+    ))
+    .unwrap();
+    assert_eq!(synced["entryCount"].as_i64(), Some(count + 1));
+}
+
+#[test]
+#[serial(env, cwd)]
+#[allow(non_snake_case)]
+fn export_public__leave_out__entry_absent_and_counted_and_bad_ids_refused() {
+    let _env_non_interactive = non_interactive();
+    let tmp = tempdir().unwrap();
+    let root = Utf8Path::from_path(tmp.path()).unwrap();
+    setup_git_repo(tmp.path());
+
+    let _guard = DirGuard::from_utf8(root);
+    run_ledgerful_binary(tmp.path(), &["init"]);
+
+    fs::write(tmp.path().join("a.txt"), "hello").unwrap();
+    crate::common::git_add_and_commit_no_verify(tmp.path(), "first commit");
+    fs::write(tmp.path().join("b.txt"), "world").unwrap();
+    crate::common::git_add_and_commit_no_verify(tmp.path(), "second commit");
+
+    let db_path = tmp
+        .path()
+        .join(".ledgerful")
+        .join("state")
+        .join("ledger.db");
+    let (count, left_out_id): (i64, String) = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*), MIN(tx_id) FROM ledger_entries WHERE origin = 'LOCAL'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(count > 0, "test needs a local entry");
+    crate::common::insert_sibling_entry(
+        &db_path,
+        "txlinked",
+        "IMPLEMENTATION",
+        "2999-01-01T00:00:00Z",
+    );
+
+    let key_arg = tmp.path().join("bot-keys").to_string_lossy().to_string();
+    let list = tmp.path().join("leave-out.txt");
+    fs::write(
+        &list,
+        format!("\u{feff}# private\r\n\r\n  {left_out_id}  \r\n{left_out_id}\r\n"),
+    )
+    .unwrap();
+    let stdout = run_ledgerful_binary(
+        tmp.path(),
+        &[
+            "ledger",
+            "export-public",
+            "--output",
+            "bundle-less",
+            "--key",
+            &key_arg,
+            "--leave-out",
+            "leave-out.txt",
+        ],
+    );
+    assert!(
+        stdout.contains("left 1 of this project's own entries out"),
+        "{stdout}"
+    );
+
+    let manifest: serde_json::Value = serde_json::from_slice(&read_bundle_file(
+        tmp.path(),
+        "bundle-less",
+        "manifest.json",
+    ))
+    .unwrap();
+    assert_eq!(manifest["entryCount"].as_i64(), Some(count - 1));
+    for name in ["entries.ndjson", "index.html"] {
+        let text = String::from_utf8(read_bundle_file(tmp.path(), "bundle-less", name)).unwrap();
+        assert!(
+            !text.contains(&left_out_id),
+            "{name} has the left out entry"
+        );
+    }
+    let readme =
+        String::from_utf8(read_bundle_file(tmp.path(), "bundle-less", "README.md")).unwrap();
+    assert!(
+        readme.contains("The publisher left 1 of this project's own entries out"),
+        "{readme}"
+    );
+
+    // An unknown id and the id of a linked project's entry both stop the export.
+    for bad_id in ["txunknown", "txlinked"] {
+        fs::write(&list, format!("{bad_id}\n")).unwrap();
+        let output = Command::new(std::env!("CARGO_BIN_EXE_ledgerful"))
+            .args([
+                "ledger",
+                "export-public",
+                "--output",
+                "bundle-refused",
+                "--key",
+                &key_arg,
+                "--leave-out",
+                "leave-out.txt",
+            ])
+            .current_dir(tmp.path())
+            .env("LEDGERFUL_NON_INTERACTIVE", "1")
+            .output()
+            .expect("ledgerful binary should be runnable");
+        assert!(!output.status.success(), "{bad_id} must be refused");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(bad_id));
+        assert!(!tmp.path().join("bundle-refused").exists());
+    }
 }
