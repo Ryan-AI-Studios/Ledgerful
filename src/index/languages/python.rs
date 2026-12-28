@@ -5,7 +5,7 @@ mod observability;
 mod routes;
 mod symbols;
 pub use calls::extract_calls;
-pub(crate) use calls::{capture_names, parameter_names, target_names};
+pub(crate) use calls::{as_names, capture_names, imported_names, parameter_names, target_names};
 pub use models::extract_data_models;
 pub use observability::{
     extract_error_handling, extract_logging_patterns, extract_telemetry_patterns,

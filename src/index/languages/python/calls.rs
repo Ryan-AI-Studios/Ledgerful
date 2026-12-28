@@ -71,7 +71,7 @@ fn collect_py_call_edges<'t>(
                         let mut evidence = format!("call_expr:{name}()");
                         // `Kit()` of a class of the file (0822).
                         if call_kind == CallKind::Direct
-                            && let Some(mark) = constructed_mark(node, above, &name, scopes)
+                            && let Some(mark) = constructed_mark(&name, scopes)
                         {
                             evidence.push_str(&mark);
                         }
@@ -447,7 +447,7 @@ fn bound_by_value(
 }
 
 /// The names after `as` of a `with` statement or an `except` clause.
-fn as_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
+pub(crate) fn as_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
     let mut targets = Vec::new();
     targets.extend(node.child_by_field_name("alias"));
     let mut cursor = node.walk();
@@ -475,27 +475,9 @@ fn as_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
 }
 
 /// The mark of `name()` when it constructs a class of the file (0822).
-fn constructed_mark(
-    call: tree_sitter::Node,
-    above: &[tree_sitter::Node],
-    name: &str,
-    scopes: &mut Scopes,
-) -> Option<String> {
+fn constructed_mark(name: &str, scopes: &Scopes) -> Option<String> {
     if !scopes.classes.has(name) {
         return None;
-    }
-    // A function or an import of the name around the call is what it means.
-    let mut child = call;
-    for &node in above.iter().rev() {
-        if matches!(node.kind(), "function_definition" | "lambda")
-            && node.child_by_field_name("body") == Some(child)
-        {
-            let scope = scopes.of(node, name);
-            if scope.function || scope.imported {
-                return None;
-            }
-        }
-        child = node;
     }
     Some(match scopes.classes.init_of(name)? {
         Ok(class) => format!("{INIT_EVIDENCE}{class}.__init__"),
@@ -545,7 +527,7 @@ fn super_mark(
 }
 
 /// The names that an `import` or `from .. import` statement binds.
-fn imported_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
+pub(crate) fn imported_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
     let mut cursor = node.walk();
     node.children_by_field_name("name", &mut cursor)
         .filter_map(|name| {
@@ -1155,9 +1137,7 @@ class A:\n    def __init__(self):\n        pass\n\
 class B(A):\n    pass\n\
 class C(D):\n    def __init__(self):\n        super().__init__()\n\
 class E(A, D):\n    def __init__(self):\n        super().__init__()\n\
-def f():\n    A()\n    B()\n    D()\n\
-def g(A):\n    A()\n\
-def h():\n    def B():\n        pass\n    B()\n";
+def f():\n    A()\n    B()\n    D()\n";
         let found: Vec<String> = extract_calls(Path::new("a.py"), content, &[])
             .unwrap()
             .into_iter()
@@ -1172,6 +1152,57 @@ def h():\n    def B():\n        pass\n    B()\n";
                 "call_expr:B() #init:A.__init__",
             ]
         );
+    }
+
+    /// Whatever else the file calls `K`, and wherever: no constructor by that name.
+    #[test]
+    fn a_class_name_that_is_bound_twice_marks_nothing() {
+        let init = "    def __init__(self):\n        ";
+        let class = format!("class K:\n{init}pass\n");
+        let uses = format!("class M(K):\n{init}super().__init__()\ndef u():\n    K()\n");
+        let marks = |content: &str| {
+            extract_calls(Path::new("a.py"), content, &[])
+                .unwrap()
+                .iter()
+                .filter(|e| e.evidence.contains("#init:K."))
+                .count()
+        };
+        assert_eq!(marks(&format!("{class}{uses}")), 2);
+        for other in [
+            "def f():\n    K = make()\n",
+            "def f():\n    K: int = 1\n",
+            "def f():\n    K += 1\n",
+            "def f():\n    a, (K, b) = c\n",
+            "def f():\n    if (K := g()):\n        pass\n",
+            "def f():\n    from m import K\n",
+            "def f():\n    import a as K\n",
+            "def f():\n    def K():\n        pass\n",
+            "def f():\n    class K:\n        pass\n",
+            "def f(K):\n    pass\n",
+            "def f(a, *K):\n    pass\n",
+            "def f(K: int = 1):\n    pass\n",
+            "f = lambda K: 1\n",
+            "for K in a:\n    pass\n",
+            "f = [K for K in a]\n",
+            "with a as K:\n    pass\n",
+            "try:\n    pass\nexcept E as K:\n    pass\n",
+            "match a:\n    case [K]:\n        pass\n",
+            "match a:\n    case P(x=K):\n        pass\n",
+            "class N:\n    K = 1\n",
+            "class N:\n    def K(self):\n        pass\n",
+            "from m import K\n",
+            "K = 1\n",
+        ] {
+            assert_eq!(marks(&format!("{class}{other}{uses}")), 0, "{other}");
+        }
+        // These bind nothing else.
+        for same in [
+            "def f():\n    global K\n    return K\n",
+            "def f(a: K, b=K):\n    a.K = K\n    a[K] = 1\n    return g(K=1)\n",
+            "match a:\n    case K():\n        pass\n",
+        ] {
+            assert_eq!(marks(&format!("{class}{same}{uses}")), 2, "{same}");
+        }
     }
 
     #[test]

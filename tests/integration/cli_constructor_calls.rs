@@ -33,7 +33,7 @@ const SCRIPTS: [(&str, &str); 8] = [
         "lib/other.js",
         "class Other { constructor() {} }\nmodule.exports = Other;\n",
     ),
-    // A base class that is something else where the class stands.
+    // A base class that the file binds more than once gives no link.
     (
         "shade.js",
         "const Base = require('./lib/list');\n\
@@ -79,7 +79,7 @@ const SCRIPTS: [(&str, &str); 8] = [
     ),
 ];
 
-const SCRIPT_LINKS: [&str; 13] = [
+const SCRIPT_LINKS: [&str; 12] = [
     "app.js:inner -> lib/list.js:List.constructor",
     "app.js:loaded -> lib/list.js:List.constructor",
     "app.js:main -> lib/kit.js:Main.constructor",
@@ -91,7 +91,6 @@ const SCRIPT_LINKS: [&str; 13] = [
     "own.js:Own.make -> own.js:Own.constructor",
     "own.js:loading -> own.js:load",
     "own.js:mid -> own.js:Own.constructor",
-    "shade.js:Part.constructor -> lib/other.js:Other.constructor",
     "shade.js:Sole.constructor -> lib/other.js:Other.constructor",
 ];
 
@@ -156,8 +155,8 @@ const PYTHON: [(&str, &str); 3] = [
          def raised():\n\
          \x20   raise Oops(1)\n\
          \n\
-         def hidden(Kit):\n\
-         \x20   Kit(1)\n",
+         def hidden(K):\n\
+         \x20   K(1)\n",
     ),
 ];
 
