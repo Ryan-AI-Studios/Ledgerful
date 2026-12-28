@@ -198,8 +198,6 @@ fn collect_ts_call_edges<'t>(
                         let mut evidence = format!("method_call:{full_text}");
                         if let Some(class) = new_receiver(callee, content)
                             && !callee_name.contains('.')
-                            && !bound_by_value(node, above, class, scopes)
-                            && !declared_local(above, class, scopes)
                         {
                             evidence.push_str(NEW_EVIDENCE);
                             evidence.push_str(class);

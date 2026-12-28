@@ -1,4 +1,5 @@
 use super::*;
+use crate::index::call_facts::LOOSE_CALLS;
 use crate::index::resolve::{Family, file_family};
 
 impl<'a> ConfidenceScorer<'a> {
@@ -164,6 +165,16 @@ impl<'a> ConfidenceScorer<'a> {
             {
                 names.insert(name.to_string());
             }
+        }
+        // Outside a function there is no edge, whether it is linked or not.
+        let mut stmt = conn
+            .prepare("SELECT source_path FROM file_bindings WHERE bound_name = ?1")
+            .into_diagnostic()?;
+        let rows = stmt
+            .query_map([LOOSE_CALLS], |row| row.get::<_, String>(0))
+            .into_diagnostic()?;
+        for row in rows {
+            names.extend(row.into_diagnostic()?.lines().map(str::to_string));
         }
         let mut targets = HashSet::new();
         if names.is_empty() {

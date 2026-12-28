@@ -11,7 +11,7 @@
 //! its functions stand, see `languages::rust::use_places`.
 
 use crate::index::bindings::{FileBinding, sort_bindings};
-use crate::index::languages::typescript::select_ts_language;
+use crate::index::languages::typescript::{hosted_function, select_ts_language};
 use crate::index::module_exports;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -44,6 +44,10 @@ pub(crate) const GLOBS_IN: &str = "#use:*";
 /// `try: from fast import f` and `except ImportError: from slow import f`. The
 /// row holds all of them, one to a line.
 pub(crate) const ALSO_FROM: &str = "#also:";
+/// The row with the names of the methods that a script calls outside its named
+/// functions, one to a line: no edge says so when such a call is not linked
+/// (0818).
+pub(crate) const LOOSE_CALLS: &str = "#calls";
 /// The kind of a row for a name that an assignment or a re-export takes from a
 /// module. Unlike an import, it says nothing about `name.other()`.
 pub(crate) const ASSIGNED: &str = "assigned";
@@ -72,6 +76,8 @@ struct Read<'c> {
     declared: BTreeSet<&'c str>,
     /// The names of Python's `global` statements.
     globals: BTreeSet<&'c str>,
+    /// See [`LOOSE_CALLS`].
+    loose: BTreeSet<&'c str>,
     module: bool,
     open: bool,
 }
@@ -103,20 +109,28 @@ pub(crate) fn add_call_facts(
     let mut read = Read::default();
     let mut cursor = tree.walk();
     // Without recursion: a generated file can nest deeper than the stack. With
-    // each node, whether it is inside a Python function or a `declare`.
-    let mut nodes = vec![(tree.root_node(), false)];
-    while let Some((node, inside)) = nodes.pop() {
+    // each node, whether it is inside a Python function or a `declare`, and
+    // whether inside a script's function with a name.
+    let mut nodes = vec![(tree.root_node(), false, false)];
+    while let Some((node, inside, named)) = nodes.pop() {
         if python {
             read_python(node, inside, content, &mut read);
         } else {
             read_script(node, inside, content, &mut read);
+            if !named {
+                read.loose.extend(called_method(node, content));
+            }
         }
+        let named = named || (!python && is_named_function(node, content));
         let inside = inside
             || matches!(
                 node.kind(),
                 "function_definition" | "lambda" | "ambient_declaration"
             );
-        nodes.extend(node.children(&mut cursor).map(|child| (child, inside)));
+        nodes.extend(
+            node.children(&mut cursor)
+                .map(|child| (child, inside, named)),
+        );
     }
 
     let row = |bound_name: String| FileBinding {
@@ -134,6 +148,12 @@ pub(crate) fn add_call_facts(
     }
     if read.open {
         rows.push(row(OPEN_NAMES.to_string()));
+    }
+    if !read.loose.is_empty() {
+        rows.push(FileBinding {
+            source_path: read.loose.iter().copied().collect::<Vec<_>>().join("\n"),
+            ..row(LOOSE_CALLS.to_string())
+        });
     }
     rows.extend(
         read.declared
@@ -348,6 +368,28 @@ fn is_globals(node: Node, content: &str) -> bool {
         && node
             .child_by_field_name("function")
             .is_some_and(|function| text(function, content) == "globals")
+}
+
+/// `name` of the call `x.name(..)`.
+fn called_method<'c>(node: Node, content: &'c str) -> Option<&'c str> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let callee = unwrapped(node.child_by_field_name("function")?);
+    if callee.kind() != "member_expression" {
+        return None;
+    }
+    let name = callee.child_by_field_name("property")?;
+    Some(text(name, content))
+}
+
+/// Whether the index has the function `node`, or the one that it holds, so that
+/// the calls inside have a caller.
+fn is_named_function(node: Node, content: &str) -> bool {
+    matches!(
+        node.kind(),
+        "function_declaration" | "generator_function_declaration" | "method_definition"
+    ) || hosted_function(node, content).is_some()
 }
 
 fn read_script<'c>(node: Node, ambient: bool, content: &'c str, read: &mut Read<'c>) {
@@ -679,6 +721,16 @@ mod tests {
             ["#name:a", "#name:b", "#read"]
         );
         assert_eq!(facts("a.js", "function f() {}\n"), ["#read"]);
+        // The calls of methods that have no function of the index around them.
+        assert_eq!(
+            facts(
+                "a.js",
+                "own.get(1).trim();\non(() => { own?.add(); });\nplain();\n\
+                 function f() { own.inner(); }\nconst g = () => own.inner();\n\
+                 class A { m() { own.inner(); } }\n"
+            ),
+            ["#calls=add\nget\ntrim", "#read"]
+        );
         assert!(facts("a.rs", "fn f() {}\n").is_empty());
     }
 }

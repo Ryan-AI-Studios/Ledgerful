@@ -53,7 +53,7 @@ const FILES: [(&str, &str); 5] = [
     ),
 ];
 
-const LINKS: [&str; 11] = [
+const LINKS: [&str; 12] = [
     "app.js:chained -> lib/list.js:List.only:4",
     "app.js:go -> app.js:go:5",
     "app.js:made -> lib/list.js:List.of:5",
@@ -62,6 +62,7 @@ const LINKS: [&str; 11] = [
     "k1.js:one -> k1.js:Kit.open:1",
     "k2.js:two -> k2.js:Kit.open:2",
     "lib/list.js:List.each -> lib/list.js:List.each:3",
+    "lib/list.js:List.peek -> lib/list.js:List.push:2",
     "lib/list.js:List.push -> lib/list.js:note:9",
     "lib/list.js:fill -> lib/list.js:List.map:8",
     "lib/list.js:fill -> lib/list.js:List.of:5",

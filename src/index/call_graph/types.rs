@@ -109,15 +109,18 @@ pub(crate) fn this_mark(evidence: &str) -> Option<ThisMark<'_>> {
     named(base).then_some(ThisMark::Base(base))
 }
 
-/// The evidence as it is stored and shown: without the mark of [`this_mark`].
-/// Calls are never resolved again from stored rows.
+/// The evidence as it is stored and shown, without a mark at its end that only
+/// the resolver reads. Calls are never resolved again from stored rows.
 pub(crate) fn stored_evidence(evidence: &str) -> &str {
-    if this_mark(evidence).is_none() {
-        return evidence;
+    if this_mark(evidence).is_some() || constructed(evidence).is_some() {
+        return evidence
+            .rsplit_once(" #")
+            .map_or(evidence, |(text, _)| text);
     }
     evidence
-        .rsplit_once(" #")
-        .map_or(evidence, |(text, _)| text)
+        .strip_suffix(ITSELF_EVIDENCE)
+        .or_else(|| evidence.strip_suffix(OWN_EVIDENCE))
+        .unwrap_or(evidence)
 }
 
 /// Before the module in the evidence of `require('./a')(..)` (0814).
@@ -315,9 +318,16 @@ mod this_mark_tests {
         assert_eq!(this_mark(base), Some(ThisMark::Base("B")));
         assert_eq!(stored_evidence(base), "value:this.a");
         // A text of a call that only looks like a mark.
-        for plain in ["method_call:a(' #this:A.b')", "call_expr:a() #own"] {
+        for plain in ["method_call:a(' #this:A.b')", "call_expr:a()"] {
             assert_eq!(this_mark(plain), None, "{plain}");
             assert_eq!(stored_evidence(plain), plain);
+        }
+        for (marked, stored) in [
+            ("call_expr:a() #own", "call_expr:a()"),
+            ("value:a #itself", "value:a"),
+            ("method_call:new A().b() #new:A", "method_call:new A().b()"),
+        ] {
+            assert_eq!(stored_evidence(marked), stored);
         }
     }
 }

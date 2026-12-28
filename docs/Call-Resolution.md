@@ -343,13 +343,14 @@ In TypeScript and JavaScript these calls name the class or function `X` of the m
   followed as for [a call through a module](#a-call-through-a-module-0803), also through
   files that pass `X` on, and the call goes to the method `name` that the file of `X` writes
   for it. A parameter or another variable `X` around the call is not the import.
-- `new X(..).name()` with an imported `X` or one that the file declares.
+- `new X(..).name()` with an imported `X`, also of a `require` inside the function, or one
+  that the file declares.
 - `X.name()` in a file with an `X.name` goes to that one, also when another file has the
   same pair. There a parameter or local variable `X` is not told apart from `X`.
 
 A method that only a base class of `X` has is not found this way; inside a class see
-[`this.name()`](#thisname-and-supername-0816). An import that leads to a
-file without the method leaves `X.name()` unlinked.
+[`this.name()`](#thisname-and-supername-0816). An `import` that leads to a file without the
+method, or to a package, leaves `X.name()` unlinked; after a `require` the next rule holds.
 
 Without such a name the only method of the project with the name is meant:
 `expression.name()` goes to the only method `name`, `X.name()` to the only `X.name`. Not
@@ -360,7 +361,7 @@ calls of such a method on a value, as in `makeList().push(x)`. `require('./file'
 still goes to a method of that file.
 
 `dead-code` does not score a method of a script as unreachable when some call `x.name()` of
-its name has no known target.
+its name has no known target, or stands outside the functions that have a name.
 
 ### `this.name()` and `super.name()` (0816)
 

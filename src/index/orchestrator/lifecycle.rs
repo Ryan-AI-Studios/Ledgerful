@@ -1160,8 +1160,9 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// JSX (0785), with a row for each function of one name (0796) and with what
 /// they say about their plain calls (0799), with its generators, function
 /// expressions and `exports.name` as functions (0802), with what they give
-/// to a file that imports them as a module (0803), and with the function that
-/// `module.exports = ..` gives out (0814).
+/// to a file that imports them as a module (0803), with the function that
+/// `module.exports = ..` gives out (0814), with the methods that they write on a
+/// prototype (0815), and with the classes that they give out (0818).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
 const SCRIPT_FACTS: &str = "9";
 
