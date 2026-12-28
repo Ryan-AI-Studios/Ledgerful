@@ -1362,7 +1362,8 @@ mod tests {
                     .enumerate()
                     .map(|(id, (file_id, qn))| {
                         let bare = qn.rsplit('.').next().unwrap();
-                        cand(id as i64, *file_id, bare, qn, "Function")
+                        let kind = if *qn == bare { "Function" } else { "Method" };
+                        cand(id as i64, *file_id, bare, qn, kind)
                     })
                     .collect(),
             );

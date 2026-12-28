@@ -42,12 +42,18 @@ fn answer(
         for function in *functions {
             let id = targets.len() as i64;
             let bare = function.rsplit('.').next().unwrap();
+            // As the index has them: only in Rust a method is a `Function`.
+            let kind = if function.contains('.') && !path.ends_with(".rs") {
+                "Method"
+            } else {
+                "Function"
+            };
             candidates.push(resolve_candidate_from_row(
                 id,
                 file_id,
                 bare.to_string(),
                 function.to_string(),
-                "Function".to_string(),
+                kind.to_string(),
             ));
             targets.push(format!("{path}:{function}"));
         }
