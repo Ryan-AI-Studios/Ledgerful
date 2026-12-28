@@ -1,4 +1,5 @@
-use super::common::{exported_name, function_value, is_function, module_function};
+use super::common::{exported_name, function_value, is_function};
+use crate::index::module_exports::module_function;
 use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
@@ -1404,6 +1405,18 @@ mod tests {
             (
                 "module.exports = function a() {};\n\
                  try { module.exports = { b: 1 }; } catch (e) {}",
+                &["a src.lib.a@1 pub"],
+            ),
+            (
+                "module.exports = function a() {};\n(module.exports = { b: 1 }) && x;",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\nmodule.exports = { b: 'module.exports' };",
+                &[],
+            ),
+            (
+                "exports = module.exports = function a() {};\nmodule.exports = exports;",
                 &["a src.lib.a@1 pub"],
             ),
             (

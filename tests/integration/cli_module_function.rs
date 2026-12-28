@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 15] = [
+const FILES: [(&str, &str); 18] = [
     // Its own name is seen inside it only.
     (
         "lib/load.js",
@@ -88,9 +88,21 @@ const FILES: [(&str, &str); 15] = [
         "lib/self.js",
         "module.exports = exports.count = function count(n) { return n ? count(n - 1) : 0; };\n",
     ),
+    // The module stays the function, with more properties.
+    (
+        "lib/kept.js",
+        "module.exports = function kept() {};\n\
+         module.exports = Object.assign(module.exports, { a: 1 });\n",
+    ),
+    ("given.js", "export default function () {}\n"),
+    (
+        "user.js",
+        "const kept = require('./lib/kept');\nconst given = require('./given');\n\
+         function keeps() { kept(); }\nfunction asks() { given.default(); }\n",
+    ),
 ];
 
-const LINKS: [&str; 15] = [
+const LINKS: [&str; 17] = [
     "app.js:built -> lib/list.js:List:2",
     "app.js:direct -> lib/load.js:lib.load.load:1",
     "app.js:folder -> lib/dir/index.js:lib.dir.index.default:1",
@@ -106,6 +118,8 @@ const LINKS: [&str; 15] = [
     "lib/tree.js:lib.tree.default -> lib/tree.js:lib.tree.default:2",
     "page.jsx:Page -> lib/anon.js:lib.anon.default:1",
     "page.jsx:Page -> lib/load.js:lib.load.load:1",
+    "user.js:asks -> given.js:given.default:1",
+    "user.js:keeps -> lib/kept.js:lib.kept.kept:1",
 ];
 
 /// What `top.js` and `lib/wrapped.js` use outside any function.

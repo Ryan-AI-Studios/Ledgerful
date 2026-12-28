@@ -10,8 +10,8 @@ use tree_sitter::Parser;
 
 use super::common::{
     extract_ts_member_qualified, function_value, hosted_function, is_function, is_wrapper,
-    module_function,
 };
+use crate::index::module_exports::module_function;
 
 pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<Vec<CallEdge>> {
     if is_minified(path, content) {

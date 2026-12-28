@@ -26,6 +26,7 @@ use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property,
 use crate::index::languages::python::{capture_names, target_names};
 use crate::index::languages::typescript::function_value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use tree_sitter::Node;
 
 pub(crate) const GIVEN: &str = "#out";
@@ -413,6 +414,8 @@ struct Script<'c> {
     /// What `module.exports` itself can be: the last `module.exports = ..`, and
     /// each that is in a branch.
     itself: Vec<Whole<'c>>,
+    /// Where the last function stands that is written there.
+    written: Option<Range<usize>>,
 }
 
 impl<'c> Script<'c> {
@@ -435,6 +438,7 @@ impl<'c> Script<'c> {
         self.maybe_replaced = false;
         self.unknown = None;
         self.itself.clear();
+        self.written = None;
     }
 
     fn declare(&mut self, block: usize, name: &'c str, origin: Origin<'c>) {
@@ -568,8 +572,17 @@ impl<'c> Script<'c> {
     }
 }
 
-/// Returns the line of [`GIVEN_ITSELF`].
-fn read_script(root: Node, content: &str, given: &mut Given) -> Option<String> {
+/// The function that a script gives out as itself (0814): the last one that is
+/// written as `module.exports = ..`, unless another value surely replaces it.
+pub(crate) fn module_function<'t>(root: Node<'t>, content: &str) -> Option<Node<'t>> {
+    if !content.contains("module.exports") {
+        return None;
+    }
+    let written = script_of(root, content).written?;
+    function_value(root.descendant_for_byte_range(written.start, written.end)?)
+}
+
+fn script_of<'c>(root: Node, content: &'c str) -> Script<'c> {
     let mut read = Script {
         blocks: vec![0],
         ..Script::default()
@@ -665,6 +678,12 @@ fn read_script(root: Node, content: &str, given: &mut Given) -> Option<String> {
             _ => assignments(node, content, block, &mut read),
         }
     }
+    read
+}
+
+/// Returns the line of [`GIVEN_ITSELF`].
+fn read_script(root: Node, content: &str, given: &mut Given) -> Option<String> {
+    let mut read = script_of(root, content);
     read.assign();
 
     for &(name, origin) in read.exports.iter().chain(&read.common) {
@@ -852,7 +871,7 @@ fn declarations<'c>(
         let Some(name) = declarator.child_by_field_name("name") else {
             continue;
         };
-        let value = declarator.child_by_field_name("value");
+        let value = declarator.child_by_field_name("value").map(unwrapped);
         match name.kind() {
             "identifier" => {
                 let name = text(name, content);
@@ -1139,6 +1158,27 @@ fn export_ways<'t>(value: Node<'t>, content: &str) -> Vec<Way<'t>> {
     ways
 }
 
+/// Whether `module.exports = value` leaves the module what it was: also
+/// `Object.assign(module.exports, ..)` and `module.exports || {}`.
+fn keeps_module(value: Node, content: &str) -> bool {
+    let node = unwrapped(value);
+    let field = |name| node.child_by_field_name(name);
+    match node.kind() {
+        "member_expression" => text(node, content) == "module.exports",
+        "binary_expression" => {
+            field("operator").is_some_and(|operator| matches!(operator.kind(), "||" | "??"))
+                && field("left").is_some_and(|left| keeps_module(left, content))
+        }
+        "call_expression" => {
+            field("function").is_some_and(|called| text(called, content) == "Object.assign")
+                && field("arguments")
+                    .and_then(|arguments| parts(arguments).first().copied())
+                    .is_some_and(|target| keeps_module(target, content))
+        }
+        _ => false,
+    }
+}
+
 /// What `module.exports = value` makes the module itself; `targets` are those of
 /// the chain that it ends.
 fn whole_of<'c>(
@@ -1190,15 +1230,26 @@ fn common_assignment<'c>(
     {
         let inner = unwrapped(value);
         if text(inner, content) != "exports" {
+            let ways = export_ways(inner, content);
+            let same = keeps_module(inner, content);
             let ways = if branch {
-                export_ways(inner, content)
+                ways
             } else {
+                let before = (std::mem::take(&mut read.itself), read.written.take());
                 read.forget();
+                if same {
+                    (read.itself, read.written) = before;
+                }
                 // `exports = module.exports = ..` keeps them one.
                 read.replaced = !targets.iter().any(|(target, _)| *target == "exports");
                 vec![Way::Value(inner)]
             };
-            read.itself.push(whole_of(inner, &targets, content, block));
+            if !same {
+                read.itself.push(whole_of(inner, &targets, content, block));
+            }
+            if let Some(function) = function_value(inner) {
+                read.written = Some(function.byte_range());
+            }
             for way in ways {
                 match way {
                     Way::Kept => {}
@@ -1230,12 +1281,9 @@ fn common_assignment<'c>(
             }
             read.replaced = false;
             read.itself.push(Whole::Other);
-        } else {
-            if read.replaced || read.maybe_replaced {
-                read.forget();
-                read.replaced = false;
-            }
-            read.itself.clear();
+        } else if read.replaced || read.maybe_replaced {
+            read.forget();
+            read.replaced = false;
         }
     }
     for (target, right) in targets {
@@ -1795,6 +1843,23 @@ function unexported() {}
             ("exports = module.exports = function () {};", "expr  "),
             ("module.exports = exports.go = function () {};", "expr  go"),
             (
+                "module.exports = function load() {};\n\
+                 module.exports = Object.assign(module.exports, { a: 1 });",
+                "expr load ",
+            ),
+            (
+                "module.exports = function load() {};\nmodule.exports = module.exports || {};",
+                "expr load ",
+            ),
+            (
+                "exports = module.exports = function load() {};\nmodule.exports = exports;",
+                "expr load ",
+            ),
+            (
+                "const a = (module.exports = function load() {});",
+                "expr load ",
+            ),
+            (
                 "if (x) { module.exports = load; }\nfunction load() {}",
                 "def load",
             ),
@@ -1807,6 +1872,14 @@ function unexported() {}
             "const load = require('./load');\nmodule.exports = load;",
             "class Load {}\nmodule.exports = Load;",
             "module.exports = function () {};\nmodule.exports = { a };",
+            "module.exports = function () {};\n(module.exports = { a }) && b;",
+            "module.exports = function () {};\nconst b = (module.exports = { a });",
+            "module.exports = function () {};\nmodule.exports = exports;",
+            "module.exports = function () {};\nmodule.exports = { a: 'module.exports' };",
+            "module.exports = function () {};\nmodule.exports = wrap(module.exports);",
+            "module.exports = function () {};\nmodule.exports = { ...module.exports, a };",
+            "module.exports = function () {};\nmodule.exports = Object.assign({}, module.exports);",
+            "module.exports = function () {};\nmodule.exports = module.exports.default;",
             "function f() {}\nfunction g() {}\nmodule.exports = f;\nif (x) module.exports = g;",
             "if (x) module.exports = function () {};\nelse module.exports = function () {};",
             "function f() {}\nmodule.exports = f;\nif (x) module.exports = exports;",

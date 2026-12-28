@@ -11,6 +11,7 @@ use crate::index::bindings::BindingInfo;
 use crate::index::call_facts::{ASSIGNED, BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::languages::typescript::has_minified_name;
+use crate::index::module_exports::GIVEN_NAME;
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
 use crate::index::python_builtins::is_python_builtin;
 use crate::index::std_methods::is_std_method;
@@ -317,6 +318,18 @@ impl ResolveInput<'_> {
                         .is_none_or(|reach| reach.allows(c, self.caller_file_id))
             })
             .collect()
+    }
+
+    /// Whether `c` is a module function (0814) that no name with a dot means:
+    /// `lib.default()` does when the file gives out a `default`.
+    fn is_only_the_module(&self, c: &ResolveCandidate) -> bool {
+        let gives_default = || {
+            let rows = self
+                .imports
+                .and_then(|found| found.bindings.get(&c.file_id));
+            rows.is_some_and(|rows| rows.contains_key(&format!("{GIVEN_NAME}default")))
+        };
+        is_default_export(c) && !(c.symbol_name == "default" && gives_default())
     }
 
     /// A test, bench or example program is not part of the other code.
@@ -669,7 +682,7 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
         }
         // `lib.load()` is not the function that `lib.js` is (0814).
         if input.family(input.caller_file_id) == Some(Family::Script) {
-            qn_matches.retain(|c| !is_default_export(c));
+            qn_matches.retain(|c| !input.is_only_the_module(c));
         }
         match qn_matches.len() {
             1 if !multi_segment => return imports::settled(input, qn_matches[0]),

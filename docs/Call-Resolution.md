@@ -304,8 +304,8 @@ too when the file declares a function `load` outside any function or gives one o
 `exports.load = ..`. With its own name its qualified name is the path and that name, such as
 `lib.load.load` in `lib/load.js`; as `default` it is that of `export default`. Of several such
 assignments the last one counts, also of two branches. A later
-`module.exports = { .. }` that is in no branch leaves none, unless its value names
-`module.exports` again, as `Object.assign(module.exports, { .. })` does. A wrapped call,
+`module.exports = { .. }` that is in no branch leaves none, while `module.exports` itself,
+`Object.assign(module.exports, { .. })` and `module.exports || { .. }` keep it. A wrapped call,
 `module.exports = wrap(function () {})`, gives none. The own
 name means this function inside the expression only, where calls of it are recursion. A
 call by name from elsewhere never means it.
