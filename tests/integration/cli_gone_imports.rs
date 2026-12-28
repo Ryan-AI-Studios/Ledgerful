@@ -454,6 +454,16 @@ fn a_name_that_is_gone_is_high__slow() {
                 expected: &["b.py imports load from a"],
             },
             Case {
+                name: "py name of a project that its manifest names",
+                base: &[
+                    ("pyproject.toml", "[project]\nname = \"shop\"\n"),
+                    ("src/shop/__init__.py", "LIMIT = 1\nRATE = 2\n"),
+                    ("tests/test_a.py", "from shop import LIMIT\nprint(LIMIT)\n"),
+                ],
+                edits: &[("src/shop/__init__.py", Some("RATE = 2\n"))],
+                expected: &["tests/test_a.py imports LIMIT from shop"],
+            },
+            Case {
                 name: "py relative import from the package",
                 base: &[
                     ("pkg/__init__.py", "LIMIT = 1\n"),
