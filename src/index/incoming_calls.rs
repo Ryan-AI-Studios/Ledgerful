@@ -46,12 +46,24 @@ fn itself_row(conn: &Connection, file_id: i64) -> Result<Option<String>> {
 
 /// `row` when the function of these names is the module by it. Then the link
 /// goes with a change of the row: the module can be another function now.
-fn itself_of(row: &Option<String>, name: &str, qualified_name: &str) -> Option<String> {
+fn itself_of(
+    row: &Option<String>,
+    name: &str,
+    qualified_name: &str,
+    symbol_kind: &str,
+) -> Option<String> {
     let line = row.as_deref()?;
     let mut parts = line.split('\t');
     let named = match (parts.next()?, parts.next()?) {
         ("def", declared) => declared == qualified_name,
-        _ => qualified_name.ends_with(".default") || parts.next() == Some(name),
+        // A function written there is the only one of a script with a `.` in its
+        // qualified name; `one::help` is inside another.
+        _ => {
+            (symbol_kind == "Function"
+                && qualified_name.contains('.')
+                && !qualified_name.contains("::"))
+                || parts.next() == Some(name)
+        }
     };
     named.then(|| line.to_string())
 }
@@ -231,7 +243,7 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
                 callee_file_id: file_id,
                 source: symbol_urn(NodeKind::Symbol, &caller_path, &caller_name),
                 target: symbol_urn(NodeKind::Symbol, &callee_path, &qualified_name),
-                itself: itself_of(&itself, &symbol_name, &qualified_name),
+                itself: itself_of(&itself, &symbol_name, &qualified_name, &symbol_kind),
                 qualified_name,
                 symbol_name,
                 symbol_kind,
@@ -316,7 +328,7 @@ pub(crate) fn let_go_uses(conn: &Connection, paths: &[&str]) -> Result<Vec<Incom
             uses.push(IncomingUse {
                 file_id: user,
                 callee_file_id: file_id,
-                itself: itself_of(&itself, &symbol_name, &qualified_name),
+                itself: itself_of(&itself, &symbol_name, &qualified_name, &symbol_kind),
                 qualified_name,
                 symbol_name,
                 symbol_kind,

@@ -207,12 +207,12 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
     }
 
     // The function that the file is goes by its own name, or by `default` when
-    // another function of the file has that one, with the qualified name of
-    // `export default` (0814). `exports.name = module.exports = ..` keeps `name`.
+    // another function of the file has that one, with its name after the path as
+    // in `export default` (0814). `exports.name = module.exports = ..` keeps `name`.
     if let Some((mut symbol, node, is_export_assignment)) = module_symbol {
         if is_export_assignment && !declared.contains(&symbol.name) {
             exported.push(symbol);
-        } else if let Some(qualified_name) = default_export_qualified_name(path) {
+        } else {
             let own = node
                 .child_by_field_name("name")
                 .and_then(|name| node_text_owned(name, content))
@@ -220,11 +220,13 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
                     !declared.contains(name) && !exported.iter().any(|other| &other.name == name)
                 });
             symbol.name = own.unwrap_or_else(|| "default".to_string());
-            symbol.qualified_name = Some(qualified_name);
-            if let Some(sig) = extract_typescript_signature(node, content, &symbol.name, None) {
-                write_signature_metadata(&mut symbol.metadata, &sig);
+            if let Some(qualified_name) = module_qualified_name(path, &symbol.name) {
+                symbol.qualified_name = Some(qualified_name);
+                if let Some(sig) = extract_typescript_signature(node, content, &symbol.name, None) {
+                    write_signature_metadata(&mut symbol.metadata, &sig);
+                }
+                symbols.push(symbol);
             }
-            symbols.push(symbol);
         }
     }
 
@@ -373,7 +375,7 @@ fn resolve_arrow_host(
                     // Module-derived QN from full path (dirs + stem), not bare stem:
                     // `src/foo/index.ts` and `src/bar/index.ts` must not both be
                     // `index.default` (codex R2 P2).
-                    let qn = default_export_qualified_name(path)?;
+                    let qn = module_qualified_name(path, "default")?;
                     return Some(ArrowHost {
                         name: "default".to_string(),
                         qualified_name: Some(qn),
@@ -514,8 +516,9 @@ fn find_ancestor_at_byte<'a>(
         .copied()
 }
 
-/// `src/foo/index.ts` → `src.foo.index.default` (path separators → dots, no ext).
-fn default_export_qualified_name(path: Option<&Path>) -> Option<String> {
+/// `src/foo/index.ts` and `name` → `src.foo.index.name` (path separators → dots,
+/// no ext). The name is `default` for `export default`.
+fn module_qualified_name(path: Option<&Path>, name: &str) -> Option<String> {
     let path = path?;
     let mut parts: Vec<String> = Vec::new();
     for comp in path.components() {
@@ -540,7 +543,7 @@ fn default_export_qualified_name(path: Option<&Path>) -> Option<String> {
     if parts.iter().any(|p| p.is_empty()) {
         return None;
     }
-    Some(format!("{}.default", parts.join(".")))
+    Some(format!("{}.{name}", parts.join(".")))
 }
 
 fn extract_ts_modifiers(node: Node<'_>, content: &str) -> Vec<String> {
@@ -1340,7 +1343,7 @@ mod tests {
         for (content, expected) in [
             (
                 "module.exports = function load(a) { return a; };",
-                &["load src.lib.default@1 pub"][..],
+                &["load src.lib.load@1 pub"][..],
             ),
             (
                 "module.exports = function () {};",
@@ -1356,7 +1359,7 @@ mod tests {
             ),
             (
                 "module.exports = exports = async function run() {};",
-                &["run src.lib.default@1 pub"],
+                &["run src.lib.run@1 pub"],
             ),
             (
                 "if (x) { module.exports = function () {}; }",
@@ -1374,7 +1377,7 @@ mod tests {
             // The last one counts.
             (
                 "module.exports = function a() {};\nmodule.exports = function b() {};",
-                &["b src.lib.default@2 pub"],
+                &["b src.lib.b@2 pub"],
             ),
             (
                 "module.exports = exports.go = function () {};",

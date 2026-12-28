@@ -64,6 +64,7 @@ const FILES: [(&str, &str); 14] = [
          function none() { wrapped(); }\n\
          function destructured() { picked(); load(); }\n\
          function property() { run.load(); require('./lib/load').load(); }\n\
+         function spelled(lib) { lib.load.load(); }\n\
          function chained(x) { return x.make().default(); }\n",
     ),
     (
@@ -85,26 +86,26 @@ const FILES: [(&str, &str); 14] = [
 
 const LINKS: [&str; 14] = [
     "app.js:built -> lib/list.js:List:2",
-    "app.js:direct -> lib/load.js:lib.load.default:1",
+    "app.js:direct -> lib/load.js:lib.load.load:1",
     "app.js:folder -> lib/dir/index.js:lib.dir.index.default:1",
     "app.js:handed -> lib/anon.js:lib.anon.default:1",
-    "app.js:inline -> lib/load.js:lib.load.default:1",
+    "app.js:inline -> lib/load.js:lib.load.load:1",
     "app.js:walks -> lib/tree.js:lib.tree.default:2",
-    "esm.ts:go -> lib/load.js:lib.load.default:1",
+    "esm.ts:go -> lib/load.js:lib.load.load:1",
     "lib/anon.js:lib.anon.default -> lib/anon.js:twice:2",
     "lib/dir/index.js:lib.dir.index.default -> lib/dir/index.js:tail:2",
-    "lib/load.js:lib.load.default -> lib/load.js:helper:5",
-    "lib/load.js:lib.load.default -> lib/load.js:lib.load.default:1",
+    "lib/load.js:lib.load.load -> lib/load.js:helper:5",
+    "lib/load.js:lib.load.load -> lib/load.js:lib.load.load:1",
     "lib/tree.js:lib.tree.default -> lib/tree.js:lib.tree.default:2",
     "page.jsx:Page -> lib/anon.js:lib.anon.default:1",
-    "page.jsx:Page -> lib/load.js:lib.load.default:1",
+    "page.jsx:Page -> lib/load.js:lib.load.load:1",
 ];
 
 /// What `top.js` and `lib/wrapped.js` use outside any function.
 const USES: [&str; 3] = [
     "lib/wrapped.js -> lib/wrapped.js:wrap",
     "top.js -> lib/dir/index.js:lib.dir.index.default",
-    "top.js -> lib/load.js:lib.load.default",
+    "top.js -> lib/load.js:lib.load.load",
 ];
 
 fn ledgerful(root: &Path, args: &[&str]) {

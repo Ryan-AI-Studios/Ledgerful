@@ -276,11 +276,11 @@ decides first, the nearest before the others. Without such a `use`, or when two 
 
 In TypeScript and JavaScript these are functions of the index: `function name() {}`,
 `function* name() {}`, methods, and an arrow function, function expression or generator
-function expression that is the value of a variable, of a class field or of
-`export default`. The name is that of the variable or field, never the own name of the
-expression, which is seen only inside it. A call of that own name inside it is one of a
-value and is not linked, except in the function of a module (0814, below). A callback, a destructuring and a value in an object give no
-function.
+function expression that is the value of a variable, of a class field or of `export
+default`. The name is that of the variable or field, never the own name of the expression,
+which is seen only inside it. A call of that own name inside it is one of a value and is
+not linked, except in the function of a module (0814, below). A callback, a destructuring
+and a value in an object give no function.
 
 `exports.name = ..` and `module.exports.name = ..` with such a value, outside any
 function, give the public function `name` of the file. When the file declares a
@@ -301,7 +301,8 @@ Not read: `Foo.prototype.bar = ..`, `this.bar = ..`, `obj.bar = ..`, `exports['n
 `exports = module.exports = ..`, outside any function, gives a public function of the file.
 It goes by its own name, `function load() {}` there, or else by `default`. It is `default`
 too when the file declares a function `load` outside any function or gives one out as
-`exports.load = ..`. Its qualified name is that of `export default`. Of several such
+`exports.load = ..`. With its own name its qualified name is the path and that name, such as
+`lib.load.load` in `lib/load.js`; as `default` it is that of `export default`. Of several such
 assignments the last one counts. A wrapped call, `module.exports = wrap(function () {})`,
 gives none. The own name means this function inside the expression only, where calls of it
 are recursion. A call by name from elsewhere never means it.

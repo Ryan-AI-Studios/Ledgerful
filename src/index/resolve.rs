@@ -442,9 +442,11 @@ impl ResolveInput<'_> {
 }
 
 /// The function of `export default ..` or of `module.exports = ..` (0814): no
-/// call by its name from elsewhere means it.
+/// call by its name from elsewhere means it. Only for a candidate of a script
+/// that `callable` kept: no other function there has a `.` in its qualified name,
+/// as a method is a `Method` and `one::help` is left out.
 fn is_default_export(c: &ResolveCandidate) -> bool {
-    c.symbol_kind == "Function" && c.qualified_name.ends_with(".default")
+    c.symbol_kind == "Function" && c.qualified_name.contains('.')
 }
 
 fn resolved(c: &ResolveCandidate) -> ResolveResult {
@@ -664,6 +666,10 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
         let mut qn_matches = input.callable(qn_raw);
         if !multi_segment {
             input.retain_plain_targets(&normalized, &mut qn_matches);
+        }
+        // `lib.load()` is not the function that `lib.js` is (0814).
+        if input.family(input.caller_file_id) == Some(Family::Script) {
+            qn_matches.retain(|c| !is_default_export(c));
         }
         match qn_matches.len() {
             1 if !multi_segment => return imports::settled(input, qn_matches[0]),
