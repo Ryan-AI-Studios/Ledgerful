@@ -1244,8 +1244,8 @@ mod tests {
             let before = format!("pub fn keep() {{}}\n\n{visibility} fn a() -> u8 {{\n    1\n}}\n");
             level(&before, &before.replace("    1", "    10"))
         };
-        assert_eq!(one("pub(crate)"), (30, RiskLevel::Medium));
-        assert!(one("pub(crate)").1 >= one("").1);
+        assert_eq!(one("pub(crate)"), RiskLevel::Medium);
+        assert_eq!(one(""), RiskLevel::Medium);
     }
 
     #[test]

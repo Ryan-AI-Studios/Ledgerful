@@ -167,9 +167,10 @@ mod tests {
     #[serial_test::serial(env)]
     fn test_is_url_reachable_invalid() {
         let _g = TempEnv::remove(NO_NETWORK_ENV);
-        // Unused/invalid port should return false quickly
+        // Port 1 is reserved. The system never hands it to another program, as
+        // it can one from 49152 up.
         assert!(!is_url_reachable(
-            "http://127.0.0.1:65534",
+            "http://127.0.0.1:1",
             Duration::from_millis(50)
         ));
     }

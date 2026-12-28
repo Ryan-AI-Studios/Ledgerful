@@ -531,7 +531,17 @@ fn risk_one_liner(impact: &ImpactPacket, risk: &str) -> String {
                 .reason_grades
                 .get(reason.as_str())
                 .and_then(|grade| grade.plain.as_deref());
-            (plain.is_none(), is_circumstance(kind), kind_rank(kind))
+            // It names only a file; an edited function says more.
+            let vague = matches!(
+                kind,
+                "Code outside known symbols changed" | "Private code changed"
+            );
+            (
+                plain.is_none(),
+                is_circumstance(kind),
+                vague,
+                kind_rank(kind),
+            )
         });
     let Some(lead) = lead else {
         return risk.to_string();

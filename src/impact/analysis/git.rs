@@ -37,6 +37,7 @@ impl ImpactProvider for GitImpactProvider {
         let mut weighted_file_count = 0.0;
         // Without tests, docs, generated and lock files (0819).
         let mut production_file_count = 0.0;
+        let mut production_files = 0usize;
         for change in &packet.changes {
             let weight = config.impact.get_path_weight(&change.path);
             weighted_file_count += weight;
@@ -47,20 +48,28 @@ impl ImpactProvider for GitImpactProvider {
                 && !packet.production_unchanged(change)
             {
                 production_file_count += weight;
+                production_files += 1;
             }
         }
         if weighted_file_count >= 10.0 {
-            let role = if production_file_count >= 10.0 {
-                ReasonRole::LargeChange
+            let (role, plain) = if production_file_count >= 10.0 {
+                (
+                    ReasonRole::LargeChange,
+                    format!("a large change, {production_files} files of code or settings"),
+                )
             } else {
-                ReasonRole::Other
+                (
+                    ReasonRole::Other,
+                    format!("{} files changed", packet.changes.len()),
+                )
             };
             reasons.push(
                 RiskReason::medium(format!(
                     "High volume: {:.2} weighted files changed",
                     weighted_file_count
                 ))
-                .with_role(role),
+                .with_role(role)
+                .with_plain(plain),
             );
         } else if weighted_file_count >= 5.0 {
             reasons.push(RiskReason::low(format!(

@@ -2735,3 +2735,23 @@ fn the_first_line_names_the_strongest_reason_and_counts_the_others() {
         "high: signature of parse_config changed, load_project still calls it (+1 more)"
     );
 }
+
+#[test]
+fn the_first_line_prefers_a_function_to_a_file() {
+    use crate::impact::packet::RiskReason;
+
+    let mut impact = ImpactPacket::default();
+    impact.add_risk_reason(RiskReason::medium(
+        "Code outside known symbols changed: src/budget.rs",
+    ));
+    impact.add_risk_reason(RiskReason::medium(
+        "Internal symbol modified: validate_rows",
+    ));
+    impact.finalize_risk_level();
+
+    let summary = build_agent_summary(&impact, None, "medium");
+    assert_eq!(
+        summary.risk_one_liner,
+        "medium: Internal symbol modified: validate_rows (+1 more)"
+    );
+}
