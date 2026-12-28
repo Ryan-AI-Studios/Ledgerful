@@ -117,7 +117,7 @@ fn git_paths(root: &Path, args: &[&str]) -> Result<Vec<String>> {
     if !output.status.success() && !nothing {
         return Err(miette!(
             "git {} failed: {}",
-            args.first().copied().unwrap_or_default(),
+            args.iter().take(3).copied().collect::<Vec<_>>().join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
@@ -268,10 +268,17 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneIm
     }
 
     // A file that Git ignores now is made by a build, so its importers are right.
-    let mut args = vec!["check-ignore", "-z", "--no-index", "--"];
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
+        "check-ignore",
+        "--no-index",
+        "--",
+    ];
     args.extend(gone.iter().map(String::as_str));
-    for built in git_paths(root, &args)? {
-        gone.remove(&built);
+    // `-z` needs its paths on stdin, so this list has one path on each line.
+    for built in git_paths(root, &args)?.iter().flat_map(|list| list.lines()) {
+        gone.remove(built);
     }
     if gone.is_empty() {
         return Ok(Vec::new());
