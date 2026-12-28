@@ -486,7 +486,9 @@ impl<'a> Check<'a> {
         .iter()
         .map(|extension| format!("{base}.{extension}"))
         .collect();
-        others.push(join_below(&base, "package.json"));
+        others.extend(
+            ["package.json", "index.json", "index.node"].map(|file| join_below(&base, file)),
+        );
         // A declaration stands for a file made elsewhere. JavaScript loads none.
         if [".ts", ".tsx", ".mts", ".cts"]
             .iter()

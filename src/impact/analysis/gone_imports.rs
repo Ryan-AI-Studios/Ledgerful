@@ -31,27 +31,31 @@ impl ImpactProvider for GoneImportImpactProvider {
                 RiskLevel::High
             }
         };
-        let mut reasons: Vec<RiskReason> = found
+        let total = of_all(found.len());
+        let reasons: Vec<RiskReason> = found
             .iter()
             .take(MAX_REASONS)
             .map(|gone| {
                 let (importer, written) = (&gone.importer, &gone.written);
                 RiskReason::new(
                     level(gone.optional),
-                    format!("{GONE_IMPORT_KIND}: {importer} imports {written}"),
+                    format!("{GONE_IMPORT_KIND}: {importer} imports {written}{total}"),
                 )
                 .with_role(ReasonRole::Code)
                 .with_plain(format!("{importer} still imports {written}, which is gone"))
             })
             .collect();
-        let rest = found.get(MAX_REASONS..).unwrap_or_default();
-        if !rest.is_empty() {
-            reasons.push(RiskReason::new(
-                level(rest.iter().all(|gone| gone.optional)),
-                format!(".. and {} more imports of files that are gone", rest.len()),
-            ));
-        }
         Ok(RiskImpact { reasons })
+    }
+}
+
+/// How many there are when not all are listed. It is part of each reason: a
+/// short report can leave out a line of its own.
+fn of_all(count: usize) -> String {
+    if count > MAX_REASONS {
+        format!(" (one of {count})")
+    } else {
+        String::new()
     }
 }
 
@@ -61,7 +65,7 @@ mod tests {
     use crate::impact::packet::GoneImport;
 
     #[test]
-    fn five_reasons_and_the_number_of_the_others() {
+    fn five_reasons_that_say_how_many_there_are() {
         let mut packet = ImpactPacket::default();
         packet.change_basis.gone_imports = (0..7)
             .map(|i| GoneImport {
@@ -75,9 +79,11 @@ mod tests {
             .analyze(&packet, &Rules::default(), &Config::default())
             .expect("reasons");
         let texts = impact.texts();
-        assert_eq!(texts.len(), 6);
-        assert_eq!(texts[0], "Imports a file that is gone: b0.js imports ./a");
-        assert_eq!(texts[5], ".. and 2 more imports of files that are gone");
+        assert_eq!(texts.len(), 5);
+        assert_eq!(
+            texts[0],
+            "Imports a file that is gone: b0.js imports ./a (one of 7)"
+        );
         assert_eq!(impact.level(), Some(RiskLevel::High));
     }
 

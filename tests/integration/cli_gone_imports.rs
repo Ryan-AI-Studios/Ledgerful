@@ -233,6 +233,16 @@ fn an_import_that_still_leads_somewhere_says_nothing__slow() {
             expected: &[],
         },
         Case {
+            name: "a folder with index.json",
+            base: &[
+                ("a/index.js", "module.exports = {};\n"),
+                ("a/index.json", "{}\n"),
+                ("b.js", "const a = require('./a');\n"),
+            ],
+            edits: &[("a/index.js", None)],
+            expected: &[],
+        },
+        Case {
             name: "module in a source folder",
             base: &[("a.py", PY_A), ("b.py", PY_B)],
             edits: &[("a.py", None), ("src/a.py", Some(PY_A))],
@@ -395,4 +405,22 @@ fn a_range_is_read_at_its_head__slow() {
     write(root, "b.js", "export const b = 1;\n");
     let report = context(root, &["--base-ref", "HEAD~1"]);
     assert_eq!(gone_reasons(&report), ["b.js imports ./a"], "{report:#}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_short_report_says_how_many_there_are__slow() {
+    let names: Vec<String> = (0..7).map(|i| format!("b{i}.js")).collect();
+    let mut files = vec![("a.js", JS_A)];
+    files.extend(names.iter().map(|name| (name.as_str(), JS_B)));
+    let tmp = repo(&files);
+    edit(tmp.path(), &[("a.js", None)]);
+    let args = ["change-context", "--json", "--detail", "minimal"];
+    let report: Value = serde_json::from_str(&ledgerful(tmp.path(), &args)).unwrap();
+    let reasons = gone_reasons(&report);
+    assert!(!reasons.is_empty(), "{report:#}");
+    assert!(
+        reasons.iter().all(|reason| reason.ends_with(" (one of 7)")),
+        "{report:#}"
+    );
 }
