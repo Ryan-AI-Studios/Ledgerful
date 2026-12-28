@@ -8,9 +8,9 @@ use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     Around, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
     RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row, resolve_itself, resolve_loaded, resolve_module_call,
-    resolve_own_name, resolve_required, resolve_script_method, resolve_tag, resolve_value,
-    rust_method_call, unlinked_call,
+    resolve_candidate_from_row, resolve_constructed, resolve_itself, resolve_loaded,
+    resolve_module_call, resolve_own_name, resolve_required, resolve_script_method, resolve_tag,
+    resolve_value, rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -32,7 +32,7 @@ use super::sight::Sight;
 use super::state;
 use super::types::{
     CallEdge, CallGraphStats, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE,
-    ResolutionStatus, VALUE_EVIDENCE,
+    ResolutionStatus, VALUE_EVIDENCE, constructed,
 };
 
 /// The columns of a `project_symbols` row that the edges of its file need.
@@ -492,6 +492,7 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
             // A module of the project says where the call goes (0803).
             resolve_module_call(&input)
                 .or_else(|| resolve_loaded(&input, &call.evidence))
+                .or_else(|| resolve_constructed(&input, constructed(&call.evidence)?))
                 .or_else(|| resolve_script_method(&input))
                 .unwrap_or_else(|| resolve_callee(input))
         }

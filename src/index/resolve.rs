@@ -8,15 +8,13 @@
 //! semantics. See `docs/Call-Resolution.md`.
 
 use crate::index::bindings::BindingInfo;
-use crate::index::call_facts::{
-    ASSIGNED, BROUGHT_IN, BUILTIN_NAMED, FILE_READ, OPEN_NAMES, SCRIPT_MODULE,
-};
+use crate::index::call_facts::{ASSIGNED, BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::languages::typescript::has_minified_name;
 use crate::index::module_exports::{GIVEN_ITSELF, GIVEN_NAME};
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
 use crate::index::python_builtins::is_python_builtin;
-use crate::index::std_methods::is_std_method;
+use crate::index::std_methods::{is_script_builtin_method, is_std_method};
 use crate::index::test_mapping::is_test_path;
 use std::collections::{HashMap, HashSet};
 
@@ -28,7 +26,7 @@ pub(crate) use imports::{
     PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
 };
 pub use module_calls::ModuleRef;
-pub(crate) use module_calls::resolve_module_call;
+pub(crate) use module_calls::{resolve_constructed, resolve_module_call};
 mod reach;
 pub use reach::{Around, Reach, RustFacts};
 pub(crate) use reach::{
@@ -335,15 +333,6 @@ impl ResolveInput<'_> {
         })
     }
 
-    /// Whether `c` is a method written on a name (0815) that arrays, strings,
-    /// maps or promises have too, so that a call of it says little.
-    fn has_builtin_name(&self, c: &ResolveCandidate) -> bool {
-        let rows = self
-            .imports
-            .and_then(|found| found.bindings.get(&c.file_id));
-        rows.is_some_and(|rows| rows.contains_key(&format!("{BUILTIN_NAMED}{}", c.qualified_name)))
-    }
-
     /// Whether the receiver of `Owner.name` is surely the owner of `c`: the call
     /// is in its file, or an import of the calling file leads there.
     fn knows_owner(&self, c: &ResolveCandidate) -> bool {
@@ -596,6 +585,10 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
     if input.family(input.caller_file_id) != Some(Family::Script) || name.contains('.') {
         return None;
     }
+    // `[].push()` is no method of the project (0815, 0818).
+    if is_script_builtin_method(name) {
+        return Some(unresolved(name));
+    }
     let candidates = input
         .candidates_by_bare_name
         .get(name)
@@ -606,8 +599,6 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
         c.qualified_name.contains('.')
             && (!is_default_export(c) || (name == "default" && input.gives_default(c)))
             && (c.file_id == input.caller_file_id || input.reaches(c))
-            // `[].push()` is no method of the project (0815).
-            && !input.has_builtin_name(c)
     });
     // `x.default()` can be a method or that of a module. Nothing says which
     // module, but it keeps the call from going to the only method.
@@ -762,7 +753,8 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
         if input.family(input.caller_file_id) == Some(Family::Script) {
             qn_matches.retain(|c| !input.is_only_the_module(c));
             // Nor is `list.push()` of any `list` the `push` of a `list` (0815).
-            qn_matches.retain(|c| !input.has_builtin_name(c) || input.knows_owner(c));
+            qn_matches
+                .retain(|c| !is_script_builtin_method(&c.symbol_name) || input.knows_owner(c));
             // The `X.name` of the calling file is the one its `X.name()` means.
             let own = |c: &&ResolveCandidate| c.file_id == input.caller_file_id;
             if multi_segment && qn_matches.iter().any(own) {

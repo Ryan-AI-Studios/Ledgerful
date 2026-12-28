@@ -4,8 +4,8 @@
 //! A name that anything else than an import binds there, such as a parameter, a
 //! local, a class or a later assignment, is no module.
 
-use super::types::{CallEdge, VALUE_EVIDENCE};
-use crate::index::call_facts::{loaded, pattern_names, string_of};
+use super::types::{CallEdge, VALUE_EVIDENCE, constructed};
+use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property};
 use crate::index::languages::python::{capture_names, parameter_names, target_names};
 use crate::index::languages::typescript::select_ts_language;
 use crate::index::module_exports::suppresses;
@@ -171,13 +171,18 @@ impl<'c> Receivers<'c> {
         }
     }
 
-    /// The modules that the receiver of `call` can be; empty when it is none.
+    /// The modules, or names of modules, that the receiver of `call` can be;
+    /// empty when it is none. That of `new List().push()` is `List` (0818).
     pub(crate) fn of(&self, call: &CallEdge) -> Vec<ModuleRef> {
         let handed = call.evidence.starts_with(VALUE_EVIDENCE);
         if !handed && !call.evidence.starts_with("method_call:") {
             return Vec::new();
         }
-        let (Some((receiver, _)), Some(at)) = (call.callee_name.rsplit_once('.'), call.at) else {
+        let receiver = match call.callee_name.rsplit_once('.') {
+            Some((receiver, _)) => Some(receiver),
+            None => constructed(&call.evidence),
+        };
+        let (Some(receiver), Some(at)) = (receiver, call.at) else {
             return Vec::new();
         };
         self.read
@@ -316,6 +321,18 @@ impl<'c> Walk<'c> {
         for name in names {
             self.bind(scope, name, To::Other, at);
         }
+    }
+
+    /// `import { member as name } from 'module'` of a script (0818).
+    fn member(&mut self, scope: usize, name: &'c str, of: (&str, &str), at: usize) {
+        let imported = Imported {
+            of: ModuleRef {
+                module: of.0.to_string(),
+                member: Some(of.1.to_string()),
+            },
+            plain: false,
+        };
+        self.bind(scope, name, To::Module(imported, usize::MAX), at);
     }
 
     fn module(&mut self, scope: usize, name: &'c str, module: &str, at: usize, until: usize) {
@@ -761,6 +778,15 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
             Some(module) if name.kind() == "identifier" => {
                 walk.module(scope, text(name, content), module, at, usize::MAX);
             }
+            // `const { a, b: c } = require('./a')`
+            Some(module) if name.kind() == "object_pattern" => {
+                for property in parts(name) {
+                    match taken_property(property, content) {
+                        Some((member, bound)) => walk.member(scope, bound, (module, member), at),
+                        None => walk.others(scope, pattern_names(property, content), at),
+                    }
+                }
+            }
             _ => {
                 let names = pattern_names(name, content);
                 walk.others(scope, names, at);
@@ -793,7 +819,13 @@ fn import_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
         }
         for part in parts(clause) {
             match part.kind() {
-                "identifier" => walk.bind(scope, text(part, content), To::Other, at),
+                "identifier" => {
+                    let name = text(part, content);
+                    match source {
+                        Some(module) => walk.member(scope, name, (module, "default"), at),
+                        None => walk.bind(scope, name, To::Other, at),
+                    }
+                }
                 "namespace_import" => {
                     if let Some(name) = parts(part).first().copied()
                         && let Some(module) = source
@@ -803,11 +835,20 @@ fn import_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                 }
                 "named_imports" => {
                     for specifier in parts(part) {
-                        if let Some(name) = specifier
-                            .child_by_field_name("alias")
-                            .or_else(|| specifier.child_by_field_name("name"))
-                        {
-                            walk.bind(scope, text(name, content), To::Other, at);
+                        let Some(name) = specifier.child_by_field_name("name") else {
+                            continue;
+                        };
+                        let bound = specifier.child_by_field_name("alias").unwrap_or(name);
+                        let bound = text(bound, content);
+                        let mut cursor = specifier.walk();
+                        let is_type = specifier
+                            .children(&mut cursor)
+                            .any(|part| part.kind() == "type");
+                        match source {
+                            Some(module) if !is_type => {
+                                walk.member(scope, bound, (module, text(name, content)), at);
+                            }
+                            _ => walk.bind(scope, bound, To::Other, at),
                         }
                     }
                 }
@@ -1002,9 +1043,16 @@ mod tests {
                 "function f() { const ns = require('./m'); @ns.go(); }\n",
                 &["./m"],
             ),
-            ("import ns from './m';\n@ns.go();\n", &[]),
+            ("import ns from './m';\n@ns.go();\n", &["./m:default"]),
             ("import type * as ns from './m';\n@ns.go();\n", &[]),
-            ("import { ns } from './m';\n@ns.go();\n", &[]),
+            ("import { ns } from './m';\n@ns.go();\n", &["./m:ns"]),
+            ("import { a as ns } from './m';\n@ns.go();\n", &["./m:a"]),
+            ("import { type ns } from './m';\n@ns.go();\n", &[]),
+            ("const { ns } = require('./m');\n@ns.go();\n", &["./m:ns"]),
+            (
+                "import { ns } from './m';\nfunction f(ns) { @ns.go(); }\n",
+                &[],
+            ),
             ("const ns = require('./m').sub;\n@ns.go();\n", &[]),
             (
                 "import * as ns from './m';\nfunction f(ns) { @ns.go(); }\n",
