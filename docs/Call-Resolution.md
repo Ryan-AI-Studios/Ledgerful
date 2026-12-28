@@ -303,10 +303,12 @@ It goes by its own name, `function load() {}` there, or else by `default`. It is
 too when the file declares a function `load` outside any function or gives one out as
 `exports.load = ..`. With its own name its qualified name is the path and that name, such as
 `lib.load.load` in `lib/load.js`; as `default` it is that of `export default`. Of several such
-assignments the last one counts, also of two branches. A later statement such as
-`module.exports = { .. }`, in no branch, leaves none. A wrapped call,
-`module.exports = wrap(function () {})`, gives none. The own name means this function inside the expression only, where calls of it
-are recursion. A call by name from elsewhere never means it.
+assignments the last one counts, also of two branches. A later
+`module.exports = { .. }` that is in no branch leaves none, unless its value names
+`module.exports` again, as `Object.assign(module.exports, { .. })` does. A wrapped call,
+`module.exports = wrap(function () {})`, gives none. The own
+name means this function inside the expression only, where calls of it are recursion. A
+call by name from elsewhere never means it.
 
 A file that takes the module as a value reaches the function under any name:
 `const x = require('./lib/load')` then `x()`, `new x()`, `<X />` or `map(x)`,
@@ -315,8 +317,8 @@ A file that takes the module as a value reaches the function under any name:
 function. The path must lead to one file: with both `load.js` and `load/index.js` a relative path
 gives no link this way, while an alias such as `@/lib/load` means the file. There is none
 either when `module.exports` can be something else in a branch.
-`const { x } = require(..)` never means the module, and `x.name()` keeps the rules of
-[A call through a module](#a-call-through-a-module-0803). A `require` inside a function is
+`const { x } = require(..)` never means the module, and `x.name()`, also `x.default()`,
+keeps the rules of [A call through a module](#a-call-through-a-module-0803). A `require` inside a function is
 a local value there and is not followed, as before.
 
 `watch` does not read the callers again. When a file is another function now, the links

@@ -81,7 +81,12 @@ pub(crate) fn module_function<'t>(root: Node<'t>, content: &str) -> Option<Node<
             }
             if whole {
                 let function = function_value(value);
-                if function.is_some() || is_top_statement(node) {
+                // `Object.assign(module.exports, ..)` is the same function.
+                let again = || {
+                    let text = value.utf8_text(content.as_bytes());
+                    text.is_ok_and(|text| text.contains("module.exports"))
+                };
+                if function.is_some() || (surely_runs(node) && !again()) {
                     found = function;
                 }
             }
@@ -98,15 +103,33 @@ pub(crate) fn module_function<'t>(root: Node<'t>, content: &str) -> Option<Node<
     found
 }
 
-/// Whether the expression is a statement of the file, in no branch.
-fn is_top_statement(expression: Node<'_>) -> bool {
-    let statement = expression.parent();
-    statement.is_some_and(|statement| {
-        statement.kind() == "expression_statement"
-            && statement
-                .parent()
-                .is_some_and(|parent| parent.kind() == "program")
-    })
+/// Whether the expression is in no branch of the file, by the rules of
+/// `module_exports`.
+fn surely_runs(expression: Node<'_>) -> bool {
+    let mut node = expression;
+    while let Some(parent) = node.parent() {
+        let runs = match parent.kind() {
+            "program" => return true,
+            "try_statement" => node.kind() == "finally_clause",
+            kind => matches!(
+                kind,
+                "expression_statement"
+                    | "parenthesized_expression"
+                    | "sequence_expression"
+                    | "variable_declarator"
+                    | "variable_declaration"
+                    | "lexical_declaration"
+                    | "statement_block"
+                    | "labeled_statement"
+                    | "finally_clause"
+            ),
+        };
+        if !runs {
+            return false;
+        }
+        node = parent;
+    }
+    false
 }
 
 /// The name that `exports.name` or `module.exports.name` gives, as the target of

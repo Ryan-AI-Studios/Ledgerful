@@ -1389,6 +1389,33 @@ mod tests {
                 &[],
             ),
             (
+                "module.exports = function a() {};\n(x = 1, (module.exports = { b: 1 }));",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\nconst c = module.exports = { b: 1 };",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\n\
+                 try { go(); } finally { module.exports = { b: 1 }; }",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\n\
+                 try { module.exports = { b: 1 }; } catch (e) {}",
+                &["a src.lib.a@1 pub"],
+            ),
+            (
+                "module.exports = function a() {};\nx && (module.exports = { b: 1 });",
+                &["a src.lib.a@1 pub"],
+            ),
+            (
+                "module.exports = function a() {};\n\
+                 module.exports = Object.assign(module.exports, { b: 1 });",
+                &["a src.lib.a@1 pub"],
+            ),
+            (
                 "module.exports = function a() {};\nif (x) { module.exports = {}; }",
                 &["a src.lib.a@1 pub"],
             ),

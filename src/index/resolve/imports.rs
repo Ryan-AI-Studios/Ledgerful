@@ -10,7 +10,7 @@ use super::{ambiguous, inline, is_default_export, resolved, unresolved};
 use crate::index::bindings::{BindingInfo, is_use};
 use crate::index::call_facts::{ALSO_FROM, ASSIGNED, FILE_READ, OPEN_NAMES};
 use crate::index::call_graph::ResolutionStatus;
-use crate::index::module_exports::GIVEN_ITSELF;
+use crate::index::module_exports::{GIVEN_ITSELF, GIVEN_NAME};
 use crate::index::module_path::expand_rooted_callee;
 use crate::index::python_builtins::is_python_stdlib;
 use regex::Regex;
@@ -1825,11 +1825,16 @@ pub(crate) fn resolve_loaded(input: &ResolveInput<'_>, evidence: &str) -> Option
         .get(name)
         .map(|all| input.callable(all))
         .unwrap_or_default();
-    // `x.name()` is a property of the module function, not that function.
+    // `x.name()` is a property of the module function, not that function, and
+    // `x.default()` is one only of a file that gives out a `default`.
+    let gives_default = |file_id: i64| {
+        let rows = input.imports.and_then(|found| found.bindings.get(&file_id));
+        rows.is_some_and(|rows| rows.contains_key(&format!("{GIVEN_NAME}default")))
+    };
     methods.retain(|c| {
         c.qualified_name.contains('.')
             && file.first() == Some(&c.file_id)
-            && (name == "default" || !is_default_export(c))
+            && (!is_default_export(c) || (name == "default" && gives_default(c.file_id)))
     });
     Some(match methods.as_slice() {
         [] => unresolved(name),

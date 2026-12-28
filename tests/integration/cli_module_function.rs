@@ -65,7 +65,8 @@ const FILES: [(&str, &str); 15] = [
          function destructured() { picked(); load(); }\n\
          function property() { run.load(); require('./lib/load').load(); }\n\
          function spelled(lib) { lib.load.load(); }\n\
-         function chained(x) { return x.make().default(); }\n",
+         function chained(x) { return x.make().default(); }\n\
+         function no_default() { arrow.default(); require('./lib/anon').default(); }\n",
     ),
     (
         "top.js",
