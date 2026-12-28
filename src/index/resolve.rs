@@ -320,16 +320,24 @@ impl ResolveInput<'_> {
             .collect()
     }
 
+    /// Whether the file of `c` gives out its own function as `default`, and is
+    /// no function itself.
+    fn gives_default(&self, c: &ResolveCandidate) -> bool {
+        let rows = self
+            .imports
+            .and_then(|found| found.bindings.get(&c.file_id));
+        rows.is_some_and(|rows| {
+            rows.get(&format!("{GIVEN_NAME}default"))
+                .is_some_and(|row| row.source_path == "def\tdefault")
+                && !rows.contains_key(GIVEN_ITSELF)
+        })
+    }
+
     /// Whether `c` is a module function (0814), which no name with a dot means.
     /// `lib.default()` means the function of `export default`: the file gives it
-    /// out as `default`, has no other function `default`, which would be that of
-    /// `exports.default = ..`, and `module.exports` is no function.
+    /// out as `default` and has no other function `default`, which would be that
+    /// of `exports.default = ..`.
     fn is_only_the_module(&self, c: &ResolveCandidate) -> bool {
-        let given = || {
-            let rows = self.imports?.bindings.get(&c.file_id)?;
-            let row = rows.get(&format!("{GIVEN_NAME}default"))?;
-            Some(row.source_path == "def\tdefault" && !rows.contains_key(GIVEN_ITSELF))
-        };
         let other = || {
             let all = self.candidates_by_bare_name.get("default");
             all.is_some_and(|all| {
@@ -341,7 +349,7 @@ impl ResolveInput<'_> {
                 })
             })
         };
-        is_default_export(c) && !(c.symbol_name == "default" && given() == Some(true) && !other())
+        is_default_export(c) && !(c.symbol_name == "default" && self.gives_default(c) && !other())
     }
 
     /// A test, bench or example program is not part of the other code.
@@ -567,9 +575,14 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
     let mut matches = input.callable(candidates);
     matches.retain(|c| {
         c.qualified_name.contains('.')
-            && !is_default_export(c)
+            && (!is_default_export(c) || (name == "default" && input.gives_default(c)))
             && (c.file_id == input.caller_file_id || input.reaches(c))
     });
+    // `x.default()` can be a method or that of a module. Nothing says which
+    // module, but it keeps the call from going to the only method.
+    if matches.iter().all(|c| is_default_export(c)) {
+        matches.clear();
+    }
     Some(pick_by_name(input, name, matches))
 }
 
