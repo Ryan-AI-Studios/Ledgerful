@@ -333,8 +333,12 @@ impl ResolveInput<'_> {
         let other = || {
             let all = self.candidates_by_bare_name.get("default");
             all.is_some_and(|all| {
-                all.iter()
-                    .any(|other| other.file_id == c.file_id && other.symbol_id != c.symbol_id)
+                // Not a method `default` of some class.
+                all.iter().any(|other| {
+                    other.file_id == c.file_id
+                        && other.symbol_id != c.symbol_id
+                        && other.symbol_kind == "Function"
+                })
             })
         };
         is_default_export(c) && !(c.symbol_name == "default" && given() == Some(true) && !other())

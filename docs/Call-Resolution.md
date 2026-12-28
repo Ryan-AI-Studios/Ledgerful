@@ -299,7 +299,8 @@ Not read: `Foo.prototype.bar = ..`, `this.bar = ..`, `obj.bar = ..`, `exports['n
 
 `module.exports = ..` with a function value, as a statement or as the value of a variable
 outside any function, also in a chain such as `exports = module.exports = ..`, gives a public
-function of the file. One inside another expression, as in an argument, is not read.
+function of the file. One in an argument, an object
+or the condition of an `if` or a loop is not read.
 It goes by its own name, `function load() {}` there, or else by `default`. It is `default`
 too when the file declares a function `load` outside any function or gives one out as
 `exports.load = ..`. With its own name its qualified name is the path and that name, such as

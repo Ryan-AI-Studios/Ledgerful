@@ -94,7 +94,10 @@ const FILES: [(&str, &str); 21] = [
         "module.exports = function kept() {};\n\
          module.exports = Object.assign(module.exports, { a: 1 });\n",
     ),
-    ("given.js", "export default function () {}\n"),
+    (
+        "given.js",
+        "export default function () {}\nexport class Given { default() {} }\n",
+    ),
     // Its `default` is no function, or another one.
     (
         "value.js",
@@ -111,7 +114,7 @@ const FILES: [(&str, &str); 21] = [
     (
         "user.js",
         "const kept = require('./lib/kept');\nconst given = require('./given');\n\
-         function keeps() { kept(); }\nfunction asks() { given.default(); }\n\
+         function keeps() { kept(); }\nfunction asks() { given.default(); require('./given').default(); }\n\
          const value = require('./value');\nconst maybe = require('./maybe');\n\
          function wrong() { value.default(); require('./value').default(); }\n\
          function unsure() { maybe.default(); require('./maybe').default(); }\n\
