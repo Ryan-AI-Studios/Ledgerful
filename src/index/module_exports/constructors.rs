@@ -36,9 +36,9 @@ pub(super) fn script_classes<'c>(root: Node, content: &'c str) -> BTreeSet<&'c s
                     let built = body.is_some_and(|body| {
                         parts(body).into_iter().any(|member| {
                             member.kind() == "method_definition"
-                                && member
-                                    .child_by_field_name("name")
-                                    .is_some_and(|name| text(name, content) == "constructor")
+                                && member.child_by_field_name("name").is_some_and(|name| {
+                                    text(name, content).trim_matches(['"', '\'']) == "constructor"
+                                })
                         })
                     });
                     if built && !hidden {
