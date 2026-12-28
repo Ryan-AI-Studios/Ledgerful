@@ -8,7 +8,7 @@ use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     Around, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
     RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row, resolve_constructed, resolve_itself, resolve_loaded,
+    resolve_candidate_from_row, resolve_constructed, resolve_given, resolve_itself, resolve_loaded,
     resolve_module_call, resolve_own_name, resolve_required, resolve_script_method, resolve_tag,
     resolve_this, resolve_value, rust_method_call, unlinked_call,
 };
@@ -155,9 +155,11 @@ impl CallContext {
                 written.get_or_init(|| written_symbols(path, content))
             });
             let (receiver, hidden) = receivers.of(call_edge);
+            let given = receivers.of_plain(call_edge);
             let mut reach = Reach::of(&self.rust_facts, call_edge, &around);
             reach.receiver = &receiver;
             reach.hidden = hidden;
+            reach.given = &given;
             if sight.hides(&call_edge.callee_name, call_edge.at, || {
                 written.get_or_init(|| written_symbols(path, content))
             }) {
@@ -198,7 +200,8 @@ impl CallContext {
                 .and_then(|cid| self.symbol_id_to_public.get(&cid).copied())
                 .unwrap_or(false);
 
-            let confidence = call_edge.call_kind.default_confidence();
+            let kind = call_edge.row_kind(resolved.callee_symbol_id.is_some());
+            let confidence = kind.default_confidence();
 
             file_edges.push(EdgeRow {
                 caller_symbol_id,
@@ -206,7 +209,7 @@ impl CallContext {
                 callee_symbol_id: resolved.callee_symbol_id,
                 callee_file_id: resolved.callee_file_id,
                 unresolved_callee: resolved.unresolved_callee,
-                call_kind: call_edge.call_kind.as_str().to_string(),
+                call_kind: kind.as_str().to_string(),
                 resolution_status: resolved.status.as_str().to_string(),
                 confidence,
                 evidence: stored_evidence(&call_edge.evidence).to_string(),
@@ -474,9 +477,13 @@ pub(crate) fn around_call<'w>(
 }
 
 /// The target of a call: none for a value of the name, for a JSX tag only a
-/// function that the file declares or imports, and for `x().name()` in a script
-/// only a method.
+/// function that the file declares or imports, or that of `ns.Row()` for
+/// `<ns.Row />`, and for `x().name()` in a script only a method.
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+    // What an import gives goes before what the name says (0817).
+    if let Some(found) = resolve_given(&input) {
+        return found;
+    }
     match call.call_kind {
         CallKind::Dynamic => unlinked_call(&call.callee_name),
         _ if call.evidence.starts_with(LOADED_CALL) => {
@@ -488,8 +495,11 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
         _ if this_mark(&call.evidence).is_some() => resolve_this(&input, &call.evidence),
         CallKind::Direct if call.evidence.starts_with(VALUE_EVIDENCE) => resolve_value(input),
         CallKind::Direct if call.evidence.starts_with("jsx:") => resolve_tag(&input),
-        // `<UI.Box />`: nothing says which `UI` it is.
-        _ if call.evidence.starts_with("jsx:") => unlinked_call(&call.callee_name),
+        // `<UI.Box />` goes where `UI.Box()` does when an import says which `UI`
+        // it is, else nowhere (0817).
+        _ if call.evidence.starts_with("jsx:") => {
+            resolve_module_call(&input).unwrap_or_else(|| unlinked_call(&call.callee_name))
+        }
         CallKind::MethodCall if call.evidence.starts_with("method_call:") => {
             // A module of the project says where the call goes (0803).
             resolve_module_call(&input)

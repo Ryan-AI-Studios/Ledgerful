@@ -150,6 +150,21 @@ pub struct CallEdge {
     pub at: Option<usize>,
 }
 
+impl CallEdge {
+    /// The kind of the row, which has a target when `linked`. The call of a local
+    /// is `DYNAMIC` until an import gives the local its function (0817); then it
+    /// is stored as the same call of an import of the file.
+    pub(crate) fn row_kind(&self, linked: bool) -> CallKind {
+        if !linked || self.call_kind != CallKind::Dynamic {
+            self.call_kind.clone()
+        } else if self.evidence.starts_with("new_expr:") {
+            CallKind::MethodCall
+        } else {
+            CallKind::Direct
+        }
+    }
+}
+
 pub struct CallGraph {
     pub edges: Vec<CallEdge>,
 }

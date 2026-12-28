@@ -446,7 +446,7 @@ impl ImportIndex {
 
     /// The one file that a script can mean by `module` (0814): none when two
     /// exist, such as `x.js` and `x/index.js`.
-    fn only_script_file(&self, file_id: i64, module: &str) -> Option<i64> {
+    pub(super) fn only_script_file(&self, file_id: i64, module: &str) -> Option<i64> {
         if !module.starts_with('.') {
             return self.script_module(file_id, module);
         }
@@ -1441,7 +1441,10 @@ fn only(found: Vec<&ResolveCandidate>) -> Option<&ResolveCandidate> {
 
 /// The function that the file `file_id` gives out as itself, by its row
 /// [`GIVEN_ITSELF`].
-fn function_of_module<'a>(input: &ResolveInput<'a>, file_id: i64) -> Option<&'a ResolveCandidate> {
+pub(super) fn function_of_module<'a>(
+    input: &ResolveInput<'a>,
+    file_id: i64,
+) -> Option<&'a ResolveCandidate> {
     let row = input.imports?.bindings.get(&file_id)?.get(GIVEN_ITSELF)?;
     let in_file = |name: &str| {
         let mut found = functions(input, name);

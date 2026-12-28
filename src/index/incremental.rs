@@ -498,9 +498,11 @@ impl IncrementalSyncEngine {
                 let inline = needs_module(call, caller_bindings);
                 let around = around_call(&callers, call.at, inline, &nesting, all_written);
                 let (receiver, hidden) = receivers.of(call);
+                let given = receivers.of_plain(call);
                 let mut reach = Reach::of(&symbol_maps.rust_facts, call, &around);
                 reach.receiver = &receiver;
                 reach.hidden = hidden;
+                reach.given = &given;
                 if sight.hides(&call.callee_name, call.at, all_written) {
                     reach.unseen = Some(&call.callee_name);
                 }
@@ -534,6 +536,12 @@ impl IncrementalSyncEngine {
                     continue;
                 }
                 let resolution_status = resolved.status.as_str();
+                let kind = call.row_kind(resolved.callee_symbol_id.is_some());
+                let confidence = if kind == call.call_kind {
+                    call.confidence
+                } else {
+                    kind.default_confidence()
+                };
 
                 tx.execute(
                     "INSERT INTO structural_edges \
@@ -546,9 +554,9 @@ impl IncrementalSyncEngine {
                         resolved.callee_symbol_id,
                         resolved.callee_file_id,
                         resolved.unresolved_callee,
-                        call.call_kind.as_str(),
+                        kind.as_str(),
                         resolution_status,
-                        call.confidence,
+                        confidence,
                         stored_evidence(&call.evidence),
                     ],
                 )
@@ -562,7 +570,7 @@ impl IncrementalSyncEngine {
                         source: caller_urn.clone(),
                         target: target.clone(),
                         relation: EdgeKind::Calls,
-                        confidence: call.confidence,
+                        confidence,
                         provenance_id: "incremental_sync".to_string(),
                     });
                 }

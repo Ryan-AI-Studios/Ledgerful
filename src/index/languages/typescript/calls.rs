@@ -30,7 +30,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let mut edges = Vec::new();
     let mut scopes = Scopes::new(content);
     let root = tree.root_node();
-    scopes.modules = modules_anywhere(root, content);
+    (scopes.modules, scopes.taken) = modules_anywhere(root, content);
     scopes.written = script_methods(root, content);
     scopes.classes = Classes::read(root, content, &scopes.written);
     scopes.itself = module_function(root, content).map(|function| {
@@ -418,11 +418,18 @@ fn collect_ts_value_edges<'t>(
 ) {
     // `ns.run` of an imported `ns` (0803); whether `ns` is the module where it
     // stands is for the resolver.
+    let mut kind = CallKind::Direct;
     let name = match node.kind() {
-        "identifier" | "shorthand_property_identifier" if is_value_position(node, above) => node
-            .utf8_text(content.as_bytes())
-            .ok()
-            .filter(|name| !bound_by_value(node, above, name, scopes)),
+        "identifier" | "shorthand_property_identifier" if is_value_position(node, above) => {
+            node.utf8_text(content.as_bytes()).ok().filter(|name| {
+                if !bound_by_value(node, above, name, scopes) {
+                    return true;
+                }
+                // A local can be what a `require` gives (0817).
+                kind = CallKind::Dynamic;
+                scopes.taken.contains(name)
+            })
+        }
         "member_expression" if is_value_position(node, above) => node
             .utf8_text(content.as_bytes())
             .ok()
@@ -431,14 +438,19 @@ fn collect_ts_value_edges<'t>(
     };
     if let Some(name) = name {
         let (mark, callee) = itself_mark(node, above, name, scopes);
+        let resolution_status = if kind == CallKind::Dynamic {
+            ResolutionStatus::Unresolved
+        } else {
+            ResolutionStatus::Resolved
+        };
         edges.push(CallEdge {
             caller_name: find_ts_enclosing_function(node, above, content, scopes),
             caller_file: path.to_path_buf(),
             callee_name: callee,
             callee_file: None,
-            call_kind: CallKind::Direct,
-            resolution_status: ResolutionStatus::Resolved,
-            confidence: CallKind::Direct.default_confidence(),
+            resolution_status,
+            confidence: kind.default_confidence(),
+            call_kind: kind,
             evidence: format!("{VALUE_EVIDENCE}{name}{mark}"),
             self_type: None,
             args: None,
@@ -475,9 +487,14 @@ fn collect_ts_value_edges<'t>(
 }
 
 /// The names that hold a module somewhere in the file: `import * as ns`,
-/// `import ns = require(..)` and `const ns = require(..)`.
-fn modules_anywhere<'c>(root: tree_sitter::Node, content: &'c str) -> HashSet<&'c str> {
+/// `import ns = require(..)` and `const ns = require(..)`. And the names that a
+/// declaration takes from a `require` (0817), also `a` of `const { a } = ..`.
+fn modules_anywhere<'c>(
+    root: tree_sitter::Node,
+    content: &'c str,
+) -> (HashSet<&'c str>, HashSet<&'c str>) {
     let mut names = HashSet::new();
+    let mut taken = Vec::new();
     let mut nodes = vec![root];
     let mut cursor = root.walk();
     while let Some(node) = nodes.pop() {
@@ -492,9 +509,26 @@ fn modules_anywhere<'c>(root: tree_sitter::Node, content: &'c str) -> HashSet<&'
             _ => None,
         };
         names.extend(name.and_then(|name| name.utf8_text(content.as_bytes()).ok()));
+        if node.kind() == "variable_declarator"
+            && let Some(value) = node.child_by_field_name("value")
+            && let Some(name) = node.child_by_field_name("name")
+            && takes_module(value, content)
+        {
+            pattern_names(name, content, &mut taken);
+        }
         nodes.extend(node.named_children(&mut cursor));
     }
-    names
+    (names, taken.into_iter().collect())
+}
+
+/// Whether `value` is `require('./a')`, `require('./a').b` or `..['b']`.
+fn takes_module(value: tree_sitter::Node, content: &str) -> bool {
+    let value = unwrapped(value);
+    let holder = match value.kind() {
+        "member_expression" | "subscript_expression" => value.child_by_field_name("object"),
+        _ => None,
+    };
+    loaded(holder.unwrap_or(value), content).is_some()
 }
 
 /// Whether `path` is one of `modules` and a name after a dot.
@@ -571,6 +605,8 @@ struct Scopes<'c> {
     read: HashMap<usize, HashMap<&'c str, Bound>>,
     /// See [`modules_anywhere`].
     modules: HashSet<&'c str>,
+    /// Also of [`modules_anywhere`]: the names taken from a `require`.
+    taken: HashSet<&'c str>,
     /// The id of the [`module_function`], with its own name.
     itself: Option<(usize, Option<&'c str>)>,
     /// See [`script_methods`].
@@ -585,6 +621,7 @@ impl<'c> Scopes<'c> {
             content,
             read: HashMap::new(),
             modules: HashSet::new(),
+            taken: HashSet::new(),
             itself: None,
             written: ScriptMethods::default(),
             classes: Classes::default(),
@@ -1247,6 +1284,26 @@ mod tests {
         assert_eq!(
             kinds("function run() { new Load(); }"),
             [CallKind::MethodCall]
+        );
+    }
+
+    #[test]
+    fn a_local_of_a_require_is_handed_over_for_the_resolver() {
+        let content = "function f(x, list) { const { go: i } = require('./a'); \
+                       const m = require('./b').load; const n = make(); \
+                       list.map(i); list.map(m); list.map(n); list.map(x); }";
+        let values: Vec<_> = extract_calls(Path::new("test.ts"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|edge| edge.evidence.starts_with(VALUE_EVIDENCE))
+            .map(|edge| (edge.callee_name, edge.call_kind))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("i".to_string(), CallKind::Dynamic),
+                ("m".to_string(), CallKind::Dynamic)
+            ]
         );
     }
 

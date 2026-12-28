@@ -4,7 +4,10 @@
 //! A name that anything else than an import binds there, such as a parameter, a
 //! local, a class or a later assignment, is no module.
 
-use super::types::{CallEdge, ThisMark, VALUE_EVIDENCE, constructed, this_mark};
+use super::types::{
+    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, ThisMark, VALUE_EVIDENCE,
+    constructed, this_mark,
+};
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{capture_names, parameter_names, target_names};
 use crate::index::languages::typescript::select_ts_language;
@@ -199,7 +202,9 @@ impl<'c> Receivers<'c> {
     pub(crate) fn of(&self, call: &CallEdge) -> (Vec<ModuleRef>, Hidden) {
         let nothing = || (Vec::new(), Hidden::default());
         let handed = call.evidence.starts_with(VALUE_EVIDENCE);
-        if !handed && !call.evidence.starts_with("method_call:") {
+        // `<ns.Row />` has a receiver too; a plain tag has none.
+        let tag = call.evidence.starts_with("jsx:");
+        if !handed && !tag && !call.evidence.starts_with("method_call:") {
             return nothing();
         }
         let receiver = match this_mark(&call.evidence) {
@@ -228,6 +233,40 @@ impl<'c> Receivers<'c> {
             .map_or_else(nothing, |scopes| {
                 (scopes.find(receiver, at), scopes.hidden(receiver, at))
             })
+    }
+
+    /// What imports give the plain name that `call` of a script calls or hands
+    /// over, where it stands (0817). Also that of a local, whose call is
+    /// `DYNAMIC`: what gives it can be the import of a function.
+    pub(crate) fn of_plain(&self, call: &CallEdge) -> Vec<ModuleRef> {
+        let evidence = call.evidence.as_str();
+        let plain = [VALUE_EVIDENCE, "call_expr:", "new_expr:", "jsx:"];
+        if call.callee_name.contains('.')
+            || !plain.iter().any(|start| evidence.starts_with(start))
+            || evidence.starts_with(LOADED_CALL)
+            || evidence.ends_with(ITSELF_EVIDENCE)
+            || evidence.ends_with(OWN_EVIDENCE)
+            || file_family(self.path) != Some(Family::Script)
+            || !*self
+                .imports
+                .get_or_init(|| imports_something(self.path, self.content))
+        {
+            return Vec::new();
+        }
+        let Some(at) = call.at else {
+            return Vec::new();
+        };
+        let mut found = self
+            .read
+            .get_or_init(|| read(self.path, self.content))
+            .as_ref()
+            .map_or_else(Vec::new, |scopes| scopes.find(&call.callee_name, at));
+        // A module as a whole is followed here for a local only: an import of
+        // the file has its own rules (0814).
+        if call.call_kind != CallKind::Dynamic && found.iter().any(|of| of.member.is_none()) {
+            found.clear();
+        }
+        found
     }
 }
 
@@ -1281,6 +1320,39 @@ mod tests {
             let hidden = scopes.hidden("Kit", at);
             assert_eq!(hidden.import, import, "import: {content}");
             assert_eq!(hidden.class, class_of_file, "class: {content}");
+        }
+    }
+
+    #[test]
+    fn a_local_is_given_only_what_every_binding_of_it_imports() {
+        for (content, expected) in [
+            (
+                "function f() { const { a: i } = require('./m'); @i(); }",
+                &["./m:a"][..],
+            ),
+            (
+                "function f() { const i = require('./m').a; @i(); }",
+                &["./m:a"],
+            ),
+            ("function f() { const i = require('./m'); @i(); }", &["./m"]),
+            (
+                "function f() { let i = require('./m').a; i = null; @i(); }",
+                &[],
+            ),
+            (
+                "function f(c) { let i; if (c) { i = require('./m').a; } @i(); }",
+                &[],
+            ),
+            (
+                "function f(c) { const i = c ? require('./m').a : null; @i(); }",
+                &[],
+            ),
+            (
+                "function f(i) { const { i: j } = require('./m'); @i(); }",
+                &[],
+            ),
+        ] {
+            assert_eq!(module_at("a.js", content, "i"), expected, "{content}");
         }
     }
 

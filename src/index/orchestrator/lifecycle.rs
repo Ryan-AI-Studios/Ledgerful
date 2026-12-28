@@ -1162,7 +1162,8 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// expressions and `exports.name` as functions (0802), with what they give
 /// to a file that imports them as a module (0803), with the function that
 /// `module.exports = ..` gives out (0814), with the methods that they write on a
-/// prototype (0815), and with the classes that they give out (0818).
+/// prototype (0815), with the classes that they give out (0818), and with the
+/// class that `this` and `super` mean and private methods (0816).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
 const SCRIPT_FACTS: &str = "9";
 

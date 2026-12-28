@@ -77,6 +77,8 @@ pub struct Reach<'a> {
     /// The modules that the receiver of `receiver.name` can be (0803). Empty
     /// when it is none.
     pub receiver: &'a [ModuleRef],
+    /// The imports that a plain name of a script can be where it stands (0817).
+    pub given: &'a [ModuleRef],
     /// What the name of the receiver surely is not (0818).
     pub hidden: Hidden,
 }
@@ -103,6 +105,7 @@ impl<'a> Reach<'a> {
             around,
             unseen: None,
             receiver: &[],
+            given: &[],
             hidden: Hidden::default(),
         }
     }
