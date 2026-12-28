@@ -1883,6 +1883,7 @@ function unexported() {}
                 "const a = (module.exports = function load() {});",
                 "expr load ",
             ),
+            ("class Load {}\nmodule.exports = Load;", "class Load"),
             (
                 "if (x) { module.exports = load; }\nfunction load() {}",
                 "def load",
@@ -1894,7 +1895,8 @@ function unexported() {}
             "module.exports = wrap(function () {});",
             "module.exports = load;",
             "const load = require('./load');\nmodule.exports = load;",
-            "class Load {}\nmodule.exports = Load;",
+            "module.exports = class Load {};",
+            "class Load {}\nfunction g() {}\nmodule.exports = Load;\nif (x) module.exports = g;",
             "module.exports = function () {};\nmodule.exports = { a };",
             "module.exports = function () {};\n(module.exports = { a }) && b;",
             "module.exports = function () {};\nconst b = (module.exports = { a });",

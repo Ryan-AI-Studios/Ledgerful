@@ -1478,17 +1478,20 @@ mod tests {
             })
             .map(|found| found.callee_symbol_id)
         };
-        assert_eq!(answer("at", 20, &[(30, "at")]), Some(None));
-        assert_eq!(answer("at", 20, &[(20, "at")]), Some(None));
+        assert_eq!(answer("fit", 20, &[(30, "fit")]), Some(None));
+        assert_eq!(answer("fit", 20, &[(20, "fit")]), Some(None));
         assert_eq!(
-            answer("at", 20, &[(30, "at"), (30, "List.at")]),
+            answer("fit", 20, &[(30, "fit"), (30, "List.fit")]),
             Some(Some(1))
         );
-        assert_eq!(answer("at", 20, &[(40, "List.at")]), Some(None));
-        assert_eq!(answer("at", 40, &[(40, "List.at")]), Some(Some(0)));
+        assert_eq!(answer("fit", 20, &[(40, "List.fit")]), Some(None));
+        assert_eq!(answer("fit", 40, &[(40, "List.fit")]), Some(Some(0)));
+        // `[].at()` is that of an array, whatever class has one too (0818).
+        assert_eq!(answer("at", 20, &[(30, "List.at")]), Some(None));
+        assert_eq!(answer("at", 20, &[(20, "List.at")]), Some(None));
         // The other rules stay for these.
-        assert_eq!(answer("list.at", 20, &[(30, "at")]), None);
-        assert_eq!(answer("at", 10, &[(10, "at")]), None);
+        assert_eq!(answer("list.fit", 20, &[(30, "fit")]), None);
+        assert_eq!(answer("fit", 10, &[(10, "fit")]), None);
     }
 
     #[test]
