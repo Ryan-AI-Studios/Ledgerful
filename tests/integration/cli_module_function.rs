@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 14] = [
+const FILES: [(&str, &str); 15] = [
     // Its own name is seen inside it only.
     (
         "lib/load.js",
@@ -82,9 +82,14 @@ const FILES: [(&str, &str); 14] = [
     ),
     ("stray.js", "function stray() { default(); }\n"),
     ("other.js", "export function elsewhere() { load(); }\n"),
+    // The own name is that of `exports.count` too.
+    (
+        "lib/self.js",
+        "module.exports = exports.count = function count(n) { return n ? count(n - 1) : 0; };\n",
+    ),
 ];
 
-const LINKS: [&str; 14] = [
+const LINKS: [&str; 15] = [
     "app.js:built -> lib/list.js:List:2",
     "app.js:direct -> lib/load.js:lib.load.load:1",
     "app.js:folder -> lib/dir/index.js:lib.dir.index.default:1",
@@ -96,6 +101,7 @@ const LINKS: [&str; 14] = [
     "lib/dir/index.js:lib.dir.index.default -> lib/dir/index.js:tail:2",
     "lib/load.js:lib.load.load -> lib/load.js:helper:5",
     "lib/load.js:lib.load.load -> lib/load.js:lib.load.load:1",
+    "lib/self.js:count -> lib/self.js:count:1",
     "lib/tree.js:lib.tree.default -> lib/tree.js:lib.tree.default:2",
     "page.jsx:Page -> lib/anon.js:lib.anon.default:1",
     "page.jsx:Page -> lib/load.js:lib.load.load:1",

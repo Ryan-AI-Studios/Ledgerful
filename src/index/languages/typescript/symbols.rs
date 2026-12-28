@@ -1379,6 +1379,19 @@ mod tests {
                 "module.exports = function a() {};\nmodule.exports = function b() {};",
                 &["b src.lib.b@2 pub"],
             ),
+            // Another value for sure, and one that may be.
+            (
+                "module.exports = function a() {};\nmodule.exports = { b: 1 };",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\nmodule.exports = exports;",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\nif (x) { module.exports = {}; }",
+                &["a src.lib.a@1 pub"],
+            ),
             (
                 "module.exports = exports.go = function () {};",
                 &["go -@1 pub"],

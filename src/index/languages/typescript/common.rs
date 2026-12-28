@@ -50,7 +50,8 @@ pub(crate) fn function_value(mut value: Node<'_>) -> Option<Node<'_>> {
 
 /// The function that a script gives out as itself (0814): the value of the last
 /// `module.exports = ..` outside any function that is a function, also in a
-/// chain such as `module.exports = exports = function () {}`.
+/// chain such as `module.exports = exports = function () {}`. None when another
+/// value replaces it for sure, as a later `module.exports = {}` does.
 pub(crate) fn module_function<'t>(root: Node<'t>, content: &str) -> Option<Node<'t>> {
     if !content.contains("module.exports") {
         return None;
@@ -78,8 +79,16 @@ pub(crate) fn module_function<'t>(root: Node<'t>, content: &str) -> Option<Node<
                 whole |= left.utf8_text(content.as_bytes()) == Ok("module.exports");
                 value = right;
             }
-            if whole && let Some(function) = function_value(value) {
-                found = Some(function);
+            if whole {
+                let function = function_value(value);
+                if function.is_some() || is_top_statement(node) {
+                    found = function;
+                }
+            }
+            // The rest of the chain is read.
+            if value.kind() != "assignment_expression" {
+                nodes.push(value);
+                continue;
             }
         }
         let first = nodes.len();
@@ -87,6 +96,17 @@ pub(crate) fn module_function<'t>(root: Node<'t>, content: &str) -> Option<Node<
         nodes[first..].reverse();
     }
     found
+}
+
+/// Whether the expression is a statement of the file, in no branch.
+fn is_top_statement(expression: Node<'_>) -> bool {
+    let statement = expression.parent();
+    statement.is_some_and(|statement| {
+        statement.kind() == "expression_statement"
+            && statement
+                .parent()
+                .is_some_and(|parent| parent.kind() == "program")
+    })
 }
 
 /// The name that `exports.name` or `module.exports.name` gives, as the target of

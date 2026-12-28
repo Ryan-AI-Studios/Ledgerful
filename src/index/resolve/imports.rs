@@ -1477,10 +1477,13 @@ pub(crate) fn resolve_required(input: &ResolveInput<'_>, module: &str) -> Resolv
 }
 
 /// The own name of the module function, used inside it (0814).
-pub(crate) fn resolve_itself(input: &ResolveInput<'_>) -> ResolveResult {
+pub(crate) fn resolve_itself(mut input: ResolveInput<'_>) -> ResolveResult {
+    // In `module.exports = exports.go = function go() {}` the own name is seen,
+    // though the file has no name `go` (0802).
+    input.reach = None;
     let file = input.caller_file_id;
-    written_function(input, file, input.callee_name)
-        .or_else(|| function_of_module(input, file))
+    written_function(&input, file, input.callee_name)
+        .or_else(|| function_of_module(&input, file))
         .map_or_else(|| unresolved(input.callee_name), resolved)
 }
 

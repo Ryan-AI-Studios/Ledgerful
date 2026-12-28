@@ -478,11 +478,11 @@ pub(crate) fn around_call<'w>(
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     match call.call_kind {
         CallKind::Dynamic => unlinked_call(&call.callee_name),
-        _ if call.evidence.ends_with(ITSELF_EVIDENCE) => resolve_itself(&input),
         _ if call.evidence.starts_with(LOADED_CALL) => {
             let module = call.evidence.strip_prefix(LOADED_CALL);
             resolve_required(&input, module.unwrap_or_default())
         }
+        _ if call.evidence.ends_with(ITSELF_EVIDENCE) => resolve_itself(input),
         CallKind::Direct if call.evidence.starts_with(VALUE_EVIDENCE) => resolve_value(input),
         CallKind::Direct if call.evidence.starts_with("jsx:") => resolve_tag(&input),
         // `<UI.Box />`: nothing says which `UI` it is.
