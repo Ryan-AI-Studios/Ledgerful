@@ -21,7 +21,6 @@ impl super::ImpactProvider for DeadCodeImpactProvider {
         config: &crate::config::model::Config,
     ) -> Result<crate::impact::packet::RiskImpact> {
         let mut impact = crate::impact::packet::RiskImpact {
-            weight: 0,
             reasons: Vec::new(),
         };
 
@@ -37,7 +36,9 @@ impl super::ImpactProvider for DeadCodeImpactProvider {
                     finding.file_path.display(),
                     finding.confidence * 100.0
                 );
-                impact.reasons.push(reason);
+                impact
+                    .reasons
+                    .push(crate::impact::packet::RiskReason::low(reason));
             }
         }
 

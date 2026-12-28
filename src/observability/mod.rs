@@ -140,6 +140,26 @@ pub fn enrich_observability(
 
     let risk = evaluate_risk(&signals);
     packet.escalate_risk(risk);
+    // A raised level has a reason that the report can name (0819).
+    match risk {
+        RiskElevation::High => {
+            if let Some(signal) = signals
+                .iter()
+                .find(|s| s.severity == SignalSeverity::Critical)
+            {
+                packet.add_risk_reason(crate::impact::packet::RiskReason::high(format!(
+                    "Critical observability signal: {} ({})",
+                    signal.signal_label, signal.source
+                )));
+            }
+        }
+        RiskElevation::Elevated => {
+            packet.add_risk_reason(crate::impact::packet::RiskReason::medium(
+                "Several observability warnings",
+            ));
+        }
+        RiskElevation::None => {}
+    }
 
     packet.observability = signals;
 

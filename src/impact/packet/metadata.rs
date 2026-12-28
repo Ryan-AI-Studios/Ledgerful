@@ -125,6 +125,10 @@ pub struct ImpactPacket {
     /// Previous versions of the changed files, for this run only (0720).
     #[serde(skip)]
     pub change_basis: super::ChangeBasis,
+    /// The levels of `risk_reasons`, by text, for this run only (0819). A
+    /// saved report has none: its list is already in order.
+    #[serde(skip)]
+    pub reason_grades: std::collections::BTreeMap<String, super::RiskReason>,
 }
 
 fn default_path_mode() -> String {
@@ -400,6 +404,7 @@ impl Default for ImpactPacket {
             hotspot_provenance: None,
             scope_note: None,
             change_basis: Default::default(),
+            reason_grades: Default::default(),
         }
     }
 }
@@ -505,7 +510,11 @@ impl ImpactPacket {
 
     /// Finalizes the packet by sorting all internal collections deterministically.
     pub fn finalize(&mut self) {
-        self.risk_reasons.sort_unstable();
+        // Strongest first, then by text. Without levels this is a report
+        // that was read back, and its order stays as it is (0819).
+        if !self.reason_grades.is_empty() {
+            self.sort_risk_reasons();
+        }
         self.analysis_warnings.sort_unstable();
         self.analysis_warnings.dedup();
 
@@ -611,48 +620,84 @@ impl ImpactPacket {
         }
     }
 
-    /// Apply a modular risk impact to the packet.
-    pub fn apply_risk_impact(&mut self, impact: super::RiskImpact, total_weight: &mut u32) {
-        *total_weight += impact.weight;
-        self.risk_reasons.extend(impact.reasons);
+    /// List a reason with its level. Of two reasons with one text the stronger
+    /// level counts.
+    pub fn add_risk_reason(&mut self, reason: super::RiskReason) {
+        self.risk_reasons.push(reason.text.clone());
+        match self.reason_grades.get_mut(&reason.text) {
+            Some(known) if known.level >= reason.level => {}
+            _ => {
+                self.reason_grades.insert(reason.text.clone(), reason);
+            }
+        }
     }
 
-    /// Finalize the risk level based on the accumulated weight.
-    /// Reconciles overall risk so it does not exceed the highest individual item risk
-    /// unless escalated due to change volume.
-    pub fn finalize_risk_level(&mut self, total_weight: u32, has_prior_risk_signal: bool) {
-        let rule_level = if total_weight > 50 {
-            super::RiskLevel::High
-        } else if total_weight > 20 {
-            super::RiskLevel::Medium
-        } else {
-            super::RiskLevel::Low
-        };
+    /// The level of a listed reason. One that was listed without a level is
+    /// medium: it says something, and nothing tells how much.
+    pub fn reason_level(&self, text: &str) -> super::RiskLevel {
+        self.reason_grades
+            .get(text)
+            .map_or(super::RiskLevel::Medium, |reason| reason.level)
+    }
 
-        if !has_prior_risk_signal || rule_level > self.risk_level {
-            self.risk_level = rule_level;
+    fn sort_risk_reasons(&mut self) {
+        let mut reasons = std::mem::take(&mut self.risk_reasons);
+        reasons.sort_by(|a, b| {
+            self.reason_level(b)
+                .cmp(&self.reason_level(a))
+                .then_with(|| a.cmp(b))
+        });
+        self.risk_reasons = reasons;
+    }
+
+    /// Apply a modular risk impact to the packet.
+    pub fn apply_risk_impact(&mut self, impact: super::RiskImpact) {
+        for reason in impact.reasons {
+            self.add_risk_reason(reason);
+        }
+    }
+
+    /// The one place that decides the level: that of the strongest reason.
+    /// Many reasons of one level never add up to a higher one. The only
+    /// combination is a large change together with a medium reason about code.
+    /// A level that a provider already raised to high stays. Orders
+    /// `risk_reasons` strongest first (0819).
+    pub fn finalize_risk_level(&mut self) {
+        use super::{ReasonRole, RiskLevel};
+
+        let about_code = self
+            .reason_grades
+            .values()
+            .any(|r| r.role == ReasonRole::Code && r.level >= RiskLevel::Medium);
+        if about_code {
+            for reason in self.reason_grades.values_mut() {
+                if reason.role == ReasonRole::LargeChange {
+                    reason.level = RiskLevel::High;
+                }
+            }
         }
 
-        // Reconcile: if risk is HIGH but there are very few changed files (≤3),
-        // note the escalation so it does not appear to contradict the item-level view.
-        if self.risk_level == super::RiskLevel::High && self.changes.len() <= 3 {
-            let n = self.changes.len();
-            let note = format!("(escalated due to {n} changed file(s))");
-            if !self.risk_reasons.iter().any(|r| r.contains(&note)) {
-                self.risk_reasons.push(note);
-            }
+        let strongest = self
+            .risk_reasons
+            .iter()
+            .map(|text| self.reason_level(text))
+            .max()
+            .unwrap_or(RiskLevel::Low);
+        if self.risk_level != RiskLevel::High {
+            self.risk_level = strongest;
         }
 
         // For clean tree or no changes, risk should be NONE-equivalent.
         if self.changes.is_empty() && self.risk_reasons.is_empty() {
-            self.risk_level = super::RiskLevel::Low;
-            self.risk_reasons.push("No changes detected".to_string());
+            self.risk_level = RiskLevel::Low;
+            self.add_risk_reason(super::RiskReason::low("No changes detected"));
         }
 
         if self.risk_reasons.is_empty() {
-            self.risk_reasons
-                .push("Minimal changes detected".to_string());
+            self.add_risk_reason(super::RiskReason::low("Minimal changes detected"));
         }
+
+        self.sort_risk_reasons();
     }
 
     /// Truncates the packet to fit within a target character limit.

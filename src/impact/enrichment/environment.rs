@@ -266,8 +266,11 @@ mod tests {
                 .evidence
                 .starts_with("Referenced as READ in ")
         );
-        assert_eq!(impact.reasons.len(), 1);
-        assert_eq!(impact.weight, 15);
+        assert_eq!(impact.texts().len(), 1);
+        assert_eq!(
+            impact.level(),
+            Some(crate::impact::packet::RiskLevel::Medium)
+        );
     }
 
     #[test]
@@ -292,7 +295,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            impact.reasons,
+            impact.texts(),
             vec!["Undeclared environment variable: OLD_VAR"]
         );
     }
@@ -398,10 +401,13 @@ mod tests {
             .analyze(&packet, &Default::default(), &config)
             .unwrap();
 
-        let mut reasons = impact.reasons.clone();
+        let mut reasons = impact.texts();
         reasons.sort();
         assert_eq!(reasons, ["New environment variable dependency: NEW_VAR",]);
-        assert_eq!(impact.weight, 15);
+        assert_eq!(
+            impact.level(),
+            Some(crate::impact::packet::RiskLevel::Medium)
+        );
         assert_eq!(packet.env_var_deps.len(), 4);
     }
 
@@ -532,8 +538,13 @@ mod tests {
                         };
                         let expected: Vec<String> =
                             label.iter().map(|label| format!("{label}: VAR")).collect();
-                        assert_eq!(impact.reasons, expected, "{case}");
-                        assert_eq!(impact.weight, 15 * expected.len() as u32, "{case}");
+                        assert_eq!(impact.texts(), expected, "{case}");
+                        assert_eq!(
+                            impact.level(),
+                            (!expected.is_empty())
+                                .then_some(crate::impact::packet::RiskLevel::Medium),
+                            "{case}"
+                        );
                         assert_eq!(packet.env_var_deps.len(), usize::from(!declared), "{case}");
                     }
                 }

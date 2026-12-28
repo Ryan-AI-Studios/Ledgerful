@@ -174,7 +174,9 @@ pub fn check_cross_repo_impact(packet: &mut ImpactPacket, storage: &StorageManag
     impact_reasons.dedup();
     analysis_warnings.sort();
     analysis_warnings.dedup();
-    packet.risk_reasons.extend(impact_reasons);
+    for reason in impact_reasons {
+        packet.add_risk_reason(crate::impact::packet::RiskReason::medium(reason));
+    }
     packet.analysis_warnings.extend(analysis_warnings);
 
     Ok(())
@@ -408,7 +410,7 @@ mod tests {
             .push(schema_unavailable_message("changeguard")); // dup
         packet.finalize();
         // Empty changes + empty risk_reasons → Low + "No changes detected"
-        packet.finalize_risk_level(0, false);
+        packet.finalize_risk_level();
         assert_eq!(packet.risk_level, RiskLevel::Low);
         assert!(
             packet

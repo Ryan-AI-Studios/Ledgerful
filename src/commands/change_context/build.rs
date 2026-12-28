@@ -9,7 +9,7 @@ use crate::impact::budget::is_overall_stop;
 use crate::impact::enrichment::blast::SeedLookup;
 use crate::impact::enrichment::change_hints::LinkCount;
 use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
-use crate::impact::packet::{ImpactPacket, RiskLevel, SymbolChange, primary_changes};
+use crate::impact::packet::{ImpactPacket, RiskLevel, RiskReason, SymbolChange, primary_changes};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
@@ -118,7 +118,8 @@ pub fn build_change_context(
         change_hints.as_ref(),
         risk_level_str(impact.risk_level),
     ));
-    let risk_reasons = select_risk_reasons(&impact.risk_reasons, opts.detail);
+    let risk_reasons =
+        select_risk_reasons(&impact.risk_reasons, &impact.reason_grades, opts.detail);
     let mut warnings = trim_reasons(&analysis_warnings, opts.detail);
     // Never trimmed away: without it a low risk level reads as complete.
     let derived_note = crate::index::derived_rows::risk_note(storage.get_connection());
@@ -496,14 +497,7 @@ pub(crate) fn build_agent_summary(
     suggested_tests_sample.truncate(3);
 
     let demoted = impact.demoted_temporal_count;
-    let risk_one_liner = if demoted > 0 {
-        format!(
-            "{risk} — {} code file(s); {demoted} process temporal demoted",
-            counts.code
-        )
-    } else {
-        format!("{risk} — {} file(s) changed", counts.total)
-    };
+    let risk_one_liner = risk_one_liner(impact, risk);
 
     AgentSummary {
         risk_one_liner,
@@ -514,6 +508,42 @@ pub(crate) fn build_agent_summary(
         demoted_temporal_count: demoted,
         path_mode: impact.path_mode.clone(),
         analysis_mode: impact.analysis_mode.clone(),
+    }
+}
+
+/// The level, the strongest reason in plain words and how many others there
+/// are: `high: signature of parse changed, load still calls it (+2 more)`.
+fn risk_one_liner(impact: &ImpactPacket, risk: &str) -> String {
+    let strongest = impact
+        .risk_reasons
+        .iter()
+        .map(|reason| impact.reason_level(reason))
+        .max();
+    // Of the strongest ones, one that names its cause in plain words, then as
+    // the list of reasons ranks them.
+    let lead = impact
+        .risk_reasons
+        .iter()
+        .filter(|reason| Some(impact.reason_level(reason)) == strongest)
+        .min_by_key(|reason| {
+            let kind = reason_kind(reason);
+            let plain = impact
+                .reason_grades
+                .get(reason.as_str())
+                .and_then(|grade| grade.plain.as_deref());
+            (plain.is_none(), is_circumstance(kind), kind_rank(kind))
+        });
+    let Some(lead) = lead else {
+        return risk.to_string();
+    };
+    let cause = impact
+        .reason_grades
+        .get(lead)
+        .and_then(|grade| grade.plain.as_deref())
+        .unwrap_or(lead);
+    match impact.risk_reasons.len().saturating_sub(1) {
+        0 => format!("{risk}: {cause}"),
+        others => format!("{risk}: {cause} (+{others} more)"),
     }
 }
 
@@ -663,11 +693,13 @@ pub(crate) struct SelectedReasons {
 /// Reasons of each kind, keyed by the rank and name of the kind.
 type Kinds<'a> = BTreeMap<(u8, &'a str), Vec<&'a String>>;
 
-/// All reasons as they are when they fit. Otherwise the kinds take turns by
+/// All reasons as they are when they fit: they come strongest first. Otherwise
+/// the levels are filled in that order. Within a level the kinds take turns by
 /// rank, first those that say what the change did, then the circumstances in
 /// the places that are left.
 pub(crate) fn select_risk_reasons(
     reasons: &[String],
+    grades: &BTreeMap<String, RiskReason>,
     detail: ChangeContextDetail,
 ) -> SelectedReasons {
     let limit = reason_limit(detail);
@@ -677,23 +709,29 @@ pub(crate) fn select_risk_reasons(
             omitted: None,
         };
     }
-    let mut changes = Kinds::new();
-    let mut circumstances = Kinds::new();
-    for reason in reasons {
-        let kind = reason_kind(reason);
-        let group = if is_circumstance(kind) {
-            &mut circumstances
-        } else {
-            &mut changes
-        };
-        group
-            .entry((kind_rank(kind), kind))
-            .or_default()
-            .push(reason);
+    let level_of = |reason: &str| grades.get(reason).map_or(RiskLevel::Medium, |r| r.level);
+    let mut chosen = Vec::new();
+    for level in [RiskLevel::High, RiskLevel::Medium, RiskLevel::Low] {
+        let mut changes = Kinds::new();
+        let mut circumstances = Kinds::new();
+        for reason in reasons.iter().filter(|reason| level_of(reason) == level) {
+            let kind = reason_kind(reason);
+            let group = if is_circumstance(kind) {
+                &mut circumstances
+            } else {
+                &mut changes
+            };
+            group
+                .entry((kind_rank(kind), kind))
+                .or_default()
+                .push(reason);
+        }
+        chosen.extend(take_turns(&changes, limit.saturating_sub(chosen.len())));
+        chosen.extend(take_turns(
+            &circumstances,
+            limit.saturating_sub(chosen.len()),
+        ));
     }
-    let mut chosen = take_turns(&changes, limit);
-    let left = limit.saturating_sub(chosen.len());
-    chosen.extend(take_turns(&circumstances, left));
     let omitted = Some(reasons.len().saturating_sub(chosen.len()));
     SelectedReasons { chosen, omitted }
 }

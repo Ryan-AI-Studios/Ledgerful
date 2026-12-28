@@ -20,6 +20,7 @@ impl EnrichmentProvider for ApiProvider {
 
         let conn = context.storage.get_connection();
 
+        let mut removals = Vec::new();
         for changed_file in &mut packet.changes {
             let Some(&file_id) = context.file_id_map.get(&changed_file.path) else {
                 continue;
@@ -74,7 +75,7 @@ impl EnrichmentProvider for ApiProvider {
 
                 // Add impact reasons for API changes
                 if changed_file.status == "Deleted" && !compared {
-                    packet.risk_reasons.push(format!(
+                    removals.push(format!(
                         "Public API removal: {} {}",
                         route.method, route.path_pattern
                     ));
@@ -82,6 +83,9 @@ impl EnrichmentProvider for ApiProvider {
 
                 changed_file.api_routes.push(route);
             }
+        }
+        for removal in removals {
+            packet.add_risk_reason(crate::impact::packet::RiskReason::medium(removal));
         }
 
         Ok(())

@@ -99,6 +99,25 @@ Understand the "blast radius" of any change before it is committed.
 *   **Graph path**: `graph path --from ID --to ID` prints the directed fewest-hop chain on stored edges. This is not `ledger graph`.
 *   **Symbol ids**: a symbol's node id is `urn:ledgerful:symbol:<file>::<qualified name>`. `graph path`, `graph export --entity` and `viz --entity` also take a plain name when exactly one symbol has it, and otherwise list the candidates.
 
+### What the risk levels mean (0819)
+
+`riskLevel` of `scan --impact` and `change-context` is the level of its strongest reason. Many reasons of one level never add up to a higher one. `riskReasons` lists the strongest first.
+
+*   **low**: read the diff and run the tests of the edited files.
+*   **medium**: also check the callers, settings or data named in the reasons, and run the tests that cover them.
+*   **high**: something that the change breaks or touches is known to be used outside it, or a protected path was hit. Settle each named reason before the change goes in.
+
+A change is high only for a named cause:
+
+*   a protected path with a path weight of 0.75 or more;
+*   a signature that changed shape, or a function or data model that was removed, while a caller outside the change that is no test still uses it;
+*   consumers of a changed contract in another service, or a critical observability signal;
+*   ten or more weighted production files together with a medium reason about code. Tests, docs, generated and lock files do not count here.
+
+A reason from a docs or generated file (path weight below 0.5) is at most low, except for protected paths and files that could not be read. A file that could not be read makes the change at least medium. A missing call graph never reads as "no callers". `policy check` and `scan --pr-diff` have their own rules.
+
+The first line of `change-context` names the strongest reason and counts the others, for example `high: signature of parse_config changed, load_project still calls it (+12 more)`.
+
 ## 3. High-Performance Code Search & Navigation
 
 Compiler-grade search and conceptual discovery.

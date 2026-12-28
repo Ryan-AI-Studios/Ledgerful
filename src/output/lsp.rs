@@ -305,7 +305,7 @@ mod tests {
             packet.risk_reasons = SemanticImpactProvider
                 .analyze(&packet, &Rules::default(), &Config::default())
                 .unwrap()
-                .reasons;
+                .texts();
             assert_eq!(packet.risk_reasons, [format!("{verb}: edited")]);
 
             let map = map_impact_to_diagnostics(&packet);
@@ -335,7 +335,7 @@ mod tests {
         let provided = SemanticImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .unwrap()
-            .reasons;
+            .texts();
         assert_eq!(provided, ["Internal symbol added: edited"]);
         // The second one was public before; the last two are different items.
         let both = ["Public", "Internal"].map(|class| format!("{class} symbol modified: edited"));

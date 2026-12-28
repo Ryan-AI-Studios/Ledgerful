@@ -2432,7 +2432,7 @@ fn numbered(kind: &str, count: usize) -> Vec<String> {
 fn risk_reasons_that_fit_stay_as_they_are() {
     let mut reasons = numbered("High temporal coupling", 3);
     reasons.extend(numbered("Public symbol modified", 2));
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(selected.chosen, reasons);
     assert_eq!(selected.omitted, None);
 }
@@ -2443,7 +2443,7 @@ fn risk_reasons_that_do_not_fit_name_the_edit_first() {
     reasons.extend(numbered("Private code changed", 1));
     reasons.extend(numbered("Public symbol modified", 2));
     reasons.extend(numbered("Structurally coupled", 1));
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(
         selected.chosen,
         [
@@ -2473,7 +2473,7 @@ fn internal_symbols_do_not_push_public_ones_out() {
     ] {
         reasons.extend(numbered(kind, 1));
     }
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(
         selected.chosen,
         [
@@ -2492,7 +2492,7 @@ fn risk_reasons_of_only_circumstances_take_turns() {
     let mut reasons = vec!["(escalated due to 2 changed file(s))".to_string()];
     reasons.extend(numbered("High temporal coupling", 4));
     reasons.extend(numbered("High volume", 1));
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(
         selected.chosen,
         [
@@ -2511,7 +2511,7 @@ fn risk_reasons_of_one_kind_do_not_crowd_out_another() {
     let mut reasons = vec![".. and 2 more dependency changes".to_string()];
     reasons.extend(numbered("Public symbol added", 8));
     reasons.extend(numbered("Signature changed", 1));
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(
         selected.chosen,
         [
@@ -2532,7 +2532,7 @@ fn risk_reasons_that_name_a_file_are_one_kind() {
         .collect();
     // Same rank and later in the alphabet, so that only the one kind lets it in.
     reasons.extend(numbered("Deployment manifest change", 1));
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(selected.chosen[1], "Deployment manifest change: 01");
     assert_eq!(selected.omitted, Some(1));
 }
@@ -2541,7 +2541,8 @@ fn risk_reasons_that_name_a_file_are_one_kind() {
 fn risk_reasons_at_standard_detail_keep_twenty() {
     let mut reasons = numbered("High temporal coupling", 15);
     reasons.extend(numbered("Public symbol modified", 10));
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Standard);
+    let selected =
+        select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Standard);
     assert_eq!(selected.chosen.len(), 20);
     assert_eq!(selected.chosen[0], "Public symbol modified: 01");
     assert_eq!(selected.chosen[10], "High temporal coupling: 01");
@@ -2562,7 +2563,7 @@ fn risk_reasons_rank_goes_before_the_alphabet() {
     ] {
         reasons.extend(numbered(kind, 1));
     }
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(
         selected.chosen,
         [
@@ -2588,7 +2589,7 @@ fn risk_reasons_name_a_removed_symbol_among_many_kinds() {
     ] {
         reasons.extend(numbered(kind, 1));
     }
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(selected.chosen[0], "Public symbol removed: 01");
 }
 
@@ -2598,7 +2599,7 @@ fn risk_reasons_of_several_adrs_are_one_kind() {
         .map(|n| format!("Change touches entity governed by ADR 000{n}: x (Status: accepted)"))
         .collect();
     reasons.push("Stale architectural context: docs/a.md (400 days old)".to_string());
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(selected.chosen[0], reasons[0]);
     assert_eq!(selected.chosen[1], reasons[5]);
 }
@@ -2608,7 +2609,7 @@ fn risk_reasons_of_dead_code_and_volume_only_fill_what_is_left() {
     let mut reasons = numbered("Advisory", 1);
     reasons.extend(numbered("Moderate volume", 1));
     reasons.extend(numbered("High centrality", 5));
-    let selected = select_risk_reasons(&reasons, ChangeContextDetail::Minimal);
+    let selected = select_risk_reasons(&reasons, &Default::default(), ChangeContextDetail::Minimal);
     assert_eq!(selected.chosen, reasons[2..]);
 }
 
@@ -2711,4 +2712,26 @@ fn risk_reasons_omitted_is_serialized_only_when_set() {
     packet.risk_reasons_omitted = Some(3);
     let with = serde_json::to_value(&packet).unwrap();
     assert_eq!(with["riskReasonsOmitted"], 3);
+}
+
+#[test]
+fn the_first_line_names_the_strongest_reason_and_counts_the_others() {
+    use crate::impact::packet::RiskReason;
+
+    let mut impact = ImpactPacket {
+        demoted_temporal_count: 47,
+        ..ImpactPacket::default()
+    };
+    impact.add_risk_reason(RiskReason::medium("Public symbol modified: parse_config"));
+    impact.add_risk_reason(
+        RiskReason::high("Signature changed: Function:parse_config: a → b")
+            .with_plain("signature of parse_config changed, load_project still calls it"),
+    );
+    impact.finalize_risk_level();
+
+    let summary = build_agent_summary(&impact, None, "high");
+    assert_eq!(
+        summary.risk_one_liner,
+        "high: signature of parse_config changed, load_project still calls it (+1 more)"
+    );
 }

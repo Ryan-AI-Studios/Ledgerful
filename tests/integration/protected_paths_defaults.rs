@@ -7,7 +7,7 @@ use crate::common::{git_add_and_commit, nested_repo_root, run_cli_isolated, setu
 use ledgerful::config::model::Config;
 use ledgerful::impact::analysis::ImpactProvider;
 use ledgerful::impact::analysis::git::GitImpactProvider;
-use ledgerful::impact::packet::{ChangedFile, ImpactPacket};
+use ledgerful::impact::packet::{ChangedFile, ImpactPacket, RiskLevel};
 use ledgerful::policy::defaults::{DEFAULT_RULES, LEGACY_DEFAULT_RULES};
 use ledgerful::policy::rules::Rules;
 use serde_json::Value;
@@ -263,25 +263,22 @@ fn one_change_packet(path: &str) -> ImpactPacket {
 }
 
 #[rstest::rstest]
-#[case::cargo_lock("Cargo.lock", 70)]
-#[case::workflow(".github/workflows/ci.yml", 21)]
-#[case::state_dir(".ledgerful/rules.toml", 56)]
-fn default_rules_exact_deltas(#[case] path: &str, #[case] expected: i64) {
+#[case::cargo_lock("Cargo.lock", RiskLevel::High)]
+#[case::workflow(".github/workflows/ci.yml", RiskLevel::Medium)]
+#[case::state_dir(".ledgerful/rules.toml", RiskLevel::High)]
+fn default_rules_protected_levels(#[case] path: &str, #[case] expected: RiskLevel) {
     let config = Config::default();
     let default_rules: Rules = toml::from_str(DEFAULT_RULES).expect("DEFAULT_RULES parses");
     let packet = one_change_packet(path);
-    let with = GitImpactProvider
+    let protected: Vec<RiskLevel> = GitImpactProvider
         .analyze(&packet, &default_rules, &config)
-        .expect("analyze with DEFAULT_RULES");
-    let without = GitImpactProvider
-        .analyze(&packet, &Rules::default(), &config)
-        .expect("analyze with no rules");
-    let delta = i64::from(with.weight) - i64::from(without.weight);
-    assert_eq!(
-        delta, expected,
-        "{path}: DEFAULT_RULES delta over no rules (with={} without={})",
-        with.weight, without.weight
-    );
+        .expect("analyze with DEFAULT_RULES")
+        .reasons
+        .iter()
+        .filter(|reason| reason.text.starts_with("Protected path hit: "))
+        .map(|reason| reason.level)
+        .collect();
+    assert_eq!(protected, [expected], "{path}");
 }
 
 fn verify_full_dry_run(root: &Path) -> Value {

@@ -1014,11 +1014,11 @@ mod tests {
                 .unwrap();
             assert!(
                 impact
-                    .reasons
+                    .texts()
                     .iter()
                     .any(|r| r.starts_with("Signature changed:")),
                 "python expected Signature changed, got {:?}",
-                impact.reasons
+                impact.texts()
             );
         }
 
@@ -1062,11 +1062,11 @@ mod tests {
                 .unwrap();
             assert!(
                 impact
-                    .reasons
+                    .texts()
                     .iter()
                     .any(|r| r.starts_with("Signature changed:")),
                 "typescript expected Signature changed, got {:?}",
-                impact.reasons
+                impact.texts()
             );
         }
     }

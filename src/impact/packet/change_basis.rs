@@ -95,6 +95,8 @@ pub struct RouteChange {
     pub method: String,
     pub path_pattern: String,
     pub removed: bool,
+    /// No route of this method and path was there before.
+    pub added: bool,
 }
 
 /// A data model that is new, different or removed, or whose declaration changed.
@@ -104,6 +106,8 @@ pub struct ModelChange {
     /// As `DataModel::model_kind`.
     pub kind: String,
     pub removed: bool,
+    /// No model of this name was there before.
+    pub added: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

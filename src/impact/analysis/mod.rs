@@ -53,14 +53,9 @@ impl AnalysisRegistry {
     }
 
     pub fn run(&self, packet: &mut ImpactPacket, rules: &Rules, config: &Config) -> Result<()> {
-        let mut total_weight = 0;
-
-        let has_prior_risk_signal = packet.risk_level == crate::impact::packet::RiskLevel::High
-            || !packet.risk_reasons.is_empty();
-
         for provider in &self.providers {
             let impact = provider.analyze(packet, rules, config)?;
-            packet.apply_risk_impact(impact, &mut total_weight);
+            packet.apply_risk_impact(impact);
         }
 
         // Honesty: exclusions from the default list (0173 + 0502).
@@ -75,7 +70,7 @@ impl AnalysisRegistry {
                 temporal::TEMPORAL_RISK_THRESHOLD,
             );
 
-        packet.finalize_risk_level(total_weight, has_prior_risk_signal);
+        packet.finalize_risk_level();
 
         Ok(())
     }
@@ -89,7 +84,9 @@ pub fn analyze_risk(packet: &mut ImpactPacket, rules: &Rules, config: &Config) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::impact::packet::{ChangedFile, FileAnalysisStatus, RiskLevel};
+    use crate::impact::packet::{
+        ChangedFile, FileAnalysisStatus, ReasonRole, RiskLevel, RiskReason,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -134,9 +131,9 @@ mod tests {
     }
 
     #[test]
-    fn test_registry_aggregates_weights() {
+    fn a_large_change_with_a_caller_outside_it_is_high() {
         let mut packet = ImpactPacket::default();
-        // 10 changes -> 20 weight (Git)
+        // Ten production files: medium on their own.
         for i in 0..10 {
             packet.changes.push(ChangedFile {
                 path: PathBuf::from(format!("src/file_{}.rs", i)),
@@ -145,7 +142,7 @@ mod tests {
             });
         }
 
-        // 1 structural coupling -> 15 weight (Dependency)
+        // A caller outside the change: a medium reason about code.
         packet
             .structural_couplings
             .push(crate::impact::packet::StructuralCoupling {
@@ -158,8 +155,8 @@ mod tests {
         let rules = Rules::default();
         analyze_risk(&mut packet, &rules, &Config::default()).unwrap();
 
-        // Total weight = 20 + 15 = 35 (> 20 -> Medium)
-        assert_eq!(packet.risk_level, RiskLevel::Medium);
+        assert_eq!(packet.risk_level, RiskLevel::High);
+        assert!(packet.risk_reasons[0].starts_with("High volume"));
         assert!(
             packet
                 .risk_reasons
@@ -172,5 +169,142 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("Structurally coupled"))
         );
+    }
+
+    fn files(directory: &str, count: usize) -> ImpactPacket {
+        ImpactPacket {
+            changes: (0..count)
+                .map(|i| ChangedFile {
+                    path: PathBuf::from(format!("{directory}/file_{i}.rs")),
+                    status: "Modified".to_string(),
+                    ..ChangedFile::default()
+                })
+                .collect(),
+            ..ImpactPacket::default()
+        }
+    }
+
+    fn finalized(mut packet: ImpactPacket, reasons: Vec<RiskReason>) -> ImpactPacket {
+        for reason in reasons {
+            packet.add_risk_reason(reason);
+        }
+        packet.finalize_risk_level();
+        packet
+    }
+
+    #[test]
+    fn many_medium_reasons_stay_medium() {
+        let reasons = (0..20)
+            .map(|i| RiskReason::medium(format!("reason {i}")).with_role(ReasonRole::Code))
+            .collect();
+        let packet = finalized(files("src", 2), reasons);
+        assert_eq!(packet.risk_level, RiskLevel::Medium);
+    }
+
+    #[test]
+    fn the_strongest_reason_decides_and_comes_first() {
+        let mut packet = finalized(
+            files("src", 1),
+            vec![
+                RiskReason::low("a"),
+                RiskReason::medium("c"),
+                RiskReason::high("d"),
+                RiskReason::medium("b"),
+            ],
+        );
+        assert_eq!(packet.risk_level, RiskLevel::High);
+        assert_eq!(packet.risk_reasons, ["d", "b", "c", "a"]);
+        packet.finalize();
+        assert_eq!(packet.risk_reasons, ["d", "b", "c", "a"]);
+
+        // A report that was read back has no levels and keeps its order.
+        let json = serde_json::to_string(&packet).expect("serialize");
+        let mut loaded: ImpactPacket = serde_json::from_str(&json).expect("load");
+        loaded.finalize();
+        assert_eq!(loaded.risk_reasons, ["d", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn a_large_change_is_high_only_with_a_medium_reason_about_code() {
+        let volume = || RiskReason::medium("volume").with_role(ReasonRole::LargeChange);
+        let level = |other: Option<RiskReason>| {
+            let mut reasons = vec![volume()];
+            reasons.extend(other);
+            finalized(files("src", 10), reasons).risk_level
+        };
+        assert_eq!(level(None), RiskLevel::Medium);
+        assert_eq!(
+            level(Some(RiskReason::medium("setting"))),
+            RiskLevel::Medium
+        );
+        assert_eq!(
+            level(Some(RiskReason::low("added").with_role(ReasonRole::Code))),
+            RiskLevel::Medium
+        );
+        assert_eq!(
+            level(Some(RiskReason::medium("edit").with_role(ReasonRole::Code))),
+            RiskLevel::High
+        );
+    }
+
+    #[test]
+    fn tests_and_docs_make_no_large_change() {
+        for directory in ["tests", "src"] {
+            let mut packet = files(directory, 12);
+            packet
+                .structural_couplings
+                .push(crate::impact::packet::StructuralCoupling {
+                    caller_symbol_name: "a".to_string(),
+                    callee_symbol_name: "b".to_string(),
+                    caller_file_path: PathBuf::from("other/a.rs"),
+                    caller_is_test: false,
+                });
+            analyze_risk(&mut packet, &Rules::default(), &Config::default()).expect("risk");
+            let expected = if directory == "src" {
+                RiskLevel::High
+            } else {
+                RiskLevel::Medium
+            };
+            assert_eq!(packet.risk_level, expected, "{directory}");
+        }
+    }
+
+    #[test]
+    fn a_changed_signature_is_high_only_with_a_caller_that_was_left_alone() {
+        for (caller_file, caller_is_test, expected) in [
+            ("src/other.rs", false, RiskLevel::High),
+            ("src/lib.rs", false, RiskLevel::Medium),
+            ("src/other.rs", true, RiskLevel::Medium),
+        ] {
+            let mut packet = ImpactPacket::default();
+            packet.changes.push(ChangedFile {
+                path: PathBuf::from("src/lib.rs"),
+                status: "Modified".to_string(),
+                ..ChangedFile::default()
+            });
+            packet
+                .signature_deltas
+                .push(crate::impact::packet::SignatureDelta {
+                    file_path: "src/lib.rs".to_string(),
+                    symbol_name: "Function:parse_config".to_string(),
+                    previous_signature: "fn parse_config()".to_string(),
+                    current_signature: "fn parse_config(strict: bool)".to_string(),
+                    change_class: "shape".to_string(),
+                });
+            packet
+                .structural_couplings
+                .push(crate::impact::packet::StructuralCoupling {
+                    caller_symbol_name: "load_project".to_string(),
+                    callee_symbol_name: "parse_config".to_string(),
+                    caller_file_path: PathBuf::from(caller_file),
+                    caller_is_test,
+                });
+            analyze_risk(&mut packet, &Rules::default(), &Config::default()).expect("risk");
+            assert_eq!(
+                packet.risk_level, expected,
+                "{caller_file} {caller_is_test}: {:?}",
+                packet.risk_reasons
+            );
+        }
     }
 }
