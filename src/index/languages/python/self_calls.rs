@@ -407,7 +407,10 @@ impl<'c> SelfClasses<'c> {
         match self.named.get(name) {
             Some(&Some(found)) => {
                 let base = &self.classes[found];
-                let seen = base.start < class.start
+                // The one binding of a class in a function is the class itself.
+                let own = usize::from(base.scope != self.root);
+                let seen = imports.rebound(name) == own
+                    && base.start < class.start
                     && (base.scope == self.root || base.scope == class.scope)
                     && !modules.contains(name);
                 if seen {
@@ -417,7 +420,7 @@ impl<'c> SelfClasses<'c> {
                 }
             }
             Some(None) => Step::Unknown,
-            None if imports.imports(name) => Step::Imported(name),
+            None if imports.imports(name) && imports.rebound(name) == 0 => Step::Imported(name),
             None => Step::Unknown,
         }
     }
@@ -477,13 +480,6 @@ impl<'c> SelfClasses<'c> {
             sure,
             closed,
         }
-    }
-
-    /// Whether the body of the class that starts at `start` binds `name`.
-    pub(super) fn holds(&self, start: usize, name: &str) -> bool {
-        self.classes.iter().any(|class| {
-            class.start == start && (class.values.contains(name) || class.functions.contains(name))
-        })
     }
 
     pub(super) fn has_methods(&self) -> bool {
@@ -779,6 +775,28 @@ mod tests {
         ]);
     }
 
+    /// A base whose name the file also binds to something else is not followed.
+    #[test]
+    fn a_base_that_is_bound_twice() {
+        let kit = "class A(B):\n def f(self): on(self.x)\n";
+        let base = "class B:\n def x(self): pass\n";
+        for (content, expected) in [
+            (format!("{base}{kit}"), &["this:B.x"][..]),
+            (format!("from m import B\n{kit}"), &["super:B"]),
+            (format!("{base}def g(B): pass\n{kit}"), &[]),
+            (format!("{base}def g():\n from m import B\n{kit}"), &[]),
+            (format!("from m import B\ndef g(B): pass\n{kit}"), &[]),
+            (format!("from m import B\ndef g():\n from n import B\n{kit}"), &[]),
+            (
+                "def g():\n class B:\n  def x(self): pass\n class A(B):\n  def f(self): on(self.x)\n"
+                    .to_string(),
+                &["this:B.x"],
+            ),
+        ] {
+            assert_eq!(handed(&content), expected, "{content}");
+        }
+    }
+
     /// The mark of every `x` that is handed on without a call.
     fn handed(content: &str) -> Vec<String> {
         extract_calls(Path::new("a.py"), content, &[])
@@ -802,7 +820,7 @@ mod tests {
             "h += self.x",
             "return self.x",
             "yield self.x",
-            "await self.x",
+            "return await self.x",
             "return [self.x]",
             "return (self.x, 1)",
             "return {self.x}",
@@ -817,6 +835,7 @@ mod tests {
         }
         for f in [
             "self.x()",
+            "await self.x",
             "self.x.y = 1",
             "return self.x.y",
             "return self.x[0]",

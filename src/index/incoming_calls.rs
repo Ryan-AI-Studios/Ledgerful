@@ -242,7 +242,7 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
                 caller_file_id,
                 // A constructor is reached through its class, never shared by
                 // its name (0822).
-                plain: symbol_name != "constructor"
+                plain: (symbol_name != "constructor" || !qualified_name.contains('.'))
                     && evidence.as_deref().is_some_and(|text| {
                         text.starts_with("call_expr:") || text.starts_with("new_expr:")
                     }),

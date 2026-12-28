@@ -437,7 +437,7 @@ A method that is read and not called, inside a method, is a
 `cls.name` or `super().name`. The places are those of a plain name handed over in Python: an
 argument or keyword argument, what is assigned or returned, an item of a list, tuple, set or
 dictionary, an operand of `and`, `or`, a comparison or another operator, a branch of
-`a if c else b`, the body of a lambda or comprehension, and after `yield`, `await` or `:=`.
+`a if c else b`, the body of a lambda or comprehension, and after `yield` or `:=`.
 The rules below are those of a call. `self.name.other`, `self.name[..]`, the target of an
 assignment or of `del`, a condition alone (`if self.name:`), `not self.name` and what a `for`
 walks are no use.
@@ -446,6 +446,8 @@ When the class has no such method, the classes above are asked as for
 [`this.name()`](#thisname-and-supername-0816): at most five, those of the file first, and of a
 base that `from .. import` gives only its own method. `Base[T]` is `Base`. A base of the file
 has to be declared above the class, outside functions and classes or beside the class.
+As for a constructor, a base whose name the file binds to anything else, in any scope, is not
+followed.
 
 With several bases Python's order is followed only when every class above is in the file and
 none is met twice. Otherwise only the first base of the first such class is asked, and for
@@ -511,9 +513,13 @@ A class of the calling file that has no constructor of its own uses the one of t
 it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): at most five
 classes, and of an imported base only its own constructor. An imported class without its own
 constructor is not linked. `super(..)` in a constructor of a script is a call of the
-constructor above. A base that is imported outside the functions, and whose name is
-something else where the call stands, gives no link. `super().__init__(..)` and `super(Kit, self).__init__(..)` of Python are
+constructor above. `super().__init__(..)` and `super(Kit, self).__init__(..)` of Python are
 too, when the class has one base beside `object`.
+
+For a class of the calling file, and for the base class of every `super` call, the file may
+bind the name only once, in any scope and in any way: a second class, a variable, a
+parameter, an import, a loop or an assignment of that name anywhere in the file gives no
+link, also where the code means the class.
 
 Not linked:
 

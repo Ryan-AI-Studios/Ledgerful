@@ -7,7 +7,9 @@
 
 use super::{Given, parts, read_python, text};
 use crate::index::call_facts::pattern_names;
-use crate::index::languages::python::target_names;
+use crate::index::languages::python::{
+    as_names, capture_names, imported_names, parameter_names, target_names,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -95,6 +97,9 @@ pub(crate) struct PythonClasses<'c> {
     plain: BTreeMap<&'c str, PythonClass<'c>>,
     /// The names that only `from .. import` gives.
     imported: HashSet<&'c str>,
+    /// How often the functions and classes of the file bind a name too, see
+    /// [`python_bindings`]. Which of them code means is not asked.
+    rebound: HashMap<&'c str, usize>,
 }
 
 impl<'c> PythonClasses<'c> {
@@ -104,6 +109,12 @@ impl<'c> PythonClasses<'c> {
             .iter()
             .filter(|(_, class)| class.init)
             .map(|(name, _)| *name)
+    }
+
+    /// How often the file binds the name beside a `def`, `class` or `import`
+    /// outside functions and classes.
+    pub(crate) fn rebound(&self, name: &str) -> usize {
+        self.rebound.get(name).copied().unwrap_or_default()
     }
 
     /// Whether only `from .. import` gives the name (0823).
@@ -118,12 +129,16 @@ impl<'c> PythonClasses<'c> {
 
     /// The `__init__` that a construction of `name` runs: `Ok` with its class
     /// in this file, `Err` with the imported name of a base class that has it
-    /// or not. `None` when nothing is sure.
+    /// or not. `None` when nothing is sure, also when the file binds a name on
+    /// the way to something else anywhere.
     pub(crate) fn init_of<'n>(&self, mut name: &'n str) -> Option<Result<&'n str, &'n str>>
     where
         'c: 'n,
     {
         for _ in 0..=MAX_STEPS {
+            if self.rebound(name) > 0 {
+                return None;
+            }
             let Some(class) = self.plain.get(name) else {
                 return self.imported.contains(name).then_some(Err(name));
             };
@@ -208,14 +223,55 @@ fn python_body(class: Node, content: &str) -> Option<(bool, bool)> {
     Some((init, new))
 }
 
+/// The names that `node` binds in the function, class, loop or block that it is
+/// in. `hidden` says whether a function or class is around it: outside of them
+/// [`read_python`] has what a `def`, `class` or `import` binds.
+fn python_bindings<'c>(node: Node, hidden: bool, content: &'c str, names: &mut Vec<&'c str>) {
+    let target = match node.kind() {
+        "class_definition" | "function_definition" | "lambda" => {
+            if let Some(parameters) = node.child_by_field_name("parameters") {
+                names.extend(parameter_names(parameters, content));
+            }
+            node.child_by_field_name("name").filter(|_| hidden)
+        }
+        "import_statement" | "import_from_statement" if hidden => {
+            names.extend(imported_names(node, content));
+            None
+        }
+        "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+            node.child_by_field_name("left")
+        }
+        "named_expression" => node.child_by_field_name("name"),
+        "with_statement" | "except_clause" => {
+            names.extend(as_names(node, content));
+            None
+        }
+        "case_clause" => {
+            for pattern in parts(node) {
+                if pattern.kind() == "case_pattern" {
+                    capture_names(pattern, content, names);
+                }
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some(target) = target {
+        target_names(target, content, names);
+    }
+}
+
 fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonClasses<'c> {
     let mut count: HashMap<&'c str, usize> = HashMap::new();
     let mut found = Vec::new();
     let mut assigned: HashSet<&'c str> = HashSet::new();
+    let mut global: HashSet<&'c str> = HashSet::new();
+    let mut rebound = Vec::new();
     // With each node, whether it is inside a function or class.
     let mut nodes = vec![(root, false)];
     while let Some((node, hidden)) = nodes.pop() {
         let mut inside = hidden;
+        python_bindings(node, hidden, content, &mut rebound);
         match node.kind() {
             "class_definition" => {
                 inside = true;
@@ -239,7 +295,7 @@ fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonC
                 }
             }
             "global_statement" => {
-                assigned.extend(parts(node).into_iter().map(|name| text(name, content)));
+                global.extend(parts(node).into_iter().map(|name| text(name, content)));
             }
             _ => {}
         }
@@ -250,6 +306,11 @@ fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonC
         );
     }
     let mut classes = PythonClasses::default();
+    for name in rebound {
+        *classes.rebound.entry(name).or_default() += 1;
+    }
+    // A function that only reads the name may also say `global`.
+    assigned.extend(global.into_iter().filter(|name| classes.rebound(name) > 0));
     for (name, node) in found {
         let only = given
             .get(name)
@@ -352,6 +413,13 @@ mod tests {
             ),
             (format!("{init}A = other\n"), false),
             (format!("{init}A = wrap(A)\n"), false),
+            (format!("{init}def f():\n    global A\n    A = 1\n"), false),
+            (
+                format!("{init}def f():\n    global A\n    return A\n"),
+                true,
+            ),
+            // The name means something else only in there.
+            (format!("{init}def f(A):\n    A = 1\n"), true),
             (format!("{init}def A():\n    pass\n"), false),
             (format!("{init}{init}"), false),
             (format!("@register\n{init}"), false),
