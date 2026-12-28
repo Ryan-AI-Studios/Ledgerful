@@ -68,7 +68,8 @@ fn callers_outside_the_change_are_named_before_tests() {
         named(CORE, &users(&["y_tax", "z_bill"])),
         ["y_tax", "z_bill"]
     );
-    assert_eq!(named(CORE, &users(&["z_bill"])), ["b_inside", "z_bill"]);
+    // The one outside is a stronger reason, so it comes first (0819).
+    assert_eq!(named(CORE, &users(&["z_bill"])), ["z_bill", "b_inside"]);
     // A test of the same name does not make a method a test.
     let method = "use crate::core::price;\n\npub struct Cart;\n\nimpl Cart {\n    \
         pub fn d_add(&self) -> u32 {\n        price()\n    }\n}\n\n\
@@ -79,7 +80,7 @@ fn callers_outside_the_change_are_named_before_tests() {
         "pub fn c_inside() -> u32 {\n    price()\n}\n\n#[cfg(test)]",
         1,
     );
-    assert_eq!(named(&two_inside, method), ["b_inside", "d_add"]);
+    assert_eq!(named(&two_inside, method), ["d_add", "b_inside"]);
     // Tests are named when nothing else calls the function.
     let only_tests = CORE.replacen("    price()\n}\n\n#", "    7\n}\n\n#", 1);
     assert_eq!(named(&only_tests, "\n"), ["a_first", "a_helper"]);

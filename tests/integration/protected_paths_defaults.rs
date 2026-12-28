@@ -270,15 +270,18 @@ fn default_rules_protected_levels(#[case] path: &str, #[case] expected: RiskLeve
     let config = Config::default();
     let default_rules: Rules = toml::from_str(DEFAULT_RULES).expect("DEFAULT_RULES parses");
     let packet = one_change_packet(path);
-    let protected: Vec<RiskLevel> = GitImpactProvider
-        .analyze(&packet, &default_rules, &config)
-        .expect("analyze with DEFAULT_RULES")
-        .reasons
-        .iter()
-        .filter(|reason| reason.text.starts_with("Protected path hit: "))
-        .map(|reason| reason.level)
-        .collect();
-    assert_eq!(protected, [expected], "{path}");
+    let protected = |rules: &Rules| -> Vec<RiskLevel> {
+        GitImpactProvider
+            .analyze(&packet, rules, &config)
+            .expect("analyze")
+            .reasons
+            .iter()
+            .filter(|reason| reason.text.starts_with("Protected path hit: "))
+            .map(|reason| reason.level)
+            .collect()
+    };
+    assert_eq!(protected(&default_rules), [expected], "{path}");
+    assert!(protected(&Rules::default()).is_empty(), "{path}");
 }
 
 fn verify_full_dry_run(root: &Path) -> Value {

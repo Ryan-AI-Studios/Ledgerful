@@ -113,9 +113,9 @@ A change is high only for a named cause:
 *   a file that still imports a file that the change deleted or moved;
 *   a signature that changed shape, or a function or data model that was removed, while a caller outside the change that is no test still uses it;
 *   consumers of a changed contract in another service, or a critical observability signal;
-*   ten or more weighted production files together with a medium reason about code. Tests, docs, generated and lock files do not count here.
+*   ten or more weighted production files together with a medium reason about code. Tests, docs and lock files do not count here.
 
-A reason from a docs or generated file (path weight below 0.5) is at most low, except for protected paths and files that could not be read. A file that could not be read makes the change at least medium. A missing call graph never reads as "no callers". `policy check` and `scan --pr-diff` have their own rules.
+A reason about the code, routes, data models or dependencies of a file with a path weight below 0.5, such as `.md`, is at most low. A file that could not be read makes the change at least medium. A missing call graph never reads as "no callers". `policy check` and `scan --pr-diff` have their own rules.
 
 **Imports of gone files (0820).** A deleted or moved file is checked for files that still import it by path. JavaScript and TypeScript are read for `import`, `export .. from`, `require` and `import()` of a relative path. Python is read for `import` and `from .. import`. Rust is read for `mod name;`. The reason is `Imports a file that is gone: b.js imports ./a`. An import inside a `try` is medium. Nothing is said when the import can lead to another file, for a file that Git ignores now, for packages and aliases, and for `use` lines of Rust. Importers are read from the work tree, or from the head commit with `--base-ref`. `--paths` plans no edit, so it says nothing. At most five reasons are listed and the others are counted.
 
