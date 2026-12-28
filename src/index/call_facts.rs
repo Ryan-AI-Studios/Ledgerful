@@ -11,8 +11,9 @@
 //! its functions stand, see `languages::rust::use_places`.
 
 use crate::index::bindings::{FileBinding, sort_bindings};
-use crate::index::languages::typescript::select_ts_language;
+use crate::index::languages::typescript::{script_methods, select_ts_language};
 use crate::index::module_exports;
+use crate::index::std_methods::is_script_builtin_method;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -29,6 +30,10 @@ pub(crate) const OPEN_NAMES: &str = "#open";
 /// Before a name that a script declares without a body, as `declare const a`:
 /// another script gives it.
 pub(crate) const BROUGHT_IN: &str = "#name:";
+/// Before `Owner.name` of a method that a script writes on one of its names,
+/// with a name of a built-in method (0815), see
+/// [`crate::index::std_methods::is_script_builtin_method`].
+pub(crate) const BUILTIN_NAMED: &str = "#std:";
 /// The kind of the rows of a Rust file, several lines to a name (0800).
 pub(crate) const RUST_PLACE: &str = "rust_place";
 /// The inline modules of a Rust file, `a::tests`.
@@ -128,6 +133,15 @@ pub(crate) fn add_call_facts(
     };
     let mut rows = assigned_rows(python, &read, bindings);
     rows.extend(module_exports::rows(python, tree.root_node(), content));
+    if !python {
+        let written = script_methods(tree.root_node(), content);
+        let builtin = written.methods.values();
+        rows.extend(
+            builtin
+                .filter(|method| is_script_builtin_method(method.name))
+                .map(|method| row(format!("{BUILTIN_NAMED}{}.{}", method.owner, method.name))),
+        );
+    }
     rows.push(row(FILE_READ.to_string()));
     if read.module {
         rows.push(row(SCRIPT_MODULE.to_string()));

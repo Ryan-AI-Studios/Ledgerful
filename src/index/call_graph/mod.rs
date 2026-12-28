@@ -24,7 +24,7 @@ pub(crate) use state::{
     invalidate as invalidate_call_graph, set_build_ms,
 };
 pub use types::{CallEdge, CallGraph, CallGraphStats, CallKind, ResolutionStatus};
-pub(crate) use types::{ITSELF_EVIDENCE, LOADED_CALL, VALUE_EVIDENCE};
+pub(crate) use types::{ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, VALUE_EVIDENCE};
 
 #[cfg(test)]
 mod tests;
