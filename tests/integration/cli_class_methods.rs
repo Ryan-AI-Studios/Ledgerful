@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 15] = [
+const FILES: [(&str, &str); 18] = [
     (
         "lib/kit.js",
         "export class Kit {\n\
@@ -98,6 +98,19 @@ const FILES: [(&str, &str); 15] = [
         "spread.js",
         "const { Tin } = require('./lib/all');\nfunction spread() { Tin.from(); }\n",
     ),
+    // `index.js` hands on a whole module.
+    (
+        "lib/tin2.js",
+        "class Tin2 { static from() {} }\nmodule.exports = Tin2;\n",
+    ),
+    (
+        "pack/index.js",
+        "module.exports = require('../lib/tin2');\n",
+    ),
+    (
+        "whole.js",
+        "const Tin2 = require('./pack');\nfunction whole() { Tin2.from(); }\n",
+    ),
     // The local of the name is another one than the import of the file.
     (
         "outer.js",
@@ -116,7 +129,7 @@ const FILES: [(&str, &str); 15] = [
     ),
 ];
 
-const LINKS: [&str; 21] = [
+const LINKS: [&str; 22] = [
     "app.js:made -> lib/kit.js:Kit.filter:4",
     "app.js:named -> lib/kit.js:Kit.build:2",
     "app.js:passed -> lib/kit.js:Kit.get:3",
@@ -138,6 +151,7 @@ const LINKS: [&str; 21] = [
     "own.js:own -> own.js:Own.get:1",
     "shadow.js:real -> lib/kit.js:Kit.build:2",
     "spread.js:spread -> lib/tin.js:Tin.from:1",
+    "whole.js:whole -> lib/tin2.js:Tin2.from:1",
 ];
 
 fn ledgerful(root: &Path, args: &[&str]) {
