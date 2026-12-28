@@ -6,12 +6,12 @@ use crate::index::nesting::{Holder, Item, Nesting, type_of_method};
 use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
-    Around, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
-    RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row, resolve_constructed, resolve_constructor, resolve_given,
-    resolve_itself, resolve_loaded, resolve_module_call, resolve_own_name, resolve_required,
-    resolve_script_method, resolve_tag, resolve_this, resolve_value, rust_method_call,
-    unlinked_call,
+    Around, Family, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput,
+    ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, is_callable_kind,
+    resolve_callee, resolve_candidate_from_row, resolve_constructed, resolve_constructor,
+    resolve_given, resolve_itself, resolve_loaded, resolve_module_call, resolve_own_name,
+    resolve_required, resolve_script_method, resolve_tag, resolve_this, resolve_value,
+    rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -32,7 +32,7 @@ use super::receivers::Receivers;
 use super::sight::Sight;
 use super::state;
 use super::types::{
-    CallEdge, CallGraphStats, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE,
+    ABOVE_EVIDENCE, CallEdge, CallGraphStats, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE,
     ResolutionStatus, VALUE_EVIDENCE, constructed, init_mark, stored_evidence, this_mark,
 };
 
@@ -482,13 +482,23 @@ pub(crate) fn around_call<'w>(
 
 /// The target of a call. A construction that has none as it is written goes to
 /// the constructor of its class (0822). `super(..)` and `super().__init__()`
-/// with a mark go only there.
+/// with a mark go only there. `self.name()` and `super().name()` of Python go
+/// only where their mark says (0823).
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     let constructor = || resolve_constructor(&input, &call.evidence);
     if init_mark(&call.evidence).is_some()
         && (call.callee_name == "super" || call.evidence.starts_with("method_call:super("))
     {
         return constructor().unwrap_or_else(|| unlinked_call(&call.callee_name));
+    }
+    if call.evidence.ends_with(ABOVE_EVIDENCE) {
+        return unlinked_call(&call.callee_name);
+    }
+    // `self.Kit()` without a method is no construction of an imported `Kit`.
+    if this_mark(&call.evidence).is_some()
+        && call.caller_file.to_str().and_then(file_family) == Some(Family::Python)
+    {
+        return resolve_written(call, input);
     }
     let found = resolve_written(call, input);
     if found.callee_symbol_id.is_some() {

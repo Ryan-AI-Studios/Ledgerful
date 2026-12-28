@@ -106,6 +106,11 @@ impl<'c> PythonClasses<'c> {
             .map(|(name, _)| *name)
     }
 
+    /// Whether only `from .. import` gives the name (0823).
+    pub(crate) fn imports(&self, name: &str) -> bool {
+        self.imported.contains(name)
+    }
+
     /// Whether the file has a plain class `name`.
     pub(crate) fn has(&self, name: &str) -> bool {
         self.plain.contains_key(name)
@@ -136,8 +141,8 @@ impl<'c> PythonClasses<'c> {
     }
 }
 
-/// The names of the bases of a `class_definition` without `object`, and whether
-/// it names a metaclass.
+/// The names of the bases of a `class_definition` without `object`, `Base` for
+/// `Base[T]`, and whether it names a metaclass.
 pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, bool) {
     let mut bases = Vec::new();
     let mut metaclass = false;
@@ -151,6 +156,12 @@ pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, 
             }
             "identifier" if text(base, content) == "object" => {}
             "identifier" => bases.push(text(base, content)),
+            // `Base[T]` is `Base` to the order of the classes (0823).
+            "subscript" => bases.push(
+                base.child_by_field_name("value")
+                    .filter(|value| value.kind() == "identifier")
+                    .map_or("", |value| text(value, content)),
+            ),
             _ => bases.push(""),
         }
     }

@@ -400,16 +400,19 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
 }
 
 /// `this.name` or `super.name` in a script whose class extends an imported one
-/// (0816): the method of that class. Never a function of a module.
+/// (0816), or `self.name` and `super().name` of such a class of Python (0823):
+/// the method of that class. Never a function of a module.
 pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<ResolveResult> {
     let receiver = input.reach?.receiver;
-    if input.family(input.caller_file_id)? != Family::Script {
-        return None;
-    }
+    let python = match input.family(input.caller_file_id)? {
+        Family::Python => true,
+        Family::Script => false,
+        _ => return None,
+    };
     let mut search = Search {
         input,
         imports: input.imports?,
-        python: false,
+        python,
         asked: HashSet::new(),
         settled: false,
         constructs: false,

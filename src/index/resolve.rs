@@ -660,10 +660,11 @@ pub(crate) fn resolve_this(input: &ResolveInput<'_>, evidence: &str) -> ResolveR
                 _ => ambiguous(callee),
             }
         }
-        Some(ThisMark::Base(_)) => callee
-            .rsplit_once('.')
-            .and_then(|(_, method)| resolve_super(input, method))
-            .unwrap_or_else(|| unresolved(callee)),
+        // The callee of `super().name` of Python is the name alone (0823).
+        Some(ThisMark::Base(_)) => {
+            let method = callee.rsplit_once('.').map_or(callee, |(_, method)| method);
+            resolve_super(input, method).unwrap_or_else(|| unresolved(callee))
+        }
         None => unresolved(callee),
     }
 }

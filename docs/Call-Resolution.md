@@ -418,6 +418,69 @@ linked with the next `index`, and so is a call when the file between, `export { 
 `ledgerful index --incremental` reads the script files of an older index once more. Run
 `ledgerful index --analyze-graph` to rebuild the call graph.
 
+### `self.name()`, `cls.name()` and `super().name()` in Python (0823)
+
+`self.name(..)` goes to the method `name` of the class around the code when `self` is the first
+parameter of a method of that class, whatever its name, so also `cls.name(..)` in a
+`@classmethod`, in `__new__` and in `__init_subclass__`. A function, lambda or comprehension
+inside the method that does not bind the name again is read the same way. The code of a
+default value, a decorator or a class body is not.
+
+`super().name(..)` starts above the class. Without arguments it has to stand in the method
+itself. `super(Kit, self).name(..)` of the class around the code can also stand in a function
+inside the method. `super().__init__(..)` follows the rules of
+[constructors](#constructors-0822). A call on `super()` is never linked by its name alone, so
+it no longer goes to the method that makes it.
+
+When the class has no such method, the classes above are asked as for
+[`this.name()`](#thisname-and-supername-0816): at most five, those of the file first, and of a
+base that `from .. import` gives only its own method. `Base[T]` is `Base`. A base of the file
+has to be declared above the class, outside functions and classes or beside the class.
+
+With several bases Python's order is followed only when every class above is in the file and
+none is met twice. Otherwise only the first base of the first such class is asked, and for
+`super()` in a class with several bases that is always so, because the next class depends on
+the object.
+
+A name is not linked when it can hold something else:
+
+- a method of the class, or of a base of the file, assigns `self.name` (this does not
+  concern `super()`), or the file assigns `Kit.name`;
+- the class body assigns `name`, also as `name: Callable`, in `__slots__`, by an `import` or
+  as a nested class;
+- the method is a property: a decorator with `property`, `lazy` or `reify` in its name, or
+  `setter`, `getter` or `deleter`. Every other decorator is taken to wrap the method, which
+  stays one: `@classmethod`, `@staticmethod`, `@abstractmethod`, `@overload`, `lru_cache` and
+  any not listed here.
+
+A name such as `__name` is changed by Python, so only the class itself is asked. A method
+that is defined twice in a class, in `if` and `else` or as overloads, has one entry in the
+index and is linked. Two classes of one name in a file give no link to their methods. The
+methods of a class with a decorator, such as a dataclass, are linked. The method that the
+code names is the target, even when a subclass can override it.
+
+Not linked:
+
+- a call in a `@staticmethod`, or after the name of the object was bound again;
+- `self.name()` in a metaclass, which is a class with a base `type` or one whose name ends
+  in `Meta` or `Metaclass`, and in a class with `__getattribute__`;
+- `self.other.name()`, `Kit.name(self)`, `type(self).name()`, `self().name()` and
+  `getattr(self, "name")()`;
+- a method of a base written with a dot (`lib.Base`, `unittest.TestCase`), of a base that
+  `from a import *` gives, and of a class above an imported base. `self.assertEqual()` of a
+  test class therefore has no target;
+- `super(Other, self)` with another class than the one around the code;
+- a method handed over without a call, `on("x", self.name)`.
+
+Not seen: `setattr`, `self.__dict__`, an assignment to the object from outside the class, and a
+metaclass that only an imported base has. In an imported base only the entry `Base.name` of its
+file is read, so a property there is linked, and so is a name that its file also assigns.
+
+`index` and `index --incremental` build the call graph anew, also when only the file of a base
+class changed. `watch` does not read the callers again, as for `this.name()`.
+`ledgerful index --incremental` reads the Python files of an older index once more. Run
+`ledgerful index --analyze-graph` to rebuild the call graph.
+
 ### Constructors (0822)
 
 `new Kit(..)` in TypeScript and JavaScript is a call of `Kit.constructor`, and `Kit(..)` in
@@ -450,14 +513,14 @@ Not linked:
 - `new a.b.Kit()`, `new this.constructor()` and `new (f())()`;
 - in Python a class with a decorator or a written `metaclass=`, a class with `__new__` and no
   `__init__`, a class without `__init__` that has several bases or a base written with a dot
-  (`lib.Base`), and a name that only `from a import *` gives.
+  (`lib.Base`), and a name that only `from a import *` gives. A base `Base[T]` is `Base` (0823).
 
 A metaclass that a base class has is not seen, and neither is a constructor that returns
 another object. Outside the scope: JSX tags of class components, `Reflect.construct`, Java,
 C and C++, `cls(..)`, `type(self)(..)`, and classes without a written `__init__`, such as
 dataclasses and named tuples. A link that a call already had stays: `new load()` of a function
-is a call of the function. A `super().__init__()` whose base is not known keeps the rules by
-name, which can pick another `__init__`.
+is a call of the function. A `super().__init__()` whose base is not known, or in a class with
+several bases, is not linked (0823).
 
 `index` and `index --incremental` build the call graph anew, also when a class gains or loses
 its constructor or its base. `watch` does not read the callers again: it drops the link of a

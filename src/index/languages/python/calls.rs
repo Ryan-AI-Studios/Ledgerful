@@ -1,5 +1,7 @@
+use super::self_calls::SelfClasses;
 use crate::index::call_graph::{
-    CallEdge, CallKind, INIT_BASE_EVIDENCE, INIT_EVIDENCE, ResolutionStatus, VALUE_EVIDENCE,
+    ABOVE_EVIDENCE, CallEdge, CallKind, INIT_BASE_EVIDENCE, INIT_EVIDENCE, ResolutionStatus,
+    VALUE_EVIDENCE,
 };
 use crate::index::module_exports::constructors::{PythonClasses, python_bases, python_classes};
 use crate::index::symbols::Symbol;
@@ -21,6 +23,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     scopes.modules = imported_anywhere(root, content);
     if content.contains("class") {
         scopes.classes = python_classes(root, content);
+        scopes.selves = SelfClasses::read(root, content, &scopes.modules, &scopes.classes);
     }
     let above = &mut Vec::new();
     collect_py_call_edges(path, root, above, content, &mut scopes, &mut edges);
@@ -99,8 +102,11 @@ fn collect_py_call_edges<'t>(
                         let full_text =
                             node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
                         let mut evidence = format!("method_call:{full_text}");
-                        if callee_name == "__init__"
-                            && let Some(mark) = super_mark(callee, above, content, scopes)
+                        let built = (callee_name == "__init__")
+                            .then(|| super_mark(callee, above, content, scopes))
+                            .flatten();
+                        if let Some(mark) =
+                            built.or_else(|| self_mark(node, above, content, scopes))
                         {
                             evidence.push_str(&mark);
                         }
@@ -304,6 +310,8 @@ struct Scopes<'c> {
     modules: HashSet<&'c str>,
     /// The classes of the file, for their construction (0822).
     classes: PythonClasses<'c>,
+    /// The classes of the file with their methods (0823).
+    selves: SelfClasses<'c>,
 }
 
 impl<'c> Scopes<'c> {
@@ -314,6 +322,7 @@ impl<'c> Scopes<'c> {
             module: None,
             modules: HashSet::new(),
             classes: PythonClasses::default(),
+            selves: SelfClasses::default(),
         }
     }
 
@@ -544,8 +553,113 @@ fn super_mark(
     })
 }
 
+/// The mark of `self.name()`, `cls.name()` or `super().name()` (0823). Every
+/// call on `super()` gets one: it is never linked by its name alone.
+fn self_mark(
+    call: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    content: &str,
+    scopes: &mut Scopes,
+) -> Option<String> {
+    let text = |node: tree_sitter::Node| node.utf8_text(content.as_bytes()).unwrap_or_default();
+    let callee = call.child_by_field_name("function")?;
+    let object = callee.child_by_field_name("object")?;
+    let name = text(callee.child_by_field_name("attribute")?);
+    match object.kind() {
+        // Without a method there is nothing to look for.
+        "identifier" if scopes.selves.has_methods() => {
+            let class = class_of_object(call, above, text(object), scopes)?;
+            scopes.selves.mark(class, name, false)
+        }
+        "call" if object.child_by_field_name("function").map(text) == Some("super") => {
+            let arguments = object.child_by_field_name("arguments")?;
+            let mut cursor = arguments.walk();
+            let given: Vec<_> = arguments.named_children(&mut cursor).collect();
+            let class = match given.as_slice() {
+                [] => class_of_method(call, above, scopes),
+                // `super(Kit, self)` of the class around the code.
+                [kit, own] => class_of_object(call, above, text(*own), scopes)
+                    .filter(|&class| scopes.selves.name(class) == Some(text(*kit))),
+                _ => None,
+            };
+            let mark = class.and_then(|class| scopes.selves.mark(class, name, true));
+            Some(mark.unwrap_or_else(|| ABOVE_EVIDENCE.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// The class of the method whose body `call` stands in itself, which `super()`
+/// without arguments needs.
+fn class_of_method(
+    call: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    scopes: &Scopes,
+) -> Option<usize> {
+    let mut child = call;
+    for &node in above.iter().rev() {
+        match node.kind() {
+            "function_definition" if node.child_by_field_name("body") == Some(child) => {
+                let method = scopes.selves.method(node.id())?;
+                return method.receiver.map(|_| method.class);
+            }
+            "lambda"
+            | "class_definition"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => return None,
+            _ => {}
+        }
+        child = node;
+    }
+    None
+}
+
+/// The class whose object or class `name` is where `call` stands: the first
+/// parameter of a method around it that nothing in between binds again.
+fn class_of_object(
+    call: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    name: &str,
+    scopes: &mut Scopes,
+) -> Option<usize> {
+    let mut child = call;
+    for &node in above.iter().rev() {
+        let body = node.child_by_field_name("body") == Some(child);
+        match node.kind() {
+            "function_definition" if body => {
+                let scope = scopes.of(node, name);
+                if scope.value || scope.function || scope.imported {
+                    return None;
+                }
+                if let Some(method) = scopes.selves.method(node.id()) {
+                    return (method.receiver == Some(name)).then_some(method.class);
+                }
+                if scope.parameter {
+                    return None;
+                }
+            }
+            "lambda" if body && scopes.of(node, name).parameter => return None,
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression"
+                if scopes.of(node, name).value =>
+            {
+                return None;
+            }
+            // Its body does not see the names of the method around it.
+            "class_definition" => return None,
+            _ => {}
+        }
+        child = node;
+    }
+    None
+}
+
 /// The names that an `import` or `from .. import` statement binds.
-fn imported_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
+pub(super) fn imported_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c str> {
     let mut cursor = node.walk();
     node.children_by_field_name("name", &mut cursor)
         .filter_map(|name| {

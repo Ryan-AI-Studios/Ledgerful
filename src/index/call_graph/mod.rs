@@ -23,12 +23,12 @@ pub(crate) use state::{
     build_ms, claim_post_commit_rebuild, generation as call_graph_generation,
     invalidate as invalidate_call_graph, set_build_ms,
 };
-pub use types::{CallEdge, CallGraph, CallGraphStats, CallKind, ResolutionStatus};
 pub(crate) use types::{
-    INIT_BASE_EVIDENCE, INIT_EVIDENCE, ITSELF_EVIDENCE, InitMark, LOADED_CALL, NEW_EVIDENCE,
-    OWN_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE, ThisMark, VALUE_EVIDENCE, init_mark,
+    ABOVE_EVIDENCE, INIT_BASE_EVIDENCE, INIT_EVIDENCE, ITSELF_EVIDENCE, InitMark, LOADED_CALL,
+    NEW_EVIDENCE, OWN_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE, ThisMark, VALUE_EVIDENCE, init_mark,
     stored_evidence, this_mark,
 };
+pub use types::{CallEdge, CallGraph, CallGraphStats, CallKind, ResolutionStatus};
 
 #[cfg(test)]
 mod tests;
