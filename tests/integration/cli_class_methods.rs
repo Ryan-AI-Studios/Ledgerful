@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 7] = [
+const FILES: [(&str, &str); 8] = [
     (
         "lib/kit.js",
         "export class Kit {\n\
@@ -60,9 +60,16 @@ const FILES: [(&str, &str); 7] = [
         "class Own { get() {} }\n\
          function own() { new Own().get(); }\n",
     ),
+    // The class inside `mock` is another one than the imported one.
+    (
+        "shadow.js",
+        "import { Kit } from './lib/kit';\n\
+         function mock() { class Kit { static build() {} } return Kit; }\n\
+         function real() { Kit.build(); }\n",
+    ),
 ];
 
-const LINKS: [&str; 11] = [
+const LINKS: [&str; 12] = [
     "app.js:made -> lib/kit.js:Kit.filter:4",
     "app.js:named -> lib/kit.js:Kit.build:2",
     "app.js:passed -> lib/kit.js:Kit.get:3",
@@ -74,6 +81,7 @@ const LINKS: [&str; 11] = [
     "common.js:whole -> lib/list.js:List.from:1",
     "common.js:whole -> lib/list.js:List.push:1",
     "own.js:own -> own.js:Own.get:1",
+    "shadow.js:real -> lib/kit.js:Kit.build:2",
 ];
 
 fn ledgerful(root: &Path, args: &[&str]) {
@@ -165,4 +173,49 @@ fn a_method_is_called_on_the_class_that_the_code_names__slow() {
             .unwrap();
         assert_eq!(links(&root), LINKS, "{paths:?}");
     }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_method_that_an_unknown_call_may_reach_is_not_unused__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    setup_git_repo(&root);
+    let write = |path: &str, content: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    write(".git/info/exclude", "home/\n.ledgerful/\n");
+    write(
+        "src/index.ts",
+        "import './own';\nexport function main() { helper(); }\nfunction helper() {}\n",
+    );
+    write(
+        "src/own.ts",
+        "class Own { used() {} get() {} never() {} }\n\
+         function make() { return new Own(); }\n\
+         function run() { const own = make(); own.used(); own.get(1); }\n\
+         run();\n",
+    );
+    git_add_and_commit(&root, "initial");
+    ledgerful(&root, &["init"]);
+    ledgerful(&root, &["index", "--analyze-graph"]);
+    let args = ["dead-code", "--json", "--threshold", "0"];
+    let (stdout, stderr, code) = run_cli_isolated(&root, &args);
+    assert_eq!(code, 0, "{stderr}");
+    let answer: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let mut unreachable: Vec<&str> = answer["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| {
+            finding["factors"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|one| one == "unreachableFromEntrypoints"))
+        })
+        .map(|finding| finding["symbolName"].as_str().unwrap())
+        .collect();
+    unreachable.sort_unstable();
+    assert_eq!(unreachable, ["never"]);
 }
