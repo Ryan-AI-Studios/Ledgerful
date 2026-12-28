@@ -464,9 +464,6 @@ impl<'a> Check<'a> {
             .map_or(base.as_str(), |(stem, _)| stem);
         // What TypeScript, Node and bundlers also take for the same words.
         let mut others: Vec<String> = [
-            "d.ts",
-            "d.mts",
-            "d.cts",
             "json",
             "node",
             "ios.js",
@@ -485,9 +482,16 @@ impl<'a> Check<'a> {
         .iter()
         .map(|extension| format!("{base}.{extension}"))
         .collect();
-        others.push(format!("{stem}.d.ts"));
-        others.push(join_below(&base, "index.d.ts"));
         others.push(join_below(&base, "package.json"));
+        // A declaration stands for a file made elsewhere. JavaScript loads none.
+        if [".ts", ".tsx", ".mts", ".cts"]
+            .iter()
+            .any(|end| importer.ends_with(end))
+        {
+            others.extend(["d.ts", "d.mts", "d.cts"].map(|end| format!("{base}.{end}")));
+            others.extend(["d.ts", "d.mts", "d.cts"].map(|end| format!("{stem}.{end}")));
+            others.push(join_below(&base, "index.d.ts"));
+        }
         others.iter().any(|path| self.side.exists(path))
     }
 

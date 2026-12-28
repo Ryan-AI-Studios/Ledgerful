@@ -126,6 +126,17 @@ fn a_broken_import_is_high_in_every_language__slow() {
             expected: &["b.js imports ./a"],
         },
         Case {
+            name: "only the declaration is left",
+            base: &[
+                ("a.mjs", JS_A),
+                ("a.d.ts", "export function load(x: number): number;\n"),
+                ("b.mjs", "import { load } from './a.mjs';\nload(1);\n"),
+                ("c.ts", "import { load } from './a.mjs';\nload(1);\n"),
+            ],
+            edits: &[("a.mjs", None)],
+            expected: &["b.mjs imports ./a.mjs"],
+        },
+        Case {
             name: "only a constant used",
             base: &[
                 ("a.js", "export const LIMIT = 1;\n"),
