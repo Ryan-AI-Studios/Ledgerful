@@ -34,6 +34,11 @@ pub struct ChangeBasis {
     /// The imports that led to a file that the change takes away and lead to
     /// none now, the certain and the unchanged importers first (0820).
     pub gone_imports: Vec<GoneImport>,
+    /// The changed or removed functions whose callers were looked for, keyed by
+    /// `BlastEdge::callee_id`.
+    pub callees: BTreeMap<i64, Callee>,
+    /// Files that use one of `callees` outside any function.
+    pub file_users: BTreeSet<(PathBuf, i64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +50,13 @@ pub struct GoneImport {
     pub optional: bool,
     /// The importer is part of the change.
     pub in_change: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Callee {
+    pub file: String,
+    /// The qualified name, or the bare one when there is no other.
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,11 +2,13 @@ use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
 use crate::impact::enrichment::removed_callers::REMOVED_EVIDENCE;
 use crate::impact::packet::{
-    BlastRadius, ChangedFile, ImpactPacket, ReasonRole, RiskImpact, RiskReason, StructuralCoupling,
+    BlastEdge, BlastRadius, ChangedFile, ImpactPacket, ReasonRole, RiskImpact, RiskReason,
+    StructuralCoupling,
 };
 use crate::impact::path_class::normalize_path;
 use crate::impact::temporal::TouchedPaths;
 use crate::index::call_graph::VALUE_EVIDENCE;
+use crate::index::test_mapping::is_test_path;
 use crate::policy::rules::Rules;
 use miette::Result;
 use std::collections::BTreeSet;
@@ -25,22 +27,24 @@ fn only_by_name(blast: &BlastRadius, coupling: &StructuralCoupling) -> bool {
                 && Path::new(&e.from_file) == coupling.caller_file_path
         })
         .peekable();
-    edges.peek().is_some()
-        && edges.all(|e| {
-            e.evidence
-                .trim_start_matches(REMOVED_EVIDENCE)
-                .starts_with(VALUE_EVIDENCE)
-        })
+    edges.peek().is_some() && edges.all(by_name)
 }
 
-/// A caller of the function `name` of `file` that is outside the change and no
-/// test, so the change did not update it (0819). A function handed over by name
-/// is no proof, nor is a call of a namesake in another file.
+/// Whether the function is only handed over by name there.
+fn by_name(edge: &BlastEdge) -> bool {
+    edge.evidence
+        .trim_start_matches(REMOVED_EVIDENCE)
+        .starts_with(VALUE_EVIDENCE)
+}
+
+/// A caller of the function `qualified` of `file` that is outside the change and
+/// no test, so the change did not update it (0819). A function handed over by
+/// name is no proof, nor is a call of a namesake in this or another file.
 pub(crate) fn outside_user<'a>(
     packet: &'a ImpactPacket,
     touched: &TouchedPaths,
     file: &ChangedFile,
-    name: &str,
+    qualified: &str,
 ) -> Option<&'a StructuralCoupling> {
     let in_file = |to_file: &str| {
         let to_file = normalize_path(to_file);
@@ -48,6 +52,13 @@ pub(crate) fn outside_user<'a>(
             .chain(&file.old_path)
             .any(|path| normalize_path(&path.to_string_lossy()) == to_file)
     };
+    let callees = &packet.change_basis.callees;
+    let is_it = |id: i64| {
+        callees
+            .get(&id)
+            .is_some_and(|callee| callee.name == qualified && in_file(&callee.file))
+    };
+    let name = qualified.rsplit([':', '.']).next().unwrap_or(qualified);
     packet.structural_couplings.iter().find(|coupling| {
         let callee = coupling.callee_symbol_name.as_str();
         let named = callee == name
@@ -57,21 +68,23 @@ pub(crate) fn outside_user<'a>(
         if !named || coupling.caller_is_test || touched.contains(&coupling.caller_file_path) {
             return false;
         }
+        // It has no edge.
+        if coupling.is_file_use() {
+            let mut users = packet.change_basis.file_users.iter();
+            return users.any(|(user, id)| *user == coupling.caller_file_path && is_it(*id));
+        }
         let Some(blast) = packet.blast_radius.as_ref() else {
             return true;
         };
-        if only_by_name(blast, coupling) {
-            return false;
-        }
         let mut edges = blast.edges.iter().filter(|e| {
             e.hop == 1
                 && e.from_symbol == coupling.caller_symbol_name
                 && e.to_symbol == coupling.callee_symbol_name
                 && Path::new(&e.from_file) == coupling.caller_file_path
         });
-        // A use outside any function has no edge. A call without one was cut
-        // from the list, so nothing proves which function it means.
-        coupling.is_file_use() || edges.any(|e| in_file(&e.to_file))
+        // A call without an edge was cut from the list, so nothing proves which
+        // function it means.
+        edges.any(|e| e.callee_id.is_some_and(is_it) && !by_name(e))
     })
 }
 
@@ -141,6 +154,15 @@ impl ImpactProvider for DependencyImpactProvider {
         // changed (0732). A path can be listed twice; it is compared once.
         let compared = packet.change_basis.surfaces.as_ref();
 
+        // A reason about the code of a test does not make a large change high.
+        let role = |change: &ChangedFile| {
+            if is_test_path(&normalize_path(&change.path.to_string_lossy())) {
+                ReasonRole::Other
+            } else {
+                ReasonRole::Code
+            }
+        };
+
         // 2. Data Contract Risk
         let mut counted = BTreeSet::new();
         for change in &packet.changes {
@@ -167,8 +189,7 @@ impl ImpactProvider for DependencyImpactProvider {
                             } else {
                                 RiskReason::medium(text)
                             };
-                            reasons
-                                .push(reason.with_role(ReasonRole::Code).for_path_weight(weight));
+                            reasons.push(reason.with_role(role(change)).for_path_weight(weight));
                         }
                     }
                 }
@@ -178,7 +199,11 @@ impl ImpactProvider for DependencyImpactProvider {
                             "Data model changed: {} ({})",
                             model.model_name, model.model_kind
                         );
-                        reasons.push(surface_of(change, text).for_path_weight(weight));
+                        reasons.push(
+                            surface_of(change, text)
+                                .with_role(role(change))
+                                .for_path_weight(weight),
+                        );
                     }
                 }
             }
@@ -206,8 +231,7 @@ impl ImpactProvider for DependencyImpactProvider {
                             } else {
                                 RiskReason::medium(text)
                             };
-                            reasons
-                                .push(reason.with_role(ReasonRole::Code).for_path_weight(weight));
+                            reasons.push(reason.with_role(role(change)).for_path_weight(weight));
                         }
                     }
                 }
@@ -217,7 +241,11 @@ impl ImpactProvider for DependencyImpactProvider {
                             "Public API route change: {} {}",
                             route.method, route.path_pattern
                         );
-                        reasons.push(surface_of(change, text).for_path_weight(weight));
+                        reasons.push(
+                            surface_of(change, text)
+                                .with_role(role(change))
+                                .for_path_weight(weight),
+                        );
                     }
                 }
             }
@@ -260,7 +288,7 @@ fn surface_of(file: &ChangedFile, text: String) -> RiskReason {
     if file.status == "Added" {
         RiskReason::low(text)
     } else {
-        RiskReason::medium(text).with_role(ReasonRole::Code)
+        RiskReason::medium(text)
     }
 }
 

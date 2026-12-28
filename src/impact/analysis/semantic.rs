@@ -75,7 +75,10 @@ impl ImpactProvider for SemanticImpactProvider {
                     // Gone, and a caller that the change left alone needs it.
                     let user = comparison
                         .removal_proven
-                        .then(|| outside_user(packet, &touched, change, &sym.name))
+                        .then(|| {
+                            let name = sym.qualified_name.as_deref().unwrap_or(&sym.name);
+                            outside_user(packet, &touched, change, name)
+                        })
                         .flatten();
                     let removed = |text: String| match user {
                         Some(user) => RiskReason::high(text)
@@ -231,7 +234,8 @@ impl ImpactProvider for SemanticImpactProvider {
                         .find(|sym| symbol_match_key(sym) == delta.symbol_name)
                 })
                 .map_or_else(|| bare_name(&delta.symbol_name), |sym| sym.name.as_str());
-            let user = file.and_then(|change| outside_user(packet, &touched, change, name));
+            let qualified = qualified_name(&delta.symbol_name);
+            let user = file.and_then(|change| outside_user(packet, &touched, change, qualified));
             let reason = match user {
                 Some(user) => RiskReason::high(text).with_plain(format!(
                     "signature of {name} changed, {} still {} it",
@@ -255,9 +259,14 @@ impl ImpactProvider for SemanticImpactProvider {
     }
 }
 
-/// The last part of the name in a `symbol_match_key`.
+/// The name in a `symbol_match_key`.
+fn qualified_name(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(_, name)| name)
+}
+
+/// The last part of that name.
 fn bare_name(key: &str) -> &str {
-    let qualified = key.split_once(':').map_or(key, |(_, name)| name);
+    let qualified = qualified_name(key);
     qualified.rsplit([':', '.']).next().unwrap_or(qualified)
 }
 
