@@ -498,8 +498,11 @@ impl IncrementalSyncEngine {
                 let inline = needs_module(call, caller_bindings);
                 let around = around_call(&callers, call.at, inline, &nesting, all_written);
                 let receiver = receivers.of(call);
+                let bound = caller_bindings.contains_key(&call.callee_name);
+                let given = receivers.of_plain(call, bound);
                 let mut reach = Reach::of(&symbol_maps.rust_facts, call, &around);
                 reach.receiver = &receiver;
+                reach.given = &given;
                 if sight.hides(&call.callee_name, call.at, all_written) {
                     reach.unseen = Some(&call.callee_name);
                 }

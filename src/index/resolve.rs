@@ -26,7 +26,9 @@ pub(crate) use imports::{
     PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
 };
 pub use module_calls::ModuleRef;
-pub(crate) use module_calls::{resolve_constructed, resolve_module_call, resolve_super};
+pub(crate) use module_calls::{
+    resolve_constructed, resolve_given, resolve_module_call, resolve_super,
+};
 mod reach;
 pub use reach::{Around, Reach, RustFacts};
 pub(crate) use reach::{

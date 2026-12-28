@@ -4,7 +4,10 @@
 //! A name that anything else than an import binds there, such as a parameter, a
 //! local, a class or a later assignment, is no module.
 
-use super::types::{CallEdge, ThisMark, VALUE_EVIDENCE, constructed, this_mark};
+use super::types::{
+    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, ThisMark, VALUE_EVIDENCE,
+    constructed, this_mark,
+};
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property};
 use crate::index::languages::python::{capture_names, parameter_names, target_names};
 use crate::index::languages::typescript::select_ts_language;
@@ -175,7 +178,9 @@ impl<'c> Receivers<'c> {
     /// empty when it is none. That of `new List().push()` is `List` (0818).
     pub(crate) fn of(&self, call: &CallEdge) -> Vec<ModuleRef> {
         let handed = call.evidence.starts_with(VALUE_EVIDENCE);
-        if !handed && !call.evidence.starts_with("method_call:") {
+        // `<ns.Row />` has a receiver too; a plain tag has none.
+        let tag = call.evidence.starts_with("jsx:");
+        if !handed && !tag && !call.evidence.starts_with("method_call:") {
             return Vec::new();
         }
         let receiver = match this_mark(&call.evidence) {
@@ -194,6 +199,32 @@ impl<'c> Receivers<'c> {
             .get_or_init(|| read(self.path, self.content))
             .as_ref()
             .map_or_else(Vec::new, |scopes| scopes.find(receiver, at))
+    }
+
+    /// What imports give the plain name that `call` of a script calls or hands
+    /// over, where it stands (0817). `bound` says that the file has a binding
+    /// row of the name, so that other calls cost nothing.
+    pub(crate) fn of_plain(&self, call: &CallEdge, bound: bool) -> Vec<ModuleRef> {
+        let evidence = call.evidence.as_str();
+        let plain = [VALUE_EVIDENCE, "call_expr:", "new_expr:", "jsx:"];
+        if !bound
+            || call.call_kind == CallKind::Dynamic
+            || call.callee_name.contains('.')
+            || !plain.iter().any(|start| evidence.starts_with(start))
+            || evidence.starts_with(LOADED_CALL)
+            || evidence.ends_with(ITSELF_EVIDENCE)
+            || evidence.ends_with(OWN_EVIDENCE)
+            || file_family(self.path) != Some(Family::Script)
+        {
+            return Vec::new();
+        }
+        let Some(at) = call.at else {
+            return Vec::new();
+        };
+        self.read
+            .get_or_init(|| read(self.path, self.content))
+            .as_ref()
+            .map_or_else(Vec::new, |scopes| scopes.find(&call.callee_name, at))
     }
 }
 

@@ -7,7 +7,9 @@
 //! any other.
 
 use super::imports::{Imports, functions};
-use super::{Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, resolved};
+use super::{
+    Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export, resolved,
+};
 use crate::index::module_exports::{GIVEN, GIVEN_ITSELF, GIVEN_NAME, GIVEN_STAR};
 use std::collections::HashSet;
 
@@ -267,6 +269,18 @@ impl<'a> Search<'_, 'a> {
     fn declared(&self, file_id: i64, name: &str) -> Answer<'a> {
         let mut own = functions(self.input, name);
         own.retain(|c| c.file_id == file_id && c.symbol_kind == "Function");
+        // `export default function () {}` or `() => ..` is `load.default`, a
+        // name that `functions` leaves out (0817).
+        if own.is_empty()
+            && name == "default"
+            && !self.python
+            && self.row(file_id, GIVEN_ITSELF).is_none()
+        {
+            let input: &ResolveInput<'a> = self.input;
+            let named = input.candidates_by_bare_name.get(name);
+            own = named.map(|all| input.callable(all)).unwrap_or_default();
+            own.retain(|c| c.file_id == file_id && is_default_export(c));
+        }
         match own.as_slice() {
             [] => Answer::Nothing,
             [one] => Answer::One(one),
@@ -312,6 +326,40 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
             search.asked.clear();
             answer = answer.and(search.method_of(input.caller_file_id, of, function));
         }
+    }
+    match answer {
+        Answer::One(target) => Some(resolved(target)),
+        _ => None,
+    }
+}
+
+/// The target of a plain name of a script that an import gives (0817): the
+/// function that the other file gives out under the imported name, whatever the
+/// name is here. `None` unless that is one sure function, and for `default` of a
+/// file that is one function or class, which other rules know (0814).
+pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
+    let given = input.reach?.given;
+    if given.is_empty() {
+        return None;
+    }
+    let imports = input.imports?;
+    let mut search = Search {
+        input,
+        imports,
+        python: false,
+        asked: HashSet::new(),
+    };
+    let mut answer = Answer::Nothing;
+    for of in given {
+        let member = of.member.as_deref()?;
+        let file = imports
+            .index
+            .only_script_file(input.caller_file_id, &of.module)?;
+        if member == "default" && search.row(file, GIVEN_ITSELF).is_some() {
+            return None;
+        }
+        search.asked.clear();
+        answer = answer.and(search.name(file, member, 0));
     }
     match answer {
         Answer::One(target) => Some(resolved(target)),

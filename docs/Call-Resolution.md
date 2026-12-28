@@ -449,7 +449,9 @@ In `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` files `<Row />` is a call of `Row` a
 tag is linked only to a function that the same file declares or imports: from a
 relative path, or from an alias as described under
 [A plain call and its import](#a-plain-call-and-its-import-0760). A package (`next/link`, `antd`) is not followed, unless
-its specifier is the end of such a path too, a tag with a dot (`<ui.Box>`) never. A value such as `const Row = styled.div` or `memo(..)`, and a class
+its specifier is the end of such a path too. A tag with a dot (`<ui.Box />`) is linked only
+where `ui.Box()` would go through an import of `ui`, see
+[An import under another name](#an-import-under-another-name-0817). A value such as `const Row = styled.div` or `memo(..)`, and a class
 component have no function to link to. Such a tag stays `UNRESOLVED`. Minified scripts are
 not read, and a function in a `.min.js`, `.min.mjs` or `.min.cjs` file is never the target of a call (0785).
 
@@ -468,7 +470,8 @@ variable of the name wins, as for a call.
 Such an edge is stored only with a sure target, and no name without one is stored:
 
 - a bare name is a function, never a method, that the same file declares or that an
-  import of the file names, by the rules of a JSX tag (above). A Rust `use` has to
+  import of the file names, by the rules of a JSX tag (above) and, in scripts, of
+  [An import under another name](#an-import-under-another-name-0817). A Rust `use` has to
   lead to the function: step 3 of [A plain call and its import](#a-plain-call-and-its-import-0760),
   the only function of the name, is not taken, and a glob import names nothing;
 - a Rust path (`module::f`, `Type::f`, `Self::f`) is linked when the steps below find
@@ -572,7 +575,9 @@ In scripts also (0788):
 - A relative path that leads to no file is `UNRESOLVED` (0799). So is a package from
   outside: one that is no alias (`@/`, `~`, `#`, `$`, `@name`) and whose name is that of
   no `package.json`, folder or script of the project.
-- A default import goes to the function of the same name in that file.
+- A default import goes to what that file gives out as `default`, see
+  [An import under another name](#an-import-under-another-name-0817). When that does not say which
+  function it is, it goes to the function of the same name in that file.
 - A call of a function imported from a module of Node (`node:path` or `path`) is
   `UNRESOLVED`, also when the project has a function of that name.
 - Any other specifier of the project, such as a package of the same repository,
@@ -626,8 +631,9 @@ The import does not decide, and the lookup by name below stays, when:
 - the name comes only from a wildcard import;
 - a Rust path starts with something that is neither a module of the file, a
   dependency nor the package itself, or with a name that another `use` brought;
-- a script import leads to a file of the project that has no such function, as one
-  that passes on another's; a Python import only when that file itself imports or
+- a script import leads to a file of the project that has no such function and does not
+  say which one it gives out under the name (see
+  [An import under another name](#an-import-under-another-name-0817)); a Python import only when that file itself imports or
   assigns the name, has a star import of the project or a `__getattr__`. Otherwise
   the Python call is `UNRESOLVED` (0799).
 
@@ -724,7 +730,6 @@ Not followed, so the call stays as without this section:
 - a class through a module (`lib.K()`), and methods of values (`k.meth()`);
 - `import ns from './m'`, `import { ns } from './m'`, `require('./m').sub` as a module,
   and packages;
-- `<ns.Row />`;
 - `__all__`, `__getattr__`, `sys.path` changes and what is bound at run time;
 - a function that a module assigns inside a function;
 - a `tsconfig` alias of another form.
@@ -733,6 +738,53 @@ The rows that say what a module gives are in `file_bindings` with the kind
 `given_out`. `index` and `index --incremental` build the call graph anew. `watch` reads
 only the changed files again: when a module between changes and the old function stays,
 the old link stays until the next `index`, as for any link behind an import.
+
+## An import under another name (0817)
+
+In TypeScript and JavaScript a name that an import gives goes to the function that the other
+file gives out under the imported name, `default` included, whatever the importing file
+calls it. After `import run from './load'`, `run()` calls the function that `load.js` gives
+out as `default`. This holds for a call, `new run()`, a tag `<Run />` and a handed-over
+`list.map(run)`, also outside any function, and for these imports:
+
+- `import run from ..` and `import { default as run } from ..`;
+- `import { load as run } from ..`, also without `as`;
+- `const { load: run } = require(..)`, also without the new name.
+
+The function is found by what the other file writes, as for
+[a call through a module](#a-call-through-a-module-0803):
+
+- `export default` with a function or arrow function, with or without a name;
+- `export default f` and `export { f as default }`, with `f` declared or imported there;
+- `export { a as b }`, `export { default } from ..` and `export { a as b } from ..`;
+- `export * from ..`, which does not pass on `default`;
+- `module.exports = { a: f }` and `exports.a = ..`.
+
+So a function of the other file that only shares the local name, such as a private `run` of
+`load.js`, is not the target.
+
+The other rules of this page apply when these statements do not give one sure function,
+among them:
+
+- `export default memo(Button)` or another wrapped value, an object, a class;
+- a name that two `export *` give with different functions, files that only pass a name to
+  each other, two different functions of two branches;
+- a path that leads to no file or to two, a package, a path alias other than `@/`, `~/` and
+  `#/`;
+- `default` of a file whose `module.exports` is one function or class, which has
+  [its own rules](#a-module-that-is-one-function-0814);
+- a parameter or a local of the name, and a name that the file assigns to anywhere.
+
+Those rules can go by the local name. So `import Button from './button'` stays linked to the
+function `Button` of a file that gives out `memo(Button)`.
+
+`<ns.Row />` goes where `ns.Row()` would through an import of `ns`: to the function `Row` of
+a module (`import * as ns`), or to the method `Row` of an imported class or function. A tag
+of a member of an imported plain object, `<Kit.Header />`, is not linked.
+
+`index` and `index --incremental` build the call graph anew. `watch` does not read the
+callers again: when a file gives out another function under a name and keeps the old one,
+links to the old one stay until the next `index`.
 
 ## Honesty ceiling (quantitative)
 
