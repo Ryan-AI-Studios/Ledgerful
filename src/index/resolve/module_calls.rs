@@ -320,8 +320,12 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
 }
 
 /// `new Owner(..).name()` in a script, where the file declares `Owner` (0818):
-/// its method. `None` when the file has none, as for one that a base class has.
+/// its method. `None` when the file has none, as for one that a base class has,
+/// and when a parameter, a local or an import has the name `Owner` there.
 pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Option<ResolveResult> {
+    if input.reach.is_some_and(|reach| reach.hidden.class) {
+        return None;
+    }
     let named = input
         .candidates_by_qualified
         .get(&format!("{owner}.{}", input.callee_name))?;

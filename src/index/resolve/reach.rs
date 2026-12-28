@@ -77,6 +77,18 @@ pub struct Reach<'a> {
     /// The modules that the receiver of `receiver.name` can be (0803). Empty
     /// when it is none.
     pub receiver: &'a [ModuleRef],
+    /// What the name of the receiver surely is not (0818).
+    pub hidden: Hidden,
+}
+
+/// What the name `X` of `X.name()` or `new X().name()` in a script surely is
+/// not where the call stands, by the scopes of the file (0818).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hidden {
+    /// Not the `X` that the file imports: a parameter or a local has the name.
+    pub import: bool,
+    /// Not a class `X` of the file: a parameter, a local or an import has it.
+    pub class: bool,
 }
 
 impl<'a> Reach<'a> {
@@ -88,6 +100,7 @@ impl<'a> Reach<'a> {
             around,
             unseen: None,
             receiver: &[],
+            hidden: Hidden::default(),
         }
     }
 

@@ -28,7 +28,7 @@ pub(crate) use imports::{
 pub use module_calls::ModuleRef;
 pub(crate) use module_calls::{resolve_constructed, resolve_module_call};
 mod reach;
-pub use reach::{Around, Reach, RustFacts};
+pub use reach::{Around, Hidden, Reach, RustFacts};
 pub(crate) use reach::{
     META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
 };
@@ -340,7 +340,7 @@ impl ResolveInput<'_> {
         if c.file_id == self.caller_file_id {
             return true;
         }
-        if self.reach.is_some_and(|reach| reach.receiver.is_empty()) {
+        if self.reach.is_some_and(|reach| reach.hidden.import) {
             return false;
         }
         let (Some(imports), Some((owner, _))) = (self.imports, c.qualified_name.split_once('.'))

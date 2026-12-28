@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 8] = [
+const FILES: [(&str, &str); 11] = [
     (
         "lib/kit.js",
         "export class Kit {\n\
@@ -73,9 +73,28 @@ const FILES: [(&str, &str); 8] = [
          function mock() { class Kit { static build() {} } return Kit; }\n\
          function real() { Kit.build(); }\n",
     ),
+    // Ways to load a class that are followed, or that keep the rule by name.
+    (
+        "lib/tin.js",
+        "class Tin { static from() {} add() {} }\nmodule.exports.Tin = Tin;\n",
+    ),
+    (
+        "lazy.js",
+        "const Tin = require('./lib/tin').Tin;\n\
+         function direct() { Tin.from(); new Tin().add(1); }\n\
+         function inner() { const T = require('./lib/tin')['Tin']; T.from(); }\n",
+    ),
+    // What a parameter or a local hides is not the class of the file.
+    (
+        "hides.js",
+        "class Jar { get() {} }\n\
+         function param(Jar) { new Jar().get(); }\n\
+         function local() { const Jar = make(); new Jar().get(); }\n\
+         function real() { new Jar().get(); }\n",
+    ),
 ];
 
-const LINKS: [&str; 14] = [
+const LINKS: [&str; 18] = [
     "app.js:made -> lib/kit.js:Kit.filter:4",
     "app.js:named -> lib/kit.js:Kit.build:2",
     "app.js:passed -> lib/kit.js:Kit.get:3",
@@ -88,6 +107,10 @@ const LINKS: [&str; 14] = [
     "common.js:part -> lib/other.js:Kit.build:1",
     "common.js:whole -> lib/list.js:List.from:1",
     "common.js:whole -> lib/list.js:List.push:1",
+    "hides.js:real -> hides.js:Jar.get:1",
+    "lazy.js:direct -> lib/tin.js:Tin.add:1",
+    "lazy.js:direct -> lib/tin.js:Tin.from:1",
+    "lazy.js:inner -> lib/tin.js:Tin.from:1",
     "own.js:own -> own.js:Own.get:1",
     "shadow.js:real -> lib/kit.js:Kit.build:2",
 ];
@@ -204,13 +227,14 @@ fn a_method_that_an_unknown_call_may_reach_is_not_unused__slow() {
     );
     write(
         "src/own.ts",
-        "class Own { used() {} get() {} find() {} add() {} never() {} }\n\
+        "class Own { used() {} get() {} find() {} add() {} at() {} never() {} }\n\
          function make() { return new Own(); }\n\
          function run() { const own = make(); own.used(); own.get(1); }\n\
          run();\n\
          const top = make();\n\
          top.find();\n\
-         on('x', () => { top.add(); });\n",
+         on('x', () => { top.add(); });\n\
+         const byKey = { ['k']() { top.at(0); } };\n",
     );
     git_add_and_commit(&root, "initial");
     ledgerful(&root, &["init"]);

@@ -338,12 +338,13 @@ class field or of `export default` is not linked.
 In TypeScript and JavaScript these calls name the class or function `X` of the method:
 
 - `X.name()` where an import gives `X`: `import { X } from ..`, `import { X as Y } from ..`,
-  `import X from ..`, `const X = require(..)` and `const { X } = require(..)`. The import is
+  `import X from ..`, `const X = require(..)`, `const { X } = require(..)` and
+  `const X = require(..).X`. The import is
   followed as for [a call through a module](#a-call-through-a-module-0803), also through
   files that pass `X` on, and the call goes to the method `name` that the file of `X` writes
   for it. A parameter or another variable `X` around the call is not the import.
 - `new X(..).name()` with an imported `X`, also of a `require` inside the function, or one
-  that the file declares.
+  that the file declares. A parameter or another variable `X` around the call is neither.
 - `X.name()` in a file with an `X.name` goes to that one, also when another file has the
   same pair. There a parameter or local variable `X` is not told apart from `X`.
 
