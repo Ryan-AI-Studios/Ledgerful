@@ -5,11 +5,11 @@
 //! local, a class or a later assignment, is no module.
 
 use super::types::{CallEdge, ThisMark, VALUE_EVIDENCE, constructed, this_mark};
-use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property};
+use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{capture_names, parameter_names, target_names};
 use crate::index::languages::typescript::select_ts_language;
 use crate::index::module_exports::suppresses;
-use crate::index::resolve::{Family, ModuleRef, file_family};
+use crate::index::resolve::{Family, Hidden, ModuleRef, file_family};
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -24,12 +24,25 @@ struct Imported {
     plain: bool,
 }
 
+/// What the value of a declaration of a script can be (0818).
+#[derive(Debug, Default, Clone)]
+struct Given<'c> {
+    /// A class or function of the file.
+    own: bool,
+    /// Something that a module gives, in a form that is not followed.
+    loaded: bool,
+    /// The names that it is taken from, as `lib` of `lib.Kit`.
+    from: Vec<&'c str>,
+}
+
 #[derive(Debug)]
-enum To {
+enum To<'c> {
     /// `until` is where the code ends that surely has it: the end of its
     /// branch, `usize::MAX` for a statement that always runs.
     Module(Imported, usize),
     Other,
+    /// A value of a script about which more is known.
+    Value(Given<'c>),
     /// `name = None`, the place of a module that is missing. `always` when
     /// the statement is in no branch.
     Cleared {
@@ -61,6 +74,10 @@ struct Name {
     /// Where such a function first binds it to something else.
     lifted_other: Option<usize>,
     other: bool,
+    /// Bound to a class or function of the file, see [`Given`].
+    own: bool,
+    /// Bound to what a module gives, followed or not.
+    loaded: bool,
 }
 
 impl Name {
@@ -142,7 +159,7 @@ struct Scope<'c> {
 struct Found<'c> {
     scope: usize,
     name: &'c str,
-    to: To,
+    to: To<'c>,
     at: usize,
 }
 
@@ -152,6 +169,8 @@ struct Scopes<'c> {
     order: Vec<usize>,
     /// Names that a script assigns to somewhere.
     reassigned: HashSet<&'c str>,
+    /// The classes and functions that some scope of a script declares.
+    own: HashSet<&'c str>,
     python: bool,
 }
 
@@ -159,6 +178,8 @@ struct Scopes<'c> {
 pub(crate) struct Receivers<'c> {
     path: &'c str,
     content: &'c str,
+    /// Whether the file can import something.
+    imports: OnceCell<bool>,
     read: OnceCell<Option<Scopes<'c>>>,
 }
 
@@ -167,16 +188,19 @@ impl<'c> Receivers<'c> {
         Self {
             path,
             content,
+            imports: OnceCell::new(),
             read: OnceCell::new(),
         }
     }
 
     /// The modules, or names of modules, that the receiver of `call` can be;
     /// empty when it is none. That of `new List().push()` is `List` (0818).
-    pub(crate) fn of(&self, call: &CallEdge) -> Vec<ModuleRef> {
+    /// With what the name surely is not.
+    pub(crate) fn of(&self, call: &CallEdge) -> (Vec<ModuleRef>, Hidden) {
+        let nothing = || (Vec::new(), Hidden::default());
         let handed = call.evidence.starts_with(VALUE_EVIDENCE);
         if !handed && !call.evidence.starts_with("method_call:") {
-            return Vec::new();
+            return nothing();
         }
         let receiver = match this_mark(&call.evidence) {
             // `this.name` of an imported base class (0816).
@@ -188,12 +212,22 @@ impl<'c> Receivers<'c> {
             },
         };
         let (Some(receiver), Some(at)) = (receiver, call.at) else {
-            return Vec::new();
+            return nothing();
         };
+        // A parameter can hide a class also in a file that imports nothing.
+        if constructed(&call.evidence).is_none()
+            && !*self
+                .imports
+                .get_or_init(|| imports_something(self.path, self.content))
+        {
+            return nothing();
+        }
         self.read
             .get_or_init(|| read(self.path, self.content))
             .as_ref()
-            .map_or_else(Vec::new, |scopes| scopes.find(receiver, at))
+            .map_or_else(nothing, |scopes| {
+                (scopes.find(receiver, at), scopes.hidden(receiver, at))
+            })
     }
 }
 
@@ -236,6 +270,24 @@ impl Scopes<'_> {
             open = scope.parent;
         }
         Vec::new()
+    }
+
+    /// What `name` at `at` of a script surely is not (0818).
+    fn hidden(&self, name: &str, at: usize) -> Hidden {
+        let mut open = self.innermost(at);
+        while let Some(i) = open.filter(|_| !self.python) {
+            if let Some(bound) = self.scopes[i].names.get(name) {
+                let local = i != 0;
+                return Hidden {
+                    import: local && !bound.loaded,
+                    // `Kit.prototype.name = ..` can add to an imported class.
+                    class: !bound.own && (local || (bound.loaded && self.own.contains(name))),
+                    loaded: bound.loaded,
+                };
+            }
+            open = self.scopes[i].parent;
+        }
+        Hidden::default()
     }
 
     fn modules_of(
@@ -313,7 +365,7 @@ impl<'c> Walk<'c> {
         self.scopes.len() - 1
     }
 
-    fn bind(&mut self, scope: usize, name: &'c str, to: To, at: usize) {
+    fn bind(&mut self, scope: usize, name: &'c str, to: To<'c>, at: usize) {
         self.found.push(Found {
             scope,
             name,
@@ -326,6 +378,15 @@ impl<'c> Walk<'c> {
         for name in names {
             self.bind(scope, name, To::Other, at);
         }
+    }
+
+    /// A class or function of a script by its name.
+    fn own(&mut self, scope: usize, name: &'c str, at: usize) {
+        let own = Given {
+            own: true,
+            ..Given::default()
+        };
+        self.bind(scope, name, To::Value(own), at);
     }
 
     /// `import { member as name } from 'module'` of a script (0818).
@@ -355,6 +416,17 @@ impl<'c> Walk<'c> {
     fn finish(mut self, python: bool) -> Scopes<'c> {
         // The last `name = None` of a name counts.
         let mut cleared: HashMap<(usize, &'c str), usize> = HashMap::new();
+        let imported: HashSet<&'c str> = self
+            .found
+            .iter()
+            .filter(|found| match &found.to {
+                To::Module(..) => true,
+                To::Value(given) => given.loaded,
+                _ => false,
+            })
+            .map(|found| found.name)
+            .collect();
+        let mut own = HashSet::new();
         for found in std::mem::take(&mut self.found) {
             let mut scope = found.scope;
             if python && self.scopes[scope].globals.contains(found.name) {
@@ -371,8 +443,16 @@ impl<'c> Walk<'c> {
             let here = scope == found.scope;
             let ordered = matches!(self.scopes[scope].kind, Kind::Module | Kind::Class);
             let name = self.scopes[scope].names.entry(found.name).or_default();
+            if let To::Value(given) = &found.to {
+                name.own |= given.own;
+                name.loaded |= given.loaded || given.from.iter().any(|of| imported.contains(of));
+                if given.own {
+                    own.insert(found.name);
+                }
+            }
             match found.to {
                 To::Module(imported, until) => {
+                    name.loaded = true;
                     let which = name.modules.iter().position(|m| *m == imported);
                     let which = which.unwrap_or_else(|| {
                         name.modules.push(imported);
@@ -387,7 +467,7 @@ impl<'c> Walk<'c> {
                         }
                     }
                 }
-                To::Other => {
+                To::Other | To::Value(_) => {
                     if here {
                         name.places.push((found.at, Left::Other));
                     } else {
@@ -429,21 +509,24 @@ impl<'c> Walk<'c> {
             scopes: self.scopes,
             order,
             reassigned: self.reassigned,
+            own,
             python,
         }
     }
 }
 
-/// `None` for a file that imports nothing or cannot be parsed.
+fn imports_something(path: &str, content: &str) -> bool {
+    let python = file_family(path) == Some(Family::Python);
+    content.contains("import") || (!python && content.contains("require"))
+}
+
+/// `None` for a file of another language or one that cannot be parsed.
 fn read<'c>(path: &str, content: &'c str) -> Option<Scopes<'c>> {
     let python = match file_family(path)? {
         Family::Python => true,
         Family::Script => false,
         _ => return None,
     };
-    if !content.contains("import") && (python || !content.contains("require")) {
-        return None;
-    }
     let language: Language = if python {
         tree_sitter_python::LANGUAGE.into()
     } else {
@@ -684,7 +767,7 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
                     "function_declaration" | "generator_function_declaration"
                 );
                 if declared && let Some(name) = name {
-                    walk.bind(block, text(name, content), To::Other, at);
+                    walk.own(block, text(name, content), at);
                 }
                 let scope = walk.open(node, Some(block), Kind::Function);
                 inside = (scope, scope);
@@ -692,7 +775,7 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
                 if matches!(node.kind(), "function_expression" | "generator_function")
                     && let Some(name) = name
                 {
-                    walk.bind(scope, text(name, content), To::Other, at);
+                    walk.own(scope, text(name, content), at);
                 }
                 for field in ["parameter", "parameters"] {
                     if let Some(parameters) = node.child_by_field_name(field) {
@@ -727,7 +810,7 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
             "class" => {
                 if let Some(name) = name {
                     inside.0 = walk.open(node, Some(block), Kind::Block);
-                    walk.bind(inside.0, text(name, content), To::Other, at);
+                    walk.own(inside.0, text(name, content), at);
                 }
             }
             "class_declaration"
@@ -738,7 +821,7 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
                 if let Some(name) = name.or_else(|| node.named_child(0))
                     && matches!(name.kind(), "identifier" | "type_identifier")
                 {
-                    walk.bind(block, text(name, content), To::Other, at);
+                    walk.own(block, text(name, content), at);
                 }
             }
             "lexical_declaration" => declaration_script(walk, node, block),
@@ -776,9 +859,15 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
             continue;
         };
         let at = declarator.start_byte();
-        let module = declarator
-            .child_by_field_name("value")
-            .and_then(|value| loaded(value, content));
+        let value = declarator.child_by_field_name("value");
+        let module = value.and_then(|value| loaded(value, content));
+        // `const a = require('./a').b` is `const { b: a } = require('./a')`.
+        if name.kind() == "identifier"
+            && let Some(of) = value.and_then(|value| loaded_member(value, content))
+        {
+            walk.member(scope, text(name, content), of, at);
+            continue;
+        }
         match module {
             Some(module) if name.kind() == "identifier" => {
                 walk.module(scope, text(name, content), module, at, usize::MAX);
@@ -793,11 +882,78 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                 }
             }
             _ => {
-                let names = pattern_names(name, content);
-                walk.others(scope, names, at);
+                let given = given(value, content);
+                for name in pattern_names(name, content) {
+                    walk.bind(scope, name, To::Value(given.clone()), at);
+                }
             }
         }
     }
+}
+
+/// The module and the name of `require('./a').b` or `require('./a')['b']`.
+fn loaded_member<'c>(value: Node, content: &'c str) -> Option<(&'c str, &'c str)> {
+    let value = unwrapped(value);
+    let member = match value.kind() {
+        "member_expression" => text(value.child_by_field_name("property")?, content),
+        "subscript_expression" => string_of(value.child_by_field_name("index")?, content)?,
+        _ => return None,
+    };
+    let module = loaded(value.child_by_field_name("object")?, content)?;
+    Some((module, member))
+}
+
+/// What the value of a declaration can be, without a look into functions. A
+/// declaration without a value gets it later, perhaps from a module.
+fn given<'c>(value: Option<Node>, content: &'c str) -> Given<'c> {
+    let mut given = Given {
+        loaded: value.is_none(),
+        ..Given::default()
+    };
+    // With each node, whether it is an argument.
+    let mut nodes: Vec<(Node, bool)> = value.into_iter().map(|value| (value, false)).collect();
+    while let Some((node, argument)) = nodes.pop() {
+        match node.kind() {
+            "class" | "function_expression" | "generator_function" => given.own = true,
+            "arrow_function" => given.own |= !argument,
+            "identifier" => given.from.push(text(node, content)),
+            "member_expression" | "subscript_expression" => {
+                nodes.extend(node.child_by_field_name("object").map(|of| (of, argument)));
+            }
+            "call_expression" => {
+                let Some(callee) = node.child_by_field_name("function") else {
+                    continue;
+                };
+                let callee = unwrapped(callee);
+                if matches!(text(callee, content), "require" | "import") {
+                    given.loaded = true;
+                    continue;
+                }
+                // `(function () { .. return Kit; })()`
+                if matches!(callee.kind(), "function_expression" | "arrow_function") {
+                    given.own = true;
+                }
+                if let Some(arguments) = node.child_by_field_name("arguments") {
+                    nodes.extend(parts(arguments).into_iter().map(|part| (part, true)));
+                }
+            }
+            "assignment_expression" => {
+                nodes.extend(node.child_by_field_name("right").map(|of| (of, argument)));
+            }
+            "binary_expression"
+            | "ternary_expression"
+            | "sequence_expression"
+            | "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+            | "await_expression" => {
+                nodes.extend(parts(node).into_iter().map(|part| (part, argument)));
+            }
+            _ => {}
+        }
+    }
+    given
 }
 
 fn import_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
@@ -1036,6 +1192,92 @@ mod tests {
     }
 
     #[test]
+    fn a_local_name_hides_an_import_and_a_class_of_the_file() {
+        let class = "class Kit {}\n";
+        for (content, import, class_of_file) in [
+            // A name of the whole file hides nothing.
+            (
+                "const lib = require('./m'), Kit = lib.Kit;\n@Kit.a();\n",
+                false,
+                false,
+            ),
+            (
+                "const Kit = require('./m') || {};\n@Kit.a();\n",
+                false,
+                false,
+            ),
+            (
+                "let Kit;\nfunction f() { Kit = require('./m'); @Kit.a(); }\n",
+                false,
+                false,
+            ),
+            ("class Kit {}\nfunction f() { @Kit.a(); }\n", false, false),
+            ("import { Kit } from './m';\n@Kit.a();\n", false, false),
+            // The class of the name is another one, inside a function.
+            (
+                "import { Kit } from './m';\nfunction f() { class Kit {} }\n@Kit.a();\n",
+                false,
+                true,
+            ),
+            ("function f(Kit) { @Kit.a(); }\n", true, true),
+            (
+                "function f() { const Kit = make(); @Kit.a(); }\n",
+                true,
+                true,
+            ),
+            (
+                "function f() { const Kit = new Map(); @Kit.a(); }\n",
+                true,
+                true,
+            ),
+            (
+                "function f() { const Kit = require('m'); @Kit.a(); }\n",
+                false,
+                true,
+            ),
+            (
+                "function f() { let Kit; Kit = require('m'); @Kit.a(); }\n",
+                false,
+                true,
+            ),
+            (
+                "function f() { const lib = require('m'), Kit = lib.Kit; @Kit.a(); }\n",
+                false,
+                true,
+            ),
+            (
+                "function f(o) { const Kit = o.Kit; @Kit.a(); }\n",
+                true,
+                true,
+            ),
+            ("function f() { class Kit {} @Kit.a(); }\n", true, false),
+            (
+                "function f() { const Kit = wrap(class {}); @Kit.a(); }\n",
+                true,
+                false,
+            ),
+            (
+                "function f() { var Kit = (function () { return 1; })(); @Kit.a(); }\n",
+                true,
+                false,
+            ),
+        ] {
+            let content = if content.contains("class ") {
+                content.to_string()
+            } else {
+                format!("{content}{class}")
+            };
+            let at = content.find('@').expect("a place");
+            let content = content.replacen('@', "", 1);
+            let scopes = read("a.js", &content).expect("scopes");
+            let hidden = scopes.hidden("Kit", at);
+            assert_eq!(hidden.import, import, "import: {content}");
+            // With `class Kit {}` added, the file has that name in its own scope.
+            assert_eq!(hidden.class, class_of_file, "class: {content}");
+        }
+    }
+
+    #[test]
     fn a_script_name_is_a_module_only_where_an_import_binds_it() {
         for (content, expected) in [
             ("import * as ns from './m';\n@ns.go();\n", &["./m"][..]),
@@ -1058,7 +1300,12 @@ mod tests {
                 "import { ns } from './m';\nfunction f(ns) { @ns.go(); }\n",
                 &[],
             ),
-            ("const ns = require('./m').sub;\n@ns.go();\n", &[]),
+            ("const ns = require('./m').sub;\n@ns.go();\n", &["./m:sub"]),
+            (
+                "const ns = require('./m')['sub'];\n@ns.go();\n",
+                &["./m:sub"],
+            ),
+            ("const ns = require('./m').sub.more;\n@ns.go();\n", &[]),
             (
                 "import * as ns from './m';\nfunction f(ns) { @ns.go(); }\n",
                 &[],

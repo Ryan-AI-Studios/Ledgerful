@@ -2,8 +2,8 @@ use crate::index::bindings::bindings_to_map;
 use crate::index::call_facts::add_call_facts;
 use crate::index::references::extract_file_bindings;
 use crate::index::resolve::{
-    Around, FileBindings, ImportIndex, Imports, Reach, ResolveInput, RustFacts, build_resolve_maps,
-    file_facts, resolve_callee, resolve_candidate_from_row,
+    Around, FileBindings, Hidden, ImportIndex, Imports, Reach, ResolveInput, RustFacts,
+    build_resolve_maps, file_facts, resolve_callee, resolve_candidate_from_row,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -74,6 +74,7 @@ fn call(text: &str, functions: &[&str], place: &str, name: &str) -> String {
             around: &around,
             unseen: None,
             receiver: &[],
+            hidden: Hidden::default(),
         }),
     });
     match result.callee_symbol_id {

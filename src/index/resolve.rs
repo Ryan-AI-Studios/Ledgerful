@@ -28,7 +28,7 @@ pub(crate) use imports::{
 pub use module_calls::ModuleRef;
 pub(crate) use module_calls::{resolve_constructed, resolve_module_call, resolve_super};
 mod reach;
-pub use reach::{Around, Reach, RustFacts};
+pub use reach::{Around, Hidden, Reach, RustFacts};
 pub(crate) use reach::{
     META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE, RUST_FACTS, RUST_FACTS_KEY,
 };
@@ -340,19 +340,22 @@ impl ResolveInput<'_> {
         if c.file_id == self.caller_file_id {
             return true;
         }
-        if self.reach.is_some_and(|reach| reach.receiver.is_empty()) {
+        if self.reach.is_some_and(|reach| reach.hidden.import) {
             return false;
         }
         let (Some(imports), Some((owner, _))) = (self.imports, c.qualified_name.split_once('.'))
         else {
             return false;
         };
-        self.caller_bindings.get(owner).is_some_and(|binding| {
-            let source = binding.source_path.as_str();
-            let module = source.split_once('#').map_or(source, |(module, _)| module);
-            let files = imports.index.script_files(self.caller_file_id, module);
-            files.first() == Some(&c.file_id)
-        })
+        let Some(binding) = self.caller_bindings.get(owner) else {
+            // `const X = require('./x') || {}`: the rule by name stays.
+            return self.reach.is_some_and(|reach| reach.hidden.loaded);
+        };
+
+        let source = binding.source_path.as_str();
+        let module = source.split_once('#').map_or(source, |(module, _)| module);
+        let files = imports.index.script_files(self.caller_file_id, module);
+        files.first() == Some(&c.file_id)
     }
 
     /// Whether `c` is a module function (0814), which no name with a dot means.
