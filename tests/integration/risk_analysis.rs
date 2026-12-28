@@ -50,7 +50,6 @@ fn test_risk_analysis_integration() {
     )
     .unwrap();
 
-    // Weight: 30 (public symbol) -> Medium
     assert_eq!(packet.risk_level, RiskLevel::Medium);
     assert!(
         packet
@@ -90,8 +89,7 @@ fn test_risk_analysis_high_volume() {
     )
     .unwrap();
 
-    // Weight: 20 (volume) -> Medium (because 20 is Low, wait, 21-60 is Medium)
-    // Actually in my implementation 20 is Low. Let's add more weight.
+    // Ten files are medium on their own, and an added symbol is low.
 
     // Add public symbols
     packet.changes[0].symbols = Some(vec![Symbol {
@@ -116,7 +114,6 @@ fn test_risk_analysis_high_volume() {
     )
     .unwrap();
 
-    // Weight: 20 (volume) + 30 (public symbol) = 50 -> Medium
     assert_eq!(packet.risk_level, RiskLevel::Medium);
 }
 
@@ -182,7 +179,6 @@ fn test_risk_analysis_protected_and_public() {
     )
     .unwrap();
 
-    // Weight: 70 (protected) + 30 (public) = 100 -> High
     assert_eq!(packet.risk_level, RiskLevel::High);
     assert!(packet.risk_reasons.len() >= 2);
 }

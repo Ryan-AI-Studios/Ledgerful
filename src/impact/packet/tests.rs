@@ -355,6 +355,7 @@ fn test_schema_stability_golden() {
         hotspot_provenance: None,
         scope_note: None,
         change_basis: Default::default(),
+        reason_grades: Default::default(),
     };
 
     let json = serde_json::to_string_pretty(&packet).unwrap();
@@ -1710,10 +1711,10 @@ fn test_packet_serialization() {
 
 #[test]
 fn test_deterministic_sorting() {
-    let mut packet = ImpactPacket {
-        risk_reasons: vec!["C".to_string(), "A".to_string(), "B".to_string()],
-        ..ImpactPacket::default()
-    };
+    let mut packet = ImpactPacket::default();
+    for text in ["C", "A", "B"] {
+        packet.add_risk_reason(RiskReason::medium(text));
+    }
 
     packet.changes.push(ChangedFile {
         path: PathBuf::from("z.rs"),
@@ -3067,8 +3068,7 @@ fn test_public_facade_imports_work() {
         entrypoints_reachable: 1,
     };
     let _ = RiskImpact {
-        weight: 1,
-        reasons: vec!["r".to_string()],
+        reasons: vec![RiskReason::low("r")],
     };
 
     // Surfaces domain

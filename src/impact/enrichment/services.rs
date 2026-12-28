@@ -65,7 +65,8 @@ impl EnrichmentProvider for ServiceProvider {
                 }
             }
 
-            let mut escalate_risk = false;
+            // Consumers that a change of a contract may break.
+            let mut broken = std::collections::BTreeSet::new();
             for change in &mut packet.changes {
                 let path_to_check = change.old_path.as_ref().unwrap_or(&change.path);
                 let path_str = path_to_check.to_string_lossy().replace('\\', "/");
@@ -104,14 +105,22 @@ impl EnrichmentProvider for ServiceProvider {
                         }
 
                         if !broken_consumers.is_empty() {
-                            change.analysis_warnings.push(format!("Downstream Breakage: Service '{}' has {} consumer(s) that may be affected by changes to its public contracts.", svc_name, broken_consumers.len()));
-                            escalate_risk = true;
+                            let warning = format!(
+                                "Downstream Breakage: Service '{}' has {} consumer(s) that may be affected by changes to its public contracts.",
+                                svc_name,
+                                broken_consumers.len()
+                            );
+                            change.analysis_warnings.push(warning.clone());
+                            broken.insert(warning);
                         }
                     }
                 }
             }
-            if escalate_risk {
+            if !broken.is_empty() {
                 packet.set_risk_level(crate::impact::packet::RiskLevel::High);
+            }
+            for warning in broken {
+                packet.add_risk_reason(crate::impact::packet::RiskReason::high(warning));
             }
         }
 
@@ -959,13 +968,13 @@ mod tests {
             .unwrap();
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .all(|reason| !reason.starts_with("Cross-service change affecting")),
             "{:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert_eq!(impact.weight, 0);
+        assert!(impact.level() <= Some(crate::impact::packet::RiskLevel::Low));
     }
 
     #[test]

@@ -901,11 +901,11 @@ mod tests {
         let dir = repo_with(base);
         fs::write(dir.path().join("lib.rs"), base.replace("1;", "2;")).unwrap();
         let private = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!((private.weight, private.reasons), (0, Vec::new()));
+        assert_eq!(private.texts(), Vec::<String>::new());
         fs::write(dir.path().join("lib.rs"), &edited).unwrap();
         let outside = score(&loaded(dir.path(), "lib.rs", "Modified", None));
         assert_eq!(
-            outside.reasons,
+            outside.texts(),
             vec!["Code outside known symbols changed: lib.rs"]
         );
 
@@ -913,7 +913,7 @@ mod tests {
         fs::create_dir(dir.path().join("tests")).unwrap();
         fs::write(dir.path().join("tests").join("t.rs"), &edited).unwrap();
         let test_file = score(&loaded(dir.path(), "tests/t.rs", "Renamed", Some("lib.rs")));
-        assert_eq!((test_file.weight, test_file.reasons), (0, Vec::new()));
+        assert_eq!(test_file.texts(), Vec::<String>::new());
     }
 
     #[test]
@@ -941,7 +941,7 @@ mod tests {
             SignatureDeltaProvider
                 .enrich(&context, &mut packet)
                 .unwrap();
-            score(&packet).reasons
+            score(&packet).texts()
         };
 
         let body = base.replace("alpha(), 1", "alpha() + 0, 1");
@@ -984,7 +984,7 @@ mod tests {
         let reasons = |content: &str| {
             let dir = repo_with(&base);
             fs::write(dir.path().join("lib.rs"), content).unwrap();
-            score(&loaded(dir.path(), "lib.rs", "Modified", None)).reasons
+            score(&loaded(dir.path(), "lib.rs", "Modified", None)).texts()
         };
         for (from, to) in [
             ("path::Path;", "path::PathBuf;"),
@@ -1023,7 +1023,7 @@ mod tests {
             let edited = base.replace(from, to);
             assert_ne!(edited, base);
             fs::write(dir.path().join("lib.rs"), edited).unwrap();
-            score(&loaded(dir.path(), "lib.rs", "Modified", None)).reasons
+            score(&loaded(dir.path(), "lib.rs", "Modified", None)).texts()
         };
         for (from, to) in [
             ("*prod = 1", "*prod = 2"),
@@ -1041,7 +1041,7 @@ mod tests {
         let dir = repo_with(base);
         fs::write(dir.path().join("lib.rs"), base.replace("    ;\n", "")).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(impact.reasons, vec!["Public symbol modified: run"]);
+        assert_eq!(impact.texts(), vec!["Public symbol modified: run"]);
     }
 
     #[test]
@@ -1054,7 +1054,7 @@ mod tests {
             .replace("1;", "2;");
         fs::write(dir.path().join("lib.rs"), edited).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(impact.reasons, vec!["Public symbol modified: run"]);
+        assert_eq!(impact.texts(), vec!["Public symbol modified: run"]);
     }
 
     #[test]
@@ -1062,8 +1062,8 @@ mod tests {
         let dir = repo_with(BASE);
         fs::write(dir.path().join("lib.rs"), BASE.replace("    4", "    40")).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(impact.reasons, vec!["Private code changed: lib.rs"]);
-        assert_eq!(impact.weight, 30);
+        assert_eq!(impact.texts(), vec!["Private code changed: lib.rs"]);
+        assert_eq!(impact.level(), Some(RiskLevel::Medium));
     }
 
     #[test]
@@ -1073,7 +1073,7 @@ mod tests {
         let moved = format!("{}\n{alpha}", BASE.replace(alpha, ""));
         fs::write(dir.path().join("lib.rs"), moved.replace('\n', "\r\n")).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert!(impact.reasons.is_empty(), "{:?}", impact.reasons);
+        assert!(impact.texts().is_empty(), "{:?}", impact.texts());
     }
 
     #[test]
@@ -1082,8 +1082,8 @@ mod tests {
         fs::remove_file(dir.path().join("lib.rs")).unwrap();
         fs::write(dir.path().join("new.rs"), BASE.replace("    2", "    20")).unwrap();
         let impact = score(&loaded(dir.path(), "new.rs", "Renamed", Some("lib.rs")));
-        assert_eq!(impact.reasons, vec!["Public symbol modified: beta"]);
-        assert_eq!(impact.weight, 30);
+        assert_eq!(impact.texts(), vec!["Public symbol modified: beta"]);
+        assert_eq!(impact.level(), Some(RiskLevel::Medium));
     }
 
     fn removed(packet: &ImpactPacket, path: &str) -> Vec<String> {
@@ -1112,7 +1112,7 @@ mod tests {
             ["alpha", "beta", "gamma", "helper"]
         );
         assert_eq!(
-            score(&packet).reasons,
+            score(&packet).texts(),
             [
                 "Public symbol removed: alpha",
                 "Public symbol removed: beta",
@@ -1172,7 +1172,7 @@ mod tests {
         )
         .unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(impact.reasons, vec!["Public symbol added: delta"]);
+        assert_eq!(impact.texts(), vec!["Public symbol added: delta"]);
     }
 
     #[test]
@@ -1185,7 +1185,7 @@ mod tests {
         )
         .unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(impact.reasons, vec!["Public symbol modified: alpha"]);
+        assert_eq!(impact.texts(), vec!["Public symbol modified: alpha"]);
     }
 
     #[test]
@@ -1194,45 +1194,41 @@ mod tests {
         let dir = repo_with(base);
         fs::write(dir.path().join("lib.rs"), base.replace("    2", "    20")).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(impact.reasons, vec!["Public symbol modified: run"]);
+        assert_eq!(impact.texts(), vec!["Public symbol modified: run"]);
     }
 
     #[test]
-    fn visibility_decides_the_word_and_the_weight() {
-        for (from, to, reason, weight) in [
-            ("pub", "pub(crate)", "Public symbol modified: a", 30),
-            ("pub", "", "Public symbol modified: a", 30),
-            ("pub(crate)", "pub", "Public symbol modified: a", 30),
-            ("", "pub", "Public symbol modified: a", 30),
-            ("pub(crate)", "", "Internal symbol modified: a", 30),
-            ("", "pub(crate)", "Internal symbol modified: a", 30),
-            (
-                "pub(crate)",
-                "pub(super)",
-                "Internal symbol modified: a",
-                30,
-            ),
+    fn visibility_decides_the_word() {
+        for (from, to, reason) in [
+            ("pub", "pub(crate)", "Public symbol modified: a"),
+            ("pub", "", "Public symbol modified: a"),
+            ("pub(crate)", "pub", "Public symbol modified: a"),
+            ("", "pub", "Public symbol modified: a"),
+            ("pub(crate)", "", "Internal symbol modified: a"),
+            ("", "pub(crate)", "Internal symbol modified: a"),
+            ("pub(crate)", "pub(super)", "Internal symbol modified: a"),
         ] {
             let dir = repo_with(&format!("{from} fn a() {{}}\n"));
             fs::write(dir.path().join("lib.rs"), format!("{to} fn a() {{}}\n")).unwrap();
             let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-            assert_eq!(impact.reasons, vec![reason], "{from} -> {to}");
-            assert_eq!(impact.weight, weight, "{from} -> {to}");
+            assert_eq!(impact.texts(), vec![reason], "{from} -> {to}");
+            assert_eq!(impact.level(), Some(RiskLevel::Medium), "{from} -> {to}");
         }
     }
 
-    /// Weight and level after `lib.rs` changes from `before` to `after`.
-    fn level(before: &str, after: &str) -> (u32, RiskLevel) {
+    /// The level after `lib.rs` changes from `before` to `after`.
+    fn level(before: &str, after: &str) -> RiskLevel {
         let dir = repo_with(before);
         fs::write(dir.path().join("lib.rs"), after).unwrap();
         let mut packet = loaded(dir.path(), "lib.rs", "Modified", None);
-        let weight = score(&packet).weight;
-        packet.finalize_risk_level(weight, false);
-        (weight, packet.risk_level)
+        let impact = score(&packet);
+        packet.apply_risk_impact(impact);
+        packet.finalize_risk_level();
+        packet.risk_level
     }
 
     #[test]
-    fn internal_edits_rank_between_private_and_public_ones() {
+    fn several_edited_symbols_do_not_add_up() {
         let two = |visibility: &str| {
             let before = format!(
                 "{visibility} fn a() -> u8 {{\n    1\n}}\n\n{visibility} fn b() -> u8 {{\n    2\n}}\n"
@@ -1240,16 +1236,16 @@ mod tests {
             let after = before.replace("    1", "    10").replace("    2", "    20");
             level(&before, &after)
         };
-        assert_eq!(two("pub(crate)"), (45, RiskLevel::Medium));
-        assert_eq!(two("pub"), (60, RiskLevel::High));
+        assert_eq!(two("pub(crate)"), RiskLevel::Medium);
+        assert_eq!(two("pub"), RiskLevel::Medium);
 
         // The same edit beside a public symbol, private and internal.
         let one = |visibility: &str| {
             let before = format!("pub fn keep() {{}}\n\n{visibility} fn a() -> u8 {{\n    1\n}}\n");
             level(&before, &before.replace("    1", "    10"))
         };
-        assert_eq!(one("pub(crate)"), (30, RiskLevel::Medium));
-        assert!(one("pub(crate)").1 >= one("").1);
+        assert_eq!(one("pub(crate)"), RiskLevel::Medium);
+        assert_eq!(one(""), RiskLevel::Medium);
     }
 
     #[test]
@@ -2172,12 +2168,12 @@ mod tests {
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
         assert!(
             impact
-                .reasons
+                .texts()
                 .contains(&"Public symbol in a changed file: alpha".to_string()),
             "{:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert!(!impact.reasons.iter().any(|r| r.contains("added")));
+        assert!(!impact.texts().iter().any(|r| r.contains("added")));
     }
 
     /// Reasons after `file` changes from `before` to `after`.
@@ -2189,7 +2185,7 @@ mod tests {
         git(dir.path(), &["add", file]);
         git(dir.path(), &["commit", "-m", "base", "--no-gpg-sign"]);
         fs::write(dir.path().join(file), after).unwrap();
-        score(&loaded(dir.path(), file, "Modified", None)).reasons
+        score(&loaded(dir.path(), file, "Modified", None)).texts()
     }
 
     #[test]
@@ -2301,7 +2297,7 @@ mod tests {
                 packet.changes.reverse();
             }
             load(dir.path(), &mut packet);
-            assert_eq!(score(&packet).reasons, vec!["Public symbol modified: beta"]);
+            assert_eq!(score(&packet).texts(), vec!["Public symbol modified: beta"]);
         }
     }
 
@@ -2315,7 +2311,7 @@ mod tests {
         git(dir.path(), &["commit", "-m", "base", "--no-gpg-sign"]);
         git(dir.path(), &["mv", "a.ts", "b.ts"]);
         let impact = score(&loaded(dir.path(), "b.ts", "Renamed", Some("a.ts")));
-        assert!(impact.reasons.is_empty(), "{:?}", impact.reasons);
+        assert!(impact.texts().is_empty(), "{:?}", impact.texts());
     }
 
     #[test]
@@ -2423,7 +2419,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(packet.signature_deltas.len(), 1);
-        let reasons = score(&packet).reasons;
+        let reasons = score(&packet).texts();
         assert!(reasons.contains(&"Public symbol modified: beta".to_string()));
         assert!(!reasons.iter().any(|r| r.ends_with(": alpha")));
     }
@@ -2434,8 +2430,8 @@ mod tests {
         let gamma = "pub fn gamma() -> u32 {\n    3\n}\n\n";
         fs::write(dir.path().join("lib.rs"), BASE.replace(gamma, "")).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(impact.reasons, vec!["Public symbol removed: gamma"]);
-        assert_eq!(impact.weight, 30);
+        assert_eq!(impact.texts(), vec!["Public symbol removed: gamma"]);
+        assert_eq!(impact.level(), Some(RiskLevel::Medium));
     }
 
     #[test]
@@ -2447,8 +2443,8 @@ mod tests {
         )
         .unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(impact.reasons, vec!["Public symbol modified: beta"]);
-        assert_eq!(impact.weight, 30);
+        assert_eq!(impact.texts(), vec!["Public symbol modified: beta"]);
+        assert_eq!(impact.level(), Some(RiskLevel::Medium));
     }
 
     #[test]
@@ -2460,18 +2456,19 @@ mod tests {
         )
         .unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
-        assert_eq!(impact.reasons.len(), 2, "{:?}", impact.reasons);
+        assert_eq!(impact.texts().len(), 2, "{:?}", impact.texts());
         assert!(
             impact
-                .reasons
+                .texts()
                 .contains(&"Public symbol added: delta".to_string())
         );
         assert!(
             impact
-                .reasons
+                .texts()
                 .contains(&"Public symbol removed: beta".to_string())
         );
-        assert_eq!(impact.weight, 60);
+        // One added (low) and one removed: they do not add up (0819).
+        assert_eq!(impact.level(), Some(RiskLevel::Medium));
     }
 
     #[test]
@@ -2481,12 +2478,12 @@ mod tests {
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
         assert!(
             impact
-                .reasons
+                .texts()
                 .contains(&"Public symbol in a changed file: alpha".to_string()),
             "{:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert!(!impact.reasons.iter().any(|r| r.contains("removed")));
+        assert!(!impact.texts().iter().any(|r| r.contains("removed")));
     }
 
     #[test]
@@ -2497,7 +2494,7 @@ mod tests {
         load(dir.path(), &mut packet);
         assert!(
             score(&packet)
-                .reasons
+                .texts()
                 .contains(&"Public symbol in a changed file: alpha".to_string())
         );
     }

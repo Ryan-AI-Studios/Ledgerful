@@ -922,13 +922,14 @@ fn capped_files_note(fanout: usize, had: usize) -> String {
 /// The couplings of the files that use a touched function outside any function
 /// (0798). The caller of such a coupling is the file. As many files as the
 /// blast radius lists, and the same ones: those that hold a seed come last.
+/// Each with the id of the function.
 pub(crate) fn file_use_couplings(
     conn: &Connection,
     seeds: &[Seed],
     packet: &ImpactPacket,
     fanout: usize,
     notes: &mut Vec<String>,
-) -> Result<Vec<StructuralCoupling>> {
+) -> Result<Vec<(i64, StructuralCoupling)>> {
     let touched: Vec<i64> = touched_seeds(seeds, packet).into_iter().collect();
     let uses = query_file_uses_of(conn, &touched)?;
     let seed_files: BTreeSet<&str> = seeds.iter().map(|s| s.file_path.as_str()).collect();
@@ -947,11 +948,14 @@ pub(crate) fn file_use_couplings(
     Ok(uses
         .into_iter()
         .filter(|used| kept.contains(&used.file))
-        .map(|used| StructuralCoupling {
-            caller_symbol_name: used.file.clone(),
-            callee_symbol_name: used.callee_name,
-            caller_file_path: PathBuf::from(used.file),
-            caller_is_test: false,
+        .map(|used| {
+            let coupling = StructuralCoupling {
+                caller_symbol_name: used.file.clone(),
+                callee_symbol_name: used.callee_name,
+                caller_file_path: PathBuf::from(used.file),
+                caller_is_test: false,
+            };
+            (used.callee_id, coupling)
         })
         .collect())
 }

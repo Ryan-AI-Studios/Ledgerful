@@ -31,6 +31,18 @@ pub struct ChangeBasis {
     /// Changed paths with no file on disk to read, such as a planned path or a
     /// directory. Not reading them says nothing about the code.
     pub nothing_to_read: BTreeSet<PathBuf>,
+    /// The changed or removed functions whose callers were looked for, keyed by
+    /// `BlastEdge::callee_id`.
+    pub callees: BTreeMap<i64, Callee>,
+    /// Files that use one of `callees` outside any function.
+    pub file_users: BTreeSet<(PathBuf, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Callee {
+    pub file: String,
+    /// The qualified name, or the bare one when there is no other.
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +107,8 @@ pub struct RouteChange {
     pub method: String,
     pub path_pattern: String,
     pub removed: bool,
+    /// No route of this method and path was there before.
+    pub added: bool,
 }
 
 /// A data model that is new, different or removed, or whose declaration changed.
@@ -104,6 +118,8 @@ pub struct ModelChange {
     /// As `DataModel::model_kind`.
     pub kind: String,
     pub removed: bool,
+    /// No model of this name was there before.
+    pub added: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

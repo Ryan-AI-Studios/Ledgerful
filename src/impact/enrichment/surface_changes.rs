@@ -127,6 +127,7 @@ fn compare(
                             name: model.model_name.clone(),
                             kind: kind(new_path, model),
                             removed: false,
+                            added: !before.iter().any(|b| b.model_name == model.model_name),
                         });
                     }
                 }
@@ -142,6 +143,7 @@ fn compare(
                         name: model.model_name.clone(),
                         kind: kind(old_path, model),
                         removed: true,
+                        added: false,
                     });
                 }
                 changes
@@ -340,6 +342,9 @@ fn route_changes(
                 method: route.method.clone(),
                 path_pattern: route.path_pattern.clone(),
                 removed: false,
+                added: !before
+                    .iter()
+                    .any(|b| b.method == route.method && b.path_pattern == route.path_pattern),
             });
         }
     }
@@ -356,6 +361,7 @@ fn route_changes(
             method: route.method.clone(),
             path_pattern: route.path_pattern.clone(),
             removed: true,
+            added: false,
         });
     }
     changes

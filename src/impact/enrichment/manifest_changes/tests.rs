@@ -70,11 +70,11 @@ fn score(files: &[File]) -> RiskImpact {
 }
 
 fn cargo(previous: &str, current: &str) -> Vec<String> {
-    score(&[modified("Cargo.toml", previous, current)]).reasons
+    score(&[modified("Cargo.toml", previous, current)]).texts()
 }
 
 fn npm(previous: &str, current: &str) -> Vec<String> {
-    score(&[modified("package.json", previous, current)]).reasons
+    score(&[modified("package.json", previous, current)]).texts()
 }
 
 #[test]
@@ -123,9 +123,15 @@ fn cargo_settings_are_a_change() {
             "{edited}"
         );
     }
-    assert_eq!(score(&[modified("Cargo.toml", base, "")]).weight, 12);
+    assert_eq!(
+        score(&[modified("Cargo.toml", base, "")]).level(),
+        Some(RiskLevel::Medium)
+    );
     let settings = base.replace("derive", "rc");
-    assert_eq!(score(&[modified("Cargo.toml", base, &settings)]).weight, 0);
+    assert_eq!(
+        score(&[modified("Cargo.toml", base, &settings)]).level(),
+        Some(RiskLevel::Low)
+    );
 }
 
 #[test]
@@ -136,12 +142,12 @@ fn another_git_commit_tag_or_branch_is_shown() {
     let old = at("rev = \"0123456789abcdef\"");
     let impact = score(&[modified("Cargo.toml", &old, &at("tag = \"v2\""))]);
     assert_eq!(
-        impact.reasons,
+        impact.texts(),
         [
             "Dependency changed: a git https://example.com/a rev 0123456789ab → git https://example.com/a tag v2"
         ]
     );
-    assert_eq!(impact.weight, 12);
+    assert_eq!(impact.level(), Some(RiskLevel::Medium));
 }
 
 #[test]
@@ -220,7 +226,7 @@ fn nothing_is_claimed_without_both_versions() {
         previous: PreviousContent::Unknown,
         ..modified("Cargo.toml", "", added)
     };
-    assert_eq!(score(&[unknown]).reasons, Vec::<String>::new());
+    assert_eq!(score(&[unknown]).texts(), Vec::<String>::new());
     assert_eq!(cargo("not toml [", added), Vec::<String>::new());
     assert_eq!(cargo(added, "not toml ["), Vec::<String>::new());
     assert_eq!(
@@ -245,13 +251,13 @@ fn a_new_or_deleted_manifest_gets_one_reason() {
     };
     let impact = score(&[new, gone]);
     assert_eq!(
-        impact.reasons,
+        impact.texts(),
         [
             "New package manifest: crates/new/Cargo.toml",
             "Package manifest deleted: web/package.json",
         ]
     );
-    assert_eq!(impact.weight, 0);
+    assert_eq!(impact.level(), Some(RiskLevel::Low));
 }
 
 #[test]
@@ -260,19 +266,23 @@ fn several_manifests_name_their_path() {
         modified("Cargo.toml", "", "[dependencies]\nserde = \"1\"\n"),
         modified("web/package.json", "{}", "{}"),
     ]);
-    assert_eq!(impact.reasons, ["Dependency added: serde 1 (Cargo.toml)"]);
+    assert_eq!(impact.texts(), ["Dependency added: serde 1 (Cargo.toml)"]);
 }
 
 #[test]
-fn weight_is_capped_and_development_has_none() {
-    let weight = |current: &str| score(&[modified("Cargo.toml", "", current)]).weight;
-    // 15, times 0.8 for a toml file.
-    assert_eq!(weight("[dependencies]\na = \"1\"\n"), 12);
-    assert_eq!(weight("[build-dependencies]\na = \"1\"\n"), 12);
-    assert_eq!(weight("[dev-dependencies]\na = \"1\"\n"), 0);
+fn a_runtime_dependency_is_medium_and_a_development_one_low() {
+    let level = |current: &str| score(&[modified("Cargo.toml", "", current)]).level();
+    let medium = Some(RiskLevel::Medium);
+    assert_eq!(level("[dependencies]\na = \"1\"\n"), medium);
+    assert_eq!(level("[build-dependencies]\na = \"1\"\n"), medium);
     assert_eq!(
-        weight("[dependencies]\na = \"1\"\nb = \"1\"\nc = \"1\"\n"),
-        30
+        level("[dev-dependencies]\na = \"1\"\n"),
+        Some(RiskLevel::Low)
+    );
+    // Many of one level do not add up to a higher one (0819).
+    assert_eq!(
+        level("[dependencies]\na = \"1\"\nb = \"1\"\nc = \"1\"\n"),
+        medium
     );
 
     let mut packet = packet_of(
@@ -284,7 +294,7 @@ fn weight_is_capped_and_development_has_none() {
         "working_tree",
     );
     analyze_risk(&mut packet, &Rules::default(), &Config::default()).unwrap();
-    assert_eq!(packet.risk_level, RiskLevel::Low);
+    assert_eq!(packet.risk_level, RiskLevel::Medium);
     assert_eq!(packet.risk_reasons, ["Dependency added: serde 1"]);
 }
 
@@ -464,7 +474,10 @@ fn a_workspace_entry_that_comes_or_goes_beside_its_use_is_a_change() {
             cargo(&alone, &both),
             ["Dependency changed: a workspace → 1"]
         );
-        assert_eq!(score(&[modified("Cargo.toml", &both, &alone)]).weight, 12);
+        assert_eq!(
+            score(&[modified("Cargo.toml", &both, &alone)]).level(),
+            Some(RiskLevel::Medium)
+        );
     }
 }
 
@@ -477,12 +490,12 @@ fn a_version_beside_git_hides_no_other_commit() {
     };
     let impact = score(&[modified("Cargo.toml", &at("aaaa"), &at("bbbb"))]);
     assert_eq!(
-        impact.reasons,
+        impact.texts(),
         [
             "Dependency changed: a 1 git https://example.com/a rev aaaa → 1 git https://example.com/a rev bbbb"
         ]
     );
-    assert_eq!(impact.weight, 12);
+    assert_eq!(impact.level(), Some(RiskLevel::Medium));
 }
 
 #[test]
@@ -597,7 +610,7 @@ fn many_new_manifests_are_counted() {
             current: Some(""),
         })
         .collect();
-    let reasons = score(&files).reasons;
+    let reasons = score(&files).texts();
     assert_eq!(reasons.len(), 11);
     assert_eq!(
         reasons[10],
@@ -612,7 +625,7 @@ fn lock_files_alone_give_nothing() {
             modified("Cargo.lock", "version = 3\n", "version = 4\n"),
             modified("package-lock.json", "{}", r#"{"a":1}"#),
         ])
-        .reasons,
+        .texts(),
         Vec::<String>::new()
     );
 }

@@ -6,7 +6,7 @@
 
 use crate::impact::enrichment::blast::{RawEdge, in_tests, normalize_path};
 use crate::impact::enrichment::previous_version::{blank_out, disk_holds};
-use crate::impact::packet::{ChangedFile, ImpactPacket, primary_changes};
+use crate::impact::packet::{Callee, ChangedFile, ImpactPacket, primary_changes};
 use crate::index::call_facts::ASSIGNED;
 use crate::index::languages;
 use crate::index::resolve::{
@@ -29,6 +29,8 @@ pub(crate) const REMOVED_EVIDENCE: &str = "target_removed:";
 pub(crate) struct RemovedCallers {
     /// One id below zero for each removed function: no index row has one.
     pub(super) ids: BTreeSet<i64>,
+    /// The removed function of each id.
+    pub(super) callees: BTreeMap<i64, Callee>,
     /// The files that lost them.
     pub(super) files: BTreeSet<String>,
     pub(super) edges: Vec<RawEdge>,
@@ -322,7 +324,23 @@ pub(crate) fn find(
         .filter(|(index, t)| !t.moved || called.contains(&Target::id(*index)))
         .map(|(index, t)| (Target::id(index), t.new_path.clone()))
         .unzip();
-    Ok(RemovedCallers { ids, files, edges })
+    let callees = targets
+        .iter()
+        .enumerate()
+        .map(|(index, target)| {
+            let callee = Callee {
+                file: target.path.clone(),
+                name: target.qualified_or_name().to_string(),
+            };
+            (Target::id(index), callee)
+        })
+        .collect();
+    Ok(RemovedCallers {
+        ids,
+        callees,
+        files,
+        edges,
+    })
 }
 
 fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {

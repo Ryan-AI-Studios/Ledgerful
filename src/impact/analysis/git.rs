@@ -1,6 +1,8 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, RiskImpact};
+use crate::impact::packet::{ImpactPacket, ReasonRole, RiskImpact, RiskReason};
+use crate::impact::path_class::normalize_path;
+use crate::index::test_mapping::is_test_path;
 use crate::policy::protected_paths::ProtectedPathChecker;
 use crate::policy::rules::Rules;
 use miette::Result;
@@ -14,7 +16,6 @@ impl ImpactProvider for GitImpactProvider {
     }
 
     fn analyze(&self, packet: &ImpactPacket, rules: &Rules, config: &Config) -> Result<RiskImpact> {
-        let mut total_weight = 0;
         let mut reasons = Vec::new();
 
         // 1. Path-based risk (from rules.toml)
@@ -23,58 +24,69 @@ impl ImpactProvider for GitImpactProvider {
             let path_str = change.path.to_string_lossy();
             if checker.is_protected(&path_str) {
                 let weight_mult = config.impact.get_path_weight(&change.path);
-                reasons.push(format!(
-                    "Protected path hit: {} (weight: {})",
-                    path_str, weight_mult
-                ));
-                total_weight += (70.0 * weight_mult) as u32; // Original high weight for protected paths
+                let text = format!("Protected path hit: {} (weight: {})", path_str, weight_mult);
+                let reason = if weight_mult >= 0.75 {
+                    RiskReason::high(text)
+                } else {
+                    RiskReason::medium(text)
+                };
+                reasons.push(reason.with_plain(format!("protected path {path_str} changed")));
             }
         }
 
         // 2. Volume-based risk
         let mut weighted_file_count = 0.0;
+        // Without tests, docs and lock files (0819).
+        let mut production_file_count = 0.0;
+        let mut production_files = 0usize;
         for change in &packet.changes {
-            weighted_file_count += config.impact.get_path_weight(&change.path);
+            let weight = config.impact.get_path_weight(&change.path);
+            weighted_file_count += weight;
+            let path = normalize_path(&change.path.to_string_lossy());
+            if weight >= 0.5
+                && !is_test_path(&path)
+                && !is_lock_file(&path)
+                && !packet.production_unchanged(change)
+            {
+                production_file_count += weight;
+                production_files += 1;
+            }
         }
         if weighted_file_count >= 10.0 {
-            reasons.push(format!(
-                "High volume: {:.2} weighted files changed",
-                weighted_file_count
-            ));
-            total_weight += 20;
+            let (role, plain) = if production_file_count >= 10.0 {
+                (
+                    ReasonRole::LargeChange,
+                    format!("a large change, {production_files} files of code or settings"),
+                )
+            } else {
+                (
+                    ReasonRole::Other,
+                    format!("{} files changed", packet.changes.len()),
+                )
+            };
+            reasons.push(
+                RiskReason::medium(format!(
+                    "High volume: {:.2} weighted files changed",
+                    weighted_file_count
+                ))
+                .with_role(role)
+                .with_plain(plain),
+            );
         } else if weighted_file_count >= 5.0 {
-            reasons.push(format!(
+            reasons.push(RiskReason::low(format!(
                 "Moderate volume: {:.2} weighted files changed",
                 weighted_file_count
-            ));
-            total_weight += 10;
+            )));
         }
 
         // 3. CI Self-Awareness Risk
         if config.coverage.ci_self_awareness.enabled {
-            let mut ci_change = packet
+            let ci_change = packet
                 .ci_config_change
                 .clone()
                 .or_else(|| crate::index::ci_gates::is_ci_config_changed(&packet.changes));
 
-            if let Some(ref mut ci_change) = ci_change {
-                ci_change.deploy_changed = !packet.deploy_manifest_changes.is_empty();
-
-                let ci_like_paths: std::collections::HashSet<String> = ci_change
-                    .known_ci_files
-                    .iter()
-                    .chain(ci_change.unknown_ci_files.iter())
-                    .chain(ci_change.pre_commit_files.iter())
-                    .chain(ci_change.generated_ci_files.iter())
-                    .cloned()
-                    .collect();
-
-                let source_changed = packet.changes.iter().any(|c| {
-                    let p = c.path.to_string_lossy().replace('\\', "/");
-                    !ci_like_paths.contains(&p) && (c.symbols.is_some() || c.imports.is_some())
-                });
-                ci_change.source_changed = source_changed;
-
+            if let Some(ci_change) = ci_change {
                 let mut ci_reasons: Vec<String> = Vec::new();
                 for file in &ci_change.known_ci_files {
                     ci_reasons.push(format!("CI pipeline config change: {}", file));
@@ -90,29 +102,26 @@ impl ImpactProvider for GitImpactProvider {
                 }
                 ci_reasons.sort();
 
-                let mut ci_weight = 0u32;
-                if !ci_change.known_ci_files.is_empty() {
-                    ci_weight += if ci_change.deploy_changed || ci_change.source_changed {
-                        config.coverage.ci_self_awareness.ci_plus_source_weight
-                    } else {
-                        config.coverage.ci_self_awareness.ci_changed_weight
-                    };
-                }
-                if !ci_change.pre_commit_files.is_empty() {
-                    ci_weight += 2;
-                }
-                if !ci_change.unknown_ci_files.is_empty() {
-                    ci_weight += 1;
-                }
-
-                total_weight += ci_weight;
-                reasons.extend(ci_reasons);
+                reasons.extend(ci_reasons.into_iter().map(RiskReason::low));
             }
         }
 
-        Ok(RiskImpact {
-            weight: total_weight,
-            reasons,
-        })
+        Ok(RiskImpact { reasons })
     }
+}
+
+fn is_lock_file(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    name.ends_with(".lock")
+        || matches!(
+            name,
+            "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "pnpm-lock.yaml"
+                | "go.sum"
+                | "bun.lockb"
+                | "packages.lock.json"
+                | "gradle.lockfile"
+        )
 }

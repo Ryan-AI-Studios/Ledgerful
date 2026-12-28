@@ -1,5 +1,5 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
-use crate::impact::packet::ImpactPacket;
+use crate::impact::packet::{ImpactPacket, RiskReason};
 use crate::platform::urn::build_urn;
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
 use miette::Result;
@@ -16,6 +16,8 @@ impl EnrichmentProvider for AdrProvider {
             return Ok(());
         };
 
+        // An ADR says what surrounds the change, so it is low (0819).
+        let mut reasons = Vec::new();
         for changed_file in &packet.changes {
             let file_path = changed_file.path.to_string_lossy();
             let file_urn = build_urn(NodeKind::File, &file_path);
@@ -39,20 +41,23 @@ impl EnrichmentProvider for AdrProvider {
                         Some(cozo::DataValue::Str(status)),
                     ) = (row.first(), row.get(1), row.get(2))
                     {
-                        packet.risk_reasons.push(format!(
+                        reasons.push(RiskReason::low(format!(
                             "Change touches entity governed by ADR {}: {} (Status: {})",
                             adr_id, summary, status
-                        ));
+                        )));
 
                         if status == "deprecated" || status == "superseded" {
-                            packet.risk_reasons.push(format!(
+                            reasons.push(RiskReason::low(format!(
                                 "WARNING: ADR {} is {}, review if this change aligns with the new architecture.",
                                 adr_id, status
-                            ));
+                            )));
                         }
                     }
                 }
             }
+        }
+        for reason in reasons {
+            packet.add_risk_reason(reason);
         }
 
         Ok(())

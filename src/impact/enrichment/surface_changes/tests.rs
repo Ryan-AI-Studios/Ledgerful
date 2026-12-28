@@ -66,7 +66,7 @@ struct Run {
 
 impl Run {
     fn reasons(&self) -> Vec<String> {
-        let mut reasons = self.impact.reasons.clone();
+        let mut reasons = self.impact.texts();
         reasons.sort();
         reasons
     }
@@ -214,7 +214,7 @@ fn replaced(text: &str, from: &str, to: &str) -> String {
 fn an_untouched_route_is_no_reason() {
     let run = edit("routes.rs", ROUTES, &replaced(ROUTES, "    3\n", "    4\n"));
     assert_eq!(run.reasons(), Vec::<String>::new());
-    assert_eq!(run.impact.weight, 0);
+    assert_eq!(run.impact.level(), None);
     // The file still lists what it has.
     assert_eq!(run.packet.changes[0].api_routes.len(), 2);
 }
@@ -223,7 +223,10 @@ fn an_untouched_route_is_no_reason() {
 fn an_edited_handler_marks_its_route_only() {
     let run = edit("routes.rs", ROUTES, &replaced(ROUTES, "    1\n", "    5\n"));
     assert_eq!(run.reasons(), ["Public API route change: GET /users"]);
-    assert_eq!(run.impact.weight, 30);
+    assert_eq!(
+        run.impact.level(),
+        Some(crate::impact::packet::RiskLevel::Medium)
+    );
 }
 
 #[test]
@@ -240,7 +243,10 @@ fn a_changed_path_or_method_names_the_old_and_the_new_route() {
             "Public API route change: GET /add",
         ]
     );
-    assert_eq!(run.impact.weight, 60);
+    assert_eq!(
+        run.impact.level(),
+        Some(crate::impact::packet::RiskLevel::Medium)
+    );
 
     let run = edit(
         "routes.rs",
@@ -264,7 +270,10 @@ fn a_removed_route_is_named_as_removed() {
         &replaced(ROUTES, "\n        .route(\"/add\", post(add_user))", ""),
     );
     assert_eq!(run.reasons(), ["Public API removal: POST /add"]);
-    assert_eq!(run.impact.weight, 30);
+    assert_eq!(
+        run.impact.level(),
+        Some(crate::impact::packet::RiskLevel::Medium)
+    );
 }
 
 #[test]
@@ -427,7 +436,7 @@ fn an_untouched_model_is_no_reason() {
         &replaced(MODELS, "        self.id\n", "        self.id + 1\n"),
     );
     assert_eq!(run.reasons(), Vec::<String>::new());
-    assert_eq!(run.impact.weight, 0);
+    assert_eq!(run.impact.level(), None);
     assert_eq!(run.packet.changes[0].data_models.len(), 2);
 }
 
@@ -443,7 +452,10 @@ fn a_changed_field_and_a_removed_model_are_named() {
         ),
     );
     assert_eq!(run.reasons(), ["Data model changed: Account (SCHEMA)"]);
-    assert_eq!(run.impact.weight, 35);
+    assert_eq!(
+        run.impact.level(),
+        Some(crate::impact::packet::RiskLevel::Medium)
+    );
 
     let run = edit(
         "models.rs",
@@ -455,7 +467,10 @@ fn a_changed_field_and_a_removed_model_are_named() {
         ),
     );
     assert_eq!(run.reasons(), ["Data model removed: Team (SCHEMA)"]);
-    assert_eq!(run.impact.weight, 35);
+    assert_eq!(
+        run.impact.level(),
+        Some(crate::impact::packet::RiskLevel::Medium)
+    );
 }
 
 #[test]
@@ -471,7 +486,10 @@ fn a_model_of_a_generated_directory_keeps_its_weight() {
         Some("gen"),
     );
     assert_eq!(run.reasons(), ["Data model changed: Team (GENERATED)"]);
-    assert_eq!(run.impact.weight, 20);
+    assert_eq!(
+        run.impact.level(),
+        Some(crate::impact::packet::RiskLevel::Medium)
+    );
 }
 
 const CHANGED_USERS: [&str; 1] = ["Public API route change: GET /users"];

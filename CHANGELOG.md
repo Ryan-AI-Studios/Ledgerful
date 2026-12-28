@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** `riskLevel` of `scan --impact` and `change-context` is now the level of its strongest reason, not a sum of weights. Many medium reasons stay medium, and far fewer changes read `high`. `riskReasons` lists the strongest first, and the first line of `change-context` names it. The levels are explained in `docs/Features.md`; details in `docs/breaking.md` (0819).
+
 ### Added
 
 - In JavaScript and TypeScript a call of an imported function under another name is now linked: `run()` after `import run from './load'` or `import { load as run } from './load'`, also through files that pass it on, also for a name that a `require` inside a function gives, and with `new`, as a JSX tag or handed over. So is `<ns.Row />` where `ns.Row()` would go. Before, such a call was not linked, or went to a function that only shared the local name. Only a sure target of the project counts. Run `ledgerful index --analyze-graph` to rebuild the call graph

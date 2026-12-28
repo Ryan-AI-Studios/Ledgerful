@@ -1,6 +1,11 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, RiskImpact, SymbolChange, primary_changes, symbol_id};
+use crate::impact::analysis::dependencies::{outside_user, use_verb};
+use crate::impact::packet::{
+    ImpactPacket, ReasonRole, RiskImpact, RiskReason, SymbolChange, primary_changes, symbol_id,
+    symbol_match_key,
+};
+use crate::impact::temporal::TouchedPaths;
 use crate::index::signature::SignatureChangeClass;
 use crate::policy::rules::Rules;
 use miette::Result;
@@ -20,17 +25,19 @@ impl ImpactProvider for SemanticImpactProvider {
         _rules: &Rules,
         _config: &Config,
     ) -> Result<RiskImpact> {
-        let mut total_weight = 0;
         let mut reasons = Vec::new();
+        let touched = TouchedPaths::of(&packet.changes);
 
         // 1. Centrality Risk
         for risk in &packet.centrality_risks {
             if risk.entrypoints_reachable >= 5 {
-                reasons.push(format!(
-                    "High centrality: changed symbol '{}' can reach {} entry points",
-                    risk.symbol_name, risk.entrypoints_reachable
-                ));
-                total_weight += 15;
+                reasons.push(
+                    RiskReason::medium(format!(
+                        "High centrality: changed symbol '{}' can reach {} entry points",
+                        risk.symbol_name, risk.entrypoints_reachable
+                    ))
+                    .with_role(ReasonRole::Code),
+                );
             }
         }
 
@@ -39,7 +46,19 @@ impl ImpactProvider for SemanticImpactProvider {
             let reasons_before = reasons.len();
             let weight_mult = _config.impact.get_path_weight(&change.path);
             let comparison = packet.symbol_comparison(change);
-            let mut first_internal = true;
+            let normalized =
+                crate::impact::path_class::normalize_path(&change.path.to_string_lossy());
+            // A reason about the code of a test does not make a large change high.
+            let role = if crate::index::test_mapping::is_test_path(&normalized) {
+                ReasonRole::Other
+            } else {
+                ReasonRole::Code
+            };
+            let medium = |text: String| {
+                RiskReason::medium(text)
+                    .with_role(role)
+                    .for_path_weight(weight_mult)
+            };
             // Nothing outside the tests of the file was edited.
             if packet.production_unchanged(change) {
                 continue;
@@ -53,18 +72,35 @@ impl ImpactProvider for SemanticImpactProvider {
                     "in a changed file"
                 };
                 for sym in &comparison.missing {
+                    // Gone, and a caller that the change left alone needs it.
+                    let user = comparison
+                        .removal_proven
+                        .then(|| {
+                            let name = sym.qualified_name.as_deref().unwrap_or(&sym.name);
+                            outside_user(packet, &touched, change, name)
+                        })
+                        .flatten();
+                    let removed = |text: String| match user {
+                        Some(user) => RiskReason::high(text)
+                            .with_plain(format!(
+                                "{} was removed, {} still {} it",
+                                sym.name,
+                                user.caller_symbol_name,
+                                use_verb(packet, user)
+                            ))
+                            .with_role(role)
+                            .for_path_weight(weight_mult),
+                        None => medium(text),
+                    };
                     if sym.is_public {
-                        let (class, weight) = symbol_class(sym.is_exported(), &mut first_internal);
-                        reasons.push(format!("{class} symbol {suffix}: {}", sym.name));
-                        total_weight += (weight * weight_mult) as u32;
+                        let class = symbol_class(sym.is_exported());
+                        reasons.push(removed(format!("{class} symbol {suffix}: {}", sym.name)));
                     }
                     if let Some(ref kind) = sym.entrypoint_kind {
                         if kind == "ENTRYPOINT" {
-                            reasons.push(format!("Entry point {suffix}: {}", sym.name));
-                            total_weight += (20.0 * weight_mult) as u32;
+                            reasons.push(removed(format!("Entry point {suffix}: {}", sym.name)));
                         } else if kind == "HANDLER" {
-                            reasons.push(format!("Handler {suffix}: {}", sym.name));
-                            total_weight += (15.0 * weight_mult) as u32;
+                            reasons.push(removed(format!("Handler {suffix}: {}", sym.name)));
                         }
                     }
                 }
@@ -87,9 +123,10 @@ impl ImpactProvider for SemanticImpactProvider {
                         let path = crate::impact::path_class::normalize_path(
                             &change.path.to_string_lossy(),
                         );
-                        reasons.push(format!(
+                        // Nothing was edited yet.
+                        reasons.push(RiskReason::low(format!(
                             "{class} API present (prospective): {path} ({n} {kind} symbol(s))"
-                        ));
+                        )));
                     }
                     continue;
                 }
@@ -106,7 +143,7 @@ impl ImpactProvider for SemanticImpactProvider {
                     let internal = sym.is_public
                         || comparison.is_some_and(|c| c.narrowed_internal.contains(&id));
                     if public || internal {
-                        let (class, weight) = symbol_class(public, &mut first_internal);
+                        let class = symbol_class(public);
                         let verb = match (change.status.as_str(), state) {
                             ("Added", _) | (_, Some(SymbolChange::Added)) => Some("added"),
                             ("Deleted", _) => Some("deleted"),
@@ -114,10 +151,15 @@ impl ImpactProvider for SemanticImpactProvider {
                             (_, None) => None,
                         };
                         reasons.push(match verb {
-                            Some(verb) => format!("{class} symbol {verb}: {}", sym.name),
-                            None => format!("{class} symbol in a changed file: {}", sym.name),
+                            // Nothing used it before.
+                            Some("added") => {
+                                RiskReason::low(format!("{class} symbol added: {}", sym.name))
+                            }
+                            Some(verb) => medium(format!("{class} symbol {verb}: {}", sym.name)),
+                            None => {
+                                medium(format!("{class} symbol in a changed file: {}", sym.name))
+                            }
                         });
-                        total_weight += (weight * weight_mult) as u32;
                     }
                     if let Some(ref kind) = sym.entrypoint_kind {
                         let known = state.is_some() || change.status == "Deleted";
@@ -127,11 +169,9 @@ impl ImpactProvider for SemanticImpactProvider {
                             "in a changed file"
                         };
                         if kind == "ENTRYPOINT" {
-                            reasons.push(format!("Entry point {suffix}: {}", sym.name));
-                            total_weight += (20.0 * weight_mult) as u32;
+                            reasons.push(medium(format!("Entry point {suffix}: {}", sym.name)));
                         } else if kind == "HANDLER" {
-                            reasons.push(format!("Handler {suffix}: {}", sym.name));
-                            total_weight += (15.0 * weight_mult) as u32;
+                            reasons.push(medium(format!("Handler {suffix}: {}", sym.name)));
                         }
                     }
                 }
@@ -157,8 +197,7 @@ impl ImpactProvider for SemanticImpactProvider {
                     None
                 };
                 if let Some(label) = label {
-                    reasons.push(format!("{label}: {path}"));
-                    total_weight += (30.0 * weight_mult) as u32;
+                    reasons.push(medium(format!("{label}: {path}")));
                 }
             }
         }
@@ -177,31 +216,63 @@ impl ImpactProvider for SemanticImpactProvider {
             {
                 continue;
             }
-            reasons.push(format!(
+            let text = format!(
                 "Signature changed: {}: {} → {}",
                 delta.symbol_name, delta.previous_signature, delta.current_signature
-            ));
-            total_weight += 30;
+            );
+            let file = primary_changes(&packet.changes)
+                .into_iter()
+                .find(|change| change.path.to_string_lossy() == delta.file_path.as_str());
+            // `symbol_name` is the kind and the qualified name; callers are
+            // listed with the bare one.
+            let name = file
+                .and_then(|change| {
+                    change
+                        .symbols
+                        .iter()
+                        .flatten()
+                        .find(|sym| symbol_match_key(sym) == delta.symbol_name)
+                })
+                .map_or_else(|| bare_name(&delta.symbol_name), |sym| sym.name.as_str());
+            let qualified = qualified_name(&delta.symbol_name);
+            let user = file.and_then(|change| outside_user(packet, &touched, change, qualified));
+            let reason = match user {
+                Some(user) => RiskReason::high(text).with_plain(format!(
+                    "signature of {name} changed, {} still {} it",
+                    user.caller_symbol_name,
+                    use_verb(packet, user)
+                )),
+                None => RiskReason::medium(text).with_plain(format!("signature of {name} changed")),
+            };
+            let weight = _config
+                .impact
+                .get_path_weight(std::path::Path::new(&delta.file_path));
+            let role = if crate::index::test_mapping::is_test_path(&delta.file_path) {
+                ReasonRole::Other
+            } else {
+                ReasonRole::Code
+            };
+            reasons.push(reason.with_role(role).for_path_weight(weight));
         }
 
-        Ok(RiskImpact {
-            weight: total_weight,
-            reasons,
-        })
+        Ok(RiskImpact { reasons })
     }
 }
 
-/// The word of a symbol reason and its weight before the path multiplier. The
-/// first internal one of a file weighs as much as `Private code changed`, so
-/// that an internal edit never ranks below a private one.
-fn symbol_class(public: bool, first_internal: &mut bool) -> (&'static str, f64) {
-    if public {
-        ("Public", 30.0)
-    } else if std::mem::take(first_internal) {
-        ("Internal", 30.0)
-    } else {
-        ("Internal", 15.0)
-    }
+/// The name in a `symbol_match_key`.
+fn qualified_name(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(_, name)| name)
+}
+
+/// The last part of that name.
+fn bare_name(key: &str) -> &str {
+    let qualified = qualified_name(key);
+    qualified.rsplit([':', '.']).next().unwrap_or(qualified)
+}
+
+/// The word of a symbol reason.
+fn symbol_class(public: bool) -> &'static str {
+    if public { "Public" } else { "Internal" }
 }
 
 #[cfg(test)]
@@ -260,14 +331,14 @@ mod public_symbol_verb_tests {
             .analyze(&packet, &Rules::default(), &Config::default())
             .unwrap();
         assert_eq!(
-            impact.reasons,
+            impact.texts(),
             [
                 "Internal symbol added: inner",
                 "Internal symbol added: other",
                 "Internal symbol added: far",
             ]
         );
-        assert_eq!(impact.weight, 30 + 15 + 30);
+        assert_eq!(impact.level(), Some(crate::impact::packet::RiskLevel::Low));
     }
 
     #[test]
@@ -287,13 +358,13 @@ mod public_symbol_verb_tests {
             .analyze(&packet, &Rules::default(), &Config::default())
             .unwrap();
         assert_eq!(
-            impact.reasons,
+            impact.texts(),
             [
                 "Public API present (prospective): src/a.rs (1 public symbol(s))",
                 "Internal API present (prospective): src/b.rs (2 internal symbol(s))",
             ]
         );
-        assert_eq!(impact.weight, 0);
+        assert!(impact.level() <= Some(crate::impact::packet::RiskLevel::Low));
     }
 
     fn prospective_packet() -> ImpactPacket {
@@ -347,21 +418,21 @@ mod public_symbol_verb_tests {
             .unwrap();
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .any(|r| r == "Public symbol added: brand_new"),
             "expected Public symbol added, got {:?}",
-            impact.reasons
+            impact.texts()
         );
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .all(|r| !r.starts_with("Public symbol modified:")),
             "Added must not say modified: {:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert!(impact.weight >= 30);
+        assert_eq!(impact.level(), Some(crate::impact::packet::RiskLevel::Low));
     }
 
     #[test]
@@ -372,13 +443,16 @@ mod public_symbol_verb_tests {
             .unwrap();
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .any(|r| r == "Public symbol in a changed file: existing"),
             "expected the in-a-changed-file wording, got {:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert!(impact.weight >= 30);
+        assert_eq!(
+            impact.level(),
+            Some(crate::impact::packet::RiskLevel::Medium)
+        );
     }
 
     #[test]
@@ -392,11 +466,17 @@ mod public_symbol_verb_tests {
                 .analyze(&packet, &Rules::default(), &Config::default())
                 .unwrap();
             assert!(
-                impact.reasons.iter().any(|r| r.starts_with(prefix)),
+                impact.texts().iter().any(|r| r.starts_with(prefix)),
                 "status {status}: expected prefix {prefix}, got {:?}",
-                impact.reasons
+                impact.texts()
             );
-            assert!(impact.weight >= 30);
+            // Nothing used an added symbol before (0819).
+            let expected = if status == "Added" {
+                crate::impact::packet::RiskLevel::Low
+            } else {
+                crate::impact::packet::RiskLevel::Medium
+            };
+            assert_eq!(impact.level(), Some(expected), "{status}");
         }
     }
 
@@ -412,18 +492,18 @@ mod public_symbol_verb_tests {
             .analyze(&packet, &Rules::default(), &Config::default())
             .unwrap();
         assert_eq!(
-            impact.reasons,
+            impact.texts(),
             vec!["Public API present (prospective): src/lib.rs (2 public symbol(s))".to_string()]
         );
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .all(|r| !r.starts_with("Public symbol modified:")),
             "prospective must not say modified: {:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert_eq!(impact.weight, 0);
+        assert!(impact.level() <= Some(crate::impact::packet::RiskLevel::Low));
     }
 
     #[test]
@@ -439,16 +519,16 @@ mod public_symbol_verb_tests {
             .unwrap();
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .all(|r| !r.starts_with("Entry point changed:")),
             "prospective must not say Entry point changed: {:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert_eq!(impact.weight, 0);
+        assert!(impact.level() <= Some(crate::impact::packet::RiskLevel::Low));
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .any(|r| r == "Public API present (prospective): src/main.rs (1 public symbol(s))")
         );
@@ -467,13 +547,13 @@ mod public_symbol_verb_tests {
             .unwrap();
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .all(|r| !r.starts_with("Public API present (prospective):")),
             "no public symbols: {:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert_eq!(impact.weight, 0);
+        assert!(impact.level() <= Some(crate::impact::packet::RiskLevel::Low));
     }
 
     #[test]
@@ -489,16 +569,16 @@ mod public_symbol_verb_tests {
             .unwrap();
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .any(|r| r == "Public API present (prospective): src/foo.rs (1 public symbol(s))"),
             "expected / path, got {:?}",
-            impact.reasons
+            impact.texts()
         );
         assert!(
-            impact.reasons.iter().all(|r| !r.contains(r"src\foo.rs")),
+            impact.texts().iter().all(|r| !r.contains(r"src\foo.rs")),
             "must not emit backslash path: {:?}",
-            impact.reasons
+            impact.texts()
         );
     }
 
@@ -523,12 +603,12 @@ mod public_symbol_verb_tests {
         let impact = SemanticImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .unwrap();
-        let presence: Vec<&String> = impact
-            .reasons
+        let texts = impact.texts();
+        let presence: Vec<&String> = texts
             .iter()
             .filter(|r| r.starts_with("Public API present (prospective):"))
             .collect();
-        assert_eq!(presence.len(), 2, "got {:?}", impact.reasons);
+        assert_eq!(presence.len(), 2, "got {:?}", impact.texts());
         assert!(
             presence.iter().any(|r| {
                 *r == "Public API present (prospective): src/a.rs (2 public symbol(s))"
@@ -540,11 +620,11 @@ mod public_symbol_verb_tests {
             })
         );
         assert!(
-            impact.reasons.iter().all(|r| !r.contains("src/b.rs")),
+            impact.texts().iter().all(|r| !r.contains("src/b.rs")),
             "zero-public file must not appear: {:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert_eq!(impact.weight, 0);
+        assert!(impact.level() <= Some(crate::impact::packet::RiskLevel::Low));
     }
 
     #[test]
@@ -560,26 +640,29 @@ mod public_symbol_verb_tests {
             .unwrap();
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .any(|r| r.starts_with("High centrality:")),
             "expected High centrality, got {:?}",
-            impact.reasons
+            impact.texts()
         );
         assert!(
-            impact.reasons.iter().any(|r| {
+            impact.texts().iter().any(|r| {
                 r == "Public API present (prospective): src/lib.rs (1 public symbol(s))"
             })
         );
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .all(|r| !r.starts_with("Public symbol modified:")),
             "got {:?}",
-            impact.reasons
+            impact.texts()
         );
-        assert_eq!(impact.weight, 15);
+        assert_eq!(
+            impact.level(),
+            Some(crate::impact::packet::RiskLevel::Medium)
+        );
     }
 }
 
@@ -603,26 +686,29 @@ mod signature_risk_tests {
             .unwrap();
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .any(|r| r.starts_with("Signature changed:")),
             "expected Signature changed reason, got {:?}",
-            impact.reasons
+            impact.texts()
         );
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .all(|r| !r.to_lowercase().contains("no breaking changes")),
             "DoD-9: must never claim 'no breaking changes'"
         );
-        assert!(impact.weight >= 30);
+        assert_eq!(
+            impact.level(),
+            Some(crate::impact::packet::RiskLevel::Medium)
+        );
         // Distinct from Public symbol modified
         assert!(
-            impact.reasons.iter().all(
+            impact.texts().iter().all(
                 |r| !r.starts_with("Public symbol modified") || r.contains("Signature changed")
             ) || impact
-                .reasons
+                .texts()
                 .iter()
                 .any(|r| r.starts_with("Signature changed:"))
         );
@@ -643,12 +729,12 @@ mod signature_risk_tests {
             .unwrap();
         assert!(
             impact
-                .reasons
+                .texts()
                 .iter()
                 .all(|r| !r.starts_with("Signature changed:")),
             "cosmetic must not raise risk"
         );
-        assert_eq!(impact.weight, 0);
+        assert!(impact.level() <= Some(crate::impact::packet::RiskLevel::Low));
     }
 
     #[test]
@@ -666,7 +752,7 @@ mod signature_risk_tests {
         let impact = SemanticImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .unwrap();
-        for reason in &impact.reasons {
+        for reason in &impact.texts() {
             let lower = reason.to_lowercase();
             for b in banned {
                 assert!(

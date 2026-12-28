@@ -4,15 +4,13 @@ use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
 use crate::impact::packet::{
     DependencyChange, DependencyEdit, DependencyKind, ImpactPacket, ManifestDifference, RiskImpact,
+    RiskReason,
 };
 use crate::policy::rules::Rules;
 use crate::util::text::truncate_chars;
 use miette::Result;
 use std::path::Path;
 
-/// For each normal or build dependency that is added, changed or removed.
-const DEPENDENCY_WEIGHT: f64 = 15.0;
-const MAX_WEIGHT: u32 = 30;
 /// Of dependencies, and as many of new or deleted manifests.
 const MAX_REASONS: usize = 10;
 /// The longest part of a name that a reason shows.
@@ -33,7 +31,6 @@ impl ImpactProvider for ManifestImpactProvider {
     ) -> Result<RiskImpact> {
         let manifests = packet.change_basis.manifests.as_deref().unwrap_or_default();
         let several = manifests.len() > 1;
-        let mut weight: u32 = 0;
         let mut reasons = Vec::new();
         let mut dependencies = Vec::new();
 
@@ -41,25 +38,28 @@ impl ImpactProvider for ManifestImpactProvider {
             let path = shown(&manifest.path);
             match &manifest.difference {
                 ManifestDifference::Added => {
-                    reasons.push(format!("New package manifest: {path}"));
+                    reasons.push(RiskReason::low(format!("New package manifest: {path}")));
                 }
                 ManifestDifference::Deleted => {
-                    reasons.push(format!("Package manifest deleted: {path}"));
+                    reasons.push(RiskReason::low(format!("Package manifest deleted: {path}")));
                 }
                 ManifestDifference::Dependencies(changes) => {
                     let path_weight = config.impact.get_path_weight(&manifest.path);
                     for change in changes {
                         let rank = strongest(change);
-                        if rank != DependencyKind::Development
-                            && change.edit != DependencyEdit::Settings
-                        {
-                            weight += (DEPENDENCY_WEIGHT * path_weight) as u32;
-                        }
                         let mut text = reason(change);
                         if several {
                             text = format!("{text} ({path})");
                         }
-                        dependencies.push((rank, text));
+                        // A change of what ships is medium (0819).
+                        let reason = if rank != DependencyKind::Development
+                            && change.edit != DependencyEdit::Settings
+                        {
+                            RiskReason::medium(text)
+                        } else {
+                            RiskReason::low(text)
+                        };
+                        dependencies.push((rank, reason.for_path_weight(path_weight)));
                     }
                 }
             }
@@ -68,28 +68,34 @@ impl ImpactProvider for ManifestImpactProvider {
         if reasons.len() > MAX_REASONS {
             let more = reasons.len() - MAX_REASONS;
             reasons.truncate(MAX_REASONS);
-            reasons.push(format!(
+            reasons.push(RiskReason::low(format!(
                 ".. and {more} more new or deleted package manifests"
-            ));
+            )));
         }
 
         // Stable: within one kind the order of the files and names stays.
         dependencies.sort_by_key(|(rank, _)| *rank);
         let more = dependencies.len().saturating_sub(MAX_REASONS);
+        // The line that only counts keeps the level of what it leaves out.
+        let omitted_level = dependencies
+            .iter()
+            .skip(MAX_REASONS)
+            .map(|(_, reason)| reason.level)
+            .max();
         reasons.extend(
             dependencies
                 .into_iter()
                 .take(MAX_REASONS)
-                .map(|(_, text)| text),
+                .map(|(_, reason)| reason),
         );
-        if more > 0 {
-            reasons.push(format!(".. and {more} more dependency changes"));
+        if let Some(level) = omitted_level {
+            reasons.push(RiskReason::new(
+                level,
+                format!(".. and {more} more dependency changes"),
+            ));
         }
 
-        Ok(RiskImpact {
-            weight: weight.min(MAX_WEIGHT),
-            reasons,
-        })
+        Ok(RiskImpact { reasons })
     }
 }
 

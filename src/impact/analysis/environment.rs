@@ -1,6 +1,6 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, RiskImpact};
+use crate::impact::packet::{ImpactPacket, RiskImpact, RiskReason};
 use crate::policy::rules::Rules;
 use miette::Result;
 
@@ -18,7 +18,6 @@ impl ImpactProvider for EnvironmentImpactProvider {
         _rules: &Rules,
         config: &Config,
     ) -> Result<RiskImpact> {
-        let mut total_weight = 0;
         let mut reasons = Vec::new();
 
         // 1. Env Var Risk
@@ -35,19 +34,25 @@ impl ImpactProvider for EnvironmentImpactProvider {
                 } else {
                     "Undeclared environment variable in a changed file"
                 };
-                reasons.push(format!("{label}: {}", dep.var_name));
-                total_weight += 15;
+                reasons.push(RiskReason::medium(format!("{label}: {}", dep.var_name)));
             }
         }
 
         // 2. Runtime Usage Delta Risk
         for delta in &packet.runtime_usage_delta {
+            let weight = config
+                .impact
+                .get_path_weight(std::path::Path::new(&delta.file_path));
             if delta.env_vars_current_count > delta.env_vars_previous_count {
-                reasons.push(format!(
-                    "New environment variable references in {} ({} -> {})",
-                    delta.file_path, delta.env_vars_previous_count, delta.env_vars_current_count
-                ));
-                total_weight += 20;
+                reasons.push(
+                    RiskReason::medium(format!(
+                        "New environment variable references in {} ({} -> {})",
+                        delta.file_path,
+                        delta.env_vars_previous_count,
+                        delta.env_vars_current_count
+                    ))
+                    .for_path_weight(weight),
+                );
             }
             if delta.env_vars_current_count == delta.env_vars_previous_count
                 && delta.env_vars_current_count > 0
@@ -66,37 +71,36 @@ impl ImpactProvider for EnvironmentImpactProvider {
                     .filter(|v| !delta.env_vars_current.contains(v))
                     .map(|s| s.as_str())
                     .collect();
-                reasons.push(format!(
+                reasons.push(RiskReason::medium(format!(
                     "Environment variable identities changed in {} (added: {:?}, removed: {:?})",
                     delta.file_path, added, removed
-                ));
-                total_weight += 20;
+                )).for_path_weight(weight));
             }
             if delta.config_keys_current_count > delta.config_keys_previous_count {
-                reasons.push(format!(
-                    "Configuration key references changed in {}",
-                    delta.file_path
-                ));
-                total_weight += 20;
+                reasons.push(
+                    RiskReason::medium(format!(
+                        "Configuration key references changed in {}",
+                        delta.file_path
+                    ))
+                    .for_path_weight(weight),
+                );
             }
         }
 
         // 3. Infrastructure Risk (Manifests)
         for manifest in &packet.deploy_manifest_changes {
-            reasons.push(format!(
+            reasons.push(RiskReason::low(format!(
                 "Deployment manifest change: {}",
                 manifest.file.display()
-            ));
-            total_weight += 3;
+            )));
         }
 
         // 4. Observability Risk
         for drift in &packet.trace_config_drift {
-            reasons.push(format!(
+            reasons.push(RiskReason::low(format!(
                 "Observability config drift: {}",
                 drift.file.display()
-            ));
-            total_weight += drift.risk_weight as u32;
+            )));
         }
 
         // 5. ADR Staleness (Advisory)
@@ -105,18 +109,15 @@ impl ImpactProvider for EnvironmentImpactProvider {
                 if let Some(days) = decision.staleness_days
                     && days > config.coverage.adr_staleness.threshold_days
                 {
-                    reasons.push(format!(
+                    reasons.push(RiskReason::low(format!(
                         "Stale architectural context: {} ({} days old)",
                         decision.file_path.display(),
                         days
-                    ));
+                    )));
                 }
             }
         }
 
-        Ok(RiskImpact {
-            weight: total_weight,
-            reasons,
-        })
+        Ok(RiskImpact { reasons })
     }
 }

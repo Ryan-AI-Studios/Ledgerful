@@ -405,7 +405,7 @@ Interactive prune and human explain have no machine schema (explain types lack
 | `scan --json` with `--paths` | exit **1**; `--paths requires --impact` |
 | `scan --json` auto-implies `--impact` | **Not supported** — impact analysis is expensive; pass `--impact` explicitly |
 | `scan --mode docs` without `--impact` | exit **1**; `--mode requires --impact` (miette; reject **before** gitScan). Unknown `--mode fast` is clap-rejected |
-| `scan --impact --mode docs` | Docs presentation: human **Actionable (≤5)** first; JSON additive `actionableLead` (cap 5, sorted) + `glossary` for `no_source_seeds` / `mapped=0`. `temporalCouplings` is the path-mode file list. Omit-empty `temporalCouplingsAudit` is the honesty list. Omit-empty `discardedTreePaths` names directory partners that survived the change filter. Does **not** rewrite `latest-impact.json`. Auto-detects when **every** dirty/`--paths` entry is documentation-shaped (`.md`/`.txt`/`.rst`/`docs/**`/conductor process docs). Mixed `src`+docs does **not** auto-enter. `--include-governance` still restores pathMode=all **weights** for governance and changelog file pairs; directory partners stay off the default list. Docs mode is presentation. `--full` expands remaining couplings in human output |
+| `scan --impact --mode docs` | Docs presentation: human **Actionable (≤5)** first; JSON additive `actionableLead` (cap 5, sorted) + `glossary` for `no_source_seeds` / `mapped=0`. `temporalCouplings` is the path-mode file list. Omit-empty `temporalCouplingsAudit` is the honesty list. Omit-empty `discardedTreePaths` names directory partners that survived the change filter. Does **not** rewrite `latest-impact.json`. Auto-detects when **every** dirty/`--paths` entry is documentation-shaped (`.md`/`.txt`/`.rst`/`docs/**`/conductor process docs). Mixed `src`+docs does **not** auto-enter. `--include-governance` still restores the pathMode=all **risk reasons** for governance and changelog file pairs; directory partners stay off the default list. Docs mode is presentation. `--full` expands remaining couplings in human output |
 
 ### `scan --json` gitScan schema (0180)
 
@@ -2156,8 +2156,8 @@ structure, doctor readiness, open ledger work, and a budgeted `readSet`.
 | `impactSchemaVersion` | string | Forwarded from `ImpactPacket.schema_version` (different field/type) |
 | `status` | string | `ready` \| `empty` \| `not_ready` |
 | `summary` | string | Freeform one-line human/JSON summary (0114+). **Unchanged** by 0173. **0755:** when `doctor.status` is `missing`, `stale` or `error`, it says `doctor health report missing`, `stale` or `unreadable` in place of `doctor.readyForPublish=...` (the text output does the same; the JSON field `doctor.readyForPublish` is unchanged). When changed symbols were found but the index holds no current call graph, it ends with `Callers are unknown: the index has no call graph.` and `nextActions` lists `ledgerful index --analyze-graph`; `status` stays `ready`. **0715:** when the call graph was built and files were indexed again since (or `watch` stored edges without a build), it ends with `Callers may be missing: the call graph is incomplete.`, when symbols changed, `blast.honestyNotes` carries `Callers may be missing: the call graph does not cover every indexed file. ...` (also beside callers that are listed, and in place of `No reverse callers found`), and `nextActions` lists `ledgerful index --incremental`. See **Call graph state (0715)**. |
-| `agentSummary` | object | **0173** structured scannable header. **Coexists** with `summary` — does not replace it. Present on `ready`/`empty`; **omitted** on `not_ready`. Fields: `riskOneLiner`, `changed` (`total`/`code`/`governance`/`contract`), `topSymbols` (≤5), `mustTouchSample` (≤5), `suggestedTestsSample` (≤3, the first of `changeHints.suggestedTests` in its order), `demotedTemporalCount`, `pathMode` (`code`\|`all`), `analysisMode` (`working_tree`\|`base_ref`\|`prospective`). |
-| `riskReasons` | array | When all reasons fit (at most 5 at `detail=minimal`, 20 at `standard`), all of them in the order of the impact report (by text). **0770:** when they do not fit, the kinds take turns: the first reason of each kind, then the second of each, and so on. The kind is the text before the first `: ` (the whole text when there is none), up to an ` in `, so that lines which name a file there are one kind. All lines of an ADR (`Change touches entity governed by ADR {id}`) are one kind. **0771:** kinds that say what the change did go first, ordered by rank and then alphabetically: (1) something is gone or its shape changed: a kind, other than those named in (3), that ends with ` removed`, ` removal` or ` deleted`, `Signature changed`, `Protected path hit`, `WARNING` and `Could not be read`; (2) what the code offers: kinds that start with `Public symbol`, `Public API`, `Entry point`, `Handler` or `Data model`, `Code outside known symbols changed`, `Private code changed` and `Cross-service change`; (3) every other kind, such as every `Internal symbol` kind, also a removal, `Internal API`, dependencies, SDKs, environment, configuration, CI, deployment and observability, and every `Development dependency` kind, also a removal; (4) what surrounds the change: `Structurally coupled`, `High centrality`, `Change touches entity governed by ADR` and `Stale architectural context`. The circumstances (`High temporal coupling`, `Advisory`, `High volume`, `Moderate volume`, `(escalated due to ...)`) and lines that only count others (`.. and {n} more ..`) take turns only in the places that are left. The list is in the order of choice. Omitted when empty. |
+| `agentSummary` | object | **0173** structured scannable header. **Coexists** with `summary` — does not replace it. Present on `ready`/`empty`; **omitted** on `not_ready`. Fields: `riskOneLiner`, `changed` (`total`/`code`/`governance`/`contract`), `topSymbols` (≤5), `mustTouchSample` (≤5), `suggestedTestsSample` (≤3, the first of `changeHints.suggestedTests` in its order), `demotedTemporalCount`, `pathMode` (`code`\|`all`), `analysisMode` (`working_tree`\|`base_ref`\|`prospective`). **0819:** `riskOneLiner` is the level, the strongest reason in plain words and the number of other reasons: `high: signature of parse_config changed, load_project still calls it (+12 more)`. Demoted temporal couplings are counted only in `demotedTemporalCount`. `riskLevel` is the level of the strongest reason; see "What the risk levels mean" in `docs/Features.md`. |
+| `riskReasons` | array | When all reasons fit (at most 5 at `detail=minimal`, 20 at `standard`), all of them in the order of the impact report. **0819:** that order is strongest level first, and by text within a level. **0770:** when they do not fit, the levels are filled from the strongest down, and within a level the kinds take turns: the first reason of each kind, then the second of each, and so on. The kind is the text before the first `: ` (the whole text when there is none), up to an ` in `, so that lines which name a file there are one kind. All lines of an ADR (`Change touches entity governed by ADR {id}`) are one kind. **0771:** kinds that say what the change did go first, ordered by rank and then alphabetically: (1) something is gone or its shape changed: a kind, other than those named in (3), that ends with ` removed`, ` removal` or ` deleted`, `Signature changed`, `Protected path hit`, `WARNING` and `Could not be read`; (2) what the code offers: kinds that start with `Public symbol`, `Public API`, `Entry point`, `Handler` or `Data model`, `Code outside known symbols changed`, `Private code changed` and `Cross-service change`; (3) every other kind, such as every `Internal symbol` kind, also a removal, `Internal API`, dependencies, SDKs, environment, configuration, CI, deployment and observability, and every `Development dependency` kind, also a removal; (4) what surrounds the change: `Structurally coupled`, `High centrality`, `Change touches entity governed by ADR` and `Stale architectural context`. The circumstances (`High temporal coupling`, `Advisory`, `High volume`, `Moderate volume`) and lines that only count others (`.. and {n} more ..`) take turns only in the places that are left. The list is in the order of choice. Omitted when empty. |
 | `riskReasonsOmitted` | usize | **0770.** How many reasons `riskReasons` leaves out. Omitted when none. `ledgerful scan --impact` lists all of them. |
 | `readSet` | array | `changed` files, then `blast` files, then `temporal` partners (**0780:** only files that a changed file is usually changed together with, see `temporalCouplings`). **0764:** the `blast` entries, and `agentSummary.mustTouchSample`, list files with a direct call to an edited, added or uncompared symbol first and all other files after them, each group by path. Without a comparison with the previous version the order is by path. When the first hop of the blast radius is capped, its `blast.honestyNotes` entry ends with `; N of M callers of edited or uncompared symbols shown`. See `docs/Call-Resolution.md`. |
 | `readSetCapped` / `readSetTotalCandidates` | bool / usize | **Required**; `true` / total when truncated by `--max-files` |
@@ -2210,8 +2210,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   statement list is never part of it, and of several declarations in one
   statement only the first takes the front. Comments do not count, and blank
   lines and trailing blanks count only inside a string. A symbol that is the
-  same, also after a move, gets no reason and adds no risk weight.
-- Each file also gets at most one of these, with the weight of one public symbol:
+  same, also after a move, gets no reason.
+- Each file also gets at most one of these, at most medium:
   `Code outside known symbols changed: {path}` when the lines that belong to no
   symbol and stand in front of none differ (imports, constants, macros, code); they
   are compared as a sorted list, so moving them is no change. Else, when no other
@@ -2247,7 +2247,7 @@ Signature deltas and runtime usage deltas compare with the same version.
   the name changes between `help` and `one::help`, the function is not told as removed
   or added for that.
 - **0798:** a file that calls or names a function outside any function is told as
-  `Structurally coupled: src/a.ts uses load`, with the weight of another caller. In
+  `Structurally coupled: src/a.ts uses load`, at the level of another caller. In
   `structuralCouplings` its `callerSymbolName` is the path of the file, the same as
   `callerFilePath`. It has no edge in `blastRadius`; the file is in `mustTouchFiles`,
   unless it is itself a changed file. Both lists hold at most
@@ -2262,15 +2262,16 @@ Signature deltas and runtime usage deltas compare with the same version.
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of
   every symbol of a changed file.
 - A public symbol that the previous version had and the current one lacks is
-  `Public symbol removed: {name}`, with the same weight as a modified one. A
+  `Public symbol removed: {name}`, medium as a modified one, and high when it is
+  a function or method that a function outside the change that is no test still
+  calls (0819). A
   symbol that stops being public is `modified`. Removal is claimed only when both
   versions were read without syntax errors, or the file was deleted; otherwise
   the reason says
   `in a changed file`.
 - A Rust item with `pub(crate)`, `pub(super)`, `pub(self)` or `pub(in ..)` is
-  never called public. It is told as `Internal symbol ...: {name}`. The first such
-  reason of a file has the weight of a public one, as `Private code changed`
-  has, and each further one half of it. What stops being `pub` is still
+  never called public. It is told as `Internal symbol ...: {name}`. It has the level
+  of a public one. What stops being `pub` is still
   `Public symbol modified`, also when it is now `pub(crate)`; what goes from
   `pub(crate)` or the like to private is `Internal symbol modified`. Only the
   item's own modifier is read, not whether the crate exports it. Items of one
@@ -2297,7 +2298,7 @@ Signature deltas and runtime usage deltas compare with the same version.
   carries that mark. Change runs read symbols from the source, which sets none.
 - When the previous version cannot be read or parsed, the reason is
   `Public symbol in a changed file: {name}` (`Internal symbol ...` for an internal
-  one), with the usual weight. A file with
+  one), at the usual level. A file with
   neither a public nor an internal symbol then gets no reason from this comparison.
 - `agentSummary.topSymbols` lists changed symbols only: a symbol that holds
   another changed symbol comes last, then public before private, then by path
@@ -2315,11 +2316,11 @@ Signature deltas and runtime usage deltas compare with the same version.
   that is new in one changed file gives one line, also when another changed file had it.
   When the file referred to the variable before and every line that refers to it
   now stood there already, as often (spaces around it aside, but in Python its
-  indentation counts), there is no reason and no weight; `envVarDeps` still
+  indentation counts), there is no reason; `envVarDeps` still
   lists it. When the change adds or edits such a line, or the previous version is not
   known, the reason is `Undeclared environment variable in a changed file: {name}`, and on
   prospective runs `Undeclared environment variable: {name}`. A file that reads
-  a variable several times gives at most one line and one weight, and one
+  a variable several times gives at most one line, and one
   `envVarDeps` entry for it.
 - `review` on a range compares each file with the merge base of the range, when
   the file on disk is the one of the range's head (line endings aside).
@@ -2375,11 +2376,11 @@ dependencies with the previous version of the file.
 - A new manifest gives only `New package manifest: {path}`, a deleted one only
   `Package manifest deleted: {path}`. After 10 of these the rest is counted.
 - At most 10 dependency reasons are listed, normal ones kept first, and then
-  `.. and {n} more dependency changes`. The packet sorts `riskReasons`, so their
-  order there is alphabetical.
-- Each normal or build dependency that is added, changed, removed or moved adds
-  15, at most 30 in total, after the path weight. Development dependencies,
-  settings and new or deleted manifests add none.
+  `.. and {n} more dependency changes`. The packet sorts `riskReasons`
+  strongest level first, and by text within a level.
+- **0819:** a normal or build dependency that is added, changed, removed or moved
+  is medium, and low in a file with a path weight below 0.5. Development
+  dependencies, settings and new or deleted manifests are low.
 - Nothing is claimed when the previous version is unknown or a side does not
   parse, for lock files, or on prospective runs.
 
@@ -2404,8 +2405,9 @@ file (Rust, TypeScript `.ts`, `.tsx`, `.mts` and `.cts`, Python and Go).
 - `Data model changed: {name} ({kind})` means the model is new or different, or
   its struct, enum, class, interface or type declaration is not proven
   unchanged. `Data model removed: {name} ({kind})` means it is gone.
-- Moved but equal code is no change. Equal routes count by number. Each line has
-  the same risk weight as before, also a removal.
+- Moved but equal code is no change. Equal routes count by number. **0819:** a new route or
+  model is low. A changed or removed one is medium: the index does not hold who
+  uses it.
 - Every route and model of the indexed file is still a reason, as before, when
   the previous version is unknown, either version has syntax errors, the
   language has no comparison, or the run is prospective.
@@ -2422,7 +2424,7 @@ file (Rust, TypeScript `.ts`, `.tsx`, `.mts` and `.cts`, Python and Go).
 
 Default **`pathMode=code`**: process/governance temporal couplings (conductor /
 deferred / process docs, and code↔governance pairs) are **demoted** from risk
-weight/reasons and from `readSet` priority-3. **0202** also demotes
+reasons and from `readSet` priority-3. **0202** also demotes
 `CHANGELOG.md` temporal pairs (CHANGELOG stays **Contract** / p1-when-changed)
 and ancestor-path (directory-prefix) pairs such as `packaging` ↔
 `packaging/homebrew/ledgerful.rb`. `temporalCouplings` is the path-mode file
@@ -2473,9 +2475,9 @@ ledgerful scan --impact --json --paths src/foo.rs
   (not `Public symbol modified:`). A Rust file whose only such symbols are
   `pub(crate)` or the like reads
   `Internal API present (prospective): {path} ({n} internal symbol(s))`.
-  Per-symbol 30×N does not apply.
-  HIGH still possible from protected path / centrality / volume /
-  temporal. `schemaVersion` unchanged.
+  These reasons are low (0819). HIGH is still possible, for example from a
+  protected path.
+  `schemaVersion` unchanged.
 
 ### Docs-mode impact lead — 0227
 
@@ -2494,13 +2496,13 @@ couplings / test-gap rows instead of crate co-change trivia:
 | `schemaVersion` | string **`"v1"`** (unchanged; not numeric 1) |
 | `actionableLead` | Additive array, cap 5, **sorted**. Omitted when empty (non-docs runs). Items: `kind` `coupling` \| `test_gap`; coupling rows have `fileA`/`fileB`/`score`; test-gap rows have `status` / `mappedCount` / `explain` |
 | `glossary` | Object with `no_source_seeds` and `mapped=0` explanations. Present in docs mode. Omitted otherwise |
-| `temporalCouplings` | Path-mode file list. `code` drops governance and changelog pairs; `all` restores those file pairs. Directory partners are never in this list. A side may be a rename `oldPath` and need not be the current worktree path. History spelling stays. Trivia is out of the lead only. **0780:** a pair has a direction. `score` is the share of the commits of `fileA` that also changed `fileB`, with recent commits counting more. A pair is listed only when the change touches `fileA` (by its path or rename `oldPath`). Before, a change of `fileB` alone was enough, although the percentage says nothing about it. The risk reason reads `High temporal coupling: {fileA} is usually changed together with {fileB} ({n}%)`. **0781:** there is no reason, and no weight in `riskLevel`, when the change touches `fileB` too. The pair stays in this list; when the list is cut at `coverage.max_coupling_pairs`, pairs whose `fileB` the change leaves out are kept first |
+| `temporalCouplings` | Path-mode file list. `code` drops governance and changelog pairs; `all` restores those file pairs. Directory partners are never in this list. A side may be a rename `oldPath` and need not be the current worktree path. History spelling stays. Trivia is out of the lead only. **0780:** a pair has a direction. `score` is the share of the commits of `fileA` that also changed `fileB`, with recent commits counting more. A pair is listed only when the change touches `fileA` (by its path or rename `oldPath`). Before, a change of `fileB` alone was enough, although the percentage says nothing about it. The risk reason reads `High temporal coupling: {fileA} is usually changed together with {fileB} ({n}%)`. **0781:** there is no reason when the change touches `fileB` too. The pair stays in this list; when the list is cut at `coverage.max_coupling_pairs`, pairs whose `fileB` the change leaves out are kept first |
 | `temporalCouplingsAudit` | Omit-empty honesty list: audit pairs whose `fileA` the change touches, as in `temporalCouplings` (leaves, governance, directory partners). Not truncated together with `discardedTreePaths` |
 | `discardedTreePaths` | Omit-empty sorted directory paths that appear on a change-filtered audit pair before the audit cap. A path can remain after its pair is cut |
 | `agentSummary` | **Not** on `ImpactPacket` — change-context only |
 | `latest-impact.json` | **Not rewritten** on `--mode docs` or auto-detect (0221 freeze; in-memory / stdout only) |
 
-`--include-governance` still sets `pathMode=all` weights. Docs mode does not
+`--include-governance` still sets `pathMode=all` reasons. Docs mode does not
 change coupling math.
 
 ### `--base-ref` present-tense rule

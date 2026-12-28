@@ -1,6 +1,6 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, RiskImpact};
+use crate::impact::packet::{ImpactPacket, RiskImpact, RiskReason};
 use crate::impact::path_class::should_demote_pair;
 use crate::impact::temporal::TouchedPaths;
 use crate::policy::rules::Rules;
@@ -23,7 +23,6 @@ impl ImpactProvider for TemporalImpactProvider {
         _rules: &Rules,
         _config: &Config,
     ) -> Result<RiskImpact> {
-        let mut total_weight = 0;
         let mut reasons = Vec::new();
         let path_mode = packet.path_mode.as_str();
         let touched = TouchedPaths::of(&packet.changes);
@@ -43,19 +42,15 @@ impl ImpactProvider for TemporalImpactProvider {
                 // Nothing was left out: the partner is in the change too (0781).
                 continue;
             }
-            reasons.push(format!(
+            reasons.push(RiskReason::low(format!(
                 "High temporal coupling: {} is usually changed together with {} ({:.0}%)",
                 coupling.file_a.display(),
                 coupling.file_b.display(),
                 coupling.score * 100.0
-            ));
-            total_weight += 10;
+            )));
         }
 
-        Ok(RiskImpact {
-            weight: total_weight,
-            reasons,
-        })
+        Ok(RiskImpact { reasons })
     }
 }
 
@@ -81,8 +76,8 @@ mod tests {
         let impact = TemporalImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .expect("analyze");
-        assert_eq!(impact.weight, 0);
-        assert!(impact.reasons.is_empty());
+        assert_eq!(impact.level(), None);
+        assert!(impact.texts().is_empty());
         // Full list retained on packet
         assert_eq!(packet.temporal_couplings.len(), 1);
 
@@ -99,8 +94,11 @@ mod tests {
         let impact_all = TemporalImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .expect("analyze all");
-        assert_eq!(impact_all.weight, 10);
-        assert_eq!(impact_all.reasons.len(), 1);
+        assert_eq!(
+            impact_all.level(),
+            Some(crate::impact::packet::RiskLevel::Low)
+        );
+        assert_eq!(impact_all.texts().len(), 1);
         assert_eq!(
             crate::impact::path_class::count_demoted_temporal(
                 &packet.temporal_couplings,
@@ -132,8 +130,8 @@ mod tests {
         let impact = TemporalImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .expect("analyze");
-        assert_eq!(impact.weight, 20);
-        assert_eq!(impact.reasons.len(), 2);
+        assert_eq!(impact.level(), Some(crate::impact::packet::RiskLevel::Low));
+        assert_eq!(impact.texts().len(), 2);
     }
 
     fn coupling(a: &str, b: &str, score: f32) -> TemporalCoupling {
@@ -178,8 +176,9 @@ mod tests {
             let impact = TemporalImpactProvider
                 .analyze(&packet, &Rules::default(), &Config::default())
                 .expect("analyze");
-            assert_eq!(impact.reasons.len(), expected, "{:?}", impact.reasons);
-            assert_eq!(impact.weight, 10 * expected as u32);
+            assert_eq!(impact.texts().len(), expected, "{:?}", impact.texts());
+            let level = (expected > 0).then_some(crate::impact::packet::RiskLevel::Low);
+            assert_eq!(impact.level(), level);
         }
     }
 
@@ -194,8 +193,8 @@ mod tests {
         let impact = TemporalImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .expect("analyze");
-        assert_eq!(impact.weight, 10);
-        assert_eq!(impact.reasons.len(), 1);
+        assert_eq!(impact.level(), Some(crate::impact::packet::RiskLevel::Low));
+        assert_eq!(impact.texts().len(), 1);
         assert_eq!(packet.temporal_couplings.len(), 1);
     }
 
@@ -210,7 +209,7 @@ mod tests {
         let impact = TemporalImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .expect("analyze");
-        assert_eq!(impact.weight, 0);
+        assert_eq!(impact.level(), None);
         assert_eq!(
             crate::impact::path_class::count_demoted_temporal(
                 &packet.temporal_couplings,
@@ -224,7 +223,10 @@ mod tests {
         let impact_all = TemporalImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .expect("analyze all");
-        assert_eq!(impact_all.weight, 10);
+        assert_eq!(
+            impact_all.level(),
+            Some(crate::impact::packet::RiskLevel::Low)
+        );
         assert_eq!(
             crate::impact::path_class::count_demoted_temporal(
                 &packet.temporal_couplings,
@@ -257,7 +259,7 @@ mod tests {
         let impact = TemporalImpactProvider
             .analyze(&packet, &Rules::default(), &Config::default())
             .expect("analyze leftover");
-        assert_eq!(impact.weight, 0);
+        assert_eq!(impact.level(), None);
         assert_eq!(
             crate::impact::path_class::count_demoted_temporal(
                 &packet.temporal_couplings,
@@ -288,7 +290,7 @@ mod tests {
         let impact_t2 = TemporalImpactProvider
             .analyze(&packet_t2, &Rules::default(), &Config::default())
             .expect("analyze t2");
-        assert_eq!(impact_t2.weight, 0);
+        assert_eq!(impact_t2.level(), None);
         assert_eq!(
             crate::impact::path_class::count_demoted_temporal(
                 &packet_t2.temporal_couplings,

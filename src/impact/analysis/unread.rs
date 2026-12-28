@@ -3,12 +3,10 @@
 
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{AnalysisStatus, ImpactPacket, RiskImpact};
+use crate::impact::packet::{AnalysisStatus, ImpactPacket, RiskImpact, RiskReason};
 use crate::policy::rules::Rules;
 use miette::Result;
 
-/// Enough for at least medium risk on its own. More files do not add to it.
-const WEIGHT: u32 = 25;
 const MAX_REASONS: usize = 10;
 const PREFIX: &str = "Could not be read: ";
 const MORE: &str = "more files that could not be read";
@@ -50,18 +48,18 @@ impl ImpactProvider for UnreadImpactProvider {
         paths.sort();
         paths.dedup();
 
-        let weight = if paths.is_empty() { 0 } else { WEIGHT };
         let more = paths.len().saturating_sub(MAX_REASONS);
-        let mut reasons: Vec<String> = paths
+        // What cannot be read stays at least medium (0780).
+        let mut reasons: Vec<RiskReason> = paths
             .into_iter()
             .take(MAX_REASONS)
-            .map(|path| format!("{PREFIX}{path}"))
+            .map(|path| RiskReason::medium(format!("{PREFIX}{path}")))
             .collect();
         if more > 0 {
-            reasons.push(format!(".. and {more} {MORE}"));
+            reasons.push(RiskReason::medium(format!(".. and {more} {MORE}")));
         }
 
-        Ok(RiskImpact { weight, reasons })
+        Ok(RiskImpact { reasons })
     }
 }
 
